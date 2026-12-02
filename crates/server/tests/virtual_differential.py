@@ -1,12 +1,14 @@
 """Differential oracle: a virtual graph against the same tables loaded into a stored graph.
 
 Builds a synthetic DuckDB file (customers, products, stores with a composite key, order
-lines with repeated pairs, NULLs, Unicode, ACL lists), serves it as a virtual graph, loads
-a stored oracle graph from the same rows through the Bolt client (nodes keyed by the
-canonical entity_id, edges keyed by an `edge_key` property, ACLs through db.setNodeAcls,
-dangling edges skipped), then runs one corpus on both graphs under three readers and
-compares results as multisets (row order when the query is ordered). Queries outside the
-V1 scope must fail on the virtual graph with Neo.ClientError.Statement.NotSupported.
+lines with repeated pairs, NULLs, Unicode, dates and UTC timestamps, ACL lists), serves it
+as two virtual graphs (governed, and ungoverned without ACL columns), loads a stored oracle
+for each from the same rows through the Bolt client (nodes keyed by the canonical
+entity_id, edges keyed by an `edge_key` property, ACLs through db.setNodeAcls on the
+governed oracle only, dangling edges skipped), then runs one corpus on each pair under three
+readers and compares results as multisets (row order when the query is ordered); nodes
+compare by labels and every property. Queries outside the V1 scope must fail on the virtual
+graph with Neo.ClientError.Statement.NotSupported.
 
     python crates/server/tests/virtual_differential.py --binary target/debug/brainwire
 
@@ -32,6 +34,9 @@ from neo4j.exceptions import Neo4jError
 from neo4j.graph import Node, Path as GraphPath, Relationship
 
 VIRTUAL, STORED = "vshop", "stored"
+# Ungoverned: no ACL columns and no ACL stamps; a restricted reader sees nothing of either.
+VIRTUAL_OPEN, STORED_OPEN = "vshop_open", "stored_open"
+PAIRS = {"governed": (VIRTUAL, STORED), "ungoverned": (VIRTUAL_OPEN, STORED_OPEN)}
 NOT_SUPPORTED = "Neo.ClientError.Statement.NotSupported"
 HIDDEN = {"principals": ["user:nobody"]}
 READERS = {"unrestricted": None, "restricted": {"principals": ["user:a"]}, "nothing": HIDDEN}
@@ -39,7 +44,7 @@ READERS = {"unrestricted": None, "restricted": {"principals": ["user:a"]}, "noth
 NODES = [
     {"label": "Customer", "table": "customers", "key": ["customer_id"], "acl": True,
      "properties": {"name": "name", "city": "city", "age": "age", "active": "active",
-                    "score": "score", "joined": "joined"}},
+                    "score": "score", "joined": "joined", "seen": "seen"}},
     {"label": "Product", "table": "products", "key": ["sku"], "acl": True,
      "properties": {"title": "title", "price": "price", "category": "category"}},
     {"label": "Store", "table": "stores", "key": ["region", "code"], "acl": True,
@@ -55,7 +60,7 @@ EDGES = [
 ]
 DDL = """
 CREATE TABLE customers(customer_id BIGINT, name VARCHAR, city VARCHAR, age INTEGER, active BOOLEAN,
-  score DOUBLE, joined DATE, acl_allow VARCHAR[], acl_deny VARCHAR[]);
+  score DOUBLE, joined DATE, seen TIMESTAMPTZ, acl_allow VARCHAR[], acl_deny VARCHAR[]);
 CREATE TABLE products(sku VARCHAR, title VARCHAR, price DOUBLE, category VARCHAR, acl_allow VARCHAR[], acl_deny VARCHAR[]);
 CREATE TABLE stores(region VARCHAR, code INTEGER, name VARCHAR, acl_allow VARCHAR[], acl_deny VARCHAR[]);
 CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, qty INTEGER, note VARCHAR);
@@ -66,11 +71,14 @@ CREATE TABLE visits(customer_id BIGINT, region VARCHAR, code INTEGER, visit_no I
 # ---------------------------------------------------------------- normaliser
 
 def node_key(node):
-    return ("node", tuple(sorted(node.labels)), node.get("entity_id"))
+    """Labels and every property (differential.py compares labels and entity_id only)."""
+    return ("node", tuple(sorted(node.labels)), node.get("entity_id"),
+            tuple(sorted((k, norm(v)) for k, v in node.items())))
 
 
 def norm(value, drop_rel_props=()):
-    """differential.py's normaliser; `drop_rel_props` removes oracle-only relationship properties (R4)."""
+    """differential.py's normaliser, except that nodes carry their properties; `drop_rel_props`
+    removes oracle-only relationship properties (R4)."""
     def go(v):
         return norm(v, drop_rel_props)
     if isinstance(value, Node):
@@ -116,6 +124,9 @@ def dataset(seed=11):
             "customer_id": i, "name": names[i % len(names)], "city": cities[i % len(cities)],
             "age": None if i % 9 == 0 else 18 + (i * 7) % 50, "active": None if i % 11 == 0 else i % 3 != 0,
             "score": round(rng.random() * 100, 3), "joined": f"2024-{1 + i % 12:02d}-{1 + i % 28:02d}",
+            # The text the virtual graph returns: UTC with `Z`, no trailing fraction zeros.
+            "seen": None if i % 5 == 0 else f"2024-{1 + i % 12:02d}-{1 + i % 27:02d}T{i % 24:02d}:{i % 60:02d}:07"
+                                            f"{'.25' if i % 3 == 0 else ''}Z",
             "acl_allow": allow, "acl_deny": deny})
     products = []
     for i in range(12):
@@ -157,10 +168,12 @@ def write_source(path, data):
     con.close()
 
 
-def mapping_json(path):
+def mapping_json(path, governed=True):
+    """The governed mapping reads the ACL columns; the ungoverned one declares none."""
     nodes = [{"label": n["label"], "table": n["table"], "key": n["key"], "properties": n["properties"],
-              **({"acl": {"allow": "acl_allow", "deny": "acl_deny"}} if n["acl"] else {})} for n in NODES]
-    return {"version": "1", "source": {"kind": "duckdb", "path": str(path)}, "governed": True,
+              **({"acl": {"allow": "acl_allow", "deny": "acl_deny"}} if n["acl"] and governed else {})}
+             for n in NODES]
+    return {"version": "1", "source": {"kind": "duckdb", "path": str(path)}, "governed": governed,
             "nodes": nodes, "edges": EDGES}
 
 
@@ -180,8 +193,9 @@ def oracle_ontology():
                       for e in EDGES]}
 
 
-def oracle_statements(data):
-    """(cypher, rows) statements loading the oracle graph; the last stamps ACLs (Ruling R10: NULL allow => none)."""
+def oracle_statements(data, governed=True):
+    """(cypher, rows) statements loading the oracle graph; on a governed oracle the last stamps ACLs
+    (Ruling R10: NULL allow => none)."""
     statements, ids, acls = [], {}, []
     for n in NODES:
         rows, known = [], set()
@@ -210,14 +224,15 @@ def oracle_statements(data):
         statements.append((f"UNWIND $rows AS r MATCH (a:{e['source']['label']} {{entity_id: r.s}}), "
                            f"(b:{e['target']['label']} {{entity_id: r.t}}) "
                            f"MERGE (a)-[e:{e['type']} {{edge_key: r.edge_key}}]->(b) SET {sets}", rows))
-    statements.append(("CALL db.setNodeAcls($rows) YIELD updated RETURN updated", acls))
+    if governed:
+        statements.append(("CALL db.setNodeAcls($rows) YIELD updated RETURN updated", acls))
     return statements
 
 
-def load_oracle(session, data):
+def load_oracle(session, data, governed=True):
     """Load the oracle; returns (ACL entries sent, `updated` reported by db.setNodeAcls)."""
     sent = updated = 0
-    for query, rows in oracle_statements(data):
+    for query, rows in oracle_statements(data, governed):
         for start in range(0, len(rows), 200):
             result = session.run(query, rows=rows[start:start + 200])
             if "setNodeAcls" in query:
@@ -299,7 +314,79 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer) WHERE c.score > $v RETURN count(*) AS n", {"v": 50}),
     (False, "MATCH (c:Customer) WHERE c.active = $v RETURN count(*) AS n", {"v": "true"}),
     (False, "MATCH (c:Customer) WHERE c.age IN $v RETURN count(*) AS n", {"v": [30, "x", None]}),
+    # Unmatched OPTIONAL MATCH variables are null in every function and label test.
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '20' OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product {category: 'toy'}) "
+            "RETURN c.entity_id, labels(p) AS l, type(b) AS t, p:Product AS isp, p.entity_id AS pid", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'}) OPTIONAL MATCH (c)-[v:VISITED]->(s:Store {name: 'nope'}) "
+            "RETURN labels(s) AS l, type(v) AS t, s.entity_id AS sid, s:Store AS iss", {}),
+    # Dates and UTC timestamps are ISO-8601 strings everywhere.
+    (False, "MATCH (c:Customer) WHERE c.joined STARTS WITH '2024-0' RETURN c.entity_id, toLower(c.joined) AS j", {}),
+    (False, "MATCH (c:Customer) WHERE c.seen >= '2024-06' RETURN c.entity_id, c.seen", {}),
+    (False, "MATCH (c:Customer) RETURN max(c.seen) AS last, min(c.seen) AS first, count(c.seen) AS n", {}),
+    (False, "MATCH (c:Customer) WHERE c.seen ENDS WITH '.25Z' RETURN c.entity_id, size(c.seen) AS len", {}),
+    # Names that differ only by case.
+    (False, "MATCH (c:Customer {entity_id: '1'}), (C:Customer {entity_id: '2'}) WITH c, C RETURN c.name, C.name", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '5' WITH c.name AS n, c.city AS N RETURN n, N", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'}) OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product), (c)-[B:BOUGHT]->(P:Product) "
+            "WHERE b.qty < B.qty RETURN p.entity_id, P.entity_id, b.qty, B.qty", {}),
+    # Rewritten from the differential.py queries the first pass left out.
+    (False, "MATCH (c:Customer) WHERE c:Customer AND NOT c:Product RETURN count(c) AS c", {}),
+    (False, "MATCH (c:Customer {entity_id: '7'}) WITH c RETURN c AS a, null AS r, null AS b", {}),
+    (False, "MATCH (c:Customer)-[r:BOUGHT]->(p) WHERE c.entity_id < '3' RETURN r, c.entity_id AS src, p.entity_id AS dst", {}),
+    (False, "MATCH (:Customer)-[:BOUGHT]->(:Product) RETURN 1 AS ok LIMIT 1", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '4' RETURN *", {}),
+    (False, "MATCH (s:Store) RETURN s", {}),
+    (False, "MATCH (p:Product) RETURN p", {}),
 ]
+
+# differential.py queries with no counterpart above, and why. A construct outside V1 is still
+# checked through OUT_OF_SCOPE (one query per construct, not one per dropped query).
+DROPPED = [
+    ("MATCH (n) RETURN count(n) AS n", "unlabeled node pattern (out of scope)"),
+    ("MATCH (n) RETURN labels(n) AS l, count(*) AS c", "unlabeled node pattern (out of scope)"),
+    ("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c", "untyped relationship (out of scope)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})-[:KNOWS*1..2]->(x) RETURN DISTINCT x.entity_id", "variable-length relationship (out of scope)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})-[r:KNOWS*2]->(x) RETURN x.entity_id, size(r) AS hops", "variable-length relationship (out of scope)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})-[:KNOWS]-(x) RETURN x.entity_id", "undirected relationship (out of scope)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})-[r]->(x) RETURN type(r) AS t, labels(x) AS l, count(*) AS c", "untyped relationship (out of scope)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})--(x) RETURN count(x) AS c", "undirected, untyped relationship (out of scope)"),
+    ("UNWIND $ids AS id MATCH (p:Person {entity_id: id}) RETURN id, p.name", "UNWIND (out of scope)"),
+    ("UNWIND [1, 2, 3] AS x UNWIND [x, x * 10] AS y RETURN x, y", "UNWIND (out of scope)"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0010' RETURN p.entity_id, [t IN p.tags WHERE t STARTS WITH 't' | toUpper(t)] AS tags", "list comprehension (out of scope); no list property in this fixture"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN p {.name, .age, kind: 'person'} AS m", "map projection (out of scope)"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN size(keys(p)) AS k, 'name' IN keys(p) AS has_name, properties(p).name AS n", "keys() and properties() are outside the V1 function list"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN head(p.tags) AS h, last(p.tags) AS l, size(p.tags) AS s, p.tags[0] AS first, p.tags[1..] AS rest", "head()/last() outside the function list, index and slice out of scope; no list property in this fixture"),
+    ("MATCH (p:Person) WHERE any(t IN p.tags WHERE t = 'gold') RETURN count(p) AS c", "quantifier (out of scope)"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0050' AND all(t IN p.tags WHERE size(t) > 3) RETURN count(p) AS c", "quantifier (out of scope)"),
+    ("RETURN reduce(s = 0, x IN range(1, 10) | s + x) AS total, range(0, 10, 3) AS r", "reduce and RETURN without MATCH (out of scope)"),
+    ("MATCH (p:Person) WHERE (p)-[:OWNS]->(:Car {brand: 'Fiat'}) RETURN count(p) AS c", "pattern predicate (out of scope)"),
+    ("MATCH (p:Person) WHERE NOT (p)-[:WORKS_AT]->() RETURN count(p) AS c", "pattern predicate (out of scope)"),
+    ("MATCH (p:Person) WHERE exists((p)<-[:KNOWS]-()) RETURN count(p) AS c", "exists() (out of scope)"),
+    ("MATCH path = (p:Person {entity_id: 'p0005'})-[:KNOWS]->(f) RETURN path", "path variable (out of scope)"),
+    ("MATCH path = (p:Person {entity_id: 'p0005'})-[:KNOWS*2]->(f) RETURN length(path) AS l, [n IN nodes(path) | n.entity_id] AS ids", "path variable, variable length, list comprehension (out of scope)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})-[:OWNS]->(c) RETURN collect(c) AS cars", "collect of nodes (known V1 limit)"),
+    ("MATCH (p:Person {entity_id: 'p0005'}) MATCH (p)-[r:KNOWS]->() RETURN startNode(r) = p AS starts, endNode(r) <> p AS other", "startNode()/endNode() outside the function list; nodes are not values"),
+    ("RETURN toInteger(3.9) AS a, toFloat('2.5') AS b, abs(-4) AS c, ceil(1.2) AS d, floor(-1.2) AS e, sqrt(16) AS f, sign(-3) AS g, coalesce(null, null) AS h", "ceil/floor/sqrt/sign outside the function list, RETURN without MATCH; toInteger differences are a known limit"),
+    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e MATCH (e)-[r]-(neighbor) RETURN e, r, neighbor", "undirected, untyped relationship (out of scope)"),
+    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r:KNOWS|WORKS_AT]-(neighbor) WHERE NOT neighbor:City RETURN e AS a, r AS r, neighbor AS b", "undirected, multi-type relationship (out of scope)"),
+    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "undirected, untyped relationships (out of scope)"),
+    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e MATCH (e)-[r]-(n) WHERE NOT n:City RETURN type(r) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, rel, label", "undirected, untyped relationship and index (out of scope)"),
+    ("MATCH (e:Person {entity_id: 'p0007'})-[]-(m)-[r2]-(n) WHERE NOT m:City AND NOT n:City AND n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label", "undirected, untyped relationships and index (out of scope)"),
+    ("MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN $types) AND n.missing IS NULL RETURN count(n) AS c", "unlabeled node pattern and quantifier (out of scope)"),
+    ("MATCH (n) WHERE NOT 'Person' IN labels(n) RETURN count(n) AS c", "unlabeled node pattern; IN over a non-literal list (out of scope)"),
+    ("MATCH (n:Company)-[r]->(m) RETURN count(r) AS c", "untyped relationship (out of scope)"),
+    ("MATCH (a:Person)-[r:KNOWS]->(b) WHERE a.entity_id = 'p0001' RETURN labels(a) AS la, labels(b) AS lb, keys(r) AS k", "keys() is outside the function list"),
+    ("MATCH path = (p:Person {entity_id: 'p0009'})-[*1..2]->(x) RETURN labels(x)[0] AS label, length(path) AS hops, count(*) AS c", "path variable, variable length, untyped (out of scope)"),
+    ("UNWIND range(1, 600, 37) AS i MATCH (p:Person {entity_id: 'p' + substring(toString(10000 + i), 1)}) RETURN p.entity_id AS id ORDER BY id", "UNWIND (out of scope)"),
+    ("MATCH (p:Person) WHERE p.age > 30 AND p.score >= 50 RETURN count(p) AS c, percentileDisc(p.age, 0.5) AS median, stdev(p.score) > 0 AS spread", "percentileDisc and stdev are outside the aggregate list"),
+    ("MATCH (n:Person:Car) RETURN count(n) AS c", "multi-label node pattern (out of scope)"),
+    ("MATCH (n:Person) WHERE n.entity_id = 'p0001' RETURN {a: n.name, b: [n.age]} AS m", "map and list literals (out of scope)"),
+    ("MATCH (p:Person) WHERE p.entity_id IN ['p0001', 'p0002'] SET p.touched = true RETURN count(p) AS c", "write (virtual graphs are read-only)"),
+]
+# Rewritten without part of them: round() (outside the function list) in the two avg queries;
+# replace/substring/split and toInteger('12') in the string-function query; the [0..0] slice in
+# the count(DISTINCT) query; 2 ^ 10, -3 % 2, 'x' + 1 and [1] + [2, 3] in the literal arithmetic
+# query (pow returns a float, mixed-type arithmetic and list literals are refused).
 
 OUT_OF_SCOPE = [
     "MATCH (n) RETURN count(n) AS n",
@@ -350,21 +437,25 @@ def start(binary, root, data):
     source = root / "shop.duckdb"
     write_source(source, data)
     tokens = {"admin": secrets.token_hex(32), "delegate": secrets.token_hex(32)}
+    graphs = [g for pair in PAIRS.values() for g in pair]
     policy = {"principals": [
-        {"id": "admin", "token_sha256": sha(tokens["admin"]), "graphs": {VIRTUAL: "write", STORED: "write"},
+        {"id": "admin", "token_sha256": sha(tokens["admin"]), "graphs": {g: "write" for g in graphs},
          "instance_admin": True},
-        {"id": "delegate", "token_sha256": sha(tokens["delegate"]), "graphs": {VIRTUAL: "read", STORED: "read"},
+        {"id": "delegate", "token_sha256": sha(tokens["delegate"]), "graphs": {g: "read" for g in graphs},
          "instance_admin": False, "visibility_delegate": True}]}
     (root / "policy.json").write_text(json.dumps(policy))
     (root / "mapping.json").write_text(json.dumps(mapping_json(source)))
+    (root / "mapping_open.json").write_text(json.dumps(mapping_json(source, governed=False)))
     (root / "ontology.json").write_text(json.dumps(oracle_ontology()))
     port = free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRAINWIRE_")}
     env.update(BRAINWIRE_SERVER_DATA_DIR=str(root / "data"), BRAINWIRE_SERVER_DEFAULT_DATABASE=STORED,
                BRAINWIRE_SERVER_LISTEN=f"127.0.0.1:{port}", BRAINWIRE_SERVER_AUTH_FILE=str(root / "policy.json"),
                BRAINWIRE_MEMORY_CACHE="128MiB", BRAINWIRE_MEMORY_MEMTABLES="32MiB", BRAINWIRE_MEMORY_QUERY="256MiB")
-    run_cli(binary, env, "db", "create", STORED, "--ontology", str(root / "ontology.json"))
+    for stored in (STORED, STORED_OPEN):
+        run_cli(binary, env, "db", "create", stored, "--ontology", str(root / "ontology.json"))
     run_cli(binary, env, "vgraph", "create", VIRTUAL, "--mapping", str(root / "mapping.json"))
+    run_cli(binary, env, "vgraph", "create", VIRTUAL_OPEN, "--mapping", str(root / "mapping_open.json"))
     log = (root / "server.log").open("w")
     process = subprocess.Popen([str(binary), "serve"], env=env, stdout=log, stderr=log)
     for _ in range(800):
@@ -414,11 +505,12 @@ def judge(entry, actual, expected):
     return None if same(ordered, actual, expected) else "results differ or one side errored"
 
 
-def compare(drivers):
+def compare(drivers, virtual_graph=VIRTUAL, stored_graph=STORED):
     failures, counts, errors, empty, canary = [], {}, 0, {}, {}
     for reader, claims in READERS.items():
         principal = "admin" if claims is None else "delegate"
-        with drivers[principal].session(database=VIRTUAL) as virtual, drivers[principal].session(database=STORED) as stored:
+        with drivers[principal].session(database=virtual_graph) as virtual, \
+                drivers[principal].session(database=stored_graph) as stored:
             for entry in IN_SCOPE:
                 _, query, params, *_ = entry
                 actual = execute(virtual, query, params, claims, ())
@@ -462,6 +554,19 @@ def canary_failures(canary, empty, acl, customers):
     return problems
 
 
+def open_canary_failures(canary, empty, customers):
+    """The ungoverned pair: the unrestricted reader sees every customer, restricted readers none."""
+    problems = []
+    if canary.get("unrestricted") != customers:
+        problems.append(f"ungoverned: unrestricted reader counts {canary.get('unrestricted')} customers, expected {customers}")
+    for reader in ("restricted", "nothing"):
+        if canary.get(reader) != 0:
+            problems.append(f"ungoverned: the {reader} reader must see 0 customers, saw {canary.get(reader)}")
+    if empty.get("unrestricted", 0) > MAX_EMPTY_UNRESTRICTED:
+        problems.append(f"ungoverned: {empty['unrestricted']} unrestricted in-scope queries returned no rows")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True)
@@ -475,17 +580,24 @@ def main():
             try:
                 with drivers["admin"].session(database=STORED) as session:
                     acl = load_oracle(session, data)
-                failures, counts, errors, empty, canary = compare(drivers)
-                problems = canary_failures(canary, empty, acl, len(data["customers"]))
+                with drivers["admin"].session(database=STORED_OPEN) as session:
+                    load_oracle(session, data, governed=False)
+                report, failures, problems = {"acl_sent_updated": acl}, [], []
+                for pair, (virtual, stored) in PAIRS.items():
+                    pair_failures, counts, errors, empty, canary = compare(drivers, virtual, stored)
+                    failures += [dict(f, graphs=pair) for f in pair_failures]
+                    customers = len(data["customers"])
+                    problems += (canary_failures(canary, empty, acl, customers) if pair == "governed"
+                                 else open_canary_failures(canary, empty, customers))
+                    report[pair] = {"queries_per_reader": counts, "error_pairs": errors, "empty_results": empty,
+                                    "canary_customers": canary}
             finally:
                 for driver in drivers.values():
                     driver.close()
         finally:
             process.terminate()
             process.wait(timeout=30)
-    print(json.dumps({"queries_per_reader": counts, "error_pairs": errors, "empty_results": empty,
-                      "canary_customers": canary, "acl_sent_updated": acl, "canary_problems": problems,
-                      "failures": failures}, indent=1, ensure_ascii=False))
+    print(json.dumps(dict(report, canary_problems=problems, failures=failures), indent=1, ensure_ascii=False))
     sys.exit(1 if failures or problems else 0)
 
 

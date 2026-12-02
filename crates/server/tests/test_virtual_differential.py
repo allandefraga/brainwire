@@ -21,13 +21,17 @@ def rel(kind, **props):
 
 
 class Normaliser(unittest.TestCase):
-    def test_normaliser_matches_differential_py(self):
+    def test_normaliser_matches_differential_py_except_node_properties(self):
         a, b = node("Customer", "1", name="Ana"), node("Product", "p")
         r = rel("BOUGHT", qty=2, price=1.23456789)
-        values = [a, r, 1.1234567891, True, 3, "x", None, [a, 2.5, [1]], {"k": r, "f": 0.1 + 0.2}]
+        values = [r, 1.1234567891, True, 3, "x", None, [2.5, [1]], {"k": r, "f": 0.1 + 0.2}]
         for value in values:
             self.assertEqual(vd.norm(value), differential.norm(value), value)
-        self.assertEqual(vd.norm(b), ("node", ("Product",), "p"))
+        self.assertEqual(vd.norm(b), ("node", ("Product",), "p", (("entity_id", "p"),)))
+        self.assertEqual(vd.norm(a)[:3], differential.norm(a))
+        # A property that differs is a difference.
+        self.assertNotEqual(vd.norm(a), vd.norm(node("Customer", "1", name="Bo")))
+        self.assertNotEqual(vd.norm(a), vd.norm(node("Customer", "1", name="Ana", city="Rio")))
 
     def test_oracle_drops_edge_key_only_when_asked(self):
         r = rel("BOUGHT", edge_key="9", qty=2)
@@ -68,6 +72,19 @@ class Loader(unittest.TestCase):
             expected = row["acl_allow"] is not None
             self.assertEqual(("Customer", str(row["customer_id"])) in stamped, expected, row)
 
+    def test_ungoverned_oracle_and_mapping_carry_no_acl(self):
+        self.assertFalse([q for q, _ in vd.oracle_statements(self.data, governed=False) if "setNodeAcls" in q])
+        mapping = vd.mapping_json("/x.duckdb", governed=False)
+        self.assertFalse(mapping["governed"])
+        self.assertTrue(all("acl" not in n for n in mapping["nodes"]))
+        self.assertTrue(all("acl" in n for n in vd.mapping_json("/x.duckdb")["nodes"]))
+
+    def test_dropped_queries_come_from_differential_py(self):
+        known = {q for _, q, _ in differential.QUERIES}
+        for query, reason in vd.DROPPED:
+            self.assertIn(query, known)
+            self.assertTrue(reason)
+
     def test_entity_id_is_canonical(self):
         self.assertEqual(vd.entity_id([7]), "7")
         self.assertEqual(vd.entity_id(["a:b\"é"]), "a:b\"é")
@@ -104,6 +121,15 @@ class Judging(unittest.TestCase):
                       dict(canary={"unrestricted": 40, "restricted": 15, "nothing": 15}),
                       dict(acl=(40, 0)), dict(acl=(0, 0)), dict(empty={"unrestricted": 30})):
             self.assertTrue(vd.canary_failures(**dict(good, **patch)), patch)
+
+    def test_ungoverned_canaries_require_restricted_readers_to_see_nothing(self):
+        good = dict(canary={"unrestricted": 40, "restricted": 0, "nothing": 0}, empty={"unrestricted": 1}, customers=40)
+        self.assertEqual(vd.open_canary_failures(**good), [])
+        for patch in (dict(canary={"unrestricted": 40, "restricted": 40, "nothing": 0}),
+                      dict(canary={"unrestricted": 40, "restricted": 0, "nothing": 3}),
+                      dict(canary={"unrestricted": 0, "restricted": 0, "nothing": 0}),
+                      dict(empty={"unrestricted": 30})):
+            self.assertTrue(vd.open_canary_failures(**dict(good, **patch)), patch)
 
 
 if __name__ == "__main__":
