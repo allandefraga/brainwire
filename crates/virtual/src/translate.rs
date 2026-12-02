@@ -242,13 +242,26 @@ fn vcol(alias: &str, carried: Option<&Carried>, c: &str) -> SqlExpr {
     }
 }
 
-/// The SQL text of `mapping::entity_id` over the key columns.
+/// `NULL` when `first` (a key column) is NULL, i.e. the variable is an unmatched `OPTIONAL
+/// MATCH` one, else `e`. Key columns of a matched node or relationship are never NULL.
+fn null_if_absent(first: SqlExpr, e: SqlExpr) -> SqlExpr {
+    SqlExpr::Case {
+        operand: None,
+        whens: vec![(SqlExpr::IsNull(bx(first), false), SqlExpr::Null)],
+        else_: Some(bx(e)),
+    }
+}
+
+/// The SQL text of `mapping::entity_id` over the key columns; NULL for an absent variable.
 fn entity_id_sql(cols: Vec<SqlExpr>) -> SqlExpr {
-    let one = match <[SqlExpr; 1]>::try_from(cols) {
-        Ok([c]) => c,
-        Err(cols) => call("json_array", cols),
-    };
-    SqlExpr::Cast(bx(one), "VARCHAR".into())
+    match <[SqlExpr; 1]>::try_from(cols) {
+        Ok([c]) => SqlExpr::Cast(bx(c), "VARCHAR".into()),
+        // `json_array(NULL, NULL)` is the text `[null,null]`, not NULL.
+        Err(cols) => null_if_absent(
+            cols[0].clone(),
+            SqlExpr::Cast(bx(call("json_array", cols)), "VARCHAR".into()),
+        ),
+    }
 }
 
 #[derive(Clone)]
@@ -334,11 +347,16 @@ fn ident(var: &Var) -> Option<SqlExpr> {
     if keys.len() == 1 {
         return keys.into_iter().next();
     }
-    Some(SqlExpr::Case {
-        operand: None,
-        whens: vec![(SqlExpr::IsNull(bx(keys[0].clone()), false), SqlExpr::Null)],
-        else_: Some(bx(entity_id_sql(keys))),
-    })
+    Some(entity_id_sql(keys))
+}
+
+/// The first key column of a node or relationship variable: NULL exactly when it is absent.
+fn first_key(var: &Var) -> Option<SqlExpr> {
+    match var {
+        Var::Node { v, alias, carried } => Some(vcol(alias, carried.as_ref(), &v.key[0])),
+        Var::Rel { e, alias, carried } => Some(vcol(alias, carried.as_ref(), &e.key[0])),
+        Var::Scalar { .. } => None,
+    }
 }
 
 /// A projected field; in a `WITH`, a node or relationship carries its column map and a scalar
@@ -1126,7 +1144,7 @@ impl<'a> Cx<'a> {
         };
         if name == "entity_id" {
             let keys = key.iter().map(|k| vcol(alias, carried, k)).collect();
-            return Tx::sql(entity_id_sql(keys), Ty::Known(ScalarKind::String), false);
+            return Tx::sql(entity_id_sql(keys), Ty::Known(ScalarKind::String), true);
         }
         match props_of(props, key).into_iter().find(|(n, _)| n == name) {
             Some((_, c)) => Tx::sql(vcol(alias, carried, &c), self.column_ty(table, &c), true),
@@ -1267,18 +1285,20 @@ impl<'a> Cx<'a> {
                 let Some(Expr::Var(v)) = args.first() else {
                     return semantic(format!("{name}() takes a variable"));
                 };
-                match (name, self.var(v)?) {
+                let var = self.var(v)?;
+                match (name, var.clone()) {
+                    // Constant for a present variable, NULL for an unmatched OPTIONAL one.
                     ("labels", Var::Node { v, .. }) => {
                         let b = self.bind(Value::Str(v.label.clone()));
-                        Ok(Tx::sql(
-                            SqlExpr::Cast(bx(call("list_value", vec![b])), "VARCHAR[]".into()),
-                            k(StringList),
-                            false,
-                        ))
+                        let list =
+                            SqlExpr::Cast(bx(call("list_value", vec![b])), "VARCHAR[]".into());
+                        let first = first_key(&var).expect("a node has a key");
+                        Ok(Tx::sql(null_if_absent(first, list), k(StringList), true))
                     }
                     ("type", Var::Rel { e, .. }) => {
                         let b = self.bind(Value::Str(e.rel_type.clone()));
-                        Ok(Tx::sql(b, k(Str), false))
+                        let first = first_key(&var).expect("a relationship has a key");
+                        Ok(Tx::sql(null_if_absent(first, b), k(Str), true))
                     }
                     ("elementid", Var::Node { v, alias, carried }) => {
                         let keys = v
@@ -1311,7 +1331,7 @@ impl<'a> Cx<'a> {
         Tx::sql(
             bin(BinOp::Concat, prefix, id),
             Ty::Known(ScalarKind::String),
-            false,
+            true,
         )
     }
 
@@ -1560,18 +1580,16 @@ impl<'a> Cx<'a> {
                 let Expr::Var(v) = &**a else {
                     return unsup("label test on a value");
                 };
-                let Var::Node { v, .. } = self.var(v)? else {
+                let var = self.var(v)?;
+                let Var::Node { v, .. } = &var else {
                     return semantic("label test on a relationship".into());
                 };
                 if labels.len() > 1 {
                     return unsup("multiple labels");
                 }
                 let holds = labels.first().is_some_and(|l| *l == v.label);
-                Ok(Tx::sql(
-                    SqlExpr::Bool(holds),
-                    Ty::Known(ScalarKind::Boolean),
-                    false,
-                ))
+                let first = first_key(&var).expect("a node has a key");
+                Ok(Tx::boolean(null_if_absent(first, SqlExpr::Bool(holds))))
             }
             Expr::Index(..) | Expr::Slice(..) => unsup("index or slice"),
             Expr::Case {

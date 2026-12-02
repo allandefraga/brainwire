@@ -506,6 +506,58 @@ fn optional_match_returns_null_for_missing() {
 }
 
 #[test]
+fn unmatched_optional_variables_are_null_everywhere() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let null = || Out::Value(Value::Null);
+    // Customers 3 and 4 bought nothing; there is no region XX (a composite key).
+    let r = rows(
+        &g,
+        "MATCH (c:Customer) WHERE c.customer_id IN [3, 4] \
+         OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product) \
+         OPTIONAL MATCH (x:Region {country: 'XX'}) \
+         RETURN c.customer_id AS id, labels(p), type(b), p:Product, elementId(b), \
+                labels(x), x:Region, elementId(x), x.entity_id ORDER BY id",
+    );
+    let unmatched = |id| {
+        let mut row = vec![int(id)];
+        row.resize(9, null());
+        row
+    };
+    assert_eq!(r, vec![unmatched(3), unmatched(4)]);
+    // They group like any other value.
+    let r = rows(
+        &g,
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product) \
+         RETURN type(b) AS t, p:Product AS isp, count(*) AS n ORDER BY t",
+    );
+    assert_eq!(
+        r,
+        vec![
+            vec![st("BOUGHT"), Out::Value(Value::Bool(true)), int(4)],
+            vec![null(), null(), int(3)]
+        ]
+    );
+    // Matched variables keep their values.
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 2}) OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product) \
+         OPTIONAL MATCH (x:Region {country: 'PT'}) \
+         RETURN labels(p), type(b), p:Product, elementId(x), x.entity_id",
+    );
+    assert_eq!(
+        r,
+        vec![vec![
+            Out::Value(Value::List(vec![Value::Str("Product".into())])),
+            st("BOUGHT"),
+            Out::Value(Value::Bool(true)),
+            st("v:Region:[\"PT\",2]"),
+            st("[\"PT\",2]"),
+        ]]
+    );
+}
+
+#[test]
 fn with_carried_node_rematches() {
     let d = tempfile::tempdir().unwrap();
     let g = governed(d.path());
