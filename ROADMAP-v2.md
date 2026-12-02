@@ -71,7 +71,7 @@ specific scope, not the complete production target. No item below is marked done
 | 15 | Parallel governed algorithms — **Partial** | ACL-safe PageRank, centralities, components, Louvain/Leiden, similarity, weighted paths and sampled k-hop; write or stream results. | [Analytics tests](crates/cypher/tests/analytics.rs) cover the existing sparse projection/algorithm subset. Parallel suite, community detection and streamed/write-back contract remain unqualified. Target not measured. |
 | 16 | Agent introspection — **Partial** | Compact actual schema plus cardinalities/examples/indexes; preflight validation with corrective errors and caller cost caps. | [Schema procedure tests](crates/cypher/tests/schema.rs) cover bounded catalog metadata inspection. Actual-data samples/cardinalities and full preflight/cost contract remain open. No target measurement. |
 
-## 4. Lakehouse ingestion
+## 4. Lakehouse ingestion and virtual graphs
 
 | # | Item / status | Acceptance target | Current evidence and measurement |
 |---|---|---|---|
@@ -80,6 +80,7 @@ specific scope, not the complete production target. No item below is marked done
 | 19 | Atomic bulk delete — **Partial** | Key/predicate batch deletion with attached edges and the stable transaction/error contract. | [Deletion tests](crates/cypher/tests/delete_edges.rs) and [source ingestion](docs/source-ingestion.md) cover existing delete paths. A general dedicated bulk deletion API and load qualification remain open. |
 | 20 | Atomic source cursor with fencing — **Partial** | Store source cursor and changed data in one transaction; reject stale writers using durable fencing tokens. | [Incremental bridge](docs/ducklake-incremental.md) records progress with graph data; [parallel ingestion](docs/parallel-ingestion.md) uses cooperative leases. Cooperative leases do not provide fencing. No complete fenced-source qualification. |
 | 21 | Output CDC — **Open** | Ordered resumable node/edge/property/ACL change stream for Kafka/file/HTTP. | [Commit positions](docs/commit-state.md) identify local durable positions; they are not a CDC feed. Target not measured. |
+| 45 | Virtual graphs over lakehouse and warehouse tables — **Open** | Read-only Cypher over a named graph mapped (SQL/PGQ `CREATE PROPERTY GRAPH` subset) onto DuckDB, DuckLake, Delta, Redshift and Iceberg/Parquet without copying rows: a snapshot-pinned local topology index for traversal, predicate bitmaps and batched late property fetch, pushdown SQL for relational subplans, stored-graph ACL semantics, and results identical to the same mapping loaded into a stored graph. | [Design](docs/design/2026-12-02-virtual-graphs.md). The [DuckLake sync](docs/parallel-ingestion.md) copies rows and is the planned correctness oracle; it is not a virtual graph. No implementation; targets not measured. |
 
 ## 5. Time and versions
 
@@ -128,6 +129,7 @@ specific scope, not the complete production target. No item below is marked done
 | 42 | Arrow query output — **Open** | Flight/ADBC analytics plus Python to_arrow/to_pandas/to_polars output. | Existing Arrow input adapters do not establish Arrow query output or Flight/ADBC. Target not measured. |
 | 43 | Official cross-language clients — **Partial** | Python/TypeScript/Go/Java use one typed error contract, including memory sizing and unknown commits. | [Python helper](docs/python-client.md) uses the Neo4j driver; it is not an independent four-language client family. No complete SDK contract qualification. |
 | 44 | Embedded and WASM — **Partial** | Supported embedded library and WASM build for local applications/tests. | [Local Cypher](docs/local-cypher.md) and Rust store APIs run embedded with RocksDB. No supported browser/WASM storage build or portability qualification. |
+| 46 | Application adapter compatibility — **Open** | `EXISTS { }` and `CALL { }` subqueries, function discovery (`SHOW FUNCTIONS`), multi-label nodes, temporal types and read grants scoped to source tables, each returning a stable unsupported error until implemented. | [Adapter compatibility](docs/graph-adapter-compatibility.md) and [local Cypher](docs/local-cypher.md) list the current gaps. Target not measured. |
 
 ## Delivery and measurement policy
 
