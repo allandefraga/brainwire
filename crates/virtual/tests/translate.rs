@@ -417,8 +417,11 @@ fn refuses_unknown_function() {
     );
 }
 #[test]
-fn refuses_aggregate_for_now() {
-    assert_eq!(refused("MATCH (a:Customer) RETURN count(a)"), "aggregate");
+fn refuses_unsupported_aggregate_functions() {
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN stdev(a.customer_id)"),
+        "aggregate function"
+    );
 }
 
 #[test]
@@ -446,4 +449,179 @@ fn element_id_is_the_bolt_element_id() {
             Value::Str("v:BOUGHT:".into())
         ]
     );
+}
+
+fn semantic(q: &str) -> String {
+    match run(q, &[]) {
+        Err(TranslateError::Semantic(m)) => m,
+        other => panic!("expected Semantic for {q}, got {:?}", other.map(|t| t.sql)),
+    }
+}
+
+#[test]
+fn with_aggregate_then_filter() {
+    let t = ok(
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WITH c.name AS who, count(p) AS n WHERE n > 1 RETURN who, n",
+        &[],
+    );
+    assert!(t.sql.starts_with("WITH \"s"), "{}", t.sql);
+    assert!(t.sql.contains("GROUP BY"), "{}", t.sql);
+    assert!(t.sql.contains("count("), "{}", t.sql);
+    assert!(t.sql.contains("WHERE (\"w"), "{}", t.sql);
+    assert_eq!(
+        t.columns,
+        vec![
+            OutputColumn::Scalar { name: "who".into() },
+            OutputColumn::Scalar { name: "n".into() }
+        ]
+    );
+}
+
+#[test]
+fn node_grouping_carries_properties() {
+    let t = ok(
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WITH c, count(*) AS n RETURN c, n",
+        &[],
+    );
+    assert!(t.sql.contains("any_value("), "{}", t.sql);
+    assert!(
+        t.sql.contains("GROUP BY \"n0\".\"customer_id\""),
+        "{}",
+        t.sql
+    );
+    assert!(
+        matches!(&t.columns[0], OutputColumn::Node { label, props, .. }
+            if label == "Customer" && props == &["name", "segment", "customer_id"]),
+        "{:?}",
+        t.columns
+    );
+}
+
+#[test]
+fn carried_node_can_be_matched_again() {
+    let t = ok(
+        "MATCH (c:Customer) WITH c MATCH (c)-[b:BOUGHT]->(p:Product) RETURN c.name, p.name",
+        &[],
+    );
+    assert!(
+        t.sql.contains("\"r") && t.sql.contains("= \"w"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn with_star_and_count_distinct_node() {
+    let t = ok(
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WITH * RETURN count(DISTINCT p) AS k, count(*) AS total",
+        &[],
+    );
+    assert!(t.sql.contains("count(DISTINCT"), "{}", t.sql);
+    assert_eq!(t.columns.len(), 2);
+}
+
+#[test]
+fn sum_of_no_rows_is_zero() {
+    let t = ok(
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN sum(b.quantity) AS s, avg(b.quantity) AS a, min(b.quantity), max(b.quantity)",
+        &[],
+    );
+    assert!(t.sql.contains("coalesce(CAST(sum("), "{}", t.sql);
+    assert!(t.sql.contains("avg("), "{}", t.sql);
+    assert!(!t.sql.contains("GROUP BY"), "{}", t.sql);
+}
+
+#[test]
+fn collect_skips_nulls() {
+    let t = ok(
+        "MATCH (c:Customer) RETURN collect(c.name) AS names, collect(DISTINCT c.segment) AS segs",
+        &[],
+    );
+    assert!(
+        t.sql
+            .contains("list(\"n0\".\"name\") FILTER (WHERE (\"n0\".\"name\" IS NOT NULL))"),
+        "{}",
+        t.sql
+    );
+    assert!(t.sql.contains("list_value()"), "{}", t.sql);
+    assert!(t.sql.contains("list(DISTINCT"), "{}", t.sql);
+}
+
+#[test]
+fn optional_match_keeps_unmatched_rows() {
+    let t = ok(
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product) WHERE b.quantity > 1 RETURN c.name, p.name",
+        &[],
+    );
+    let at = t.sql.find("LEFT JOIN (").expect(&t.sql);
+    let close = t.sql[at..].find(") AS \"o").expect(&t.sql) + at;
+    assert!(t.sql[at..close].contains("\"quantity\" > $"), "{}", t.sql);
+    assert!(t.sql[close..].contains(" ON (\"o"), "{}", t.sql);
+}
+
+#[test]
+fn optional_match_as_first_clause_uses_a_one_row_source() {
+    let t = ok(
+        "OPTIONAL MATCH (c:Customer {customer_id: 1}) RETURN c.name",
+        &[],
+    );
+    assert!(t.sql.contains("\"dual\" AS (SELECT TRUE AS"), "{}", t.sql);
+    assert!(t.sql.contains("LEFT JOIN ("), "{}", t.sql);
+}
+
+#[test]
+fn optional_variable_stays_a_node_column() {
+    let t = ok(
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product) RETURN c, p, b",
+        &[],
+    );
+    assert!(matches!(&t.columns[1], OutputColumn::Node { label, .. } if label == "Product"));
+    assert!(matches!(&t.columns[2], OutputColumn::Rel { .. }));
+}
+
+#[test]
+fn union_requires_same_fields() {
+    let m = semantic("MATCH (c:Customer) RETURN c.name UNION MATCH (p:Product) RETURN p.name");
+    assert!(m.contains("UNION"), "{m}");
+    let t = ok(
+        "MATCH (c:Customer) RETURN c.name AS x UNION MATCH (p:Product) RETURN p.name AS x",
+        &[],
+    );
+    assert!(t.sql.contains(") UNION ("), "{}", t.sql);
+    let t = ok(
+        "MATCH (c:Customer) RETURN c.name AS x UNION ALL MATCH (p:Product) RETURN p.name AS x",
+        &[],
+    );
+    assert!(t.sql.contains(") UNION ALL ("), "{}", t.sql);
+}
+
+#[test]
+fn union_branches_share_binds_and_ctes() {
+    let t = ok(
+        "MATCH (c:Customer {customer_id: 1}) WITH c.name AS x RETURN x UNION MATCH (c:Customer {customer_id: 2}) WITH c.name AS x RETURN x",
+        &[],
+    );
+    assert_eq!(t.binds, vec![Value::Int(1), Value::Int(2)]);
+    assert_eq!(t.sql.matches(" AS (SELECT").count(), 2, "{}", t.sql);
+    assert!(
+        t.sql.contains("\"s1\"") && t.sql.contains("\"s4\""),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn case_both_forms() {
+    let t = ok(
+        "MATCH (c:Customer) RETURN CASE c.segment WHEN 'a' THEN 1 ELSE 0 END AS simple, CASE WHEN c.customer_id > 5 THEN 'big' END AS generic",
+        &[],
+    );
+    assert_eq!(t.sql.matches("CASE WHEN").count(), 2, "{}", t.sql);
+    assert_eq!(t.binds.len(), 5);
+}
+
+#[test]
+fn aggregate_misuse_is_semantic() {
+    assert!(semantic("MATCH (c:Customer) WHERE count(*) > 1 RETURN c.name").contains("aggregate"));
+    assert!(semantic("MATCH (c:Customer) RETURN count(count(*))").contains("aggregate"));
 }

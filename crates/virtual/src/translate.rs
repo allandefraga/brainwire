@@ -1,10 +1,13 @@
-//! Translates a fixed-length, directed Cypher `MATCH ... RETURN` into one DuckDB `SELECT`.
+//! Translates a fixed-length, directed Cypher query into one DuckDB statement.
 //!
 //! Every value (literals, parameters, constants taken from the mapping) is a bind. Identifiers
-//! come only from the validated mapping. Aggregation, `OPTIONAL MATCH`, `WITH` and `UNION` are
-//! the next task's.
+//! come only from the validated mapping. Each `WITH` becomes a CTE; a node or relationship
+//! variable carried through it keeps every column as `"<var>.<column>"`. `OPTIONAL MATCH` is a
+//! `LEFT JOIN` to a sub-select that holds the whole pattern and its own `WHERE`, correlated on
+//! the keys of the variables it reuses. `UNION` branches are translated independently and share
+//! the bind list.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{
@@ -106,7 +109,7 @@ fn semantic<T>(msg: String) -> Res<T> {
     Err(TranslateError::Semantic(msg))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Ty {
     Null,
     Known(ScalarKind),
@@ -219,9 +222,16 @@ fn acl_columns(a: &AclColumns) -> [Option<&String>; 6] {
     ]
 }
 
-/// The SQL text of `mapping::entity_id`.
-fn entity_id_sql(alias: &str, key: &[String]) -> SqlExpr {
-    let cols: Vec<SqlExpr> = key.iter().map(|k| col(alias, k)).collect();
+/// Column `c` of a variable: `alias.c`, or `alias."<var>.c"` once carried through a `WITH`.
+fn vcol(alias: &str, carried: Option<&str>, c: &str) -> SqlExpr {
+    match carried {
+        Some(v) => col(alias, &format!("{v}.{c}")),
+        None => col(alias, c),
+    }
+}
+
+/// The SQL text of `mapping::entity_id` over the key columns.
+fn entity_id_sql(cols: Vec<SqlExpr>) -> SqlExpr {
     let one = match <[SqlExpr; 1]>::try_from(cols) {
         Ok([c]) => c,
         Err(cols) => call("json_array", cols),
@@ -231,8 +241,135 @@ fn entity_id_sql(alias: &str, key: &[String]) -> SqlExpr {
 
 #[derive(Clone)]
 enum Var<'a> {
-    Node { v: &'a VertexTable, alias: String },
-    Rel { e: &'a EdgeTable, alias: String },
+    /// `carried` is the variable's name inside a CTE column name; `None` is a plain table alias.
+    Node {
+        v: &'a VertexTable,
+        alias: String,
+        carried: Option<String>,
+    },
+    Rel {
+        e: &'a EdgeTable,
+        alias: String,
+        carried: Option<String>,
+    },
+    Scalar {
+        alias: String,
+        column: String,
+        ty: Ty,
+        nullable: bool,
+    },
+}
+
+/// `(table column, SQL, is key)` of a node, in output order: key, properties, then the six ACL
+/// columns (a `None` column is a NULL placeholder).
+fn node_entries(
+    v: &VertexTable,
+    alias: &str,
+    carried: Option<&str>,
+) -> Vec<(Option<String>, SqlExpr, bool)> {
+    let mut out: Vec<_> = v
+        .key
+        .iter()
+        .map(|k| (Some(k.clone()), vcol(alias, carried, k), true))
+        .collect();
+    for (_, c) in props_of(&v.properties, &v.key) {
+        out.push((Some(c.clone()), vcol(alias, carried, &c), false));
+    }
+    if let Some(a) = &v.acl {
+        for c in acl_columns(a) {
+            out.push((
+                c.cloned(),
+                c.map_or(SqlExpr::Null, |c| vcol(alias, carried, c)),
+                false,
+            ));
+        }
+    }
+    out
+}
+
+/// Like `node_entries` for a relationship: key, source key, target key, properties.
+fn rel_entries(
+    e: &EdgeTable,
+    alias: &str,
+    carried: Option<&str>,
+) -> Vec<(Option<String>, SqlExpr, bool)> {
+    let mut out: Vec<_> = e
+        .key
+        .iter()
+        .map(|k| (Some(k.clone()), vcol(alias, carried, k), true))
+        .collect();
+    let plain = e.source.columns.iter().chain(&e.target.columns).cloned();
+    let props = props_of(&e.properties, &e.key).into_iter().map(|(_, c)| c);
+    for c in plain.chain(props) {
+        out.push((Some(c.clone()), vcol(alias, carried, &c), false));
+    }
+    out
+}
+
+/// What a node or relationship counts as in `count(x)`: its key, NULL when it is absent.
+fn ident(var: &Var) -> Option<SqlExpr> {
+    let (alias, carried, key) = match var {
+        Var::Node { v, alias, carried } => (alias, carried, &v.key),
+        Var::Rel { e, alias, carried } => (alias, carried, &e.key),
+        Var::Scalar { .. } => return None,
+    };
+    let keys: Vec<SqlExpr> = key
+        .iter()
+        .map(|k| vcol(alias, carried.as_deref(), k))
+        .collect();
+    if keys.len() == 1 {
+        return keys.into_iter().next();
+    }
+    Some(SqlExpr::Case {
+        operand: None,
+        whens: vec![(SqlExpr::IsNull(bx(keys[0].clone()), false), SqlExpr::Null)],
+        else_: Some(bx(entity_id_sql(keys))),
+    })
+}
+
+enum PField<'a> {
+    Node(String, &'a VertexTable),
+    Rel(String, &'a EdgeTable),
+    Scalar(String, Ty, bool),
+}
+
+struct Proj<'a> {
+    select: Select,
+    fields: Vec<PField<'a>>,
+}
+
+/// Appends a node's or relationship's columns to a projection. In a `WITH` each table column is
+/// carried once as `"<field>.<column>"`; a `RETURN` keeps the positional layout. When grouping,
+/// the key is the grouping key and every other column rides along with `any_value`.
+fn push_entries(
+    entries: Vec<(Option<String>, SqlExpr, bool)>,
+    field: &str,
+    with: bool,
+    grouping: bool,
+    items: &mut Vec<SelectItem>,
+    group_by: &mut Vec<SqlExpr>,
+) {
+    let mut seen = BTreeSet::new();
+    for (c, e, is_key) in entries {
+        let name = if with {
+            let Some(c) = &c else { continue };
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            format!("{field}.{c}")
+        } else {
+            format!("c{}", items.len())
+        };
+        let e = if grouping && is_key {
+            group_by.push(e.clone());
+            e
+        } else if grouping && c.is_some() {
+            call("any_value", vec![e])
+        } else {
+            e
+        };
+        items.push(SelectItem::Expr(e, Some(name)));
+    }
 }
 
 struct Cx<'a> {
@@ -247,6 +384,42 @@ struct Cx<'a> {
     wh: Vec<SqlExpr>,
     /// Relationships already matched in the current `MATCH`: `(type, alias, table)`.
     clause_rels: Vec<(&'a str, String, &'a EdgeTable)>,
+    /// One CTE per `WITH` (and the one-row `dual`), shared by every `UNION` branch.
+    ctes: Vec<(String, Select)>,
+    dual: bool,
+    /// While translating an `OPTIONAL MATCH` sub-select: the enclosing scope, and the outer
+    /// variables the pattern reused as `(name, alias of the inner copy)`.
+    outer: Vec<(String, Var<'a>)>,
+    corr: Vec<(String, String)>,
+    agg_allowed: bool,
+    in_agg: bool,
+}
+
+fn output_column(f: &PField) -> OutputColumn {
+    match f {
+        PField::Node(name, v) => OutputColumn::Node {
+            name: name.clone(),
+            label: v.label.clone(),
+            key_width: v.key.len(),
+            props: props_of(&v.properties, &v.key)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+            acl: v.acl.is_some(),
+        },
+        PField::Rel(name, e) => OutputColumn::Rel {
+            name: name.clone(),
+            rel_type: e.rel_type.clone(),
+            key_width: e.key.len(),
+            props: props_of(&e.properties, &e.key)
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect(),
+            source_label: e.source.label.clone(),
+            target_label: e.target.label.clone(),
+        },
+        PField::Scalar(name, ..) => OutputColumn::Scalar { name: name.clone() },
+    }
 }
 
 pub fn translate(
@@ -255,9 +428,6 @@ pub fn translate(
     params: &BTreeMap<String, Value>,
     options: &TranslateOptions,
 ) -> Result<Translation, TranslateError> {
-    if !query.unions.is_empty() {
-        return unsup("UNION");
-    }
     let mut cx = Cx {
         m: mapping,
         params,
@@ -269,33 +439,273 @@ pub fn translate(
         joins: vec![],
         wh: vec![],
         clause_rels: vec![],
+        ctes: vec![],
+        dual: false,
+        outer: vec![],
+        corr: vec![],
+        agg_allowed: false,
+        in_agg: false,
     };
-    let mut ret = None;
-    for (i, clause) in query.clauses.iter().enumerate() {
-        match clause {
-            Clause::Match { optional: true, .. } => return unsup("OPTIONAL MATCH"),
-            Clause::Match {
-                patterns, where_, ..
-            } => cx.match_clause(patterns, where_.as_ref())?,
-            Clause::With(_) => return unsup("WITH"),
-            Clause::Call { .. } => return unsup("CALL"),
-            Clause::Unwind { .. } => return unsup("UNWIND"),
-            Clause::Merge { .. }
-            | Clause::Create(_)
-            | Clause::Set(_)
-            | Clause::Remove(_)
-            | Clause::Delete { .. } => return unsup("write clause"),
-            Clause::Return(p) if i + 1 == query.clauses.len() => ret = Some(p),
-            Clause::Return(_) => return semantic("RETURN must be the last clause".into()),
+    let (body, columns) = cx.branch(&query.clauses)?;
+    let mut unions = vec![];
+    for (all, clauses) in &query.unions {
+        if query.unions.iter().any(|(a, _)| a != all) {
+            return semantic("UNION and UNION ALL cannot be mixed".into());
         }
+        let (select, cols) = cx.branch(clauses)?;
+        let names = |c: &[OutputColumn]| -> Vec<String> {
+            c.iter()
+                .map(|c| match c {
+                    OutputColumn::Scalar { name }
+                    | OutputColumn::Node { name, .. }
+                    | OutputColumn::Rel { name, .. } => name.clone(),
+                })
+                .collect()
+        };
+        if names(&cols) != names(&columns) {
+            return semantic("all sub queries in a UNION must have the same field names".into());
+        }
+        if cols != columns {
+            return unsup("UNION of differently shaped results");
+        }
+        unions.push((*all, select));
     }
-    let Some(p) = ret else {
-        return semantic("query must end with RETURN".into());
-    };
-    cx.finish(p)
+    let sql = render(
+        &SqlQuery {
+            with: std::mem::take(&mut cx.ctes),
+            body,
+            unions,
+        },
+        &cx.binds,
+    );
+    Ok(Translation {
+        sql,
+        binds: cx.binds,
+        columns,
+    })
 }
 
 impl<'a> Cx<'a> {
+    /// Translates one clause chain (a whole query, or one `UNION` part) into a `Select`.
+    fn branch(&mut self, clauses: &[Clause]) -> Res<(Select, Vec<OutputColumn>)> {
+        self.from = None;
+        self.joins.clear();
+        self.wh.clear();
+        self.vars.clear();
+        self.clause_rels.clear();
+        for (i, clause) in clauses.iter().enumerate() {
+            match clause {
+                Clause::Match {
+                    optional: true,
+                    patterns,
+                    where_,
+                } => self.optional_match(patterns, where_.as_ref())?,
+                Clause::Match {
+                    patterns, where_, ..
+                } => self.match_clause(patterns, where_.as_ref())?,
+                Clause::With(p) => self.with_clause(p)?,
+                Clause::Call { .. } => return unsup("CALL"),
+                Clause::Unwind { .. } => return unsup("UNWIND"),
+                Clause::Merge { .. }
+                | Clause::Create(_)
+                | Clause::Set(_)
+                | Clause::Remove(_)
+                | Clause::Delete { .. } => return unsup("write clause"),
+                Clause::Return(p) if i + 1 == clauses.len() => {
+                    let pr = self.projection(p, false)?;
+                    let columns = pr.fields.iter().map(output_column).collect();
+                    return Ok((pr.select, columns));
+                }
+                Clause::Return(_) => return semantic("RETURN must be the last clause".into()),
+            }
+        }
+        semantic("query must end with RETURN".into())
+    }
+
+    /// `WITH` closes the current block as a CTE and opens a new one over it.
+    fn with_clause(&mut self, p: &Projection) -> Res<()> {
+        let Proj { select, fields } = self.projection(p, true)?;
+        let (cte, w) = (self.alias("s"), self.alias("w"));
+        self.ctes.push((cte.clone(), select));
+        self.from = Some(TableRef {
+            name: cte,
+            alias: w.clone(),
+            at_version: None,
+        });
+        self.joins.clear();
+        self.wh.clear();
+        self.vars.clear();
+        self.clause_rels.clear();
+        for f in fields {
+            let alias = w.clone();
+            self.vars.push(match f {
+                PField::Node(n, v) => (
+                    n.clone(),
+                    Var::Node {
+                        v,
+                        alias,
+                        carried: Some(n),
+                    },
+                ),
+                PField::Rel(n, e) => (
+                    n.clone(),
+                    Var::Rel {
+                        e,
+                        alias,
+                        carried: Some(n),
+                    },
+                ),
+                PField::Scalar(n, ty, nullable) => (
+                    n.clone(),
+                    Var::Scalar {
+                        alias,
+                        column: n,
+                        ty,
+                        nullable,
+                    },
+                ),
+            });
+        }
+        // Cypher filters after ORDER BY / SKIP / LIMIT, i.e. on the projected rows.
+        if let Some(w) = &p.where_ {
+            let t = self.expr(w)?;
+            let e = self.sx(t.e);
+            self.wh.push(e);
+        }
+        Ok(())
+    }
+
+    /// The pattern and its own `WHERE` become a sub-select that is `LEFT JOIN`ed on the keys of
+    /// the variables it reuses; no match leaves the new variables NULL.
+    fn optional_match(&mut self, patterns: &[Pattern], where_: Option<&Expr>) -> Res<()> {
+        if self.from.is_none() {
+            if !self.dual {
+                self.dual = true;
+                self.ctes.push((
+                    "dual".into(),
+                    Select {
+                        distinct: false,
+                        items: vec![SelectItem::Expr(SqlExpr::Bool(true), Some("d".into()))],
+                        from: None,
+                        joins: vec![],
+                        where_: None,
+                        group_by: vec![],
+                        having: None,
+                        order: vec![],
+                        limit: None,
+                        offset: None,
+                    },
+                ));
+            }
+            let u = self.alias("u");
+            self.from = Some(TableRef {
+                name: "dual".into(),
+                alias: u,
+                at_version: None,
+            });
+        }
+        let oalias = self.alias("o");
+        self.outer = self.vars.clone();
+        let saved = (
+            std::mem::take(&mut self.from),
+            std::mem::take(&mut self.joins),
+            std::mem::take(&mut self.wh),
+            std::mem::take(&mut self.vars),
+            std::mem::take(&mut self.clause_rels),
+        );
+        let sub = self.optional_sub(patterns, where_, &oalias);
+        (self.from, self.joins, self.wh, self.vars, self.clause_rels) = saved;
+        self.outer.clear();
+        self.corr.clear();
+        let (select, on, new_vars) = sub?;
+        self.joins.push(Join {
+            kind: JoinKind::Left,
+            right: JoinSource::Sub(Box::new(select), oalias),
+            on,
+        });
+        self.vars.extend(new_vars);
+        Ok(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn optional_sub(
+        &mut self,
+        patterns: &[Pattern],
+        where_: Option<&Expr>,
+        oalias: &str,
+    ) -> Res<(Select, SqlExpr, Vec<(String, Var<'a>)>)> {
+        for p in patterns {
+            self.pattern(p)?;
+        }
+        if let Some(w) = where_ {
+            let t = self.expr(w)?;
+            let e = self.sx(t.e);
+            self.wh.push(e);
+        }
+        let mut items = vec![SelectItem::Expr(
+            SqlExpr::Bool(true),
+            Some("present".into()),
+        )];
+        let mut on = vec![];
+        for (i, (name, inner)) in self.corr.iter().enumerate() {
+            let Some((_, Var::Node { v, alias, carried })) =
+                self.outer.iter().find(|(n, _)| n == name)
+            else {
+                continue;
+            };
+            for (j, k) in v.key.iter().enumerate() {
+                let jk = format!("jk{i}_{j}");
+                items.push(SelectItem::Expr(col(inner, k), Some(jk.clone())));
+                on.push(bin(
+                    BinOp::Eq,
+                    col(oalias, &jk),
+                    vcol(alias, carried.as_deref(), k),
+                ));
+            }
+        }
+        let mut new_vars = vec![];
+        for (name, var) in &self.vars {
+            if self.corr.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let entries = match var {
+                Var::Node { v, alias, .. } => node_entries(v, alias, None),
+                Var::Rel { e, alias, .. } => rel_entries(e, alias, None),
+                Var::Scalar { .. } => continue,
+            };
+            let mut seen = BTreeSet::new();
+            for (c, e, _) in entries {
+                if let Some(c) = c.filter(|c| seen.insert(c.clone())) {
+                    items.push(SelectItem::Expr(e, Some(format!("{name}.{c}"))));
+                }
+            }
+            let carried = Some(name.clone());
+            let alias = oalias.to_string();
+            new_vars.push((
+                name.clone(),
+                match var {
+                    Var::Node { v, .. } => Var::Node { v, alias, carried },
+                    Var::Rel { e, .. } => Var::Rel { e, alias, carried },
+                    Var::Scalar { .. } => unreachable!(),
+                },
+            ));
+        }
+        let wh = std::mem::take(&mut self.wh);
+        let select = Select {
+            distinct: false,
+            items,
+            from: self.from.take(),
+            joins: std::mem::take(&mut self.joins),
+            where_: (!wh.is_empty()).then(|| fold(BinOp::And, true, wh)),
+            group_by: vec![],
+            having: None,
+            order: vec![],
+            limit: None,
+            offset: None,
+        };
+        Ok((select, fold(BinOp::And, true, on), new_vars))
+    }
+
     fn alias(&mut self, prefix: &str) -> String {
         let a = format!("{prefix}{}", self.counter);
         self.counter += 1;
@@ -335,6 +745,9 @@ impl<'a> Cx<'a> {
     fn var(&self, name: &str) -> Res<Var<'a>> {
         match self.vars.iter().find(|(n, _)| n == name) {
             Some((_, v)) => Ok(v.clone()),
+            None if self.outer.iter().any(|(n, _)| n == name) => {
+                unsup("variable outside the pattern in OPTIONAL MATCH")
+            }
             None => semantic(format!("unknown variable {name}")),
         }
     }
@@ -412,8 +825,8 @@ impl<'a> Cx<'a> {
                 true,
                 n.columns
                     .iter()
-                    .zip(&cur_v.key)
-                    .map(|(ec, kc)| bin(BinOp::Eq, col(&ralias, ec), col(&cur, kc)))
+                    .zip(&cur)
+                    .map(|(ec, kc)| bin(BinOp::Eq, col(&ralias, ec), kc.clone()))
                     .collect(),
             );
             self.joins.push(Join {
@@ -438,7 +851,7 @@ impl<'a> Cx<'a> {
             }
             self.clause_rels.push((&e.rel_type, ralias.clone(), e));
             if let Some(name) = &rel.var {
-                if self.vars.iter().any(|(n, _)| n == name) {
+                if self.vars.iter().chain(&self.outer).any(|(n, _)| n == name) {
                     return semantic(format!("variable {name} is already bound"));
                 }
                 self.vars.push((
@@ -446,6 +859,7 @@ impl<'a> Cx<'a> {
                     Var::Rel {
                         e,
                         alias: ralias.clone(),
+                        carried: None,
                     },
                 ));
             }
@@ -454,6 +868,7 @@ impl<'a> Cx<'a> {
                     &Var::Rel {
                         e,
                         alias: ralias.clone(),
+                        carried: None,
                     },
                     k,
                 );
@@ -468,35 +883,59 @@ impl<'a> Cx<'a> {
     }
 
     /// Introduces (or re-uses) the node `np`; `link` ties its key to the columns of an edge alias.
+    /// Returns the node's table and its key columns as SQL.
     fn node(
         &mut self,
         np: &NodePat,
         hint: Option<&str>,
         link: Option<(&str, &[String])>,
-    ) -> Res<(&'a VertexTable, String)> {
+    ) -> Res<(&'a VertexTable, Vec<SqlExpr>)> {
         if np.labels.len() > 1 {
             return unsup("multiple labels");
         }
         let explicit = np.labels.first().map(String::as_str);
-        let bound = match &np.var {
-            Some(n) => self
-                .vars
-                .iter()
-                .find(|(x, _)| x == n)
-                .map(|(_, v)| v.clone()),
-            None => None,
+        let find = |vars: &[(String, Var<'a>)]| {
+            np.var
+                .as_ref()
+                .and_then(|n| vars.iter().find(|(x, _)| x == n))
+                .map(|(_, v)| v.clone())
         };
-        let (v, alias) = match bound {
-            Some(Var::Node { v, alias }) => {
+        let bound = find(&self.vars);
+        // In an OPTIONAL MATCH sub-select a reused outer node is scanned again and correlated.
+        let mut reused: Option<&'a VertexTable> = None;
+        if bound.is_none() {
+            match find(&self.outer) {
+                Some(Var::Node { v, .. }) => reused = Some(v),
+                Some(Var::Rel { .. }) => {
+                    return semantic(format!(
+                        "variable {} is a relationship",
+                        np.var.as_deref().unwrap_or("")
+                    ))
+                }
+                Some(Var::Scalar { .. }) => {
+                    return semantic(format!(
+                        "variable {} is not a node",
+                        np.var.as_deref().unwrap_or("")
+                    ))
+                }
+                None => {}
+            }
+        }
+        let (v, alias, carried) = match bound {
+            Some(Var::Node { v, alias, carried }) => {
                 if [explicit, hint].into_iter().flatten().any(|l| l != v.label) {
                     self.wh.push(SqlExpr::Bool(false));
                 }
                 if let Some((ea, cols)) = link {
                     for (kc, ec) in v.key.iter().zip(cols) {
-                        self.wh.push(bin(BinOp::Eq, col(&alias, kc), col(ea, ec)));
+                        self.wh.push(bin(
+                            BinOp::Eq,
+                            vcol(&alias, carried.as_deref(), kc),
+                            col(ea, ec),
+                        ));
                     }
                 }
-                (v, alias)
+                (v, alias, carried)
             }
             Some(Var::Rel { .. }) => {
                 return semantic(format!(
@@ -504,13 +943,25 @@ impl<'a> Cx<'a> {
                     np.var.as_deref().unwrap_or("")
                 ))
             }
+            Some(Var::Scalar { .. }) => {
+                return semantic(format!(
+                    "variable {} is not a node",
+                    np.var.as_deref().unwrap_or("")
+                ))
+            }
             None => {
+                let base = reused.map(|v| v.label.as_str());
+                for l in [explicit, hint].into_iter().flatten() {
+                    if base.is_some_and(|b| b != l) {
+                        self.wh.push(SqlExpr::Bool(false));
+                    }
+                }
                 if let (Some(l), Some(h)) = (explicit, hint) {
                     if l != h {
                         self.wh.push(SqlExpr::Bool(false));
                     }
                 }
-                let Some(label) = hint.or(explicit) else {
+                let Some(label) = base.or(hint).or(explicit) else {
                     return unsup("unlabeled node");
                 };
                 let Some(v) = self.m.vertex(label) else {
@@ -543,49 +994,59 @@ impl<'a> Cx<'a> {
                     self.wh.push(SqlExpr::IsNull(bx(col(&alias, k)), true));
                 }
                 if let Some(n) = &np.var {
+                    if reused.is_some() {
+                        self.corr.push((n.clone(), alias.clone()));
+                    }
                     self.vars.push((
                         n.clone(),
                         Var::Node {
                             v,
                             alias: alias.clone(),
+                            carried: None,
                         },
                     ));
                 }
-                (v, alias)
+                (v, alias, None)
             }
         };
+        let var = Var::Node {
+            v,
+            alias: alias.clone(),
+            carried: carried.clone(),
+        };
         for (k, e) in &np.props {
-            let lhs = self.prop_tx(
-                &Var::Node {
-                    v,
-                    alias: alias.clone(),
-                },
-                k,
-            );
+            let lhs = self.prop_tx(&var, k);
             let rhs = self.expr(e)?;
             let c = self.cmp(CmpOp::Eq, lhs, rhs);
             let c = self.sx(c.e);
             self.wh.push(c);
         }
-        Ok((v, alias))
+        let keys = v
+            .key
+            .iter()
+            .map(|k| vcol(&alias, carried.as_deref(), k))
+            .collect();
+        Ok((v, keys))
     }
 
     // ---- expressions ----------------------------------------------------------------------
 
     fn prop_tx(&self, var: &Var<'a>, name: &str) -> Tx {
-        let (alias, table, key, props) = match var {
-            Var::Node { v, alias } => (alias, &v.table, &v.key, &v.properties),
-            Var::Rel { e, alias } => (alias, &e.table, &e.key, &e.properties),
+        let (alias, carried, table, key, props) = match var {
+            Var::Node { v, alias, carried } => {
+                (alias, carried.as_deref(), &v.table, &v.key, &v.properties)
+            }
+            Var::Rel { e, alias, carried } => {
+                (alias, carried.as_deref(), &e.table, &e.key, &e.properties)
+            }
+            Var::Scalar { .. } => return Tx::null(),
         };
         if name == "entity_id" {
-            return Tx::sql(
-                entity_id_sql(alias, key),
-                Ty::Known(ScalarKind::String),
-                false,
-            );
+            let keys = key.iter().map(|k| vcol(alias, carried, k)).collect();
+            return Tx::sql(entity_id_sql(keys), Ty::Known(ScalarKind::String), false);
         }
         match props_of(props, key).into_iter().find(|(n, _)| n == name) {
-            Some((_, c)) => Tx::sql(col(alias, &c), self.column_ty(table, &c), true),
+            Some((_, c)) => Tx::sql(vcol(alias, carried, &c), self.column_ty(table, &c), true),
             None => Tx::null(),
         }
     }
@@ -643,7 +1104,7 @@ impl<'a> Cx<'a> {
 
     fn function(&mut self, name: &str, args: &[Expr]) -> Res<Tx> {
         if AGGREGATES.contains(&name) {
-            return unsup("aggregate");
+            return unsup("aggregate function");
         }
         use ScalarKind::{Float, Integer, String as Str, StringList};
         let k = |s| Ty::Known(s);
@@ -736,11 +1197,21 @@ impl<'a> Cx<'a> {
                         let b = self.bind(Value::Str(e.rel_type.clone()));
                         Ok(Tx::sql(b, k(Str), false))
                     }
-                    ("elementid", Var::Node { v, alias }) => {
-                        Ok(self.element_id(&v.label, entity_id_sql(&alias, &v.key)))
+                    ("elementid", Var::Node { v, alias, carried }) => {
+                        let keys = v
+                            .key
+                            .iter()
+                            .map(|k| vcol(&alias, carried.as_deref(), k))
+                            .collect();
+                        Ok(self.element_id(&v.label, entity_id_sql(keys)))
                     }
-                    ("elementid", Var::Rel { e, alias }) => {
-                        Ok(self.element_id(&e.rel_type, entity_id_sql(&alias, &e.key)))
+                    ("elementid", Var::Rel { e, alias, carried }) => {
+                        let keys = e
+                            .key
+                            .iter()
+                            .map(|k| vcol(&alias, carried.as_deref(), k))
+                            .collect();
+                        Ok(self.element_id(&e.rel_type, entity_id_sql(keys)))
                     }
                     _ => semantic(format!("{name}() applied to the wrong kind of variable")),
                 }
@@ -759,6 +1230,75 @@ impl<'a> Cx<'a> {
             Ty::Known(ScalarKind::String),
             false,
         )
+    }
+
+    fn agg_guard(&self) -> Res<()> {
+        if !self.agg_allowed {
+            return semantic("aggregate functions are only allowed in WITH and RETURN".into());
+        }
+        if self.in_agg {
+            return semantic("aggregate functions cannot be nested".into());
+        }
+        Ok(())
+    }
+
+    fn aggregate(&mut self, name: &str, distinct: bool, args: &[Expr]) -> Res<Tx> {
+        self.agg_guard()?;
+        if !matches!(name, "count" | "sum" | "avg" | "min" | "max" | "collect") {
+            return unsup("aggregate function");
+        }
+        self.in_agg = true;
+        let r = self.aggregate_inner(name, distinct, args);
+        self.in_agg = false;
+        r
+    }
+
+    fn aggregate_inner(&mut self, name: &str, distinct: bool, args: &[Expr]) -> Res<Tx> {
+        let agg = |name: &str, x: SqlExpr| SqlExpr::Func {
+            name: name.into(),
+            distinct,
+            args: vec![x],
+            filter: None,
+        };
+        let int = Ty::Known(ScalarKind::Integer);
+        // `count(n)` of a node or relationship counts its key.
+        if let (Some(Expr::Var(v)), "count") = (args.first(), name) {
+            if let Some(id) = ident(&self.var(v)?) {
+                return Ok(Tx::sql(agg("count", id), int, false));
+            }
+        }
+        let a = self.arg(args, 0)?;
+        let (ty, x) = (a.ty, self.sx(a.e));
+        Ok(match name {
+            "count" => Tx::sql(agg("count", x), int, false),
+            "sum" => {
+                // No rows (or only nulls) sum to 0 in Cypher; SQL gives NULL.
+                let (zero, out) = match ty {
+                    Ty::Known(ScalarKind::Float) => (Value::Float(0.0), ty),
+                    Ty::Known(ScalarKind::Integer) => (Value::Int(0), ty),
+                    _ => (Value::Int(0), Ty::Unknown),
+                };
+                let mut s = agg("sum", x);
+                if ty == int {
+                    s = SqlExpr::Cast(bx(s), "BIGINT".into());
+                }
+                let zero = self.bind(zero);
+                Tx::sql(call("coalesce", vec![s, zero]), out, false)
+            }
+            "avg" => Tx::sql(agg("avg", x), Ty::Known(ScalarKind::Float), true),
+            "min" | "max" => Tx::sql(agg(name, x), ty, true),
+            _ => {
+                // collect skips nulls and is the empty list over no rows.
+                let list = SqlExpr::Func {
+                    name: "list".into(),
+                    distinct,
+                    args: vec![x.clone()],
+                    filter: Some(bx(SqlExpr::IsNull(bx(x), true))),
+                };
+                let empty = call("list_value", vec![]);
+                Tx::sql(call("coalesce", vec![list, empty]), Ty::Unknown, false)
+            }
+        })
     }
 
     fn arith(&mut self, op: ArithOp, a: Tx, b: Tx) -> Res<Tx> {
@@ -820,13 +1360,38 @@ impl<'a> Cx<'a> {
                 Some(v) => Tx::val(v),
                 None => semantic(format!("missing parameter ${p}")),
             },
-            Expr::Var(_) => unsup("node or relationship used as a value"),
+            Expr::Var(v) => match self.var(v)? {
+                Var::Scalar {
+                    alias,
+                    column,
+                    ty,
+                    nullable,
+                } => Ok(Tx::sql(col(&alias, &column), ty, nullable)),
+                _ => unsup("node or relationship used as a value"),
+            },
             Expr::Prop(base, name) => match &**base {
                 Expr::Var(v) => Ok(self.prop_tx(&self.var(v)?, name)),
                 _ => unsup("property access on a value"),
             },
+            Expr::Call {
+                name,
+                distinct,
+                args,
+            } if AGGREGATES.contains(&name.as_str()) => self.aggregate(name, *distinct, args),
             Expr::Call { name, args, .. } => self.function(name, args),
-            Expr::CountStar => unsup("aggregate"),
+            Expr::CountStar => {
+                self.agg_guard()?;
+                Ok(Tx::sql(
+                    SqlExpr::Func {
+                        name: "count".into(),
+                        distinct: false,
+                        args: vec![SqlExpr::Star],
+                        filter: None,
+                    },
+                    Ty::Known(ScalarKind::Integer),
+                    false,
+                ))
+            }
             Expr::List(_) | Expr::Map(_) => unsup("list or map value"),
             Expr::Cmp(a, op, b) => {
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
@@ -993,11 +1558,17 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn finish(mut self, p: &Projection) -> Res<Translation> {
+    /// `RETURN` / `WITH`: one `SELECT`. With aggregates, the non-aggregate items are the
+    /// grouping key.
+    fn projection(&mut self, p: &Projection, with: bool) -> Res<Proj<'a>> {
         if self.from.is_none() {
-            return unsup("RETURN without MATCH");
+            return unsup(if with {
+                "WITH without MATCH"
+            } else {
+                "RETURN without MATCH"
+            });
         }
-        // `RETURN *` is every named variable, then the explicit items.
+        // `*` is every named variable, then the explicit items.
         let mut fields: Vec<(String, Expr, Option<String>)> = vec![];
         if p.star {
             for (n, _) in &self.vars {
@@ -1005,68 +1576,58 @@ impl<'a> Cx<'a> {
             }
         }
         for it in &p.items {
+            if with && it.alias.is_none() && !matches!(it.expr, Expr::Var(_)) {
+                return semantic("expression in WITH must be aliased (use AS)".into());
+            }
             fields.push((it.name().to_string(), it.expr.clone(), it.alias.clone()));
         }
+        if with {
+            let mut seen = BTreeSet::new();
+            if let Some((n, ..)) = fields.iter().find(|(n, ..)| !seen.insert(n.as_str())) {
+                return semantic(format!("multiple WITH items are named {n}"));
+            }
+        }
+        let grouping = fields.iter().any(|(_, e, _)| e.has_aggregate());
+        self.agg_allowed = true;
         let mut items: Vec<SelectItem> = vec![];
-        let mut columns = vec![];
+        let mut group_by: Vec<SqlExpr> = vec![];
+        let mut out: Vec<PField<'a>> = vec![];
         // Output alias of each scalar field, for ORDER BY.
         let mut scalar_alias: Vec<Option<String>> = vec![];
-        let push = |items: &mut Vec<SelectItem>, e: SqlExpr| {
-            let a = format!("c{}", items.len());
-            items.push(SelectItem::Expr(e, Some(a)));
-        };
         for (name, expr, _) in &fields {
             scalar_alias.push(None);
-            match expr {
-                Expr::Var(v) => match self.var(v)? {
-                    Var::Node { v: vt, alias } => {
-                        for k in &vt.key {
-                            push(&mut items, col(&alias, k));
-                        }
-                        let props = props_of(&vt.properties, &vt.key);
-                        for (_, c) in &props {
-                            push(&mut items, col(&alias, c));
-                        }
-                        if let Some(a) = &vt.acl {
-                            for c in acl_columns(a) {
-                                push(&mut items, c.map_or(SqlExpr::Null, |c| col(&alias, c)));
-                            }
-                        }
-                        columns.push(OutputColumn::Node {
-                            name: name.clone(),
-                            label: vt.label.clone(),
-                            key_width: vt.key.len(),
-                            props: props.into_iter().map(|(n, _)| n).collect(),
-                            acl: vt.acl.is_some(),
-                        });
-                    }
-                    Var::Rel { e, alias } => {
-                        for k in &e.key {
-                            push(&mut items, col(&alias, k));
-                        }
-                        for c in e.source.columns.iter().chain(&e.target.columns) {
-                            push(&mut items, col(&alias, c));
-                        }
-                        let props = props_of(&e.properties, &e.key);
-                        for (_, c) in &props {
-                            push(&mut items, col(&alias, c));
-                        }
-                        columns.push(OutputColumn::Rel {
-                            name: name.clone(),
-                            rel_type: e.rel_type.clone(),
-                            key_width: e.key.len(),
-                            props: props.into_iter().map(|(n, _)| n).collect(),
-                            source_label: e.source.label.clone(),
-                            target_label: e.target.label.clone(),
-                        });
-                    }
-                },
-                other => {
-                    let t = self.expr(other)?;
+            let var = match expr {
+                Expr::Var(v) => Some(self.var(v)?),
+                _ => None,
+            };
+            match var {
+                Some(Var::Node { v, alias, carried }) => {
+                    let entries = node_entries(v, &alias, carried.as_deref());
+                    push_entries(entries, name, with, grouping, &mut items, &mut group_by);
+                    out.push(PField::Node(name.clone(), v));
+                }
+                Some(Var::Rel { e, alias, carried }) => {
+                    let entries = rel_entries(e, &alias, carried.as_deref());
+                    push_entries(entries, name, with, grouping, &mut items, &mut group_by);
+                    out.push(PField::Rel(name.clone(), e));
+                }
+                _ => {
+                    let t = self.expr(expr)?;
+                    let (ty, nullable) = (t.ty, t.nullable);
+                    let constant = matches!(&t.e, E::Val(_) | E::Sql(SqlExpr::Null));
                     let e = self.sx(t.e);
-                    *scalar_alias.last_mut().unwrap() = Some(format!("c{}", items.len()));
-                    push(&mut items, e);
-                    columns.push(OutputColumn::Scalar { name: name.clone() });
+                    // The same bind numbers appear in the key, so DuckDB matches the expressions.
+                    if grouping && !expr.has_aggregate() && !constant {
+                        group_by.push(e.clone());
+                    }
+                    let alias = if with {
+                        name.clone()
+                    } else {
+                        format!("c{}", items.len())
+                    };
+                    *scalar_alias.last_mut().unwrap() = Some(alias.clone());
+                    items.push(SelectItem::Expr(e, Some(alias)));
+                    out.push(PField::Scalar(name.clone(), ty, nullable));
                 }
             }
         }
@@ -1093,6 +1654,7 @@ impl<'a> Cx<'a> {
             };
             order.push((e, s.descending));
         }
+        self.agg_allowed = false;
         let limit = p
             .limit
             .as_ref()
@@ -1103,27 +1665,18 @@ impl<'a> Cx<'a> {
         let select = Select {
             distinct: p.distinct,
             items,
-            from: self.from.take().expect("checked above"),
-            joins: self.joins,
+            from: self.from.take(),
+            joins: std::mem::take(&mut self.joins),
             where_: (!wh.is_empty()).then(|| fold(BinOp::And, true, wh)),
-            group_by: vec![],
+            group_by,
             having: None,
             order,
             limit,
             offset,
         };
-        let sql = render(
-            &SqlQuery {
-                with: vec![],
-                body: select,
-                unions: vec![],
-            },
-            &self.binds,
-        );
-        Ok(Translation {
-            sql,
-            binds: self.binds,
-            columns,
+        Ok(Proj {
+            select,
+            fields: out,
         })
     }
 }

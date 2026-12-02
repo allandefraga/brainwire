@@ -10,7 +10,7 @@ pub(crate) struct SqlQuery {
 }
 
 pub(crate) enum SelectItem {
-    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
+    #[allow(dead_code)] // `SELECT *` is not emitted by the translator
     Star,
     Expr(SqlExpr, Option<String>),
 }
@@ -25,13 +25,11 @@ pub(crate) struct TableRef {
 
 pub(crate) enum JoinKind {
     Inner,
-    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Left,
 }
 
 pub(crate) enum JoinSource {
     Table(TableRef),
-    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Sub(Box<Select>, String),
 }
 
@@ -44,7 +42,8 @@ pub(crate) struct Join {
 pub(crate) struct Select {
     pub distinct: bool,
     pub items: Vec<SelectItem>,
-    pub from: TableRef,
+    /// `None` renders a table-less `SELECT` (a one-row source).
+    pub from: Option<TableRef>,
     pub joins: Vec<Join>,
     pub where_: Option<SqlExpr>,
     pub group_by: Vec<SqlExpr>,
@@ -75,6 +74,7 @@ pub(crate) enum BinOp {
     Concat,
 }
 
+#[derive(Clone)]
 pub(crate) enum SqlExpr {
     /// `table.name`, or a bare output name when `table` is `None`.
     Column(Option<String>, String),
@@ -83,7 +83,6 @@ pub(crate) enum SqlExpr {
     Null,
     Bool(bool),
     /// `count(*)` argument.
-    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Star,
     Bin(BinOp, Box<SqlExpr>, Box<SqlExpr>),
     Not(Box<SqlExpr>),
@@ -182,11 +181,13 @@ impl Renderer {
             })
             .collect();
         let mut out = format!(
-            "SELECT {}{} FROM {}",
+            "SELECT {}{}",
             if s.distinct { "DISTINCT " } else { "" },
-            items.join(", "),
-            self.table(&s.from)
+            items.join(", ")
         );
+        if let Some(f) = &s.from {
+            out.push_str(&format!(" FROM {}", self.table(f)));
+        }
         for j in &s.joins {
             let kw = match j.kind {
                 JoinKind::Inner => "JOIN",
@@ -353,6 +354,7 @@ mod tests {
         }
     }
     fn sel(from: TableRef) -> Select {
+        let from = Some(from);
         Select {
             distinct: false,
             items: vec![SelectItem::Star],
