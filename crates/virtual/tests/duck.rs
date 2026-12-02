@@ -1,0 +1,365 @@
+#![cfg(feature = "duckdb")]
+use brainwire_core::acl::{NodeAcl, ReadVisibility};
+use brainwire_core::value::Value;
+use brainwire_virtual::duck::{ColumnType, DuckOptions, DuckSource};
+use brainwire_virtual::error::VirtualError;
+use brainwire_virtual::mapping::{SnapshotSpec, SourceSpec};
+use proptest::prelude::*;
+use std::path::Path;
+
+fn options() -> DuckOptions {
+    DuckOptions {
+        memory_limit_mib: 512,
+        threads: 2,
+        extension_dir: None,
+    }
+}
+
+fn make_db(dir: &Path, setup: &str) -> SourceSpec {
+    let path = dir.join("src.duckdb");
+    let c = duckdb::Connection::open(&path).unwrap();
+    c.execute_batch(setup).unwrap();
+    drop(c);
+    SourceSpec::DuckDb { path }
+}
+
+fn no_charge(_: usize) -> Result<(), VirtualError> {
+    Ok(())
+}
+
+#[test]
+fn opens_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(
+        dir.path(),
+        "CREATE TABLE t(a INTEGER); INSERT INTO t VALUES (1);",
+    );
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    assert!(txn
+        .query("INSERT INTO t VALUES (2)", &[], &mut no_charge)
+        .is_err());
+    let mut txn = src.begin(None).unwrap();
+    assert!(txn
+        .query("CREATE TABLE u(a INTEGER)", &[], &mut no_charge)
+        .is_err());
+    let mut txn = src.begin(None).unwrap();
+    let rows = txn
+        .query("SELECT count(*) FROM t", &[], &mut no_charge)
+        .unwrap();
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+}
+
+#[test]
+fn reads_typed_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(
+        dir.path(),
+        "CREATE TABLE t(b BOOLEAN, i BIGINT, f DOUBLE, s VARCHAR, l VARCHAR[], d DATE, ts TIMESTAMP, n INTEGER);
+         INSERT INTO t VALUES (true, 7, 1.5, 'x', ['a','b'], DATE '2024-03-05', TIMESTAMP '2024-03-05 01:02:03', NULL);",
+    );
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    let rows = txn
+        .query(
+            "SELECT b,i,f,s,l,d,ts,n FROM t WHERE i = $1",
+            &[Value::Int(7)],
+            &mut no_charge,
+        )
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec![
+            Value::Bool(true),
+            Value::Int(7),
+            Value::Float(1.5),
+            Value::Str("x".into()),
+            Value::List(vec![Value::Str("a".into()), Value::Str("b".into())]),
+            Value::Str("2024-03-05".into()),
+            Value::Str("2024-03-05T01:02:03".into()),
+            Value::Null,
+        ]]
+    );
+    let cols = txn.columns("t").unwrap();
+    let types: Vec<_> = cols.iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(
+        types,
+        vec![
+            ColumnType::Boolean,
+            ColumnType::Integer,
+            ColumnType::Float,
+            ColumnType::String,
+            ColumnType::StringList,
+            ColumnType::String,
+            ColumnType::String,
+            ColumnType::Integer,
+        ]
+    );
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+fn check_visible(visibility: &ReadVisibility, acl: Option<&NodeAcl>, doc: bool) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let mut txn = src.begin(Some(visibility)).unwrap();
+    let lit = |v: &[String]| {
+        format!(
+            "[{}]::VARCHAR[]",
+            v.iter()
+                .map(|x| format!("'{x}'"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let args = match acl {
+        None => "NULL, NULL, NULL, NULL, NULL".to_string(),
+        Some(a) => format!(
+            "{}, {}, {}, {}, {}",
+            lit(&a.allow),
+            lit(&a.deny),
+            lit(&a.connector_ids),
+            a.source_table
+                .as_ref()
+                .map_or("NULL".into(), |t| format!("'{t}'")),
+            lit(&a.sources)
+        ),
+    };
+    let rows = txn
+        .query(
+            &format!("SELECT bw_visible({args}, {doc})"),
+            &[],
+            &mut no_charge,
+        )
+        .unwrap();
+    match &rows[0][0] {
+        Value::Bool(b) => *b,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn item() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("user:a".to_string()),
+        Just("user:b".to_string()),
+        Just("c1".to_string()),
+        Just("c2".to_string()),
+        Just(format!("knowledge-doc:{}", "a".repeat(64))),
+        Just("doc_props__x".to_string()),
+    ]
+}
+fn items() -> impl Strategy<Value = Vec<String>> {
+    prop::collection::vec(item(), 0..4)
+}
+fn acl() -> impl Strategy<Value = Option<NodeAcl>> {
+    prop::option::of(
+        (items(), items(), items(), prop::option::of(item()), items()).prop_map(
+            |(allow, deny, connector_ids, source_table, sources)| NodeAcl {
+                allow,
+                deny,
+                connector_ids,
+                source_table,
+                sources,
+            },
+        ),
+    )
+}
+fn visibility() -> impl Strategy<Value = ReadVisibility> {
+    (
+        any::<bool>(),
+        any::<bool>(),
+        items(),
+        prop::option::of(items()),
+        items(),
+        any::<bool>(),
+        prop::option::of(items()),
+    )
+        .prop_map(
+            |(
+                allow_all,
+                deny_all,
+                principals,
+                allowed_connectors,
+                open_connectors,
+                entry_strict,
+                knowledge_grants,
+            )| {
+                ReadVisibility {
+                    allow_all,
+                    deny_all,
+                    principals,
+                    allowed_connectors,
+                    open_connectors,
+                    entry_strict,
+                    knowledge_grants,
+                }
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+    #[test]
+    fn visibility_function_matches_rust_rule(v in visibility(), a in acl(), doc in any::<bool>()) {
+        prop_assert_eq!(check_visible(&v, a.as_ref(), doc), v.is_visible(a.as_ref(), doc));
+    }
+}
+
+#[test]
+fn two_transactions_keep_their_own_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(
+        dir.path(),
+        "CREATE TABLE t(id INTEGER, allow VARCHAR[]);
+         INSERT INTO t VALUES (1, ['user:a']), (2, ['user:b']);",
+    );
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let vis = |p: &str| ReadVisibility {
+        principals: s(&[p]),
+        ..Default::default()
+    };
+    let (va, vb) = (vis("user:a"), vis("user:b"));
+    let mut a = src.begin(Some(&va)).unwrap();
+    let mut b = src.begin(Some(&vb)).unwrap();
+    let sql = "SELECT id FROM t WHERE bw_visible(allow, NULL, NULL, NULL, NULL, false)";
+    assert_eq!(
+        a.query(sql, &[], &mut no_charge).unwrap(),
+        vec![vec![Value::Int(1)]]
+    );
+    assert_eq!(
+        b.query(sql, &[], &mut no_charge).unwrap(),
+        vec![vec![Value::Int(2)]]
+    );
+    assert_eq!(
+        a.query(sql, &[], &mut no_charge).unwrap(),
+        vec![vec![Value::Int(1)]]
+    );
+}
+
+#[test]
+fn interrupt_stops_a_long_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    let handle = txn.interrupt_handle();
+    let start = std::time::Instant::now();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        handle.interrupt();
+    });
+    let err = txn
+        .query(
+            "SELECT count(*) FROM range(1000000000) a, range(1000000000) b",
+            &[],
+            &mut no_charge,
+        )
+        .unwrap_err();
+    t.join().unwrap();
+    assert!(matches!(err, VirtualError::Cancelled), "{err:?}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn memory_limit_is_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let tiny = DuckOptions {
+        memory_limit_mib: 1,
+        threads: 1,
+        extension_dir: None,
+    };
+    let src = DuckSource::open(&spec, &tiny).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    let err = txn
+        .query(
+            "SELECT string_agg(CAST(i AS VARCHAR), ',') FROM range(50000000) t(i)",
+            &[],
+            &mut no_charge,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, VirtualError::Memory(_) | VirtualError::Source(_)),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn charge_refusal_stops_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    let mut seen = 0;
+    let err = txn
+        .query("SELECT i FROM range(1000) t(i)", &[], &mut |_| {
+            seen += 1;
+            if seen == 3 {
+                Err(VirtualError::TimedOut)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+    assert!(matches!(err, VirtualError::TimedOut));
+    assert_eq!(seen, 3);
+}
+
+#[test]
+fn ducklake_snapshot_is_pinned() {
+    let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
+        eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let meta_file = dir.path().join("meta.sqlite");
+    // A reader's open transaction must not block the writer: sqlite needs WAL for that.
+    std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute('PRAGMA journal_mode=WAL')",
+        ])
+        .arg(&meta_file)
+        .status()
+        .unwrap();
+    let meta = format!("sqlite:{}", meta_file.display());
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let w = duckdb::Connection::open_in_memory().unwrap();
+    w.execute_batch(&format!(
+        "SET extension_directory='{ext}'; LOAD ducklake; LOAD sqlite;
+         ATTACH 'ducklake:{meta}' AS lk (DATA_PATH '{}');
+         CREATE TABLE lk.t(a INTEGER); INSERT INTO lk.t VALUES (1);",
+        data.display()
+    ))
+    .unwrap();
+    let spec = SourceSpec::DuckLake {
+        catalog: meta.clone(),
+        data_path: Some(data.display().to_string()),
+        snapshot: SnapshotSpec::Latest,
+    };
+    let opts = DuckOptions {
+        extension_dir: Some(ext.into()),
+        ..options()
+    };
+    let src = DuckSource::open(&spec, &opts).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    let snap = txn.snapshot().expect("pinned snapshot");
+    w.execute_batch("INSERT INTO lk.t VALUES (2);").unwrap();
+    let pinned = format!("SELECT count(*) FROM t AT (VERSION => {snap})");
+    assert_eq!(
+        txn.query(&pinned, &[], &mut no_charge).unwrap(),
+        vec![vec![Value::Int(1)]]
+    );
+    drop(txn);
+    let mut fresh = src.begin(None).unwrap();
+    assert_eq!(
+        fresh
+            .query("SELECT count(*) FROM t", &[], &mut no_charge)
+            .unwrap(),
+        vec![vec![Value::Int(2)]]
+    );
+}

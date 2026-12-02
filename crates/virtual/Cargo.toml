@@ -11,3 +11,11 @@ brainwire-cypher = { path = "../cypher" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+duckdb = { version = "=1.10505.0", features = ["bundled", "vscalar", "parquet"], optional = true }
+
+[features]
+duckdb = ["dep:duckdb"]
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

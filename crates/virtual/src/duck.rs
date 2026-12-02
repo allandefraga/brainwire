@@ -1,0 +1,478 @@
+//! DuckDB and DuckLake source: read-only, snapshot-pinned, ACL by the Rust visibility rule.
+use crate::error::VirtualError;
+use crate::mapping::{SnapshotSpec, SourceSpec};
+use crate::translate::ScalarKind;
+use brainwire_core::acl::{NodeAcl, ReadVisibility};
+use brainwire_core::value::Value;
+use duckdb::core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
+use duckdb::ffi::duckdb_string_t;
+use duckdb::types::{DuckString, TimeUnit, Value as DValue};
+use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
+use duckdb::vtab::arrow::WritableVector;
+use duckdb::{params_from_iter, AccessMode, Config, Connection, InterruptHandle};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+const LAKE: &str = "lake";
+
+pub struct DuckOptions {
+    pub memory_limit_mib: u64,
+    pub threads: u16,
+    pub extension_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnType {
+    Boolean,
+    Integer,
+    Float,
+    String,
+    StringList,
+    Other(String),
+}
+
+impl ColumnType {
+    pub fn scalar_kind(&self) -> Option<ScalarKind> {
+        Some(match self {
+            Self::Boolean => ScalarKind::Boolean,
+            Self::Integer => ScalarKind::Integer,
+            Self::Float => ScalarKind::Float,
+            Self::String => ScalarKind::String,
+            Self::StringList => ScalarKind::StringList,
+            Self::Other(_) => return None,
+        })
+    }
+
+    fn parse(ty: &str) -> Self {
+        let t = ty.trim().to_ascii_uppercase();
+        match t.as_str() {
+            "BOOLEAN" => Self::Boolean,
+            "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "UTINYINT" | "USMALLINT"
+            | "UINTEGER" | "UBIGINT" => Self::Integer,
+            "FLOAT" | "DOUBLE" => Self::Float,
+            "VARCHAR"
+            | "DATE"
+            | "TIMESTAMP"
+            | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMP_S"
+            | "TIMESTAMP_MS"
+            | "TIMESTAMP_NS" => Self::String,
+            "VARCHAR[]" => Self::StringList,
+            _ => match t.strip_prefix("DECIMAL(").and_then(|r| r.strip_suffix(')')) {
+                Some(args) if args.rsplit(',').next().map(str::trim) == Some("0") => Self::Integer,
+                _ => Self::Other(ty.to_string()),
+            },
+        }
+    }
+}
+
+type Registry = Arc<RwLock<HashMap<u64, Option<Arc<ReadVisibility>>>>>;
+
+/// `bw_visible_with(txn, allow, deny, connector_ids, source_table, sources, has_document_id)`:
+/// the transaction's `ReadVisibility` applied through `ReadVisibility::is_visible`.
+struct VisibleWith;
+
+fn strings(input: &DataChunkHandle, col: usize, row: usize) -> Option<Vec<String>> {
+    let list = input.list_vector(col);
+    if list.row_is_null(row as u64) {
+        return None;
+    }
+    let (offset, len) = list.get_entry(row);
+    let child = list.child(list.len());
+    // SAFETY: the child holds `list.len()` VARCHAR entries and `offset + len` is within it.
+    let slice = unsafe { child.as_slice_with_len::<duckdb_string_t>(list.len()) };
+    Some(
+        (offset..offset + len)
+            .filter(|i| !child.row_is_null(*i as u64))
+            .map(|i| {
+                let mut v = slice[i];
+                DuckString::new(&mut v).as_str().into_owned()
+            })
+            .collect(),
+    )
+}
+
+impl VScalar for VisibleWith {
+    type State = Registry;
+
+    fn invoke(
+        state: &Self::State,
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let n = input.len();
+        let ids = input.flat_vector(0);
+        let source_table = input.flat_vector(4);
+        let doc = input.flat_vector(6);
+        // SAFETY: each slice covers the `n` rows of its column and has the declared type.
+        let (ids, tables, docs) = unsafe {
+            (
+                ids.as_slice_with_len::<i64>(n).to_vec(),
+                source_table
+                    .as_slice_with_len::<duckdb_string_t>(n)
+                    .to_vec(),
+                doc.as_slice_with_len::<bool>(n).to_vec(),
+            )
+        };
+        let registry = state.read().map_err(|_| "visibility registry poisoned")?;
+        let mut out = output.flat_vector();
+        // SAFETY: the output has `n` BOOLEAN rows.
+        let out = unsafe { out.as_mut_slice_with_len::<bool>(n) };
+        for row in 0..n {
+            let visibility = registry
+                .get(&(ids[row] as u64))
+                .ok_or("unknown visibility transaction")?;
+            out[row] = match visibility {
+                None => true,
+                Some(v) => match strings(input, 1, row) {
+                    None => v.is_visible(None, docs[row]),
+                    // DuckDB returns NULL for any NULL argument before calling us, so the
+                    // `bw_visible` macro maps NULL to markers: `[""]` for `allow` means the row
+                    // carries no ACL, `""` for `source_table` means none (ACL text is never empty).
+                    Some(allow) if allow == [""] => v.is_visible(None, docs[row]),
+                    Some(allow) => {
+                        let mut t = tables[row];
+                        let table = Some(DuckString::new(&mut t).as_str().into_owned())
+                            .filter(|t| !t.is_empty());
+                        let acl = NodeAcl {
+                            allow,
+                            deny: strings(input, 2, row).unwrap_or_default(),
+                            connector_ids: strings(input, 3, row).unwrap_or_default(),
+                            source_table: table,
+                            sources: strings(input, 5, row).unwrap_or_default(),
+                        };
+                        v.is_visible(Some(&acl), docs[row])
+                    }
+                },
+            };
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        let list = || LogicalTypeHandle::list(&LogicalTypeId::Varchar.into());
+        vec![ScalarFunctionSignature::exact(
+            vec![
+                LogicalTypeId::Bigint.into(),
+                list(),
+                list(),
+                list(),
+                LogicalTypeId::Varchar.into(),
+                list(),
+                LogicalTypeId::Boolean.into(),
+            ],
+            LogicalTypeId::Boolean.into(),
+        )]
+    }
+}
+
+pub struct DuckSource {
+    base: Mutex<Connection>,
+    registry: Registry,
+    next: AtomicU64,
+    lake: bool,
+    snapshot: Option<u64>,
+}
+
+fn src(e: impl std::fmt::Display) -> VirtualError {
+    VirtualError::Source(e.to_string())
+}
+
+fn classify(e: duckdb::Error) -> VirtualError {
+    let m = e.to_string();
+    let l = m.to_ascii_lowercase();
+    if l.contains("interrupt") {
+        VirtualError::Cancelled
+    } else if l.contains("read-only") || l.contains("read only") {
+        VirtualError::ReadOnly
+    } else {
+        VirtualError::Source(m)
+    }
+}
+
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+impl DuckSource {
+    pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
+        let (conn, lake, snapshot) = match spec {
+            SourceSpec::DuckDb { path } => {
+                let config = Config::default()
+                    .access_mode(AccessMode::ReadOnly)
+                    .map_err(src)?;
+                (
+                    Connection::open_with_flags(path, config).map_err(src)?,
+                    false,
+                    None,
+                )
+            }
+            SourceSpec::DuckLake { .. } => (Connection::open_in_memory().map_err(src)?, true, None),
+        };
+        let mut setup = format!(
+            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={};",
+            options.memory_limit_mib.max(1),
+            options.threads.max(1)
+        );
+        let mut snapshot = snapshot;
+        if let SourceSpec::DuckLake {
+            catalog,
+            data_path,
+            snapshot: pin,
+        } = spec
+        {
+            let dir = options.extension_dir.as_ref().ok_or_else(|| {
+                VirtualError::Mapping("DuckLake needs server.virtual_duckdb_extension_dir".into())
+            })?;
+            let mut attach = String::from("READ_ONLY");
+            if let Some(d) = data_path {
+                attach += &format!(", DATA_PATH {}", quote(d));
+            }
+            if let SnapshotSpec::Version(v) = pin {
+                attach += &format!(", SNAPSHOT_VERSION {v}");
+                snapshot = Some(*v);
+            }
+            let target = if catalog.starts_with("ducklake:") {
+                catalog.clone()
+            } else {
+                format!("ducklake:{catalog}")
+            };
+            // The metadata catalog's own extension (`sqlite:`, `postgres:`) is loaded too; nothing
+            // is ever downloaded or autoloaded.
+            let backend = target.strip_prefix("ducklake:").unwrap_or(&target);
+            let backend = ["sqlite", "postgres"]
+                .into_iter()
+                .find(|b| backend.starts_with(&format!("{b}:")))
+                .map_or(String::new(), |b| format!(" LOAD {b};"));
+            setup += &format!(
+                "SET extension_directory={}; LOAD ducklake;{backend} ATTACH {} AS {LAKE} ({attach});",
+                quote(&dir.to_string_lossy()),
+                quote(&target)
+            );
+        }
+        // Locked last: a query can no longer change limits, extensions or paths.
+        setup += "SET lock_configuration=true;";
+        let registry = Registry::default();
+        conn.execute_batch(&setup).map_err(src)?;
+        conn.register_scalar_function_with_state::<VisibleWith>("bw_visible_with", &registry)
+            .map_err(src)?;
+        Ok(Self {
+            base: Mutex::new(conn),
+            registry,
+            next: AtomicU64::new(1),
+            lake,
+            snapshot,
+        })
+    }
+
+    /// A fresh connection in its own transaction; `bw_visible` carries this transaction's rule.
+    pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<SourceTxn, VirtualError> {
+        let conn = self
+            .base
+            .lock()
+            .map_err(|_| src("source connection poisoned"))?
+            .try_clone()
+            .map_err(src)?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .write()
+            .map_err(|_| src("visibility registry poisoned"))?
+            .insert(id, visibility.cloned().map(Arc::new));
+        // Registered first so `Drop` releases the entry on every early return below.
+        let mut txn = SourceTxn {
+            conn,
+            id,
+            registry: self.registry.clone(),
+            snapshot: self.snapshot,
+        };
+        let mut sql = format!(
+            "CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS bw_visible_with({id}::BIGINT, \
+             coalesce(a, ['']::VARCHAR[]), coalesce(b, []::VARCHAR[]), coalesce(c, []::VARCHAR[]), \
+             coalesce(d, ''), coalesce(e, []::VARCHAR[]), coalesce(f, false));"
+        );
+        if self.lake {
+            sql += &format!("USE {LAKE};");
+        }
+        sql += "BEGIN TRANSACTION;";
+        txn.conn.execute_batch(&sql).map_err(classify)?;
+        if self.lake && txn.snapshot.is_none() {
+            // Reading the catalog inside the transaction pins what the transaction sees.
+            let id: i64 = txn
+                .conn
+                .query_row(
+                    &format!("SELECT id FROM {LAKE}.current_snapshot()"),
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(classify)?;
+            txn.snapshot = Some(id as u64);
+        }
+        Ok(txn)
+    }
+}
+
+pub struct SourceTxn {
+    conn: Connection,
+    id: u64,
+    registry: Registry,
+    snapshot: Option<u64>,
+}
+
+impl Drop for SourceTxn {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch("ROLLBACK");
+        if let Ok(mut r) = self.registry.write() {
+            r.remove(&self.id);
+        }
+    }
+}
+
+fn bind(v: &Value) -> Result<DValue, VirtualError> {
+    Ok(match v {
+        Value::Null => DValue::Null,
+        Value::Bool(b) => DValue::Boolean(*b),
+        Value::Int(i) => DValue::BigInt(*i),
+        Value::Float(f) => DValue::Double(*f),
+        Value::Str(s) => DValue::Text(s.clone()),
+        Value::List(l) => DValue::List(l.iter().map(bind).collect::<Result<_, _>>()?),
+        Value::Map(_) => {
+            return Err(VirtualError::Unsupported {
+                construct: "map parameter".into(),
+            });
+        }
+    })
+}
+
+/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian (Hinnant).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn iso_date(days: i64) -> String {
+    let (y, m, d) = civil(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn iso_timestamp(unit: TimeUnit, v: i64) -> String {
+    let nanos = i128::from(v)
+        * match unit {
+            TimeUnit::Second => 1_000_000_000,
+            TimeUnit::Millisecond => 1_000_000,
+            TimeUnit::Microsecond => 1_000,
+            TimeUnit::Nanosecond => 1,
+        };
+    let day = nanos.div_euclid(86_400_000_000_000);
+    let rem = nanos.rem_euclid(86_400_000_000_000);
+    let (secs, frac) = (rem / 1_000_000_000, rem % 1_000_000_000);
+    let mut out = format!(
+        "{}T{:02}:{:02}:{:02}",
+        iso_date(day as i64),
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    );
+    if frac != 0 {
+        let digits = format!(".{frac:09}");
+        out += digits.trim_end_matches('0');
+    }
+    out
+}
+
+fn convert(v: DValue) -> Result<Value, VirtualError> {
+    let int = |i: i128| {
+        i64::try_from(i)
+            .map(Value::Int)
+            .map_err(|_| src("integer out of range"))
+    };
+    Ok(match v {
+        DValue::Null => Value::Null,
+        DValue::Boolean(b) => Value::Bool(b),
+        DValue::TinyInt(i) => Value::Int(i.into()),
+        DValue::SmallInt(i) => Value::Int(i.into()),
+        DValue::Int(i) => Value::Int(i.into()),
+        DValue::BigInt(i) => Value::Int(i),
+        DValue::HugeInt(i) => int(i)?,
+        DValue::UTinyInt(i) => Value::Int(i.into()),
+        DValue::USmallInt(i) => Value::Int(i.into()),
+        DValue::UInt(i) => Value::Int(i.into()),
+        DValue::UBigInt(i) => int(i.into())?,
+        DValue::UHugeInt(i) => int(i128::try_from(i).map_err(|_| src("integer out of range"))?)?,
+        DValue::Float(f) => Value::Float(f.into()),
+        DValue::Double(f) => Value::Float(f),
+        DValue::Decimal(d) if d.scale() == 0 => int(d.value())?,
+        DValue::Text(s) | DValue::Enum(s) => Value::Str(s),
+        DValue::Date32(d) => Value::Str(iso_date(d.into())),
+        DValue::Timestamp(u, t) => Value::Str(iso_timestamp(u, t)),
+        DValue::List(l) | DValue::Array(l) => {
+            Value::List(l.into_iter().map(convert).collect::<Result<_, _>>()?)
+        }
+        other => return Err(src(format!("unsupported source value {other:?}"))),
+    })
+}
+
+fn size(v: &Value) -> usize {
+    16 + match v {
+        Value::Str(s) => s.len(),
+        Value::List(l) => l.iter().map(size).sum(),
+        _ => 0,
+    }
+}
+
+impl SourceTxn {
+    pub fn snapshot(&self) -> Option<u64> {
+        self.snapshot
+    }
+
+    pub fn interrupt_handle(&self) -> Arc<InterruptHandle> {
+        self.conn.interrupt_handle()
+    }
+
+    pub fn query(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+        charge: &mut dyn FnMut(usize) -> Result<(), VirtualError>,
+    ) -> Result<Vec<Vec<Value>>, VirtualError> {
+        let params = binds.iter().map(bind).collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = self.conn.prepare(sql).map_err(classify)?;
+        let mut rows = stmt.query(params_from_iter(params)).map_err(classify)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(classify)? {
+            let width = row.as_ref().column_count();
+            let mut values = Vec::with_capacity(width);
+            for i in 0..width {
+                values.push(convert(row.get::<_, DValue>(i).map_err(classify)?)?);
+            }
+            charge(values.iter().map(size).sum::<usize>() + 24)?;
+            out.push(values);
+        }
+        Ok(out)
+    }
+
+    pub fn columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
+        let name = table
+            .split('.')
+            .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(".");
+        let mut stmt = self
+            .conn
+            .prepare(&format!("DESCRIBE SELECT * FROM {name}"))
+            .map_err(classify)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(classify)?;
+        rows.map(|r| r.map(|(n, t)| (n, ColumnType::parse(&t))).map_err(classify))
+            .collect()
+    }
+}
