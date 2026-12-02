@@ -1,7 +1,7 @@
 //! Mapping of relational tables onto a read-only virtual graph.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use brainwire_core::value::Value;
 use serde::{Deserialize, Serialize};
@@ -116,6 +116,48 @@ pub struct EdgeTable {
 pub struct Endpoint {
     pub label: String,
     pub columns: Vec<String>,
+}
+
+impl SourceSpec {
+    /// File paths resolved against `base` and canonicalised, so a stored definition does not
+    /// depend on the directory it was created in. Connection strings (`postgres:…`) and URLs
+    /// (`s3://…`) are left as they are.
+    pub fn resolve_paths(&self, base: &Path) -> Result<Self, MappingError> {
+        let file = |p: &Path| {
+            std::fs::canonicalize(base.join(p))
+                .map_err(|e| MappingError(format!("cannot resolve {}: {e}", p.display())))
+        };
+        let text = |p: &str| file(Path::new(p)).map(|p| p.display().to_string());
+        Ok(match self {
+            Self::DuckDb { path } => Self::DuckDb { path: file(path)? },
+            Self::DuckLake {
+                catalog,
+                data_path,
+                snapshot,
+            } => {
+                let (lake, rest) = match catalog.strip_prefix("ducklake:") {
+                    Some(rest) => ("ducklake:", rest),
+                    None => ("", catalog.as_str()),
+                };
+                let catalog = match rest.split_once(':') {
+                    Some(("sqlite", path)) => format!("{lake}sqlite:{}", text(path)?),
+                    // Another backend's connection string.
+                    Some((scheme, _)) if scheme.len() > 1 => catalog.clone(),
+                    // A DuckDB catalog file.
+                    _ => format!("{lake}{}", text(rest)?),
+                };
+                let data_path = match data_path {
+                    Some(d) if !d.contains("://") => Some(text(d)?),
+                    other => other.clone(),
+                };
+                Self::DuckLake {
+                    catalog,
+                    data_path,
+                    snapshot: *snapshot,
+                }
+            }
+        })
+    }
 }
 
 fn err<T>(msg: String) -> Result<T, MappingError> {
@@ -464,6 +506,68 @@ mod tests {
         v["nodes"][1]["acl"] = serde_json::Value::Null;
         let e = parse(v).unwrap_err().0;
         assert!(e.contains("Customer") && e.contains("governed"), "{e}");
+    }
+
+    #[test]
+    fn source_paths_resolve_against_a_base() {
+        let base = tempfile::tempdir().unwrap();
+        let b = base.path();
+        for f in ["shop.duckdb", "meta.sqlite", "lake.duckdb"] {
+            std::fs::write(b.join(f), b"").unwrap();
+        }
+        std::fs::create_dir(b.join("files")).unwrap();
+        let canon = |f: &str| {
+            std::fs::canonicalize(b.join(f))
+                .unwrap()
+                .display()
+                .to_string()
+        };
+        let duck = SourceSpec::DuckDb {
+            path: "shop.duckdb".into(),
+        };
+        assert_eq!(
+            duck.resolve_paths(b).unwrap(),
+            SourceSpec::DuckDb {
+                path: canon("shop.duckdb").into()
+            }
+        );
+        let lake = |catalog: &str, data_path: Option<&str>| SourceSpec::DuckLake {
+            catalog: catalog.into(),
+            data_path: data_path.map(Into::into),
+            snapshot: SnapshotSpec::Latest,
+        };
+        let cases = [
+            (
+                lake("sqlite:meta.sqlite", Some("files")),
+                lake(
+                    &format!("sqlite:{}", canon("meta.sqlite")),
+                    Some(&canon("files")),
+                ),
+            ),
+            (
+                lake("ducklake:sqlite:meta.sqlite", None),
+                lake(&format!("ducklake:sqlite:{}", canon("meta.sqlite")), None),
+            ),
+            (
+                lake("lake.duckdb", Some("s3://bucket/lake/")),
+                lake(&canon("lake.duckdb"), Some("s3://bucket/lake/")),
+            ),
+            // A connection string is not a path.
+            (
+                lake("ducklake:postgres:dbname=lake", Some("files")),
+                lake("ducklake:postgres:dbname=lake", Some(&canon("files"))),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(input.resolve_paths(b).unwrap(), expected);
+        }
+        assert!(SourceSpec::DuckDb {
+            path: "missing.duckdb".into()
+        }
+        .resolve_paths(b)
+        .unwrap_err()
+        .0
+        .contains("missing.duckdb"));
     }
 
     #[test]

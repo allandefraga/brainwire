@@ -31,6 +31,11 @@ fn path_of(data_dir: &Path, name: &str) -> Result<PathBuf, MappingError> {
     Ok(definitions_dir(data_dir).join(format!("{name}.json")))
 }
 
+/// Whether a virtual graph named `name` is defined (stored graphs must not take the name).
+pub fn exists(data_dir: &Path, name: &str) -> bool {
+    path_of(data_dir, name).is_ok_and(|p| p.is_file())
+}
+
 pub fn save(data_dir: &Path, name: &str, mapping: &VirtualMapping) -> Result<(), MappingError> {
     let target = path_of(data_dir, name)?;
     mapping.validate()?;

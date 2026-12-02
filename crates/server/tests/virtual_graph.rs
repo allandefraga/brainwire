@@ -300,6 +300,45 @@ fn create_refuses_invalid_mapping_and_name_clash() {
 }
 
 #[test]
+fn db_create_refuses_a_virtual_graph_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    create_graph(root, "shop", false);
+    let out = run(root, &["db", "create", "shop"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("virtual graph"),
+        "{out:?}"
+    );
+    assert!(!root.join("data/shop").exists());
+    ok(run(root, &["db", "create", "other"]));
+}
+
+#[test]
+fn create_stores_absolute_source_paths() {
+    // `serve` may start in another directory than `vgraph create` ran in.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    source(&root.join("shop.duckdb"), CUSTOMERS);
+    let relative = mapping(Path::new("shop.duckdb"), false);
+    std::fs::write(root.join("shop.json"), relative).unwrap();
+    ok(run(
+        root,
+        &["vgraph", "create", "shop", "--mapping", "shop.json"],
+    ));
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("data/.vgraphs/shop.json")).unwrap(),
+    )
+    .unwrap();
+    let expected = std::fs::canonicalize(root.join("shop.duckdb")).unwrap();
+    assert_eq!(
+        saved["source"]["path"],
+        expected.display().to_string(),
+        "{saved}"
+    );
+}
+
+#[test]
 fn bolt_reads_virtual_nodes() {
     let dir = tempfile::tempdir().unwrap();
     create_graph(dir.path(), "shop", false);

@@ -498,6 +498,9 @@ pub fn metrics(name: &str, json: bool, config: Option<&Path>) -> Result<(), Stri
 }
 
 pub fn create(name: &str, ontology: Option<&Path>, config: Option<&Path>) -> Result<(), String> {
+    if brainwire_virtual::catalog::exists(&load_config(config)?.server.data_dir, name) {
+        return Err(format!("{name:?} is already the name of a virtual graph"));
+    }
     let mapping = ontology.map(read_ontology).transpose()?;
     if let Some(typed) = mapping
         .as_ref()
@@ -627,6 +630,14 @@ pub fn vgraph_create(
         None => VirtualMapping::from_json(&text).map_err(|e| e.to_string())?,
     };
     parsed.validate().map_err(|e| e.to_string())?;
+    // `serve` may run in another directory: store absolute paths.
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let mut parsed = parsed;
+    parsed.source = parsed
+        .source
+        .resolve_paths(&cwd)
+        .map_err(|e| e.to_string())?;
     let source = DuckSource::open(&parsed.source, &crate::databases::duck_options(&config))
         .map_err(|e| e.to_string())?;
     let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
