@@ -246,3 +246,84 @@ jobs:
             target/debug/deps
             target/debug/.fingerprint
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+  virtual:
+    name: Virtual graphs (DuckDB)
+    runs-on: ubuntu-24.04
+    # The bundled DuckDB C++ build is slow and runs one job at a time.
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CXXFLAGS: -g0
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install RocksDB build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang libclang-dev cmake pkg-config
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal --component clippy
+
+      - name: Restore Rust build artifacts
+        id: rust-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ runner.os }}-rust-virtual-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-virtual-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies and DuckLake extensions
+        run: |
+          python -m pip install neo4j==5.28.4 duckdb==1.5.5
+          python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL ducklake; INSTALL sqlite; LOAD ducklake; LOAD sqlite')"
+          # The Rust crate bundles the same DuckDB, so these extensions load in both.
+          echo "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$HOME/.duckdb/extensions" >> "$GITHUB_ENV"
+
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Test the virtual crate
+        run: cargo test -p brainwire-virtual --features duckdb --locked
+
+      - name: Test virtual graphs over Bolt
+        run: cargo test -p brainwire-server --features virtual-duckdb --locked --test virtual_graph
+
+      - name: Run Clippy with the virtual features
+        run: |
+          cargo clippy -p brainwire-virtual --features duckdb --all-targets --locked -- -D warnings
+          cargo clippy -p brainwire-server --features virtual-duckdb --all-targets --locked -- -D warnings
+
+      - name: Build the server with virtual graphs
+        run: cargo build -p brainwire-server --features virtual-duckdb --bins --locked
+
+      - name: Verify virtual graphs against the stored-graph oracle
+        run: |
+          python -m unittest crates/server/tests/test_virtual_differential.py
+          python crates/server/tests/virtual_differential.py --binary target/debug/brainwire
+
+      - name: Save Rust build artifacts
+        if: ${{ always() && !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
