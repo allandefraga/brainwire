@@ -34,3 +34,16 @@ fn save_refuses_existing_and_bad_names() {
         assert!(remove(dir.path(), bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn save_refuses_an_invalid_mapping() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = mapping();
+    bad.nodes[0].key.clear();
+    assert!(save(dir.path(), "bad", &bad).is_err());
+    let left: Vec<_> = std::fs::read_dir(definitions_dir(dir.path()))
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(load_all(dir.path()).unwrap().is_empty());
+}

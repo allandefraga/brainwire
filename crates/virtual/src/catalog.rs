@@ -33,6 +33,7 @@ fn path_of(data_dir: &Path, name: &str) -> Result<PathBuf, MappingError> {
 
 pub fn save(data_dir: &Path, name: &str, mapping: &VirtualMapping) -> Result<(), MappingError> {
     let target = path_of(data_dir, name)?;
+    mapping.validate()?;
     let dir = definitions_dir(data_dir);
     fs::create_dir_all(&dir).map_err(io)?;
     let json = serde_json::to_vec_pretty(mapping).map_err(|e| MappingError(e.to_string()))?;
