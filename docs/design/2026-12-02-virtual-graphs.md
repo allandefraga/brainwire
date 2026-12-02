@@ -344,6 +344,27 @@ hold source facts. One query traverses both.
 The oracle for every phase is the same mapping loaded into a stored Brainwire
 graph: results must match row for row, including ACL.
 
+## V1 implementation notes
+
+Decided while planning V1
+([plan](../superpowers/plans/2026-12-02-virtual-graph-v1.md)); they narrow
+this design for V1 only:
+
+- V1 renders DuckDB SQL from a small internal SQL AST. DataFusion arrives with
+  the local operators in V2 and the extra dialects in V3; for one dialect it
+  would add hundreds of crates to the build.
+- The visibility filter in SQL is a DuckDB scalar function that calls
+  `ReadVisibility::is_visible`, so there is still one ACL semantics. Returned
+  nodes are re-checked in Rust and a failure aborts the query.
+- The oracle loads the stored graph through the Python client inside the
+  differential harness. Teaching the DuckLake sync keyed edges and typed keys
+  is deferred.
+- Undirected relationships are refused in V1, along with the other constructs
+  that arrive with the topology tier.
+- Virtual graph definitions live in `data_dir/.vgraphs/` and load at server
+  start. Results are materialised per RUN within the query budget.
+- No `Source` trait until a second source kind exists (V3).
+
 ## Measurement targets (all **Not measured**)
 
 | Measure | Target | Baseline |
