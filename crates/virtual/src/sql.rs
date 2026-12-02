@@ -111,6 +111,18 @@ fn quote_path(s: &str) -> String {
     s.split('.').map(quote_ident).collect::<Vec<_>>().join(".")
 }
 
+const CAST_TYPES: [&str; 5] = ["VARCHAR", "BIGINT", "DOUBLE", "BOOLEAN", "VARCHAR[]"];
+
+/// Function names come from translator code only; refuse anything that is not a plain identifier.
+fn assert_func_name(n: &str) {
+    let mut c = n.chars();
+    let ok = c
+        .next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|f| f.is_ascii_alphanumeric() || f == '_');
+    assert!(ok, "function name {n:?} is not a plain identifier");
+}
+
 struct Renderer {
     max_bind: usize,
 }
@@ -147,11 +159,11 @@ pub(crate) fn render(query: &SqlQuery, binds: &[Value]) -> String {
 impl Renderer {
     fn table(&mut self, t: &TableRef) -> String {
         let mut s = quote_path(&t.name);
-        if let Some(v) = t.at_version {
-            s.push_str(&format!(" AT (VERSION => {v})"));
-        }
         if !t.alias.is_empty() {
             s.push_str(&format!(" AS {}", quote_ident(&t.alias)));
+        }
+        if let Some(v) = t.at_version {
+            s.push_str(&format!(" AT (VERSION => {v})"));
         }
         s
     }
@@ -278,6 +290,7 @@ impl Renderer {
                 args,
                 filter,
             } => {
+                assert_func_name(name);
                 let mut s = format!(
                     "{name}({}{})",
                     if *distinct { "DISTINCT " } else { "" },
@@ -306,7 +319,13 @@ impl Renderer {
                 s.push_str(" END");
                 s
             }
-            SqlExpr::Cast(x, ty) => format!("CAST({} AS {ty})", self.expr(x)),
+            SqlExpr::Cast(x, ty) => {
+                assert!(
+                    CAST_TYPES.contains(&ty.as_str()),
+                    "cast type {ty:?} not allowed"
+                );
+                format!("CAST({} AS {ty})", self.expr(x))
+            }
         }
     }
 }
@@ -360,7 +379,7 @@ mod tests {
         t.at_version = Some(7);
         assert_eq!(
             render(&q(sel(t)), &[]),
-            "SELECT * FROM \"lake\".\"person\" AT (VERSION => 7) AS \"p\""
+            "SELECT * FROM \"lake\".\"person\" AS \"p\" AT (VERSION => 7)"
         );
     }
 
@@ -424,6 +443,37 @@ mod tests {
         assert_eq!(
             render(&q(Select { items: vec![SelectItem::Expr(e, Some("n".into()))], ..sel(tref("t", "")) }), &[]),
             "SELECT count(DISTINCT \"t\".\"a\") FILTER (WHERE (\"t\".\"b\" IS NOT NULL)) AS \"n\" FROM \"t\""
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not a plain identifier")]
+    fn refuses_bad_function_name() {
+        let e = SqlExpr::Func {
+            name: "x); DROP".into(),
+            distinct: false,
+            args: vec![],
+            filter: None,
+        };
+        render(
+            &q(Select {
+                items: vec![SelectItem::Expr(e, None)],
+                ..sel(tref("t", ""))
+            }),
+            &[],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not allowed")]
+    fn refuses_bad_cast_type() {
+        let e = SqlExpr::Cast(Box::new(SqlExpr::Null), "INT); --".into());
+        render(
+            &q(Select {
+                items: vec![SelectItem::Expr(e, None)],
+                ..sel(tref("t", ""))
+            }),
+            &[],
         );
     }
 }
