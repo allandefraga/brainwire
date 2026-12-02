@@ -20,6 +20,9 @@ brainwire-store = { path = "../store" }
 brainwire-cypher = { path = "../cypher" }
 brainwire-tui = { path = "../tui" }
 brainwire-bolt = { path = "../bolt" }
+brainwire-virtual = { path = "../virtual" }
+# Only for the tests, which build the source databases; pinned like brainwire-virtual.
+duckdb = { version = "=1.10505.0", features = ["bundled"], optional = true }
 tokio.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
@@ -29,6 +32,9 @@ openraft.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 libc = "0.2"
+
+[features]
+virtual-duckdb = ["brainwire-virtual/duckdb", "dep:duckdb"]
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms", "background_threads_runtime_support"] }

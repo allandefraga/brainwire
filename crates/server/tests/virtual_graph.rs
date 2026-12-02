@@ -1,0 +1,457 @@
+//! Virtual graphs end to end: the `vgraph` CLI and Bolt sessions against a spawned server.
+#![cfg(feature = "virtual-duckdb")]
+use brainwire_bolt::{
+    chunk::encode_message,
+    handshake::MAGIC,
+    packstream::{pack, unpack, PackValue},
+};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn command(root: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_brainwire"));
+    c.current_dir(root);
+    for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("BRAINWIRE_")) {
+        c.env_remove(key);
+    }
+    c.env("BRAINWIRE_SERVER_DATA_DIR", root.join("data"))
+        .env("BRAINWIRE_SERVER_DEFAULT_DATABASE", "default")
+        .env("BRAINWIRE_MEMORY_CACHE", "64MiB")
+        .env("BRAINWIRE_MEMORY_MEMTABLES", "16MiB")
+        .env("BRAINWIRE_MEMORY_QUERY", "64MiB");
+    c
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    command(root).args(args).output().unwrap()
+}
+
+fn ok(out: Output) -> String {
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn source(path: &Path, sql: &str) {
+    duckdb::Connection::open(path)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+const CUSTOMERS: &str = "
+CREATE TABLE customers(customer_id BIGINT, name VARCHAR, acl_allow VARCHAR[]);
+INSERT INTO customers VALUES (1,'Ana',['user:a']), (2,'Bo',['user:b']), (3,'Cy',['user:a','user:b']);
+CREATE VIEW slow AS SELECT i AS id, i AS n, ['user:a'] AS acl_allow FROM range(10) t(i);";
+
+fn mapping(db: &Path, with_slow: bool) -> String {
+    let slow = if with_slow {
+        r#",{"label":"Slow","table":"slow","key":["id"],"properties":{"n":"n"},"acl":{"allow":"acl_allow"}}"#
+    } else {
+        ""
+    };
+    format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{path}}},"governed":true,
+ "nodes":[{{"label":"Customer","table":"customers","key":["customer_id"],
+   "properties":{{"name":"name"}},"acl":{{"allow":"acl_allow"}}}}{slow}],"edges":[]}}"#,
+        path = serde_json::to_string(&db.display().to_string()).unwrap()
+    )
+}
+
+/// A DuckDB source plus its stored virtual graph `name`.
+fn create_graph(root: &Path, name: &str, with_slow: bool) -> std::path::PathBuf {
+    let db = root.join(format!("{name}.duckdb"));
+    source(&db, CUSTOMERS);
+    let file = root.join(format!("{name}.json"));
+    std::fs::write(&file, mapping(&db, with_slow)).unwrap();
+    ok(run(
+        root,
+        &[
+            "vgraph",
+            "create",
+            name,
+            "--mapping",
+            file.to_str().unwrap(),
+        ],
+    ));
+    db
+}
+
+fn serve(root: &Path, extra: &[(&str, String)]) -> (Server, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let mut cmd = command(root);
+    cmd.arg("serve").env("BRAINWIRE_SERVER_LISTEN", &address);
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let mut server = Server(
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while TcpStream::connect(&address).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+        assert!(Instant::now() < deadline, "server did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (server, address)
+}
+
+struct Bolt(TcpStream);
+impl Bolt {
+    fn connect(address: &str, token: Option<&str>) -> Self {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut greeting = [0; 20];
+        greeting[..4].copy_from_slice(&MAGIC);
+        greeting[4..8].copy_from_slice(&[0, 0, 4, 5]);
+        stream.write_all(&greeting).unwrap();
+        let mut version = [0; 4];
+        stream.read_exact(&mut version).unwrap();
+        let mut client = Self(stream);
+        client.control(0x01, vec![PackValue::Map(vec![])]);
+        let auth = match token {
+            Some(principal) => vec![
+                ("scheme".into(), PackValue::String("basic".into())),
+                ("principal".into(), PackValue::String(principal.into())),
+                ("credentials".into(), PackValue::String("a".repeat(64))),
+            ],
+            None => vec![("scheme".into(), PackValue::String("none".into()))],
+        };
+        client.control(0x6a, vec![PackValue::Map(auth)]);
+        client
+    }
+    fn send(&mut self, tag: u8, fields: Vec<PackValue>) {
+        let mut payload = Vec::new();
+        pack(&PackValue::Struct { tag, fields }, &mut payload);
+        self.0.write_all(&encode_message(&payload)).unwrap();
+    }
+    fn receive(&mut self) -> PackValue {
+        let mut body = Vec::new();
+        loop {
+            let mut header = [0; 2];
+            self.0.read_exact(&mut header).unwrap();
+            let size = usize::from(u16::from_be_bytes(header));
+            if size == 0 && !body.is_empty() {
+                return unpack(&mut body.as_slice()).unwrap();
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            self.0.read_exact(&mut body[start..]).unwrap();
+        }
+    }
+    fn control(&mut self, tag: u8, fields: Vec<PackValue>) {
+        self.send(tag, fields);
+        assert!(matches!(
+            self.receive(),
+            PackValue::Struct { tag: 0x70, .. }
+        ));
+    }
+    fn begin(&mut self, db: &str, visibility: Option<PackValue>) {
+        let mut extra = vec![("db".into(), PackValue::String(db.into()))];
+        if let Some(v) = visibility {
+            extra.push((
+                "tx_metadata".into(),
+                PackValue::Map(vec![("brainwire_visibility".into(), v)]),
+            ));
+        }
+        self.control(0x11, vec![PackValue::Map(extra)]);
+    }
+    fn commit(&mut self) {
+        self.control(0x12, vec![]);
+    }
+    /// RUN then PULL inside the open transaction (or autocommit with `extra`).
+    fn query(
+        &mut self,
+        text: &str,
+        extra: Vec<(String, PackValue)>,
+    ) -> Result<Vec<Vec<PackValue>>, PackValue> {
+        self.send(
+            0x10,
+            vec![
+                PackValue::String(text.into()),
+                PackValue::Map(vec![]),
+                PackValue::Map(extra),
+            ],
+        );
+        match self.receive() {
+            PackValue::Struct { tag: 0x70, .. } => {}
+            PackValue::Struct {
+                tag: 0x7f,
+                mut fields,
+            } => return Err(fields.remove(0)),
+            other => panic!("RUN {text}: {other:?}"),
+        }
+        self.send(0x3f, vec![PackValue::Map(vec![])]);
+        let mut rows = Vec::new();
+        loop {
+            match self.receive() {
+                PackValue::Struct {
+                    tag: 0x71,
+                    mut fields,
+                } => match fields.remove(0) {
+                    PackValue::List(row) => rows.push(row),
+                    other => panic!("invalid record: {other:?}"),
+                },
+                PackValue::Struct { tag: 0x70, .. } => return Ok(rows),
+                PackValue::Struct {
+                    tag: 0x7f,
+                    mut fields,
+                } => return Err(fields.remove(0)),
+                other => panic!("PULL {text}: {other:?}"),
+            }
+        }
+    }
+    /// Autocommit read of a named graph.
+    fn read(&mut self, db: &str, text: &str) -> Result<Vec<Vec<PackValue>>, PackValue> {
+        self.query(text, vec![("db".into(), PackValue::String(db.into()))])
+    }
+}
+
+fn code(failure: &PackValue) -> String {
+    match failure.get("code") {
+        Some(PackValue::String(code)) => code.clone(),
+        other => panic!("no code: {other:?}"),
+    }
+}
+
+fn names(rows: Vec<Vec<PackValue>>) -> Vec<String> {
+    rows.into_iter()
+        .map(|row| match &row[0] {
+            PackValue::String(s) => s.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn create_status_drop_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let created = {
+        let db = root.join("shop.duckdb");
+        source(&db, CUSTOMERS);
+        std::fs::write(root.join("shop.json"), mapping(&db, false)).unwrap();
+        ok(run(
+            root,
+            &["vgraph", "create", "shop", "--mapping", "shop.json"],
+        ))
+    };
+    assert!(created.contains("shop"), "{created}");
+    assert!(created.contains("customers"), "{created}");
+    let status: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["vgraph", "status", "--json"]))).unwrap();
+    assert_eq!(status[0]["name"], "shop");
+    assert_eq!(status[0]["status"], "ok");
+    assert_eq!(status[0]["report"]["rows"]["customers"], 3);
+    ok(run(root, &["vgraph", "status", "shop"]));
+    ok(run(root, &["vgraph", "drop", "shop"]));
+    assert!(!run(root, &["vgraph", "status", "shop"]).status.success());
+    assert!(!run(root, &["vgraph", "drop", "shop"]).status.success());
+}
+
+#[test]
+fn create_refuses_invalid_mapping_and_name_clash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("shop.duckdb");
+    source(&db, CUSTOMERS);
+    let bad = mapping(&db, false).replace("\"customers\"", "\"missing_table\"");
+    std::fs::write(root.join("bad.json"), bad).unwrap();
+    assert!(
+        !run(root, &["vgraph", "create", "shop", "--mapping", "bad.json"])
+            .status
+            .success()
+    );
+    std::fs::write(root.join("good.json"), mapping(&db, false)).unwrap();
+    ok(run(root, &["db", "create", "stored"]));
+    assert!(!run(
+        root,
+        &["vgraph", "create", "stored", "--mapping", "good.json"]
+    )
+    .status
+    .success());
+    assert!(!run(
+        root,
+        &["vgraph", "create", "default", "--mapping", "good.json"]
+    )
+    .status
+    .success());
+    let status = ok(run(root, &["vgraph", "status", "--json"]));
+    assert_eq!(status.trim(), "[]");
+}
+
+#[test]
+fn bolt_reads_virtual_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (_server, address) = serve(dir.path(), &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    let rows = bolt
+        .read("shop", "MATCH (c:Customer) RETURN c.name ORDER BY c.name")
+        .unwrap();
+    assert_eq!(names(rows), ["Ana", "Bo", "Cy"]);
+}
+
+#[test]
+fn bolt_write_is_not_supported() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (_server, address) = serve(dir.path(), &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    let failure = bolt
+        .read("shop", "CREATE (:Customer {name:'Dee'})")
+        .unwrap_err();
+    assert_eq!(code(&failure), "Neo.ClientError.Statement.NotSupported");
+}
+
+fn delegate_policy(root: &Path) -> (String, String) {
+    std::fs::write(
+        root.join("policy.json"),
+        r#"{"principals":[{"id":"delegate","token_sha256":"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb","graphs":{"shop":"read"},"instance_admin":false,"visibility_delegate":true}]}"#,
+    )
+    .unwrap();
+    (
+        "BRAINWIRE_SERVER_AUTH_FILE".into(),
+        root.join("policy.json").display().to_string(),
+    )
+}
+
+fn visible_to(principal: &str) -> PackValue {
+    PackValue::Map(vec![(
+        "principals".into(),
+        PackValue::List(vec![PackValue::String(principal.into())]),
+    )])
+}
+
+#[test]
+fn two_principals_in_parallel_see_their_own_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (key, value) = delegate_policy(dir.path());
+    let (_server, address) = serve(dir.path(), &[(&key, value)]);
+    let mut a = Bolt::connect(&address, Some("delegate"));
+    let mut b = Bolt::connect(&address, Some("delegate"));
+    a.begin("shop", Some(visible_to("user:a")));
+    b.begin("shop", Some(visible_to("user:b")));
+    let q = "MATCH (c:Customer) RETURN c.name ORDER BY c.name";
+    // Interleaved: each answer reflects only its own transaction's visibility.
+    assert_eq!(names(a.query(q, vec![]).unwrap()), ["Ana", "Cy"]);
+    assert_eq!(names(b.query(q, vec![]).unwrap()), ["Bo", "Cy"]);
+    assert_eq!(names(a.query(q, vec![]).unwrap()), ["Ana", "Cy"]);
+    a.commit();
+    b.commit();
+    // A delegate that omits visibility is denied, as on a stored graph.
+    let mut c = Bolt::connect(&address, Some("delegate"));
+    assert!(c.read("shop", q).is_err());
+}
+
+#[test]
+fn bolt_timeout_interrupts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = create_graph(dir.path(), "shop", true);
+    // Slow only once serving: creating the graph validated the fast definition.
+    source(
+        &db,
+        "CREATE OR REPLACE VIEW slow AS
+         SELECT 1 AS id, sum(a.i * b.i) AS n, ['user:a'] AS acl_allow FROM range(300000) a(i), range(30000) b(i);",
+    );
+    let (_server, address) = serve(
+        dir.path(),
+        &[("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "300".into())],
+    );
+    let mut bolt = Bolt::connect(&address, None);
+    let started = Instant::now();
+    let failure = bolt.read("shop", "MATCH (s:Slow) RETURN s.n").unwrap_err();
+    assert_eq!(
+        code(&failure),
+        "Neo.ClientError.Statement.ExecutionTimedOut"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    // The session recovers and the next query is not interrupted.
+    bolt.control(0x0f, vec![]);
+    assert_eq!(
+        names(
+            bolt.read("shop", "MATCH (c:Customer) RETURN c.name ORDER BY c.name")
+                .unwrap()
+        ),
+        ["Ana", "Bo", "Cy"]
+    );
+}
+
+#[test]
+fn missing_source_does_not_block_other_graphs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lost = create_graph(root, "lost", false);
+    create_graph(root, "shop", false);
+    std::fs::remove_file(&lost).unwrap();
+    let status: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["vgraph", "status", "--json"]))).unwrap();
+    let state = |name: &str| {
+        status
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(state("lost"), "failed");
+    assert_eq!(state("shop"), "ok");
+    let (_server, address) = serve(root, &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    assert_eq!(
+        names(
+            bolt.read("shop", "MATCH (c:Customer) RETURN c.name ORDER BY c.name")
+                .unwrap()
+        )
+        .len(),
+        3
+    );
+    let failure = bolt
+        .read("lost", "MATCH (c:Customer) RETURN c.name")
+        .unwrap_err();
+    assert_eq!(code(&failure), "Neo.ClientError.Database.DatabaseNotFound");
+}
+
+#[test]
+fn stored_graphs_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    ok(run(dir.path(), &["db", "create", "stored"]));
+    let listed = ok(run(dir.path(), &["db", "list"]));
+    assert!(listed.lines().any(|l| l == "stored"), "{listed}");
+    assert!(
+        !listed.contains("vgraphs") && !listed.contains("shop"),
+        "{listed}"
+    );
+    let (_server, address) = serve(dir.path(), &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    let rows = bolt.read("stored", "RETURN 1 AS one").unwrap();
+    assert_eq!(rows, vec![vec![PackValue::Int(1)]]);
+    let rows = bolt.read("default", "RETURN 2 AS two").unwrap();
+    assert_eq!(rows, vec![vec![PackValue::Int(2)]]);
+}

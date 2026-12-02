@@ -19,6 +19,9 @@ use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
 #[path = "standalone_requests.rs"]
 mod standalone_requests;
+#[cfg(feature = "virtual-duckdb")]
+#[path = "virtual_engine.rs"]
+mod virtual_engine;
 
 enum Command {
     SetAccess(AccessContext, mpsc::Sender<Result<(), EngineError>>),
@@ -410,6 +413,30 @@ fn worker(
                 if read_only {
                     query_access.write = false;
                 }
+                #[cfg(feature = "virtual-duckdb")]
+                if let Some(graph) = databases.virtual_graph(name) {
+                    let deadline = match transaction_deadline(&databases, timeout) {
+                        Ok(deadline) => deadline,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    };
+                    // A visibility that sees everything needs no row filter.
+                    let visibility = visibility.filter(|visibility| !visibility.sees_everything());
+                    virtual_engine::serve(
+                        &receiver,
+                        &databases,
+                        &graph,
+                        visibility,
+                        deadline,
+                        name,
+                        &mut access,
+                        &pressure,
+                        reply,
+                    );
+                    continue;
+                }
                 let standalone_request = if let (Some(seed), None) = (&request_id, &replica) {
                     match standalone_requests::identified_scope(
                         &access,
@@ -478,26 +505,12 @@ fn worker(
                         }
                     }
                 }
-                let deadline = match timeout {
-                    Some((started, client_timeout)) => {
-                        let timeout = databases
-                            .query_limits()
-                            .timeout
-                            .map_or(client_timeout, |server_timeout| {
-                                server_timeout.min(client_timeout)
-                            });
-                        match started.checked_add(timeout) {
-                            Some(deadline) => Some(deadline),
-                            None => {
-                                let _ = reply.send(Err(error(
-                                    "Neo.ClientError.Request.Invalid",
-                                    "transaction timeout exceeds supported duration",
-                                )));
-                                continue;
-                            }
-                        }
+                let deadline = match transaction_deadline(&databases, timeout) {
+                    Ok(deadline) => deadline,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
                     }
-                    None => None,
                 };
                 let mut transaction = match QueryTransaction::begin_with_pool(
                     &database,
@@ -1095,6 +1108,26 @@ fn lazy_run<'db>(
     })
 }
 
+/// The instant a transaction must end by: the earlier of the client's and the server's timeout.
+fn transaction_deadline(
+    databases: &Databases,
+    timeout: Option<(Instant, Duration)>,
+) -> Result<Option<Instant>, EngineError> {
+    let Some((started, client_timeout)) = timeout else {
+        return Ok(None);
+    };
+    let timeout = databases
+        .query_limits()
+        .timeout
+        .map_or(client_timeout, |server| server.min(client_timeout));
+    started.checked_add(timeout).map(Some).ok_or_else(|| {
+        error(
+            "Neo.ClientError.Request.Invalid",
+            "transaction timeout exceeds supported duration",
+        )
+    })
+}
+
 fn timeout_error() -> EngineError {
     error(
         "Neo.ClientError.Statement.ExecutionTimedOut",
@@ -1104,11 +1137,11 @@ fn timeout_error() -> EngineError {
 
 /// Wait for session cleanup after storage resources and the replicated writer
 /// permit have been dropped. Retain result accounting until buffered rows clear.
-fn expired_transaction(
+fn expired_transaction<T>(
     receiver: &mpsc::Receiver<Command>,
     access: &mut AccessContext,
     mut first: Option<Command>,
-    retained_memory: brainwire_cypher::exec::QueryMemoryLease,
+    retained_memory: T,
 ) {
     loop {
         let command = match first.take().or_else(|| receiver.recv().ok()) {

@@ -46,6 +46,12 @@ pub struct ServerSection {
     /// Experimental standalone request ledger; new graphs only, authenticated.
     pub request_ledger: bool,
     pub relationship_indexes: bool,
+    /// DuckDB memory limit per virtual graph, in MiB.
+    pub virtual_duckdb_memory_mib: u64,
+    /// DuckDB threads per virtual graph.
+    pub virtual_duckdb_threads: u16,
+    /// Directory the DuckLake extension loads from; nothing is downloaded at runtime.
+    pub virtual_duckdb_extension_dir: Option<PathBuf>,
 }
 
 impl Default for ServerSection {
@@ -66,6 +72,9 @@ impl Default for ServerSection {
             checkpoint_dir: None,
             request_ledger: false,
             relationship_indexes: false,
+            virtual_duckdb_memory_mib: 256,
+            virtual_duckdb_threads: 2,
+            virtual_duckdb_extension_dir: None,
         }
     }
 }
@@ -131,7 +140,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 19] = [
+pub(crate) const KEYS: [&str; 22] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -146,6 +155,9 @@ pub(crate) const KEYS: [&str; 19] = [
     "server.checkpoint_dir",
     "server.request_ledger",
     "server.relationship_indexes",
+    "server.virtual_duckdb_memory_mib",
+    "server.virtual_duckdb_threads",
+    "server.virtual_duckdb_extension_dir",
     "memory.cache",
     "memory.memtables",
     "memory.query",
@@ -209,6 +221,12 @@ struct FileServerSection {
     #[serde(default)]
     request_ledger: Option<bool>,
     relationship_indexes: Option<bool>,
+    #[serde(default)]
+    virtual_duckdb_memory_mib: Option<u64>,
+    #[serde(default)]
+    virtual_duckdb_threads: Option<u16>,
+    #[serde(default)]
+    virtual_duckdb_extension_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -349,6 +367,28 @@ fn apply_file(
         config.server.checkpoint_dir = Some(nonblank_path("server.checkpoint_dir", path_value)?);
         sources.insert("server.checkpoint_dir", Source::File(path.to_path_buf()));
     }
+    if let Some(v) = file.server.virtual_duckdb_memory_mib {
+        config.server.virtual_duckdb_memory_mib = v;
+        sources.insert(
+            "server.virtual_duckdb_memory_mib",
+            Source::File(path.to_path_buf()),
+        );
+    }
+    if let Some(v) = file.server.virtual_duckdb_threads {
+        config.server.virtual_duckdb_threads = v;
+        sources.insert(
+            "server.virtual_duckdb_threads",
+            Source::File(path.to_path_buf()),
+        );
+    }
+    if let Some(value) = file.server.virtual_duckdb_extension_dir {
+        config.server.virtual_duckdb_extension_dir =
+            Some(nonblank_path("server.virtual_duckdb_extension_dir", value)?);
+        sources.insert(
+            "server.virtual_duckdb_extension_dir",
+            Source::File(path.to_path_buf()),
+        );
+    }
     if let Some(value) = file.server.relationship_indexes {
         config.server.relationship_indexes = value;
         sources.insert(
@@ -475,6 +515,37 @@ fn apply_env(
         sources.insert("server.checkpoint_dir", Source::Env(var));
     }
 
+    let var = env_var_name("server.virtual_duckdb_memory_mib");
+    if let Some(value) = env.get(&var) {
+        config.server.virtual_duckdb_memory_mib =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.virtual_duckdb_memory_mib".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.virtual_duckdb_memory_mib", Source::Env(var));
+    }
+    let var = env_var_name("server.virtual_duckdb_threads");
+    if let Some(value) = env.get(&var) {
+        config.server.virtual_duckdb_threads =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.virtual_duckdb_threads".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.virtual_duckdb_threads", Source::Env(var));
+    }
+    let var = env_var_name("server.virtual_duckdb_extension_dir");
+    if let Some(value) = env.get(&var) {
+        config.server.virtual_duckdb_extension_dir = Some(nonblank_path(
+            "server.virtual_duckdb_extension_dir",
+            PathBuf::from(value),
+        )?);
+        sources.insert("server.virtual_duckdb_extension_dir", Source::Env(var));
+    }
+
     let var = env_var_name("server.relationship_indexes");
     if let Some(value) = env.get(&var) {
         config.server.relationship_indexes = value.parse().map_err(|_| ConfigError::BadValue {
@@ -586,6 +657,16 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.query_timeout_ms must be between 1 and 3600000".into(),
         ));
     }
+    if config.server.virtual_duckdb_memory_mib == 0 {
+        return Err(ConfigError::Invalid(
+            "server.virtual_duckdb_memory_mib must be positive".into(),
+        ));
+    }
+    if config.server.virtual_duckdb_threads == 0 {
+        return Err(ConfigError::Invalid(
+            "server.virtual_duckdb_threads must be positive".into(),
+        ));
+    }
     if config.server.shutdown_grace_ms > 3_600_000 {
         return Err(ConfigError::Invalid(
             "server.shutdown_grace_ms must be between 0 and 3600000".into(),
@@ -677,6 +758,13 @@ pub fn default_file() -> String {
          # Checkpoints, restore/fork and automatic replay are not qualified.\n\
          # request_ledger = false\n\
          # relationship_indexes = false\n\
+         \n\
+         # Virtual graphs (builds with the virtual-duckdb feature): DuckDB memory in MiB and\n\
+         # threads per graph, and the directory the DuckLake extension loads from. The\n\
+         # extension is never downloaded at runtime.\n\
+         # virtual_duckdb_memory_mib = 256\n\
+         # virtual_duckdb_threads = 2\n\
+         # virtual_duckdb_extension_dir = \"/opt/duckdb-extensions\"\n\
          \n\
          [memory]\n\
          # Leave these unset for detected host/container defaults. Commented values are legacy examples, not detected defaults.\n\
@@ -844,6 +932,14 @@ fn value_text(config: &Config, key: &str) -> String {
         "server.tls_key_file" => config
             .server
             .tls_key_file
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<unset>".into()),
+        "server.virtual_duckdb_memory_mib" => config.server.virtual_duckdb_memory_mib.to_string(),
+        "server.virtual_duckdb_threads" => config.server.virtual_duckdb_threads.to_string(),
+        "server.virtual_duckdb_extension_dir" => config
+            .server
+            .virtual_duckdb_extension_dir
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "<unset>".into()),
@@ -1222,6 +1318,35 @@ mod tests {
                 &env(&[("BRAINWIRE_SERVER_MAX_DECODED_MESSAGE", invalid)])
             )
             .is_err());
+        }
+    }
+
+    #[test]
+    fn virtual_duckdb_keys_default_parse_and_validate() {
+        let loaded = load(None, &env(&[])).unwrap();
+        assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 256);
+        assert_eq!(loaded.config.server.virtual_duckdb_threads, 2);
+        assert_eq!(loaded.config.server.virtual_duckdb_extension_dir, None);
+        let loaded = load(
+            None,
+            &env(&[
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "512"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "4"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 512);
+        assert_eq!(loaded.config.server.virtual_duckdb_threads, 4);
+        assert!(describe(&loaded).iter().any(|(key, value, _)| *key
+            == "server.virtual_duckdb_extension_dir"
+            && value == "/ext"));
+        for (key, value) in [
+            ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "0"),
+            ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "0"),
+            ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", " "),
+        ] {
+            assert!(load(None, &env(&[(key, value)])).is_err(), "{key}");
         }
     }
 
@@ -1605,6 +1730,9 @@ mod tests {
                 ("BRAINWIRE_SERVER_CHECKPOINT_DIR", "/backups"),
                 ("BRAINWIRE_SERVER_REQUEST_LEDGER", "false"),
                 ("BRAINWIRE_SERVER_RELATIONSHIP_INDEXES", "true"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "512"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "4"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
                 ("BRAINWIRE_MEMORY_CACHE", "1GiB"),
                 ("BRAINWIRE_MEMORY_MEMTABLES", "64MiB"),
                 ("BRAINWIRE_MEMORY_QUERY", "128MiB"),

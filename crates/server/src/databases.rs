@@ -23,6 +23,8 @@ pub struct Databases {
     request_ledger: bool,
     relationship_indexes: bool,
     standalone: bool,
+    #[cfg(feature = "virtual-duckdb")]
+    virtuals: BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>,
 }
 
 /// Runs online index builds and drops of one database in bounded batches.
@@ -61,6 +63,28 @@ fn resources(config: &Config) -> Result<Resources, String> {
         id_block: 1024,
         conflict_history_keys: 1_000_000,
     }))
+}
+
+#[cfg(feature = "virtual-duckdb")]
+pub(crate) fn duck_options(config: &Config) -> brainwire_virtual::duck::DuckOptions {
+    brainwire_virtual::duck::DuckOptions {
+        memory_limit_mib: config.server.virtual_duckdb_memory_mib,
+        threads: config.server.virtual_duckdb_threads,
+        extension_dir: config.server.virtual_duckdb_extension_dir.clone(),
+    }
+}
+
+/// Without the feature a definition cannot be served; say so once instead of failing silently.
+#[cfg(not(feature = "virtual-duckdb"))]
+fn warn_virtuals_ignored(data_dir: &std::path::Path) {
+    let defined = fs::read_dir(brainwire_virtual::catalog::definitions_dir(data_dir))
+        .is_ok_and(|mut entries| entries.next().is_some());
+    if defined {
+        eprintln!(
+            "warning: virtual graph definitions exist but this build has no virtual graph \
+             support; they are not loaded"
+        );
+    }
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -196,6 +220,8 @@ impl Databases {
             request_ledger: config.server.request_ledger,
             relationship_indexes: config.server.relationship_indexes,
             standalone: discover,
+            #[cfg(feature = "virtual-duckdb")]
+            virtuals: BTreeMap::new(),
         };
         if !discover {
             return Ok(registry);
@@ -213,7 +239,45 @@ impl Databases {
             }
         }
         registry.create(&config.server.default_database)?;
-        Ok(registry)
+        #[cfg(feature = "virtual-duckdb")]
+        {
+            let mut registry = registry;
+            registry.load_virtuals(config)?;
+            Ok(registry)
+        }
+        #[cfg(not(feature = "virtual-duckdb"))]
+        {
+            warn_virtuals_ignored(&registry.data_dir);
+            Ok(registry)
+        }
+    }
+
+    /// Opens every defined virtual graph. A source that fails to open is skipped with a logged
+    /// error, so one missing file never blocks the stored graphs or the other virtual graphs.
+    #[cfg(feature = "virtual-duckdb")]
+    fn load_virtuals(&mut self, config: &Config) -> Result<(), String> {
+        let options = duck_options(config);
+        let definitions = brainwire_virtual::catalog::load_all(&self.data_dir)
+            .map_err(|error| format!("cannot load virtual graph definitions: {error}"))?;
+        for (name, mapping) in definitions {
+            if self.get(&name).is_some() {
+                return Err(format!(
+                    "virtual graph {name:?} has the same name as a stored graph"
+                ));
+            }
+            match brainwire_virtual::graph::VirtualGraph::open(&name, mapping, &options) {
+                Ok(graph) => {
+                    self.virtuals.insert(name, Arc::new(graph));
+                }
+                Err(error) => eprintln!("virtual graph {name}: skipped, {error}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "virtual-duckdb")]
+    pub fn virtual_graph(&self, name: &str) -> Option<Arc<brainwire_virtual::graph::VirtualGraph>> {
+        self.virtuals.get(name).cloned()
     }
 
     /// Start background index jobs for every open and later created database.

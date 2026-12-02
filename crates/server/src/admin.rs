@@ -589,6 +589,131 @@ pub fn check(name: &str, json: bool, config: Option<&Path>) -> Result<(), String
     Ok(())
 }
 
+#[cfg(not(feature = "virtual-duckdb"))]
+fn no_virtual_support<T>() -> Result<T, String> {
+    Err("built without virtual graph support (rebuild with --features virtual-duckdb)".into())
+}
+
+/// `brainwire vgraph create`: validates the mapping against its source, then stores it.
+#[cfg(feature = "virtual-duckdb")]
+pub fn vgraph_create(
+    name: &str,
+    mapping: &Path,
+    ddl: Option<&Path>,
+    config: Option<&Path>,
+) -> Result<(), String> {
+    use brainwire_virtual::{
+        catalog, check, ddl as pgq, duck::DuckSource, mapping::VirtualMapping,
+    };
+    let config = load_config(config)?;
+    let data_dir = &config.server.data_dir;
+    if name == config.server.default_database || data_dir.join(name).join("CURRENT").is_file() {
+        return Err(format!("{name:?} is already the name of a stored graph"));
+    }
+    let text = std::fs::read_to_string(mapping)
+        .map_err(|e| format!("cannot read {}: {e}", mapping.display()))?;
+    let parsed = match ddl {
+        Some(ddl) => {
+            let sql = std::fs::read_to_string(ddl)
+                .map_err(|e| format!("cannot read {}: {e}", ddl.display()))?;
+            let (declared, parsed) = pgq::from_ddl(&sql, &text).map_err(|e| e.to_string())?;
+            if declared != name {
+                return Err(format!(
+                    "the DDL declares graph {declared:?} but the name is {name:?}"
+                ));
+            }
+            parsed
+        }
+        None => VirtualMapping::from_json(&text).map_err(|e| e.to_string())?,
+    };
+    parsed.validate().map_err(|e| e.to_string())?;
+    let source = DuckSource::open(&parsed.source, &crate::databases::duck_options(&config))
+        .map_err(|e| e.to_string())?;
+    let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
+    catalog::save(data_dir, name, &parsed).map_err(|e| e.to_string())?;
+    println!("virtual graph {name} ready");
+    println!("{}", report_json(&report));
+    Ok(())
+}
+
+#[cfg(feature = "virtual-duckdb")]
+fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::Value {
+    serde_json::json!({
+        "snapshot": report.snapshot,
+        "rows": report.rows,
+        "dangling_edges": report.dangling_edges,
+    })
+}
+
+/// `brainwire vgraph status`: opens each source and reports its counts, or why it failed.
+#[cfg(feature = "virtual-duckdb")]
+pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> Result<(), String> {
+    use brainwire_virtual::{catalog, check, duck::DuckSource};
+    let config = load_config(config)?;
+    let options = crate::databases::duck_options(&config);
+    let mut definitions = catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
+    if let Some(name) = name {
+        definitions.retain(|(defined, _)| defined == name);
+        if definitions.is_empty() {
+            return Err(format!("virtual graph {name:?} does not exist"));
+        }
+    }
+    let mut rows = Vec::new();
+    for (name, mapping) in definitions {
+        let outcome = DuckSource::open(&mapping.source, &options)
+            .and_then(|source| check::check_source(&mapping, &source));
+        rows.push(match outcome {
+            Ok(report) => {
+                serde_json::json!({"name": name, "status": "ok", "report": report_json(&report)})
+            }
+            Err(error) => {
+                serde_json::json!({"name": name, "status": "failed", "error": error.to_string()})
+            }
+        });
+    }
+    if json {
+        println!("{}", serde_json::Value::Array(rows));
+    } else {
+        for row in rows {
+            match row["status"].as_str() {
+                Some("ok") => println!(
+                    "{} ok {}",
+                    row["name"].as_str().unwrap_or(""),
+                    row["report"]
+                ),
+                _ => println!(
+                    "{} failed: {}",
+                    row["name"].as_str().unwrap_or(""),
+                    row["error"].as_str().unwrap_or("")
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `brainwire vgraph drop`: removes the definition; the source data is untouched.
+#[cfg(feature = "virtual-duckdb")]
+pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
+    let config = load_config(config)?;
+    brainwire_virtual::catalog::remove(&config.server.data_dir, name).map_err(|e| e.to_string())?;
+    println!("virtual graph {name} dropped");
+    Ok(())
+}
+
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn vgraph_create(_: &str, _: &Path, _: Option<&Path>, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn vgraph_status(_: Option<&str>, _: bool, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn vgraph_drop(_: &str, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

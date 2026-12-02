@@ -151,6 +151,11 @@ enum Commands {
         #[command(subcommand)]
         command: DbCommands,
     },
+    /// Manage read-only virtual graphs defined over DuckDB or DuckLake (needs no store access).
+    Vgraph {
+        #[command(subcommand)]
+        command: VgraphCommands,
+    },
     /// Inspect or create the config file.
     Config {
         #[command(subcommand)]
@@ -210,6 +215,36 @@ enum ClusterCommands {
     Request {
         #[arg(long)]
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum VgraphCommands {
+    /// Validate a mapping against its source and store it as a virtual graph.
+    Create {
+        name: String,
+        /// Mapping JSON, or with --ddl the companion JSON (version, source, governed, acl).
+        #[arg(long)]
+        mapping: PathBuf,
+        /// SQL/PGQ `CREATE PROPERTY GRAPH` file; --mapping is then its companion.
+        #[arg(long)]
+        ddl: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Open each source and print its row counts, or the reason it cannot be opened.
+    Status {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Remove a virtual graph definition; the source data is untouched.
+    Drop {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -470,6 +505,18 @@ fn main() {
                 }
             }
         }
+        Commands::Vgraph { command } => match command {
+            VgraphCommands::Create {
+                name,
+                mapping,
+                ddl,
+                config,
+            } => admin::vgraph_create(&name, &mapping, ddl.as_deref(), config.as_deref()),
+            VgraphCommands::Status { name, json, config } => {
+                admin::vgraph_status(name.as_deref(), json, config.as_deref())
+            }
+            VgraphCommands::Drop { name, config } => admin::vgraph_drop(&name, config.as_deref()),
+        },
         Commands::Db { command } => match command {
             DbCommands::List { config } => admin::list(config.as_deref()),
             DbCommands::Overview {
