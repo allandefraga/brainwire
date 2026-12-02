@@ -293,12 +293,24 @@ jobs:
           python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL ducklake; INSTALL sqlite; LOAD ducklake; LOAD sqlite')"
           # The Rust crate bundles the same DuckDB, so these extensions load in both.
           echo "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$HOME/.duckdb/extensions" >> "$GITHUB_ENV"
+          # Fail here, not in a skipped test, if the files are not where the Rust side looks.
+          for f in ducklake sqlite_scanner; do
+            test -f "$HOME"/.duckdb/extensions/v1.5.5/linux_amd64/$f.duckdb_extension
+          done
 
       - name: Fetch locked dependencies
         run: cargo fetch --locked
 
       - name: Test the virtual crate
         run: cargo test -p brainwire-virtual --features duckdb --locked
+
+      - name: Run the DuckLake snapshot test and fail if it skips
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test -p brainwire-virtual --features duckdb --locked --test duck ducklake_snapshot_is_pinned -- --exact --nocapture 2>&1 | tee ducklake.log
+          ! grep -q skipped ducklake.log
+          grep -q '1 passed' ducklake.log
 
       - name: Test virtual graphs over Bolt
         run: cargo test -p brainwire-server --features virtual-duckdb --locked --test virtual_graph

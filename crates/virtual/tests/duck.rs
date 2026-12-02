@@ -308,6 +308,11 @@ fn charge_refusal_stops_reading() {
 #[test]
 fn ducklake_snapshot_is_pinned() {
     let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
+        // CI must never turn a missing extension directory into a silent pass.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR must be set in CI"
+        );
         eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
         return;
     };
