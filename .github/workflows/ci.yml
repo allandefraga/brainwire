@@ -309,7 +309,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p brainwire-virtual --features duckdb --locked --test duck ducklake_snapshot_is_pinned -- --exact --nocapture 2>&1 | tee ducklake.log
-          ! grep -q skipped ducklake.log
+          if grep -q skipped ducklake.log; then echo 'DuckLake test skipped'; exit 1; fi
           grep -q '1 passed' ducklake.log
 
       - name: Test virtual graphs over Bolt
