@@ -226,14 +226,9 @@ fn entity_id_anchor_uses_canonical_key() {
 #[test]
 fn composite_key_and_acl_columns_are_projected() {
     let t = ok("MATCH (r:Region) RETURN r", &[]);
-    assert!(t.sql.contains("\"n0\".\"acl_allow\""), "{}", t.sql);
-    assert!(
-        t.sql.contains("NULL AS"),
-        "undeclared acl columns are NULL: {}",
-        t.sql
-    );
+    assert!(!t.sql.contains("acl_allow"), "{}", t.sql);
     match &t.columns[0] {
-        OutputColumn::Node { key_width, acl, .. } => assert_eq!((*key_width, *acl), (2, true)),
+        OutputColumn::Node { key_width, acl, .. } => assert_eq!((*key_width, *acl), (2, false)),
         c => panic!("{c:?}"),
     }
 }
@@ -624,4 +619,131 @@ fn case_both_forms() {
 fn aggregate_misuse_is_semantic() {
     assert!(semantic("MATCH (c:Customer) WHERE count(*) > 1 RETURN c.name").contains("aggregate"));
     assert!(semantic("MATCH (c:Customer) RETURN count(count(*))").contains("aggregate"));
+}
+
+const GOVERNED: &str = r#"{
+  "version": "1", "governed": true,
+  "source": {"kind": "duckdb", "path": "/data/shop.duckdb"},
+  "nodes": [
+    {"label": "Customer", "table": "customers", "key": ["customer_id"],
+     "properties": {"name": "name"},
+     "acl": {"allow": "acl_allow", "deny": "acl_deny", "source_table": "src", "document_id": "doc"}},
+    {"label": "Product", "table": "products", "key": ["sku"],
+     "properties": {"name": "name"}, "acl": {"allow": "acl_allow"}}
+  ],
+  "edges": [
+    {"type": "BOUGHT", "table": "order_lines", "key": ["line_id"],
+     "source": {"label": "Customer", "columns": ["customer_id"]},
+     "target": {"label": "Product", "columns": ["sku"]}}
+  ]
+}"#;
+
+fn gov(q: &str, filter: bool) -> Translation {
+    let opts = TranslateOptions {
+        visibility_filter: filter,
+        snapshot: None,
+        column_types: BTreeMap::new(),
+    };
+    translate(
+        &brainwire_cypher::parse(q).unwrap(),
+        &VirtualMapping::from_json(GOVERNED).unwrap(),
+        &BTreeMap::new(),
+        &opts,
+    )
+    .unwrap()
+}
+
+fn visible_calls(t: &Translation) -> usize {
+    t.sql.matches("bw_visible(").count()
+}
+
+#[test]
+fn governed_wraps_every_vertex_reference() {
+    let t = gov(
+        "MATCH (c:Customer)-[:BOUGHT]->(p:Product) OPTIONAL MATCH (c)-[:BOUGHT]->(q:Product) RETURN c.name, p.name, q.name",
+        true,
+    );
+    // c, p, plus the OPTIONAL MATCH's re-scan of c and q.
+    assert_eq!(visible_calls(&t), 4, "{}", t.sql);
+    assert!(
+        t.sql.contains(
+            "bw_visible(\"acl_allow\", \"acl_deny\", NULL, \"src\", NULL, (\"doc\" IS NOT NULL))"
+        ),
+        "{}",
+        t.sql
+    );
+    assert!(
+        t.sql
+            .contains("bw_visible(\"acl_allow\", NULL, NULL, NULL, NULL, FALSE)"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn count_is_after_visibility() {
+    let t = gov("MATCH (c:Customer) RETURN count(c) AS n", true);
+    assert!(t.sql.starts_with("WITH "), "{}", t.sql);
+    assert!(t.sql.contains("WHERE bw_visible("), "{}", t.sql);
+    let (cte, body) = t.sql.split_once(" SELECT count(").expect(&t.sql);
+    assert!(cte.contains("bw_visible("), "{}", t.sql);
+    assert!(
+        !body.contains("\"customers\""),
+        "body reads only the CTE: {}",
+        t.sql
+    );
+}
+
+#[test]
+fn open_graph_has_no_filter() {
+    let t = ok("MATCH (c:Customer)-[:BOUGHT]->(p:Product) RETURN c", &[]);
+    assert_eq!(visible_calls(&t), 0);
+    let t = gov("MATCH (c:Customer) RETURN c", false);
+    assert_eq!(visible_calls(&t), 0);
+    assert!(!t.sql.starts_with("WITH "), "{}", t.sql);
+}
+
+#[test]
+fn acl_columns_follow_props_only_when_filtering() {
+    let n = |t: &Translation| match &t.columns[0] {
+        OutputColumn::Node { acl, .. } => *acl,
+        c => panic!("{c:?}"),
+    };
+    let on = gov("MATCH (c:Customer) RETURN c", true);
+    let off = gov("MATCH (c:Customer) RETURN c", false);
+    assert!(n(&on) && !n(&off));
+    // key + name + customer_id-as-prop? key is a prop only when not declared: props = name, customer_id.
+    assert_eq!(
+        on.sql.matches(" AS \"c").count(),
+        off.sql.matches(" AS \"c").count() + 6
+    );
+}
+
+#[test]
+fn anonymous_endpoint_is_filtered() {
+    let t = gov(
+        "MATCH (c:Customer)-[:BOUGHT]->() RETURN count(*) AS n",
+        true,
+    );
+    assert_eq!(visible_calls(&t), 2, "{}", t.sql);
+}
+
+#[test]
+fn optional_match_target_is_filtered() {
+    let t = gov(
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) RETURN c.name, p.name",
+        true,
+    );
+    assert_eq!(visible_calls(&t), 3, "{}", t.sql);
+}
+
+#[test]
+fn carried_node_rematch_is_filtered() {
+    let t = gov(
+        "MATCH (c:Customer) WITH c MATCH (c)-[:BOUGHT]->(p:Product) RETURN c, p",
+        true,
+    );
+    // c comes from the filtered CTE through the WITH; p is filtered where it is scanned.
+    assert_eq!(visible_calls(&t), 2, "{}", t.sql);
+    assert!(t.sql.contains("\"c.acl_allow\""), "{}", t.sql);
 }

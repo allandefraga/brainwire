@@ -34,7 +34,8 @@ pub type ColumnTypes = BTreeMap<String, BTreeMap<String, ScalarKind>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct TranslateOptions {
-    /// Reserved for the ACL task: when set, vertex references will be filtered by visibility.
+    /// On a governed graph, every vertex reference reads only visible nodes (`bw_visible`) and
+    /// node output carries the six ACL columns for the caller's recheck.
     pub visibility_filter: bool,
     /// `AT (VERSION => n)` on every table reference.
     pub snapshot: Option<u64>,
@@ -43,8 +44,8 @@ pub struct TranslateOptions {
 }
 
 /// Ordered SQL result columns per output field. A node is `key..., props..., [acl x6]` (the ACL
-/// columns are `allow, deny, connector_ids, source_table, sources, document_id`, `NULL` where the
-/// mapping declares none); a relationship is `edge key..., source key..., target key..., props...`.
+/// columns, present only when `acl` is set, are `allow, deny, connector_ids, source_table,
+/// sources, document_id`, `NULL` where the mapping declares none); a relationship is `edge key..., source key..., target key..., props...`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputColumn {
     Scalar {
@@ -266,6 +267,7 @@ fn node_entries(
     v: &VertexTable,
     alias: &str,
     carried: Option<&str>,
+    with_acl: bool,
 ) -> Vec<(Option<String>, SqlExpr, bool)> {
     let mut out: Vec<_> = v
         .key
@@ -275,7 +277,7 @@ fn node_entries(
     for (_, c) in props_of(&v.properties, &v.key) {
         out.push((Some(c.clone()), vcol(alias, carried, &c), false));
     }
-    if let Some(a) = &v.acl {
+    if let (true, Some(a)) = (with_acl, &v.acl) {
         for c in acl_columns(a) {
             out.push((
                 c.cloned(),
@@ -395,7 +397,7 @@ struct Cx<'a> {
     in_agg: bool,
 }
 
-fn output_column(f: &PField) -> OutputColumn {
+fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
     match f {
         PField::Node(name, v) => OutputColumn::Node {
             name: name.clone(),
@@ -405,7 +407,7 @@ fn output_column(f: &PField) -> OutputColumn {
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect(),
-            acl: v.acl.is_some(),
+            acl: with_acl,
         },
         PField::Rel(name, e) => OutputColumn::Rel {
             name: name.clone(),
@@ -513,7 +515,11 @@ impl<'a> Cx<'a> {
                 | Clause::Delete { .. } => return unsup("write clause"),
                 Clause::Return(p) if i + 1 == clauses.len() => {
                     let pr = self.projection(p, false)?;
-                    let columns = pr.fields.iter().map(output_column).collect();
+                    let columns = pr
+                        .fields
+                        .iter()
+                        .map(|f| output_column(f, self.acl_on()))
+                        .collect();
                     return Ok((pr.select, columns));
                 }
                 Clause::Return(_) => return semantic("RETURN must be the last clause".into()),
@@ -669,7 +675,7 @@ impl<'a> Cx<'a> {
                 continue;
             }
             let entries = match var {
-                Var::Node { v, alias, .. } => node_entries(v, alias, None),
+                Var::Node { v, alias, .. } => node_entries(v, alias, None, self.acl_on()),
                 Var::Rel { e, alias, .. } => rel_entries(e, alias, None),
                 Var::Scalar { .. } => continue,
             };
@@ -731,6 +737,57 @@ impl<'a> Cx<'a> {
             name: table.into(),
             alias: alias.into(),
             at_version: self.opts.snapshot,
+        }
+    }
+
+    /// ACL columns ride along (and the filter applies) only on a governed graph read with
+    /// visibility on.
+    fn acl_on(&self) -> bool {
+        self.opts.visibility_filter && self.m.governed
+    }
+
+    /// A vertex table reference. Under the filter it is a CTE that keeps only visible rows, so
+    /// every join, `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge
+    /// survives only when both endpoints are visible.
+    fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
+        let Some(a) = v.acl.as_ref().filter(|_| self.acl_on()) else {
+            return self.table_ref(&v.table, alias);
+        };
+        let c = |n: &Option<String>| {
+            n.as_ref()
+                .map_or(SqlExpr::Null, |n| SqlExpr::Column(None, n.clone()))
+        };
+        let args = vec![
+            c(&Some(a.allow.clone())),
+            c(&a.deny),
+            c(&a.connector_ids),
+            c(&a.source_table),
+            c(&a.sources),
+            match &a.document_id {
+                Some(d) => SqlExpr::IsNull(bx(c(&Some(d.clone()))), true),
+                None => SqlExpr::Bool(false),
+            },
+        ];
+        let name = self.alias("v");
+        self.ctes.push((
+            name.clone(),
+            Select {
+                distinct: false,
+                items: vec![SelectItem::Star],
+                from: Some(self.table_ref(&v.table, "")),
+                joins: vec![],
+                where_: Some(call("bw_visible", args)),
+                group_by: vec![],
+                having: None,
+                order: vec![],
+                limit: None,
+                offset: None,
+            },
+        ));
+        TableRef {
+            name,
+            alias: alias.into(),
+            at_version: None,
         }
     }
 
@@ -968,7 +1025,7 @@ impl<'a> Cx<'a> {
                     return semantic(format!("unknown label {label}"));
                 };
                 let alias = self.alias("n");
-                let t = self.table_ref(&v.table, &alias);
+                let t = self.vertex_ref(v, &alias);
                 if self.from.is_none() {
                     self.from = Some(t);
                 } else {
@@ -1602,7 +1659,7 @@ impl<'a> Cx<'a> {
             };
             match var {
                 Some(Var::Node { v, alias, carried }) => {
-                    let entries = node_entries(v, &alias, carried.as_deref());
+                    let entries = node_entries(v, &alias, carried.as_deref(), self.acl_on());
                     push_entries(entries, name, with, grouping, &mut items, &mut group_by);
                     out.push(PField::Node(name.clone(), v));
                 }
