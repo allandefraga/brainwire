@@ -281,10 +281,7 @@ fn memory_limit_is_enforced() {
             &mut no_charge,
         )
         .unwrap_err();
-    assert!(
-        matches!(err, VirtualError::Memory(_) | VirtualError::Source(_)),
-        "{err:?}"
-    );
+    assert!(matches!(err, VirtualError::Memory(_)), "{err:?}");
 }
 
 #[test]
@@ -362,4 +359,36 @@ fn ducklake_snapshot_is_pinned() {
             .unwrap(),
         vec![vec![Value::Int(2)]]
     );
+}
+
+#[test]
+fn null_allow_means_no_acl_even_with_other_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    for v in [
+        ReadVisibility {
+            principals: s(&["user:a"]),
+            ..Default::default()
+        },
+        ReadVisibility {
+            allow_all: true,
+            ..Default::default()
+        },
+        ReadVisibility {
+            principals: s(&["user:a"]),
+            allowed_connectors: Some(s(&["c1"])),
+            ..Default::default()
+        },
+    ] {
+        let mut txn = src.begin(Some(&v)).unwrap();
+        let rows = txn
+            .query(
+                "SELECT bw_visible(NULL, ['user:a'], ['c1'], 'x', ['y'], false)",
+                &[],
+                &mut no_charge,
+            )
+            .unwrap();
+        assert_eq!(rows[0][0], Value::Bool(v.is_visible(None, false)));
+    }
 }

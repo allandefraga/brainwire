@@ -185,6 +185,12 @@ fn classify(e: duckdb::Error) -> VirtualError {
     let l = m.to_ascii_lowercase();
     if l.contains("interrupt") {
         VirtualError::Cancelled
+    } else if l.contains("out of memory") {
+        // The memory error code clients already know; DuckDB does not report byte counts.
+        VirtualError::Memory(brainwire_cypher::ExecError::MemoryLimit {
+            limit: 0,
+            attempted: 0,
+        })
     } else if l.contains("read-only") || l.contains("read only") {
         VirtualError::ReadOnly
     } else {
