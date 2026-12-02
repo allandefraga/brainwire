@@ -443,6 +443,9 @@ impl SourceTxn {
         self.conn.interrupt_handle()
     }
 
+    /// Runs `sql` as a streaming query: DuckDB produces one chunk at a time and each row is
+    /// charged before it is kept, so a refused charge drops the result and DuckDB stops. Only the
+    /// chunk being read sits outside the budget.
     pub fn query(
         &mut self,
         sql: &str,
@@ -451,7 +454,13 @@ impl SourceTxn {
     ) -> Result<Vec<Vec<Value>>, VirtualError> {
         let params = binds.iter().map(bind).collect::<Result<Vec<_>, _>>()?;
         let mut stmt = self.conn.prepare(sql).map_err(classify)?;
-        let mut rows = stmt.query(params_from_iter(params)).map_err(classify)?;
+        // `stream_arrow` executes with `duckdb_execute_prepared_streaming`; its iterator panics on
+        // a fetch error, so the rows are read through `raw_query`, which returns the error.
+        drop(
+            stmt.stream_arrow(params_from_iter(params))
+                .map_err(classify)?,
+        );
+        let mut rows = stmt.raw_query();
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(classify)? {
             let width = row.as_ref().column_count();

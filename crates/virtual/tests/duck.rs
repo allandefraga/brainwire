@@ -306,6 +306,60 @@ fn charge_refusal_stops_reading() {
 }
 
 #[test]
+fn a_result_larger_than_the_budget_streams_and_stops() {
+    // A tiny DuckDB memory limit and a tiny budget: the result (~250 MB if built whole) must be
+    // refused after the budget plus one row, without DuckDB producing more than a few chunks.
+    const LIMIT: usize = 64 << 10;
+    const ROWS: u64 = 2_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let tiny = DuckOptions {
+        memory_limit_mib: 16,
+        threads: 1,
+        extension_dir: None,
+    };
+    let src = DuckSource::open(&spec, &tiny).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    txn.query("CREATE TEMP SEQUENCE produced", &[], &mut no_charge)
+        .unwrap();
+    let mut charged = 0usize;
+    let mut largest = 0usize;
+    let err = txn
+        .query(
+            &format!("SELECT nextval('produced'), repeat('x', 64) FROM range({ROWS})"),
+            &[],
+            &mut |bytes| {
+                charged += bytes;
+                largest = largest.max(bytes);
+                if charged > LIMIT {
+                    Err(VirtualError::Memory(
+                        brainwire_cypher::ExecError::MemoryLimit {
+                            limit: LIMIT,
+                            attempted: charged,
+                        },
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, VirtualError::Memory(_)), "{err:?}");
+    assert!(charged <= LIMIT + largest, "charged {charged}");
+    let rows = txn
+        .query("SELECT currval('produced')", &[], &mut no_charge)
+        .unwrap();
+    let Value::Int(produced) = rows[0][0] else {
+        panic!("{rows:?}")
+    };
+    eprintln!("produced {produced} of {ROWS} rows, charged {charged} bytes");
+    assert!(
+        (produced as u64) < ROWS / 10,
+        "DuckDB produced {produced} of {ROWS} rows"
+    );
+}
+
+#[test]
 fn ducklake_snapshot_is_pinned() {
     let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
         // CI must never turn a missing extension directory into a silent pass.
