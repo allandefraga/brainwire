@@ -281,6 +281,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "brainwire-virtual"
+version = "0.25.0-beta.3"
+dependencies = [
+ "brainwire-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

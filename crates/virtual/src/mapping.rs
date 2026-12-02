@@ -1,0 +1,451 @@
+//! Mapping of relational tables onto a read-only virtual graph.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use brainwire_core::value::Value;
+use serde::Deserialize;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct MappingError(pub String);
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VirtualMapping {
+    pub version: String,
+    pub source: SourceSpec,
+    #[serde(default)]
+    pub governed: bool,
+    pub nodes: Vec<VertexTable>,
+    #[serde(default)]
+    pub edges: Vec<EdgeTable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum SourceSpec {
+    #[serde(rename = "duckdb")]
+    DuckDb { path: PathBuf },
+    #[serde(rename = "ducklake")]
+    DuckLake {
+        catalog: String,
+        #[serde(default)]
+        data_path: Option<String>,
+        snapshot: SnapshotSpec,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotSpec {
+    Latest,
+    Version(u64),
+}
+
+impl<'de> Deserialize<'de> for SnapshotSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Word(String),
+            Version(u64),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Version(v) => Ok(Self::Version(v)),
+            Raw::Word(w) if w == "latest" => Ok(Self::Latest),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!(
+                "snapshot must be \"latest\" or a version number, got \"{w}\""
+            ))),
+        }
+    }
+}
+
+/// `properties` maps property name to column.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VertexTable {
+    pub label: String,
+    pub table: String,
+    pub key: Vec<String>,
+    #[serde(default)]
+    pub properties: BTreeMap<String, String>,
+    #[serde(default)]
+    pub acl: Option<AclColumns>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclColumns {
+    pub allow: String,
+    #[serde(default)]
+    pub deny: Option<String>,
+    #[serde(default)]
+    pub connector_ids: Option<String>,
+    #[serde(default)]
+    pub source_table: Option<String>,
+    #[serde(default)]
+    pub sources: Option<String>,
+    #[serde(default)]
+    pub document_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeTable {
+    #[serde(rename = "type")]
+    pub rel_type: String,
+    pub table: String,
+    pub key: Vec<String>,
+    pub source: Endpoint,
+    pub target: Endpoint,
+    #[serde(default)]
+    pub properties: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub label: String,
+    pub columns: Vec<String>,
+}
+
+fn err<T>(msg: String) -> Result<T, MappingError> {
+    Err(MappingError(msg))
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut c = s.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+        && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn ident(what: &str, s: &str) -> Result<(), MappingError> {
+    if is_ident(s) {
+        Ok(())
+    } else {
+        err(format!("{what} \"{s}\" is not a valid identifier"))
+    }
+}
+
+fn table_name(s: &str) -> Result<(), MappingError> {
+    let mut parts = s.split('.');
+    let ok = parts.next().is_some_and(is_ident)
+        && parts.next().is_none_or(is_ident)
+        && parts.next().is_none();
+    if ok {
+        Ok(())
+    } else {
+        err(format!("table \"{s}\" must be `table` or `schema.table`"))
+    }
+}
+
+fn check_properties(owner: &str, props: &BTreeMap<String, String>) -> Result<(), MappingError> {
+    for (name, col) in props {
+        ident("property name", name)?;
+        if name == "entity_id" || name.starts_with("acl_") {
+            return err(format!("{owner}: property name \"{name}\" is reserved"));
+        }
+        ident("column", col)?;
+    }
+    Ok(())
+}
+
+fn check_columns(cols: &[String]) -> Result<(), MappingError> {
+    cols.iter().try_for_each(|c| ident("column", c))
+}
+
+impl VirtualMapping {
+    pub fn from_json(text: &str) -> Result<Self, MappingError> {
+        let m: Self = serde_json::from_str(text).map_err(|e| MappingError(e.to_string()))?;
+        m.validate()?;
+        Ok(m)
+    }
+
+    pub fn validate(&self) -> Result<(), MappingError> {
+        let mut labels = BTreeSet::new();
+        let mut tables = BTreeSet::new();
+        for n in &self.nodes {
+            ident("label", &n.label)?;
+            table_name(&n.table)?;
+            if !labels.insert(&n.label) {
+                return err(format!("label \"{}\" is declared twice", n.label));
+            }
+            if !tables.insert(&n.table) {
+                return err(format!(
+                    "table \"{}\" carries more than one label; one label per vertex table",
+                    n.table
+                ));
+            }
+            if n.key.is_empty() {
+                return err(format!("{}: key must not be empty", n.label));
+            }
+            check_columns(&n.key)?;
+            check_properties(&n.label, &n.properties)?;
+            match (&n.acl, self.governed) {
+                (None, true) => {
+                    return err(format!(
+                        "graph is governed but {} declares no acl columns",
+                        n.label
+                    ))
+                }
+                (Some(a), _) => {
+                    check_columns(std::slice::from_ref(&a.allow))?;
+                    let optional = [&a.deny, &a.connector_ids, &a.source_table, &a.sources]
+                        .into_iter()
+                        .chain([&a.document_id])
+                        .flatten();
+                    optional.into_iter().try_for_each(|c| ident("column", c))?;
+                }
+                _ => {}
+            }
+        }
+        let mut types = BTreeSet::new();
+        for e in &self.edges {
+            ident("type", &e.rel_type)?;
+            table_name(&e.table)?;
+            if !types.insert(&e.rel_type) {
+                return err(format!(
+                    "relationship type \"{}\" is declared twice",
+                    e.rel_type
+                ));
+            }
+            if e.key.is_empty() {
+                return err(format!("{}: key must not be empty", e.rel_type));
+            }
+            check_columns(&e.key)?;
+            check_properties(&e.rel_type, &e.properties)?;
+            for (side, ep) in [("source", &e.source), ("target", &e.target)] {
+                let Some(v) = self.vertex(&ep.label) else {
+                    return err(format!(
+                        "{}: {side} label \"{}\" is not a declared node",
+                        e.rel_type, ep.label
+                    ));
+                };
+                check_columns(&ep.columns)?;
+                if ep.columns.len() != v.key.len() {
+                    return err(format!(
+                        "{}: {side} has {} columns but {} has a {}-column key",
+                        e.rel_type,
+                        ep.columns.len(),
+                        v.label,
+                        v.key.len()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn vertex(&self, label: &str) -> Option<&VertexTable> {
+        self.nodes.iter().find(|n| n.label == label)
+    }
+
+    pub fn edge(&self, rel_type: &str) -> Option<&EdgeTable> {
+        self.edges.iter().find(|e| e.rel_type == rel_type)
+    }
+}
+
+fn to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(b) => (*b).into(),
+        Value::Int(i) => (*i).into(),
+        Value::Float(f) => {
+            serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, Into::into)
+        }
+        Value::Str(s) => s.as_str().into(),
+        Value::List(l) => l.iter().map(to_json).collect(),
+        Value::Map(m) => m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect(),
+    }
+}
+
+/// Canonical entity id: one key is its text; several are a compact JSON array.
+pub fn entity_id(key: &[Value]) -> String {
+    match key {
+        [Value::Str(s)] => s.clone(),
+        [Value::Int(i)] => i.to_string(),
+        [Value::Bool(b)] => b.to_string(),
+        _ => serde_json::Value::Array(key.iter().map(to_json).collect()).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brainwire_core::value::Value;
+
+    const EXAMPLE: &str = r#"{
+      "version": "1",
+      "source": {"kind": "duckdb", "path": "/data/shop.duckdb"},
+      "governed": true,
+      "nodes": [
+        {"label": "Customer", "table": "main.customers", "key": ["id"],
+         "properties": {"name": "full_name", "email": "email"},
+         "acl": {"allow": "acl_allow", "deny": "acl_deny", "connector_ids": "acl_cids",
+                 "source_table": "src_table", "sources": "src_list", "document_id": "doc_id"}},
+        {"label": "Order", "table": "orders", "key": ["id"],
+         "properties": {"total": "total"},
+         "acl": {"allow": "acl_allow"}}
+      ],
+      "edges": [
+        {"type": "PLACED", "table": "orders", "key": ["id"],
+         "source": {"label": "Customer", "columns": ["customer_id"]},
+         "target": {"label": "Order", "columns": ["id"]},
+         "properties": {"at": "placed_at"}}
+      ]
+    }"#;
+
+    fn example() -> serde_json::Value {
+        serde_json::from_str(EXAMPLE).unwrap()
+    }
+
+    fn parse(v: serde_json::Value) -> Result<VirtualMapping, MappingError> {
+        VirtualMapping::from_json(&v.to_string())
+    }
+
+    #[test]
+    fn parses_the_design_example() {
+        let m = VirtualMapping::from_json(EXAMPLE).unwrap();
+        assert_eq!(m.version, "1");
+        assert_eq!(
+            m.source,
+            SourceSpec::DuckDb {
+                path: "/data/shop.duckdb".into()
+            }
+        );
+        assert!(m.governed);
+        let c = m.vertex("Customer").unwrap();
+        assert_eq!(c.table, "main.customers");
+        assert_eq!(c.key, vec!["id"]);
+        assert_eq!(c.properties["name"], "full_name");
+        let acl = c.acl.as_ref().unwrap();
+        assert_eq!(acl.allow, "acl_allow");
+        assert_eq!(acl.deny.as_deref(), Some("acl_deny"));
+        assert_eq!(acl.connector_ids.as_deref(), Some("acl_cids"));
+        assert_eq!(acl.source_table.as_deref(), Some("src_table"));
+        assert_eq!(acl.sources.as_deref(), Some("src_list"));
+        assert_eq!(acl.document_id.as_deref(), Some("doc_id"));
+        let o = m.vertex("Order").unwrap();
+        assert_eq!(o.acl.as_ref().unwrap().deny, None);
+        let e = m.edge("PLACED").unwrap();
+        assert_eq!(e.table, "orders");
+        assert_eq!(e.source.label, "Customer");
+        assert_eq!(e.source.columns, vec!["customer_id"]);
+        assert_eq!(e.target.label, "Order");
+        assert_eq!(e.properties["at"], "placed_at");
+        assert!(m.vertex("Nope").is_none() && m.edge("NOPE").is_none());
+    }
+
+    #[test]
+    fn parses_ducklake_source() {
+        let mut v = example();
+        v["source"] = serde_json::json!({"kind":"ducklake","catalog":"lake.db","data_path":null,"snapshot":3});
+        let m = parse(v.clone()).unwrap();
+        assert_eq!(
+            m.source,
+            SourceSpec::DuckLake {
+                catalog: "lake.db".into(),
+                data_path: None,
+                snapshot: SnapshotSpec::Version(3)
+            }
+        );
+        v["source"] =
+            serde_json::json!({"kind":"ducklake","catalog":"lake.db","snapshot":"latest"});
+        assert!(matches!(
+            parse(v).unwrap().source,
+            SourceSpec::DuckLake {
+                snapshot: SnapshotSpec::Latest,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let mut v = example();
+        v["extra"] = serde_json::json!(1);
+        assert!(parse(v).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_label() {
+        let mut v = example();
+        v["nodes"][1]["label"] = "Customer".into();
+        assert!(parse(v).unwrap_err().0.contains("Customer"));
+    }
+
+    #[test]
+    fn rejects_label_on_two_tables() {
+        // R1: one table carrying two labels is refused.
+        let mut v = example();
+        v["nodes"][1]["table"] = "main.customers".into();
+        assert!(parse(v).unwrap_err().0.contains("main.customers"));
+    }
+
+    #[test]
+    fn rejects_unknown_endpoint_label() {
+        let mut v = example();
+        v["edges"][0]["target"]["label"] = "Ghost".into();
+        assert!(parse(v).unwrap_err().0.contains("Ghost"));
+    }
+
+    #[test]
+    fn rejects_endpoint_arity_mismatch() {
+        let mut v = example();
+        v["edges"][0]["source"]["columns"] = serde_json::json!(["a", "b"]);
+        assert!(parse(v).unwrap_err().0.contains("columns"));
+    }
+
+    #[test]
+    fn rejects_reserved_property_names() {
+        for name in ["entity_id", "acl_allow", "acl_x"] {
+            let mut v = example();
+            v["nodes"][0]["properties"][name] = "c".into();
+            assert!(parse(v).is_err(), "{name}");
+        }
+        let mut v = example();
+        v["edges"][0]["properties"]["entity_id"] = "c".into();
+        assert!(parse(v).is_err());
+    }
+
+    #[test]
+    fn rejects_non_identifier_names() {
+        let cases: [(&str, &str, &str); 4] = [
+            ("nodes/0/label", "label", "Bad Label"),
+            ("nodes/0/table", "table", "a-b"),
+            ("edges/0/type", "type", "1BAD"),
+            ("nodes/0/key/0", "key", "id;drop"),
+        ];
+        for (ptr, _, bad) in cases {
+            let mut v = example();
+            *v.pointer_mut(&format!("/{ptr}")).unwrap() = bad.into();
+            assert!(parse(v).is_err(), "{ptr}");
+        }
+        let mut v = example();
+        v["nodes"][0]["properties"]["name"] = "a.b".into();
+        assert!(parse(v).is_err());
+        let mut v = example();
+        v["nodes"][0]["table"] = "a.b.c".into();
+        assert!(parse(v).is_err());
+    }
+
+    #[test]
+    fn rejects_governed_without_acl_columns() {
+        let mut v = example();
+        v["nodes"][1]["acl"] = serde_json::Value::Null;
+        assert!(parse(v.clone()).unwrap_err().0.contains("Order"));
+        v["governed"] = false.into();
+        assert!(parse(v).is_ok());
+    }
+
+    #[test]
+    fn entity_id_is_canonical() {
+        assert_eq!(entity_id(&[Value::Int(7)]), "7");
+        assert_eq!(entity_id(&[Value::Str("a:b\"é".into())]), "a:b\"é");
+        assert_eq!(entity_id(&[Value::Bool(true)]), "true");
+        assert_eq!(
+            entity_id(&[Value::Str("x".into()), Value::Int(1)]),
+            "[\"x\",1]"
+        );
+    }
+}
