@@ -5,6 +5,8 @@ use brainwire_cypher::ExecError;
 pub enum VirtualError {
     #[error("unsupported on a virtual graph: {construct}")]
     Unsupported { construct: String },
+    #[error("syntax error: {0}")]
+    Syntax(String),
     #[error("semantic error: {0}")]
     Semantic(String),
     #[error("mapping error: {0}")]
@@ -27,6 +29,7 @@ impl VirtualError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Unsupported { .. } | Self::ReadOnly => "Neo.ClientError.Statement.NotSupported",
+            Self::Syntax(_) => "Neo.ClientError.Statement.SyntaxError",
             Self::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
             Self::Mapping(_) | Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
             Self::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",

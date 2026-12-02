@@ -202,7 +202,7 @@ impl VirtualTxn {
             None => (false, query),
         };
         let parsed =
-            brainwire_cypher::parse(text).map_err(|e| VirtualError::Semantic(e.message))?;
+            brainwire_cypher::parse(text).map_err(|e| VirtualError::Syntax(e.to_string()))?;
         let writes = parsed
             .clauses
             .iter()
@@ -251,6 +251,15 @@ impl VirtualTxn {
             })
             .map_err(|e| match e {
                 VirtualError::Source(m) => self.diagnose(m),
+                // The deadline fires the interrupt: an expired deadline is a timeout, not a
+                // client cancellation.
+                VirtualError::Cancelled
+                    if budget
+                        .deadline()
+                        .is_some_and(|d| std::time::Instant::now() >= d) =>
+                {
+                    VirtualError::TimedOut
+                }
                 e => e,
             })?;
         let mut ids = Interner::default();

@@ -268,8 +268,16 @@ fn unsupported_construct_is_named() {
         VirtualError::Unsupported { construct } => assert!(construct.contains("variable-length")),
         o => panic!("{o:?}"),
     }
+}
+
+#[test]
+fn parse_error_is_a_syntax_error() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
     let e = go(&mut g.begin(None).unwrap(), "MATCH (", &[]).unwrap_err();
-    assert!(matches!(e, VirtualError::Semantic(_)), "{e:?}");
+    assert!(matches!(e, VirtualError::Syntax(_)), "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SyntaxError");
+    assert!(e.to_string().contains("at byte"), "{e}");
 }
 
 #[test]
@@ -329,35 +337,58 @@ fn oversized_result_is_the_memory_error() {
     assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
 }
 
-#[test]
-fn timeout_interrupts_the_source() {
-    let d = tempfile::tempdir().unwrap();
+const SLOW: &str = "MATCH (a:Customer), (b:Customer), (c:Customer) WHERE a.name < b.name AND b.name < c.name RETURN count(*)";
+
+fn big_graph(dir: &Path) -> VirtualGraph {
     let setup = "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR,
         acl_allow VARCHAR[], acl_deny VARCHAR[], acl_cids VARCHAR[]);
         INSERT INTO customers SELECT i, CAST(i AS VARCHAR), 's', NULL, NULL, NULL FROM range(4000) t(i);
         CREATE TABLE products(sku VARCHAR, name VARCHAR, acl_allow VARCHAR[]);
         CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
         CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR, acl_allow VARCHAR[]);";
-    let g = graph_in(d.path(), setup, &mapping_json(false, ""));
+    graph_in(dir, setup, &mapping_json(false, ""))
+}
+
+/// Runs the slow query; the interrupt fires `after` from now, as the server will on a deadline
+/// or a cancellation.
+fn interrupted(timeout: Option<std::time::Duration>) -> VirtualError {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    let mut b = ExternalQueryBudget::begin(
+        &ExecutionLimits {
+            memory_bytes: usize::MAX,
+            timeout,
+        },
+        &pool(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
     let mut txn = g.begin(None).unwrap();
     let handle = txn.interrupt_handle();
     let start = std::time::Instant::now();
     let t = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(400));
         handle.interrupt();
     });
-    let e = go(
-        &mut txn,
-        "MATCH (a:Customer), (b:Customer), (c:Customer) WHERE a.name < b.name AND b.name < c.name RETURN count(*)",
-        &[],
-    )
-    .unwrap_err();
+    let e = txn.run(SLOW, &BTreeMap::new(), &mut b).unwrap_err();
     t.join().unwrap();
-    assert!(
-        matches!(e, VirtualError::Cancelled | VirtualError::TimedOut),
-        "{e:?}"
-    );
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    e
+}
+
+#[test]
+fn timeout_interrupts_the_source() {
+    let e = interrupted(Some(std::time::Duration::from_millis(200)));
+    assert!(matches!(e, VirtualError::TimedOut), "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.ExecutionTimedOut");
+}
+
+#[test]
+fn cancellation_without_deadline_is_cancelled() {
+    let e = interrupted(None);
+    assert!(matches!(e, VirtualError::Cancelled), "{e:?}");
+    let e = interrupted(Some(std::time::Duration::from_secs(3600)));
+    assert!(matches!(e, VirtualError::Cancelled), "{e:?}");
 }
 
 #[test]
