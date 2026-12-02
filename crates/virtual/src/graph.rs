@@ -261,7 +261,12 @@ impl VirtualTxn {
                 budget.charge(bytes).map_err(exec)
             })
             .map_err(|e| match e {
-                VirtualError::Source(m) => self.diagnose(m),
+                VirtualError::Source(m)
+                    if m.starts_with("Catalog Error:") || m.starts_with("Binder Error:") =>
+                {
+                    self.diagnose(m)
+                }
+                VirtualError::Source(m) => VirtualError::Source(format!("graph '{}': {m}", g.name)),
                 // The deadline fires the interrupt: an expired deadline is a timeout, not a
                 // client cancellation.
                 VirtualError::Cancelled
@@ -290,7 +295,10 @@ impl VirtualTxn {
         Ok(QueryOutput { fields, rows })
     }
 
-    /// A source error caused by a missing table or column names graph, table and column.
+    /// A catalog or binder error caused by a missing table or column names graph, table and
+    /// column (a transient source error: the source changed under the mapping). Any other binder
+    /// error is the query's fault: a semantic error. Bind-time errors leave the transaction
+    /// usable, so the columns can still be described.
     fn diagnose(&self, message: String) -> VirtualError {
         let m = &self.graph.mapping;
         let name = &self.graph.name;
@@ -337,6 +345,9 @@ impl VirtualTxn {
                     }
                 }
             }
+        }
+        if message.starts_with("Binder Error:") {
+            return VirtualError::Semantic(format!("graph '{name}': {message}"));
         }
         VirtualError::Source(format!("graph '{name}': {message}"))
     }

@@ -243,18 +243,27 @@ fn src(e: impl std::fmt::Display) -> VirtualError {
     VirtualError::Source(e.to_string())
 }
 
+/// Classifies a DuckDB error by the type it leads with (`"Binder Error: …"`); the rest of the
+/// message can quote identifiers and values, so it never decides. Catalog and binder errors stay
+/// `Source`: the graph layer tells a dropped table or column from a bad query.
 fn classify(e: duckdb::Error) -> VirtualError {
     let m = e.to_string();
-    let l = m.to_ascii_lowercase();
-    if l.contains("interrupt") {
+    let is = |kind: &str| m.starts_with(kind);
+    if is("INTERRUPT Error:") {
         VirtualError::Cancelled
-    } else if l.contains("out of memory") {
+    } else if is("Out of Memory Error:") {
         // The memory error code clients already know; DuckDB does not report byte counts.
         VirtualError::Memory(brainwire_cypher::ExecError::MemoryLimit {
             limit: 0,
             attempted: 0,
         })
-    } else if l.contains("read-only") || l.contains("read only") {
+    } else if is("Conversion Error:") {
+        VirtualError::TypeMismatch(m)
+    } else if is("Out of Range Error:") || is("Divide by Zero Error:") {
+        VirtualError::Arithmetic(m)
+    } else if is("Invalid Input Error: Cannot execute statement of type")
+        && m.contains("read-only mode")
+    {
         VirtualError::ReadOnly
     } else {
         VirtualError::Source(m)

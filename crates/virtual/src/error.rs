@@ -9,6 +9,12 @@ pub enum VirtualError {
     Syntax(String),
     #[error("semantic error: {0}")]
     Semantic(String),
+    /// A value the source cannot convert (DuckDB `Conversion Error`).
+    #[error("type error: {0}")]
+    TypeMismatch(String),
+    /// Overflow or another arithmetic failure in the source (`Out of Range Error`).
+    #[error("arithmetic error: {0}")]
+    Arithmetic(String),
     #[error("mapping error: {0}")]
     Mapping(String),
     #[error("virtual graphs are read-only")]
@@ -31,6 +37,8 @@ impl VirtualError {
             Self::Unsupported { .. } | Self::ReadOnly => "Neo.ClientError.Statement.NotSupported",
             Self::Syntax(_) => "Neo.ClientError.Statement.SyntaxError",
             Self::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
+            Self::TypeMismatch(_) => "Neo.ClientError.Statement.TypeError",
+            Self::Arithmetic(_) => "Neo.ClientError.Statement.ArithmeticError",
             Self::Mapping(_) | Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
             Self::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
             Self::Cancelled => "Neo.TransientError.Transaction.Terminated",

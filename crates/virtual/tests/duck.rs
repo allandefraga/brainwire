@@ -384,6 +384,32 @@ fn a_result_larger_than_the_budget_streams_and_stops() {
 }
 
 #[test]
+fn errors_are_classified_by_their_type_prefix() {
+    // Only DuckDB's leading "<type> Error:" decides; words quoted later in the message do not.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let src = DuckSource::open(&spec, &options()).unwrap();
+    let run = |sql: &str| {
+        let mut txn = src.begin(None).unwrap();
+        txn.query(sql, &[], &mut no_charge).unwrap_err()
+    };
+    let e = run("SELECT CAST('interrupted: out of memory, read-only mode' AS INTEGER)");
+    assert!(matches!(e, VirtualError::TypeMismatch(_)), "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.TypeError");
+    let e = run("SELECT CAST(9223372036854775807 AS BIGINT) * 2");
+    assert!(matches!(e, VirtualError::Arithmetic(_)), "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.ArithmeticError");
+    let e = run("INSERT INTO t VALUES (1)");
+    assert!(matches!(e, VirtualError::ReadOnly), "{e:?}");
+    // Binder and catalog errors stay source errors here; the graph layer diagnoses them.
+    let e = run("SELECT nope FROM t");
+    assert!(
+        matches!(&e, VirtualError::Source(m) if m.starts_with("Binder Error:")),
+        "{e:?}"
+    );
+}
+
+#[test]
 fn ducklake_snapshot_is_pinned() {
     let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
         // CI must never turn a missing extension directory into a silent pass.

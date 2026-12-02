@@ -347,6 +347,24 @@ fn dropped_column_is_reported_by_name() {
 }
 
 #[test]
+fn query_errors_from_the_source_are_client_errors() {
+    // Not `Neo.TransientError.*`: a driver would retry these forever.
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let err = |q: &str| go(&mut g.begin(None).unwrap(), q, &[]).unwrap_err();
+    let e = err("MATCH (c:Customer) RETURN sum(c.customer_id * 9223372036854775807) AS s");
+    assert_eq!(
+        e.code(),
+        "Neo.ClientError.Statement.ArithmeticError",
+        "{e:?}"
+    );
+    let e = err("MATCH (c:Customer) RETURN c, count(*) ORDER BY c.name");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError", "{e:?}");
+    // Not blamed on a table that is there.
+    assert!(!e.to_string().contains("missing"), "{e}");
+}
+
+#[test]
 fn mismatched_param_type_follows_cypher() {
     let d = tempfile::tempdir().unwrap();
     let g = graph(d.path());
