@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add experimental read-only virtual graphs over DuckDB and DuckLake tables
+  (`brainwire vgraph create|status|drop`, build feature `virtual-duckdb`). A
+  limited Cypher subset is translated to DuckDB SQL, with stored-graph ACL
+  semantics. Not in the default build or published images; performance targets
+  are not measured. See the [guide](docs/virtual-graphs.md).
+
 ## 0.25.0-beta.2 — experimental candidate
 
 - Support limited `SHOW INDEXES YIELD ... WHERE ... RETURN` queries with

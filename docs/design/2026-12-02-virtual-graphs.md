@@ -1,8 +1,8 @@
 # Virtual graphs over lakehouse and warehouse tables
 
-Status: **approved**, 2026-12-02. V0 and V1 start now, before the v1 production
+Status: **approved**, 2026-12-02; V1 implemented, unreleased (guide: [virtual-graphs](../virtual-graphs.md)). V0 and V1 start now, before the v1 production
 qualification gate (owner decision, 2026-12-02). Roadmap item [#45](../../ROADMAP-v2.md#4-lakehouse-ingestion-and-virtual-graphs).
-Nothing here is implemented. Every number below is a target, not a measurement.
+Only V1 is implemented (see the notes at the end). Every number below is a target, not a measurement.
 
 ## Why
 
@@ -363,6 +363,10 @@ this design for V1 only:
   that arrive with the topology tier.
 - Virtual graph definitions live in `data_dir/.vgraphs/` and load at server
   start. Results are materialised per RUN within the query budget.
+- Known V1 limits: `collect` of nodes or relationships and functions outside
+  the whitelist (`round`, `substring`, `replace`, ...) are refused with
+  `NotSupported`; list-of-entity output needs a new output shape and an ACL
+  recheck of nested nodes, which arrive with the V2 operators.
 - No `Source` trait until a second source kind exists (V3).
 
 ## Measurement targets (all **Not measured**)
