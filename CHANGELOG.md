@@ -4,9 +4,12 @@
 
 - Add experimental read-only virtual graphs over DuckDB and DuckLake tables
   (`brainwire vgraph create|status|drop`, build feature `virtual-duckdb`). A
-  limited Cypher subset is translated to DuckDB SQL, with stored-graph ACL
-  semantics. Not in the default build or published images; performance targets
-  are not measured. See the [guide](docs/virtual-graphs.md).
+  limited Cypher subset is translated to DuckDB SQL. Restricted readers go
+  through the stored graph's `NodeAcl` rule: a governed graph reads ACL columns
+  per row, and rows without ACL metadata (a NULL `allow`, or any row of an
+  ungoverned graph) are invisible to them. Not in the default build or
+  published images; standalone servers only; performance targets are not
+  measured. See the [guide](docs/virtual-graphs.md) for the known limits.
 
 ## 0.25.0-beta.2 — experimental candidate
 

@@ -9,9 +9,10 @@ and no second copy to keep current.
 This is an experimental V1, unreleased. It is **read-only**, runs **pushdown
 queries only** (no local topology index yet), and exists only in a build with
 the `virtual-duckdb` feature: the default build and the published images have no
-virtual graphs. Create or drop a graph, then **restart the server**; definitions
-load at start. Results are materialised per query. Brainwire never downloads
-DuckDB extensions at run time. Performance targets in the
+virtual graphs. Only a standalone server loads them; cluster and replica nodes
+do not. Create or drop a graph, then **restart the server**; definitions load at
+start. Results stream from DuckDB and are materialised per query within the
+query budget. Brainwire never downloads DuckDB extensions at run time. Performance targets in the
 [design](design/2026-12-02-virtual-graphs.md) are not measured.
 
 ```mermaid
@@ -44,6 +45,11 @@ Optional settings, in the `[server]` table of the config file or as
 A DuckLake source needs the `ducklake` extension file (and `sqlite` for a
 SQLite catalog) in `virtual_duckdb_extension_dir`. Extensions are never
 installed or autoloaded.
+
+Each virtual graph opens its own DuckDB instance with these limits, so N graphs
+can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
+DuckDB never spills to disk: a sort or aggregate that needs more memory fails
+with the memory error (`Neo.TransientError.General.MemoryPressure`).
 
 ## 2. Describe the graph
 
@@ -99,9 +105,15 @@ CREATE PROPERTY GRAPH shop
  "acl": {"Customer": {"allow": "allow"}, "Product": {"allow": "allow"}}}
 ```
 
-Rules: key columns must be integer, string or boolean; dates and timestamps
-become ISO-8601 strings; decimals are accepted only with scale 0. Each
-edge-table row is one relationship.
+Rules: key columns must be integer, string, boolean, date or timestamp;
+decimals are accepted only with scale 0. Each edge-table row is one
+relationship. Dates and timestamps are ISO-8601 strings everywhere, as in a
+stored graph: comparisons, `STARTS WITH`, `toLower`, keys and `entity_id` all
+see the text a query returns (`2024-03-05`, `2024-03-05T01:02:03.5`; a
+`TIMESTAMPTZ` is UTC with a `Z` suffix, `2024-03-04T23:02:03Z`).
+
+A graph with `"governed": true` must declare `acl` columns for every label; an
+ungoverned graph must declare none (see [permissions](#6-permissions)).
 
 ## 3. Create and check
 
@@ -114,8 +126,12 @@ brainwire vgraph drop shop
 ```
 
 `create` validates the source: column types, unique non-null keys, ACL list
-columns, and reports dangling edges. Definitions are stored in
-`data_dir/.vgraphs/`. Restart the server after `create` or `drop`.
+columns, and reports dangling edges. Relative source paths (the DuckDB file, a
+DuckLake catalog file and a local data path) are resolved against the directory
+`create` runs in and stored as absolute paths. Definitions are stored in
+`data_dir/.vgraphs/`; a virtual graph and a stored graph cannot share a name
+(`db create` and `vgraph create` both refuse). Restart the server after
+`create` or `drop`.
 
 ## 4. Query over Bolt
 
@@ -144,10 +160,20 @@ returns one row with the columns `tier`, `source`, `snapshot` and `sql`, for exa
 
 ## 6. Permissions
 
-On a governed graph the ACL columns are read with the same `NodeAcl` rule as a
-stored graph: SQL calls a function that runs the Rust rule, and returned nodes
-are checked again. A relationship is visible only when both endpoints are. A row
-with a NULL `allow` has no ACL. See [node ACL](node-acl.md).
+An unrestricted reader sees every row. For a restricted reader (a static
+`node_visibility` policy or delegated `brainwire_visibility` claims) every node
+goes through the stored graph's `NodeAcl` rule: SQL calls a function that runs
+the Rust rule, and returned nodes are checked again in Rust. Counts and
+aggregates are computed after the filter, and a relationship is visible only
+when both endpoints are.
+
+- On a **governed** graph the rule reads each row's ACL columns. A row whose
+  `allow` is NULL has no ACL metadata and is invisible to restricted readers.
+- An **ungoverned** graph has no ACL columns at all, so, like a stored node
+  without ACL metadata, every row is invisible to restricted readers. Use it for
+  data that only unrestricted principals read.
+
+See [node ACL](node-acl.md).
 
 ## 7. Supported Cypher
 
@@ -166,11 +192,24 @@ wider function set are planned with the later operators.
 
 - Pushdown only: multi-hop patterns run as SQL joins, with no local topology
   index and no cost guard yet.
-- Each `RUN` is materialised within the query memory budget and the memory stays
-  reserved until the result is consumed.
+- Each `RUN` streams from DuckDB and is materialised within the query memory
+  budget; the memory stays reserved until the result is consumed. DuckDB's own
+  memory is per graph and never spills to disk (see section 1).
 - Graphs are loaded at server start; the source must be a DuckDB file or a
   DuckLake catalog. Delta, Redshift and Iceberg are not implemented.
 - No freshness modes: one snapshot is pinned per Bolt transaction.
+- Only a standalone server loads virtual graphs; cluster and replica nodes do
+  not.
+- Arithmetic follows DuckDB in three places: integer division goes through a
+  float, so results beyond 2^53 lose precision; integer division by zero is an
+  error and modulo by zero is null, where Cypher raises an error for both; and
+  `toInteger` of a string rounds (`'1.9'` becomes 2) where Cypher truncates.
+- `RETURN DISTINCT` with `ORDER BY` on something not returned (for example
+  `RETURN DISTINCT c ORDER BY c.name`) is refused; order by a returned value.
+- `vgraph create` does not check that an edge's endpoint columns have the same
+  type as the key they reference; a mismatch matches nothing or fails at query
+  time.
 - Verification: `crates/server/tests/virtual_differential.py` loads the same
-  data into a stored graph and compares results for three readers (CI job
-  `virtual`). No performance target has been measured.
+  data into stored graphs and compares a governed and an ungoverned virtual
+  graph with them for three readers (CI job `virtual`). No performance target
+  has been measured.
