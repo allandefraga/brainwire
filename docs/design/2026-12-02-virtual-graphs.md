@@ -1,6 +1,7 @@
 # Virtual graphs over lakehouse and warehouse tables
 
-Status: **proposal**, 2026-12-02. Roadmap item [#45](../../ROADMAP-v2.md#4-lakehouse-ingestion-and-virtual-graphs).
+Status: **approved**, 2026-12-02. V0 and V1 start now, before the v1 production
+qualification gate (owner decision, 2026-12-02). Roadmap item [#45](../../ROADMAP-v2.md#4-lakehouse-ingestion-and-virtual-graphs).
 Nothing here is implemented. Every number below is a target, not a measurement.
 
 ## Why
