@@ -199,10 +199,12 @@ impl VirtualMapping {
                 }
                 // Restricted readers see nothing of an ungoverned graph; columns that would never
                 // be read are a mistake, not a policy.
-                (Some(_), false) => return err(format!(
-                    "{} declares acl columns but the graph is not governed; set \"governed\": true",
-                    n.label
-                )),
+                (Some(_), false) => {
+                    let label = &n.label;
+                    return err(format!(
+                        "{label} declares acl columns but the graph is not governed"
+                    ));
+                }
                 (Some(a), true) => {
                     check_columns(std::slice::from_ref(&a.allow))?;
                     let optional = [&a.deny, &a.connector_ids, &a.source_table, &a.sources]
