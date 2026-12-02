@@ -55,14 +55,16 @@ fn reads_typed_values() {
     let dir = tempfile::tempdir().unwrap();
     let spec = make_db(
         dir.path(),
-        "CREATE TABLE t(b BOOLEAN, i BIGINT, f DOUBLE, s VARCHAR, l VARCHAR[], d DATE, ts TIMESTAMP, n INTEGER);
-         INSERT INTO t VALUES (true, 7, 1.5, 'x', ['a','b'], DATE '2024-03-05', TIMESTAMP '2024-03-05 01:02:03', NULL);",
+        "CREATE TABLE t(b BOOLEAN, i BIGINT, f DOUBLE, s VARCHAR, l VARCHAR[], d DATE, ts TIMESTAMP, n INTEGER,
+           tz TIMESTAMPTZ);
+         INSERT INTO t VALUES (true, 7, 1.5, 'x', ['a','b'], DATE '2024-03-05', TIMESTAMP '2024-03-05 01:02:03', NULL,
+           TIMESTAMPTZ '2024-03-05 01:02:03.25+02');",
     );
     let src = DuckSource::open(&spec, &options()).unwrap();
     let mut txn = src.begin(None).unwrap();
     let rows = txn
         .query(
-            "SELECT b,i,f,s,l,d,ts,n FROM t WHERE i = $1",
+            "SELECT b,i,f,s,l,d,ts,n,tz FROM t WHERE i = $1",
             &[Value::Int(7)],
             &mut no_charge,
         )
@@ -78,6 +80,27 @@ fn reads_typed_values() {
             Value::Str("2024-03-05".into()),
             Value::Str("2024-03-05T01:02:03".into()),
             Value::Null,
+            // A time zone value is normalised to UTC, marked `Z`.
+            Value::Str("2024-03-04T23:02:03.25Z".into()),
+        ]]
+    );
+    // `bw_iso` is the same text, in SQL.
+    let iso = txn
+        .query(
+            "SELECT bw_iso(d), bw_iso(ts), bw_iso(tz), bw_iso(CAST(NULL AS DATE)), \
+                bw_iso(TIMESTAMP_NS '2024-03-05 01:02:03.123456789') FROM t",
+            &[],
+            &mut no_charge,
+        )
+        .unwrap();
+    assert_eq!(
+        iso,
+        vec![vec![
+            Value::Str("2024-03-05".into()),
+            Value::Str("2024-03-05T01:02:03".into()),
+            Value::Str("2024-03-04T23:02:03.25Z".into()),
+            Value::Null,
+            Value::Str("2024-03-05T01:02:03.123456789".into()),
         ]]
     );
     let cols = txn.columns("t").unwrap();
@@ -90,9 +113,10 @@ fn reads_typed_values() {
             ColumnType::Float,
             ColumnType::String,
             ColumnType::StringList,
-            ColumnType::String,
-            ColumnType::String,
+            ColumnType::Temporal,
+            ColumnType::Temporal,
             ColumnType::Integer,
+            ColumnType::Temporal,
         ]
     );
 }

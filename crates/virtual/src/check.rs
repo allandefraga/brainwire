@@ -73,7 +73,10 @@ fn check_columns(txn: &SourceTxn, table: &str, wanted: &[Wanted]) -> Result<(), 
         } else if w.key {
             matches!(
                 ty,
-                ColumnType::Integer | ColumnType::String | ColumnType::Boolean
+                ColumnType::Integer
+                    | ColumnType::String
+                    | ColumnType::Boolean
+                    | ColumnType::Temporal
             )
         } else {
             !matches!(ty, ColumnType::Other(_))
@@ -82,7 +85,9 @@ fn check_columns(txn: &SourceTxn, table: &str, wanted: &[Wanted]) -> Result<(), 
             let why = match ty {
                 ColumnType::Other(t) => format!("unsupported type {t}"),
                 t if w.list => format!("is {t:?} but must be a list of strings"),
-                t => format!("type {t:?} cannot be a key (use integer, string or boolean)"),
+                t => format!(
+                    "type {t:?} cannot be a key (use integer, string, boolean, date or timestamp)"
+                ),
             };
             return Err(bad(format!(
                 "table \"{table}\" column \"{}\": {why}",

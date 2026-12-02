@@ -45,6 +45,10 @@ pub struct TranslateOptions {
     pub snapshot: Option<u64>,
     /// A column missing here compares plainly (no type-compatibility folding).
     pub column_types: ColumnTypes,
+    /// `table -> DATE / TIMESTAMP / TIMESTAMPTZ columns`. Each is read through `bw_iso` at the
+    /// table reference, so it is the ISO-8601 text a stored graph holds (`ScalarKind::String`
+    /// in `column_types`) for every comparison, function, key and entity id.
+    pub temporal: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Ordered SQL result columns per output field. A node is `key..., props..., [acl x6]` (the ACL
@@ -782,12 +786,52 @@ impl<'a> Cx<'a> {
         self.opts.visibility_filter
     }
 
-    /// A vertex table reference. Under the filter it is a CTE that keeps only visible rows, so
-    /// every join, `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge
-    /// survives only when both endpoints are visible.
+    /// A table reference. Temporal columns read as their ISO-8601 text (`bw_iso`) and `filter`
+    /// keeps only some rows; either makes it a CTE over the table, else it is the table itself.
+    fn source_ref(&mut self, table: &str, alias: &str, filter: Option<SqlExpr>) -> TableRef {
+        let replace: Vec<(SqlExpr, String)> = self
+            .opts
+            .temporal
+            .get(table)
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                (
+                    call("bw_iso", vec![SqlExpr::Column(None, c.clone())]),
+                    c.clone(),
+                )
+            })
+            .collect();
+        if replace.is_empty() && filter.is_none() {
+            return self.table_ref(table, alias);
+        }
+        let name = self.cte(if filter.is_some() { "v" } else { "t" });
+        let select = Select {
+            distinct: false,
+            items: vec![SelectItem::Star(replace)],
+            from: Some(self.table_ref(table, "")),
+            joins: vec![],
+            where_: filter,
+            group_by: vec![],
+            having: None,
+            order: vec![],
+            limit: None,
+            offset: None,
+        };
+        self.ctes.push((name.clone(), select));
+        TableRef {
+            name,
+            alias: alias.into(),
+            at_version: None,
+        }
+    }
+
+    /// A vertex table reference. Under the filter it keeps only visible rows, so every join,
+    /// `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge survives only
+    /// when both endpoints are visible.
     fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
         if !self.acl_on() {
-            return self.table_ref(&v.table, alias);
+            return self.source_ref(&v.table, alias, None);
         }
         let c = |n: &Option<String>| {
             n.as_ref()
@@ -812,27 +856,7 @@ impl<'a> Cx<'a> {
                 args
             }
         };
-        let name = self.cte("v");
-        self.ctes.push((
-            name.clone(),
-            Select {
-                distinct: false,
-                items: vec![SelectItem::Star],
-                from: Some(self.table_ref(&v.table, "")),
-                joins: vec![],
-                where_: Some(call("bw_visible", args)),
-                group_by: vec![],
-                having: None,
-                order: vec![],
-                limit: None,
-                offset: None,
-            },
-        ));
-        TableRef {
-            name,
-            alias: alias.into(),
-            at_version: None,
-        }
+        self.source_ref(&v.table, alias, Some(call("bw_visible", args)))
     }
 
     fn column_ty(&self, table: &str, column: &str) -> Ty {
@@ -930,9 +954,10 @@ impl<'a> Cx<'a> {
                     .map(|(ec, kc)| bin(BinOp::Eq, col(&ralias, ec), kc.clone()))
                     .collect(),
             );
+            let edges = self.source_ref(&e.table, &ralias, None);
             self.joins.push(Join {
                 kind: JoinKind::Inner,
-                right: JoinSource::Table(self.table_ref(&e.table, &ralias)),
+                right: JoinSource::Table(edges),
                 on,
             });
             for k in &e.key {

@@ -69,6 +69,7 @@ fn run(q: &str, params: &[(&str, Value)]) -> Result<Translation, TranslateError>
         visibility_filter: false,
         snapshot: None,
         column_types: types(),
+        temporal: BTreeMap::new(),
     };
     translate(
         &brainwire_cypher::parse(q).unwrap(),
@@ -647,6 +648,7 @@ fn gov(q: &str, filter: bool) -> Translation {
         visibility_filter: filter,
         snapshot: None,
         column_types: BTreeMap::new(),
+        temporal: BTreeMap::new(),
     };
     translate(
         &brainwire_cypher::parse(q).unwrap(),
@@ -715,6 +717,7 @@ fn ungoverned_graph_filters_every_vertex_for_a_restricted_reader() {
         visibility_filter: true,
         snapshot: None,
         column_types: types(),
+        temporal: BTreeMap::new(),
     };
     let t = translate(
         &brainwire_cypher::parse("MATCH (c:Customer)-[:BOUGHT]->(p:Product) RETURN c, p.name")

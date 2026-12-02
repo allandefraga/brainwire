@@ -10,8 +10,8 @@ pub(crate) struct SqlQuery {
 }
 
 pub(crate) enum SelectItem {
-    #[allow(dead_code)] // `SELECT *` is not emitted by the translator
-    Star,
+    /// `*`, or `* REPLACE (expr AS column, …)` when the list is not empty.
+    Star(Vec<(SqlExpr, String)>),
     Expr(SqlExpr, Option<String>),
 }
 
@@ -175,7 +175,14 @@ impl Renderer {
             .items
             .iter()
             .map(|i| match i {
-                SelectItem::Star => "*".to_string(),
+                SelectItem::Star(r) if r.is_empty() => "*".to_string(),
+                SelectItem::Star(r) => {
+                    let r: Vec<String> = r
+                        .iter()
+                        .map(|(e, c)| format!("{} AS {}", self.expr(e), quote_ident(c)))
+                        .collect();
+                    format!("* REPLACE ({})", r.join(", "))
+                }
                 SelectItem::Expr(e, None) => self.expr(e),
                 SelectItem::Expr(e, Some(a)) => format!("{} AS {}", self.expr(e), quote_ident(a)),
             })
@@ -357,7 +364,7 @@ mod tests {
         let from = Some(from);
         Select {
             distinct: false,
-            items: vec![SelectItem::Star],
+            items: vec![SelectItem::Star(vec![])],
             from,
             joins: vec![],
             where_: None,

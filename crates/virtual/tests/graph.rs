@@ -627,6 +627,67 @@ fn a_table_named_like_a_generated_cte_is_still_the_table() {
 }
 
 #[test]
+fn temporal_columns_read_as_iso_text() {
+    // Dates and timestamps are ISO-8601 strings in Cypher, as in a stored graph: every
+    // comparison, function, key and entity id sees the same text a returned value carries.
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(
+        d.path(),
+        "CREATE TABLE events(happened TIMESTAMP, day DATE, seen TIMESTAMPTZ, title VARCHAR);
+         INSERT INTO events VALUES
+          (TIMESTAMP '2024-03-05 01:02:03.5', DATE '2024-03-05', TIMESTAMPTZ '2024-03-05 01:02:03+02', 'a'),
+          (TIMESTAMP '2024-04-01 00:00:00', DATE '2024-04-01', NULL, 'b');
+         CREATE TABLE follows(id BIGINT, src TIMESTAMP, dst TIMESTAMP);
+         INSERT INTO follows VALUES (1, TIMESTAMP '2024-03-05 01:02:03.5', TIMESTAMP '2024-04-01 00:00:00');",
+        r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},
+            "nodes":[{"label":"Event","table":"events","key":["happened"],
+                      "properties":{"day":"day","seen":"seen","title":"title"}}],
+            "edges":[{"type":"NEXT","table":"follows","key":["id"],
+                      "source":{"label":"Event","columns":["src"]},
+                      "target":{"label":"Event","columns":["dst"]}}]}"#,
+    );
+    let q = |q: &str| rows(&g, q);
+    assert_eq!(
+        q("MATCH (e:Event) WHERE e.day = '2024-03-05' RETURN e.title"),
+        vec![vec![st("a")]]
+    );
+    assert_eq!(
+        q("MATCH (e:Event) WHERE e.day STARTS WITH '2024-04' RETURN e.title, toLower(e.day)"),
+        vec![vec![st("b"), st("2024-04-01")]]
+    );
+    assert_eq!(
+        q("MATCH (e:Event) WHERE e.seen = '2024-03-04T23:02:03Z' RETURN e.seen, e.happened"),
+        vec![vec![
+            st("2024-03-04T23:02:03Z"),
+            st("2024-03-05T01:02:03.5")
+        ]]
+    );
+    // A TIMESTAMP key: the node's entity id anchors it again, and elementId matches.
+    let r = q("MATCH (e:Event {title: 'a'}) RETURN e, elementId(e), e.entity_id");
+    let Out::Node(e) = &r[0][0] else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        e.element_id.as_deref(),
+        Some("v:Event:2024-03-05T01:02:03.5")
+    );
+    assert_eq!(r[0][1], st("v:Event:2024-03-05T01:02:03.5"));
+    assert_eq!(r[0][2], st("2024-03-05T01:02:03.5"));
+    let back = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (e:Event {entity_id: $id}) RETURN e.title",
+        &[("id", e.props["entity_id"].clone())],
+    )
+    .unwrap();
+    assert_eq!(back.rows, vec![vec![st("a")]]);
+    // Temporal endpoint columns still join temporal keys.
+    assert_eq!(
+        q("MATCH (a:Event)-[n:NEXT]->(b:Event) RETURN a.title, b.title, b.happened"),
+        vec![vec![st("a"), st("b"), st("2024-04-01T00:00:00")]]
+    );
+}
+
+#[test]
 fn union_dedupes() {
     let d = tempfile::tempdir().unwrap();
     let g = graph(d.path());

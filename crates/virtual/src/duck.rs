@@ -4,7 +4,8 @@ use crate::mapping::{SnapshotSpec, SourceSpec};
 use crate::translate::ScalarKind;
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::value::Value;
-use duckdb::core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
+use duckdb::arrow::datatypes::DataType;
+use duckdb::core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId};
 use duckdb::ffi::duckdb_string_t;
 use duckdb::types::{DuckString, TimeUnit, Value as DValue};
 use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
@@ -30,6 +31,9 @@ pub enum ColumnType {
     Float,
     String,
     StringList,
+    /// DATE, TIMESTAMP (any precision) or TIMESTAMPTZ: an ISO-8601 string in Cypher, read
+    /// through `bw_iso`.
+    Temporal,
     Other(String),
 }
 
@@ -39,7 +43,7 @@ impl ColumnType {
             Self::Boolean => ScalarKind::Boolean,
             Self::Integer => ScalarKind::Integer,
             Self::Float => ScalarKind::Float,
-            Self::String => ScalarKind::String,
+            Self::String | Self::Temporal => ScalarKind::String,
             Self::StringList => ScalarKind::StringList,
             Self::Other(_) => return None,
         })
@@ -52,13 +56,13 @@ impl ColumnType {
             "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "UTINYINT" | "USMALLINT"
             | "UINTEGER" | "UBIGINT" => Self::Integer,
             "FLOAT" | "DOUBLE" => Self::Float,
-            "VARCHAR"
-            | "DATE"
+            "VARCHAR" => Self::String,
+            "DATE"
             | "TIMESTAMP"
             | "TIMESTAMP WITH TIME ZONE"
             | "TIMESTAMP_S"
             | "TIMESTAMP_MS"
-            | "TIMESTAMP_NS" => Self::String,
+            | "TIMESTAMP_NS" => Self::Temporal,
             "VARCHAR[]" => Self::StringList,
             _ => match t.strip_prefix("DECIMAL(").and_then(|r| r.strip_suffix(')')) {
                 Some(args) if args.rsplit(',').next().map(str::trim) == Some("0") => Self::Integer,
@@ -168,6 +172,65 @@ impl VScalar for VisibleWith {
     }
 }
 
+/// `bw_iso(DATE | TIMESTAMP[_S|_MS|_NS] | TIMESTAMPTZ)`: the ISO-8601 text `convert` returns for
+/// the same value (`Z`-suffixed UTC for TIMESTAMPTZ), so a temporal column compares, keys and
+/// prints as the string a stored graph holds.
+struct IsoText;
+
+impl VScalar for IsoText {
+    type State = ();
+
+    fn invoke(
+        _: &Self::State,
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let n = input.len();
+        let column = input.flat_vector(0);
+        let id = column.logical_type().id();
+        let mut out = output.flat_vector();
+        for row in 0..n {
+            if column.row_is_null(row as u64) {
+                out.set_null(row);
+                continue;
+            }
+            // SAFETY: DATE is 32-bit days, every TIMESTAMP 64-bit; the slice covers `n` rows.
+            let (date, ts) = unsafe {
+                if id == LogicalTypeId::Date {
+                    (column.as_slice_with_len::<i32>(n)[row], 0)
+                } else {
+                    (0, column.as_slice_with_len::<i64>(n)[row])
+                }
+            };
+            let text = match id {
+                LogicalTypeId::Date => iso_date(date.into()),
+                LogicalTypeId::Timestamp => iso_timestamp(TimeUnit::Microsecond, ts, false),
+                LogicalTypeId::TimestampS => iso_timestamp(TimeUnit::Second, ts, false),
+                LogicalTypeId::TimestampMs => iso_timestamp(TimeUnit::Millisecond, ts, false),
+                LogicalTypeId::TimestampNs => iso_timestamp(TimeUnit::Nanosecond, ts, false),
+                LogicalTypeId::TimestampTZ => iso_timestamp(TimeUnit::Microsecond, ts, true),
+                other => return Err(format!("bw_iso: unexpected type {other:?}").into()),
+            };
+            out.insert(row, text.as_str());
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        [
+            LogicalTypeId::Date,
+            LogicalTypeId::Timestamp,
+            LogicalTypeId::TimestampS,
+            LogicalTypeId::TimestampMs,
+            LogicalTypeId::TimestampNs,
+            LogicalTypeId::TimestampTZ,
+        ]
+        .into_iter()
+        .map(|t| ScalarFunctionSignature::exact(vec![t.into()], LogicalTypeId::Varchar.into()))
+        .collect()
+    }
+}
+
 pub struct DuckSource {
     base: Mutex<Connection>,
     registry: Registry,
@@ -263,6 +326,8 @@ impl DuckSource {
         let registry = Registry::default();
         conn.execute_batch(&setup).map_err(src)?;
         conn.register_scalar_function_with_state::<VisibleWith>("bw_visible_with", &registry)
+            .map_err(src)?;
+        conn.register_scalar_function::<IsoText>("bw_iso")
             .map_err(src)?;
         Ok(Self {
             base: Mutex::new(conn),
@@ -369,7 +434,8 @@ fn iso_date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn iso_timestamp(unit: TimeUnit, v: i64) -> String {
+/// `utc` marks a TIMESTAMPTZ (stored as UTC): the text ends with `Z`.
+fn iso_timestamp(unit: TimeUnit, v: i64, utc: bool) -> String {
     let nanos = i128::from(v)
         * match unit {
             TimeUnit::Second => 1_000_000_000,
@@ -391,10 +457,14 @@ fn iso_timestamp(unit: TimeUnit, v: i64) -> String {
         let digits = format!(".{frac:09}");
         out += digits.trim_end_matches('0');
     }
+    if utc {
+        out.push('Z');
+    }
     out
 }
 
-fn convert(v: DValue) -> Result<Value, VirtualError> {
+/// `utc`: the column is a TIMESTAMPTZ (DuckDB reports its values as UTC timestamps).
+fn convert(v: DValue, utc: bool) -> Result<Value, VirtualError> {
     let int = |i: i128| {
         i64::try_from(i)
             .map(Value::Int)
@@ -418,10 +488,12 @@ fn convert(v: DValue) -> Result<Value, VirtualError> {
         DValue::Decimal(d) if d.scale() == 0 => int(d.value())?,
         DValue::Text(s) | DValue::Enum(s) => Value::Str(s),
         DValue::Date32(d) => Value::Str(iso_date(d.into())),
-        DValue::Timestamp(u, t) => Value::Str(iso_timestamp(u, t)),
-        DValue::List(l) | DValue::Array(l) => {
-            Value::List(l.into_iter().map(convert).collect::<Result<_, _>>()?)
-        }
+        DValue::Timestamp(u, t) => Value::Str(iso_timestamp(u, t, utc)),
+        DValue::List(l) | DValue::Array(l) => Value::List(
+            l.into_iter()
+                .map(|v| convert(v, false))
+                .collect::<Result<_, _>>()?,
+        ),
         other => return Err(src(format!("unsupported source value {other:?}"))),
     })
 }
@@ -460,13 +532,15 @@ impl SourceTxn {
             stmt.stream_arrow(params_from_iter(params))
                 .map_err(classify)?,
         );
+        let utc: Vec<bool> = (0..stmt.column_count())
+            .map(|i| matches!(stmt.column_type(i), DataType::Timestamp(_, Some(_))))
+            .collect();
         let mut rows = stmt.raw_query();
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(classify)? {
-            let width = row.as_ref().column_count();
-            let mut values = Vec::with_capacity(width);
-            for i in 0..width {
-                values.push(convert(row.get::<_, DValue>(i).map_err(classify)?)?);
+            let mut values = Vec::with_capacity(utc.len());
+            for (i, utc) in utc.iter().enumerate() {
+                values.push(convert(row.get::<_, DValue>(i).map_err(classify)?, *utc)?);
             }
             charge(values.iter().map(size).sum::<usize>() + 24)?;
             out.push(values);

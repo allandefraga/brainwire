@@ -1,5 +1,5 @@
 //! Runs a Cypher query on a virtual graph: translate, execute on the source, rebuild `Out`s.
-use crate::duck::{DuckOptions, DuckSource, SourceTxn};
+use crate::duck::{ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{entity_id, SourceSpec, VirtualMapping};
 use crate::translate::{translate, ColumnTypes, OutputColumn, TranslateError, TranslateOptions};
@@ -22,6 +22,7 @@ struct Inner {
     mapping: VirtualMapping,
     source: DuckSource,
     column_types: ColumnTypes,
+    temporal: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -41,6 +42,7 @@ impl VirtualGraph {
             .map_err(|e| VirtualError::Mapping(format!("graph '{name}': {e}")))?;
         let source = DuckSource::open(&mapping.source, options)?;
         let mut column_types = ColumnTypes::new();
+        let mut temporal = BTreeMap::new();
         {
             let txn = source.begin(None)?;
             let tables = mapping
@@ -52,6 +54,12 @@ impl VirtualGraph {
                 let cols = txn.columns(table).map_err(|e| {
                     VirtualError::Source(format!("graph '{name}': table '{table}': {e}"))
                 })?;
+                let dates: BTreeSet<String> = cols
+                    .iter()
+                    .filter(|(_, t)| *t == ColumnType::Temporal)
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                temporal.insert(table.clone(), dates);
                 column_types.insert(
                     table.clone(),
                     cols.into_iter()
@@ -66,6 +74,7 @@ impl VirtualGraph {
                 mapping,
                 source,
                 column_types,
+                temporal,
             }),
         })
     }
@@ -217,6 +226,7 @@ impl VirtualTxn {
             visibility_filter: self.visibility.is_some(),
             snapshot: self.txn.snapshot(),
             column_types: g.column_types.clone(),
+            temporal: g.temporal.clone(),
         };
         let t = translate(&parsed, &g.mapping, params, &options).map_err(|e| match e {
             TranslateError::Unsupported { construct } => VirtualError::Unsupported {
