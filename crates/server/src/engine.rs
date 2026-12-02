@@ -1245,7 +1245,7 @@ fn node_to_pack(node: brainwire_cypher::NodeOut) -> Result<PackValue, EngineErro
             PackValue::Int(bolt_id(node.id.0)?),
             PackValue::List(vec![PackValue::String(node.label)]),
             props_to_pack(node.props)?,
-            PackValue::String(node.id.element_id()),
+            PackValue::String(node.element_id.unwrap_or_else(|| node.id.element_id())),
         ],
     })
 }
@@ -1263,8 +1263,11 @@ fn out_to_pack(output: Out) -> Result<PackValue, EngineError> {
                 PackValue::String(rel.rel_type),
                 props_to_pack(rel.props)?,
                 PackValue::String(rel.element_id),
-                PackValue::String(rel.start.element_id()),
-                PackValue::String(rel.end.element_id()),
+                PackValue::String(
+                    rel.start_element_id
+                        .unwrap_or_else(|| rel.start.element_id()),
+                ),
+                PackValue::String(rel.end_element_id.unwrap_or_else(|| rel.end.element_id())),
             ],
         }),
         Out::Path(path) => {
@@ -1643,6 +1646,7 @@ mod tests {
                 ("entity_id".into(), Value::Str("synthetic-42".into())),
                 ("score".into(), Value::Float(0.5)),
             ]),
+            element_id: None,
         });
         assert_eq!(
             out_to_pack(out).unwrap(),
@@ -1659,6 +1663,61 @@ mod tests {
                 ],
             }
         );
+    }
+
+    #[test]
+    fn detached_node_uses_given_element_id() {
+        let out = Out::Node(NodeOut {
+            id: NodeId(0),
+            label: "Customer".into(),
+            props: BTreeMap::new(),
+            element_id: Some("v:Customer:7".into()),
+        });
+        let PackValue::Struct { fields, .. } = out_to_pack(out).unwrap() else {
+            panic!("node struct")
+        };
+        assert_eq!(fields[3], PackValue::String("v:Customer:7".into()));
+    }
+
+    #[test]
+    fn detached_relationship_uses_given_endpoint_ids() {
+        let out = Out::Relationship(brainwire_cypher::RelationshipOut {
+            id: 1,
+            element_id: "v:PLACED:1".into(),
+            start: NodeId(0),
+            end: NodeId(0),
+            start_element_id: Some("v:Customer:7".into()),
+            end_element_id: Some("v:Order:9".into()),
+            rel_type: "PLACED".into(),
+            props: BTreeMap::new(),
+        });
+        let PackValue::Struct { fields, .. } = out_to_pack(out).unwrap() else {
+            panic!("relationship struct")
+        };
+        assert_eq!(fields[5], PackValue::String("v:PLACED:1".into()));
+        assert_eq!(fields[6], PackValue::String("v:Customer:7".into()));
+        assert_eq!(fields[7], PackValue::String("v:Order:9".into()));
+    }
+
+    #[test]
+    fn stored_values_keep_numeric_element_ids() {
+        let a = NodeId::new(0, TypeId(1), 1).unwrap();
+        let b = NodeId::new(0, TypeId(1), 2).unwrap();
+        let out = Out::Relationship(brainwire_cypher::RelationshipOut {
+            id: 1,
+            element_id: "r".into(),
+            start: a,
+            end: b,
+            start_element_id: None,
+            end_element_id: None,
+            rel_type: "T".into(),
+            props: BTreeMap::new(),
+        });
+        let PackValue::Struct { fields, .. } = out_to_pack(out).unwrap() else {
+            panic!("relationship struct")
+        };
+        assert_eq!(fields[6], PackValue::String(a.element_id()));
+        assert_eq!(fields[7], PackValue::String(b.element_id()));
     }
 
     #[test]

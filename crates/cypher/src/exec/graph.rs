@@ -109,6 +109,7 @@ pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, Exe
         id,
         label: ty.label.clone(),
         props,
+        element_id: None,
     })
 }
 
@@ -253,6 +254,8 @@ pub(super) fn rel_out(
         element_id: rel.element_id(),
         start: rel.source,
         end: rel.target,
+        start_element_id: None,
+        end_element_id: None,
         rel_type: type_of(ctx, rel)?.to_string(),
         props: edge_props(ctx, rel)?,
     })

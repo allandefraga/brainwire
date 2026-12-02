@@ -96,6 +96,9 @@ pub struct RelationshipOut {
     pub element_id: String,
     pub start: NodeId,
     pub end: NodeId,
+    /// Explicit endpoint element ids for detached (non-stored) values.
+    pub start_element_id: Option<String>,
+    pub end_element_id: Option<String>,
     pub rel_type: String,
     pub props: BTreeMap<String, Value>,
 }
@@ -110,6 +113,8 @@ pub struct NodeOut {
     pub id: NodeId,
     pub label: String,
     pub props: BTreeMap<String, Value>,
+    /// Explicit element id for detached (non-stored) values; `None` uses `NodeId::element_id()`.
+    pub element_id: Option<String>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {

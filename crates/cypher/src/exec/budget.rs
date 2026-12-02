@@ -595,13 +595,23 @@ impl<'a> Budget<'a> {
                 .fold(0usize, |sum, out| sum.saturating_add(Self::out_bytes(out)))
     }
     fn node_payload_bytes(node: &NodeOut) -> usize {
-        node.label.len().saturating_add(map_bytes(&node.props))
+        node.label
+            .len()
+            .saturating_add(node.element_id.as_ref().map_or(0, String::len))
+            .saturating_add(map_bytes(&node.props))
     }
     fn relationship_payload_bytes(relationship: &RelationshipOut) -> usize {
         relationship
             .rel_type
             .len()
             .saturating_add(relationship.element_id.len())
+            .saturating_add(
+                relationship
+                    .start_element_id
+                    .as_ref()
+                    .map_or(0, String::len),
+            )
+            .saturating_add(relationship.end_element_id.as_ref().map_or(0, String::len))
             .saturating_add(map_bytes(&relationship.props))
     }
     fn out_bytes(out: &Out) -> usize {
@@ -1380,12 +1390,15 @@ mod tests {
             id: NodeId(1),
             label: "Document".into(),
             props: BTreeMap::from([("body".into(), Value::Str("n".repeat(64 << 10)))]),
+            element_id: None,
         };
         let rel = RelationshipOut {
             id: 2,
             element_id: "relationship-2".into(),
             start: NodeId(1),
             end: NodeId(1),
+            start_element_id: None,
+            end_element_id: None,
             rel_type: "REFERENCES".into(),
             props: BTreeMap::from([("body".into(), Value::Str("r".repeat(64 << 10)))]),
         };
