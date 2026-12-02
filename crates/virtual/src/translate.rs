@@ -737,10 +737,10 @@ impl<'a> Cx<'a> {
                         Ok(Tx::sql(b, k(Str), false))
                     }
                     ("elementid", Var::Node { v, alias }) => {
-                        Ok(Tx::sql(entity_id_sql(&alias, &v.key), k(Str), false))
+                        Ok(self.element_id(&v.label, entity_id_sql(&alias, &v.key)))
                     }
                     ("elementid", Var::Rel { e, alias }) => {
-                        Ok(Tx::sql(entity_id_sql(&alias, &e.key), k(Str), false))
+                        Ok(self.element_id(&e.rel_type, entity_id_sql(&alias, &e.key)))
                     }
                     _ => semantic(format!("{name}() applied to the wrong kind of variable")),
                 }
@@ -749,6 +749,16 @@ impl<'a> Cx<'a> {
             "exists" => unsup("EXISTS"),
             _ => unsup(unknown_function(name)),
         }
+    }
+
+    /// The Bolt element id: `v:<Label or TYPE>:<entity id>`.
+    fn element_id(&mut self, name: &str, id: SqlExpr) -> Tx {
+        let prefix = self.bind(Value::Str(format!("v:{name}:")));
+        Tx::sql(
+            bin(BinOp::Concat, prefix, id),
+            Ty::Known(ScalarKind::String),
+            false,
+        )
     }
 
     fn arith(&mut self, op: ArithOp, a: Tx, b: Tx) -> Res<Tx> {

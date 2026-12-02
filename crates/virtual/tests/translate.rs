@@ -420,3 +420,30 @@ fn refuses_unknown_function() {
 fn refuses_aggregate_for_now() {
     assert_eq!(refused("MATCH (a:Customer) RETURN count(a)"), "aggregate");
 }
+
+#[test]
+fn element_id_is_the_bolt_element_id() {
+    let t = ok(
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN elementId(c), elementId(b)",
+        &[],
+    );
+    assert!(
+        t.sql
+            .contains("($1 || CAST(\"n0\".\"customer_id\" AS VARCHAR)) AS \"c0\""),
+        "{}",
+        t.sql
+    );
+    assert!(
+        t.sql
+            .contains("($2 || CAST(\"r1\".\"line_id\" AS VARCHAR)) AS \"c1\""),
+        "{}",
+        t.sql
+    );
+    assert_eq!(
+        t.binds,
+        vec![
+            Value::Str("v:Customer:".into()),
+            Value::Str("v:BOUGHT:".into())
+        ]
+    );
+}
