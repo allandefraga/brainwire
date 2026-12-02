@@ -5,6 +5,8 @@ pub mod ddl;
 #[cfg(feature = "duckdb")]
 pub mod duck;
 pub mod error;
+#[cfg(feature = "duckdb")]
+pub mod graph;
 pub mod mapping;
 pub(crate) mod sql;
 pub mod translate;

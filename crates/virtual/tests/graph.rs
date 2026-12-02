@@ -1,0 +1,472 @@
+#![cfg(feature = "duckdb")]
+use brainwire_core::acl::ReadVisibility;
+use brainwire_core::value::Value;
+use brainwire_cypher::{ExecutionLimits, ExternalQueryBudget, Out, QueryMemoryPool, QueryOutput};
+use brainwire_virtual::duck::DuckOptions;
+use brainwire_virtual::error::VirtualError;
+use brainwire_virtual::graph::{VirtualGraph, VirtualTxn};
+use brainwire_virtual::mapping::VirtualMapping;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+const SETUP: &str = "
+CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR,
+    acl_allow VARCHAR[], acl_deny VARCHAR[], acl_cids VARCHAR[]);
+INSERT INTO customers VALUES
+ (1, 'Ana', 'smb', ['user:a'], []::VARCHAR[], ['c1']),
+ (2, 'Zoë', 'ent', ['user:a','user:b'], ['user:a'], ['c1']),
+ (3, NULL, 'smb', ['user:b'], NULL, NULL),
+ (4, 'Dan', 'ent', ['user:a'], NULL, ['c9']),
+ (5, 'Eve', NULL, NULL, NULL, NULL);
+CREATE TABLE products(sku VARCHAR, name VARCHAR, acl_allow VARCHAR[]);
+INSERT INTO products VALUES ('A-1','Anvil',['user:a','user:b']), ('B-2','Bolt',['user:a','user:b']), ('é-3','Café',['user:a','user:b']);
+CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+INSERT INTO order_lines VALUES (1,1,'A-1',2), (2,1,'A-1',3), (3,2,'B-2',1), (4,1,'B-2',5);
+CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR, acl_allow VARCHAR[]);
+INSERT INTO regions VALUES ('BR',1,'Sul',['user:a']), ('PT',2,'Açores',['user:a']);
+";
+
+fn mapping_json(governed: bool, extra_col: &str) -> String {
+    format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":"PATH"}},"governed":{governed},
+ "nodes":[
+  {{"label":"Customer","table":"customers","key":["customer_id"],
+    "properties":{{"name":"name","segment":"segment"{extra_col}}},
+    "acl":{{"allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids"}}}},
+  {{"label":"Product","table":"products","key":["sku"],"properties":{{"name":"name"}},
+    "acl":{{"allow":"acl_allow"}}}},
+  {{"label":"Region","table":"regions","key":["country","code"],"properties":{{"title":"title"}},
+    "acl":{{"allow":"acl_allow"}}}}],
+ "edges":[{{"type":"BOUGHT","table":"order_lines","key":["line_id"],
+   "source":{{"label":"Customer","columns":["customer_id"]}},
+   "target":{{"label":"Product","columns":["sku"]}},
+   "properties":{{"quantity":"quantity"}}}}]}}"#
+    )
+}
+
+fn options() -> DuckOptions {
+    DuckOptions {
+        memory_limit_mib: 512,
+        threads: 2,
+        extension_dir: None,
+    }
+}
+
+fn graph_in(dir: &Path, setup: &str, json: &str) -> VirtualGraph {
+    let path = dir.join("shop.duckdb");
+    let c = duckdb::Connection::open(&path).unwrap();
+    c.execute_batch(setup).unwrap();
+    drop(c);
+    let m = VirtualMapping::from_json(&json.replace("PATH", &path.to_string_lossy())).unwrap();
+    VirtualGraph::open("shop", m, &options()).unwrap()
+}
+
+fn graph(dir: &Path) -> VirtualGraph {
+    graph_in(dir, SETUP, &mapping_json(false, ""))
+}
+
+fn governed(dir: &Path) -> VirtualGraph {
+    graph_in(dir, SETUP, &mapping_json(true, ""))
+}
+
+fn pool() -> Arc<QueryMemoryPool> {
+    Arc::new(QueryMemoryPool::new(1 << 30))
+}
+
+fn budget() -> ExternalQueryBudget {
+    ExternalQueryBudget::begin(
+        &ExecutionLimits::default(),
+        &pool(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap()
+}
+
+fn go(
+    txn: &mut VirtualTxn,
+    q: &str,
+    params: &[(&str, Value)],
+) -> Result<QueryOutput, VirtualError> {
+    let params: BTreeMap<String, Value> = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    txn.run(q, &params, &mut budget())
+}
+
+fn rows(g: &VirtualGraph, q: &str) -> Vec<Vec<Out>> {
+    go(&mut g.begin(None).unwrap(), q, &[]).unwrap().rows
+}
+
+fn int(i: i64) -> Out {
+    Out::Value(Value::Int(i))
+}
+
+fn st(s: &str) -> Out {
+    Out::Value(Value::Str(s.into()))
+}
+
+fn vis(principals: &[&str], connectors: Option<&[&str]>) -> ReadVisibility {
+    ReadVisibility {
+        principals: principals.iter().map(|s| s.to_string()).collect(),
+        allowed_connectors: connectors.map(|c| c.iter().map(|s| s.to_string()).collect()),
+        ..Default::default()
+    }
+}
+
+fn count(g: &VirtualGraph, v: &ReadVisibility, q: &str) -> i64 {
+    let out = go(&mut g.begin(Some(v)).unwrap(), q, &[]).unwrap();
+    match &out.rows[0][0] {
+        Out::Value(Value::Int(i)) => *i,
+        o => panic!("{o:?}"),
+    }
+}
+
+#[test]
+fn returns_nodes_with_stable_element_ids() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1})-[b:BOUGHT]->(p:Product {sku: 'A-1'}) RETURN c, b, p, c ORDER BY b.quantity",
+    );
+    assert_eq!(r.len(), 2);
+    let Out::Node(c) = &r[0][0] else { panic!() };
+    assert_eq!(c.label, "Customer");
+    assert_eq!(c.element_id.as_deref(), Some("v:Customer:1"));
+    assert_eq!(c.id.partition(), 1023);
+    assert_eq!(c.props["name"], Value::Str("Ana".into()));
+    assert_eq!(c.props["entity_id"], Value::Str("1".into()));
+    assert_eq!(c.props["customer_id"], Value::Int(1));
+    // The same node twice in a RUN is one NodeId; different nodes differ.
+    assert_eq!(r[0][0], r[0][3]);
+    let Out::Node(c2) = &r[1][0] else { panic!() };
+    assert_eq!(c.id, c2.id);
+    let Out::Node(p) = &r[0][2] else { panic!() };
+    assert_eq!(p.element_id.as_deref(), Some("v:Product:A-1"));
+    assert_ne!(p.id, c.id);
+    let Out::Relationship(b) = &r[0][1] else {
+        panic!()
+    };
+    assert_eq!(b.rel_type, "BOUGHT");
+    assert!(b.element_id.starts_with("v:BOUGHT:"));
+    assert_eq!(b.start_element_id.as_deref(), Some("v:Customer:1"));
+    assert_eq!(b.end_element_id.as_deref(), Some("v:Product:A-1"));
+    assert_eq!(b.start, c.id);
+    assert_eq!(b.end, p.id);
+    assert_eq!(b.props["quantity"], Value::Int(2).clone());
+    // NULL properties are omitted, like stored nodes.
+    let r = rows(&g, "MATCH (c:Customer {customer_id: 3}) RETURN c");
+    let Out::Node(c) = &r[0][0] else { panic!() };
+    assert!(!c.props.contains_key("name"));
+    assert_eq!(c.props["segment"], Value::Str("smb".into()));
+}
+
+#[test]
+fn repeated_pairs_are_distinct_relationships() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1})-[b:BOUGHT]->(p:Product {sku: 'A-1'}) RETURN b ORDER BY b.quantity",
+    );
+    assert_eq!(r.len(), 2);
+    let (Out::Relationship(a), Out::Relationship(b)) = (&r[0][0], &r[1][0]) else {
+        panic!()
+    };
+    assert_eq!(a.element_id, "v:BOUGHT:1");
+    assert_eq!(b.element_id, "v:BOUGHT:2");
+    assert_ne!(a.id, b.id);
+    assert_eq!(a.start, b.start);
+}
+
+#[test]
+fn governed_reader_sees_only_visible_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let g = governed(d.path());
+    let n = "MATCH (c:Customer) RETURN count(c)";
+    let e = "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN count(b)";
+    assert_eq!(count(&g, &vis(&["user:a"], None), n), 2); // 1 and 4
+    assert_eq!(count(&g, &vis(&["user:b"], None), n), 2); // 2 and 3
+    assert_eq!(count(&g, &vis(&["user:a"], Some(&["c1"])), n), 1); // connector c9 filtered
+    assert_eq!(count(&g, &vis(&["user:a"], None), e), 3);
+    assert_eq!(count(&g, &vis(&["user:b"], None), e), 1);
+    let all = ReadVisibility {
+        allow_all: true,
+        ..Default::default()
+    };
+    assert_eq!(count(&g, &all, n), 5);
+    // Returned nodes are exactly the visible ones.
+    let out = go(
+        &mut g.begin(Some(&vis(&["user:a"], None))).unwrap(),
+        "MATCH (c:Customer) RETURN c ORDER BY c.customer_id",
+        &[],
+    )
+    .unwrap();
+    let ids: Vec<_> = out
+        .rows
+        .iter()
+        .map(|r| match &r[0] {
+            Out::Node(n) => n.element_id.clone().unwrap(),
+            o => panic!("{o:?}"),
+        })
+        .collect();
+    assert_eq!(ids, ["v:Customer:1", "v:Customer:4"]);
+    // No visibility means no filter.
+    assert_eq!(rows(&g, n), vec![vec![int(5)]]);
+}
+
+#[test]
+fn explain_returns_sql_without_running() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let out = go(
+        &mut g.begin(None).unwrap(),
+        "  explain MATCH (c:Customer) WHERE c.customer_id = $id RETURN c.name",
+        &[("id", Value::Int(1))],
+    )
+    .unwrap();
+    assert_eq!(out.fields, ["tier", "source", "snapshot", "sql"]);
+    assert_eq!(out.rows.len(), 1);
+    assert_eq!(out.rows[0][0], st("pushdown"));
+    assert_eq!(out.rows[0][1], st("duckdb"));
+    assert_eq!(out.rows[0][2], Out::Value(Value::Null));
+    let Out::Value(Value::Str(sql)) = &out.rows[0][3] else {
+        panic!()
+    };
+    assert!(sql.contains("\"customers\""), "{sql}");
+}
+
+#[test]
+fn writes_are_read_only() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    for q in [
+        "CREATE (c:Customer {customer_id: 9})",
+        "MATCH (c:Customer) SET c.name = 'x'",
+        "MATCH (c:Customer) DETACH DELETE c",
+        "MERGE (c:Customer {customer_id: 9})",
+    ] {
+        let e = go(&mut g.begin(None).unwrap(), q, &[]).unwrap_err();
+        assert!(matches!(e, VirtualError::ReadOnly), "{q}: {e:?}");
+    }
+}
+
+#[test]
+fn unsupported_construct_is_named() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (a:Customer)-[:BOUGHT*1..2]->(b) RETURN a",
+        &[],
+    )
+    .unwrap_err();
+    match e {
+        VirtualError::Unsupported { construct } => assert!(construct.contains("variable-length")),
+        o => panic!("{o:?}"),
+    }
+    let e = go(&mut g.begin(None).unwrap(), "MATCH (", &[]).unwrap_err();
+    assert!(matches!(e, VirtualError::Semantic(_)), "{e:?}");
+}
+
+#[test]
+fn dropped_column_is_reported_by_name() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(
+        d.path(),
+        SETUP,
+        &mapping_json(false, r#","vip":"vip_flag""#),
+    );
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (c:Customer) RETURN c",
+        &[],
+    )
+    .unwrap_err();
+    let VirtualError::Source(m) = e else {
+        panic!("{e:?}")
+    };
+    assert!(
+        m.contains("shop") && m.contains("customers") && m.contains("vip_flag"),
+        "{m}"
+    );
+}
+
+#[test]
+fn mismatched_param_type_follows_cypher() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let out = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (c:Customer) WHERE c.customer_id = $id RETURN c",
+        &[("id", Value::Str("1".into()))],
+    )
+    .unwrap();
+    assert!(out.rows.is_empty());
+}
+
+#[test]
+fn oversized_result_is_the_memory_error() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let mut b = ExternalQueryBudget::begin(
+        &ExecutionLimits {
+            memory_bytes: 200,
+            timeout: None,
+        },
+        &pool(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let e = g
+        .begin(None)
+        .unwrap()
+        .run("MATCH (c:Customer) RETURN c", &BTreeMap::new(), &mut b)
+        .unwrap_err();
+    assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
+}
+
+#[test]
+fn timeout_interrupts_the_source() {
+    let d = tempfile::tempdir().unwrap();
+    let setup = "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR,
+        acl_allow VARCHAR[], acl_deny VARCHAR[], acl_cids VARCHAR[]);
+        INSERT INTO customers SELECT i, CAST(i AS VARCHAR), 's', NULL, NULL, NULL FROM range(4000) t(i);
+        CREATE TABLE products(sku VARCHAR, name VARCHAR, acl_allow VARCHAR[]);
+        CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+        CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR, acl_allow VARCHAR[]);";
+    let g = graph_in(d.path(), setup, &mapping_json(false, ""));
+    let mut txn = g.begin(None).unwrap();
+    let handle = txn.interrupt_handle();
+    let start = std::time::Instant::now();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        handle.interrupt();
+    });
+    let e = go(
+        &mut txn,
+        "MATCH (a:Customer), (b:Customer), (c:Customer) WHERE a.name < b.name AND b.name < c.name RETURN count(*)",
+        &[],
+    )
+    .unwrap_err();
+    t.join().unwrap();
+    assert!(
+        matches!(e, VirtualError::Cancelled | VirtualError::TimedOut),
+        "{e:?}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn entity_id_anchor_round_trips_unicode_and_composite_keys() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(&g, "MATCH (p:Product) RETURN p.name, p ORDER BY p.sku");
+    let Out::Node(p) = &r[2][1] else { panic!() };
+    assert_eq!(p.element_id.as_deref(), Some("v:Product:é-3"));
+    let r = rows(&g, "MATCH (r:Region) RETURN r ORDER BY r.code");
+    let Out::Node(reg) = &r[1][0] else { panic!() };
+    assert_eq!(reg.element_id.as_deref(), Some("v:Region:[\"PT\",2]"));
+    // The entity_id of a returned node anchors the same node again.
+    let Value::Str(id) = reg.props["entity_id"].clone() else {
+        panic!()
+    };
+    let back = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (r:Region {entity_id: $e}) RETURN r.title",
+        &[("e", Value::Str(id))],
+    );
+    match back {
+        Ok(o) => assert_eq!(o.rows, vec![vec![st("Açores")]]),
+        Err(e) => panic!("{e:?}"),
+    }
+    let r = rows(&g, "MATCH (p:Product {entity_id: 'é-3'}) RETURN p.name");
+    assert_eq!(r, vec![vec![st("Café")]]);
+}
+
+#[test]
+fn zero_row_aggregates_follow_cypher() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 99})-[b:BOUGHT]->(p:Product) \
+         RETURN count(b) AS n, sum(b.quantity) AS s, avg(b.quantity) AS a, collect(p.name) AS l",
+    );
+    assert_eq!(
+        r,
+        vec![vec![
+            int(0),
+            int(0),
+            Out::Value(Value::Null),
+            Out::Value(Value::List(vec![]))
+        ]]
+    );
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 99}) RETURN c.segment AS seg, count(c) AS n",
+    );
+    assert!(r.is_empty());
+}
+
+#[test]
+fn optional_match_returns_null_for_missing() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer) WHERE c.customer_id IN [1, 3] \
+         OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product {sku: 'A-1'}) \
+         RETURN c.customer_id AS id, p, b ORDER BY id, b.quantity",
+    );
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[0][0], int(1));
+    assert!(matches!(r[0][1], Out::Node(_)));
+    assert!(matches!(r[0][2], Out::Relationship(_)));
+    assert_eq!(r[2][0], int(3));
+    assert_eq!(r[2][1], Out::Value(Value::Null));
+    assert_eq!(r[2][2], Out::Value(Value::Null));
+}
+
+#[test]
+fn with_carried_node_rematches() {
+    let d = tempfile::tempdir().unwrap();
+    let g = governed(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1}) WITH c MATCH (c)-[b:BOUGHT]->(p:Product) \
+         RETURN c, count(b) AS n",
+    );
+    assert_eq!(r.len(), 1);
+    let Out::Node(c) = &r[0][0] else { panic!() };
+    assert_eq!(c.element_id.as_deref(), Some("v:Customer:1"));
+    assert_eq!(r[0][1], int(3));
+    // Governed: the carried node is rechecked too.
+    let v = vis(&["user:a"], None);
+    let out = go(
+        &mut g.begin(Some(&v)).unwrap(),
+        "MATCH (c:Customer {customer_id: 1}) WITH c MATCH (c)-[b:BOUGHT]->(p:Product) RETURN c, count(b) AS n",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out.rows[0][1], int(3));
+}
+
+#[test]
+fn union_dedupes() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let q = |all: &str| {
+        format!(
+            "MATCH (c:Customer) WHERE c.customer_id <= 2 RETURN c.segment AS s \
+             UNION {all} MATCH (c:Customer) WHERE c.customer_id = 3 RETURN c.segment AS s"
+        )
+    };
+    let mut distinct: Vec<_> = rows(&g, &q("")).into_iter().map(|r| r[0].clone()).collect();
+    distinct.sort_by_key(|o| format!("{o:?}"));
+    assert_eq!(distinct, vec![st("ent"), st("smb")]);
+    assert_eq!(rows(&g, &q("ALL")).len(), 3);
+}
