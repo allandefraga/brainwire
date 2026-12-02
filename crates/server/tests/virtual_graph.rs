@@ -455,3 +455,117 @@ fn stored_graphs_unchanged() {
     let rows = bolt.read("default", "RETURN 2 AS two").unwrap();
     assert_eq!(rows, vec![vec![PackValue::Int(2)]]);
 }
+
+#[test]
+fn virtual_graph_requires_a_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    // The principal may read `default` only; `shop` is another graph.
+    std::fs::write(
+        dir.path().join("policy.json"),
+        r#"{"principals":[{"id":"reader","token_sha256":"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb","graphs":{"default":"read"},"instance_admin":false}]}"#,
+    )
+    .unwrap();
+    let (_server, address) = serve(
+        dir.path(),
+        &[(
+            "BRAINWIRE_SERVER_AUTH_FILE",
+            dir.path().join("policy.json").display().to_string(),
+        )],
+    );
+    let mut bolt = Bolt::connect(&address, Some("reader"));
+    let failure = bolt
+        .read("shop", "MATCH (c:Customer) RETURN c.name")
+        .unwrap_err();
+    assert_eq!(code(&failure), "Neo.ClientError.Security.Forbidden");
+}
+
+#[test]
+fn virtual_graph_refuses_unauthenticated() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (key, value) = delegate_policy(dir.path());
+    let (_server, address) = serve(dir.path(), &[(&key, value)]);
+    // No LOGON: the session never gains access to any graph.
+    let mut stream = TcpStream::connect(&address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut greeting = [0; 20];
+    greeting[..4].copy_from_slice(&MAGIC);
+    greeting[4..8].copy_from_slice(&[0, 0, 4, 5]);
+    stream.write_all(&greeting).unwrap();
+    let mut version = [0; 4];
+    stream.read_exact(&mut version).unwrap();
+    let mut bolt = Bolt(stream);
+    bolt.control(0x01, vec![PackValue::Map(vec![])]);
+    let failure = bolt
+        .read("shop", "MATCH (c:Customer) RETURN c.name")
+        .unwrap_err();
+    assert_ne!(code(&failure), "");
+    assert!(code(&failure).contains("Security") || code(&failure).contains("Request"));
+}
+
+#[test]
+fn run_naming_another_db_inside_a_transaction_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (_server, address) = serve(dir.path(), &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    bolt.begin("shop", None);
+    let failure = bolt
+        .query(
+            "MATCH (c:Customer) RETURN c.name",
+            vec![("db".into(), PackValue::String("default".into()))],
+        )
+        .unwrap_err();
+    // The session refuses it before the engine, exactly as for a stored graph.
+    assert!(
+        [
+            "Neo.ClientError.Security.Forbidden",
+            "Neo.ClientError.Request.Invalid"
+        ]
+        .contains(&code(&failure).as_str()),
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn startup_fails_on_name_clash_with_a_stored_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("shop.duckdb");
+    source(&db, CUSTOMERS);
+    ok(run(root, &["db", "create", "stored"]));
+    // `vgraph create` refuses this name, so plant the definition the way a bad restore would.
+    let definitions = root.join("data").join(".vgraphs");
+    std::fs::create_dir_all(&definitions).unwrap();
+    std::fs::write(definitions.join("stored.json"), mapping(&db, false)).unwrap();
+    let mut serve = command(root)
+        .arg("serve")
+        .env("BRAINWIRE_SERVER_LISTEN", "127.0.0.1:0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = serve.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = serve.kill();
+            panic!("serve kept running despite the name clash");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    serve
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("same name as a stored graph"), "{stderr}");
+}

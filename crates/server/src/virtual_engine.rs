@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::AccessContext;
-use brainwire_bolt::session::{EngineError, QueryResult};
+use brainwire_bolt::session::{EngineError, OutputMemory, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_cypher::ExternalQueryBudget;
 use brainwire_virtual::error::VirtualError;
@@ -65,7 +65,14 @@ fn run_watched(
     let output = std::thread::scope(|scope| {
         let (done, finished) = mpsc::channel();
         scope.spawn(move || {
-            let _ = done.send(txn.run(query, params, &mut budget));
+            let result = txn.run(query, params, &mut budget).and_then(|output| {
+                // The rows stay reserved from the pool until the session has consumed them.
+                let lease = budget
+                    .retain_output(&output)
+                    .map_err(VirtualError::Memory)?;
+                Ok((output, lease))
+            });
+            let _ = done.send(result);
         });
         let mut interrupted = false;
         loop {
@@ -95,10 +102,12 @@ fn run_watched(
             }
         }
     });
-    (
-        output.map_err(virtual_error).and_then(output_to_bolt),
-        pending,
-    )
+    let result = output.map_err(virtual_error).and_then(|(output, lease)| {
+        let mut result = output_to_bolt(output)?;
+        result.memory = Some(OutputMemory::new(lease));
+        Ok(result)
+    });
+    (result, pending)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,5 +217,101 @@ pub(super) fn serve(
                 )));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::DbEngine;
+    use crate::databases::Databases;
+    use brainwire_bolt::packstream::PackValue;
+    use brainwire_bolt::session::QueryEngine;
+    use std::sync::Arc;
+
+    /// A `shop` virtual graph of `rows` customers with 64-byte names, under a query pool of
+    /// `pool_kib` KiB.
+    fn fixture(rows: u32, pool_kib: u64) -> (tempfile::TempDir, Arc<Databases>) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("shop.duckdb");
+        duckdb::Connection::open(&source)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE customers(customer_id BIGINT, name VARCHAR);
+                 INSERT INTO customers SELECT i, repeat('x', 64) FROM range({rows}) t(i);"
+            ))
+            .unwrap();
+        let mapping = format!(
+            r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":false,
+ "nodes":[{{"label":"Customer","table":"customers","key":["customer_id"],
+   "properties":{{"name":"name"}}}}],"edges":[]}}"#,
+            serde_json::to_string(&source.display().to_string()).unwrap()
+        );
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = dir.path().join("data");
+        config.memory.cache = crate::size::ByteSize(64 << 20);
+        config.memory.memtables = crate::size::ByteSize(16 << 20);
+        config.memory.query = crate::size::ByteSize(pool_kib << 10);
+        brainwire_virtual::catalog::save(
+            &config.server.data_dir,
+            "shop",
+            &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+        )
+        .unwrap();
+        let databases = Arc::new(Databases::open_all(&config).unwrap());
+        assert!(databases.virtual_graph("shop").is_some());
+        (dir, databases)
+    }
+
+    fn reserved(databases: &Databases) -> usize {
+        databases.query_pool().usage().reserved_bytes
+    }
+
+    #[test]
+    fn a_retained_result_stays_reserved_until_it_is_dropped() {
+        let (_dir, databases) = fixture(200, 4096);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        let result = engine
+            .run(
+                Some("shop"),
+                "MATCH (c:Customer) RETURN c.name",
+                &PackValue::Map(vec![]),
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 200);
+        let retained = reserved(&databases);
+        assert!(
+            retained > 200 * 64,
+            "rows are reserved while held: {retained}"
+        );
+        // The transaction ending does not free what the session still holds.
+        engine.commit().unwrap();
+        assert!(reserved(&databases) > 0);
+        drop(result);
+        assert_eq!(reserved(&databases), 0);
+    }
+
+    #[test]
+    fn a_result_larger_than_the_pool_is_refused_with_the_memory_error() {
+        let (_dir, databases) = fixture(20_000, 256);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        let Err(error) = engine.run(
+            Some("shop"),
+            "MATCH (c:Customer) RETURN c.name",
+            &PackValue::Map(vec![]),
+        ) else {
+            panic!("an oversized result must be refused");
+        };
+        assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        assert_eq!(reserved(&databases), 0);
+    }
+
+    #[test]
+    fn an_unauthenticated_engine_is_refused() {
+        let (_dir, databases) = fixture(1, 4096);
+        let mut engine = DbEngine::new_protected(databases, "default".into()).unwrap();
+        let error = engine.begin(Some("shop")).unwrap_err();
+        assert_eq!(error.code, "Neo.ClientError.Security.Forbidden");
     }
 }
