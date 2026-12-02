@@ -81,23 +81,25 @@ fn run_watched(
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break Err(VirtualError::Cancelled),
             }
-            if interrupted {
-                continue;
-            }
-            if run_deadline.is_some_and(|d| Instant::now() >= d) {
-                interrupted = true;
-            } else {
-                match receiver.try_recv() {
-                    Ok(command) => {
-                        pending = Some(command);
-                        interrupted = true;
+            if !interrupted {
+                if run_deadline.is_some_and(|d| Instant::now() >= d) {
+                    interrupted = true;
+                } else {
+                    match receiver.try_recv() {
+                        Ok(command) => {
+                            pending = Some(command);
+                            interrupted = true;
+                        }
+                        Err(TryRecvError::Disconnected) => interrupted = true,
+                        Err(TryRecvError::Empty) => {}
                     }
-                    Err(TryRecvError::Disconnected) => interrupted = true,
-                    Err(TryRecvError::Empty) => {}
                 }
             }
             if interrupted {
                 cancel.store(true, Ordering::Release);
+                // Sent on every slice until the result arrives: DuckDB clears the flag when it
+                // prepares and when it starts a query, so one interrupt sent just before either
+                // is lost. Interrupting an interrupted query is harmless.
                 interrupt.interrupt();
             }
         }
@@ -231,6 +233,14 @@ mod tests {
     /// A `shop` virtual graph of `rows` customers with 64-byte names, under a query pool of
     /// `pool_kib` KiB.
     fn fixture(rows: u32, pool_kib: u64) -> (tempfile::TempDir, Arc<Databases>) {
+        fixture_with(rows, pool_kib, |_| {})
+    }
+
+    fn fixture_with(
+        rows: u32,
+        pool_kib: u64,
+        tune: impl FnOnce(&mut crate::config::Config),
+    ) -> (tempfile::TempDir, Arc<Databases>) {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("shop.duckdb");
         duckdb::Connection::open(&source)
@@ -251,6 +261,7 @@ mod tests {
         config.memory.cache = crate::size::ByteSize(64 << 20);
         config.memory.memtables = crate::size::ByteSize(16 << 20);
         config.memory.query = crate::size::ByteSize(pool_kib << 10);
+        tune(&mut config);
         brainwire_virtual::catalog::save(
             &config.server.data_dir,
             "shop",
@@ -305,6 +316,33 @@ mod tests {
         };
         assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
         assert_eq!(reserved(&databases), 0);
+    }
+
+    #[test]
+    fn a_deadline_that_passes_while_duckdb_prepares_still_ends_the_run() {
+        // DuckDB clears its interrupt flag when it prepares and starts a query, so an interrupt
+        // sent during that window is lost unless the watcher sends it again.
+        let (_dir, databases) = fixture_with(2000, 1 << 20, |c| c.server.query_timeout_ms = 5);
+        // Hundreds of branches take DuckDB longer to prepare than the deadline; each branch is
+        // a cross join that would run for minutes.
+        let branch = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
+        let query = vec![branch; 300].join(" UNION ALL ");
+        let (done, finished) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let mut engine = DbEngine::new(databases, "default".into()).unwrap();
+            engine.begin(Some("shop")).unwrap();
+            let result = engine.run(Some("shop"), &query, &PackValue::Map(vec![]));
+            let _ = done.send(result.err().map(|e| e.code));
+        });
+        let code = finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the RUN must end at its deadline");
+        eprintln!("ended after {:?} with {code:?}", started.elapsed());
+        assert_eq!(
+            code.as_deref(),
+            Some("Neo.ClientError.Statement.ExecutionTimedOut")
+        );
     }
 
     #[test]
