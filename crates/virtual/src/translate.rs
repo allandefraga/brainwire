@@ -1,8 +1,10 @@
 //! Translates a fixed-length, directed Cypher query into one DuckDB statement.
 //!
 //! Every value (literals, parameters, constants taken from the mapping) is a bind. Identifiers
-//! come only from the validated mapping. Each `WITH` becomes a CTE; a node or relationship
-//! variable carried through it keeps every column as `"<var>.<column>"`. `OPTIONAL MATCH` is a
+//! come only from the validated mapping. Each `WITH` becomes a CTE whose columns are positional
+//! (`w0`, `w1`, …): DuckDB resolves identifiers case-insensitively, so Cypher names that differ
+//! only by case must never become SQL names. A node or relationship carried through it keeps a
+//! map from table column to CTE column. `OPTIONAL MATCH` is a
 //! `LEFT JOIN` to a sub-select that holds the whole pattern and its own `WHERE`, correlated on
 //! the keys of the variables it reuses. `UNION` branches are translated independently and share
 //! the bind list.
@@ -225,10 +227,14 @@ fn acl_columns(a: &AclColumns) -> [Option<&String>; 6] {
     ]
 }
 
-/// Column `c` of a variable: `alias.c`, or `alias."<var>.c"` once carried through a `WITH`.
-fn vcol(alias: &str, carried: Option<&str>, c: &str) -> SqlExpr {
-    match carried {
-        Some(v) => col(alias, &format!("{v}.{c}")),
+/// Table column -> positional column, for a variable carried through a `WITH` or out of an
+/// `OPTIONAL MATCH` sub-select.
+type Carried = std::rc::Rc<BTreeMap<String, String>>;
+
+/// Column `c` of a variable: `alias.c`, or the positional column it was carried as.
+fn vcol(alias: &str, carried: Option<&Carried>, c: &str) -> SqlExpr {
+    match carried.and_then(|m| m.get(c)) {
+        Some(name) => col(alias, name),
         None => col(alias, c),
     }
 }
@@ -244,16 +250,17 @@ fn entity_id_sql(cols: Vec<SqlExpr>) -> SqlExpr {
 
 #[derive(Clone)]
 enum Var<'a> {
-    /// `carried` is the variable's name inside a CTE column name; `None` is a plain table alias.
+    /// `carried` maps table columns to the columns of a CTE or sub-select; `None` is a plain
+    /// table alias.
     Node {
         v: &'a VertexTable,
         alias: String,
-        carried: Option<String>,
+        carried: Option<Carried>,
     },
     Rel {
         e: &'a EdgeTable,
         alias: String,
-        carried: Option<String>,
+        carried: Option<Carried>,
     },
     Scalar {
         alias: String,
@@ -268,7 +275,7 @@ enum Var<'a> {
 fn node_entries(
     v: &VertexTable,
     alias: &str,
-    carried: Option<&str>,
+    carried: Option<&Carried>,
     with_acl: bool,
 ) -> Vec<(Option<String>, SqlExpr, bool)> {
     let mut out: Vec<_> = v
@@ -295,7 +302,7 @@ fn node_entries(
 fn rel_entries(
     e: &EdgeTable,
     alias: &str,
-    carried: Option<&str>,
+    carried: Option<&Carried>,
 ) -> Vec<(Option<String>, SqlExpr, bool)> {
     let mut out: Vec<_> = e
         .key
@@ -319,7 +326,7 @@ fn ident(var: &Var) -> Option<SqlExpr> {
     };
     let keys: Vec<SqlExpr> = key
         .iter()
-        .map(|k| vcol(alias, carried.as_deref(), k))
+        .map(|k| vcol(alias, carried.as_ref(), k))
         .collect();
     if keys.len() == 1 {
         return keys.into_iter().next();
@@ -331,10 +338,12 @@ fn ident(var: &Var) -> Option<SqlExpr> {
     })
 }
 
+/// A projected field; in a `WITH`, a node or relationship carries its column map and a scalar
+/// its positional column.
 enum PField<'a> {
-    Node(String, &'a VertexTable),
-    Rel(String, &'a EdgeTable),
-    Scalar(String, Ty, bool),
+    Node(String, &'a VertexTable, Carried),
+    Rel(String, &'a EdgeTable, Carried),
+    Scalar(String, Ty, bool, String),
 }
 
 struct Proj<'a> {
@@ -342,25 +351,27 @@ struct Proj<'a> {
     fields: Vec<PField<'a>>,
 }
 
-/// Appends a node's or relationship's columns to a projection. In a `WITH` each table column is
-/// carried once as `"<field>.<column>"`; a `RETURN` keeps the positional layout. When grouping,
-/// the key is the grouping key and every other column rides along with `any_value`.
+/// Appends a node's or relationship's columns to a projection and returns where each table
+/// column went. In a `WITH` each table column is carried once, as `w<position>`; a `RETURN`
+/// keeps the positional layout (`c<position>`). When grouping, the key is the grouping key and
+/// every other column rides along with `any_value`.
 fn push_entries(
     entries: Vec<(Option<String>, SqlExpr, bool)>,
-    field: &str,
     with: bool,
     grouping: bool,
     items: &mut Vec<SelectItem>,
     group_by: &mut Vec<SqlExpr>,
-) {
-    let mut seen = BTreeSet::new();
+) -> Carried {
+    let mut carried = BTreeMap::new();
     for (c, e, is_key) in entries {
         let name = if with {
             let Some(c) = &c else { continue };
-            if !seen.insert(c.clone()) {
+            if carried.contains_key(c) {
                 continue;
             }
-            format!("{field}.{c}")
+            let name = format!("w{}", items.len());
+            carried.insert(c.clone(), name.clone());
+            name
         } else {
             format!("c{}", items.len())
         };
@@ -374,6 +385,7 @@ fn push_entries(
         };
         items.push(SelectItem::Expr(e, Some(name)));
     }
+    Carried::new(carried)
 }
 
 struct Cx<'a> {
@@ -401,7 +413,7 @@ struct Cx<'a> {
 
 fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
     match f {
-        PField::Node(name, v) => OutputColumn::Node {
+        PField::Node(name, v, _) => OutputColumn::Node {
             name: name.clone(),
             label: v.label.clone(),
             key_width: v.key.len(),
@@ -411,7 +423,7 @@ fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
                 .collect(),
             acl: with_acl && v.acl.is_some(),
         },
-        PField::Rel(name, e) => OutputColumn::Rel {
+        PField::Rel(name, e, _) => OutputColumn::Rel {
             name: name.clone(),
             rel_type: e.rel_type.clone(),
             key_width: e.key.len(),
@@ -547,27 +559,27 @@ impl<'a> Cx<'a> {
         for f in fields {
             let alias = w.clone();
             self.vars.push(match f {
-                PField::Node(n, v) => (
-                    n.clone(),
+                PField::Node(n, v, carried) => (
+                    n,
                     Var::Node {
                         v,
                         alias,
-                        carried: Some(n),
+                        carried: Some(carried),
                     },
                 ),
-                PField::Rel(n, e) => (
-                    n.clone(),
+                PField::Rel(n, e, carried) => (
+                    n,
                     Var::Rel {
                         e,
                         alias,
-                        carried: Some(n),
+                        carried: Some(carried),
                     },
                 ),
-                PField::Scalar(n, ty, nullable) => (
-                    n.clone(),
+                PField::Scalar(n, ty, nullable, column) => (
+                    n,
                     Var::Scalar {
                         alias,
-                        column: n,
+                        column,
                         ty,
                         nullable,
                     },
@@ -667,7 +679,7 @@ impl<'a> Cx<'a> {
                 on.push(bin(
                     BinOp::Eq,
                     col(oalias, &jk),
-                    vcol(alias, carried.as_deref(), k),
+                    vcol(alias, carried.as_ref(), k),
                 ));
             }
         }
@@ -681,13 +693,8 @@ impl<'a> Cx<'a> {
                 Var::Rel { e, alias, .. } => rel_entries(e, alias, None),
                 Var::Scalar { .. } => continue,
             };
-            let mut seen = BTreeSet::new();
-            for (c, e, _) in entries {
-                if let Some(c) = c.filter(|c| seen.insert(c.clone())) {
-                    items.push(SelectItem::Expr(e, Some(format!("{name}.{c}"))));
-                }
-            }
-            let carried = Some(name.clone());
+            let carried = push_entries(entries, true, false, &mut items, &mut vec![]);
+            let carried = Some(carried);
             let alias = oalias.to_string();
             new_vars.push((
                 name.clone(),
@@ -997,7 +1004,7 @@ impl<'a> Cx<'a> {
                     for (kc, ec) in v.key.iter().zip(cols) {
                         self.wh.push(bin(
                             BinOp::Eq,
-                            vcol(&alias, carried.as_deref(), kc),
+                            vcol(&alias, carried.as_ref(), kc),
                             col(ea, ec),
                         ));
                     }
@@ -1091,7 +1098,7 @@ impl<'a> Cx<'a> {
         let keys = v
             .key
             .iter()
-            .map(|k| vcol(&alias, carried.as_deref(), k))
+            .map(|k| vcol(&alias, carried.as_ref(), k))
             .collect();
         Ok((v, keys))
     }
@@ -1101,10 +1108,10 @@ impl<'a> Cx<'a> {
     fn prop_tx(&self, var: &Var<'a>, name: &str) -> Tx {
         let (alias, carried, table, key, props) = match var {
             Var::Node { v, alias, carried } => {
-                (alias, carried.as_deref(), &v.table, &v.key, &v.properties)
+                (alias, carried.as_ref(), &v.table, &v.key, &v.properties)
             }
             Var::Rel { e, alias, carried } => {
-                (alias, carried.as_deref(), &e.table, &e.key, &e.properties)
+                (alias, carried.as_ref(), &e.table, &e.key, &e.properties)
             }
             Var::Scalar { .. } => return Tx::null(),
         };
@@ -1268,7 +1275,7 @@ impl<'a> Cx<'a> {
                         let keys = v
                             .key
                             .iter()
-                            .map(|k| vcol(&alias, carried.as_deref(), k))
+                            .map(|k| vcol(&alias, carried.as_ref(), k))
                             .collect();
                         Ok(self.element_id(&v.label, entity_id_sql(keys)))
                     }
@@ -1276,7 +1283,7 @@ impl<'a> Cx<'a> {
                         let keys = e
                             .key
                             .iter()
-                            .map(|k| vcol(&alias, carried.as_deref(), k))
+                            .map(|k| vcol(&alias, carried.as_ref(), k))
                             .collect();
                         Ok(self.element_id(&e.rel_type, entity_id_sql(keys)))
                     }
@@ -1669,14 +1676,14 @@ impl<'a> Cx<'a> {
             };
             match var {
                 Some(Var::Node { v, alias, carried }) => {
-                    let entries = node_entries(v, &alias, carried.as_deref(), self.acl_on());
-                    push_entries(entries, name, with, grouping, &mut items, &mut group_by);
-                    out.push(PField::Node(name.clone(), v));
+                    let entries = node_entries(v, &alias, carried.as_ref(), self.acl_on());
+                    let cols = push_entries(entries, with, grouping, &mut items, &mut group_by);
+                    out.push(PField::Node(name.clone(), v, cols));
                 }
                 Some(Var::Rel { e, alias, carried }) => {
-                    let entries = rel_entries(e, &alias, carried.as_deref());
-                    push_entries(entries, name, with, grouping, &mut items, &mut group_by);
-                    out.push(PField::Rel(name.clone(), e));
+                    let entries = rel_entries(e, &alias, carried.as_ref());
+                    let cols = push_entries(entries, with, grouping, &mut items, &mut group_by);
+                    out.push(PField::Rel(name.clone(), e, cols));
                 }
                 _ => {
                     let t = self.expr(expr)?;
@@ -1687,14 +1694,10 @@ impl<'a> Cx<'a> {
                     if grouping && !expr.has_aggregate() && !constant {
                         group_by.push(e.clone());
                     }
-                    let alias = if with {
-                        name.clone()
-                    } else {
-                        format!("c{}", items.len())
-                    };
+                    let alias = format!("{}{}", if with { "w" } else { "c" }, items.len());
                     *scalar_alias.last_mut().unwrap() = Some(alias.clone());
-                    items.push(SelectItem::Expr(e, Some(alias)));
-                    out.push(PField::Scalar(name.clone(), ty, nullable));
+                    items.push(SelectItem::Expr(e, Some(alias.clone())));
+                    out.push(PField::Scalar(name.clone(), ty, nullable, alias));
                 }
             }
         }

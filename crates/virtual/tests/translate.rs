@@ -776,7 +776,8 @@ fn carried_node_rematch_is_filtered() {
     );
     // c comes from the filtered CTE through the WITH; p is filtered where it is scanned.
     assert_eq!(visible_calls(&t), 2, "{}", t.sql);
-    assert!(t.sql.contains("\"c.acl_allow\""), "{}", t.sql);
+    // The ACL columns ride through the WITH (positionally) for the recheck.
+    assert!(t.sql.contains("\"n0\".\"acl_allow\" AS \"w"), "{}", t.sql);
 }
 
 #[test]

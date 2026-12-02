@@ -530,6 +530,37 @@ fn with_carried_node_rematches() {
 }
 
 #[test]
+fn names_that_differ_only_by_case_stay_apart() {
+    // SQL identifiers are case-insensitive in DuckDB; Cypher names are not.
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1}), (C:Customer {customer_id: 2}) WITH c, C \
+         RETURN c.name, C.name",
+    );
+    assert_eq!(r, vec![vec![st("Ana"), st("Zoë")]]);
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1}) WITH c.name AS n, c.segment AS N RETURN n, N",
+    );
+    assert_eq!(r, vec![vec![st("Ana"), st("smb")]]);
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1}) \
+         OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product {sku: 'A-1'}), (c)-[B:BOUGHT]->(P:Product {sku: 'B-2'}) \
+         RETURN p.name, P.name, b.quantity + B.quantity AS q ORDER BY q",
+    );
+    assert_eq!(
+        r,
+        vec![
+            vec![st("Anvil"), st("Bolt"), int(7)],
+            vec![st("Anvil"), st("Bolt"), int(8)]
+        ]
+    );
+}
+
+#[test]
 fn union_dedupes() {
     let d = tempfile::tempdir().unwrap();
     let g = graph(d.path());
