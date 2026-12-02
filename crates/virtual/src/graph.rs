@@ -13,8 +13,9 @@ use brainwire_cypher::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-/// Virtual node ids live in the last partition, so they never collide with stored ones.
-const PARTITION: u16 = 1023;
+/// Virtual node ids use the highest partition whose ids still fit Bolt's signed 64-bit integer
+/// (partition 1023 would set bit 63); stored graphs use partition 0.
+const PARTITION: u16 = 511;
 
 struct Inner {
     name: String,

@@ -569,3 +569,69 @@ fn startup_fails_on_name_clash_with_a_stored_graph() {
         .unwrap();
     assert!(stderr.contains("same name as a stored graph"), "{stderr}");
 }
+
+#[test]
+fn bolt_returns_virtual_nodes_and_relationships() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("shop.duckdb");
+    source(
+        &db,
+        "CREATE TABLE customers(customer_id BIGINT, name VARCHAR);
+         INSERT INTO customers VALUES (1,'Ana');
+         CREATE TABLE products(sku VARCHAR, name VARCHAR);
+         INSERT INTO products VALUES ('A-1','Anvil');
+         CREATE TABLE lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR);
+         INSERT INTO lines VALUES (7,1,'A-1');",
+    );
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{path}}},
+ "nodes":[{{"label":"Customer","table":"customers","key":["customer_id"],"properties":{{"name":"name"}}}},
+  {{"label":"Product","table":"products","key":["sku"],"properties":{{"name":"name"}}}}],
+ "edges":[{{"type":"BOUGHT","table":"lines","key":["line_id"],
+  "source":{{"label":"Customer","columns":["customer_id"]}},
+  "target":{{"label":"Product","columns":["sku"]}},"properties":{{}}}}]}}"#,
+        path = serde_json::to_string(&db.display().to_string()).unwrap()
+    );
+    std::fs::write(root.join("shop.json"), json).unwrap();
+    ok(run(
+        root,
+        &["vgraph", "create", "shop", "--mapping", "shop.json"],
+    ));
+    let (_server, address) = serve(root, &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    let rows = bolt
+        .read(
+            "shop",
+            "MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN c, r, p",
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let text = |v: &PackValue| match v {
+        PackValue::String(s) => s.clone(),
+        o => panic!("{o:?}"),
+    };
+    let (
+        PackValue::Struct {
+            tag: 0x4e,
+            fields: c,
+        },
+        PackValue::Struct {
+            tag: 0x52,
+            fields: r,
+        },
+        PackValue::Struct {
+            tag: 0x4e,
+            fields: p,
+        },
+    ) = (&rows[0][0], &rows[0][1], &rows[0][2])
+    else {
+        panic!("{:?}", rows[0])
+    };
+    assert_eq!(text(&c[3]), "v:Customer:1");
+    assert_eq!(text(&p[3]), "v:Product:A-1");
+    assert_eq!(text(&r[5]), "v:BOUGHT:7");
+    assert_eq!(text(&r[6]), "v:Customer:1");
+    assert_eq!(text(&r[7]), "v:Product:A-1");
+    assert_eq!((&r[1], &r[2]), (&c[0], &p[0]));
+}

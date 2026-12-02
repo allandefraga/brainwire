@@ -136,7 +136,7 @@ fn returns_nodes_with_stable_element_ids() {
     let Out::Node(c) = &r[0][0] else { panic!() };
     assert_eq!(c.label, "Customer");
     assert_eq!(c.element_id.as_deref(), Some("v:Customer:1"));
-    assert_eq!(c.id.partition(), 1023);
+    assert_eq!(c.id.partition(), 511);
     assert_eq!(c.props["name"], Value::Str("Ana".into()));
     assert_eq!(c.props["entity_id"], Value::Str("1".into()));
     assert_eq!(c.props["customer_id"], Value::Int(1));
@@ -500,4 +500,27 @@ fn union_dedupes() {
     distinct.sort_by_key(|o| format!("{o:?}"));
     assert_eq!(distinct, vec![st("ent"), st("smb")]);
     assert_eq!(rows(&g, &q("ALL")).len(), 3);
+}
+
+#[test]
+fn virtual_node_ids_fit_a_bolt_integer() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN c, b, p",
+    );
+    assert!(!r.is_empty());
+    for row in r {
+        let mut ids = vec![];
+        match (&row[0], &row[1], &row[2]) {
+            (Out::Node(c), Out::Relationship(b), Out::Node(p)) => {
+                ids.extend([c.id, p.id, b.start, b.end]);
+            }
+            o => panic!("{o:?}"),
+        }
+        for id in ids {
+            assert!(i64::try_from(id.0).is_ok(), "{id:?}");
+        }
+    }
 }
