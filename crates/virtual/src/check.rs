@@ -1,0 +1,242 @@
+//! Validates a mapping against its source: tables, columns, types, keys, dangling edges.
+use crate::duck::{ColumnType, DuckSource, SourceTxn};
+use crate::error::VirtualError;
+use crate::mapping::{AclColumns, VirtualMapping};
+use brainwire_core::value::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceReport {
+    pub snapshot: Option<u64>,
+    /// Row count per table.
+    pub rows: BTreeMap<String, u64>,
+    /// Edge rows whose source or target key matches no vertex row, per relationship type.
+    pub dangling_edges: BTreeMap<String, u64>,
+}
+
+fn bad(msg: String) -> VirtualError {
+    VirtualError::Mapping(msg)
+}
+
+fn q(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+fn qt(table: &str) -> String {
+    table.split('.').map(q).collect::<Vec<_>>().join(".")
+}
+
+fn cols(list: &[String], prefix: &str) -> String {
+    list.iter()
+        .map(|c| format!("{prefix}{}", q(c)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn count(txn: &mut SourceTxn, sql: &str) -> Result<u64, VirtualError> {
+    match txn
+        .query(sql, &[], &mut |_| Ok(()))?
+        .first()
+        .and_then(|r| r.first())
+    {
+        Some(Value::Int(n)) => Ok(*n as u64),
+        other => Err(VirtualError::Source(format!(
+            "unexpected count result {other:?}"
+        ))),
+    }
+}
+
+struct Wanted<'a> {
+    name: &'a str,
+    list: bool,
+    key: bool,
+    /// Skip the `Other` refusal (`document_id` only needs to exist).
+    any: bool,
+}
+
+fn check_columns(txn: &SourceTxn, table: &str, wanted: &[Wanted]) -> Result<(), VirtualError> {
+    let actual = txn.columns(table).map_err(|e| match e {
+        VirtualError::Source(m) => bad(format!("table \"{table}\": {m}")),
+        e => e,
+    })?;
+    for w in wanted {
+        let Some((_, ty)) = actual.iter().find(|(n, _)| n == w.name) else {
+            return Err(bad(format!(
+                "table \"{table}\" has no column \"{}\"",
+                w.name
+            )));
+        };
+        let ok = if w.any {
+            true
+        } else if w.list {
+            *ty == ColumnType::StringList
+        } else if w.key {
+            matches!(
+                ty,
+                ColumnType::Integer | ColumnType::String | ColumnType::Boolean
+            )
+        } else {
+            !matches!(ty, ColumnType::Other(_))
+        };
+        if !ok {
+            let why = match ty {
+                ColumnType::Other(t) => format!("unsupported type {t}"),
+                t if w.list => format!("is {t:?} but must be a list of strings"),
+                t => format!("type {t:?} cannot be a key (use integer, string or boolean)"),
+            };
+            return Err(bad(format!(
+                "table \"{table}\" column \"{}\": {why}",
+                w.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn acl_wanted(a: &AclColumns) -> Vec<Wanted<'_>> {
+    fn w(name: &str, list: bool, any: bool) -> Wanted<'_> {
+        Wanted {
+            name,
+            list,
+            key: false,
+            any,
+        }
+    }
+    let mut v = vec![w(&a.allow, true, false)];
+    for c in [&a.deny, &a.connector_ids, &a.sources]
+        .into_iter()
+        .flatten()
+    {
+        v.push(w(c, true, false));
+    }
+    if let Some(c) = &a.source_table {
+        v.push(w(c, false, false));
+    }
+    if let Some(c) = &a.document_id {
+        v.push(w(c, false, true));
+    }
+    v
+}
+
+fn check_key(txn: &mut SourceTxn, table: &str, key: &[String]) -> Result<u64, VirtualError> {
+    let t = qt(table);
+    let any_null = key
+        .iter()
+        .map(|c| format!("{} IS NULL", q(c)))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    if count(txn, &format!("SELECT count(*) FROM {t} WHERE {any_null}"))? > 0 {
+        return Err(bad(format!(
+            "table \"{table}\" has null values in key ({})",
+            key.join(", ")
+        )));
+    }
+    let rows = count(txn, &format!("SELECT count(*) FROM {t}"))?;
+    let distinct = count(
+        txn,
+        &format!(
+            "SELECT count(*) FROM (SELECT DISTINCT {} FROM {t})",
+            cols(key, "")
+        ),
+    )?;
+    if distinct != rows {
+        return Err(bad(format!(
+            "table \"{table}\" has duplicate values in key ({})",
+            key.join(", ")
+        )));
+    }
+    Ok(rows)
+}
+
+pub fn check_source(
+    mapping: &VirtualMapping,
+    source: &DuckSource,
+) -> Result<SourceReport, VirtualError> {
+    // One read-only transaction, so every count sees the same snapshot.
+    let mut txn = source.begin(None)?;
+    let mut report = SourceReport {
+        snapshot: txn.snapshot(),
+        rows: BTreeMap::new(),
+        dangling_edges: BTreeMap::new(),
+    };
+    for n in &mapping.nodes {
+        let mut wanted: Vec<Wanted> = n
+            .key
+            .iter()
+            .map(|c| Wanted {
+                name: c,
+                list: false,
+                key: true,
+                any: false,
+            })
+            .collect();
+        wanted.extend(n.properties.values().map(|c| Wanted {
+            name: c,
+            list: false,
+            key: false,
+            any: false,
+        }));
+        if let Some(a) = &n.acl {
+            wanted.extend(acl_wanted(a));
+        }
+        check_columns(&txn, &n.table, &wanted)?;
+        let rows = check_key(&mut txn, &n.table, &n.key)?;
+        report.rows.insert(n.table.clone(), rows);
+    }
+    for e in &mapping.edges {
+        let mut wanted: Vec<Wanted> = e
+            .key
+            .iter()
+            .map(|c| Wanted {
+                name: c,
+                list: false,
+                key: true,
+                any: false,
+            })
+            .collect();
+        wanted.extend(
+            e.source
+                .columns
+                .iter()
+                .chain(&e.target.columns)
+                .chain(e.properties.values())
+                .map(|c| Wanted {
+                    name: c,
+                    list: false,
+                    key: false,
+                    any: false,
+                }),
+        );
+        check_columns(&txn, &e.table, &wanted)?;
+        let rows = check_key(&mut txn, &e.table, &e.key)?;
+        report.rows.insert(e.table.clone(), rows);
+        let mut dangling = Vec::new();
+        for ep in [&e.source, &e.target] {
+            // Validated: the label exists and its key has as many columns as the endpoint.
+            let v = mapping
+                .vertex(&ep.label)
+                .ok_or_else(|| bad(format!("{}: unknown label {}", e.rel_type, ep.label)))?;
+            let on = v
+                .key
+                .iter()
+                .zip(&ep.columns)
+                .map(|(k, c)| format!("v.{} = e.{}", q(k), q(c)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            dangling.push(format!(
+                "NOT EXISTS (SELECT 1 FROM {} v WHERE {on})",
+                qt(&v.table)
+            ));
+        }
+        let n = count(
+            &mut txn,
+            &format!(
+                "SELECT count(*) FROM {} e WHERE {}",
+                qt(&e.table),
+                dangling.join(" OR ")
+            ),
+        )?;
+        report.dangling_edges.insert(e.rel_type.clone(), n);
+    }
+    Ok(report)
+}

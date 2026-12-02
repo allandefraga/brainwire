@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use brainwire_core::value::Value;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct MappingError(pub String);
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VirtualMapping {
     pub version: String,
@@ -22,7 +22,7 @@ pub struct VirtualMapping {
     pub edges: Vec<EdgeTable>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum SourceSpec {
     #[serde(rename = "duckdb")]
@@ -40,6 +40,15 @@ pub enum SourceSpec {
 pub enum SnapshotSpec {
     Latest,
     Version(u64),
+}
+
+impl Serialize for SnapshotSpec {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Latest => s.serialize_str("latest"),
+            Self::Version(v) => s.serialize_u64(*v),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for SnapshotSpec {
@@ -61,7 +70,7 @@ impl<'de> Deserialize<'de> for SnapshotSpec {
 }
 
 /// `properties` maps property name to column.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VertexTable {
     pub label: String,
@@ -73,7 +82,7 @@ pub struct VertexTable {
     pub acl: Option<AclColumns>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AclColumns {
     pub allow: String,
@@ -89,7 +98,7 @@ pub struct AclColumns {
     pub document_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeTable {
     #[serde(rename = "type")]
@@ -102,7 +111,7 @@ pub struct EdgeTable {
     pub properties: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Endpoint {
     pub label: String,
