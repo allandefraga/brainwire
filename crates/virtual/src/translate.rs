@@ -1243,9 +1243,9 @@ impl<'a> Cx<'a> {
                 };
                 match (name, self.var(v)?) {
                     ("labels", Var::Node { v, .. }) => {
-                        let b = self.bind(Value::List(vec![Value::Str(v.label.clone())]));
+                        let b = self.bind(Value::Str(v.label.clone()));
                         Ok(Tx::sql(
-                            SqlExpr::Cast(bx(b), "VARCHAR[]".into()),
+                            SqlExpr::Cast(bx(call("list_value", vec![b])), "VARCHAR[]".into()),
                             k(StringList),
                             false,
                         ))

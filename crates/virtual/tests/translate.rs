@@ -243,9 +243,9 @@ fn literals_are_bound_not_inlined() {
     assert!(!t.sql.contains("'a'"), "{}", t.sql);
     assert!(t.binds.contains(&Value::Str("x".into())));
     assert!(t.binds.contains(&Value::Int(5)));
-    assert!(t
-        .binds
-        .contains(&Value::List(vec![Value::Str("Customer".into())])));
+    assert!(t.binds.contains(&Value::Str("Customer".into())));
+    assert!(t.sql.contains("list_value("), "{}", t.sql);
+    assert!(!t.binds.iter().any(|b| matches!(b, Value::List(_))));
 }
 
 #[test]
@@ -746,4 +746,21 @@ fn carried_node_rematch_is_filtered() {
     // c comes from the filtered CTE through the WITH; p is filtered where it is scanned.
     assert_eq!(visible_calls(&t), 2, "{}", t.sql);
     assert!(t.sql.contains("\"c.acl_allow\""), "{}", t.sql);
+}
+
+#[test]
+fn in_over_a_list_param_binds_scalars_only() {
+    let list = |v: &[i64]| Value::List(v.iter().map(|i| Value::Int(*i)).collect());
+    let t = ok(
+        "MATCH (c:Customer) WHERE c.customer_id IN $ids RETURN c.name",
+        &[("ids", list(&[1, 2]))],
+    );
+    assert!(t.sql.contains("IN ($"), "{}", t.sql);
+    assert_eq!(t.binds, vec![Value::Int(1), Value::Int(2)]);
+    let t = ok(
+        "MATCH (c:Customer) WHERE c.customer_id IN $ids RETURN c.name",
+        &[("ids", list(&[]))],
+    );
+    assert!(t.sql.contains("FALSE"), "{}", t.sql);
+    assert!(t.binds.is_empty());
 }
