@@ -28,6 +28,7 @@ import tempfile
 import time
 
 from neo4j import GraphDatabase, Query
+from neo4j.exceptions import Neo4jError
 from neo4j.graph import Node, Path as GraphPath, Relationship
 
 VIRTUAL, STORED = "vshop", "stored"
@@ -214,14 +215,24 @@ def oracle_statements(data):
 
 
 def load_oracle(session, data):
+    """Load the oracle; returns (ACL entries sent, `updated` reported by db.setNodeAcls)."""
+    sent = updated = 0
     for query, rows in oracle_statements(data):
         for start in range(0, len(rows), 200):
-            session.run(query, rows=rows[start:start + 200]).consume()
+            result = session.run(query, rows=rows[start:start + 200])
+            if "setNodeAcls" in query:
+                sent += len(rows[start:start + 200])
+                updated += sum(r["updated"] for r in result)
+            else:
+                result.consume()
+    return sent, updated
 
 
 # ---------------------------------------------------------------- corpus
 
 C = "MATCH (c:Customer)"
+CANARY_QUERY = "MATCH (c:Customer) RETURN count(c) AS n"
+# An optional fourth element names an error code both graphs must return (an expected error on both sides).
 IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES plus virtual-specific cases
     (False, "MATCH (c:Customer) RETURN count(c) AS n", {}),
     (True, "MATCH (c:Customer) RETURN c.entity_id AS id, c.name AS name, c.age AS age ORDER BY id LIMIT 25", {}),
@@ -371,39 +382,84 @@ def start(binary, root, data):
 # ---------------------------------------------------------------- comparison
 
 def execute(session, query, params, claims, drop):
-    """Rows as normalised tuples, or ("error", code)."""
+    """Rows as normalised tuples, or ("error", code, message) for a Neo4j error reply.
+
+    Driver and connection failures are not Neo4jError and propagate: they fail the run."""
     try:
         q = Query(query, metadata={"brainwire_visibility": claims}) if claims else query
         result = session.run(q, params)
         return [tuple(norm(record[key], drop) for key in result.keys()) for record in result]
-    except Exception as error:  # driver errors carry a Neo4j code
-        return ("error", getattr(error, "code", type(error).__name__), str(error)[:160])
+    except Neo4jError as error:
+        return ("error", error.code, str(error)[:160])
+
+
+def is_error(result):
+    return isinstance(result, tuple)
 
 
 def same(ordered, a, b):
-    if isinstance(a, tuple) or isinstance(b, tuple):
-        return a[:2] == b[:2]  # same error code on both graphs counts as equal
+    """Row equality; errors never compare equal here (see `judge`)."""
+    if is_error(a) or is_error(b):
+        return False
     return a == b if ordered else Counter(a) == Counter(b)
 
 
+def judge(entry, actual, expected):
+    """None when the pair agrees, else a reason. Both-error is accepted only for a whitelisted entry."""
+    ordered, _, _, *expect = entry
+    code = expect[0] if expect else None
+    if code is not None:
+        ok = is_error(actual) and is_error(expected) and actual[1] == expected[1] == code
+        return None if ok else f"expected both graphs to fail with {code}"
+    return None if same(ordered, actual, expected) else "results differ or one side errored"
+
+
 def compare(drivers):
-    failures, counts = [], {}
+    failures, counts, errors, empty, canary = [], {}, 0, {}, {}
     for reader, claims in READERS.items():
         principal = "admin" if claims is None else "delegate"
         with drivers[principal].session(database=VIRTUAL) as virtual, drivers[principal].session(database=STORED) as stored:
-            for ordered, query, params in IN_SCOPE:
+            for entry in IN_SCOPE:
+                _, query, params, *_ = entry
                 actual = execute(virtual, query, params, claims, ())
                 expected = execute(stored, query, params, claims, ("edge_key",))
                 counts[reader] = counts.get(reader, 0) + 1
-                if not same(ordered, actual, expected):
-                    failures.append({"reader": reader, "query": query, "params": params,
+                errors += is_error(actual) and is_error(expected)
+                if not is_error(actual) and not actual:
+                    empty[reader] = empty.get(reader, 0) + 1
+                if query == CANARY_QUERY:
+                    canary[reader] = actual[0][0][1] if not is_error(actual) else actual
+                reason = judge(entry, actual, expected)
+                if reason:
+                    failures.append({"reader": reader, "query": query, "params": params, "reason": reason,
                                      "virtual": repr(actual)[:400], "stored": repr(expected)[:400]})
             for query in OUT_OF_SCOPE:
                 actual = execute(virtual, query, {}, claims, ())
                 counts[reader + "_out_of_scope"] = counts.get(reader + "_out_of_scope", 0) + 1
-                if actual[:2] != ("error", NOT_SUPPORTED):
+                if not is_error(actual) or actual[1] != NOT_SUPPORTED:
                     failures.append({"reader": reader, "query": query, "expected": NOT_SUPPORTED, "virtual": repr(actual)[:400]})
-    return failures, counts
+    return failures, counts, errors, empty, canary
+
+
+MAX_EMPTY_UNRESTRICTED = 8  # of the in-scope queries; more means the corpus or the data went vacuous
+
+
+def canary_failures(canary, empty, acl, customers):
+    """Checks that the comparison is not vacuous: ACLs bite, the hidden reader sees nothing, data is non-empty."""
+    problems = []
+    unrestricted, restricted, nothing = (canary.get(r) for r in READERS)
+    if unrestricted != customers:
+        problems.append(f"unrestricted reader counts {unrestricted} customers, expected {customers}")
+    if not (isinstance(restricted, int) and isinstance(unrestricted, int) and 0 < restricted < unrestricted):
+        problems.append(f"restricted reader must see strictly fewer (but some) customers: {restricted} vs {unrestricted}")
+    if nothing != 0:
+        problems.append(f"the nothing reader must see 0 customers, saw {nothing}")
+    sent, updated = acl
+    if not (sent > 0 and updated == sent):
+        problems.append(f"db.setNodeAcls updated {updated} of {sent} entries")
+    if empty.get("unrestricted", 0) > MAX_EMPTY_UNRESTRICTED:
+        problems.append(f"{empty['unrestricted']} unrestricted in-scope queries returned no rows (bound {MAX_EMPTY_UNRESTRICTED})")
+    return problems
 
 
 def main():
@@ -418,16 +474,19 @@ def main():
                        for name, token in tokens.items()}
             try:
                 with drivers["admin"].session(database=STORED) as session:
-                    load_oracle(session, data)
-                failures, counts = compare(drivers)
+                    acl = load_oracle(session, data)
+                failures, counts, errors, empty, canary = compare(drivers)
+                problems = canary_failures(canary, empty, acl, len(data["customers"]))
             finally:
                 for driver in drivers.values():
                     driver.close()
         finally:
             process.terminate()
             process.wait(timeout=30)
-    print(json.dumps({"queries_per_reader": counts, "failures": failures}, indent=1, ensure_ascii=False))
-    sys.exit(1 if failures else 0)
+    print(json.dumps({"queries_per_reader": counts, "error_pairs": errors, "empty_results": empty,
+                      "canary_customers": canary, "acl_sent_updated": acl, "canary_problems": problems,
+                      "failures": failures}, indent=1, ensure_ascii=False))
+    sys.exit(1 if failures or problems else 0)
 
 
 if __name__ == "__main__":

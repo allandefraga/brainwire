@@ -75,5 +75,36 @@ class Loader(unittest.TestCase):
         self.assertEqual(vd.entity_id([True]), "true")
 
 
+class Judging(unittest.TestCase):
+    err = ("error", "Neo.ClientError.Statement.SyntaxError", "typo")
+
+    def test_both_error_fails_unless_whitelisted(self):
+        entry = (False, "MATCH (c:Customer) RETURN c.nam", {})
+        self.assertIsNotNone(vd.judge(entry, self.err, self.err))
+        self.assertIsNotNone(vd.judge(entry, [], self.err))
+        listed = entry + ("Neo.ClientError.Statement.SyntaxError",)
+        self.assertIsNone(vd.judge(listed, self.err, self.err))
+        self.assertIsNotNone(vd.judge(listed, [], []))  # expected to fail but both succeeded
+        self.assertIsNotNone(vd.judge(listed, self.err, ("error", "Other", "x")))
+        self.assertIsNone(vd.judge((False, "q", {}), [(1,), (2,)], [(2,), (1,)]))
+        self.assertIsNotNone(vd.judge((True, "q", {}), [(1,), (2,)], [(2,), (1,)]))
+
+    def test_execute_does_not_swallow_driver_errors(self):
+        class Dead:
+            def run(self, *a, **k):
+                raise ConnectionResetError("server gone")
+        with self.assertRaises(ConnectionResetError):
+            vd.execute(Dead(), "RETURN 1", {}, None, ())
+
+    def test_canaries_fail_on_a_vacuous_fixture(self):
+        good = dict(canary={"unrestricted": 40, "restricted": 15, "nothing": 0}, empty={"unrestricted": 1},
+                    acl=(40, 40), customers=40)
+        self.assertEqual(vd.canary_failures(**good), [])
+        for patch in (dict(canary={"unrestricted": 40, "restricted": 40, "nothing": 0}),  # ACLs never bite
+                      dict(canary={"unrestricted": 40, "restricted": 15, "nothing": 15}),
+                      dict(acl=(40, 0)), dict(acl=(0, 0)), dict(empty={"unrestricted": 30})):
+            self.assertTrue(vd.canary_failures(**dict(good, **patch)), patch)
+
+
 if __name__ == "__main__":
     unittest.main()
