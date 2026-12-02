@@ -315,6 +315,14 @@ jobs:
       - name: Test virtual graphs over Bolt
         run: cargo test -p brainwire-server --features virtual-duckdb --locked --test virtual_graph
 
+      - name: Test the server's virtual-graph unit tests and fail if none ran
+        shell: bash
+        run: |
+          set -o pipefail
+          # They live in the binary (engine::virtual_engine) and compile only with the feature.
+          cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire virtual_engine 2>&1 | tee units.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' units.log
+
       - name: Run Clippy with the virtual features
         run: |
           cargo clippy -p brainwire-virtual --features duckdb --all-targets --locked -- -D warnings
