@@ -10,7 +10,7 @@
 mod budget;
 mod eval;
 use budget::Budget;
-pub use budget::{ExecutionLimits, QueryMemoryPool, QueryMemoryUsage};
+pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
 mod graph;
 mod parallel;
 mod plan;

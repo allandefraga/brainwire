@@ -301,7 +301,7 @@ pub(super) struct Budget<'a> {
     used: Cell<usize>,
     retained: Cell<usize>,
     peak: Cell<usize>,
-    reservation: Option<&'a Reservation>,
+    reservation: Option<std::borrow::Cow<'a, Reservation>>,
     deadline: Cell<Option<Instant>>,
     ticks: Cell<u32>,
     regex_cache: RefCell<RegexCache>,
@@ -314,7 +314,7 @@ impl<'a> Budget<'a> {
             used: Cell::new(0),
             retained: Cell::new(0),
             peak: Cell::new(0),
-            reservation,
+            reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(
                 limits
                     .timeout
@@ -325,6 +325,12 @@ impl<'a> Budget<'a> {
             cancellation: RefCell::new(None),
         }
     }
+    /// A budget that owns its reservation, for executors outside this crate.
+    fn owned(limits: ExecutionLimits, reservation: Reservation) -> Budget<'static> {
+        let mut budget = Budget::new(limits, None);
+        budget.reservation = Some(std::borrow::Cow::Owned(reservation));
+        budget
+    }
     pub(super) fn set_cancellation(&self, cancellation: Arc<AtomicBool>) {
         *self.cancellation.borrow_mut() = Some(cancellation);
     }
@@ -332,6 +338,7 @@ impl<'a> Budget<'a> {
         let bytes = bytes.saturating_mul(2).saturating_add(256);
         let reservation = self
             .reservation
+            .as_deref()
             .map(|reservation| reservation.reserve_output(bytes, self.limit))
             .transpose()?;
         if bytes > self.limit {
@@ -393,15 +400,18 @@ impl<'a> Budget<'a> {
         self.tick()?;
         let used = self.used.get().saturating_add(bytes);
         let execution = used.saturating_add(self.retained.get());
-        let attempted =
-            execution.saturating_add(self.reservation.map_or(0, Reservation::output_bytes));
+        let attempted = execution.saturating_add(
+            self.reservation
+                .as_deref()
+                .map_or(0, Reservation::output_bytes),
+        );
         if attempted > self.limit {
             return Err(ExecError::MemoryLimit {
                 limit: self.limit,
                 attempted,
             });
         }
-        if let Some(reservation) = self.reservation {
+        if let Some(reservation) = self.reservation.as_deref() {
             reservation.grow_to(execution)?;
         }
         self.used.set(used);
@@ -416,7 +426,10 @@ impl<'a> Budget<'a> {
         let attempted = retained
             .and_then(|retained| self.used.get().checked_add(retained))
             .and_then(|used| used.checked_add(overlap));
-        let output = self.reservation.map_or(0, Reservation::output_bytes);
+        let output = self
+            .reservation
+            .as_deref()
+            .map_or(0, Reservation::output_bytes);
         let Some(attempted) = attempted.filter(|attempted| {
             attempted
                 .checked_add(output)
@@ -424,7 +437,7 @@ impl<'a> Budget<'a> {
         }) else {
             return Ok(false);
         };
-        if let Some(reservation) = self.reservation {
+        if let Some(reservation) = self.reservation.as_deref() {
             match reservation.grow_to(attempted) {
                 Ok(()) => {}
                 Err(
@@ -457,6 +470,12 @@ impl<'a> Budget<'a> {
             self.check_deadline()?;
         }
         Ok(())
+    }
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .borrow()
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
     }
     pub fn check_deadline(&self) -> Result<(), ExecError> {
         if self
@@ -492,7 +511,7 @@ impl<'a> Budget<'a> {
     }
     /// Independent lease for one parallel worker; keep it until results are merged.
     pub fn worker_reservation(&self) -> Option<Reservation> {
-        self.reservation.map(|parent| parent.fork())
+        self.reservation.as_deref().map(|parent| parent.fork())
     }
     /// A worker gets an equal share of the remaining query allowance and its own
     /// pool lease, so charging workers never concurrently mutate one reservation.
@@ -502,7 +521,7 @@ impl<'a> Budget<'a> {
             used: Cell::new(0),
             retained: Cell::new(0),
             peak: Cell::new(0),
-            reservation,
+            reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(self.deadline.get()),
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
@@ -523,7 +542,10 @@ impl<'a> Budget<'a> {
         let bytes = high_waters.into_iter().try_fold(0usize, usize::checked_add);
         let retained = bytes.and_then(|bytes| self.retained.get().checked_add(bytes));
         let attempted = retained.and_then(|retained| self.used.get().checked_add(retained));
-        let output = self.reservation.map_or(0, Reservation::output_bytes);
+        let output = self
+            .reservation
+            .as_deref()
+            .map_or(0, Reservation::output_bytes);
         let Some(attempted) = attempted.filter(|attempted| {
             attempted
                 .checked_add(output)
@@ -534,7 +556,7 @@ impl<'a> Budget<'a> {
                 attempted: attempted.unwrap_or(usize::MAX),
             });
         };
-        if let Some(parent) = self.reservation {
+        if let Some(parent) = self.reservation.as_deref() {
             for reservation in reservations.iter_mut().filter_map(Option::take) {
                 parent.absorb(reservation);
             }
@@ -545,6 +567,7 @@ impl<'a> Budget<'a> {
     }
     pub fn pool_usage(&self) -> Option<QueryMemoryUsage> {
         self.reservation
+            .as_deref()
             .filter(|reservation| reservation.pool.observable)
             .map(|reservation| reservation.pool.usage())
     }
@@ -552,7 +575,11 @@ impl<'a> Budget<'a> {
         self.limit
             .saturating_sub(self.used.get())
             .saturating_sub(self.retained.get())
-            .saturating_sub(self.reservation.map_or(0, Reservation::output_bytes))
+            .saturating_sub(
+                self.reservation
+                    .as_deref()
+                    .map_or(0, Reservation::output_bytes),
+            )
     }
     pub fn bindings(&self, row: &Bindings) -> Result<(), ExecError> {
         self.charge(row.iter().fold(size_of::<Bindings>(), |sum, (key, value)| {
@@ -669,6 +696,37 @@ pub(super) fn value_bytes(value: &Value) -> usize {
         Value::Map(items) => map_bytes(items),
         _ => 0,
     })
+}
+
+/// Charges work done outside the Cypher executor (a virtual-graph engine) against
+/// the same query memory pool, deadline and cancellation as a native RUN.
+/// Dropping it releases its pool reservation.
+pub struct ExternalQueryBudget {
+    budget: Budget<'static>,
+}
+impl ExternalQueryBudget {
+    pub fn begin(
+        limits: &ExecutionLimits,
+        pool: &Arc<QueryMemoryPool>,
+        cancellation: Arc<AtomicBool>,
+    ) -> Result<Self, ExecError> {
+        let budget = Budget::owned(*limits, Reservation::new(Arc::clone(pool)));
+        budget.set_cancellation(cancellation);
+        budget.check_deadline()?;
+        Ok(Self { budget })
+    }
+    pub fn charge(&mut self, bytes: usize) -> Result<(), ExecError> {
+        self.budget.charge(bytes)
+    }
+    pub fn check(&self) -> Result<(), ExecError> {
+        if self.budget.cancelled() {
+            return Err(ExecError::TimedOut);
+        }
+        self.budget.check_deadline()
+    }
+    pub fn deadline(&self) -> Option<Instant> {
+        self.budget.deadline.get()
+    }
 }
 
 #[cfg(test)]
