@@ -285,6 +285,7 @@ name = "brainwire-virtual"
 version = "0.25.0-beta.3"
 dependencies = [
  "brainwire-core",
+ "brainwire-cypher",
  "serde",
  "serde_json",
  "thiserror",

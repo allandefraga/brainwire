@@ -1,8 +1,5 @@
 //! A small SQL AST and its DuckDB renderer. Values never appear inline: they are `$n` binds.
 
-// ponytail: the translator (Task 4+) is the only consumer; remove once it uses every part.
-#![allow(dead_code)]
-
 use brainwire_core::value::Value;
 
 pub(crate) struct SqlQuery {
@@ -13,6 +10,7 @@ pub(crate) struct SqlQuery {
 }
 
 pub(crate) enum SelectItem {
+    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Star,
     Expr(SqlExpr, Option<String>),
 }
@@ -27,11 +25,13 @@ pub(crate) struct TableRef {
 
 pub(crate) enum JoinKind {
     Inner,
+    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Left,
 }
 
 pub(crate) enum JoinSource {
     Table(TableRef),
+    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Sub(Box<Select>, String),
 }
 
@@ -83,6 +83,7 @@ pub(crate) enum SqlExpr {
     Null,
     Bool(bool),
     /// `count(*)` argument.
+    #[allow(dead_code)] // used by aggregation and OPTIONAL MATCH (next task)
     Star,
     Bin(BinOp, Box<SqlExpr>, Box<SqlExpr>),
     Not(Box<SqlExpr>),
@@ -101,6 +102,8 @@ pub(crate) enum SqlExpr {
         else_: Option<Box<SqlExpr>>,
     },
     Cast(Box<SqlExpr>, String),
+    /// `TRY_CAST`: NULL instead of an error when the value does not convert.
+    TryCast(Box<SqlExpr>, String),
 }
 
 pub(crate) fn quote_ident(s: &str) -> String {
@@ -319,12 +322,17 @@ impl Renderer {
                 s.push_str(" END");
                 s
             }
-            SqlExpr::Cast(x, ty) => {
+            SqlExpr::Cast(x, ty) | SqlExpr::TryCast(x, ty) => {
                 assert!(
                     CAST_TYPES.contains(&ty.as_str()),
                     "cast type {ty:?} not allowed"
                 );
-                format!("CAST({} AS {ty})", self.expr(x))
+                let kw = if matches!(e, SqlExpr::TryCast(..)) {
+                    "TRY_CAST"
+                } else {
+                    "CAST"
+                };
+                format!("{kw}({} AS {ty})", self.expr(x))
             }
         }
     }
@@ -461,6 +469,21 @@ mod tests {
                 ..sel(tref("t", ""))
             }),
             &[],
+        );
+    }
+
+    #[test]
+    fn renders_try_cast() {
+        let e = SqlExpr::TryCast(Box::new(col("t", "a")), "BIGINT".into());
+        assert_eq!(
+            render(
+                &q(Select {
+                    items: vec![SelectItem::Expr(e, None)],
+                    ..sel(tref("t", ""))
+                }),
+                &[]
+            ),
+            "SELECT TRY_CAST(\"t\".\"a\" AS BIGINT) FROM \"t\""
         );
     }
 

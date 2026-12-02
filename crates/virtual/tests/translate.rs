@@ -1,0 +1,422 @@
+use std::collections::BTreeMap;
+
+use brainwire_core::value::Value;
+use brainwire_virtual::mapping::VirtualMapping;
+use brainwire_virtual::translate::{
+    translate, ColumnTypes, OutputColumn, ScalarKind, TranslateError, TranslateOptions, Translation,
+};
+
+const MAPPING: &str = r#"{
+  "version": "1",
+  "source": {"kind": "duckdb", "path": "/data/shop.duckdb"},
+  "nodes": [
+    {"label": "Customer", "table": "customers", "key": ["customer_id"],
+     "properties": {"name": "name", "segment": "segment"}},
+    {"label": "Product", "table": "products", "key": ["sku"],
+     "properties": {"name": "name"}},
+    {"label": "Region", "table": "regions", "key": ["country", "code"],
+     "properties": {"title": "title"}, "acl": {"allow": "acl_allow", "deny": "acl_deny"}}
+  ],
+  "edges": [
+    {"type": "BOUGHT", "table": "order_lines", "key": ["line_id"],
+     "source": {"label": "Customer", "columns": ["customer_id"]},
+     "target": {"label": "Product", "columns": ["sku"]},
+     "properties": {"quantity": "quantity"}}
+  ]
+}"#;
+
+fn types() -> ColumnTypes {
+    use ScalarKind::{Integer, StringList};
+    const S: ScalarKind = ScalarKind::String;
+    let t = |cols: &[(&str, ScalarKind)]| -> BTreeMap<String, ScalarKind> {
+        cols.iter().map(|(c, k)| (c.to_string(), *k)).collect()
+    };
+    BTreeMap::from([
+        (
+            "customers".into(),
+            t(&[("customer_id", Integer), ("name", S), ("segment", S)]),
+        ),
+        ("products".into(), t(&[("sku", S), ("name", S)])),
+        (
+            "regions".into(),
+            t(&[
+                ("country", S),
+                ("code", Integer),
+                ("title", S),
+                ("acl_allow", StringList),
+                ("acl_deny", StringList),
+            ]),
+        ),
+        (
+            "order_lines".into(),
+            t(&[
+                ("line_id", Integer),
+                ("customer_id", Integer),
+                ("sku", S),
+                ("quantity", Integer),
+            ]),
+        ),
+    ])
+}
+
+fn run(q: &str, params: &[(&str, Value)]) -> Result<Translation, TranslateError> {
+    let mapping = VirtualMapping::from_json(MAPPING).unwrap();
+    let params: BTreeMap<String, Value> = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    let opts = TranslateOptions {
+        visibility_filter: false,
+        snapshot: None,
+        column_types: types(),
+    };
+    translate(
+        &brainwire_cypher::parse(q).unwrap(),
+        &mapping,
+        &params,
+        &opts,
+    )
+}
+
+fn ok(q: &str, params: &[(&str, Value)]) -> Translation {
+    run(q, params).unwrap()
+}
+
+fn refused(q: &str) -> &'static str {
+    match run(q, &[]) {
+        Err(TranslateError::Unsupported { construct }) => construct,
+        other => panic!(
+            "expected Unsupported for {q}, got {:?}",
+            other.map(|t| t.sql)
+        ),
+    }
+}
+
+#[test]
+fn one_hop_sql_is_stable() {
+    let t = ok(
+        "MATCH (c:Customer {customer_id:$id})-[b:BOUGHT]->(p:Product) RETURN c, b, p.name",
+        &[("id", Value::Int(7))],
+    );
+    assert_eq!(
+        t.sql,
+        "SELECT \"n0\".\"customer_id\" AS \"c0\", \"n0\".\"name\" AS \"c1\", \"n0\".\"segment\" AS \"c2\", \"n0\".\"customer_id\" AS \"c3\", \
+\"r1\".\"line_id\" AS \"c4\", \"r1\".\"customer_id\" AS \"c5\", \"r1\".\"sku\" AS \"c6\", \"r1\".\"quantity\" AS \"c7\", \"r1\".\"line_id\" AS \"c8\", \
+\"n2\".\"name\" AS \"c9\" \
+FROM \"customers\" AS \"n0\" \
+JOIN \"order_lines\" AS \"r1\" ON (\"r1\".\"customer_id\" = \"n0\".\"customer_id\") \
+JOIN \"products\" AS \"n2\" ON (\"n2\".\"sku\" = \"r1\".\"sku\") \
+WHERE ((((\"n0\".\"customer_id\" IS NOT NULL) AND (\"n0\".\"customer_id\" = $1)) AND (\"r1\".\"line_id\" IS NOT NULL)) AND (\"n2\".\"sku\" IS NOT NULL))"
+    );
+    assert_eq!(t.binds, vec![Value::Int(7)]);
+    assert_eq!(
+        t.columns,
+        vec![
+            OutputColumn::Node {
+                name: "c".into(),
+                label: "Customer".into(),
+                key_width: 1,
+                props: vec!["name".into(), "segment".into(), "customer_id".into()],
+                acl: false
+            },
+            OutputColumn::Rel {
+                name: "b".into(),
+                rel_type: "BOUGHT".into(),
+                key_width: 1,
+                props: vec!["quantity".into(), "line_id".into()],
+                source_label: "Customer".into(),
+                target_label: "Product".into()
+            },
+            OutputColumn::Scalar {
+                name: "p.name".into()
+            },
+        ]
+    );
+}
+
+#[test]
+fn incoming_hop_swaps_endpoints() {
+    let t = ok(
+        "MATCH (p:Product)<-[:BOUGHT]-(c:Customer) RETURN c.name",
+        &[],
+    );
+    assert!(
+        t.sql.contains("ON (\"r1\".\"sku\" = \"n0\".\"sku\")"),
+        "{}",
+        t.sql
+    );
+    assert!(
+        t.sql
+            .contains("ON (\"n2\".\"customer_id\" = \"r1\".\"customer_id\")"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn same_type_relationships_are_distinct() {
+    let t = ok(
+        "MATCH (a:Customer)-[:BOUGHT]->(p:Product)<-[:BOUGHT]-(b:Customer) RETURN a.name",
+        &[],
+    );
+    assert!(
+        t.sql.contains("(\"r3\".\"line_id\" <> \"r1\".\"line_id\")"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn string_param_against_integer_column_is_false() {
+    let t = ok(
+        "MATCH (c:Customer) WHERE c.customer_id = $x RETURN c.name",
+        &[("x", Value::Str("7".into()))],
+    );
+    assert!(t.sql.contains("FALSE"), "{}", t.sql);
+    assert!(!t.sql.contains("CAST"), "{}", t.sql);
+    assert!(t.binds.is_empty(), "unused value must not be bound");
+}
+
+#[test]
+fn ordering_across_types_is_null() {
+    let t = ok(
+        "MATCH (c:Customer) WHERE c.customer_id < $x RETURN c.name",
+        &[("x", Value::Str("7".into()))],
+    );
+    assert!(
+        t.sql.contains("AND NULL)") || t.sql.contains("(NULL)"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn numbers_compare_numerically() {
+    let t = ok(
+        "MATCH (c:Customer) WHERE c.customer_id = 1.5 RETURN c.name",
+        &[],
+    );
+    assert!(!t.sql.contains("FALSE"), "{}", t.sql);
+}
+
+#[test]
+fn entity_id_anchor_uses_canonical_key() {
+    let t = ok(
+        "MATCH (c:Customer {entity_id:$k}) RETURN c.name",
+        &[("k", Value::Str("7".into()))],
+    );
+    assert!(
+        t.sql
+            .contains("(CAST(\"n0\".\"customer_id\" AS VARCHAR) = $1)"),
+        "{}",
+        t.sql
+    );
+    let t = ok(
+        "MATCH (r:Region) WHERE r.entity_id = $k RETURN r.title",
+        &[("k", Value::Str("[\"br\",1]".into()))],
+    );
+    assert!(
+        t.sql
+            .contains("CAST(json_array(\"n0\".\"country\", \"n0\".\"code\") AS VARCHAR)"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn composite_key_and_acl_columns_are_projected() {
+    let t = ok("MATCH (r:Region) RETURN r", &[]);
+    assert!(t.sql.contains("\"n0\".\"acl_allow\""), "{}", t.sql);
+    assert!(
+        t.sql.contains("NULL AS"),
+        "undeclared acl columns are NULL: {}",
+        t.sql
+    );
+    match &t.columns[0] {
+        OutputColumn::Node { key_width, acl, .. } => assert_eq!((*key_width, *acl), (2, true)),
+        c => panic!("{c:?}"),
+    }
+}
+
+#[test]
+fn literals_are_bound_not_inlined() {
+    let t = ok(
+        "MATCH (c:Customer) WHERE c.name = 'x' AND c.segment IN ['a','b'] RETURN labels(c) LIMIT 5",
+        &[],
+    );
+    assert!(!t.sql.contains("'x'"), "{}", t.sql);
+    assert!(!t.sql.contains("'a'"), "{}", t.sql);
+    assert!(t.binds.contains(&Value::Str("x".into())));
+    assert!(t.binds.contains(&Value::Int(5)));
+    assert!(t
+        .binds
+        .contains(&Value::List(vec![Value::Str("Customer".into())])));
+}
+
+#[test]
+fn missing_parameter_is_semantic() {
+    match run("MATCH (c:Customer {customer_id:$id}) RETURN c", &[]) {
+        Err(TranslateError::Semantic(m)) => assert_eq!(m, "missing parameter $id"),
+        other => panic!("{:?}", other.map(|t| t.sql)),
+    }
+}
+
+#[test]
+fn undeclared_property_reads_null() {
+    let t = ok("MATCH (c:Customer) RETURN c.nope", &[]);
+    assert!(t.sql.contains("NULL AS \"c0\""), "{}", t.sql);
+}
+
+#[test]
+fn skip_limit_order_distinct() {
+    let t = ok(
+        "MATCH (c:Customer) RETURN DISTINCT c.name AS n ORDER BY n DESC SKIP $s LIMIT 3",
+        &[("s", Value::Int(2))],
+    );
+    assert!(t.sql.contains("SELECT DISTINCT"), "{}", t.sql);
+    assert!(
+        t.sql
+            .contains("ORDER BY \"c0\" DESC NULLS FIRST LIMIT $2 OFFSET $1")
+            || t.sql.contains("LIMIT $"),
+        "{}",
+        t.sql
+    );
+    match run("MATCH (c:Customer) RETURN c LIMIT -1", &[]) {
+        Err(TranslateError::Semantic(_)) => {}
+        other => panic!("{:?}", other.map(|t| t.sql)),
+    }
+}
+
+#[test]
+fn functions_translate() {
+    let t = ok(
+        "MATCH (c:Customer) RETURN toLower(c.name), toUpper(c.name), trim(c.name), size(c.name), \
+         coalesce(c.segment, 'none'), abs(c.customer_id), toString(c.customer_id), \
+         toInteger(c.segment), toFloat(c.customer_id), elementId(c)",
+        &[],
+    );
+    drop(t);
+}
+
+#[test]
+fn refuses_variable_length_relationship() {
+    assert_eq!(
+        refused("MATCH (a:Customer)-[:BOUGHT*1..2]->(b:Product) RETURN a"),
+        "variable-length relationship"
+    );
+}
+#[test]
+fn refuses_path_variable() {
+    assert_eq!(
+        refused("MATCH p=(a:Customer)-[:BOUGHT]->(b:Product) RETURN a"),
+        "path variable"
+    );
+}
+#[test]
+fn refuses_undirected_relationship() {
+    assert_eq!(
+        refused("MATCH (a:Customer)-[:BOUGHT]-(b:Product) RETURN a"),
+        "undirected relationship"
+    );
+}
+#[test]
+fn refuses_untyped_relationship() {
+    assert_eq!(
+        refused("MATCH (a:Customer)-[]->(b:Product) RETURN a"),
+        "untyped relationship"
+    );
+}
+#[test]
+fn refuses_multiple_relationship_types() {
+    assert_eq!(
+        refused("MATCH (a:Customer)-[:BOUGHT|VIEWED]->(b:Product) RETURN a"),
+        "multiple relationship types"
+    );
+}
+#[test]
+fn refuses_multiple_labels() {
+    assert_eq!(
+        refused("MATCH (a:Customer:Product) RETURN a"),
+        "multiple labels"
+    );
+}
+#[test]
+fn refuses_unwind() {
+    assert_eq!(refused("UNWIND [1,2] AS x RETURN x"), "UNWIND");
+}
+#[test]
+fn refuses_exists() {
+    assert_eq!(
+        refused("MATCH (a:Customer) WHERE exists((a)-[:BOUGHT]->()) RETURN a"),
+        "EXISTS"
+    );
+}
+#[test]
+fn refuses_list_comprehension() {
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN [x IN [1,2] | x]"),
+        "list comprehension"
+    );
+}
+#[test]
+fn refuses_reduce() {
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN reduce(s = 0, x IN [1,2] | s + x)"),
+        "reduce"
+    );
+}
+#[test]
+fn refuses_quantifier() {
+    assert_eq!(
+        refused("MATCH (a:Customer) WHERE all(x IN [1,2] WHERE x > 0) RETURN a"),
+        "quantifier"
+    );
+}
+#[test]
+fn refuses_map_projection() {
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN a {.name}"),
+        "map projection"
+    );
+}
+#[test]
+fn refuses_regular_expression() {
+    assert_eq!(
+        refused("MATCH (a:Customer) WHERE a.name =~ 'x.*' RETURN a"),
+        "regular expression"
+    );
+}
+#[test]
+fn refuses_index_or_slice() {
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN [1,2][0]"),
+        "index or slice"
+    );
+}
+#[test]
+fn refuses_id_function() {
+    assert_eq!(refused("MATCH (a:Customer) RETURN id(a)"), "id()");
+}
+#[test]
+fn refuses_call() {
+    assert_eq!(refused("CALL db.labels()"), "CALL");
+}
+#[test]
+fn refuses_write_clause() {
+    assert_eq!(refused("CREATE (a:Customer)"), "write clause");
+    assert_eq!(
+        refused("MATCH (a:Customer) DETACH DELETE a"),
+        "write clause"
+    );
+}
+#[test]
+fn refuses_unknown_function() {
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN sqrt(a.customer_id)"),
+        "function sqrt"
+    );
+}
+#[test]
+fn refuses_aggregate_for_now() {
+    assert_eq!(refused("MATCH (a:Customer) RETURN count(a)"), "aggregate");
+}
