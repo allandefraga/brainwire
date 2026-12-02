@@ -15,7 +15,7 @@ const MAPPING: &str = r#"{
     {"label": "Product", "table": "products", "key": ["sku"],
      "properties": {"name": "name"}},
     {"label": "Region", "table": "regions", "key": ["country", "code"],
-     "properties": {"title": "title"}, "acl": {"allow": "acl_allow", "deny": "acl_deny"}}
+     "properties": {"title": "title"}}
   ],
   "edges": [
     {"type": "BOUGHT", "table": "order_lines", "key": ["line_id"],
@@ -701,6 +701,37 @@ fn open_graph_has_no_filter() {
     let t = gov("MATCH (c:Customer) RETURN c", false);
     assert_eq!(visible_calls(&t), 0);
     assert!(!t.sql.starts_with("WITH "), "{}", t.sql);
+}
+
+#[test]
+fn ungoverned_graph_filters_every_vertex_for_a_restricted_reader() {
+    // No ACL columns: each vertex reads as `bw_visible(NULL, …)`, which only an unrestricted
+    // reader passes; no ACL columns are projected.
+    let opts = TranslateOptions {
+        visibility_filter: true,
+        snapshot: None,
+        column_types: types(),
+    };
+    let t = translate(
+        &brainwire_cypher::parse("MATCH (c:Customer)-[:BOUGHT]->(p:Product) RETURN c, p.name")
+            .unwrap(),
+        &VirtualMapping::from_json(MAPPING).unwrap(),
+        &BTreeMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(visible_calls(&t), 2, "{}", t.sql);
+    assert!(
+        t.sql
+            .contains("bw_visible(NULL, NULL, NULL, NULL, NULL, FALSE)"),
+        "{}",
+        t.sql
+    );
+    assert!(
+        matches!(&t.columns[0], OutputColumn::Node { acl: false, .. }),
+        "{:?}",
+        t.columns
+    );
 }
 
 #[test]

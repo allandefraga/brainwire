@@ -197,7 +197,13 @@ impl VirtualMapping {
                         n.label
                     ))
                 }
-                (Some(a), _) => {
+                // Restricted readers see nothing of an ungoverned graph; columns that would never
+                // be read are a mistake, not a policy.
+                (Some(_), false) => return err(format!(
+                    "{} declares acl columns but the graph is not governed; set \"governed\": true",
+                    n.label
+                )),
+                (Some(a), true) => {
                     check_columns(std::slice::from_ref(&a.allow))?;
                     let optional = [&a.deny, &a.connector_ids, &a.source_table, &a.sources]
                         .into_iter()
@@ -205,7 +211,7 @@ impl VirtualMapping {
                         .flatten();
                     optional.into_iter().try_for_each(|c| ident("column", c))?;
                 }
-                _ => {}
+                (None, false) => {}
             }
         }
         let mut types = BTreeSet::new();
@@ -443,8 +449,19 @@ mod tests {
         let mut v = example();
         v["nodes"][1]["acl"] = serde_json::Value::Null;
         assert!(parse(v.clone()).unwrap_err().0.contains("Order"));
+        v["nodes"][0]["acl"] = serde_json::Value::Null;
         v["governed"] = false.into();
         assert!(parse(v).is_ok());
+    }
+
+    #[test]
+    fn rejects_acl_columns_on_an_ungoverned_graph() {
+        // An ungoverned graph has no ACL: declaring columns that would be ignored is an error.
+        let mut v = example();
+        v["governed"] = false.into();
+        v["nodes"][1]["acl"] = serde_json::Value::Null;
+        let e = parse(v).unwrap_err().0;
+        assert!(e.contains("Customer") && e.contains("governed"), "{e}");
     }
 
     #[test]

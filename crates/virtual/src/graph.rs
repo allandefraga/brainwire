@@ -361,16 +361,16 @@ impl VirtualTxn {
                         let idx = label_index(label).ok_or_else(|| {
                             VirtualError::Mapping(format!("unknown label {label}"))
                         })?;
-                        if let (true, Some(self_vertex)) = (*acl, m.nodes.get(idx)) {
-                            if self_vertex.acl.is_some() {
-                                let (node_acl, doc) = node_acl(&acl_values);
-                                let visible = self
-                                    .visibility
-                                    .as_ref()
-                                    .is_none_or(|v| v.is_visible(node_acl.as_ref(), doc));
-                                if !visible {
-                                    return Err(VirtualError::AclRecheck);
-                                }
+                        // Every node a restricted reader gets is rechecked in Rust; a table
+                        // without ACL columns is a node without ACL metadata.
+                        if let Some(v) = &self.visibility {
+                            let (node_acl, doc) = if *acl {
+                                node_acl(&acl_values)
+                            } else {
+                                (None, false)
+                            };
+                            if !v.is_visible(node_acl.as_ref(), doc) {
+                                return Err(VirtualError::AclRecheck);
                             }
                         }
                         let entity = entity_id(&key);

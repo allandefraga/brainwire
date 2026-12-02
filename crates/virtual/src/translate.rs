@@ -34,8 +34,10 @@ pub type ColumnTypes = BTreeMap<String, BTreeMap<String, ScalarKind>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct TranslateOptions {
-    /// On a governed graph, every vertex reference reads only visible nodes (`bw_visible`) and
-    /// node output carries the six ACL columns for the caller's recheck.
+    /// A restricted reader: every vertex reference reads only visible nodes (`bw_visible`), and
+    /// node output of a table with ACL columns carries the six of them for the caller's recheck.
+    /// A table without ACL columns filters as `bw_visible(NULL, …)`: nothing for a restricted
+    /// reader, like a stored node without ACL metadata.
     pub visibility_filter: bool,
     /// `AT (VERSION => n)` on every table reference.
     pub snapshot: Option<u64>,
@@ -407,7 +409,7 @@ fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
                 .into_iter()
                 .map(|(n, _)| n)
                 .collect(),
-            acl: with_acl,
+            acl: with_acl && v.acl.is_some(),
         },
         PField::Rel(name, e) => OutputColumn::Rel {
             name: name.clone(),
@@ -740,34 +742,42 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// ACL columns ride along (and the filter applies) only on a governed graph read with
-    /// visibility on.
+    /// The filter (and the ACL columns of a governed table) apply whenever the reader is
+    /// restricted, governed graph or not.
     fn acl_on(&self) -> bool {
-        self.opts.visibility_filter && self.m.governed
+        self.opts.visibility_filter
     }
 
     /// A vertex table reference. Under the filter it is a CTE that keeps only visible rows, so
     /// every join, `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge
     /// survives only when both endpoints are visible.
     fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
-        let Some(a) = v.acl.as_ref().filter(|_| self.acl_on()) else {
+        if !self.acl_on() {
             return self.table_ref(&v.table, alias);
-        };
+        }
         let c = |n: &Option<String>| {
             n.as_ref()
                 .map_or(SqlExpr::Null, |n| SqlExpr::Column(None, n.clone()))
         };
-        let args = vec![
-            c(&Some(a.allow.clone())),
-            c(&a.deny),
-            c(&a.connector_ids),
-            c(&a.source_table),
-            c(&a.sources),
-            match &a.document_id {
-                Some(d) => SqlExpr::IsNull(bx(c(&Some(d.clone()))), true),
-                None => SqlExpr::Bool(false),
-            },
-        ];
+        // No ACL columns: every argument is NULL, i.e. a row without ACL metadata.
+        let args = match &v.acl {
+            Some(a) => vec![
+                c(&Some(a.allow.clone())),
+                c(&a.deny),
+                c(&a.connector_ids),
+                c(&a.source_table),
+                c(&a.sources),
+                match &a.document_id {
+                    Some(d) => SqlExpr::IsNull(bx(c(&Some(d.clone()))), true),
+                    None => SqlExpr::Bool(false),
+                },
+            ],
+            None => {
+                let mut args = vec![SqlExpr::Null; 5];
+                args.push(SqlExpr::Bool(false));
+                args
+            }
+        };
         let name = self.alias("v");
         self.ctes.push((
             name.clone(),

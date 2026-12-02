@@ -28,17 +28,26 @@ CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR, acl_allow VARC
 INSERT INTO regions VALUES ('BR',1,'Sul',['user:a']), ('PT',2,'Açores',['user:a']);
 ";
 
+/// An ungoverned mapping declares no ACL columns (validation refuses them).
 fn mapping_json(governed: bool, extra_col: &str) -> String {
+    let acl = |cols: &str| {
+        if governed {
+            format!(r#","acl":{{{cols}}}"#)
+        } else {
+            String::new()
+        }
+    };
+    let (c, a) = (
+        acl(r#""allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids""#),
+        acl(r#""allow":"acl_allow""#),
+    );
     format!(
         r#"{{"version":"1","source":{{"kind":"duckdb","path":"PATH"}},"governed":{governed},
  "nodes":[
   {{"label":"Customer","table":"customers","key":["customer_id"],
-    "properties":{{"name":"name","segment":"segment"{extra_col}}},
-    "acl":{{"allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids"}}}},
-  {{"label":"Product","table":"products","key":["sku"],"properties":{{"name":"name"}},
-    "acl":{{"allow":"acl_allow"}}}},
-  {{"label":"Region","table":"regions","key":["country","code"],"properties":{{"title":"title"}},
-    "acl":{{"allow":"acl_allow"}}}}],
+    "properties":{{"name":"name","segment":"segment"{extra_col}}}{c}}},
+  {{"label":"Product","table":"products","key":["sku"],"properties":{{"name":"name"}}{a}}},
+  {{"label":"Region","table":"regions","key":["country","code"],"properties":{{"title":"title"}}{a}}}],
  "edges":[{{"type":"BOUGHT","table":"order_lines","key":["line_id"],
    "source":{{"label":"Customer","columns":["customer_id"]}},
    "target":{{"label":"Product","columns":["sku"]}},
@@ -215,6 +224,40 @@ fn governed_reader_sees_only_visible_rows() {
         .collect();
     assert_eq!(ids, ["v:Customer:1", "v:Customer:4"]);
     // No visibility means no filter.
+    assert_eq!(rows(&g, n), vec![vec![int(5)]]);
+}
+
+#[test]
+fn ungoverned_graph_is_invisible_to_restricted_readers() {
+    // Like a stored graph, rows without ACL metadata are hidden from every restricted policy.
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let n = "MATCH (c:Customer) RETURN count(c)";
+    let e = "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN count(b)";
+    for v in [vis(&["user:nobody"], None), vis(&["user:a"], Some(&["c1"]))] {
+        assert_eq!(count(&g, &v, n), 0);
+        assert_eq!(count(&g, &v, e), 0);
+        let out = go(
+            &mut g.begin(Some(&v)).unwrap(),
+            "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) RETURN c, p",
+            &[],
+        )
+        .unwrap();
+        assert!(out.rows.is_empty(), "{:?}", out.rows);
+    }
+    let all = ReadVisibility {
+        allow_all: true,
+        ..Default::default()
+    };
+    assert_eq!(count(&g, &all, n), 5);
+    assert_eq!(count(&g, &all, e), 4);
+    let out = go(
+        &mut g.begin(Some(&all)).unwrap(),
+        "MATCH (r:Region) RETURN r ORDER BY r.code",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(out.rows.len(), 2);
     assert_eq!(rows(&g, n), vec![vec![int(5)]]);
 }
 
