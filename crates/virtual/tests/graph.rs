@@ -561,6 +561,20 @@ fn names_that_differ_only_by_case_stay_apart() {
 }
 
 #[test]
+fn a_table_named_like_a_generated_cte_is_still_the_table() {
+    // Generated CTE names must never shadow a source table, whatever it is called.
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(
+        d.path(),
+        "CREATE TABLE dual(id BIGINT, x VARCHAR); INSERT INTO dual VALUES (1, 'one');",
+        r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},
+            "nodes":[{"label":"Dual","table":"dual","key":["id"],"properties":{"x":"x"}}]}"#,
+    );
+    let r = rows(&g, "OPTIONAL MATCH (d:Dual {id: 1}) RETURN d.x");
+    assert_eq!(r, vec![vec![st("one")]]);
+}
+
+#[test]
 fn union_dedupes() {
     let d = tempfile::tempdir().unwrap();
     let g = graph(d.path());

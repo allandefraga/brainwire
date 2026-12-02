@@ -89,6 +89,9 @@ pub enum TranslateError {
 
 type Res<T> = Result<T, TranslateError>;
 
+/// The one-row CTE an `OPTIONAL MATCH` without a preceding `MATCH` joins to (see `Cx::cte`).
+const DUAL: &str = "bw:dual";
+
 fn unsup<T>(construct: &'static str) -> Res<T> {
     Err(TranslateError::Unsupported { construct })
 }
@@ -545,7 +548,7 @@ impl<'a> Cx<'a> {
     /// `WITH` closes the current block as a CTE and opens a new one over it.
     fn with_clause(&mut self, p: &Projection) -> Res<()> {
         let Proj { select, fields } = self.projection(p, true)?;
-        let (cte, w) = (self.alias("s"), self.alias("w"));
+        let (cte, w) = (self.cte("s"), self.alias("w"));
         self.ctes.push((cte.clone(), select));
         self.from = Some(TableRef {
             name: cte,
@@ -602,7 +605,7 @@ impl<'a> Cx<'a> {
             if !self.dual {
                 self.dual = true;
                 self.ctes.push((
-                    "dual".into(),
+                    DUAL.into(),
                     Select {
                         distinct: false,
                         items: vec![SelectItem::Expr(SqlExpr::Bool(true), Some("d".into()))],
@@ -619,7 +622,7 @@ impl<'a> Cx<'a> {
             }
             let u = self.alias("u");
             self.from = Some(TableRef {
-                name: "dual".into(),
+                name: DUAL.into(),
                 alias: u,
                 at_version: None,
             });
@@ -727,6 +730,12 @@ impl<'a> Cx<'a> {
         a
     }
 
+    /// A CTE name. The `:` keeps it out of the source's table names (mapping identifiers are
+    /// `[A-Za-z0-9_]`), which a CTE of the same name would otherwise shadow.
+    fn cte(&mut self, prefix: &str) -> String {
+        format!("bw:{}", self.alias(prefix))
+    }
+
     fn bind(&mut self, v: Value) -> SqlExpr {
         self.binds.push(v);
         SqlExpr::Bind(self.binds.len())
@@ -785,7 +794,7 @@ impl<'a> Cx<'a> {
                 args
             }
         };
-        let name = self.alias("v");
+        let name = self.cte("v");
         self.ctes.push((
             name.clone(),
             Select {

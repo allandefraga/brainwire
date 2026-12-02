@@ -459,7 +459,7 @@ fn with_aggregate_then_filter() {
         "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WITH c.name AS who, count(p) AS n WHERE n > 1 RETURN who, n",
         &[],
     );
-    assert!(t.sql.starts_with("WITH \"s"), "{}", t.sql);
+    assert!(t.sql.starts_with("WITH \"bw:s"), "{}", t.sql);
     assert!(t.sql.contains("GROUP BY"), "{}", t.sql);
     assert!(t.sql.contains("count("), "{}", t.sql);
     assert!(t.sql.contains("WHERE (\"w"), "{}", t.sql);
@@ -560,7 +560,11 @@ fn optional_match_as_first_clause_uses_a_one_row_source() {
         "OPTIONAL MATCH (c:Customer {customer_id: 1}) RETURN c.name",
         &[],
     );
-    assert!(t.sql.contains("\"dual\" AS (SELECT TRUE AS"), "{}", t.sql);
+    assert!(
+        t.sql.contains("\"bw:dual\" AS (SELECT TRUE AS"),
+        "{}",
+        t.sql
+    );
     assert!(t.sql.contains("LEFT JOIN ("), "{}", t.sql);
 }
 
@@ -599,7 +603,7 @@ fn union_branches_share_binds_and_ctes() {
     assert_eq!(t.binds, vec![Value::Int(1), Value::Int(2)]);
     assert_eq!(t.sql.matches(" AS (SELECT").count(), 2, "{}", t.sql);
     assert!(
-        t.sql.contains("\"s1\"") && t.sql.contains("\"s4\""),
+        t.sql.contains("\"bw:s1\"") && t.sql.contains("\"bw:s4\""),
         "{}",
         t.sql
     );
