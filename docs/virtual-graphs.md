@@ -37,7 +37,7 @@ Optional settings, in the `[server]` table of the config file or as
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `virtual_duckdb_memory_mib` | 256 | DuckDB memory limit |
+| `virtual_duckdb_memory_mib` | 256 | DuckDB memory limit of each virtual graph, on top of the `[memory]` budget |
 | `virtual_duckdb_threads` | 2 | DuckDB threads |
 | `virtual_duckdb_extension_dir` | unset | Directory holding extension files |
 

@@ -46,7 +46,9 @@ pub struct ServerSection {
     /// Experimental standalone request ledger; new graphs only, authenticated.
     pub request_ledger: bool,
     pub relationship_indexes: bool,
-    /// DuckDB memory limit per virtual graph, in MiB.
+    /// DuckDB memory limit of each virtual graph, in MiB. It is not carved out of `[memory]`:
+    /// N graphs can use N times this on top of it. DuckDB never spills to disk; an operation
+    /// that needs more fails with the memory error.
     pub virtual_duckdb_memory_mib: u64,
     /// DuckDB threads per virtual graph.
     pub virtual_duckdb_threads: u16,

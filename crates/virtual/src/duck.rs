@@ -289,8 +289,10 @@ impl DuckSource {
             }
             SourceSpec::DuckLake { .. } => (Connection::open_in_memory().map_err(src)?, true, None),
         };
+        // An empty temp_directory turns spilling off: an operation that would offload to disk
+        // fails with the memory error instead of writing outside every limit (V1).
         let mut setup = format!(
-            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={};",
+            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={}; SET temp_directory='';",
             options.memory_limit_mib.max(1),
             options.threads.max(1)
         );

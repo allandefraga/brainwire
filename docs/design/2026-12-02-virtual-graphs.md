@@ -368,6 +368,12 @@ this design for V1 only:
   `NotSupported`; list-of-entity output needs a new output shape and an ACL
   recheck of nested nodes, which arrive with the V2 operators.
 - No `Source` trait until a second source kind exists (V3).
+- DuckDB's `memory_limit` (`virtual_duckdb_memory_mib`) applies to each virtual
+  graph and is not carved out of the process budget as §4 describes: N graphs
+  can use N times it on top of `[memory]`. Spilling is off (an empty
+  `temp_directory`), so an operation that would offload to disk fails with the
+  memory error instead of writing outside every limit. Results stream from
+  DuckDB and are charged to the query budget row by row.
 
 ## Measurement targets (all **Not measured**)
 

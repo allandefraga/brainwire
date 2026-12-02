@@ -309,6 +309,37 @@ fn memory_limit_is_enforced() {
 }
 
 #[test]
+fn a_large_sort_fails_instead_of_spilling_to_disk() {
+    // Spilling would write outside every limit, next to the source by default.
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let tiny = DuckOptions {
+        memory_limit_mib: 16,
+        threads: 1,
+        extension_dir: None,
+    };
+    let src = DuckSource::open(&spec, &tiny).unwrap();
+    let mut txn = src.begin(None).unwrap();
+    let err = txn
+        .query(
+            "SELECT max(rn) FROM (SELECT row_number() OVER (ORDER BY repeat('x', 64) || i DESC) AS rn \
+             FROM range(3000000) t(i))",
+            &[],
+            &mut no_charge,
+        )
+        .unwrap_err();
+    assert!(matches!(err, VirtualError::Memory(_)), "{err:?}");
+    let entries: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !entries.iter().any(|e| e.contains(".tmp")),
+        "spilled: {entries:?}"
+    );
+}
+
+#[test]
 fn charge_refusal_stops_reading() {
     let dir = tempfile::tempdir().unwrap();
     let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
