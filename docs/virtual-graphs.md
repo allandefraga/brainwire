@@ -48,7 +48,7 @@ installed or autoloaded.
 ## 2. Describe the graph
 
 Sample tables in `shop.duckdb`: `customers(id, name, region, allow)`,
-`products(sku, title)` and `orders(order_id, customer_id, sku, qty)`.
+`products(sku, title, allow)` and `orders(order_id, customer_id, sku, qty)`.
 
 **JSON mapping** (`shop.json`):
 
@@ -58,16 +58,18 @@ Sample tables in `shop.duckdb`: `customers(id, name, region, allow)`,
   "source": {"kind": "duckdb", "path": "/data/shop.duckdb"},
   "governed": true,
   "nodes": [
-    {"label": "Customer", "table": "customers", "key": "id",
-     "properties": ["name", "region"], "acl": {"allow": "allow"}},
-    {"label": "Product", "table": "products", "key": "sku",
-     "properties": ["title"]}
+    {"label": "Customer", "table": "customers", "key": ["id"],
+     "properties": {"name": "name", "region": "region"},
+     "acl": {"allow": "allow"}},
+    {"label": "Product", "table": "products", "key": ["sku"],
+     "properties": {"title": "title"},
+     "acl": {"allow": "allow"}}
   ],
   "edges": [
-    {"type": "ORDERED", "table": "orders", "key": "order_id",
+    {"type": "ORDERED", "table": "orders", "key": ["order_id"],
      "source": {"label": "Customer", "columns": ["customer_id"]},
      "target": {"label": "Product", "columns": ["sku"]},
-     "properties": ["qty"]}
+     "properties": {"qty": "qty"}}
   ]
 }
 ```
@@ -76,8 +78,10 @@ A DuckLake source is
 `{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
 (`snapshot` is `"latest"` or a number; it is resolved once per Bolt transaction).
 
-**SQL/PGQ DDL** (`shop.sql`) describes the same structure, with a companion JSON
-for what DDL cannot express (source, `governed`, ACL columns):
+**SQL/PGQ DDL** (`shop.sql`) describes the same structure. A companion JSON
+(`shop-companion.json`, passed as `--mapping`) holds what DDL cannot express:
+`version`, `source`, `governed` and `acl` columns per label. The graph name in
+the DDL must equal the name given to `vgraph create`:
 
 ```sql
 CREATE PROPERTY GRAPH shop
@@ -89,6 +93,12 @@ CREATE PROPERTY GRAPH shop
     LABEL ORDERED PROPERTIES (qty));
 ```
 
+```json
+{"version": "1", "source": {"kind": "duckdb", "path": "/data/shop.duckdb"},
+ "governed": true,
+ "acl": {"Customer": {"allow": "allow"}, "Product": {"allow": "allow"}}}
+```
+
 Rules: key columns must be integer, string or boolean; dates and timestamps
 become ISO-8601 strings; decimals are accepted only with scale 0. Each
 edge-table row is one relationship.
@@ -96,7 +106,9 @@ edge-table row is one relationship.
 ## 3. Create and check
 
 ```sh
-brainwire vgraph create shop --mapping shop.json            # or: --ddl shop.sql
+brainwire vgraph create shop --mapping shop.json
+# or, from DDL plus its companion JSON:
+brainwire vgraph create shop --ddl shop.sql --mapping shop-companion.json
 brainwire vgraph status shop --json
 brainwire vgraph drop shop
 ```
@@ -127,7 +139,8 @@ used per Bolt transaction. Element ids are `v:<Label>:<entity_id>` for nodes and
 EXPLAIN MATCH (c:Customer) RETURN c.name
 ```
 
-returns one row with `tier`, `source`, `snapshot` and `sql`.
+returns one row with the columns `tier`, `source`, `snapshot` and `sql`, for example
+`pushdown`, `duckdb`, null and `SELECT "n0"."name" AS "c0" FROM "customers" AS "n0" WHERE ("n0"."id" IS NOT NULL)`.
 
 ## 6. Permissions
 
