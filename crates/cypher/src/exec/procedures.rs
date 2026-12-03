@@ -73,9 +73,13 @@ fn fulltext_analyzer(options: Option<&Value>) -> Result<Analyzer, ExecError> {
         Some(_) => return Err(semantic("full-text index OPTIONS must be a map")),
     };
     for (key, config) in options {
+        // Neo4j drivers send `indexProvider: 'fulltext-1.0'`; there is one provider.
+        if key == "indexProvider" {
+            continue;
+        }
         if key != "indexConfig" {
             return Err(semantic(format!(
-                "unknown full-text index option {key}; supported: indexConfig"
+                "unknown full-text index option {key}; supported: indexConfig, indexProvider"
             )));
         }
         let Value::Map(config) = config else {
@@ -94,10 +98,13 @@ fn fulltext_analyzer(options: Option<&Value>) -> Result<Analyzer, ExecError> {
                     return Err(semantic("fulltext.analyzer must be a string"))
                 }
                 ("fulltext.eventually_consistent", Value::Bool(false)) => {}
-                ("fulltext.eventually_consistent", _) => {
+                ("fulltext.eventually_consistent", Value::Bool(true)) => {
                     return Err(ExecError::Unsupported(
                         "fulltext.eventually_consistent is not supported; full-text indexes are consistent at commit".into(),
                     ))
+                }
+                ("fulltext.eventually_consistent", _) => {
+                    return Err(semantic("fulltext.eventually_consistent must be a boolean"))
                 }
                 _ => {
                     return Err(semantic(format!(

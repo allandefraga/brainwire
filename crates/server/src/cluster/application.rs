@@ -61,6 +61,13 @@ pub(crate) fn validate_graphs(graphs: &BTreeMap<String, Vec<u8>>) -> Result<(), 
         if mapping.has_property_types() {
             return Err("typed properties require standalone storage".into());
         }
+        if mapping
+            .nodes
+            .iter()
+            .any(|spec| !spec.fulltext_fields.is_empty())
+        {
+            return Err("full-text indexes are not supported on cluster graphs yet".into());
+        }
         Catalog::apply(&mapping, None).map_err(|_| "invalid initial ontology")?;
     }
     Ok(())
@@ -261,6 +268,47 @@ mod tests {
     }
     fn typed_schema() -> Vec<u8> {
         br#"{"version":"1","nodes":[{"label":"Page","properties":["title"],"property_types":{"title":"string"}}]}"#.to_vec()
+    }
+
+    #[test]
+    fn fulltext_ontology_is_refused_on_cluster_graphs() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        let databases = Arc::new(Databases::open_replica(&config).unwrap());
+        let app = GraphApplication::open(databases.clone(), temp.path()).unwrap();
+        let schema_with_fulltext = br#"{"version":"1","nodes":[{"label":"Page","properties":["title"],"fulltext_fields":["title"]}]}"#.to_vec();
+        let graphs = BTreeMap::from([("search".into(), schema_with_fulltext.clone())]);
+        assert_eq!(
+            validate_graphs(&graphs).unwrap_err(),
+            "full-text indexes are not supported on cluster graphs yet"
+        );
+        assert_eq!(
+            app.apply(&Command::Bootstrap {
+                request_id: "search".into(),
+                graphs
+            })
+            .unwrap(),
+            Reply::Conflict
+        );
+        assert_eq!(
+            app.apply(&Command::Bootstrap {
+                request_id: "ordinary".into(),
+                graphs: BTreeMap::from([("ordinary".into(), schema())])
+            })
+            .unwrap(),
+            Reply::Initialized
+        );
+        assert_eq!(
+            app.apply(&Command::CreateGraph {
+                request_id: "search".into(),
+                graph: "search".into(),
+                schema: schema_with_fulltext
+            })
+            .unwrap(),
+            Reply::Conflict
+        );
+        assert!(!temp.path().join("search").exists());
+        assert_eq!(databases.names(), vec!["ordinary"]);
     }
 
     #[test]

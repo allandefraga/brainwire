@@ -87,7 +87,8 @@ fn ddl_declares_a_populating_index_with_the_default_analyzer() {
     run(
         &db,
         "CREATE FULLTEXT INDEX plain FOR (t:Ticket) ON EACH [t.title] \
-         OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words', \
+         OPTIONS {indexProvider: 'fulltext-1.0', \
+         indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words', \
          `fulltext.eventually_consistent`: false}}",
     );
     assert_eq!(
@@ -141,6 +142,15 @@ fn ddl_refusals_are_stable() {
             "CREATE FULLTEXT INDEX x FOR (t:Ticket) ON EACH [t.title] \
              OPTIONS {indexConfig: {`fulltext.eventually_consistent`: true}}",
             "fulltext.eventually_consistent is not supported; full-text indexes are consistent at commit",
+        ),
+        (
+            "CREATE FULLTEXT INDEX x FOR (t:Ticket) ON EACH [t.title] \
+             OPTIONS {indexConfig: {`fulltext.eventually_consistent`: 'no'}}",
+            "fulltext.eventually_consistent must be a boolean",
+        ),
+        (
+            "CREATE FULLTEXT INDEX x FOR (a)-[r:T]-(b) ON EACH [r.title]",
+            "full-text indexes on relationships are not supported",
         ),
         (
             "CREATE FULLTEXT INDEX x FOR (t:Ticket) ON EACH [t.title] \
@@ -216,6 +226,10 @@ fn ddl_refusals_are_stable() {
     }
     let mut tx = QueryTransaction::begin(&db).unwrap().with_replicated_ids();
     let error = tx.run(ddl, &BTreeMap::new()).unwrap_err().to_string();
+    assert!(
+        error.contains("full-text indexes are not supported on cluster graphs yet"),
+        "{error}"
+    );
     assert!(
         error.ends_with("catalog changes are not replicated; apply them to a standalone server"),
         "{error}"
@@ -339,6 +353,19 @@ fn ontology_fulltext_fields_reconcile() {
     .unwrap();
     let error = db.apply_ontology(&agent).unwrap_err().to_string();
     assert_eq!(error, "an index named fulltext_Agent already exists");
+
+    // An ontology scalar index cannot take a full-text index's name.
+    run(
+        &db,
+        "CREATE FULLTEXT INDEX index_Ticket_title FOR (t:Ticket) ON EACH [t.title]",
+    );
+    let error = db
+        .apply_ontology(&mapping(
+            r#"{"label":"Ticket","properties":["title","body"],"indexed_fields":["title"]}"#,
+        ))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "an index named index_Ticket_title already exists");
 }
 
 #[test]

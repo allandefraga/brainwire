@@ -857,9 +857,14 @@ impl<'db> QueryTransaction<'db> {
             .any(|clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name)));
         if changes_catalog && self.replicated_mode {
             self.fail();
-            return Err(ExecError::Forbidden(
-                "catalog changes are not replicated; apply them to a standalone server",
-            ));
+            let fulltext = query.clauses.iter().any(
+                |clause| matches!(clause, Clause::Call { name, .. } if name == "db.createFulltextIndex"),
+            );
+            return Err(ExecError::Forbidden(if fulltext {
+                "full-text indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
+            } else {
+                "catalog changes are not replicated; apply them to a standalone server"
+            }));
         }
         let mut limits = self.limits;
         if let Some(deadline) = self.transaction_deadline {

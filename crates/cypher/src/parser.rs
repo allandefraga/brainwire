@@ -555,11 +555,18 @@ impl<'a> Parser<'a> {
         }
         self.expect_keyword("FOR")?;
         self.expect(Tok::LParen, "'('")?;
+        let relationship = || "full-text indexes on relationships are not supported";
         if self.check(&Tok::RParen) {
-            return Err(self.error_here("full-text indexes on relationships are not supported"));
+            return Err(self.error_here(relationship()));
         }
         let var = self.expect_ident("a variable")?;
-        self.expect(Tok::Colon, "':'")?;
+        if !self.check(&Tok::Colon) {
+            return Err(match self.peek() {
+                Tok::RParen => self.error_here(relationship()),
+                _ => self.error_here(format!("expected ':', found {}", tok_desc(self.peek()))),
+            });
+        }
+        self.advance();
         let label = self.expect_ident("a label")?;
         if self.check(&Tok::Pipe) || self.check(&Tok::Colon) {
             return Err(self.error_here("full-text indexes on several labels are not supported"));
@@ -1996,6 +2003,10 @@ mod tests {
             ),
             (
                 "CREATE FULLTEXT INDEX t FOR ()-[r:T]-() ON EACH [r.a]",
+                "full-text indexes on relationships are not supported",
+            ),
+            (
+                "CREATE FULLTEXT INDEX t FOR (a)-[r:T]-(b) ON EACH [r.a]",
                 "full-text indexes on relationships are not supported",
             ),
             (
