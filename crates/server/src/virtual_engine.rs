@@ -330,7 +330,7 @@ mod tests {
         let query = vec![branch; 300].join(" UNION ALL ");
         let (done, finished) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
-        std::thread::spawn(move || {
+        let runner = std::thread::spawn(move || {
             let mut engine = DbEngine::new(databases, "default".into()).unwrap();
             engine.begin(Some("shop")).unwrap();
             let result = engine.run(Some("shop"), &query, &PackValue::Map(vec![]));
@@ -340,6 +340,8 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(20))
             .expect("the RUN must end at its deadline");
         eprintln!("ended after {:?} with {code:?}", started.elapsed());
+        // The thread owns the stores: let it close them before the test (and the process) ends.
+        runner.join().unwrap();
         assert_eq!(
             code.as_deref(),
             Some("Neo.ClientError.Statement.ExecutionTimedOut")
