@@ -1,0 +1,122 @@
+use brainwire_core::fulltext::{parse_query, tokens, Analyzer, Occur, QueryError};
+use Analyzer::{StandardFolding as F, StandardNoStopWords as N};
+
+fn toks(a: Analyzer, t: &str) -> Vec<String> {
+    tokens(a, t).collect()
+}
+
+#[test]
+fn nfc_and_nfd_fold_to_the_same_terms() {
+    assert_eq!(toks(F, "S\u{e3}o Paulo"), ["sao", "paulo"]);
+    assert_eq!(toks(F, "Sa\u{303}o Paulo"), ["sao", "paulo"]);
+    assert_eq!(toks(F, "AÇÃO ação acao"), ["acao"; 3]);
+    assert_eq!(toks(N, "ação"), ["ação"]);
+}
+
+#[test]
+fn folding_table_pins_latin_letters() {
+    let got = toks(F, "ç ã õ é ñ ß æ ø œ ł đ þ");
+    assert_eq!(
+        got,
+        "c a o e n ss ae o oe l d th".split(' ').collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn segmentation_cases() {
+    assert_eq!(toks(F, "e-mail"), ["e", "mail"]);
+    assert_eq!(toks(F, "3.14"), ["3.14"]);
+    assert_eq!(toks(F, "don't"), ["don't"]);
+    assert_eq!(toks(F, "🚀 deploy"), ["deploy"]);
+    assert!(toks(F, &"a".repeat(129)).is_empty());
+    assert_eq!(toks(F, &"a".repeat(128)).len(), 1);
+    assert_eq!(toks(F, "de o the não"), ["de", "o", "the", "nao"]);
+}
+
+#[test]
+fn golden_terms() {
+    let raw = include_str!("fixtures/fulltext_terms.json");
+    let cases: Vec<(String, String, Vec<String>)> = serde_json::from_str(raw).unwrap();
+    assert!(cases.len() >= 10);
+    for (an, text, want) in cases {
+        let a = Analyzer::from_name(&an).unwrap();
+        assert_eq!(toks(a, &text), want, "{an}: {text}");
+    }
+}
+
+fn q(text: &str) -> Vec<(String, Occur)> {
+    parse_query(F, text).unwrap().terms
+}
+
+#[test]
+fn query_terms_and_operators() {
+    use Occur::*;
+    assert_eq!(
+        q("falha deploy"),
+        [("deploy".into(), Should), ("falha".into(), Should)]
+    );
+    assert_eq!(
+        q("+deploy -rollback falha"),
+        [
+            ("deploy".into(), Must),
+            ("falha".into(), Should),
+            ("rollback".into(), MustNot)
+        ]
+    );
+    assert_eq!(
+        q("\\+a \\\"b\\\\"),
+        [("a".into(), Should), ("b".into(), Should)]
+    );
+    assert_eq!(q("+e-mail"), [("e".into(), Must), ("mail".into(), Must)]);
+    assert_eq!(q("a A á").len(), 1);
+    assert_eq!(q("+a -a b"), [("a".into(), MustNot), ("b".into(), Should)]);
+}
+
+#[test]
+fn query_refusals_name_the_construct_and_offset() {
+    let syn = |t: &str| match parse_query(F, t) {
+        Err(QueryError::Syntax { construct, offset }) => (construct, offset),
+        other => panic!("{t}: {other:?}"),
+    };
+    assert_eq!(syn("\"a b\""), ("phrase", 0));
+    assert_eq!(syn("ab*"), ("prefix/wildcard", 2));
+    assert_eq!(syn("a?"), ("prefix/wildcard", 1));
+    assert_eq!(syn("a~"), ("fuzzy", 1));
+    assert_eq!(syn("a^2"), ("boost", 1));
+    assert_eq!(syn("title:a"), ("field", 5));
+    assert_eq!(syn("(a)"), ("group", 0));
+    assert_eq!(syn("[a TO b]"), ("range", 0));
+    assert_eq!(syn("{a"), ("range", 0));
+    assert_eq!(syn("a AND b"), ("boolean keyword", 2));
+    assert_eq!(syn("!a"), ("boolean keyword", 0));
+    assert_eq!(syn("a && b"), ("boolean keyword", 2));
+    assert_eq!(syn("a || b"), ("boolean keyword", 2));
+    assert_eq!(syn("a OR b").0, "boolean keyword");
+    assert_eq!(syn("NOT a").0, "boolean keyword");
+    assert_eq!(q("a and b").len(), 3);
+
+    assert_eq!(parse_query(F, "-a"), Err(QueryError::NoPositiveTerm));
+    assert_eq!(parse_query(F, &"a".repeat(4097)), Err(QueryError::TooLong));
+    let many = (0..33)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(parse_query(F, &many), Err(QueryError::TooManyTerms));
+
+    assert_eq!(
+        parse_query(F, "ab*").unwrap_err().to_string(),
+        "fulltext query syntax not supported: prefix/wildcard at offset 2; supported: terms, +term, -term"
+    );
+    assert_eq!(
+        QueryError::NoPositiveTerm.to_string(),
+        "fulltext query has no positive term"
+    );
+    assert_eq!(
+        QueryError::TooLong.to_string(),
+        "fulltext query exceeds 4096 bytes"
+    );
+    assert_eq!(
+        QueryError::TooManyTerms.to_string(),
+        "fulltext query has more than 32 distinct terms"
+    );
+}

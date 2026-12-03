@@ -1,0 +1,214 @@
+//! Full-text analyzer and query parser for the native BM25 index.
+//! See docs/design/2026-12-04-fulltext-bm25-design.md (sections 3 and 5).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub const K1: f64 = 1.2;
+pub const B: f64 = 0.75;
+pub const MAX_TOKEN_BYTES: usize = 128;
+pub const MAX_FIELD_TOKENS: usize = 32_768;
+pub const MAX_DOC_TERMS: usize = 4_096;
+pub const MAX_FIELDS: usize = 16;
+pub const MAX_INDEXES: usize = 32;
+pub const MAX_QUERY_BYTES: usize = 4_096;
+pub const MAX_QUERY_TERMS: usize = 32;
+pub const DEFAULT_LIMIT: usize = 1_000;
+pub const MAX_WINDOW: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Analyzer {
+    #[serde(rename = "standard-folding")]
+    StandardFolding,
+    #[serde(rename = "standard-no-stop-words")]
+    StandardNoStopWords,
+}
+
+impl Analyzer {
+    pub const ALL: [Analyzer; 2] = [Analyzer::StandardFolding, Analyzer::StandardNoStopWords];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Analyzer::StandardFolding => "standard-folding",
+            Analyzer::StandardNoStopWords => "standard-no-stop-words",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Analyzer> {
+        Self::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Analyzer::StandardFolding => {
+                "Unicode word segmentation, lowercase, Latin accent folding, no stop words"
+            }
+            Analyzer::StandardNoStopWords => {
+                "Unicode word segmentation, lowercase, no folding, no stop words"
+            }
+        }
+    }
+}
+
+/// Latin-1 Supplement and Latin Extended-A, lowercase input only; combining
+/// marks U+0300-U+036F are dropped.
+fn fold_char(c: char, out: &mut String) {
+    let s = match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ð' | 'ď' | 'đ' => "d",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'þ' => "th",
+        'ß' => "ss",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ĳ' => "ij",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => "s",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'ŵ' => "w",
+        'ź' | 'ż' | 'ž' => "z",
+        '\u{300}'..='\u{36f}' => "",
+        _ => {
+            out.push(c);
+            return;
+        }
+    };
+    out.push_str(s);
+}
+
+/// Lazy token stream; callers stop at `MAX_FIELD_TOKENS`.
+pub fn tokens(analyzer: Analyzer, text: &str) -> impl Iterator<Item = String> + '_ {
+    text.unicode_words().filter_map(move |w| {
+        let mut out = String::with_capacity(w.len());
+        for c in w.chars().flat_map(char::to_lowercase) {
+            if analyzer == Analyzer::StandardFolding {
+                fold_char(c, &mut out);
+            } else {
+                out.push(c);
+            }
+        }
+        (!out.is_empty() && out.len() <= MAX_TOKEN_BYTES).then_some(out)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Occur {
+    Should,
+    Must,
+    MustNot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FulltextQuery {
+    /// Distinct terms sorted by term bytes; a repeat keeps its strongest occur.
+    pub terms: Vec<(String, Occur)>,
+}
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum QueryError {
+    #[error(
+        "fulltext query syntax not supported: {construct} at offset {offset}; supported: terms, +term, -term"
+    )]
+    Syntax {
+        construct: &'static str,
+        offset: usize,
+    },
+    #[error("fulltext query exceeds 4096 bytes")]
+    TooLong,
+    #[error("fulltext query has more than 32 distinct terms")]
+    TooManyTerms,
+    #[error("fulltext query has no positive term")]
+    NoPositiveTerm,
+}
+
+fn syntax(construct: &'static str, offset: usize) -> QueryError {
+    QueryError::Syntax { construct, offset }
+}
+
+pub fn parse_query(analyzer: Analyzer, text: &str) -> Result<FulltextQuery, QueryError> {
+    if text.len() > MAX_QUERY_BYTES {
+        return Err(QueryError::TooLong);
+    }
+    let mut terms: BTreeMap<String, Occur> = BTreeMap::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        // One whitespace-separated clause, unescaped into `buf`.
+        let mut occur = Occur::Should;
+        let mut buf = String::new();
+        let mut first = true;
+        let mut escaped = false;
+        let mut end = start;
+        while let Some(&(i, c)) = chars.peek() {
+            if !escaped && c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            end = i + c.len_utf8();
+            if escaped {
+                escaped = false;
+                buf.push(c);
+            } else if c == '\\' {
+                escaped = true;
+                // A trailing lone backslash is plain text.
+                if chars.peek().is_none() {
+                    buf.push(c);
+                }
+            } else if first && (c == '+' || c == '-') {
+                occur = if c == '+' {
+                    Occur::Must
+                } else {
+                    Occur::MustNot
+                };
+            } else {
+                let rest = &text[i..];
+                match c {
+                    '"' => return Err(syntax("phrase", i)),
+                    '*' | '?' => return Err(syntax("prefix/wildcard", i)),
+                    '~' => return Err(syntax("fuzzy", i)),
+                    '^' => return Err(syntax("boost", i)),
+                    ':' => return Err(syntax("field", i)),
+                    '(' | ')' => return Err(syntax("group", i)),
+                    '[' | ']' | '{' | '}' => return Err(syntax("range", i)),
+                    '!' if first => return Err(syntax("boolean keyword", i)),
+                    '&' | '|' if rest.starts_with("&&") || rest.starts_with("||") => {
+                        return Err(syntax("boolean keyword", i));
+                    }
+                    _ => buf.push(c),
+                }
+            }
+            first = false;
+        }
+        if matches!(&text[start..end], "AND" | "OR" | "NOT") {
+            return Err(syntax("boolean keyword", start));
+        }
+        for t in tokens(analyzer, &buf) {
+            let e = terms.entry(t).or_insert(occur);
+            *e = (*e).max(occur);
+        }
+    }
+    if terms.len() > MAX_QUERY_TERMS {
+        return Err(QueryError::TooManyTerms);
+    }
+    if !terms.values().any(|o| *o != Occur::MustNot) {
+        return Err(QueryError::NoPositiveTerm);
+    }
+    Ok(FulltextQuery {
+        terms: terms.into_iter().collect(),
+    })
+}

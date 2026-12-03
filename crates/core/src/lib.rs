@@ -3,6 +3,7 @@
 pub mod acl;
 pub mod admission;
 pub mod codec;
+pub mod fulltext;
 pub mod ids;
 pub mod keys;
 pub mod schema;

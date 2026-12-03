@@ -1,0 +1,15 @@
+[
+  ["standard-folding", "A falha no deploy não foi detectada.", ["a", "falha", "no", "deploy", "nao", "foi", "detectada"]],
+  ["standard-folding", "Relatório de São João, 2024", ["relatorio", "de", "sao", "joao", "2024"]],
+  ["standard-no-stop-words", "Relatório de São João", ["relatório", "de", "são", "joão"]],
+  ["standard-folding", "The quick brown fox's tail", ["the", "quick", "brown", "fox's", "tail"]],
+  ["standard-folding", "well-known e-mail", ["well", "known", "e", "mail"]],
+  ["standard-folding", "Version 3.14.2 released", ["version", "3.14.2", "released"]],
+  ["standard-folding", "don't stop", ["don't", "stop"]],
+  ["standard-folding", "🚀 launch 🎉", ["launch"]],
+  ["standard-folding", "日本語", ["日", "本", "語"]],
+  ["standard-folding", "Ærø Ħello Łódź", ["aero", "hello", "lodz"]],
+  ["standard-folding", "Straße ŒUVRE", ["strasse", "oeuvre"]],
+  ["standard-no-stop-words", "Ação", ["ação"]],
+  ["standard-folding", "", []]
+]
