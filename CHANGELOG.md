@@ -12,6 +12,9 @@
   `SHOW INDEXES`) on virtual graphs from the mapping, and extend the
   differential oracle with a per-type table layout. See the
   [guide](docs/virtual-graphs.md).
+- Support `keys(n)` / `keys(r)` and `=` / `<>` / `IS NULL` between nodes or
+  relationships on virtual graphs, with the stored graph's semantics, and add the
+  adapter query shapes to the differential oracle.
 
 ## 0.26.0-beta.1 — experimental candidate
 

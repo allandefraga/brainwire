@@ -1025,6 +1025,16 @@ fn strs(row: &[Out]) -> Vec<String> {
             Out::Value(Value::Int(i)) => i.to_string(),
             Out::Value(Value::Bool(b)) => b.to_string(),
             Out::Value(Value::Null) => "null".into(),
+            Out::Value(Value::List(l)) => format!(
+                "[{}]",
+                l.iter()
+                    .map(|v| match v {
+                        Value::Str(s) => s.clone(),
+                        v => panic!("{v:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
             o => panic!("{o:?}"),
         })
         .collect()
@@ -1289,5 +1299,65 @@ fn anonymous_unions_and_unknown_names_follow_the_stored_graph() {
             "MATCH (p:Person {id: 'c'}) OPTIONAL MATCH (p)-[r:NOPE|ALSO]->(x) RETURN p.name, r"
         ),
         [["Cy", "null"]]
+    );
+}
+
+#[test]
+fn keys_and_identity_comparison_follow_the_stored_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    // Non-null properties sorted by name, the key column included, no entity_id.
+    assert_eq!(
+        table(&g, "MATCH (n:Person) RETURN n.entity_id, keys(n)"),
+        [
+            ["a", "[age,id,name]"],
+            ["b", "[id,name]"],
+            ["c", "[age,id,name]"]
+        ]
+    );
+    assert_eq!(
+        table(&g, "MATCH ()-[r:MEMBER_OF]->() RETURN r.edge_id, keys(r)"),
+        [
+            ["m1", "[edge_id,since]"],
+            ["m2", "[edge_id]"],
+            ["m3", "[edge_id,since]"]
+        ]
+    );
+    // A union takes the keys of the row's own table; an absent variable has none.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (n) WHERE n.entity_id IN ['a','t2'] RETURN n.entity_id, keys(n)"
+        ),
+        [["a", "[age,id,name]"], ["t2", "[name,tid]"]]
+    );
+    assert_eq!(
+        table(&g, "MATCH (p:Person {id:'b'}) OPTIONAL MATCH (p)-[:MEMBER_OF]->(t:Team {tid:'zz'}) RETURN keys(t)"),
+        [["null"]]
+    );
+    // Identity: same kind, union-typed, an absent OPTIONAL side, mixed kinds, a value.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (a:Person {id:'a'})-[]-(m)-[]-(n) WHERE NOT m:Team AND NOT n:Team AND n <> a \
+             RETURN m.entity_id, n.entity_id"
+        ),
+        [["c", "c"]]
+    );
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (a:Person {id:'a'}) OPTIONAL MATCH (a)-[:MEMBER_OF]->(t:Team {tid:'t1'}) \
+             OPTIONAL MATCH (a)-[:MEMBER_OF]->(u:Team {tid:'zz'}) \
+             RETURN t = t, t <> u, t = u, u IS NULL, t IS NOT NULL, a = t, a <> 1, a = null"
+        ),
+        [["true", "null", "null", "true", "true", "false", "true", "null"]]
+    );
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (a:Person {id:'a'})-[r:MEMBER_OF]->(t) RETURN r = r, r <> a, t = a, count(*)"
+        ),
+        [["true", "true", "false", "2"]]
     );
 }

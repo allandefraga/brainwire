@@ -92,3 +92,23 @@ V1 implementation notes. **Previous plan:** [V1](2026-12-02-virtual-graph-v1.md)
 ## Phase 4 — docs
 Guide (supported/refused table, discovery procedures), CHANGELOG `Unreleased`,
 ROADMAP #46 evidence where relevant.
+
+## Phase 5 — identity comparison and keys()
+**Why:** a compatibility retest against a real application adapter (synthetic
+data) left two gaps: comparing two node variables (`neighbor <> e` in a 2-hop
+neighbourhood query) was refused as "node or relationship used as a value", and
+`keys(n)` / `keys(r)`, which the adapter uses to sample property keys, was
+refused.
+- `=` / `<>` between node (or relationship) variables of the same kind compare
+  the label (type) and the canonical entity id text, so they work for static,
+  union-typed and `WITH`-carried variables; `IS NULL` / `IS NOT NULL` work on
+  entity variables. An absent `OPTIONAL MATCH` side gives null, as in the stored
+  graph. A node against a relationship or a scalar is never equal (`<>` is
+  true), also as stored. Ordering comparisons stay refused.
+- `keys(n)` / `keys(r)` return what the stored graph returns: the non-null
+  properties sorted by name, without `entity_id` and `acl_*`; for a union the
+  keys come from the row's own table. Property names are binds.
+- Oracle: the adapter shapes (`keys(n)` sampling with `__schema_marker IS NULL`,
+  `keys(r)`), identity comparisons (static, union, OPTIONAL-null, the 2-hop
+  query with `neighbor <> e`) on both fixtures, all readers. The harness drops
+  the oracle-only `edge_key` from the stored side's key lists.

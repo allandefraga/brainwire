@@ -1946,10 +1946,116 @@ impl<'a> Cx<'a> {
                     _ => semantic(format!("{name}() applied to the wrong kind of variable")),
                 }
             }
+            "keys" => {
+                let Some(Expr::Var(v)) = args.first() else {
+                    return semantic("keys() takes a variable".into());
+                };
+                let var = self.var(v)?;
+                let slices: Vec<(Tbl<'a>, String, Option<Carried>)> = match &var {
+                    Var::Node { v, alias, carried } => {
+                        vec![(Tbl::V(v), alias.clone(), carried.clone())]
+                    }
+                    Var::Rel { e, alias, carried } => {
+                        vec![(Tbl::E(e), alias.clone(), carried.clone())]
+                    }
+                    Var::Union(u) => u
+                        .slices
+                        .iter()
+                        .map(|(t, a, c)| (*t, a.clone(), Some(c.clone())))
+                        .collect(),
+                    Var::Scalar { .. } => return unsup("keys() of a value"),
+                };
+                // The stored graph's keys: the non-null properties, sorted by name, without
+                // `entity_id` or `acl_*`. A union's columns of other tables are NULL, so
+                // concatenating every slice's list leaves only the row's own.
+                let empty = || SqlExpr::Cast(bx(call("list_value", vec![])), "VARCHAR[]".into());
+                let mut list = empty();
+                for (t, alias, carried) in slices {
+                    let mut names: Vec<(String, String)> = props_of(t.props(), t.key())
+                        .into_iter()
+                        .filter(|(n, _)| {
+                            n != "entity_id"
+                                && !n.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("acl_"))
+                        })
+                        .collect();
+                    names.sort();
+                    for (n, c) in names {
+                        let b = SqlExpr::Cast(bx(self.bind(Value::Str(n))), "VARCHAR".into());
+                        let one = SqlExpr::Case {
+                            operand: None,
+                            whens: vec![(
+                                SqlExpr::IsNull(bx(vcol(&alias, carried.as_ref(), &c)), true),
+                                call("list_value", vec![b]),
+                            )],
+                            else_: Some(bx(empty())),
+                        };
+                        list = call("list_concat", vec![list, one]);
+                    }
+                }
+                let first = first_key(&var).expect("a node or relationship has a key");
+                Ok(Tx::sql(null_if_absent(first, list), k(StringList), true))
+            }
             "id" => unsup("id()"),
             "exists" => unsup("EXISTS"),
             _ => unsup(unknown_function(name)),
         }
+    }
+
+    /// The node or relationship variable an expression names, if it is one.
+    fn entity_var(&self, e: &Expr) -> Res<Option<Var<'a>>> {
+        match e {
+            Expr::Var(v) if !self.consts.iter().any(|(n, _)| n == v) => {
+                Ok(Some(self.var(v)?).filter(|v| !matches!(v, Var::Scalar { .. })))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `=` / `<>` with a node or relationship operand, as the stored graph evaluates it: two
+    /// of the same kind are equal when label (type) and entity id are; of different kinds, or
+    /// against a value, never equal; NULL when either side is absent or null.
+    fn entity_cmp(
+        &mut self,
+        op: CmpOp,
+        (a, va): (&Expr, Option<Var<'a>>),
+        (b, vb): (&Expr, Option<Var<'a>>),
+    ) -> Res<Tx> {
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            return unsup("ordering of nodes or relationships");
+        }
+        let ne = op == CmpOp::Ne;
+        let va_is_entity = va.is_some();
+        let first = |v: &Var<'a>| first_key(v).expect("a node or relationship has a key");
+        let rel = |v: &Var<'a>| match v {
+            Var::Rel { .. } => true,
+            Var::Union(u) => u.rel,
+            _ => false,
+        };
+        let e = match (va, vb) {
+            (Some(x), Some(y)) if rel(&x) != rel(&y) => {
+                null_if_absent(first(&x), null_if_absent(first(&y), SqlExpr::Bool(ne)))
+            }
+            (Some(x), Some(y)) => {
+                let ((dx, ex), (dy, ey)) = (self.identity(&x), self.identity(&y));
+                let same = bin(BinOp::And, bin(BinOp::Eq, dx, dy), bin(BinOp::Eq, ex, ey));
+                if ne {
+                    SqlExpr::Not(bx(same))
+                } else {
+                    same
+                }
+            }
+            (Some(x), None) | (None, Some(x)) => {
+                let other = if va_is_entity { b } else { a };
+                let t = self.expr(other)?;
+                if t.ty == Ty::Null {
+                    return Ok(Tx::null());
+                }
+                let tail = self.null_or(vec![t], SqlExpr::Bool(ne));
+                null_if_absent(first(&x), tail)
+            }
+            (None, None) => unreachable!("one operand is a node or relationship"),
+        };
+        Ok(Tx::boolean(e))
     }
 
     /// The Bolt element id: `v:<Label or TYPE>:<entity id>`.
@@ -2132,6 +2238,10 @@ impl<'a> Cx<'a> {
             }
             Expr::List(_) | Expr::Map(_) => unsup("list or map value"),
             Expr::Cmp(a, op, b) => {
+                let (va, vb) = (self.entity_var(a)?, self.entity_var(b)?);
+                if va.is_some() || vb.is_some() {
+                    return self.entity_cmp(*op, (a, va), (b, vb));
+                }
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
                 Ok(self.cmp(*op, a, b))
             }
@@ -2164,6 +2274,11 @@ impl<'a> Cx<'a> {
                 Ok(Tx::boolean(call(f, vec![l, r])))
             }
             Expr::IsNull(a, negated) => {
+                if let Some(var) = self.entity_var(a)? {
+                    let first = first_key(&var).expect("a node or relationship has a key");
+                    let e = SqlExpr::IsNull(bx(first), *negated);
+                    return Ok(Tx::sql(e, Ty::Known(ScalarKind::Boolean), false));
+                }
                 let a = self.expr(a)?;
                 let e = self.sx(a.e);
                 Ok(Tx::sql(

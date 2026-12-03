@@ -1255,3 +1255,32 @@ fn every_branch_reads_visible_vertices_only() {
     // Two orientations, two endpoints each.
     assert_eq!(visible_calls(&t), 4, "{}", t.sql);
 }
+
+#[test]
+fn keys_and_identity_comparison_translate() {
+    let t = ok("MATCH (c:Customer) RETURN keys(c)", &[]);
+    // Property names are binds, sorted; no entity_id.
+    assert_eq!(
+        t.binds,
+        vec![
+            Value::Str("customer_id".into()),
+            Value::Str("name".into()),
+            Value::Str("segment".into())
+        ]
+    );
+    assert!(t.sql.contains("list_concat"));
+    let t = ok(
+        "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) WHERE b <> a AND r IS NOT NULL RETURN b = a, r <> a",
+        &[],
+    );
+    assert!(t.sql.contains("NOT"));
+    // Order comparison and keys of a value stay refused.
+    assert_eq!(
+        refused("MATCH (a:Customer), (b:Customer) WHERE a < b RETURN a"),
+        "ordering of nodes or relationships"
+    );
+    assert_eq!(
+        refused("MATCH (a:Customer) WITH a.name AS n RETURN keys(n)"),
+        "keys() of a value"
+    );
+}

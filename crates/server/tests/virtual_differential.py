@@ -91,7 +91,9 @@ def norm(value, drop_rel_props=()):
     if isinstance(value, int):
         return ("int", value)
     if isinstance(value, list):
-        return ("list", tuple(go(v) for v in value))
+        # keys(r) of an oracle relationship also lists the oracle-only properties; no fixture
+        # holds a string list value with such a name.
+        return ("list", tuple(go(v) for v in value if not (isinstance(v, str) and v in drop_rel_props)))
     if isinstance(value, dict):
         return ("map", tuple(sorted((k, go(v)) for k, v in value.items())))
     return value
@@ -434,6 +436,20 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer) OPTIONAL MATCH (c)-[r:NOPE]->(p:Nope) RETURN count(c) AS c, count(r) AS r", {}),
     # 12 combinations of 9 table references (108), near the budget of 150.
     (False, "MATCH (a {entity_id: '1'})-[]-(b)-[]-(c)-[]-(d)-[]-(e) RETURN a, b, c, d, e", {}),
+    # Phase 5: keys() and node / relationship identity comparison.
+    (False, "MATCH (c:Customer) RETURN c.entity_id AS id, keys(c) AS k", {}),
+    (False, "MATCH (c:Customer) WHERE c.__schema_marker IS NULL RETURN count(keys(c)) AS n", {}),
+    (True, "MATCH (c:Customer) WHERE c.__schema_marker IS NULL RETURN keys(c) AS k ORDER BY c.entity_id LIMIT 1", {}),
+    (False, "MATCH ()-[r:BOUGHT]->() RETURN r.edge_id AS id, keys(r) AS k", {}),
+    (True, "MATCH ()-[r:VISITED]->() RETURN keys(r) AS k ORDER BY r.customer_id, r.region, r.code, r.visit_no LIMIT 5", {}),
+    (False, "MATCH (n) RETURN labels(n)[0] AS l, n.entity_id AS id, keys(n) AS k", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'})-[r]-(x) RETURN type(r) AS t, keys(r) AS kr, keys(x) AS kx", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' OPTIONAL MATCH (c)-[r:VISITED]->(s:Store) RETURN c.entity_id AS id, keys(s) AS ks, keys(r) AS kr", {}),
+    (False, "MATCH (e:Customer {entity_id: '7'})-[]-(mid)-[]-(neighbor) WHERE NOT mid:Store AND NOT neighbor:Store AND neighbor <> e "
+            "RETURN labels(mid)[0] AS via, labels(neighbor)[0] AS l, neighbor.entity_id AS id", {}),
+    (False, "MATCH (a)-[r]-(b) WHERE a = b RETURN count(*) AS c", {}),
+    (False, "MATCH (a)-[r]-(b) WHERE a <> b RETURN count(*) AS c", {}),
+    (False, "MATCH (a:Customer)-[r:BOUGHT]->(p:Product) RETURN a = p AS ap, a <> p AS nap, r = r AS rr, r <> a AS ra, a = null AS an, p <> 1 AS p1 LIMIT 5", {}),
 ]
 
 
@@ -446,7 +462,7 @@ DROPPED = [
     ("UNWIND [1, 2, 3] AS x UNWIND [x, x * 10] AS y RETURN x, y", "UNWIND (out of scope)"),
     ("MATCH (p:Person) WHERE p.entity_id < 'p0010' RETURN p.entity_id, [t IN p.tags WHERE t STARTS WITH 't' | toUpper(t)] AS tags", "list comprehension (out of scope); no list property in this fixture"),
     ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN p {.name, .age, kind: 'person'} AS m", "map projection (out of scope)"),
-    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN size(keys(p)) AS k, 'name' IN keys(p) AS has_name, properties(p).name AS n", "keys() and properties() are outside the V1 function list"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN size(keys(p)) AS k, 'name' IN keys(p) AS has_name, properties(p).name AS n", "properties() is outside the function list (keys() is covered in Phase 5)"),
     ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN head(p.tags) AS h, last(p.tags) AS l, size(p.tags) AS s, p.tags[0] AS first, p.tags[1..] AS rest", "head()/last() outside the function list, index and slice out of scope; no list property in this fixture"),
     ("MATCH (p:Person) WHERE any(t IN p.tags WHERE t = 'gold') RETURN count(p) AS c", "quantifier (out of scope)"),
     ("MATCH (p:Person) WHERE p.entity_id < 'p0050' AND all(t IN p.tags WHERE size(t) > 3) RETURN count(p) AS c", "quantifier (out of scope)"),
@@ -459,8 +475,7 @@ DROPPED = [
     ("MATCH (p:Person {entity_id: 'p0005'})-[:OWNS]->(c) RETURN collect(c) AS cars", "collect of nodes (known V1 limit)"),
     ("MATCH (p:Person {entity_id: 'p0005'}) MATCH (p)-[r:KNOWS]->() RETURN startNode(r) = p AS starts, endNode(r) <> p AS other", "startNode()/endNode() outside the function list; nodes are not values"),
     ("RETURN toInteger(3.9) AS a, toFloat('2.5') AS b, abs(-4) AS c, ceil(1.2) AS d, floor(-1.2) AS e, sqrt(16) AS f, sign(-3) AS g, coalesce(null, null) AS h", "ceil/floor/sqrt/sign outside the function list, RETURN without MATCH; toInteger differences are a known limit"),
-    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "node comparison (`neighbor <> e`) and a UNION whose parts return differently shaped columns (out of scope)"),
-    ("MATCH (a:Person)-[r:KNOWS]->(b) WHERE a.entity_id = 'p0001' RETURN labels(a) AS la, labels(b) AS lb, keys(r) AS k", "keys() is outside the function list"),
+    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "a UNION whose parts return differently shaped columns (out of scope); the `neighbor <> e` comparison itself is covered in Phase 5"),
     ("MATCH path = (p:Person {entity_id: 'p0009'})-[*1..2]->(x) RETURN labels(x)[0] AS label, length(path) AS hops, count(*) AS c", "path variable, variable length, untyped (out of scope)"),
     ("UNWIND range(1, 600, 37) AS i MATCH (p:Person {entity_id: 'p' + substring(toString(10000 + i), 1)}) RETURN p.entity_id AS id ORDER BY id", "UNWIND (out of scope)"),
     ("MATCH (p:Person) WHERE p.age > 30 AND p.score >= 50 RETURN count(p) AS c, percentileDisc(p.age, 0.5) AS median, stdev(p.score) > 0 AS spread", "percentileDisc and stdev are outside the aggregate list"),
@@ -487,7 +502,8 @@ OUT_OF_SCOPE = [
     "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e)-[]-(f) RETURN count(*) AS c",
     # 96 table combinations, over the cap of 64.
     "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e)-[]-(f)-[]-(g)-[]-(h)-[]-(i)-[]-(j)-[]-(k) RETURN count(*) AS c",
-    "MATCH (a)-[r]-(b) WHERE a = b RETURN count(*) AS c",  # node comparison
+    "MATCH (a)-[r]-(b) WHERE a < b RETURN count(*) AS c",  # ordering of nodes
+    "MATCH (c:Customer) WITH c.name AS n RETURN keys(n)",
     "MATCH (n:Customer:Product) RETURN count(n)",
     "UNWIND [1, 2] AS x MATCH (c:Customer {entity_id: toString(x)}) RETURN c.name",
     "MATCH (c:Customer) WHERE exists((c)-[:BOUGHT]->()) RETURN count(c)",
@@ -721,6 +737,31 @@ IN_SCOPE2 = [
     (False, "MATCH (n:Nope) RETURN count(n) AS c", {}),
     (False, "MATCH (p:Person)-[r]->(x:Nope) RETURN count(r) AS c", {}),
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)-[r:NOPE]-(x) RETURN p.entity_id AS p, r, x", {}),
+    # Phase 5: keys() (the adapter's property-key sampling) and node / relationship identity comparison.
+    (False, "MATCH (n:Team) WHERE n.__schema_marker IS NULL RETURN keys(n) AS k LIMIT 1", {}),
+    (False, "MATCH (n:Event) WHERE n.__schema_marker IS NULL RETURN count(keys(n)) AS c", {}),
+    (True, "MATCH (n:Person) WHERE n.__schema_marker IS NULL RETURN keys(n) AS k ORDER BY n.entity_id LIMIT 1", {}),
+    (False, "MATCH (n:Person) RETURN n.entity_id AS id, keys(n) AS k", {}),
+    (False, "MATCH (n:Event) RETURN n.entity_id AS id, keys(n) AS k", {}),
+    (True, "MATCH ()-[r:ABOUT]->() RETURN keys(r) AS k ORDER BY r.edge_id LIMIT 3", {}),
+    (False, "MATCH ()-[r:MEMBER_OF]->() RETURN r.edge_id AS id, keys(r) AS k", {}),
+    (False, "MATCH ()-[r:REPORTS_TO]->() RETURN r.edge_id AS id, keys(r) AS k", {}),
+    (False, "MATCH (n) RETURN n.entity_id AS id, labels(n)[0] AS l, keys(n) AS k", {}),
+    (False, "MATCH (a:Person {entity_id: 'p01'})-[r]-(x) RETURN r.edge_id AS id, keys(r) AS kr, keys(x) AS kx", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:AUTHORED]->(d:Document) RETURN p.entity_id AS id, keys(d) AS kd, keys(r) AS kr", {}),
+    (False, "MATCH (e:Person {entity_id: $id})-[]-(mid)-[]-(neighbor) WHERE NOT mid:Event AND NOT neighbor:Event AND neighbor <> e "
+            "RETURN labels(mid)[0] AS via, labels(neighbor)[0] AS l, neighbor.entity_id AS id", {"id": "p01"}),
+    (False, "MATCH (e:Person {entity_id: $id})-[]-(mid)-[]-(neighbor) WHERE NOT mid:Event AND NOT neighbor:Event AND neighbor <> e "
+            "RETURN labels(mid)[0] AS via, labels(neighbor)[0] AS l, count(*) AS c", {"id": "p05"}),
+    (False, "MATCH (e:Person {entity_id: $id})-[]-(mid)-[]-(neighbor) WHERE neighbor = e RETURN count(*) AS c", {"id": "p01"}),
+    (False, "MATCH (a:Person)-[r:REPORTS_TO]->(b:Person) WHERE a <> b RETURN count(*) AS c", {}),
+    (False, "MATCH (a:Person)-[r:REPORTS_TO]->(b:Person) WHERE a = b RETURN a.entity_id", {}),
+    (False, "MATCH (a:Person)-[:REPORTS_TO]->(b) WITH a, b WHERE a = b RETURN a.entity_id", {}),
+    (False, "MATCH (a)-[r]-(b) WHERE a = b RETURN count(*) AS c", {}),
+    (False, "MATCH (e:Person {entity_id: 'p01'})-[]-(m) WITH e, m MATCH (m)-[]-(n) WHERE n <> e AND n <> m RETURN count(*) AS c", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[:AUTHORED]->(d:Document) OPTIONAL MATCH (p)-[:ATTENDED]->(e:Event) "
+            "RETURN p.entity_id AS id, d = d AS dd, d <> e AS de, d = e AS ee, d IS NULL AS dn, e IS NOT NULL AS en, p = d AS pd, p <> 1 AS p1", {}),
+    (False, "MATCH (a:Person {entity_id: 'p01'})-[r]-(x) RETURN r = r AS rr, r <> a AS ra, x = a AS xa, x <> r AS xr, a = null AS an, count(*) AS c", {}),
 ]
 
 # Constructs outside V1.1. Each stays NotSupported.
