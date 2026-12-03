@@ -1,8 +1,10 @@
 #![cfg(feature = "duckdb")]
 use brainwire_core::value::Value;
 use brainwire_cypher::{ExecutionLimits, ExternalQueryBudget, Out, QueryMemoryPool};
+use brainwire_virtual::duck::SourceTxn;
 use brainwire_virtual::duck::{DuckOptions, DuckSource};
-use brainwire_virtual::export::{keys, ontology, property_types, rows, Table};
+use brainwire_virtual::error::VirtualError;
+use brainwire_virtual::export::{full_rows, keys_sql, ontology, property_types, FullRow, Table};
 use brainwire_virtual::graph::VirtualGraph;
 use brainwire_virtual::mapping::VirtualMapping;
 use std::collections::BTreeMap;
@@ -33,6 +35,62 @@ const MAPPING: &str = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"}
    "source":{"label":"Store","columns":["country","code"]},
    "target":{"label":"Product","columns":["sku"]},
    "properties":{"qty":"qty"}}]}"#;
+
+struct KeyRow {
+    key: String,
+    hash: u64,
+    source: Option<String>,
+    target: Option<String>,
+}
+
+fn text(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Every keyed row of `table` through `keys_sql`, as materialize reads it.
+fn keys(
+    txn: &mut SourceTxn,
+    _mapping: &VirtualMapping,
+    table: Table<'_>,
+) -> Result<Vec<KeyRow>, VirtualError> {
+    let sql = format!(
+        "SELECT key, CAST(hash AS VARCHAR), source, target FROM ({})",
+        keys_sql(txn, table)?
+    );
+    Ok(txn
+        .query(&sql, &[], &mut |_| Ok(()))?
+        .into_iter()
+        .map(|row| KeyRow {
+            key: text(&row[0]).unwrap(),
+            hash: text(&row[1]).unwrap().parse().unwrap(),
+            source: text(&row[2]),
+            target: text(&row[3]),
+        })
+        .collect())
+}
+
+/// The full rows of the given keys through `full_rows`, as materialize reads them.
+fn rows(
+    txn: &mut SourceTxn,
+    _mapping: &VirtualMapping,
+    table: Table<'_>,
+    keys: &[String],
+) -> Result<Vec<FullRow>, VirtualError> {
+    let values: Vec<String> = keys
+        .iter()
+        .map(|k| format!("('{}')", k.replace('\'', "''")))
+        .collect();
+    let only = format!("(VALUES {}) AS v(key)", values.join(", "));
+    let mut out = Vec::new();
+    full_rows(txn, table, Some(&only), &mut |row| {
+        out.push(row);
+        Ok::<_, VirtualError>(())
+    })?;
+    Ok(out)
+}
 
 fn options() -> DuckOptions {
     DuckOptions {

@@ -1,6 +1,6 @@
 //! Export queries for materializing a virtual graph into a stored one: per mapped table, each
 //! row's canonical identity and content hash (as SQL, so a caller can diff it inside DuckDB), and
-//! the full rows of a table or of chosen keys, streamed. Identity and value conversions are the
+//! the full rows of a table or of chosen keys, streamed in one scan. Identity and value conversions are the
 //! translator's own (`entity_id_sql`, `bw_iso`).
 use crate::discovery::{properties, PropertyTypes};
 use crate::duck::{ColumnType, SourceTxn};
@@ -18,14 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Table<'a> {
     Vertex(&'a VertexTable),
     Edge(&'a EdgeTable),
-}
-
-pub struct KeyRow {
-    pub key: String,
-    pub hash: u64,
-    /// Endpoint keys, for edges only.
-    pub source: Option<String>,
-    pub target: Option<String>,
 }
 
 pub struct FullRow {
@@ -250,88 +242,11 @@ pub fn keys_sql(txn: &SourceTxn, table: Table<'_>) -> Result<String, VirtualErro
     Ok(sql_of(keyed_select(txn, table, &r, items)))
 }
 
-/// One row per source row with a key: identity, content hash and endpoints (`keys_sql`).
-pub fn keys(
-    txn: &mut SourceTxn,
-    _mapping: &VirtualMapping,
-    table: Table<'_>,
-) -> Result<Vec<KeyRow>, VirtualError> {
-    // DuckDB's `hash` is UBIGINT; text keeps the full 64 bits through the Value type.
-    let sql = format!(
-        "SELECT key, CAST(hash AS VARCHAR), source, target FROM ({})",
-        keys_sql(txn, table)?
-    );
-    txn.query(&sql, &[], &mut |_| Ok(()))?
-        .into_iter()
-        .map(|row| {
-            let hash = text(&row[1])
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(|| VirtualError::Source("export: hash is not a u64".into()))?;
-            Ok(KeyRow {
-                key: text(&row[0]).unwrap_or_default(),
-                hash,
-                source: text(&row[2]),
-                target: text(&row[3]),
-            })
-        })
-        .collect()
-}
-
 fn strings(v: &Value) -> Vec<String> {
     match v {
         Value::List(l) => l.iter().filter_map(text).collect(),
         _ => vec![],
     }
-}
-
-const KEYS_TABLE: &str = "bw_export_keys";
-
-/// Fills the TEMP key table; values are binds, a few hundred per statement.
-fn load_keys(txn: &mut SourceTxn, keys: &[String]) -> Result<(), VirtualError> {
-    let none = |_: usize| Ok(());
-    txn.query(
-        &format!("CREATE OR REPLACE TEMP TABLE {KEYS_TABLE}(key VARCHAR)"),
-        &[],
-        &mut { none },
-    )?;
-    for chunk in keys.chunks(500) {
-        let values = (1..=chunk.len())
-            .map(|i| format!("(${i})"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let binds: Vec<Value> = chunk.iter().cloned().map(Value::Str).collect();
-        txn.query(
-            &format!("INSERT INTO {KEYS_TABLE} VALUES {values}"),
-            &binds,
-            &mut { none },
-        )?;
-    }
-    Ok(())
-}
-
-/// Full rows for the given canonical keys only.
-pub fn rows(
-    txn: &mut SourceTxn,
-    _mapping: &VirtualMapping,
-    table: Table<'_>,
-    keys: &[String],
-) -> Result<Vec<FullRow>, VirtualError> {
-    if keys.is_empty() {
-        return Ok(vec![]);
-    }
-    // The requested keys in a TEMP table of the pinned source transaction.
-    load_keys(txn, keys)?;
-    let mut out = Vec::new();
-    let result = full_rows(txn, table, Some(KEYS_TABLE), &mut |row| {
-        out.push(row);
-        Ok::<_, VirtualError>(())
-    });
-    let _ = txn.query(
-        &format!("DROP TABLE IF EXISTS {KEYS_TABLE}"),
-        &[],
-        &mut |_| Ok(()),
-    );
-    result.map(|()| out)
 }
 
 /// Streams the full rows of `table` to `f`, one source scan. `only`, when given, is a relation

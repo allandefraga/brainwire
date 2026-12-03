@@ -391,71 +391,103 @@ fn text_at(row: &[Value], i: usize) -> String {
     }
 }
 
+/// A graph walk's error: the store's, or the state file's.
+struct WalkError(String);
+
+impl From<store::GraphError> for WalkError {
+    fn from(e: store::GraphError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+impl From<brainwire_store::db::StoreError> for WalkError {
+    fn from(e: brainwire_store::db::StoreError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+impl From<String> for WalkError {
+    fn from(e: String) -> Self {
+        Self(e)
+    }
+}
+
+impl From<duckdb::Error> for WalkError {
+    fn from(e: duckdb::Error) -> Self {
+        Self(duck(e))
+    }
+}
+
 /// The state the graph itself holds, for a reconciling run: the key of every node of each mapped
 /// label and of every relationship of each mapped type with its endpoints, without hashes, so
-/// every current row counts as changed and every other key as gone.
+/// every current row counts as changed and every other key as gone. Keys are appended as the
+/// graph is walked to a DuckDB file in the private `work` directory, under the source's memory
+/// and thread limits (spilling inside `work`), so the graph never sits in memory.
 fn graph_state(
     db: &Database,
     catalog: &Catalog,
     mapping: &VirtualMapping,
-    dir: &Path,
+    (dir, work): (&Path, &Path),
+    limits: &brainwire_virtual::duck::DuckOptions,
 ) -> Result<(), String> {
-    type Row = (String, Option<String>, Option<String>);
-    let conn = duckdb::Connection::open_in_memory().map_err(duck)?;
-    let write = |table: &str, rows: Vec<Row>| -> Result<(), String> {
+    let conn = duckdb::Connection::open(work.join("graph.duckdb")).map_err(duck)?;
+    conn.execute_batch(&format!(
+        "SET memory_limit='{}MiB'; SET threads={}; SET temp_directory={};",
+        limits.memory_limit_mib.max(1),
+        limits.threads.max(1),
+        lit(&work.join("tmp"))
+    ))
+    .map_err(duck)?;
+    type Fill<'a> = &'a mut dyn FnMut(&mut duckdb::Appender) -> Result<(), WalkError>;
+    let write = |table: &str, fill: Fill| -> Result<(), String> {
         conn.execute_batch(
             "CREATE OR REPLACE TABLE s(key VARCHAR, hash UBIGINT, source VARCHAR, target VARCHAR)",
         )
         .map_err(duck)?;
         {
             let mut app = conn.appender("s").map_err(duck)?;
-            for (key, source, target) in rows {
-                app.append_row(duckdb::params![key, None::<u64>, source, target])
-                    .map_err(duck)?;
-            }
+            fill(&mut app).map_err(|e| e.0)?;
             app.flush().map_err(duck)?;
         }
         let to = dir.join(file_of(table));
-        conn.execute_batch(&format!("COPY s TO {} (FORMAT parquet)", lit(&to)))
-            .map_err(duck)
+        conn.execute_batch(&format!(
+            "COPY s TO {} (FORMAT parquet); DROP TABLE s; CHECKPOINT;",
+            lit(&to)
+        ))
+        .map_err(duck)
     };
+    let none = None::<String>;
     let txn = db.begin();
     for v in &mapping.nodes {
         let ty = catalog.node_type(&v.label).expect("checked").id;
-        let mut ids = Vec::new();
-        store::visit_nodes_of_type::<store::GraphError>(&txn, ty, |id| {
-            ids.push(id);
-            Ok(())
-        })
-        .map_err(graph_err)?;
-        let rows = ids
-            .into_iter()
-            .map(|id| Ok((entity_id(&txn, id)?, None, None)))
-            .collect::<Result<_, String>>()?;
-        write(&node_table(&v.label), rows)?;
+        write(&node_table(&v.label), &mut |app| {
+            store::visit_nodes_of_type::<WalkError>(&txn, ty, |id| {
+                let key = entity_id(&txn, id)?;
+                app.append_row(duckdb::params![key, None::<u64>, none, none])?;
+                Ok(())
+            })
+        })?;
     }
     for e in &mapping.edges {
         let et = catalog.edge_type(&e.rel_type).expect("checked").id;
         let st = catalog.node_type(&e.source.label).expect("checked").id;
-        let mut edges = Vec::new();
-        store::visit_nodes_of_type::<store::GraphError>(&txn, st, |src| {
-            store::visit_edges_of_type(&txn, Cf::Out, src, et, |r| {
-                edges.push((src, r.other, r.id));
-                Ok(())
+        write(&edge_table(&e.rel_type), &mut |app| {
+            store::visit_nodes_of_type::<WalkError>(&txn, st, |src| {
+                let mut source = None;
+                store::visit_edges_of_type::<WalkError>(&txn, Cf::Out, src, et, |r| {
+                    let Some(key) = edge_key_of(&txn, catalog, &e.rel_type, (src, r.other, r.id))?
+                    else {
+                        return Ok(());
+                    };
+                    if source.is_none() {
+                        source = Some(entity_id(&txn, src)?);
+                    }
+                    let target = entity_id(&txn, r.other)?;
+                    app.append_row(duckdb::params![key, None::<u64>, source, target])?;
+                    Ok(())
+                })
             })
-        })
-        .map_err(graph_err)?;
-        let mut rows = Vec::new();
-        for (src, dst, id) in edges {
-            if let Some(key) = edge_key_of(&txn, catalog, &e.rel_type, (src, dst, id))? {
-                rows.push((
-                    key,
-                    Some(entity_id(&txn, src)?),
-                    Some(entity_id(&txn, dst)?),
-                ));
-            }
-        }
-        write(&edge_table(&e.rel_type), rows)?;
+        })?;
     }
     Ok(())
 }
@@ -471,6 +503,15 @@ pub fn materialize(
         return Err("batch size must be between 1 and 100000".into());
     }
     let data_dir = &config.server.data_dir;
+    let state = state_path(data_dir, virtual_name, target);
+    // `read_parquet` expands these as a glob pattern, and DuckDB has no way to escape them.
+    if state.to_string_lossy().contains(['*', '?', '[']) {
+        return Err(format!(
+            "materialize keeps its state in {}, whose path has *, ? or [ (a glob pattern \
+             to DuckDB); use a data directory without them",
+            state.display()
+        ));
+    }
     if brainwire_virtual::catalog::exists(data_dir, target) {
         return Err(format!("{target:?} is a virtual graph, not a stored graph"));
     }
@@ -494,10 +535,17 @@ pub fn materialize(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("graph {target:?} has no ontology"))?;
     check_catalog(&catalog, &mapping, target)?;
-    let state = state_path(data_dir, virtual_name, target);
     create_private_dir(state.parent().expect("has a parent"))?;
     let marker = marker_path(&state);
-    let reconcile = options.full || marker.exists() || !state.is_dir();
+    // A state missing any mapped table cannot say what that table's last run wrote.
+    let complete = state.is_dir()
+        && mapping
+            .nodes
+            .iter()
+            .map(|n| node_table(&n.label))
+            .chain(mapping.edges.iter().map(|e| edge_table(&e.rel_type)))
+            .all(|t| state.join(file_of(&t)).is_file());
+    let reconcile = options.full || marker.exists() || !complete;
     if !options.full
         && !marker.exists()
         && !state.is_dir()
@@ -515,9 +563,16 @@ pub fn materialize(
         create_private_dir(dir)?;
     }
     let previous = if reconcile {
-        let dir = scratch.join("graph");
+        let (dir, work) = (scratch.join("graph"), scratch.join("work"));
         create_private_dir(&dir)?;
-        graph_state(&db, &catalog, &mapping, &dir)?;
+        create_private_dir(&work)?;
+        graph_state(
+            &db,
+            &catalog,
+            &mapping,
+            (&dir, &work),
+            &crate::databases::duck_options(config),
+        )?;
         dir
     } else {
         state.clone()
@@ -584,15 +639,8 @@ impl Run<'_> {
     /// old_source, old_target, key, source, target` (a side is NULL where the key is absent).
     /// Returns how many current keys changed, and the file.
     fn diff(&mut self, table: &str) -> Result<(u64, String), String> {
-        let previous = self.previous.join(file_of(table));
-        // A table the last run did not have: nothing before.
-        let previous = if previous.exists() {
-            scan(&previous)
-        } else {
-            "(SELECT NULL::VARCHAR AS key, NULL::UBIGINT AS hash, NULL::VARCHAR AS source, \
-             NULL::VARCHAR AS target WHERE false)"
-                .into()
-        };
+        // Every mapped table has one: a run reconciles when the state misses any.
+        let previous = scan(&self.previous.join(file_of(table)));
         let query = format!(
             "SELECT p.key AS old_key, p.source AS old_source, p.target AS old_target, \
              c.key AS key, c.source AS source, c.target AS target \
@@ -1213,5 +1261,54 @@ mod tests {
         let (r, read) = go();
         assert_eq!(counts(&r, "Customer"), (1, 0, 50_002, 0));
         assert_eq!(read, 1);
+    }
+
+    #[test]
+    fn a_data_directory_with_glob_characters_is_refused() {
+        let fx = fixture();
+        for name in ["da[ta", "da*ta", "da?ta"] {
+            let mut config = fx.config.clone();
+            config.server.data_dir = fx._dir.path().join(name);
+            let err = materialize(
+                &config,
+                "shop",
+                "mat",
+                &MaterializeOptions {
+                    full: false,
+                    batch_size: 2000,
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("glob"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_state_missing_a_table_file_reconciles_the_run() {
+        let fx = fixture();
+        run(&fx);
+        let state = state_path(&fx.config.server.data_dir, "shop", "mat");
+        std::fs::remove_file(state.join(file_of("node:Product"))).unwrap();
+        exec(&fx.source, "DELETE FROM products WHERE sku = 'p2'");
+        let r = run(&fx);
+        // Every row rewritten, and the deleted product found from the graph.
+        assert_eq!(counts(&r, "Customer"), (3, 0, 0, 0));
+        assert_eq!(counts(&r, "Product"), (1, 1, 0, 0));
+        assert!(!graph(&fx, "mat")
+            .nodes
+            .contains_key(&("Product".into(), "p2".into())));
+        let r = run(&fx);
+        assert_eq!(counts(&r, "Product"), (0, 0, 1, 0));
+    }
+
+    #[test]
+    fn a_full_run_over_a_loaded_graph_converges() {
+        let fx = fixture();
+        run(&fx);
+        let before = graph(&fx, "mat");
+        let r = run_into(&fx, "mat", true, 1).unwrap();
+        assert_eq!(counts(&r, "Customer"), (3, 0, 0, 0));
+        assert_eq!(counts(&r, "BOUGHT"), (3, 0, 0, 1));
+        assert_eq!(graph(&fx, "mat"), before);
     }
 }

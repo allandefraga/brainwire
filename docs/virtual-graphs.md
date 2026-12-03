@@ -400,12 +400,17 @@ load):
 | First load, 8M rows | 307 s, failed at 1 GiB (needed 12 GiB) | 102.7 s | 2.8 GB |
 | No change | 17.9 s | 4.2 s | 1.3 GB |
 | 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB |
+| `--full` over the loaded graph, 8M rows | not measured | 161.7 s | 5.9 GB |
 
 For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and
 5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets
 (DuckDB up to its limit, RocksDB's cache): with a 1 GiB RocksDB cache the first
 load peaks at 2.1 GB. Counts of the copy equal the virtual graph's after the
-change cycle.
+change cycle. `--full` (and recovery after a stopped run) rewrites every row of
+a graph that already holds them, reading the stored rows back, which is where
+its time and memory go (the RocksDB cache fills: with a 1 GiB cache the same
+run peaks at 2.4 GB in 154 s); its previous state is read from the graph into a DuckDB
+file in the private scratch directory, under the same DuckDB limits.
 
 **Guarantees.**
 
@@ -423,8 +428,8 @@ change cycle.
 - Materialize owns the mapped labels and relationship types of the target:
   anything else a run finds there is overwritten or deleted by `--full`.
 - Every run hashes every row of the source inside DuckDB, so its time grows
-  with the source, not with the change (about 0.5 s per million rows). There is
-  no change feed yet.
+  with the source, not with the change (4.2 s for 8M unchanged rows above).
+  There is no change feed yet.
 
 ## 12. Limits
 
