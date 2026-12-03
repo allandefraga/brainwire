@@ -28,15 +28,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 from neo4j import GraphDatabase, Query
 from neo4j.exceptions import Neo4jError
 from neo4j.graph import Node, Path as GraphPath, Relationship
 
-VIRTUAL, STORED = "vshop", "stored"
-# Ungoverned: no ACL columns and no ACL stamps; a restricted reader sees nothing of either.
-VIRTUAL_OPEN, STORED_OPEN = "vshop_open", "stored_open"
-PAIRS = {"governed": (VIRTUAL, STORED), "ungoverned": (VIRTUAL_OPEN, STORED_OPEN)}
 NOT_SUPPORTED = "Neo.ClientError.Statement.NotSupported"
 HIDDEN = {"principals": ["user:nobody"]}
 READERS = {"unrestricted": None, "restricted": {"principals": ["user:a"]}, "nothing": HIDDEN}
@@ -157,10 +154,10 @@ def dataset(seed=11):
     return {"customers": customers, "products": products, "stores": stores, "order_lines": lines, "visits": visits}
 
 
-def write_source(path, data):
+def write_source(path, data, ddl=None):
     import duckdb  # imported here so the unit tests need no DuckDB
     con = duckdb.connect(str(path))
-    con.execute(DDL)
+    con.execute(ddl or DDL)
     for table, rows in data.items():
         if rows:
             cols = list(rows[0])
@@ -168,47 +165,56 @@ def write_source(path, data):
     con.close()
 
 
-def mapping_json(path, governed=True):
+def acl_columns(spec):
+    return spec.get("acl_columns", ("acl_allow", "acl_deny"))
+
+
+def mapping_json(path, governed=True, fx=None):
     """The governed mapping reads the ACL columns; the ungoverned one declares none."""
+    fx = fx or SHOP
     nodes = [{"label": n["label"], "table": n["table"], "key": n["key"], "properties": n["properties"],
-              **({"acl": {"allow": "acl_allow", "deny": "acl_deny"}} if n["acl"] and governed else {})}
-             for n in NODES]
+              **({"acl": dict(zip(("allow", "deny"), acl_columns(n)))} if n["acl"] and governed else {})}
+             for n in fx.nodes]
     return {"version": "1", "source": {"kind": "duckdb", "path": str(path)}, "governed": governed,
-            "nodes": nodes, "edges": EDGES}
+            "nodes": nodes, "edges": fx.edges}
 
 
 def exposed(spec):
     """Declared properties plus key columns under their own name (design: key columns are ordinary properties)."""
     props = dict(spec["properties"])
     for k in spec["key"]:
-        props.setdefault(k, k)
+        if k != "entity_id":  # the stored graph's own identity property
+            props.setdefault(k, k)
     return props
 
 
-def oracle_ontology():
+def oracle_ontology(fx=None):
+    fx = fx or SHOP
     return {"version": "1",
-            "nodes": [{"label": n["label"], "properties": list(exposed(n))} for n in NODES],
+            "nodes": [{"label": n["label"], "properties": list(exposed(n))} for n in fx.nodes],
             "edges": [{"type": e["type"], "from": {"label": e["source"]["label"]}, "to": {"label": e["target"]["label"]},
                        "properties": ["edge_key"] + list(exposed(e)), "merge_key_fields": ["edge_key"]}
-                      for e in EDGES]}
+                      for e in fx.edges]}
 
 
-def oracle_statements(data, governed=True):
+def oracle_statements(data, governed=True, fx=None):
     """(cypher, rows) statements loading the oracle graph; on a governed oracle the last stamps ACLs
     (Ruling R10: NULL allow => none)."""
+    fx = fx or SHOP
     statements, ids, acls = [], {}, []
-    for n in NODES:
+    for n in fx.nodes:
         rows, known = [], set()
         for r in data[n["table"]]:
             eid = entity_id([r[k] for k in n["key"]])
             known.add(eid)
             rows.append({"entity_id": eid, **{p: r[c] for p, c in exposed(n).items()}})
-            if n["acl"] and r["acl_allow"] is not None:
-                acls.append({"label": n["label"], "entityId": eid, "allow": r["acl_allow"], "deny": r["acl_deny"] or []})
+            allow, deny = acl_columns(n)
+            if n["acl"] and r[allow] is not None:
+                acls.append({"label": n["label"], "entityId": eid, "allow": r[allow], "deny": r[deny] or []})
         ids[n["label"]] = known
         sets = ", ".join(f"n.{p} = r.{p}" for p in exposed(n))
         statements.append((f"UNWIND $rows AS r MERGE (n:{n['label']} {{entity_id: r.entity_id}}) SET {sets}", rows))
-    for e in EDGES:
+    for e in fx.edges:
         rows = []
         for r in data[e["table"]]:
             src = [r[c] for c in e["source"]["columns"]]
@@ -229,10 +235,10 @@ def oracle_statements(data, governed=True):
     return statements
 
 
-def load_oracle(session, data, governed=True):
+def load_oracle(session, data, governed=True, fx=None):
     """Load the oracle; returns (ACL entries sent, `updated` reported by db.setNodeAcls)."""
     sent = updated = 0
-    for query, rows in oracle_statements(data, governed):
+    for query, rows in oracle_statements(data, governed, fx):
         for start in range(0, len(rows), 200):
             result = session.run(query, rows=rows[start:start + 200])
             if "setNodeAcls" in query:
@@ -417,6 +423,203 @@ OUT_OF_SCOPE = [
 ]
 
 
+# ---------------------------------------------------------------- fixture 2: one table per type
+
+# The "per-type table" layout of an application adapter: one table `n_<Label>` per label, one
+# `e_<TYPE>__<From>__<To>` per relationship, string `entity_id` / `edge_id`, `from_id` / `to_id`
+# and neutral ACL list columns. Relationship types are unique, as the mapping requires.
+ACL2 = ("visible_to", "hidden_from")
+NODES2 = [
+    {"label": "Person", "table": "n_Person", "key": ["entity_id"], "acl": True, "acl_columns": ACL2,
+     "properties": {"name": "name", "role": "role", "age": "age"}},
+    {"label": "Team", "table": "n_Team", "key": ["entity_id"], "acl": True, "acl_columns": ACL2,
+     "properties": {"name": "name"}},
+    {"label": "Event", "table": "n_Event", "key": ["entity_id"], "acl": True, "acl_columns": ACL2,
+     "properties": {"title": "title", "kind": "kind"}},
+    {"label": "Document", "table": "n_Document", "key": ["entity_id"], "acl": True, "acl_columns": ACL2,
+     "properties": {"title": "title", "kind": "kind"}},
+]
+
+
+def edge2(rel_type, source, target, **extra):
+    return {"type": rel_type, "table": f"e_{rel_type}__{source}__{target}", "key": ["edge_id"],
+            "properties": {"event_type": "event_type", **extra},
+            "source": {"label": source, "columns": ["from_id"]}, "target": {"label": target, "columns": ["to_id"]}}
+
+
+EDGES2 = [edge2("MEMBER_OF", "Person", "Team", since="since"), edge2("REPORTS_TO", "Person", "Person"),
+          edge2("AUTHORED", "Person", "Document"), edge2("ATTENDED", "Person", "Event"),
+          edge2("ABOUT", "Document", "Team")]
+
+
+def _node_ddl(table, columns):
+    return f"CREATE TABLE {table}(entity_id VARCHAR, {columns}, visible_to VARCHAR[], hidden_from VARCHAR[]);"
+
+
+def _edge_ddl(e):
+    extra = ", since INTEGER" if "since" in e["properties"] else ""
+    return f"CREATE TABLE {e['table']}(edge_id VARCHAR, from_id VARCHAR, to_id VARCHAR, event_type VARCHAR{extra});"
+
+
+DDL2 = "\n".join([_node_ddl("n_Person", "name VARCHAR, role VARCHAR, age INTEGER"), _node_ddl("n_Team", "name VARCHAR"),
+                  _node_ddl("n_Event", "title VARCHAR, kind VARCHAR"), _node_ddl("n_Document", "title VARCHAR, kind VARCHAR")]
+                 + [_edge_ddl(e) for e in EDGES2])
+
+
+def pertype_dataset(seed=23):
+    rng = random.Random(seed)
+
+    def acl(i):
+        kind = rng.choice(["a", "b", "ab", None, "a-deny"]) if i % 7 else None
+        allow = {"a": ["user:a"], "b": ["user:b"], "ab": ["user:a", "user:b"], "a-deny": ["user:a"], None: None}[kind]
+        deny = ["user:a"] if kind == "a-deny" else None
+        return {"visible_to": allow, "hidden_from": deny}
+
+    names, roles = ["Ana", "José", "Zoë", "李雷", "Bo", "Ünal"], ["lead", "dev", "ops", None]
+    persons = [{"entity_id": f"p{i:02d}", "name": names[i % len(names)], "role": roles[i % len(roles)],
+                "age": None if i % 9 == 0 else 20 + (i * 7) % 40, **acl(i)} for i in range(1, 31)]
+    teams = [{"entity_id": f"t{i}", "name": f"Team {i}", **acl(i)} for i in range(1, 7)]
+    events = [{"entity_id": f"e{i:02d}", "title": f"Event {i}", "kind": ["talk", "party", None][i % 3], **acl(i)}
+              for i in range(1, 11)]
+    documents = [{"entity_id": f"d{i:02d}\"é" if i == 4 else f"d{i:02d}", "title": f"Doc {i}",
+                  "kind": ["note", "spec"][i % 2], **acl(i)} for i in range(1, 13)]
+    kinds = ["created", "updated", "joined", None]
+
+    def edges(prefix, sources, targets, count, with_since=False):
+        rows = []
+        for i in range(count):
+            row = {"edge_id": f"{prefix}{i}", "from_id": rng.choice(sources)["entity_id"],
+                   "to_id": rng.choice(targets)["entity_id"], "event_type": rng.choice(kinds)}
+            if with_since:
+                row["since"] = rng.randint(2015, 2024)
+            rows.append(row)
+        return rows
+
+    member = edges("m", persons, teams, 40, with_since=True)
+    reports = edges("r", persons, persons, 24)
+    reports += [{"edge_id": "r-self", "from_id": "p05", "to_id": "p05", "event_type": "updated"},  # a self-loop
+                {"edge_id": "r-ab", "from_id": "p01", "to_id": "p02", "event_type": "created"},
+                {"edge_id": "r-ba", "from_id": "p02", "to_id": "p01", "event_type": "created"},  # mutual pair
+                {"edge_id": "r-dup1", "from_id": "p03", "to_id": "p04", "event_type": None},
+                {"edge_id": "r-dup2", "from_id": "p03", "to_id": "p04", "event_type": "joined"}]  # parallel edges
+    authored = edges("a", persons, documents, 20)
+    attended = edges("v", persons, events, 40)
+    about = edges("b", documents, teams, 12)
+    # Dangling and NULL endpoints never reach the oracle.
+    authored += [{"edge_id": "a-ghost", "from_id": "p99", "to_id": "d01", "event_type": "created"},
+                 {"edge_id": "a-null", "from_id": None, "to_id": "d01", "event_type": "created"}]
+    member[0]["since"] = None
+    return {"n_Person": persons, "n_Team": teams, "n_Event": events, "n_Document": documents,
+            "e_MEMBER_OF__Person__Team": member, "e_REPORTS_TO__Person__Person": reports,
+            "e_AUTHORED__Person__Document": authored, "e_ATTENDED__Person__Event": attended,
+            "e_ABOUT__Document__Team": about}
+
+
+CANARY2 = "MATCH (n:Person) RETURN count(n) AS n"
+T = ["created", "joined"]
+IN_SCOPE2 = [
+    # Per-label node reads and keyset paging.
+    (False, "MATCH (n:Person) RETURN count(n) AS n", {}),
+    (False, "MATCH (n:Team) RETURN count(n) AS n", {}),
+    (False, "MATCH (n:Event) RETURN n.entity_id, n.title, n.kind", {}),
+    (False, "MATCH (n:Document) RETURN n.entity_id, n.title, n.kind", {}),
+    (True, "MATCH (n:Person) RETURN n.entity_id AS id, n.name AS name, n.role AS role ORDER BY id LIMIT 20", {}),
+    (True, "MATCH (n:Person) WHERE n.entity_id > $after RETURN n.entity_id AS id ORDER BY id LIMIT 10", {"after": "p10"}),
+    (True, "MATCH (n:Document) WHERE n.entity_id > $after RETURN n.entity_id AS id, labels(n)[0] AS label ORDER BY id LIMIT 5",
+     {"after": "d02"}),
+    (False, "MATCH (n:Person) WHERE n.entity_id IN $ids RETURN n", {"ids": ["p01", "p02", "p30", "nope"]}),
+    # Typed edge existence and reads.
+    (False, "MATCH (:Person {entity_id: $id})-[:MEMBER_OF]->(:Team) RETURN count(*) AS c", {"id": "p01"}),
+    (False, "MATCH (p:Person)-[r:AUTHORED]->(d:Document) RETURN p.entity_id, d.entity_id, r.event_type", {}),
+    (False, "MATCH (a:Person)-[r:REPORTS_TO]->(b:Person) RETURN a.entity_id, b.entity_id, r", {}),
+    (False, "MATCH (:Person)-[r:MEMBER_OF]->(t:Team) RETURN t.name AS team, count(r) AS n, sum(r.since) AS s", {}),
+    # labels(n) forms on a labelled node.
+    (False, "MATCH (n:Person) WHERE n.entity_id < 'p05' RETURN n.entity_id, labels(n) AS l, labels(n)[0] AS first, "
+            "labels(n)[-1] AS last, labels(n)[1] AS out, labels(n)[-2] AS neg, size(labels(n)) AS sz", {}),
+    (False, "MATCH (n:Person) WHERE 'Person' IN labels(n) AND NOT 'Event' IN labels(n) RETURN count(n) AS c", {}),
+    (False, "MATCH (n:Person) WHERE 'Event' IN labels(n) RETURN count(n) AS c", {}),
+    (False, "MATCH (n:Team) WHERE any(lbl IN labels(n) WHERE lbl IN $types) RETURN count(n) AS c", {"types": ["Team", "Event"]}),
+    (False, "MATCH (n:Team) WHERE any(lbl IN labels(n) WHERE lbl IN $types) RETURN count(n) AS c", {"types": ["Event"]}),
+    (False, "MATCH (n:Team) RETURN all(l IN labels(n) WHERE l = 'Team') AS a, none(l IN labels(n) WHERE l = 'Team') AS b, "
+            "single(l IN labels(n) WHERE l STARTS WITH 'T') AS s LIMIT 3", {}),
+    (False, "MATCH (n:Person) WHERE n.entity_id < 'p04' RETURN n.entity_id, "
+            "CASE WHEN 'Person' IN labels(n) THEN 'yes' ELSE 'no' END AS is_person", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)-[r:AUTHORED]->(d:Document) "
+            "RETURN p.entity_id, labels(d) AS l, labels(d)[0] AS f, size(labels(d)) AS s, 'Document' IN labels(d) AS i, "
+            "any(x IN labels(d) WHERE x = 'Document') AS q", {}),
+    (False, "MATCH (n:Person) WITH n WHERE n.entity_id < 'p04' RETURN labels(n)[0] AS l, count(*) AS c", {}),
+    # Label inference from typed relationships.
+    (False, "MATCH (a)-[r:MEMBER_OF]->(b) RETURN labels(a)[0] AS la, labels(b)[0] AS lb, count(*) AS c", {}),
+    (False, "MATCH (a)-[:AUTHORED]->(b)-[:ABOUT]->(c) RETURN labels(a)[0] AS a, labels(b)[0] AS b, labels(c)[0] AS c, count(*) AS n", {}),
+    (False, "MATCH (a)-[r:ATTENDED]->(e) WHERE a.entity_id = $id RETURN e.entity_id, e.title, labels(e) AS l", {"id": "p01"}),
+    (False, "MATCH (a)-[:MEMBER_OF]->(b)<-[:ABOUT]-(c) RETURN a.entity_id, c.entity_id", {}),
+    # Undirected typed relationships: orientation pruned by the known labels.
+    (False, "MATCH (e:Person {entity_id: $id})-[r:MEMBER_OF]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c",
+     {"id": "p01"}),
+    (False, "MATCH (t:Team {entity_id: $id})-[r:MEMBER_OF]-(n) RETURN type(r) AS t, labels(n)[0] AS l, n.entity_id AS id",
+     {"id": "t1"}),
+    (False, "MATCH (a:Team)-[r:MEMBER_OF]-(b) RETURN count(r) AS c", {}),
+    (False, "MATCH (a:Person)-[r:MEMBER_OF]-(b:Team) RETURN a.entity_id, b.entity_id, r.since", {}),
+    (False, "MATCH (a:Team)-[r:MEMBER_OF]-(b:Team) RETURN count(r) AS c", {}),
+    (False, "MATCH (a:Person)-[r:MEMBER_OF]-(b:Person) RETURN count(r) AS c", {}),
+    (False, "MATCH (a)-[r:MEMBER_OF]-(b:Team) RETURN a.entity_id, labels(a)[0] AS l, r.edge_id", {}),
+    # Timeline: no Event neighbours, a relationship property filter.
+    (True, "MATCH (p:Person {entity_id: $id})-[r:AUTHORED]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN $types "
+           "RETURN type(r) AS t, labels(x)[0] AS l, x.entity_id AS id, r.event_type AS et ORDER BY id, et", {"id": "p01", "types": T}),
+    (True, "MATCH (p:Person)-[r:ATTENDED]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN $types "
+           "RETURN p.entity_id AS id, x.entity_id AS x ORDER BY id, x", {"types": T}),
+    (True, "MATCH (p:Person)-[r:ATTENDED]-(x) WHERE 'Event' IN labels(x) AND r.event_type IN $types "
+           "RETURN p.entity_id AS id, x.entity_id AS x ORDER BY id, x LIMIT 10", {"types": T}),
+    # Two-hop schema query with undirected hops.
+    (False, "MATCH (e:Person {entity_id: $id})-[:MEMBER_OF]-(m)-[r2:MEMBER_OF]-(n) WHERE n.entity_id <> e.entity_id "
+            "RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c", {"id": "p01"}),
+    (False, "MATCH (e:Person {entity_id: $id})-[:AUTHORED]-(m)-[r2:ABOUT]-(n) RETURN labels(m)[0] AS via, labels(n)[0] AS l, "
+            "n.entity_id AS id", {"id": "p01"}),
+    # Self-typed edges: both orientations, a self-loop once, parallel and mutual edges.
+    (False, "MATCH (a:Person {entity_id: 'p05'})-[r:REPORTS_TO]-(b) RETURN b.entity_id, r.edge_id", {}),
+    (False, "MATCH (a:Person {entity_id: 'p01'})-[r:REPORTS_TO]-(b) RETURN b.entity_id, r.edge_id", {}),
+    (False, "MATCH (a:Person {entity_id: 'p03'})-[r:REPORTS_TO]-(b:Person {entity_id: 'p04'}) RETURN r.edge_id, r.event_type", {}),
+    (False, "MATCH (a:Person)-[r:REPORTS_TO]-(b:Person) RETURN count(r) AS c", {}),
+    (False, "MATCH (a)-[r:REPORTS_TO]-(b) RETURN count(r) AS c", {}),
+    (False, "MATCH (a:Person)-[r:REPORTS_TO]-(b)-[s:REPORTS_TO]-(c) WHERE a.entity_id = 'p01' "
+            "RETURN b.entity_id, c.entity_id, r.edge_id, s.edge_id", {}),
+    (False, "MATCH (a:Person)-[r:REPORTS_TO]-(b) RETURN r", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:REPORTS_TO]-(q) RETURN p.entity_id, q.entity_id, r.edge_id", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:MEMBER_OF]-(t) RETURN p.entity_id, t.entity_id, labels(t)[0] AS l", {}),
+]
+
+# Constructs a later phase enables. Each stays NotSupported until then.
+OUT_OF_SCOPE2 = [
+    "MATCH (n) RETURN count(n) AS n",  # phase 3: unlabeled node
+    "MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN ['Person', 'Team']) RETURN count(n) AS c",  # phase 3
+    "MATCH (n) WHERE NOT 'Event' IN labels(n) RETURN count(n) AS c",  # phase 3
+    "MATCH (a)-[r:MEMBER_OF]-(b) RETURN count(r) AS c",  # phase 3: both orientations, different endpoint labels
+    "MATCH (e:Person {entity_id: 'p01'})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c",  # phase 3
+    "MATCH (e:Person {entity_id: 'p01'})-[r:MEMBER_OF|AUTHORED]-(n) RETURN count(r) AS c",  # phase 3
+    "MATCH (e:Person {entity_id: 'p01'})-[]-(m)-[r2]-(n) RETURN count(*) AS c",  # phase 3
+    "MATCH (a:Person)-[r]->(b) WHERE a.entity_id IN ['p01', 'p02'] AND b.entity_id IN ['t1', 'd01'] RETURN type(r) AS t, count(*) AS c",  # phase 3
+    "MATCH (e:Person {entity_id: 'p01'})-[r]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN ['created'] RETURN count(*) AS c",  # phase 3
+    "CALL db.labels() YIELD label RETURN label",  # phase 2
+    "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",  # phase 2
+    "CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey",  # phase 2
+    "CALL db.schema() YIELD nodes, relationships RETURN nodes, relationships",  # phase 2
+    "SHOW INDEXES",  # phase 2
+    "MATCH (n:Person) WHERE n.entity_id = 'p01' RETURN labels(n)[0..1] AS l",  # slices stay refused
+    "MATCH (e:Person {entity_id: 'p01'})-[:MEMBER_OF*1..2]-(x) RETURN x.entity_id",
+    "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n)",  # only an integer literal index folds
+    "MATCH (n:Person) RETURN [x IN labels(n) | toUpper(x)] AS l LIMIT 1",
+    "MATCH (n:Person) SET n.x = 1",
+]
+
+SHOP = SimpleNamespace(name="shop", nodes=NODES, edges=EDGES, ddl=DDL, dataset=dataset, in_scope=IN_SCOPE,
+                       out_of_scope=OUT_OF_SCOPE, canary_query=CANARY_QUERY, count_table="customers",
+                       graphs={"governed": ("vshop", "stored"), "ungoverned": ("vshop_open", "stored_open")})
+PERTYPE = SimpleNamespace(name="pertype", nodes=NODES2, edges=EDGES2, ddl=DDL2, dataset=pertype_dataset,
+                          in_scope=IN_SCOPE2, out_of_scope=OUT_OF_SCOPE2, canary_query=CANARY2, count_table="n_Person",
+                          graphs={"governed": ("vtype", "stored_type"), "ungoverned": ("vtype_open", "stored_type_open")})
+FIXTURES = [SHOP, PERTYPE]
+
+
 # ---------------------------------------------------------------- server
 
 def free_port():
@@ -433,29 +636,31 @@ def run_cli(binary, env, *args):
     subprocess.check_call([str(binary), *args], env=env, stdout=subprocess.DEVNULL)
 
 
-def start(binary, root, data):
-    source = root / "shop.duckdb"
-    write_source(source, data)
+def start(binary, root, datasets):
+    """Serve every fixture: one source file, a governed and an ungoverned virtual graph, a stored oracle each."""
+    graphs = [g for fx in FIXTURES for pair in fx.graphs.values() for g in pair]
     tokens = {"admin": secrets.token_hex(32), "delegate": secrets.token_hex(32)}
-    graphs = [g for pair in PAIRS.values() for g in pair]
     policy = {"principals": [
         {"id": "admin", "token_sha256": sha(tokens["admin"]), "graphs": {g: "write" for g in graphs},
          "instance_admin": True},
         {"id": "delegate", "token_sha256": sha(tokens["delegate"]), "graphs": {g: "read" for g in graphs},
          "instance_admin": False, "visibility_delegate": True}]}
     (root / "policy.json").write_text(json.dumps(policy))
-    (root / "mapping.json").write_text(json.dumps(mapping_json(source)))
-    (root / "mapping_open.json").write_text(json.dumps(mapping_json(source, governed=False)))
-    (root / "ontology.json").write_text(json.dumps(oracle_ontology()))
     port = free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith("BRAINWIRE_")}
-    env.update(BRAINWIRE_SERVER_DATA_DIR=str(root / "data"), BRAINWIRE_SERVER_DEFAULT_DATABASE=STORED,
+    env.update(BRAINWIRE_SERVER_DATA_DIR=str(root / "data"), BRAINWIRE_SERVER_DEFAULT_DATABASE=SHOP.graphs["governed"][1],
                BRAINWIRE_SERVER_LISTEN=f"127.0.0.1:{port}", BRAINWIRE_SERVER_AUTH_FILE=str(root / "policy.json"),
                BRAINWIRE_MEMORY_CACHE="128MiB", BRAINWIRE_MEMORY_MEMTABLES="32MiB", BRAINWIRE_MEMORY_QUERY="256MiB")
-    for stored in (STORED, STORED_OPEN):
-        run_cli(binary, env, "db", "create", stored, "--ontology", str(root / "ontology.json"))
-    run_cli(binary, env, "vgraph", "create", VIRTUAL, "--mapping", str(root / "mapping.json"))
-    run_cli(binary, env, "vgraph", "create", VIRTUAL_OPEN, "--mapping", str(root / "mapping_open.json"))
+    for fx, data in zip(FIXTURES, datasets):
+        source = root / f"{fx.name}.duckdb"
+        write_source(source, data, fx.ddl)
+        (root / f"{fx.name}.json").write_text(json.dumps(mapping_json(source, fx=fx)))
+        (root / f"{fx.name}_open.json").write_text(json.dumps(mapping_json(source, governed=False, fx=fx)))
+        (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx)))
+        for kind, suffix in (("governed", ""), ("ungoverned", "_open")):
+            virtual, stored = fx.graphs[kind]
+            run_cli(binary, env, "db", "create", stored, "--ontology", str(root / f"{fx.name}_ontology.json"))
+            run_cli(binary, env, "vgraph", "create", virtual, "--mapping", str(root / f"{fx.name}{suffix}.json"))
     log = (root / "server.log").open("w")
     process = subprocess.Popen([str(binary), "serve"], env=env, stdout=log, stderr=log)
     for _ in range(800):
@@ -505,13 +710,13 @@ def judge(entry, actual, expected):
     return None if same(ordered, actual, expected) else "results differ or one side errored"
 
 
-def compare(drivers, virtual_graph=VIRTUAL, stored_graph=STORED):
+def compare(drivers, virtual_graph, stored_graph, fx):
     failures, counts, errors, empty, canary = [], {}, 0, {}, {}
     for reader, claims in READERS.items():
         principal = "admin" if claims is None else "delegate"
         with drivers[principal].session(database=virtual_graph) as virtual, \
                 drivers[principal].session(database=stored_graph) as stored:
-            for entry in IN_SCOPE:
+            for entry in fx.in_scope:
                 _, query, params, *_ = entry
                 actual = execute(virtual, query, params, claims, ())
                 expected = execute(stored, query, params, claims, ("edge_key",))
@@ -519,13 +724,13 @@ def compare(drivers, virtual_graph=VIRTUAL, stored_graph=STORED):
                 errors += is_error(actual) and is_error(expected)
                 if not is_error(actual) and not actual:
                     empty[reader] = empty.get(reader, 0) + 1
-                if query == CANARY_QUERY:
+                if query == fx.canary_query:
                     canary[reader] = actual[0][0][1] if not is_error(actual) else actual
                 reason = judge(entry, actual, expected)
                 if reason:
                     failures.append({"reader": reader, "query": query, "params": params, "reason": reason,
                                      "virtual": repr(actual)[:400], "stored": repr(expected)[:400]})
-            for query in OUT_OF_SCOPE:
+            for query in fx.out_of_scope:
                 actual = execute(virtual, query, {}, claims, ())
                 counts[reader + "_out_of_scope"] = counts.get(reader + "_out_of_scope", 0) + 1
                 if not is_error(actual) or actual[1] != NOT_SUPPORTED:
@@ -571,26 +776,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True)
     args = parser.parse_args()
-    data = dataset()
+    datasets = [fx.dataset() for fx in FIXTURES]
     with tempfile.TemporaryDirectory(prefix="brainwire-virtual-differential-") as temporary:
-        process, uri, tokens = start(args.binary.resolve(), Path(temporary), data)
+        process, uri, tokens = start(args.binary.resolve(), Path(temporary), datasets)
         try:
             drivers = {name: GraphDatabase.driver(uri, auth=(name, token), max_transaction_retry_time=0)
                        for name, token in tokens.items()}
             try:
-                with drivers["admin"].session(database=STORED) as session:
-                    acl = load_oracle(session, data)
-                with drivers["admin"].session(database=STORED_OPEN) as session:
-                    load_oracle(session, data, governed=False)
-                report, failures, problems = {"acl_sent_updated": acl}, [], []
-                for pair, (virtual, stored) in PAIRS.items():
-                    pair_failures, counts, errors, empty, canary = compare(drivers, virtual, stored)
-                    failures += [dict(f, graphs=pair) for f in pair_failures]
-                    customers = len(data["customers"])
-                    problems += (canary_failures(canary, empty, acl, customers) if pair == "governed"
-                                 else open_canary_failures(canary, empty, customers))
-                    report[pair] = {"queries_per_reader": counts, "error_pairs": errors, "empty_results": empty,
-                                    "canary_customers": canary}
+                report, failures, problems = {}, [], []
+                for fx, data in zip(FIXTURES, datasets):
+                    (_, stored), (_, stored_open) = fx.graphs["governed"], fx.graphs["ungoverned"]
+                    with drivers["admin"].session(database=stored) as session:
+                        acl = load_oracle(session, data, fx=fx)
+                    with drivers["admin"].session(database=stored_open) as session:
+                        load_oracle(session, data, governed=False, fx=fx)
+                    report[fx.name] = {"acl_sent_updated": acl}
+                    for pair, (virtual, stored_graph) in fx.graphs.items():
+                        pair_failures, counts, errors, empty, canary = compare(drivers, virtual, stored_graph, fx)
+                        failures += [dict(f, graphs=f"{fx.name}/{pair}") for f in pair_failures]
+                        rows = len(data[fx.count_table])
+                        problems += (canary_failures(canary, empty, acl, rows) if pair == "governed"
+                                     else open_canary_failures(canary, empty, rows))
+                        report[fx.name][pair] = {"queries_per_reader": counts, "error_pairs": errors,
+                                                 "empty_results": empty, "canary_rows": canary}
             finally:
                 for driver in drivers.values():
                     driver.close()

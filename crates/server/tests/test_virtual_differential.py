@@ -92,6 +92,35 @@ class Loader(unittest.TestCase):
         self.assertEqual(vd.entity_id([True]), "true")
 
 
+class PerTypeFixture(unittest.TestCase):
+    def setUp(self):
+        self.data = vd.pertype_dataset()
+        self.statements = vd.oracle_statements(self.data, fx=vd.PERTYPE)
+
+    def test_layout_is_one_table_per_type(self):
+        self.assertEqual(set(self.data), {n["table"] for n in vd.NODES2} | {e["table"] for e in vd.EDGES2})
+        for e in vd.EDGES2:
+            self.assertEqual(e["table"], f"e_{e['type']}__{e['source']['label']}__{e['target']['label']}")
+        self.assertEqual(len({e["type"] for e in vd.EDGES2}), len(vd.EDGES2))
+        self.assertTrue(all(isinstance(r["entity_id"], str) for r in self.data["n_Person"]))
+
+    def test_oracle_uses_the_fixture_acl_columns_and_identity(self):
+        (_, acls), = [(q, r) for q, r in self.statements if "setNodeAcls" in q]
+        self.assertTrue(acls)
+        self.assertEqual(vd.mapping_json("/x", fx=vd.PERTYPE)["nodes"][0]["acl"], {"allow": "visible_to", "deny": "hidden_from"})
+        self.assertNotIn("entity_id", vd.exposed(vd.NODES2[0]))
+        ontology = vd.oracle_ontology(vd.PERTYPE)
+        self.assertEqual({n["label"] for n in ontology["nodes"]}, {"Person", "Team", "Event", "Document"})
+
+    def test_data_has_the_shapes_the_corpus_needs(self):
+        reports = self.data["e_REPORTS_TO__Person__Person"]
+        self.assertTrue(any(r["from_id"] == r["to_id"] for r in reports))  # a self-loop
+        pairs = {(r["from_id"], r["to_id"]) for r in reports}
+        self.assertTrue(any((b, a) in pairs and a != b for a, b in pairs))  # a mutual pair
+        self.assertLess(len(pairs), len(reports))  # parallel edges
+        self.assertTrue(any(r["from_id"] is None for r in self.data["e_AUTHORED__Person__Document"]))
+
+
 class Judging(unittest.TestCase):
     err = ("error", "Neo.ClientError.Statement.SyntaxError", "typo")
 
