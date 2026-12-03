@@ -2,7 +2,16 @@
 
 ## Unreleased
 
-## 0.26.0-beta.3 — experimental candidate
+## 0.26.0-beta.4 — experimental candidate
+
+- Fix the test that made the release verification of 0.26.0-beta.2 and
+  beta.3 abort at exit on Linux (a detached query worker closed RocksDB while
+  the test process exited). No product change from 0.26.0-beta.3.
+
+## 0.26.0-beta.3 — tagged, not published
+
+The release verification failed for the same reason as 0.26.0-beta.2; its
+changes ship in 0.26.0-beta.4.
 
 - Read a directory of DuckDB files as one virtual-graph source: each
   `*.duckdb` file is attached read-only under its name and tables are
