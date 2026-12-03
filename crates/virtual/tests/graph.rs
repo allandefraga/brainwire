@@ -987,6 +987,78 @@ fn inspection_that_reads_graph_data_stays_refused() {
     );
 }
 
+/// Runs `q` on its own thread under `limits` and `cancel`; panics unless it ends within 10 s.
+fn run_bounded(
+    g: &VirtualGraph,
+    q: &'static str,
+    limits: ExecutionLimits,
+    cancel: Arc<AtomicBool>,
+) -> Result<QueryOutput, VirtualError> {
+    let g = g.clone();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = ExternalQueryBudget::begin(&limits, &pool(), cancel).unwrap();
+        let _ = done.send(g.begin(None).unwrap().run(q, &BTreeMap::new(), &mut b));
+    });
+    finished
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the query must end within its budget")
+}
+
+/// The stored executor's error for `q` under `limits` (the catalog host is an empty stored graph).
+fn stored_error(q: &str, limits: ExecutionLimits) -> String {
+    let host = brainwire_virtual::discovery::host().unwrap();
+    brainwire_cypher::execute_with_limits(host.db(), q, &BTreeMap::new(), limits)
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn discovery_is_refused_over_the_query_memory_limit_as_on_a_stored_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let limits = ExecutionLimits {
+        memory_bytes: 1 << 20,
+        timeout: None,
+    };
+    for q in [
+        "CALL dbms.components() YIELD name RETURN size(range(1, 20000000)) AS n",
+        // Allocating this list would abort the process.
+        "CALL dbms.components() YIELD name RETURN size(range(1, 35184372088832)) AS n",
+    ] {
+        let e = run_bounded(&g, q, limits, Arc::default()).unwrap_err();
+        assert!(matches!(e, VirtualError::Memory(_)), "{q}: {e:?}");
+        assert_eq!(e.to_string(), stored_error(q, limits), "{q}");
+    }
+}
+
+const SLOW_DISCOVERY: &str = "CALL dbms.components() YIELD name \
+    RETURN reduce(s = 0, x IN range(1, 100000) | s + size([y IN range(1, 100000) WHERE y > x])) AS n";
+
+#[test]
+fn discovery_ends_at_its_deadline_and_on_cancellation_as_on_a_stored_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let limits = ExecutionLimits {
+        memory_bytes: usize::MAX,
+        timeout: Some(std::time::Duration::from_millis(200)),
+    };
+    let e = run_bounded(&g, SLOW_DISCOVERY, limits, Arc::default()).unwrap_err();
+    assert!(matches!(e, VirtualError::TimedOut), "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.ExecutionTimedOut");
+    assert_eq!(e.to_string(), stored_error(SLOW_DISCOVERY, limits));
+
+    // The server's watcher sets the cancellation flag (a new command, a passed deadline).
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let e = run_bounded(&g, SLOW_DISCOVERY, ExecutionLimits::default(), cancel).unwrap_err();
+    assert!(matches!(e, VirtualError::TimedOut), "{e:?}");
+}
+
 // ---- Phase 3: union expansion of untyped, multi-type and unlabeled patterns
 
 const TEAMS: &str = "

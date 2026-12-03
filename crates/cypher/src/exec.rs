@@ -1106,25 +1106,35 @@ fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
 /// Runs a read-only catalog inspection (`CALL db.schema()`, `db.labels()`, `SHOW INDEXES`, ...) against
 /// `catalog` instead of the one stored in `db`, with exactly the YIELD/WHERE/RETURN forms, row
 /// shapes and errors of a stored graph. A host that has a schema but no store of its own (a virtual
-/// graph) passes an empty `db`; nothing is read from or written to it.
+/// graph) passes an empty `db`; nothing is read from or written to it. The run gets `budget`'s
+/// per-query limits, pool, deadline and cancellation, as a stored RUN does.
 pub fn run_catalog_query(
     db: &Database,
     catalog: Catalog,
     query: &str,
     params: &BTreeMap<String, Value>,
     visibility: Option<ReadVisibility>,
+    budget: &ExternalQueryBudget,
 ) -> Result<QueryOutput, ExecError> {
-    let mut transaction = QueryTransaction::begin(db)?;
+    let mut transaction = QueryTransaction::begin_with_pool(db, budget.limits(), budget.pool())?;
+    if let Some(deadline) = budget.deadline() {
+        transaction = transaction.with_deadline(deadline);
+    }
     transaction.catalog = catalog;
     if let Some(visibility) = visibility {
         transaction = transaction.with_read_visibility(visibility)?;
     }
-    transaction.run_with_access(
+    let cancellation = budget.cancellation();
+    transaction.run_authorized(
         query,
         params,
         QueryAccess {
             write: false,
             instance_admin: false,
+        },
+        |txn, env, plan| {
+            env.budget.set_cancellation(cancellation);
+            run::execute(txn, env, plan)
         },
     )
 }

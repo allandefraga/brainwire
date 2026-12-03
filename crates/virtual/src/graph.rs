@@ -254,6 +254,7 @@ impl VirtualTxn {
                 text,
                 params,
                 self.visibility.clone(),
+                budget,
             )
             .map_err(|e| match e {
                 ExecError::TimedOut

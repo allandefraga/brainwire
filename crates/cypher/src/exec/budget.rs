@@ -703,6 +703,9 @@ pub(super) fn value_bytes(value: &Value) -> usize {
 /// Dropping it releases its pool reservation.
 pub struct ExternalQueryBudget {
     budget: Budget<'static>,
+    limits: ExecutionLimits,
+    pool: Arc<QueryMemoryPool>,
+    cancellation: Arc<AtomicBool>,
 }
 impl ExternalQueryBudget {
     pub fn begin(
@@ -711,9 +714,24 @@ impl ExternalQueryBudget {
         cancellation: Arc<AtomicBool>,
     ) -> Result<Self, ExecError> {
         let budget = Budget::owned(*limits, Reservation::new(Arc::clone(pool)));
-        budget.set_cancellation(cancellation);
+        budget.set_cancellation(Arc::clone(&cancellation));
         budget.check_deadline()?;
-        Ok(Self { budget })
+        Ok(Self {
+            budget,
+            limits: *limits,
+            pool: Arc::clone(pool),
+            cancellation,
+        })
+    }
+    /// What a native RUN under this budget gets: its limits, pool and cancellation flag.
+    pub(super) fn limits(&self) -> ExecutionLimits {
+        self.limits
+    }
+    pub(super) fn pool(&self) -> Arc<QueryMemoryPool> {
+        Arc::clone(&self.pool)
+    }
+    pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancellation)
     }
     pub fn charge(&mut self, bytes: usize) -> Result<(), ExecError> {
         self.budget.charge(bytes)

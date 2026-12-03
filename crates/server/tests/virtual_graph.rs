@@ -719,6 +719,53 @@ fn bolt_answers_the_adapter_discovery_calls() {
     assert_eq!(code(&failure), "Neo.ClientError.Statement.NotSupported");
 }
 
+fn message(failure: &PackValue) -> String {
+    match failure.get("message") {
+        Some(PackValue::String(message)) => message.clone(),
+        other => panic!("no message: {other:?}"),
+    }
+}
+
+#[test]
+fn discovery_runs_under_the_query_budget_as_on_a_stored_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (mut server, address) = serve(
+        dir.path(),
+        &[("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "500".into())],
+    );
+    let mut bolt = Bolt::connect(&address, None);
+    for q in [
+        // Over the 64 MiB per-query limit.
+        "CALL dbms.components() YIELD name RETURN size(range(1, 20000000)) AS n",
+        // Allocating this list would abort the server.
+        "CALL dbms.components() YIELD name RETURN size(range(1, 35184372088832)) AS n",
+        // Billions of steps, little memory: ends at the 500 ms timeout.
+        "CALL dbms.components() YIELD name \
+         RETURN reduce(s = 0, x IN range(1, 100000) | s + size([y IN range(1, 100000) WHERE y > x])) AS n",
+    ] {
+        let stored = bolt.read("default", q).unwrap_err();
+        bolt.control(0x0f, vec![]);
+        let started = Instant::now();
+        let failure = bolt.read("shop", q).unwrap_err();
+        bolt.control(0x0f, vec![]);
+        assert!(started.elapsed() < Duration::from_secs(10), "{q}");
+        assert_eq!(
+            (code(&failure), message(&failure)),
+            (code(&stored), message(&stored)),
+            "{q}"
+        );
+        assert!(server.0.try_wait().unwrap().is_none(), "{q}: server exited");
+    }
+    assert_eq!(
+        names(
+            bolt.read("shop", "CALL db.labels() YIELD label RETURN label")
+                .unwrap()
+        ),
+        ["Customer"]
+    );
+}
+
 #[test]
 fn a_read_only_delegate_may_inspect_under_any_visibility() {
     let dir = tempfile::tempdir().unwrap();
