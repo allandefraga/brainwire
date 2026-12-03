@@ -350,6 +350,80 @@ fn bolt_reads_virtual_nodes() {
     assert_eq!(names(rows), ["Ana", "Bo", "Cy"]);
 }
 
+/// One file per element, the table behind a view in another schema: the layout a
+/// per-element exporter writes. The view must bind inside its own file once attached.
+fn element_file(dir: &Path, name: &str, columns: &str, rows: &str) {
+    source(
+        &dir.join(format!("{name}.duckdb")),
+        &format!(
+            "CREATE SCHEMA w; CREATE TABLE w.data({columns}); INSERT INTO w.data VALUES {rows};
+             CREATE SCHEMA graph; CREATE VIEW graph.\"{name}\" AS SELECT * FROM w.data;"
+        ),
+    );
+}
+
+#[test]
+fn directory_source_attaches_each_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let parts = root.join("parts");
+    std::fs::create_dir(&parts).unwrap();
+    element_file(
+        &parts,
+        "n_Person",
+        "entity_id VARCHAR, name VARCHAR",
+        "('p1','Ana'), ('p2','Bo'), ('p3','Cy')",
+    );
+    element_file(
+        &parts,
+        "e_KNOWS__Person__Person",
+        "edge_id VARCHAR, from_id VARCHAR, to_id VARCHAR",
+        "('k1','p1','p2'), ('k2','p2','p3')",
+    );
+    std::fs::write(parts.join("notes.txt"), "not a database").unwrap();
+    let mapping = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{path}}},
+ "nodes":[{{"label":"Person","table":"n_Person.graph.n_Person","key":["entity_id"],
+   "properties":{{"name":"name"}}}}],
+ "edges":[{{"type":"KNOWS","table":"e_KNOWS__Person__Person.graph.e_KNOWS__Person__Person",
+   "key":["edge_id"],"source":{{"label":"Person","columns":["from_id"]}},
+   "target":{{"label":"Person","columns":["to_id"]}}}}]}}"#,
+        path = serde_json::to_string(&parts.display().to_string()).unwrap()
+    );
+    std::fs::write(root.join("parts.json"), mapping).unwrap();
+    ok(run(
+        root,
+        &["vgraph", "create", "parts", "--mapping", "parts.json"],
+    ));
+    let (_server, address) = serve(root, &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    let rows = bolt
+        .read(
+            "parts",
+            "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name + '>' + b.name AS pair ORDER BY pair",
+        )
+        .unwrap();
+    assert_eq!(names(rows), ["Ana>Bo", "Bo>Cy"]);
+
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let none = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{path}}},
+ "nodes":[{{"label":"Person","table":"n_Person.graph.n_Person","key":["entity_id"]}}]}}"#,
+        path = serde_json::to_string(&empty.display().to_string()).unwrap()
+    );
+    std::fs::write(root.join("empty.json"), none).unwrap();
+    let out = run(
+        root,
+        &["vgraph", "create", "empty", "--mapping", "empty.json"],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no .duckdb files"),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn bolt_write_is_not_supported() {
     let dir = tempfile::tempdir().unwrap();

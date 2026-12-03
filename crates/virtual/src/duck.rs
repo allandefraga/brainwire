@@ -12,7 +12,7 @@ use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
 use duckdb::vtab::arrow::WritableVector;
 use duckdb::{params_from_iter, AccessMode, Config, Connection, InterruptHandle};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -274,9 +274,40 @@ fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Every `*.duckdb` file of `dir`, attached read-only under its file stem (a database name the
+/// mapping's `database.schema.table` names). The set of files is the one present at open.
+fn attach_dir(dir: &Path) -> Result<String, VirtualError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| src(format!("{}: {e}", dir.display())))?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "duckdb"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(VirtualError::Mapping(format!(
+            "{} contains no .duckdb files",
+            dir.display()
+        )));
+    }
+    Ok(files
+        .iter()
+        .map(|f| {
+            let stem = f.file_stem().unwrap_or_default().to_string_lossy();
+            format!(
+                " ATTACH {} AS \"{}\" (READ_ONLY);",
+                quote(&f.to_string_lossy()),
+                stem.replace('"', "\"\"")
+            )
+        })
+        .collect())
+}
+
 impl DuckSource {
     pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
         let (conn, lake, snapshot) = match spec {
+            SourceSpec::DuckDb { path } if path.is_dir() => {
+                (Connection::open_in_memory().map_err(src)?, false, None)
+            }
             SourceSpec::DuckDb { path } => {
                 let config = Config::default()
                     .access_mode(AccessMode::ReadOnly)
@@ -296,6 +327,11 @@ impl DuckSource {
             options.memory_limit_mib.max(1),
             options.threads.max(1)
         );
+        if let SourceSpec::DuckDb { path } = spec {
+            if path.is_dir() {
+                setup += &attach_dir(path)?;
+            }
+        }
         let mut snapshot = snapshot;
         if let SourceSpec::DuckLake {
             catalog,

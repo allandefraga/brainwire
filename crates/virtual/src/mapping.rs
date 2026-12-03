@@ -178,15 +178,14 @@ fn ident(what: &str, s: &str) -> Result<(), MappingError> {
     }
 }
 
+/// `database.schema.table` names a table in one file of a directory source.
 fn table_name(s: &str) -> Result<(), MappingError> {
-    let mut parts = s.split('.');
-    let ok = parts.next().is_some_and(is_ident)
-        && parts.next().is_none_or(is_ident)
-        && parts.next().is_none();
-    if ok {
+    if s.split('.').count() <= 3 && s.split('.').all(is_ident) {
         Ok(())
     } else {
-        err(format!("table \"{s}\" must be `table` or `schema.table`"))
+        err(format!(
+            "table \"{s}\" must be `table`, `schema.table` or `database.schema.table`"
+        ))
     }
 }
 
@@ -484,8 +483,11 @@ mod tests {
         v["nodes"][0]["properties"]["name"] = "a.b".into();
         assert!(parse(v).is_err());
         let mut v = example();
-        v["nodes"][0]["table"] = "a.b.c".into();
+        v["nodes"][0]["table"] = "a.b.c.d".into();
         assert!(parse(v).is_err());
+        let mut v = example();
+        v["nodes"][0]["table"] = "a.b.c".into();
+        assert!(parse(v).is_ok());
     }
 
     #[test]
