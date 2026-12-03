@@ -1,0 +1,272 @@
+name: Release virtual image
+
+# Publishes ghcr.io/<owner>/brainwire:<tag>-virtual after a successful Release.
+# It builds with `--build-arg FEATURES=virtual-duckdb` and never touches the
+# plain <tag> image that the Release workflow publishes.
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, for example v0.27.0-beta.1"
+        required: true
+        type: string
+
+concurrency:
+  group: release-virtual-${{ github.event.workflow_run.head_branch || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve the release tag
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.sha.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+      RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Validate the tag and require its release
+        id: tag
+        run: |
+          tag="$RUN_TAG"
+          [[ "$EVENT_NAME" == workflow_dispatch ]] && tag="$INPUT_TAG"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(beta|rc)\.[0-9]+)?$ ]] || {
+            echo "unsupported release tag" >&2
+            exit 1
+          }
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      - name: Pin the tagged commit and require the acceptance script
+        id: sha
+        run: |
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$EVENT_NAME" == workflow_run && "$sha" != "$RUN_SHA" ]]; then
+            echo "tag does not point at the commit that was released" >&2
+            exit 1
+          fi
+          grep -q '^ARG FEATURES' Dockerfile
+          test -f crates/server/tests/virtual_container.py
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  image:
+    name: Verify Linux ${{ matrix.arch }} virtual image
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+      IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/brainwire
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Name the candidate
+        run: echo "CANDIDATE=$IMAGE_REPOSITORY:$RELEASE_TAG-virtual-$RELEASE_SHA-$ARCH" >> "$GITHUB_ENV"
+
+      - name: Set up native Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check for a previously tested candidate
+        id: candidate
+        run: |
+          if docker manifest inspect "$CANDIDATE" >/dev/null 2> candidate-inspect.err; then
+            docker pull --platform "linux/$ARCH" "$CANDIDATE"
+            revision="$(docker image inspect "$CANDIDATE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')"
+            architecture="$(docker image inspect "$CANDIDATE" --format '{{.Architecture}}')"
+            test "$revision" = "$RELEASE_SHA"
+            test "$architecture" = "$ARCH"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            # Do not treat authentication or network errors as an absent image.
+            grep -Eiq 'manifest unknown|no such manifest' candidate-inspect.err || {
+              cat candidate-inspect.err >&2
+              exit 1
+            }
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build the candidate on its native architecture
+        if: steps.candidate.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          build-args: FEATURES=virtual-duckdb
+          tags: ${{ env.CANDIDATE }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.sha }}
+          provenance: false
+          cache-from: type=gha,scope=release-virtual-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=release-virtual-${{ matrix.arch }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the acceptance drivers
+        run: python -m pip install neo4j==5.28.4 duckdb==1.5.5
+
+      - name: Verify the exact image serves, materializes and refuses writes
+        timeout-minutes: 15
+        run: |
+          architecture="$(docker image inspect "$CANDIDATE" --format '{{.Architecture}}')"
+          test "$architecture" = "$ARCH"
+          python crates/server/tests/virtual_container.py --image "$CANDIDATE"
+
+      - name: Publish only the verified candidate and record its digest
+        env:
+          ALREADY_EXISTS: ${{ steps.candidate.outputs.exists }}
+        run: |
+          if [[ "$ALREADY_EXISTS" != "true" ]]; then
+            docker push "$CANDIDATE"
+          fi
+          docker pull --platform "linux/$ARCH" "$CANDIDATE"
+          repository_digest="$(docker image inspect "$CANDIDATE" --format '{{index .RepoDigests 0}}')"
+          test "${repository_digest%@*}" = "$IMAGE_REPOSITORY"
+          digest="${repository_digest##*@}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p image-metadata
+          printf '%s\n' "$digest" > "image-metadata/$ARCH.digest"
+
+      - name: Save the tested architecture digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-image-${{ matrix.arch }}
+          path: image-metadata/${{ matrix.arch }}.digest
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    name: Publish multi-architecture virtual image
+    needs: [resolve, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # edits the release notes only
+      packages: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+      VIRTUAL_IMAGE: ghcr.io/${{ github.repository_owner }}/brainwire:${{ needs.resolve.outputs.tag }}-virtual
+      IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/brainwire
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: virtual-image-*
+          path: image-metadata
+          merge-multiple: true
+
+      - name: Create the manifest from tested digests without replacing one
+        run: |
+          amd64="$(cat image-metadata/amd64.digest)"
+          arm64="$(cat image-metadata/arm64.digest)"
+          [[ "$amd64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$arm64" =~ ^sha256:[0-9a-f]{64}$ ]]
+          if ! docker manifest inspect "$VIRTUAL_IMAGE" > manifest.json 2> inspect.err; then
+            grep -Eiq 'manifest unknown|no such manifest' inspect.err || {
+              cat inspect.err >&2
+              exit 1
+            }
+            docker buildx imagetools create --tag "$VIRTUAL_IMAGE" \
+              "$IMAGE_REPOSITORY@$amd64" "$IMAGE_REPOSITORY@$arm64"
+            docker manifest inspect "$VIRTUAL_IMAGE" > manifest.json
+          fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          manifest = json.loads(Path("manifest.json").read_text())
+          actual = {}
+          for item in manifest.get("manifests", []):
+              platform = item.get("platform", {})
+              key = (platform.get("os"), platform.get("architecture"))
+              if key in actual:
+                  raise SystemExit("duplicate architecture in virtual manifest")
+              actual[key] = item["digest"]
+          expected = {
+              ("linux", arch): Path(f"image-metadata/{arch}.digest").read_text().strip()
+              for arch in ("amd64", "arm64")
+          }
+          if actual != expected:
+              raise SystemExit("virtual manifest does not match the tested architecture digests; refusing replacement")
+          PY
+          digest="$(docker buildx imagetools inspect "$VIRTUAL_IMAGE" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'image=%s\ndigest=%s\nsource=%s\nlinux_amd64=%s\nlinux_arm64=%s\n' \
+            "$VIRTUAL_IMAGE" "$digest" "$RELEASE_SHA" "$amd64" "$arm64" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify public image is accessible without login
+        if: github.event.repository.private == false
+        run: |
+          anonymous_config="$(mktemp -d "$RUNNER_TEMP/brainwire-anonymous.XXXXXXXX")"
+          trap 'rm -rf "$anonymous_config"' EXIT
+          DOCKER_CONFIG="$anonymous_config" docker manifest inspect "$VIRTUAL_IMAGE" > anonymous-manifest.json
+          DOCKER_CONFIG="$anonymous_config" docker pull --platform linux/amd64 "$VIRTUAL_IMAGE"
+          test "$(docker image inspect "$VIRTUAL_IMAGE" --format '{{.Architecture}}')" = amd64
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          expected = json.loads(Path("manifest.json").read_text())
+          actual = json.loads(Path("anonymous-manifest.json").read_text())
+          if actual != expected:
+              raise SystemExit("anonymous virtual manifest differs from the tested image")
+          PY
+
+      - name: Mention the virtual image in the release notes
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          if ! grep -qF "$VIRTUAL_IMAGE" notes.md; then
+            printf '\nAlso published: `%s`, the same release built with virtual graphs (`virtual-duckdb`). The plain `%s` image is unchanged.\n' \
+              "$VIRTUAL_IMAGE" "$RELEASE_TAG" >> notes.md
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          fi
