@@ -21,7 +21,11 @@ const MAPPING: &str = r#"{
     {"type": "BOUGHT", "table": "order_lines", "key": ["line_id"],
      "source": {"label": "Customer", "columns": ["customer_id"]},
      "target": {"label": "Product", "columns": ["sku"]},
-     "properties": {"quantity": "quantity"}}
+     "properties": {"quantity": "quantity"}},
+    {"type": "KNOWS", "table": "referrals", "key": ["referral_id"],
+     "source": {"label": "Customer", "columns": ["customer_id"]},
+     "target": {"label": "Customer", "columns": ["friend_id"]},
+     "properties": {"since": "since"}}
   ]
 }"#;
 
@@ -45,6 +49,15 @@ fn types() -> ColumnTypes {
                 ("title", S),
                 ("acl_allow", StringList),
                 ("acl_deny", StringList),
+            ]),
+        ),
+        (
+            "referrals".into(),
+            t(&[
+                ("referral_id", Integer),
+                ("customer_id", Integer),
+                ("friend_id", Integer),
+                ("since", Integer),
             ]),
         ),
         (
@@ -309,9 +322,9 @@ fn refuses_path_variable() {
     );
 }
 #[test]
-fn refuses_undirected_relationship() {
+fn refuses_undirected_relationship_with_unknown_endpoints() {
     assert_eq!(
-        refused("MATCH (a:Customer)-[:BOUGHT]-(b:Product) RETURN a"),
+        refused("MATCH (a)-[:BOUGHT]-(b) RETURN a"),
         "undirected relationship"
     );
 }
@@ -802,4 +815,157 @@ fn in_over_a_list_param_binds_scalars_only() {
     );
     assert!(t.sql.contains("FALSE"), "{}", t.sql);
     assert!(t.binds.is_empty());
+}
+
+// ---- phase 1: labels() folding, label inference, undirected typed relationships --------------
+
+#[test]
+fn labels_of_a_known_label_folds_in_every_form() {
+    let t = ok(
+        "MATCH (c:Customer) RETURN labels(c)[0] AS a, labels(c)[-1] AS b, labels(c)[1] AS d, \
+         labels(c)[-2] AS e, size(labels(c)) AS f, 'Customer' IN labels(c) AS g, \
+         'Region' IN labels(c) AS h",
+        &[],
+    );
+    assert_eq!(t.columns.len(), 7);
+    // Every form is a constant: no list is built or indexed in SQL.
+    assert!(
+        !t.sql.contains("list_extract") && !t.sql.contains("[1]"),
+        "{}",
+        t.sql
+    );
+    assert!(t.binds.contains(&Value::Str("Customer".into())));
+}
+
+#[test]
+fn labels_membership_expands_over_a_parameter_list() {
+    let t = ok(
+        "MATCH (c:Customer) WHERE NOT 'Region' IN labels(c) AND c.name IN $names RETURN c.name",
+        &[("names", Value::List(vec![Value::Str("a".into())]))],
+    );
+    assert!(t.sql.contains("IN"), "{}", t.sql);
+}
+
+#[test]
+fn labels_quantifiers_fold_over_the_one_element_list() {
+    for q in [
+        "any(l IN labels(c) WHERE l IN $types)",
+        "all(l IN labels(c) WHERE l = 'Customer')",
+        "none(l IN labels(c) WHERE l STARTS WITH 'R')",
+        "single(l IN labels(c) WHERE l <> 'x')",
+    ] {
+        let t = ok(
+            &format!("MATCH (c:Customer) WHERE {q} RETURN count(c) AS n"),
+            &[("types", Value::List(vec![Value::Str("Customer".into())]))],
+        );
+        assert!(!t.sql.contains("unnest"), "{q}: {}", t.sql);
+    }
+}
+
+#[test]
+fn labels_fold_is_null_for_an_unmatched_optional_variable() {
+    let t = ok(
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) \
+         RETURN labels(p)[0] AS a, size(labels(p)) AS b, 'Product' IN labels(p) AS d, \
+         any(l IN labels(p) WHERE l = 'Product') AS e",
+        &[],
+    );
+    assert_eq!(t.columns.len(), 4);
+    assert!(t.sql.contains("CASE WHEN"), "{}", t.sql);
+}
+
+#[test]
+fn labels_index_only_folds_for_an_integer_literal() {
+    assert_eq!(
+        refused("MATCH (c:Customer) RETURN labels(c)[$k]"),
+        "index or slice"
+    );
+    assert_eq!(
+        refused("MATCH (c:Customer) RETURN labels(c)[0..1]"),
+        "index or slice"
+    );
+    assert_eq!(
+        refused("MATCH (c:Customer) WHERE any(l IN [1,2] WHERE l = 1) RETURN c"),
+        "quantifier"
+    );
+}
+
+#[test]
+fn an_unlabeled_node_takes_its_label_from_the_typed_relationship() {
+    let inferred = ok(
+        "MATCH (a)-[:BOUGHT]->(b) RETURN labels(a)[0] AS x, b.name",
+        &[],
+    );
+    let labeled = ok(
+        "MATCH (a:Customer)-[:BOUGHT]->(b:Product) RETURN labels(a)[0] AS x, b.name",
+        &[],
+    );
+    assert_eq!(inferred.sql, labeled.sql);
+    let chain = ok(
+        "MATCH (a)-[:BOUGHT]->(b)<-[:BOUGHT]-(c) RETURN a.name, c.name",
+        &[],
+    );
+    assert!(chain.sql.contains("\"products\""));
+}
+
+#[test]
+fn undirected_relationship_prunes_the_contradicting_orientation() {
+    let directed = ok(
+        "MATCH (a:Customer)-[r:BOUGHT]->(b:Product) RETURN a.name, b.name, r.quantity",
+        &[],
+    );
+    for q in [
+        "MATCH (a:Customer)-[r:BOUGHT]-(b:Product) RETURN a.name, b.name, r.quantity",
+        "MATCH (a:Customer)-[r:BOUGHT]-(b) RETURN a.name, b.name, r.quantity",
+        "MATCH (a)-[r:BOUGHT]-(b:Product) RETURN a.name, b.name, r.quantity",
+    ] {
+        assert_eq!(ok(q, &[]).sql, directed.sql, "{q}");
+    }
+    let reversed = ok(
+        "MATCH (b:Product)<-[r:BOUGHT]-(a:Customer) RETURN a.name, b.name, r.quantity",
+        &[],
+    );
+    assert_eq!(
+        ok(
+            "MATCH (b:Product)-[r:BOUGHT]-(a:Customer) RETURN a.name, b.name, r.quantity",
+            &[]
+        )
+        .sql,
+        reversed.sql
+    );
+}
+
+#[test]
+fn undirected_relationship_between_impossible_labels_matches_nothing() {
+    let t = ok(
+        "MATCH (a:Customer)-[r:BOUGHT]-(b:Customer) RETURN count(r) AS c",
+        &[],
+    );
+    assert!(t.sql.contains("FALSE"), "{}", t.sql);
+}
+
+#[test]
+fn undirected_self_typed_relationship_reads_both_orientations_once() {
+    let t = ok(
+        "MATCH (a:Customer {customer_id: $id})-[r:KNOWS]-(b) RETURN b.customer_id, r.referral_id",
+        &[("id", Value::Int(1))],
+    );
+    assert!(t.sql.contains("unnest"), "{}", t.sql);
+    assert!(t.sql.contains("\"bw_o\""), "{}", t.sql);
+    // The directed form needs no expansion.
+    let d = ok(
+        "MATCH (a:Customer)-[r:KNOWS]->(b) RETURN b.customer_id",
+        &[],
+    );
+    assert!(!d.sql.contains("unnest"));
+    // An unlabeled start is fine: both ends can only be a Customer.
+    ok("MATCH (a)-[r:KNOWS]-(b) RETURN count(r) AS c", &[]);
+    ok(
+        "MATCH (a:Customer)-[r:KNOWS]-(b)-[s:KNOWS]-(c) RETURN a.name, c.name",
+        &[],
+    );
+    ok(
+        "MATCH (a:Customer) OPTIONAL MATCH (a)-[r:KNOWS]-(b) RETURN a.name, b.name, r.since",
+        &[],
+    );
 }

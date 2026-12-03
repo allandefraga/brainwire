@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{
-    ArithOp, Clause, CmpOp, Direction, Expr, NodePat, Pattern, Projection, Query, RelPat, TextOp,
-    AGGREGATES,
+    ArithOp, Clause, CmpOp, Direction, Expr, NodePat, Pattern, Projection, Quantifier, Query,
+    RelPat, TextOp, AGGREGATES,
 };
 
 use crate::mapping::{AclColumns, EdgeTable, VertexTable, VirtualMapping};
@@ -179,6 +179,15 @@ fn compatible(a: Ty, b: Ty) -> bool {
     match (a, b) {
         (Ty::Known(x), Ty::Known(y)) => x == y || (numeric(x) && numeric(y)),
         _ => true,
+    }
+}
+
+/// An integer literal, possibly negated.
+fn int_literal(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Literal(Value::Int(n)) => Some(*n),
+        Expr::Neg(inner) => int_literal(inner).and_then(i64::checked_neg),
+        _ => None,
     }
 }
 
@@ -434,6 +443,8 @@ struct Cx<'a> {
     corr: Vec<(String, String)>,
     agg_allowed: bool,
     in_agg: bool,
+    /// Quantifier variables bound to a constant (`any(l IN labels(n) WHERE …)`), innermost last.
+    consts: Vec<(String, Value)>,
 }
 
 fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
@@ -486,6 +497,7 @@ pub fn translate(
         corr: vec![],
         agg_allowed: false,
         in_agg: false,
+        consts: vec![],
     };
     let (body, columns) = cx.branch(&query.clauses)?;
     let mut unions = vec![];
@@ -892,12 +904,114 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
+    /// `labels(n)` of a node variable: its one label, and the first key column that is NULL
+    /// exactly when the variable is an unmatched `OPTIONAL MATCH` one.
+    fn label_list(&self, e: &Expr) -> Res<Option<(String, SqlExpr)>> {
+        let Expr::Call { name, args, .. } = e else {
+            return Ok(None);
+        };
+        let (true, [Expr::Var(v)]) = (name.eq_ignore_ascii_case("labels"), args.as_slice()) else {
+            return Ok(None);
+        };
+        let var = self.var(v)?;
+        let Var::Node { v, .. } = &var else {
+            return Ok(None);
+        };
+        let first = first_key(&var).expect("a node has a key");
+        Ok(Some((v.label.clone(), first)))
+    }
+
+    /// The label a node pattern is already known to carry: its own, or the one of the variable
+    /// it re-uses.
+    fn known_label(&self, np: &NodePat) -> Option<String> {
+        if let Some(l) = np.labels.first() {
+            return Some(l.clone());
+        }
+        let name = np.var.as_ref()?;
+        match self.vars.iter().chain(&self.outer).find(|(n, _)| n == name) {
+            Some((_, Var::Node { v, .. })) => Some(v.label.clone()),
+            _ => None,
+        }
+    }
+
+    /// An edge table read in both orientations, for an undirected hop over a self-typed edge:
+    /// `bw_s<i>` / `bw_t<i>` are the near and far endpoint columns of each orientation, the
+    /// table's own columns (and so the relationship's source, target and properties) stay as
+    /// stored. A self-loop is one row, like the stored graph returns it. The two orientations
+    /// are the rows of the table paired with 0 and 1 (`UNNEST`), then filtered.
+    fn symmetric_edge(&mut self, e: &'a EdgeTable) -> String {
+        let table = self.source_ref(&e.table, "", None);
+        let ints = [0, 1].map(|i| SqlExpr::Cast(bx(self.bind(Value::Int(i))), "BIGINT".into()));
+        let both = self.cte("x");
+        self.ctes.push((
+            both.clone(),
+            Select {
+                distinct: false,
+                items: vec![
+                    SelectItem::Star(vec![]),
+                    SelectItem::Expr(
+                        call("unnest", vec![call("list_value", ints.to_vec())]),
+                        Some("bw_o".into()),
+                    ),
+                ],
+                from: Some(table),
+                joins: vec![],
+                where_: None,
+                group_by: vec![],
+                having: None,
+                order: vec![],
+                limit: None,
+                offset: None,
+            },
+        ));
+        let column = |c: &String| SqlExpr::Column(None, c.clone());
+        let forward = bin(
+            BinOp::Eq,
+            SqlExpr::Column(None, "bw_o".into()),
+            self.bind(Value::Int(0)),
+        );
+        let pick = |a: &String, b: &String| SqlExpr::Case {
+            operand: None,
+            whens: vec![(forward.clone(), column(a))],
+            else_: Some(bx(column(b))),
+        };
+        let mut items = vec![SelectItem::Star(vec![])];
+        let mut apart = vec![];
+        for (i, (s, t)) in e.source.columns.iter().zip(&e.target.columns).enumerate() {
+            items.push(SelectItem::Expr(pick(s, t), Some(format!("bw_s{i}"))));
+            items.push(SelectItem::Expr(pick(t, s), Some(format!("bw_t{i}"))));
+            apart.push(bin(BinOp::Ne, column(s), column(t)));
+        }
+        let name = self.cte("y");
+        self.ctes.push((
+            name.clone(),
+            Select {
+                distinct: false,
+                items,
+                from: Some(TableRef {
+                    name: both,
+                    alias: String::new(),
+                    at_version: None,
+                }),
+                joins: vec![],
+                where_: Some(bin(
+                    BinOp::Or,
+                    forward.clone(),
+                    fold(BinOp::Or, false, apart),
+                )),
+                group_by: vec![],
+                having: None,
+                order: vec![],
+                limit: None,
+                offset: None,
+            },
+        ));
+        name
+    }
+
     fn hop_edge(&self, rel: &RelPat) -> Res<&'a EdgeTable> {
         if rel.length.is_some() {
             return unsup("variable-length relationship");
-        }
-        if rel.direction == Direction::Both {
-            return unsup("undirected relationship");
         }
         let ty = match rel.types.as_slice() {
             [] => return unsup("untyped relationship"),
@@ -933,28 +1047,62 @@ impl<'a> Cx<'a> {
                 &e.source
             }
         };
-
-        let hint = p
-            .hops
-            .first()
-            .map(|(r, _)| near(edges[0], r.direction).label.as_str());
-        let (mut cur_v, mut cur) = self.node(&p.start, hint, None)?;
+        // An undirected hop keeps the orientations the known labels allow. One left: it is a
+        // directed hop. Both left (a self-typed edge): both are read, see `symmetric_edge`.
+        // None left: no row can match, the directed form below adds the `FALSE`.
+        let mut dirs: Vec<(Direction, bool)> = vec![];
+        let mut left = self.known_label(&p.start);
         for ((rel, to), e) in p.hops.iter().zip(&edges) {
-            let (n, f) = (near(e, rel.direction), far(e, rel.direction));
+            let right = self.known_label(to);
+            let fits = |d: Direction| {
+                left.as_deref().is_none_or(|l| l == near(e, d).label)
+                    && right.as_deref().is_none_or(|r| r == far(e, d).label)
+            };
+            let dir = match rel.direction {
+                Direction::Both => match (fits(Direction::Out), fits(Direction::In)) {
+                    (true, true) if e.source.label == e.target.label => (Direction::Out, true),
+                    (true, true) => return unsup("undirected relationship"),
+                    (false, true) => (Direction::In, false),
+                    _ => (Direction::Out, false),
+                },
+                d => (d, false),
+            };
+            left = Some(far(e, dir.0).label.clone());
+            dirs.push(dir);
+        }
+
+        let hint = dirs.first().map(|(d, _)| near(edges[0], *d).label.as_str());
+        let (mut cur_v, mut cur) = self.node(&p.start, hint, None)?;
+        for (((rel, to), e), (dir, both)) in p.hops.iter().zip(&edges).zip(&dirs) {
+            let (n, f) = (near(e, *dir), far(e, *dir));
             if cur_v.label != n.label {
                 self.wh.push(SqlExpr::Bool(false));
             }
             let ralias = self.alias("r");
+            let (ncols, fcols, edges) = if *both {
+                let cte = self.symmetric_edge(e);
+                let name = |p: &str| -> Vec<String> {
+                    (0..n.columns.len()).map(|i| format!("bw_{p}{i}")).collect()
+                };
+                let t = TableRef {
+                    name: cte,
+                    alias: ralias.clone(),
+                    at_version: None,
+                };
+                (name("s"), name("t"), t)
+            } else {
+                let t = self.source_ref(&e.table, &ralias, None);
+                (n.columns.clone(), f.columns.clone(), t)
+            };
             let on = fold(
                 BinOp::And,
                 true,
-                n.columns
+                ncols
                     .iter()
                     .zip(&cur)
                     .map(|(ec, kc)| bin(BinOp::Eq, col(&ralias, ec), kc.clone()))
                     .collect(),
             );
-            let edges = self.source_ref(&e.table, &ralias, None);
             self.joins.push(Join {
                 kind: JoinKind::Inner,
                 right: JoinSource::Table(edges),
@@ -1003,7 +1151,7 @@ impl<'a> Cx<'a> {
                 let c = self.sx(c.e);
                 self.wh.push(c);
             }
-            (cur_v, cur) = self.node(to, Some(&f.label), Some((&ralias, &f.columns)))?;
+            (cur_v, cur) = self.node(to, Some(&f.label), Some((&ralias, &fcols)))?;
         }
         Ok(())
     }
@@ -1247,6 +1395,15 @@ impl<'a> Cx<'a> {
                 Ok(Tx::sql(call(f, vec![e]), k(Str), n))
             }
             "size" => {
+                if let Some((_, first)) = args
+                    .first()
+                    .map(|a| self.label_list(a))
+                    .transpose()?
+                    .flatten()
+                {
+                    let one = self.bind(Value::Int(1));
+                    return Ok(Tx::sql(null_if_absent(first, one), k(Integer), true));
+                }
                 let a = self.arg(args, 0)?;
                 if let Ty::Known(t) = a.ty {
                     if !matches!(t, Str | StringList) {
@@ -1488,6 +1645,17 @@ impl<'a> Cx<'a> {
                 Some(v) => Tx::val(v),
                 None => semantic(format!("missing parameter ${p}")),
             },
+            Expr::Var(v) if self.consts.iter().any(|(n, _)| n == v) => {
+                let value = self
+                    .consts
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == v)
+                    .unwrap()
+                    .1
+                    .clone();
+                Tx::val(&value)
+            }
             Expr::Var(v) => match self.var(v)? {
                 Var::Scalar {
                     alias,
@@ -1563,6 +1731,13 @@ impl<'a> Cx<'a> {
                 ))
             }
             Expr::In(a, list) => {
+                if let Some((label, first)) = self.label_list(list)? {
+                    // `x IN labels(n)` is `x IN [<its one label>]`, NULL for an absent variable.
+                    let one = Expr::List(vec![Expr::Literal(Value::Str(label))]);
+                    let t = self.expr(&Expr::In(a.clone(), Box::new(one)))?;
+                    let e = self.sx(t.e);
+                    return Ok(Tx::boolean(null_if_absent(first, e)));
+                }
                 let a = self.expr(a)?;
                 let items = self.list_items(list)?;
                 if items.is_empty() {
@@ -1616,7 +1791,23 @@ impl<'a> Cx<'a> {
                 let first = first_key(&var).expect("a node has a key");
                 Ok(Tx::boolean(null_if_absent(first, SqlExpr::Bool(holds))))
             }
-            Expr::Index(..) | Expr::Slice(..) => unsup("index or slice"),
+            Expr::Index(base, index) => {
+                let (Some((label, first)), Some(k)) = (self.label_list(base)?, int_literal(index))
+                else {
+                    return unsup("index or slice");
+                };
+                // A one-element list: `[0]` and `[-1]` are the label, anything else is NULL.
+                if k != 0 && k != -1 {
+                    return Ok(Tx::null());
+                }
+                let b = self.bind(Value::Str(label));
+                Ok(Tx::sql(
+                    null_if_absent(first, b),
+                    Ty::Known(ScalarKind::String),
+                    true,
+                ))
+            }
+            Expr::Slice(..) => unsup("index or slice"),
             Expr::Case {
                 operand,
                 whens,
@@ -1661,7 +1852,28 @@ impl<'a> Cx<'a> {
                 ))
             }
             Expr::ListComp { .. } => unsup("list comprehension"),
-            Expr::Quantifier { .. } => unsup("quantifier"),
+            Expr::Quantifier {
+                kind,
+                var,
+                list,
+                predicate,
+            } => {
+                let Some((label, first)) = self.label_list(list)? else {
+                    return unsup("quantifier");
+                };
+                // Over the one-element `labels(n)`, `any`, `all` and `single` are the predicate
+                // itself and `none` its negation; an absent variable makes the list NULL.
+                self.consts.push((var.clone(), Value::Str(label)));
+                let p = self.expr(predicate);
+                self.consts.pop();
+                let p = self.sx(p?.e);
+                let p = if *kind == Quantifier::None {
+                    SqlExpr::Not(bx(p))
+                } else {
+                    p
+                };
+                Ok(Tx::boolean(null_if_absent(first, p)))
+            }
             Expr::Reduce { .. } => unsup("reduce"),
             Expr::MapProjection { .. } => unsup("map projection"),
             Expr::Exists(_) => unsup("EXISTS"),

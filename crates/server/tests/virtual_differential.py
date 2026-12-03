@@ -343,7 +343,14 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer) WHERE c.entity_id < '4' RETURN *", {}),
     (False, "MATCH (s:Store) RETURN s", {}),
     (False, "MATCH (p:Product) RETURN p", {}),
+    # Phase 1: undirected typed relationships, labels() forms, label inference.
+    (False, "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT]-(x) RETURN x.entity_id", {}),
+    (False, "MATCH (p:Product)-[r:BOUGHT]-(c) WHERE p.entity_id = 'sku-01' RETURN c.entity_id, r.qty", {}),
+    (False, "MATCH (c:Customer)-[:VISITED]-(s:Store {region: 'norte'}) RETURN s.entity_id, count(*) AS n", {}),
+    (False, "MATCH (a)-[:VISITED]->(b) RETURN labels(a)[0] AS a, labels(b)[0] AS b, count(*) AS n", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '4' RETURN labels(c) AS l, 'Customer' IN labels(c) AS i, labels(c)[0] AS f", {}),
 ]
+
 
 # differential.py queries with no counterpart above, and why. A construct outside V1 is still
 # checked through OUT_OF_SCOPE (one query per construct, not one per dropped query).
@@ -403,7 +410,7 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN replace(c.name, 'a', '_') AS e LIMIT 1",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT*1..2]->(x) RETURN x.entity_id",
     "MATCH p = (c:Customer {entity_id: '1'})-[:BOUGHT]->(x) RETURN p",
-    "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT]-(x) RETURN x.entity_id",
+    "MATCH (a)-[:BOUGHT]-(b) RETURN count(*) AS c",  # phase 3: both orientations, different endpoint labels
     "MATCH (c:Customer {entity_id: '1'})-[r]->(x) RETURN type(r)",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT|VISITED]->(x) RETURN x.entity_id",
     "MATCH (n:Customer:Product) RETURN count(n)",

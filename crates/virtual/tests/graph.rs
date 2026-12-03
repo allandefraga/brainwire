@@ -743,3 +743,90 @@ fn virtual_node_ids_fit_a_bolt_integer() {
         }
     }
 }
+
+#[test]
+fn labels_folds_return_constants_and_null_for_absent_variables() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 3}) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) \
+         RETURN labels(c)[0], labels(c)[1], size(labels(c)), 'Customer' IN labels(c), \
+                any(l IN labels(c) WHERE l = 'Customer'), none(l IN labels(c) WHERE l = 'Customer'), \
+                labels(p)[0], size(labels(p)), 'Product' IN labels(p), any(l IN labels(p) WHERE true)",
+    );
+    let null = || Out::Value(Value::Null);
+    let b = |v| Out::Value(Value::Bool(v));
+    assert_eq!(
+        r,
+        vec![vec![
+            st("Customer"),
+            null(),
+            int(1),
+            b(true),
+            b(true),
+            b(false),
+            null(),
+            null(),
+            null(),
+            null()
+        ]]
+    );
+}
+
+#[test]
+fn undirected_typed_relationship_reads_the_one_possible_orientation() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let q = "MATCH (p:Product {sku: 'B-2'})-[r:BOUGHT]-(c) RETURN c.customer_id AS id, r.quantity AS q ORDER BY id";
+    assert_eq!(
+        rows(&g, q),
+        vec![vec![int(1), int(5)], vec![int(2), int(1)]]
+    );
+    // An impossible label pair matches nothing.
+    assert!(rows(
+        &g,
+        "MATCH (a:Customer)-[r:BOUGHT]-(b:Customer) RETURN count(r) AS c"
+    )
+    .iter()
+    .all(|r| r[0] == int(0)));
+}
+
+#[test]
+fn undirected_self_typed_relationship_returns_a_self_loop_once() {
+    let d = tempfile::tempdir().unwrap();
+    let setup = "
+CREATE TABLE people(id VARCHAR, name VARCHAR);
+INSERT INTO people VALUES ('a','Ana'), ('b','Bo'), ('c','Cy');
+CREATE TABLE knows(edge_id VARCHAR, from_id VARCHAR, to_id VARCHAR);
+INSERT INTO knows VALUES ('k1','a','b'), ('k2','b','a'), ('k3','c','c'), ('k4','a','c');";
+    let json = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},"governed":false,
+ "nodes":[{"label":"Person","table":"people","key":["id"],"properties":{"name":"name"}}],
+ "edges":[{"type":"KNOWS","table":"knows","key":["edge_id"],
+   "source":{"label":"Person","columns":["from_id"]},
+   "target":{"label":"Person","columns":["to_id"]},"properties":{}}]}"#;
+    let g = graph_in(d.path(), setup, json);
+    let r = rows(
+        &g,
+        "MATCH (a:Person {id: 'c'})-[r:KNOWS]-(b) RETURN b.id AS b, r.edge_id AS e ORDER BY e",
+    );
+    assert_eq!(r, vec![vec![st("c"), st("k3")], vec![st("a"), st("k4")]]);
+    let r = rows(
+        &g,
+        "MATCH (a:Person {id: 'a'})-[r:KNOWS]-(b) RETURN b.id AS b, r.edge_id AS e ORDER BY e",
+    );
+    assert_eq!(
+        r,
+        vec![
+            vec![st("b"), st("k1")],
+            vec![st("b"), st("k2")],
+            vec![st("c"), st("k4")]
+        ]
+    );
+    // The relationship still reports its stored direction.
+    let r = rows(
+        &g,
+        "MATCH (a:Person {id: 'b'})-[r:KNOWS]-(b {id: 'a'}) RETURN r.edge_id AS e ORDER BY e",
+    );
+    assert_eq!(r, vec![vec![st("k1")], vec![st("k2")]]);
+}
