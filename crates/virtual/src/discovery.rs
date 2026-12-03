@@ -218,7 +218,25 @@ pub fn host() -> Result<Arc<Host>, String> {
     let dir = DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let host = Arc::new(Host::open(dir.as_deref())?);
     *slot = Some(host.clone());
+    static CLOSE_AT_EXIT: std::sync::Once = std::sync::Once::new();
+    CLOSE_AT_EXIT.call_once(|| {
+        // SAFETY: registers a plain `extern "C"` function with the C runtime.
+        unsafe { atexit(close_host) };
+    });
     Ok(host)
+}
+
+extern "C" {
+    fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+}
+
+/// Closes the host before the C++ static destructors run at exit. Left open, RocksDB's
+/// background threads could take a lock those destructors already destroyed, which aborts the
+/// process ("pthread read lock: Invalid argument") after an otherwise clean run.
+extern "C" fn close_host() {
+    if let Ok(mut slot) = HOST.try_lock() {
+        slot.take();
+    }
 }
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {
