@@ -3,6 +3,8 @@ pub mod catalog;
 pub mod check;
 pub mod ddl;
 #[cfg(feature = "duckdb")]
+pub mod discovery;
+#[cfg(feature = "duckdb")]
 pub mod duck;
 pub mod error;
 #[cfg(feature = "duckdb")]

@@ -830,3 +830,138 @@ INSERT INTO knows VALUES ('k1','a','b'), ('k2','b','a'), ('k3','c','c'), ('k4','
     );
     assert_eq!(r, vec![vec![st("k1")], vec![st("k2")]]);
 }
+
+// ---- Phase 2: catalog inspection answered from the mapping
+
+fn names(rows: &[Vec<Out>]) -> Vec<String> {
+    rows.iter()
+        .map(|r| match &r[0] {
+            Out::Value(Value::Str(s)) => s.clone(),
+            o => panic!("{o:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn adapter_discovery_calls_answer_from_the_mapping() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let components = rows(
+        &g,
+        "CALL dbms.components() YIELD name, versions RETURN name, versions",
+    );
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0][0], st("Brainwire"));
+    assert_eq!(
+        components[0][1],
+        Out::Value(Value::List(vec![Value::Str(
+            env!("CARGO_PKG_VERSION").into()
+        )]))
+    );
+
+    let schema = rows(
+        &g,
+        "CALL db.schema() YIELD nodes, relationships RETURN nodes, relationships",
+    );
+    assert_eq!(schema.len(), 1);
+    let (Out::Value(Value::List(nodes)), Out::Value(Value::List(rels))) =
+        (&schema[0][0], &schema[0][1])
+    else {
+        panic!("{schema:?}");
+    };
+    let labels: Vec<_> = nodes
+        .iter()
+        .map(|n| match n {
+            Value::Map(m) => m["label"].clone(),
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            Value::Str("Customer".into()),
+            Value::Str("Product".into()),
+            Value::Str("Region".into())
+        ]
+    );
+    let Value::Map(customer) = &nodes[0] else {
+        panic!()
+    };
+    let strs = |l: &[&str]| Value::List(l.iter().map(|s| Value::Str((*s).into())).collect());
+    assert_eq!(
+        customer["properties"],
+        strs(&["entity_id", "customer_id", "name", "segment"])
+    );
+    let Value::Map(types) = &customer["propertyTypes"] else {
+        panic!("{customer:?}")
+    };
+    assert_eq!(types["customer_id"], Value::Str("integer".into()));
+    assert_eq!(types["name"], Value::Str("string".into()));
+    let Value::Map(bought) = &rels[0] else {
+        panic!()
+    };
+    assert_eq!(bought["name"], Value::Str("BOUGHT".into()));
+    assert_eq!(bought["source"], Value::Str("Customer".into()));
+    assert_eq!(bought["target"], Value::Str("Product".into()));
+
+    let indexes = rows(
+        &g,
+        "CALL db.indexes() YIELD label, property, state RETURN label, property, state",
+    );
+    assert!(indexes.is_empty());
+}
+
+#[test]
+fn name_listings_and_empty_index_inventories() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    assert_eq!(
+        names(&rows(&g, "CALL db.labels() YIELD label RETURN label")),
+        ["Customer", "Product", "Region"]
+    );
+    assert_eq!(
+        names(&rows(
+            &g,
+            "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType"
+        )),
+        ["BOUGHT"]
+    );
+    let keys = names(&rows(
+        &g,
+        "CALL db.propertyKeys() YIELD propertyKey WHERE propertyKey STARTS WITH 'c' RETURN propertyKey",
+    ));
+    assert_eq!(keys, ["code", "country", "customer_id"]);
+    for q in ["SHOW INDEXES", "CALL db.showIndexes()", "CALL db.indexes()"] {
+        assert!(rows(&g, q).is_empty(), "{q}");
+    }
+}
+
+#[test]
+fn discovery_is_the_same_for_every_reader_and_other_calls_stay_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let g = governed(d.path());
+    let q = "CALL db.schema() YIELD nodes RETURN nodes";
+    let open = rows(&g, q);
+    for v in [vis(&["user:a"], None), vis(&["user:nobody"], None)] {
+        let seen = go(&mut g.begin(Some(&v)).unwrap(), q, &[]).unwrap().rows;
+        assert_eq!(seen, open);
+    }
+    for q in [
+        "CALL db.memory() YIELD poolLimitBytes RETURN poolLimitBytes",
+        "CALL db.createLabel('X')",
+        "CALL graph.degree()",
+        "CALL db.labels() YIELD label MATCH (c:Customer) RETURN label",
+    ] {
+        let e = go(&mut g.begin(None).unwrap(), q, &[]).err().unwrap();
+        assert!(matches!(e, VirtualError::Unsupported { .. }), "{q}: {e:?}");
+    }
+    // The stored executor's own refusal, with its code.
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "CALL db.labels(1) YIELD label RETURN label",
+        &[],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError");
+}

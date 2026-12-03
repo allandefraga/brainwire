@@ -674,3 +674,65 @@ fn bolt_returns_virtual_nodes_and_relationships() {
     assert_eq!(text(&r[7]), "v:Product:A-1");
     assert_eq!((&r[1], &r[2]), (&c[0], &p[0]));
 }
+
+#[test]
+fn bolt_answers_the_adapter_discovery_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (_server, address) = serve(dir.path(), &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    let components = bolt
+        .read(
+            "shop",
+            "CALL dbms.components() YIELD name, versions RETURN name, versions",
+        )
+        .unwrap();
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0][0], PackValue::String("Brainwire".into()));
+    assert_eq!(
+        components[0][1],
+        PackValue::List(vec![PackValue::String(env!("CARGO_PKG_VERSION").into())])
+    );
+    let schema = bolt
+        .read(
+            "shop",
+            "CALL db.schema() YIELD nodes, relationships RETURN nodes, relationships",
+        )
+        .unwrap();
+    let PackValue::List(nodes) = &schema[0][0] else {
+        panic!("{schema:?}");
+    };
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].get("label"),
+        Some(&PackValue::String("Customer".into()))
+    );
+    assert_eq!(schema[0][1], PackValue::List(vec![]));
+    let indexes = bolt
+        .read(
+            "shop",
+            "CALL db.indexes() YIELD label, property, state RETURN label, property, state",
+        )
+        .unwrap();
+    assert!(indexes.is_empty());
+    let failure = bolt.read("shop", "CALL db.memory()").unwrap_err();
+    assert_eq!(code(&failure), "Neo.ClientError.Statement.NotSupported");
+}
+
+#[test]
+fn a_read_only_delegate_may_inspect_under_any_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (key, value) = delegate_policy(dir.path());
+    let (_server, address) = serve(dir.path(), &[(&key, value)]);
+    let mut bolt = Bolt::connect(&address, Some("delegate"));
+    let q = "CALL db.labels() YIELD label RETURN label";
+    for who in ["user:a", "user:nobody"] {
+        bolt.begin("shop", Some(visible_to(who)));
+        assert_eq!(names(bolt.query(q, vec![]).unwrap()), ["Customer"]);
+        bolt.commit();
+    }
+    // Without visibility a delegate is denied before any procedure runs, as on a stored graph.
+    let mut denied = Bolt::connect(&address, Some("delegate"));
+    assert!(denied.read("shop", q).is_err());
+}

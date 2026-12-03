@@ -1103,6 +1103,32 @@ fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
     })
 }
 
+/// Runs a read-only catalog inspection (`CALL db.schema()`, `db.labels()`, `SHOW INDEXES`, ...) against
+/// `catalog` instead of the one stored in `db`, with exactly the YIELD/WHERE/RETURN forms, row
+/// shapes and errors of a stored graph. A host that has a schema but no store of its own (a virtual
+/// graph) passes an empty `db`; nothing is read from or written to it.
+pub fn run_catalog_query(
+    db: &Database,
+    catalog: Catalog,
+    query: &str,
+    params: &BTreeMap<String, Value>,
+    visibility: Option<ReadVisibility>,
+) -> Result<QueryOutput, ExecError> {
+    let mut transaction = QueryTransaction::begin(db)?;
+    transaction.catalog = catalog;
+    if let Some(visibility) = visibility {
+        transaction = transaction.with_read_visibility(visibility)?;
+    }
+    transaction.run_with_access(
+        query,
+        params,
+        QueryAccess {
+            write: false,
+            instance_admin: false,
+        },
+    )
+}
+
 /// Execute and atomically commit a single query.
 pub fn execute(
     db: &Database,

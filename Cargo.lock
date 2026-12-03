@@ -501,6 +501,7 @@ version = "0.26.0-beta.1"
 dependencies = [
  "brainwire-core",
  "brainwire-cypher",
+ "brainwire-store",
  "duckdb",
  "proptest",
  "serde",

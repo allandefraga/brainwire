@@ -1,17 +1,19 @@
 //! Runs a Cypher query on a virtual graph: translate, execute on the source, rebuild `Out`s.
+use crate::discovery;
 use crate::duck::{ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{entity_id, SourceSpec, VirtualMapping};
 use crate::translate::{translate, ColumnTypes, OutputColumn, TranslateError, TranslateOptions};
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::ids::{NodeId, TypeId};
+use brainwire_core::schema::ScalarType;
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::Clause;
 use brainwire_cypher::{
     ExecError, ExternalQueryBudget, NodeOut, Out, QueryOutput, RelationshipOut,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Virtual node ids use the highest partition whose ids still fit Bolt's signed 64-bit integer
 /// (partition 1023 would set bit 63); stored graphs use partition 0.
@@ -23,6 +25,9 @@ struct Inner {
     source: DuckSource,
     column_types: ColumnTypes,
     temporal: BTreeMap<String, BTreeSet<String>>,
+    property_types: discovery::PropertyTypes,
+    /// The empty store catalog inspections run on, opened by the first one.
+    host: OnceLock<Result<discovery::Host, String>>,
 }
 
 #[derive(Clone)]
@@ -43,6 +48,7 @@ impl VirtualGraph {
         let source = DuckSource::open(&mapping.source, options)?;
         let mut column_types = ColumnTypes::new();
         let mut temporal = BTreeMap::new();
+        let mut property_types = discovery::PropertyTypes::new();
         {
             let txn = source.begin(None)?;
             let tables = mapping
@@ -59,6 +65,12 @@ impl VirtualGraph {
                     .filter(|(_, t)| *t == ColumnType::Temporal)
                     .map(|(c, _)| c.clone())
                     .collect();
+                property_types.insert(
+                    table.clone(),
+                    cols.iter()
+                        .filter_map(|(c, t)| Some((c.clone(), property_type(t)?)))
+                        .collect(),
+                );
                 temporal.insert(table.clone(), dates);
                 column_types.insert(
                     table.clone(),
@@ -75,6 +87,8 @@ impl VirtualGraph {
                 source,
                 column_types,
                 temporal,
+                property_types,
+                host: OnceLock::new(),
             }),
         })
     }
@@ -96,6 +110,17 @@ pub struct VirtualTxn {
     graph: Arc<Inner>,
     txn: SourceTxn,
     visibility: Option<ReadVisibility>,
+}
+
+/// The scalar type a stored graph would declare for a column; lists and other types are untyped.
+fn property_type(t: &ColumnType) -> Option<ScalarType> {
+    Some(match t {
+        ColumnType::Boolean => ScalarType::Boolean,
+        ColumnType::Integer => ScalarType::Integer,
+        ColumnType::Float => ScalarType::Float,
+        ColumnType::String | ColumnType::Temporal => ScalarType::String,
+        ColumnType::StringList | ColumnType::Other(_) => return None,
+    })
 }
 
 fn exec(e: ExecError) -> VirtualError {
@@ -222,6 +247,28 @@ impl VirtualTxn {
             return Err(VirtualError::ReadOnly);
         }
         let g = self.graph.clone();
+        if !explain && discovery::is_discovery(&parsed) {
+            let host = g
+                .host
+                .get_or_init(discovery::Host::open)
+                .as_ref()
+                .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
+            let catalog = discovery::catalog(&g.mapping, &g.property_types);
+            return brainwire_cypher::run_catalog_query(
+                host.db(),
+                catalog,
+                text,
+                params,
+                self.visibility.clone(),
+            )
+            .map_err(|e| match e {
+                ExecError::TimedOut
+                | ExecError::MemoryLimit { .. }
+                | ExecError::MemoryPoolExhausted { .. }
+                | ExecError::ProcessMemoryLimit { .. } => exec(e),
+                e => VirtualError::Procedure(e),
+            });
+        }
         let options = TranslateOptions {
             visibility_filter: self.visibility.is_some(),
             snapshot: self.txn.snapshot(),

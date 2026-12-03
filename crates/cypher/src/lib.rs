@@ -17,7 +17,8 @@ pub use parser::{parse, ParseError};
 
 pub mod exec;
 pub use exec::{
-    execute, execute_with_limits, ExecError, ExecutionLimits, ExternalQueryBudget, LazyRun,
-    NodeOut, Out, PathOut, PreparedReplication, QueryAccess, QueryMemoryPool, QueryMemoryUsage,
-    QueryOutput, QueryStream, QueryTransaction, QueryTransactionState, RelationshipOut, RunOutput,
+    execute, execute_with_limits, run_catalog_query, ExecError, ExecutionLimits,
+    ExternalQueryBudget, LazyRun, NodeOut, Out, PathOut, PreparedReplication, QueryAccess,
+    QueryMemoryPool, QueryMemoryUsage, QueryOutput, QueryStream, QueryTransaction,
+    QueryTransactionState, RelationshipOut, RunOutput,
 };

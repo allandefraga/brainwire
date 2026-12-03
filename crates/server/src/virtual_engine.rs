@@ -28,7 +28,7 @@ const WATCH_SLICE: Duration = Duration::from_millis(10);
 
 fn virtual_error(e: VirtualError) -> EngineError {
     match e {
-        VirtualError::Memory(e) => execution_error(e),
+        VirtualError::Memory(e) | VirtualError::Procedure(e) => execution_error(e),
         e => error(e.code(), e.to_string()),
     }
 }

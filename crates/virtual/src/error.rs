@@ -23,6 +23,9 @@ pub enum VirtualError {
     Source(String),
     #[error(transparent)]
     Memory(ExecError),
+    /// A catalog inspection refused or failed in the stored executor, with the stored code.
+    #[error("{0}")]
+    Procedure(ExecError),
     #[error("query execution deadline exceeded")]
     TimedOut,
     #[error("query cancelled")]
@@ -40,6 +43,15 @@ impl VirtualError {
             Self::TypeMismatch(_) => "Neo.ClientError.Statement.TypeError",
             Self::Arithmetic(_) => "Neo.ClientError.Statement.ArithmeticError",
             Self::Mapping(_) | Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
+            Self::Procedure(e) => match e {
+                ExecError::Syntax(_) | ExecError::Unsupported(_) => {
+                    "Neo.ClientError.Statement.SyntaxError"
+                }
+                ExecError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
+                ExecError::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
+                ExecError::ParameterMissing(_) => "Neo.ClientError.Statement.ParameterMissing",
+                _ => "Neo.DatabaseError.General.UnknownError",
+            },
             Self::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
             Self::Cancelled => "Neo.TransientError.Transaction.Terminated",
             Self::AclRecheck => "Neo.DatabaseError.General.UnknownError",
