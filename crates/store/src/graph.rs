@@ -909,6 +909,13 @@ pub fn set_node_acl(txn: &mut Txn, id: NodeId, acl: &NodeAcl) -> Result<(), Grap
     Ok(())
 }
 
+/// Remove a node's private ACL metadata, leaving it as a node that was never stamped.
+pub fn clear_node_acl(txn: &mut Txn, id: NodeId) -> Result<(), GraphError> {
+    txn.visit_prefix_for_update::<GraphError>(Cf::Acl, &id.0.to_be_bytes(), |_, _| Ok(()))?;
+    txn.delete(Cf::Acl, node_key(id));
+    Ok(())
+}
+
 fn has_document_id(catalog: Option<&Catalog>, id: NodeId, row: &Row) -> bool {
     let declared = catalog
         .and_then(|catalog| catalog.node_types.iter().find(|ty| ty.id == id.type_id()))

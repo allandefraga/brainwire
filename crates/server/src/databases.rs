@@ -195,6 +195,28 @@ impl Databases {
         .map_err(|error| format!("cannot create typed database {name}: {error}"))
     }
 
+    /// Creates a new graph with `mapping` applied, as `db create --ontology` does, without
+    /// opening the registry; the caller then opens it with `open_existing`.
+    #[cfg(feature = "virtual-duckdb")]
+    pub(crate) fn create_with_ontology(
+        config: &Config,
+        name: &str,
+        mapping: &brainwire_core::schema::GraphMapping,
+    ) -> Result<(), String> {
+        if mapping.has_property_types() {
+            return Self::create_typed(config, name, mapping);
+        }
+        if !valid_name(name) {
+            return Err(format!("invalid database name {name:?}"));
+        }
+        Self::check_standalone_config(config)?;
+        Database::open(&config.server.data_dir.join(name), &resources(config)?)
+            .map_err(|error| format!("cannot create database {name}: {error}"))?
+            .apply_ontology(mapping)
+            .map_err(|error| format!("cannot apply ontology: {error}"))?;
+        Ok(())
+    }
+
     fn open(config: &Config, discover: bool) -> Result<Self, String> {
         let data_dir = config.server.data_dir.clone();
         fs::create_dir_all(&data_dir)

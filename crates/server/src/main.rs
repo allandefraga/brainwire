@@ -8,6 +8,10 @@ mod config;
 mod cypher;
 mod databases;
 mod engine;
+// The `vgraph materialize` command arrives with the CLI; until then only the tests call it.
+#[cfg(feature = "virtual-duckdb")]
+#[cfg_attr(not(test), allow(dead_code))]
+mod materialize;
 mod memory_pressure;
 mod probe;
 mod process_memory;
