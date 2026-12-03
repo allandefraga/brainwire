@@ -471,8 +471,10 @@ impl Database {
         for tag in [
             DROP_JOB,
             crate::relationship_index::DROP_JOB,
+            crate::fulltext::DROP_JOB,
             BUILD_JOB,
             crate::relationship_index::BUILD_JOB,
+            crate::fulltext::BUILD_JOB,
         ] {
             job = take_keys(1, |visit| {
                 txn.visit_prefix(Cf::Meta, tag, |key, _| visit(key))
@@ -489,6 +491,10 @@ impl Database {
             drop_batch(&mut txn, &job, batch)?;
         } else if job.starts_with(BUILD_JOB) {
             build_batch(&mut txn, &job, batch)?;
+        } else if job.starts_with(crate::fulltext::DROP_JOB) {
+            crate::fulltext::drop_batch(&mut txn, &job, batch)?;
+        } else if job.starts_with(crate::fulltext::BUILD_JOB) {
+            crate::fulltext::build_batch(&mut txn, &job)?;
         } else {
             crate::relationship_index::step(&mut txn, &job, batch)?;
         }

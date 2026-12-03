@@ -264,6 +264,14 @@ fn drop_frees_the_name_and_reuses_the_id_only_after_cleanup() {
             false
         )]
     );
+    // Once the drop job has removed id 0's keys, the id is free again.
+    db.build_pending_indexes().unwrap();
+    assert!(!job(&db, "fulltext-drop/", 0));
+    run(
+        &db,
+        "CREATE FULLTEXT INDEX titles FOR (t:Ticket) ON EACH [t.title]",
+    );
+    assert_eq!(fulltext(&db, "Ticket")[1].id, 0);
 }
 
 #[test]

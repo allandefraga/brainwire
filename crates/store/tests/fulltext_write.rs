@@ -210,15 +210,29 @@ fn unrelated_changes_write_nothing() {
         &[("title", text("Falha no deploy")), ("body", Value::Int(1))],
     );
     let before = index_keys(&db, id);
-    // The same catalog without the full-text index: the reference for what an
+    // The same graph without the full-text index: the reference for what an
     // unrelated write stages (bytes of writes and dependencies).
-    let mut plain = catalog.clone();
-    plain
-        .node_types
+    let plain_dir = tempfile::tempdir().unwrap();
+    let plain_res = Resources::new(StoreConfig::for_tests());
+    let plain_db = Database::open(plain_dir.path(), &plain_res).unwrap();
+    let mut mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
+    mapping
+        .nodes
         .iter_mut()
-        .for_each(|ty| ty.fulltext.clear());
+        .for_each(|spec| spec.fulltext_fields.clear());
+    let plain = plain_db.apply_ontology(&mapping).unwrap();
+    write(
+        &plain_db,
+        &plain,
+        "t1",
+        &[("title", text("Falha no deploy")), ("body", Value::Int(1))],
+    );
 
-    let staged = |catalog: &Catalog| {
+    fn staged<'a>(
+        db: &'a Database,
+        catalog: &Catalog,
+        node: NodeId,
+    ) -> brainwire_store::txn::Txn<'a> {
         let mut txn = db.begin();
         graph::merge_node(
             &mut txn,
@@ -243,9 +257,9 @@ fn unrelated_changes_write_nothing() {
         )
         .unwrap();
         txn
-    };
-    let reference = staged(&plain).estimated_memory_bytes();
-    let txn = staged(&catalog);
+    }
+    let reference = staged(&plain_db, &plain, node).estimated_memory_bytes();
+    let txn = staged(&db, &catalog, node);
     // Nothing full-text is staged or read for update.
     assert_eq!(txn.estimated_memory_bytes(), reference);
     txn.commit().unwrap();

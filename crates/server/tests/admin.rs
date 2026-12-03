@@ -43,6 +43,37 @@ fn check_audits_only_the_named_existing_graph() {
 }
 
 #[test]
+fn db_check_audits_fulltext_indexes() {
+    use brainwire_store::db::{Database, Resources, StoreConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let resources = Resources::new(StoreConfig::for_tests());
+    let db = Database::open(&dir.path().join("data/tickets"), &resources).unwrap();
+    let mapping = serde_json::from_str(
+        r#"{"version":"1","nodes":[{"label":"Ticket","properties":["title"],"fulltext_fields":["title"]}]}"#,
+    )
+    .unwrap();
+    let catalog = db.apply_ontology(&mapping).unwrap();
+    let mut txn = db.begin();
+    let props = [(
+        "title".to_string(),
+        brainwire_core::value::Value::Str("deploy failed".into()),
+    )]
+    .into();
+    brainwire_store::graph::merge_node(&mut txn, &catalog, "Ticket", "t1", &props).unwrap();
+    txn.commit().unwrap();
+    db.build_pending_indexes().unwrap();
+    drop(db);
+
+    let checked = command(&dir)
+        .args(["db", "check", "tickets", "--json"])
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let checked: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(checked["fulltext_indexes"], 1);
+}
+
+#[test]
 fn check_refuses_missing_invalid_and_corrupt_targets_without_creating_graphs() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["missing", "..", "/absolute"] {

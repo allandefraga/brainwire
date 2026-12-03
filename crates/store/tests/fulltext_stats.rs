@@ -297,7 +297,10 @@ fn drop_removes_the_stats() {
     assert_eq!(db.fulltext_stats(index.id).documents, 1);
     txn.commit().unwrap();
     assert_eq!(db.fulltext_stats(index.id), IndexStats::default());
-    // A writer holding the old catalog cannot bring the dropped id back.
-    write(&db, &catalog, "b", &[("title", "stale catalog")]);
+    // A writer holding the old catalog is refused, so the dropped id stays gone.
+    let mut txn = db.begin();
+    let stale = props(&[("title", "stale catalog")]);
+    assert!(graph::merge_node(&mut txn, &catalog, "Ticket", "b", &stale).is_err());
+    drop(txn);
     assert_eq!(db.fulltext_stats(index.id), IndexStats::default());
 }

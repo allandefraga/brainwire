@@ -18,9 +18,9 @@ use brainwire_core::keys::put_bytes;
 use brainwire_core::schema::{Catalog, FulltextIndex, FulltextState, GraphMapping, NodeType};
 use brainwire_core::value::Value;
 
-use crate::catalog::{self, index_name_exists, store_next};
+use crate::catalog::{self, index_name_exists, store_next, take_keys};
 use crate::db::{Database, StoreError};
-use crate::graph::GraphError;
+use crate::graph::{catalog_error, decode_node, node_id_value, GraphError, CATALOG_KEY};
 use crate::txn::{Cf, Txn};
 
 pub(crate) const BUILD_JOB: &[u8] = b"fulltext-build/";
@@ -422,6 +422,7 @@ pub(crate) fn maintain(
     new: &Row,
 ) -> Result<(), GraphError> {
     use crate::graph::property_value;
+    check_declarations(txn, ty)?;
     for index in &ty.fulltext {
         let text = |row, field: &String| match property_value(row, ty, field) {
             Some(Value::Str(text)) => Some(text),
@@ -473,6 +474,282 @@ pub(crate) fn maintain(
         }
     }
     Ok(())
+}
+
+/// The writer's full-text declarations of `ty` must be the transaction's
+/// own. A writer holding an older catalog could otherwise put keys under an
+/// id that a drop freed and a new index reused, or skip an index it does not
+/// know. Reading the catalog for update also makes a catalog change that
+/// commits after this transaction began conflict at commit. State is
+/// ignored: populating and ready indexes are maintained alike.
+fn check_declarations(txn: &mut Txn, ty: &NodeType) -> Result<(), GraphError> {
+    let bytes = txn
+        .get_for_update(Cf::Meta, CATALOG_KEY)?
+        .unwrap_or_default();
+    // ponytail: one catalog read per node write, parsed once per transaction
+    // unless the transaction rewrites the catalog.
+    if txn.fulltext.catalog.as_ref().map(|(seen, _)| seen) != Some(&bytes) {
+        let catalog = match bytes.is_empty() {
+            true => None,
+            false => Some(serde_json::from_slice(&bytes).map_err(catalog_error)?),
+        };
+        txn.fulltext.catalog = Some((bytes, catalog));
+    }
+    let current = txn
+        .fulltext
+        .catalog
+        .as_ref()
+        .and_then(|(_, catalog)| catalog.as_ref())
+        .and_then(|catalog| catalog.node_types.iter().find(|now| now.id == ty.id))
+        .map_or(&[][..], |now| now.fulltext.as_slice());
+    let same = current.len() == ty.fulltext.len()
+        && current.iter().zip(&ty.fulltext).all(|(a, b)| {
+            a.id == b.id && a.name == b.name && a.fields == b.fields && a.analyzer == b.analyzer
+        });
+    match same {
+        true => Ok(()),
+        false => Err(GraphError::Catalog(
+            "catalog changed; reload catalog".into(),
+        )),
+    }
+}
+
+/// Nodes one build batch reads at most, and the posting keys after which
+/// it stops (§8).
+const BUILD_NODES: usize = 256;
+const BUILD_POSTINGS: usize = 65_536;
+
+fn job_id(job: &[u8], tag: &[u8]) -> Result<u32, StoreError> {
+    <[u8; 4]>::try_from(&job[tag.len()..])
+        .map(u32::from_be_bytes)
+        .map_err(|_| StoreError::Corrupt("full-text job key".into()))
+}
+
+/// One batch of a `fulltext-build/<id>` job: index the next nodes of the
+/// label after the cursor kept in the job value. Every node and its document
+/// key are read for update, so a writer of the same node that commits first
+/// makes this batch conflict; the driver retries it. A node that already has
+/// a document entry was maintained by a writer and is skipped. The last
+/// batch marks the index ready and deletes the job.
+#[doc(hidden)]
+pub fn build_batch(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
+    let cursor = txn.get_for_update(Cf::Meta, job)?;
+    let id = job_id(job, BUILD_JOB)?;
+    let mut catalog = catalog::load(txn)?;
+    let found = catalog.node_types.iter().find_map(|ty| {
+        ty.fulltext
+            .iter()
+            .find(|index| index.id == id && index.state == FulltextState::Populating)
+            .map(|index| (ty.clone(), index.clone()))
+    });
+    let Some((ty, index)) = found else {
+        txn.delete(Cf::Meta, job.to_vec());
+        return Ok(());
+    };
+    let (lo, hi) = NodeId::type_range(0, ty.id)?;
+    let start = match cursor.as_deref() {
+        Some(last) if !last.is_empty() => node_id_value(last)?.0 + 1,
+        _ => lo.0,
+    };
+    let keys = take_keys(BUILD_NODES, |visit| {
+        txn.visit_range(
+            Cf::Node,
+            &start.to_be_bytes(),
+            &(hi.0 + 1).to_be_bytes(),
+            |key, _| visit(key),
+        )
+    })?;
+    let mut postings = 0;
+    let mut last = None;
+    for key in &keys {
+        last = Some(key);
+        let node = node_id_value(key)?;
+        let Some(bytes) = txn.get_for_update(Cf::Node, key)? else {
+            continue;
+        };
+        let entry_key = doc_key(id, node);
+        if txn.get_for_update(Cf::Idx, &entry_key)?.is_some() {
+            continue;
+        }
+        let (_, row) = decode_node(&bytes)?;
+        let Some(doc) = analyze_document(&index, &ty, &row) else {
+            continue;
+        };
+        for (term, hits) in &doc.postings {
+            txn.put(Cf::Idx, posting_key(id, term, node), encode_posting(hits));
+        }
+        postings += doc.postings.len();
+        stage_doc_change(txn, id, None, Some(&doc.entry));
+        txn.put(Cf::Idx, entry_key, encode_doc(&doc.entry));
+        if postings >= BUILD_POSTINGS {
+            break;
+        }
+    }
+    match last {
+        Some(last) if keys.len() == BUILD_NODES || postings >= BUILD_POSTINGS => {
+            txn.put(Cf::Meta, job.to_vec(), last.clone());
+        }
+        _ => {
+            for declared in catalog
+                .node_types
+                .iter_mut()
+                .flat_map(|ty| &mut ty.fulltext)
+            {
+                if declared.id == id {
+                    declared.state = FulltextState::Ready;
+                }
+            }
+            // Same schema, so the version stays.
+            catalog::store(txn, &catalog)?;
+            txn.delete(Cf::Meta, job.to_vec());
+        }
+    }
+    Ok(())
+}
+
+/// One batch of a `fulltext-drop/<id>` job: delete up to `batch` keys of the
+/// id; the job ends with the batch that finds fewer.
+pub(crate) fn drop_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError> {
+    txn.get_for_update(Cf::Meta, job)?;
+    let prefix = index_prefix(job_id(job, DROP_JOB)?);
+    let keys = take_keys(batch, |visit| {
+        txn.visit_prefix(Cf::Idx, &prefix, |key, _| visit(key))
+    })?;
+    if keys.len() < batch {
+        txn.delete(Cf::Meta, job.to_vec());
+    }
+    for key in keys {
+        txn.delete(Cf::Idx, key);
+    }
+    Ok(())
+}
+
+/// Build progress: 100 when ready, else the cursor's share of the label's
+/// persisted id counter, at most 99 (0 before the first batch).
+pub fn population_percent(
+    txn: &Txn,
+    ty: &NodeType,
+    index: &FulltextIndex,
+) -> Result<u8, StoreError> {
+    if index.state == FulltextState::Ready {
+        return Ok(100);
+    }
+    let cursor = match txn.get(Cf::Meta, &job_key(BUILD_JOB, index.id))? {
+        Some(last) if !last.is_empty() => node_id_value(&last)?.seq(),
+        _ => return Ok(0),
+    };
+    let counter = match txn.get(Cf::Meta, &crate::alloc::node_counter_key(ty.id))? {
+        Some(bytes) => u64::from_be_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("id counter".into()))?,
+        ),
+        None => 0,
+    };
+    if counter == 0 {
+        return Ok(0);
+    }
+    Ok((u128::from(cursor) * 100 / u128::from(counter)).min(99) as u8)
+}
+
+/// What `audit` checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditReport {
+    pub indexes: usize,
+    pub documents: u64,
+}
+
+/// Recompute every ready index from the rows and compare it exactly with the
+/// stored keys and values and with the in-memory statistics. Each expected
+/// key is read back by point lookup; the stored key count equal to the
+/// expected one then rules out extra keys.
+pub fn audit(db: &Database) -> Result<AuditReport, String> {
+    // Statistics equal on both sides of the snapshot: no commit changed them.
+    let (txn, table) = loop {
+        let before = db.fulltext.read().clone();
+        let txn = db.begin();
+        if *db.fulltext.read() == before {
+            break (txn, before);
+        }
+    };
+    let catalog: Option<Catalog> = txn
+        .get(Cf::Meta, CATALOG_KEY)
+        .and_then(|bytes| {
+            bytes
+                .map(|bytes| serde_json::from_slice(&bytes).map_err(catalog_error))
+                .transpose()
+        })
+        .map_err(|e| e.to_string())?;
+    let mut report = AuditReport {
+        indexes: 0,
+        documents: 0,
+    };
+    for ty in catalog.iter().flat_map(|catalog| &catalog.node_types) {
+        for index in ty
+            .fulltext
+            .iter()
+            .filter(|i| i.state == FulltextState::Ready)
+        {
+            let stats = audit_index(&txn, ty, index)
+                .map_err(|e| format!("full-text index {}: {e}", index.name))?;
+            if table.get(&index.id) != Some(&stats) {
+                return Err(format!(
+                    "full-text index {}: statistics in memory {:?}, recomputed {stats:?}",
+                    index.name,
+                    table.get(&index.id)
+                ));
+            }
+            report.indexes += 1;
+            report.documents += stats.documents;
+        }
+    }
+    Ok(report)
+}
+
+fn audit_index(txn: &Txn, ty: &NodeType, index: &FulltextIndex) -> Result<IndexStats, GraphError> {
+    let mismatch = |key: &[u8]| GraphError::Catalog(format!("missing or wrong key {key:02x?}"));
+    let mut stats = IndexStats::sized(index.fields.len());
+    let mut expected = 0u64;
+    let (lo, hi) = NodeId::type_range(0, ty.id)?;
+    txn.visit_range::<GraphError>(
+        Cf::Node,
+        &lo.0.to_be_bytes(),
+        &(hi.0 + 1).to_be_bytes(),
+        |key, bytes| {
+            let node = node_id_value(key)?;
+            let (_, row) = decode_node(bytes)?;
+            let Some(doc) = analyze_document(index, ty, &row) else {
+                return Ok(());
+            };
+            let wanted = doc
+                .postings
+                .iter()
+                .map(|(term, hits)| (posting_key(index.id, term, node), encode_posting(hits)))
+                .chain([(doc_key(index.id, node), encode_doc(&doc.entry))]);
+            for (key, value) in wanted {
+                if txn.get(Cf::Idx, &key)?.as_ref() != Some(&value) {
+                    return Err(mismatch(&key));
+                }
+                expected += 1;
+            }
+            let mut change = Change::default();
+            change.entry(&doc.entry, 1);
+            stats.add(&change);
+            Ok(())
+        },
+    )?;
+    let mut stored = 0u64;
+    txn.visit_prefix::<StoreError>(Cf::Idx, &index_prefix(index.id), |_, _| {
+        stored += 1;
+        Ok(())
+    })?;
+    if stored != expected {
+        return Err(GraphError::Catalog(format!(
+            "{stored} stored keys, {expected} expected"
+        )));
+    }
+    Ok(stats)
 }
 
 /// Corpus totals of one index (§2 Statistics). `fields` is by field position.
@@ -545,6 +822,8 @@ pub(crate) struct Delta {
     created: BTreeMap<u32, usize>,
     changes: BTreeMap<u32, Change>,
     dropped: BTreeSet<u32>,
+    /// The catalog bytes `check_declarations` last read, parsed.
+    catalog: Option<(Vec<u8>, Option<Catalog>)>,
 }
 
 /// Committed statistics of every declared index. Written only under the

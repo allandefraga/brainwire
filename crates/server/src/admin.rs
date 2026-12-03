@@ -594,13 +594,17 @@ pub fn check(name: &str, json: bool, config: Option<&Path>) -> Result<(), String
     } else {
         "skipped_not_ready"
     };
+    let fulltext = brainwire_store::fulltext::audit(&db)?;
     if json {
         println!(
             "{}",
-            serde_json::json!({"database": name, "status": "ok", "scalar_indexes": index_status})
+            serde_json::json!({"database": name, "status": "ok", "scalar_indexes": index_status, "fulltext_indexes": fulltext.indexes, "fulltext_documents": fulltext.documents})
         );
     } else {
-        println!("database={name} consistency=ok scalar_indexes={index_status}");
+        println!(
+            "database={name} consistency=ok scalar_indexes={index_status} fulltext_indexes={} fulltext_documents={}",
+            fulltext.indexes, fulltext.documents
+        );
     }
     Ok(())
 }
