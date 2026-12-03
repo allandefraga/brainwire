@@ -674,6 +674,8 @@ struct Cx<'a> {
     /// One CTE per `WITH` (and the one-row `dual`, and each union of table combinations),
     /// shared by every `UNION` branch.
     ctes: Vec<(String, Vec<Select>)>,
+    /// CTEs read more than once whose rows must be the same each time (`late_fetch`).
+    materialized: Vec<String>,
     dual: bool,
     /// While translating an `OPTIONAL MATCH` sub-select: the enclosing scope, and the outer
     /// variables the pattern reused as `(name, alias of the inner copy)`.
@@ -744,6 +746,7 @@ pub fn translate(
         wh: vec![],
         clause_rels: vec![],
         ctes: vec![],
+        materialized: vec![],
         dual: false,
         outer: vec![],
         corr: vec![],
@@ -772,6 +775,7 @@ pub fn translate(
     let sql = render(
         &SqlQuery {
             with: std::mem::take(&mut cx.ctes),
+            materialized: std::mem::take(&mut cx.materialized),
             body,
             unions,
         },
@@ -817,12 +821,170 @@ impl<'a> Cx<'a> {
                         .iter()
                         .map(|f| output_column(f, self.acl_on()))
                         .collect();
-                    return Ok((pr.select, columns));
+                    let select = self.late_fetch(pr.select, &pr.fields);
+                    return Ok((select, columns));
                 }
                 Clause::Return(_) => return semantic("RETURN must be the last clause".into()),
             }
         }
         semantic("query must end with RETURN".into())
+    }
+
+    /// Late property fetch for a `RETURN … LIMIT` of whole nodes or relationships: the query
+    /// runs as before but keeps only each entity's key columns (a materialised CTE, so every
+    /// read of it sees the same rows), and the limited rows are joined back to their tables
+    /// for every other column. Joins and sorts then never carry wide rows, which a full-table
+    /// hash join with every column would (and run out of memory without spilling). The join
+    /// is `LEFT` on the key, so an absent `OPTIONAL MATCH` entity (NULL key) and the slices of
+    /// a union's other tables (NULL there) stay NULL; keys are unique per table, so it neither
+    /// adds nor drops rows. Visibility was decided in the CTE; the fetch reads the table
+    /// itself (same snapshot, temporal columns as text). The outer select re-sorts by the same
+    /// sort keys, carried out of the CTE. Anything else keeps its SQL unchanged.
+    // ponytail: DISTINCT and grouped RETURNs keep the wide form; add them if they show up at scale.
+    fn late_fetch(&mut self, select: Select, fields: &[PField<'a>]) -> Select {
+        if select.limit.is_none() || select.distinct || !select.group_by.is_empty() {
+            return select;
+        }
+        let acl = self.acl_on();
+        let key_null = |i: usize| matches!(&select.items[i], SelectItem::Expr(SqlExpr::Null, _));
+        // Per item: kept in the CTE (`None`), or read from fetch `i` as a column (or NULL).
+        let mut plan: Vec<Option<(usize, Option<String>)>> = vec![];
+        // Each fetch: the table and the item positions of its key.
+        let mut fetch: Vec<(Tbl<'a>, Vec<usize>)> = vec![];
+        for f in fields {
+            let tables = match f {
+                PField::Scalar(..) => {
+                    plan.push(None);
+                    continue;
+                }
+                PField::Node(_, v, _) => vec![Tbl::V(v)],
+                PField::Rel(_, e, _) => vec![Tbl::E(e)],
+                PField::Union { slices, .. } => {
+                    plan.extend([None, None]);
+                    slices.iter().map(|s| s.0).collect()
+                }
+            };
+            for t in tables {
+                let (start, es) = (plan.len(), entries(t, "", None, acl));
+                if key_null(start) {
+                    // A union slice the variable is never of: NULL columns, nothing to read.
+                    plan.extend(es.iter().map(|_| None));
+                    continue;
+                }
+                fetch.push((t, (start..start + t.key().len()).collect()));
+                for (c, _, is_key) in es {
+                    plan.push((!is_key).then(|| (fetch.len() - 1, c)));
+                }
+            }
+        }
+        if plan.iter().all(Option::is_none) {
+            return select;
+        }
+        let names: Vec<String> = select
+            .items
+            .iter()
+            .map(|i| match i {
+                SelectItem::Expr(_, Some(a)) => a.clone(),
+                _ => unreachable!("RETURN items are named"),
+            })
+            .collect();
+        let (cte, k) = (self.cte("l"), self.alias("k"));
+        let mut inner = select;
+        let mut keep = vec![];
+        for (item, p) in std::mem::take(&mut inner.items).into_iter().zip(&plan) {
+            if p.is_none() {
+                keep.push(item);
+            }
+        }
+        let mut order = vec![];
+        for (i, (e, desc)) in inner.order.iter().enumerate() {
+            let carried = match e {
+                SqlExpr::Column(None, a) => a.clone(),
+                _ => {
+                    let a = format!("bw:o{i}");
+                    keep.push(SelectItem::Expr(e.clone(), Some(a.clone())));
+                    a
+                }
+            };
+            order.push((col(&k, &carried), *desc));
+        }
+        inner.items = keep;
+        self.ctes.push((cte.clone(), vec![inner]));
+        self.materialized.push(cte.clone());
+        let mut joins = vec![];
+        let mut aliases = vec![];
+        for (t, keys) in &fetch {
+            let (f, x, d) = (self.alias("f"), self.alias("x"), self.alias("d"));
+            // The table rows of the CTE's distinct keys, then a LEFT JOIN onto the CTE. DuckDB
+            // estimates a LEFT JOIN as large as its bigger side and could build its hash table
+            // over a whole table; the inner join over the few keys keeps both sides small.
+            let dk = |j: usize| format!("bw:d{j}");
+            let distinct = Select {
+                distinct: true,
+                ..select_of(
+                    keys.iter()
+                        .enumerate()
+                        .map(|(j, &i)| SelectItem::Expr(col(&k, &names[i]), Some(dk(j))))
+                        .collect(),
+                    Some(TableRef {
+                        name: cte.clone(),
+                        alias: k.clone(),
+                        at_version: None,
+                    }),
+                )
+            };
+            let (on, back): (Vec<_>, Vec<_>) = t
+                .key()
+                .iter()
+                .zip(keys)
+                .enumerate()
+                .map(|(j, (c, &i))| {
+                    (
+                        bin(BinOp::Eq, col(&x, c), col(&d, &dk(j))),
+                        bin(BinOp::Eq, col(&f, c), col(&k, &names[i])),
+                    )
+                })
+                .unzip();
+            let rows = Select {
+                joins: vec![Join {
+                    kind: JoinKind::Inner,
+                    right: JoinSource::Sub(Box::new(distinct), d),
+                    on: fold(BinOp::And, true, on),
+                }],
+                ..select_of(
+                    vec![SelectItem::Star(vec![])],
+                    Some(self.source_ref(t.table(), &x, None)),
+                )
+            };
+            joins.push(Join {
+                kind: JoinKind::Left,
+                right: JoinSource::Sub(Box::new(rows), f.clone()),
+                on: fold(BinOp::And, true, back),
+            });
+            aliases.push(f);
+        }
+        let items = names
+            .into_iter()
+            .zip(plan)
+            .map(|(n, p)| {
+                let e = match p {
+                    None => col(&k, &n),
+                    Some((i, Some(c))) => col(&aliases[i], &c),
+                    Some((_, None)) => SqlExpr::Null,
+                };
+                SelectItem::Expr(e, Some(n))
+            })
+            .collect();
+        let from = TableRef {
+            name: cte,
+            alias: k,
+            at_version: None,
+        };
+        Select {
+            joins,
+            order,
+            ..select_of(items, Some(from))
+        }
     }
 
     /// `WITH` closes the current block as a CTE and opens a new one over it.

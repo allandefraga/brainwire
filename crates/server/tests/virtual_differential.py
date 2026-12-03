@@ -456,6 +456,15 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (True, "MATCH (c:Customer) RETURN c.entity_id AS id ORDER BY $k, 'x', null, true, id DESC LIMIT 5", {"k": 1}),
     (True, "MATCH (c:Customer) WITH c ORDER BY c.missing, $k, c.entity_id DESC LIMIT 3 RETURN c.entity_id AS id ORDER BY id",
      {"k": "x"}),
+    # LIMIT with whole entities reads their properties after the limit (late fetch).
+    (True, "MATCH (c:Customer) RETURN c ORDER BY c.entity_id LIMIT 5", {}),
+    (True, "MATCH (c:Customer) RETURN c.city AS city, c ORDER BY city DESC, c.entity_id SKIP 2 LIMIT $n", {"n": 4}),
+    (True, "MATCH (s:Store) RETURN s ORDER BY s.name, s.entity_id LIMIT 3", {}),
+    (True, "MATCH (c:Customer) OPTIONAL MATCH (c)-[:VISITED]->(s:Store) WITH c, count(s) AS n "
+           "RETURN c, n ORDER BY n DESC, c.entity_id SKIP 1 LIMIT 4", {}),
+    (True, "MATCH (n) RETURN n, labels(n)[0] AS l ORDER BY l, n.entity_id LIMIT 7", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' OPTIONAL MATCH (c)-[r:VISITED]->(s:Store) RETURN c, r, s LIMIT 500", {}),
+    (False, "MATCH (c:Customer {entity_id: '7'})-[r]-(x) RETURN r, x LIMIT 500", {}),
 ]
 
 
@@ -799,6 +808,12 @@ IN_SCOPE2 = [
      {"k": "x"}),
     (True, "MATCH (p:Person {entity_id: 'p01'})-[r]-(x) WITH r ORDER BY r.nope, 'x', r.edge_id LIMIT 3 "
            "RETURN r.edge_id AS id ORDER BY id", {}),
+    # LIMIT with whole entities reads their properties after the limit (late fetch).
+    (True, "MATCH (n:Person) RETURN n ORDER BY n.entity_id SKIP 1 LIMIT 4", {}),
+    (True, "MATCH (n) RETURN n, labels(n)[0] AS l ORDER BY l, n.entity_id LIMIT 9", {}),
+    (True, "MATCH (a:Person)-[r:REPORTS_TO]->(b) RETURN a, r, b ORDER BY r.edge_id LIMIT 3", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:AUTHORED]->(d:Document) RETURN p, r, d LIMIT 500", {}),
+    (False, "MATCH (p:Person {entity_id: 'p01'})-[r]-(x) RETURN r, x LIMIT 500", {}),
 ]
 
 # Constructs outside V1.1. Each stays NotSupported.

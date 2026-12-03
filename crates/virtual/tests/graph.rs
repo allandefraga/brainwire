@@ -1506,3 +1506,101 @@ INSERT INTO knows VALUES ('k1','a','b',7,'s1','t1'), ('k2','b','a',8,'s2','t2');
         [["k1", "b", "7", "s1", "t1"], ["k2", "b", "8", "s2", "t2"]]
     );
 }
+
+/// Rows without the per-run node ids: element ids, labels (types), endpoints and properties.
+fn stable(rows: Vec<Vec<Out>>) -> Vec<String> {
+    let one = |o: &Out| match o {
+        Out::Node(n) => format!("{:?} {} {:?}", n.element_id, n.label, n.props),
+        Out::Relationship(r) => format!(
+            "{} {:?}->{:?} {:?}",
+            r.element_id, r.start_element_id, r.end_element_id, r.props
+        ),
+        o => format!("{o:?}"),
+    };
+    rows.iter()
+        .map(|r| r.iter().map(one).collect::<Vec<_>>().join(" | "))
+        .collect()
+}
+
+/// `q LIMIT n` (late property fetch) returns the first `n` rows of `q` (the plain SQL); `q`
+/// orders its rows completely.
+fn limited_is_prefix(g: &VirtualGraph, v: Option<&ReadVisibility>, q: &str, n: usize) {
+    let run = |q: &str| stable(go(&mut g.begin(v).unwrap(), q, &[]).unwrap().rows);
+    let plain = run(q);
+    assert!(plain.len() > n, "{q}: {} rows", plain.len());
+    assert_eq!(run(&format!("{q} LIMIT {n}")), plain[..n], "{q}");
+    assert_eq!(run(&format!("{q} SKIP 1 LIMIT {n}")), plain[1..=n], "{q}");
+}
+
+#[test]
+fn limit_with_whole_entities_returns_the_same_rows() {
+    let d = tempfile::tempdir().unwrap();
+    let g = governed(d.path());
+    let q = [
+        "MATCH (c:Customer) RETURN c ORDER BY c.customer_id DESC",
+        "MATCH (c:Customer) RETURN c.segment AS s, c ORDER BY s, c.name DESC, c.customer_id",
+        "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN c, b, p ORDER BY b.line_id",
+        "MATCH ()-[b]->() RETURN b ORDER BY b.line_id DESC",
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[b:BOUGHT]->(p) \
+         RETURN c, b, p ORDER BY c.customer_id, b.line_id",
+        "MATCH (x) RETURN x, labels(x)[0] AS l ORDER BY l, elementId(x)",
+    ];
+    for q in q {
+        limited_is_prefix(&g, None, q, 2);
+    }
+    // A restricted reader: the same visible rows, with the ACL columns its recheck reads.
+    let all = ReadVisibility {
+        allow_all: true,
+        ..Default::default()
+    };
+    limited_is_prefix(&g, Some(&all), q[0], 2);
+    let a = vis(&["user:a"], None);
+    let run = |q: &str| stable(go(&mut g.begin(Some(&a)).unwrap(), q, &[]).unwrap().rows);
+    let r = "MATCH (c:Customer) OPTIONAL MATCH (c)-[b:BOUGHT]->(p) RETURN c, p ORDER BY c.customer_id, b.line_id";
+    assert_eq!(run(&format!("{r} LIMIT 9")), run(r));
+    assert_eq!(run(&format!("{r} LIMIT 9")).len(), 4);
+}
+
+#[test]
+fn limit_fetches_properties_without_a_wide_hash_join() {
+    // 50k rows of two ~200-byte properties per node table: a hash table over every column of
+    // one side is ~20 MiB, past the 16 MiB limit; over the keys alone it fits.
+    const SETUP: &str = "
+CREATE TABLE a AS SELECT i AS id, repeat('x', 200) || i AS p1, repeat('y', 200) || i AS p2 FROM range(50000) t(i);
+CREATE TABLE b AS SELECT i AS id, repeat('z', 200) || i AS q1, repeat('w', 200) || i AS q2 FROM range(50000) t(i);
+CREATE TABLE r AS SELECT i AS rid, i AS src, (i * 7) % 50000 AS dst FROM range(50000) t(i);
+";
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("wide.duckdb");
+    let c = duckdb::Connection::open(&path).unwrap();
+    c.execute_batch(SETUP).unwrap();
+    drop(c);
+    let options = DuckOptions {
+        memory_limit_mib: 16,
+        threads: 2,
+        extension_dir: None,
+    };
+    // The fixture is big enough: the plain join of every column runs out of memory.
+    let c = duckdb::Connection::open(&path).unwrap();
+    c.execute_batch("SET threads=2; SET temp_directory=''; SET memory_limit='16MiB';")
+        .unwrap();
+    let wide =
+        c.prepare("SELECT a.*, b.* FROM a JOIN r ON r.src = a.id JOIN b ON b.id = r.dst LIMIT 10");
+    let err = wide.and_then(|mut s| s.query([]).map(|_| ())).unwrap_err();
+    assert!(err.to_string().contains("Out of Memory"), "{err}");
+    drop(c);
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":"{}"}},
+ "nodes":[{{"label":"A","table":"a","key":["id"],"properties":{{"p1":"p1","p2":"p2"}}}},
+          {{"label":"B","table":"b","key":["id"],"properties":{{"q1":"q1","q2":"q2"}}}}],
+ "edges":[{{"type":"R","table":"r","key":["rid"],
+   "source":{{"label":"A","columns":["src"]}},"target":{{"label":"B","columns":["dst"]}}}}]}}"#,
+        path.to_string_lossy()
+    );
+    let g =
+        VirtualGraph::open("wide", VirtualMapping::from_json(&json).unwrap(), &options).unwrap();
+    let r = rows(&g, "MATCH (n)-[:R]->(m) RETURN n, m LIMIT 10");
+    assert_eq!(r.len(), 10);
+    let Out::Node(n) = &r[0][0] else { panic!() };
+    assert!(matches!(&n.props["p1"], Value::Str(s) if s.starts_with("xxx")));
+}

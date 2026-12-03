@@ -5,6 +5,8 @@ use brainwire_core::value::Value;
 pub(crate) struct SqlQuery {
     /// Named CTEs; several selects are one `UNION ALL`.
     pub with: Vec<(String, Vec<Select>)>,
+    /// CTEs computed once (`AS MATERIALIZED`) however many times they are read.
+    pub materialized: Vec<String>,
     pub body: Select,
     /// `(all, select)` pairs appended with `UNION [ALL]`.
     pub unions: Vec<(bool, Select)>,
@@ -146,7 +148,12 @@ pub(crate) fn render(query: &SqlQuery, binds: &[Value]) -> String {
             .iter()
             .map(|(n, s)| {
                 let s: Vec<String> = s.iter().map(|s| r.select(s)).collect();
-                format!("{} AS ({})", quote_ident(n), s.join(" UNION ALL "))
+                let m = if query.materialized.contains(n) {
+                    "MATERIALIZED "
+                } else {
+                    ""
+                };
+                format!("{} AS {m}({})", quote_ident(n), s.join(" UNION ALL "))
             })
             .collect();
         out.push_str(&format!("WITH {} ", ctes.join(", ")));
@@ -388,6 +395,7 @@ mod tests {
     fn q(body: Select) -> SqlQuery {
         SqlQuery {
             with: vec![],
+            materialized: vec![],
             body,
             unions: vec![],
         }
@@ -435,12 +443,13 @@ mod tests {
         let b = sel(tref("c", ""));
         let query = SqlQuery {
             with: vec![("k".into(), vec![sel(tref("z", ""))])],
+            materialized: vec!["k".into()],
             body: a,
             unions: vec![(true, b)],
         };
         assert_eq!(
             render(&query, &[]),
-            "WITH \"k\" AS (SELECT * FROM \"z\") (SELECT * FROM \"a\" AS \"x\" LEFT JOIN \"b\" AS \"y\" ON (\"x\".\"id\" = \"y\".\"id\")) UNION ALL (SELECT * FROM \"c\")"
+            "WITH \"k\" AS MATERIALIZED (SELECT * FROM \"z\") (SELECT * FROM \"a\" AS \"x\" LEFT JOIN \"b\" AS \"y\" ON (\"x\".\"id\" = \"y\".\"id\")) UNION ALL (SELECT * FROM \"c\")"
         );
     }
 
@@ -448,6 +457,7 @@ mod tests {
     fn a_cte_of_several_selects_is_their_union_all() {
         let query = SqlQuery {
             with: vec![("u".into(), vec![sel(tref("a", "")), sel(tref("b", ""))])],
+            materialized: vec![],
             body: sel(tref("u", "")),
             unions: vec![],
         };

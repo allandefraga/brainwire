@@ -1292,3 +1292,118 @@ fn a_label_test_on_a_value_is_refused_as_documented() {
         "label test on a value"
     );
 }
+
+#[test]
+fn limit_fetches_entity_properties_after_the_limit() {
+    let t = ok("MATCH (c:Customer) RETURN c LIMIT 5", &[]);
+    assert_eq!(
+        t.sql,
+        "WITH \"bw:l1\" AS MATERIALIZED (SELECT \"n0\".\"customer_id\" AS \"c0\" FROM \"customers\" AS \"n0\" \
+WHERE (\"n0\".\"customer_id\" IS NOT NULL) LIMIT $1) \
+SELECT \"k2\".\"c0\" AS \"c0\", \"f3\".\"name\" AS \"c1\", \"f3\".\"segment\" AS \"c2\", \"f3\".\"customer_id\" AS \"c3\" \
+FROM \"bw:l1\" AS \"k2\" LEFT JOIN (SELECT * FROM \"customers\" AS \"x4\" \
+JOIN (SELECT DISTINCT \"k2\".\"c0\" AS \"bw:d0\" FROM \"bw:l1\" AS \"k2\") AS \"d5\" ON (\"x4\".\"customer_id\" = \"d5\".\"bw:d0\")) \
+AS \"f3\" ON (\"f3\".\"customer_id\" = \"k2\".\"c0\")"
+    );
+    // Without LIMIT, or without a whole entity, the SQL is the plain one.
+    for q in [
+        "MATCH (c:Customer) RETURN c",
+        "MATCH (c:Customer) RETURN c.name LIMIT 5",
+        "MATCH (c:Customer) RETURN DISTINCT c LIMIT 5",
+    ] {
+        assert!(!ok(q, &[]).sql.contains("bw:l"), "{q}");
+    }
+}
+
+#[test]
+fn late_fetch_resorts_by_carried_order_keys() {
+    let t = ok(
+        "MATCH (c:Customer) RETURN c, c.name AS n ORDER BY c.segment DESC, n SKIP 1 LIMIT $l",
+        &[("l", Value::Int(2))],
+    );
+    // The CTE keeps the sort and the limit; the outer select sorts the limited rows again.
+    assert!(
+        t.sql
+            .contains("\"n0\".\"segment\" AS \"bw:o0\" FROM \"customers\" AS \"n0\""),
+        "{}",
+        t.sql
+    );
+    assert!(
+        t.sql.contains(
+            "ORDER BY \"n0\".\"segment\" DESC NULLS FIRST, \"c4\" ASC NULLS LAST LIMIT $1 OFFSET $2)"
+        ),
+        "{}",
+        t.sql
+    );
+    assert!(
+        t.sql
+            .ends_with("ORDER BY \"k2\".\"bw:o0\" DESC NULLS FIRST, \"k2\".\"c4\" ASC NULLS LAST"),
+        "{}",
+        t.sql
+    );
+}
+
+#[test]
+fn late_fetch_reads_relationships_unions_and_optional_entities() {
+    // A relationship returned whole: key kept, endpoints and properties fetched.
+    let t = ok("MATCH ()-[b:BOUGHT]->() RETURN b LIMIT 3", &[]);
+    assert!(
+        t.sql
+            .contains("AS \"f5\" ON (\"f5\".\"line_id\" = \"k4\".\"c0\")"),
+        "{}",
+        t.sql
+    );
+    // OPTIONAL MATCH: a LEFT JOIN on a key that may be NULL.
+    let t = ok(
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) RETURN c, p LIMIT 3",
+        &[],
+    );
+    assert_eq!(
+        t.sql.matches("(SELECT * FROM \"products\" AS \"x").count(),
+        1,
+        "{}",
+        t.sql
+    );
+    // A union variable: one fetch per table it can be, joined on that table's key columns.
+    let t = ok("MATCH (x) RETURN x LIMIT 3", &[]);
+    for table in ["customers", "products", "regions"] {
+        assert!(
+            t.sql
+                .contains(&format!("LEFT JOIN (SELECT * FROM \"{table}\" AS \"x")),
+            "{table}: {}",
+            t.sql
+        );
+    }
+    // Regions has a two-column key.
+    assert!(t.sql.contains(".\"code\" = \"k"), "{}", t.sql);
+}
+
+#[test]
+fn late_fetch_reads_the_pinned_snapshot_and_acl_columns() {
+    let opts = TranslateOptions {
+        visibility_filter: true,
+        snapshot: Some(4),
+        column_types: BTreeMap::new(),
+        temporal: BTreeMap::new(),
+    };
+    let t = translate(
+        &brainwire_cypher::parse("MATCH (c:Customer) RETURN c LIMIT 2").unwrap(),
+        &VirtualMapping::from_json(GOVERNED).unwrap(),
+        &BTreeMap::new(),
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        t.sql
+            .contains("(SELECT * FROM \"customers\" AS \"x5\" AT (VERSION => 4) JOIN"),
+        "{}",
+        t.sql
+    );
+    assert!(
+        t.sql.contains("\"f4\".\"acl_allow\" AS \"c3\""),
+        "{}",
+        t.sql
+    );
+    // Visibility is decided in the CTE; the fetch adds no filter of its own.
+    assert_eq!(visible_calls(&t), 1, "{}", t.sql);
+}
