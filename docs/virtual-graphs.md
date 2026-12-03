@@ -44,7 +44,7 @@ Optional settings, in the `[server]` table of the config file or as
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `virtual_duckdb_memory_mib` | 256 | DuckDB memory limit of each virtual graph, on top of the `[memory]` budget |
+| `virtual_duckdb_memory_mib` | 1024 | DuckDB memory limit of each virtual graph, on top of the `[memory]` budget |
 | `virtual_duckdb_threads` | 2 | DuckDB threads |
 | `virtual_duckdb_extension_dir` | unset | Directory holding extension files |
 
@@ -57,8 +57,9 @@ can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
 DuckDB never spills to disk: a join, sort or aggregate that needs more memory
 fails with the memory error (`Neo.TransientError.General.MemoryPressure`,
 message `virtual graph source out of memory (server.virtual_duckdb_memory_mib)`).
-Raise the limit for large tables: a hash join builds over a whole table, so
-joining tables of millions of rows needs hundreds of MiB.
+A hash join builds over a whole table: on tables of 1,000,000 rows with UUID
+keys a two-hop pattern needed more than 512 MiB and ran in 1 GiB. Raise the
+limit for larger tables; lower it on small machines.
 
 ## 2. Describe the graph
 

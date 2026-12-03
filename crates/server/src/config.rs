@@ -74,7 +74,7 @@ impl Default for ServerSection {
             checkpoint_dir: None,
             request_ledger: false,
             relationship_indexes: false,
-            virtual_duckdb_memory_mib: 256,
+            virtual_duckdb_memory_mib: 1024,
             virtual_duckdb_threads: 2,
             virtual_duckdb_extension_dir: None,
         }
@@ -764,7 +764,7 @@ pub fn default_file() -> String {
          # Virtual graphs (builds with the virtual-duckdb feature): DuckDB memory in MiB and\n\
          # threads per graph, and the directory the DuckLake extension loads from. The\n\
          # extension is never downloaded at runtime.\n\
-         # virtual_duckdb_memory_mib = 256\n\
+         # virtual_duckdb_memory_mib = 1024\n\
          # virtual_duckdb_threads = 2\n\
          # virtual_duckdb_extension_dir = \"/opt/duckdb-extensions\"\n\
          \n\
@@ -1326,7 +1326,7 @@ mod tests {
     #[test]
     fn virtual_duckdb_keys_default_parse_and_validate() {
         let loaded = load(None, &env(&[])).unwrap();
-        assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 256);
+        assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 1024);
         assert_eq!(loaded.config.server.virtual_duckdb_threads, 2);
         assert_eq!(loaded.config.server.virtual_duckdb_extension_dir, None);
         let loaded = load(
