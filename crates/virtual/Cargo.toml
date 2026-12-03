@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 brainwire-core = { path = "../core" }
 brainwire-cypher = { path = "../cypher" }
-brainwire-store = { path = "../store" }
+brainwire-store = { path = "../store", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -16,7 +16,7 @@ duckdb = { version = "=1.10505.0", features = ["bundled", "vscalar", "parquet", 
 tempfile = { workspace = true, optional = true }
 
 [features]
-duckdb = ["dep:duckdb", "dep:tempfile"]
+duckdb = ["dep:duckdb", "dep:tempfile", "dep:brainwire-store"]
 
 [dev-dependencies]
 proptest.workspace = true
