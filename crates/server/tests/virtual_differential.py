@@ -419,6 +419,21 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer)-[]-(n) RETURN count(DISTINCT n) AS k, count(n) AS c", {}),
     (False, "MATCH (n) WITH n WHERE n.name IS NOT NULL RETURN labels(n)[0] AS l, n.name AS name, n.entity_id AS id", {}),
     (False, "MATCH (a {entity_id: '1'})-[]-(b)-[]-(c {entity_id: '1'})-[]-(d) RETURN count(*) AS c, count(DISTINCT d) AS k", {}),
+    # Anonymous unions, and labels or types the mapping does not declare (they match nothing).
+    (False, "MATCH ()-[]-() RETURN count(*) AS c", {}),
+    (False, "MATCH ()-->() RETURN count(*) AS c", {}),
+    (False, "MATCH ()--() WITH 1 AS x RETURN count(x) AS c", {}),
+    (False, "MATCH (a)-[:NOPE]->(b) RETURN count(*) AS c", {}),
+    (False, "MATCH (a:Customer)-[r:NOPE]->(b) RETURN r", {}),
+    (False, "MATCH (c:Customer)-[r:BOUGHT|NOPE]->(p) RETURN count(r) AS c", {}),
+    (False, "MATCH (c:Customer)-[r:NOPE|ALSO_NOPE]->(p) RETURN count(r) AS c", {}),
+    (False, "MATCH (n:Nope) RETURN n", {}),
+    (False, "MATCH (n:Nope) RETURN count(n) AS c", {}),
+    (False, "MATCH (c:Customer)-[r:BOUGHT]->(p:Nope) RETURN count(r) AS c", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' OPTIONAL MATCH (c)-[r:NOPE|VISITED]->(s) RETURN c.entity_id AS c, r, s", {}),
+    (False, "MATCH (c:Customer) OPTIONAL MATCH (c)-[r:NOPE]->(p:Nope) RETURN count(c) AS c, count(r) AS r", {}),
+    # 12 combinations of 9 table references (108), near the budget of 150.
+    (False, "MATCH (a {entity_id: '1'})-[]-(b)-[]-(c)-[]-(d)-[]-(e) RETURN a, b, c, d, e", {}),
 ]
 
 
@@ -468,6 +483,8 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN replace(c.name, 'a', '_') AS e LIMIT 1",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT*1..2]->(x) RETURN x.entity_id",
     "MATCH p = (c:Customer {entity_id: '1'})-[:BOUGHT]->(x) RETURN p",
+    # 16 combinations of 11 table references: over the budget of 150.
+    "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e)-[]-(f) RETURN count(*) AS c",
     # 96 table combinations, over the cap of 64.
     "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e)-[]-(f)-[]-(g)-[]-(h)-[]-(i)-[]-(j)-[]-(k) RETURN count(*) AS c",
     "MATCH (a)-[r]-(b) WHERE a = b RETURN count(*) AS c",  # node comparison
@@ -690,11 +707,26 @@ IN_SCOPE2 = [
     (False, "MATCH (a)-[r]-(b) RETURN type(r) AS t, count(*) AS c", {}),
     (False, "MATCH (n) WITH n RETURN labels(n)[0] AS l, n.title AS title, n.kind AS kind, n.entity_id AS id", {}),
     (False, "MATCH (a)-[]-(b)-[]-(c) RETURN count(*) AS c, count(DISTINCT c) AS k", {}),  # 25 table combinations
+    # 25 combinations of 6 table references: the budget of 150 exactly.
+    (False, "MATCH (a)-[]-(b)-[]-(c), (d:Team {entity_id: 't1'}) RETURN a, b, c, d", {}),
+    # Anonymous unions, and labels or types the mapping does not declare (they match nothing).
+    (False, "MATCH ()-[]-() RETURN count(*) AS c", {}),
+    (False, "MATCH ()-->() RETURN count(*) AS c", {}),
+    (False, "MATCH ()--() WITH 1 AS x RETURN count(x) AS c", {}),
+    (False, "MATCH (a)-[:NOPE]->(b) RETURN count(*) AS c", {}),
+    (False, "MATCH (p:Person)-[r:NOPE]-(x) RETURN r", {}),
+    (False, "MATCH (p:Person {entity_id: $id})-[r:MEMBER_OF|NOPE]-(x) RETURN r, x", {"id": "p01"}),
+    (False, "MATCH (p:Person)-[r:NOPE|ALSO_NOPE]->(x) RETURN count(r) AS c", {}),
+    (False, "MATCH (n:Nope) RETURN n", {}),
+    (False, "MATCH (n:Nope) RETURN count(n) AS c", {}),
+    (False, "MATCH (p:Person)-[r]->(x:Nope) RETURN count(r) AS c", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)-[r:NOPE]-(x) RETURN p.entity_id AS p, r, x", {}),
 ]
 
 # Constructs outside V1.1. Each stays NotSupported.
 OUT_OF_SCOPE2 = [
     "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e) RETURN count(*) AS c",  # 169 table combinations, over the cap of 64
+    "MATCH (a:Person)-[]-(b)-[]-(c)-[]-(d) RETURN count(*) AS c",  # 25 combinations of 7 table references: over the budget of 150
     "MATCH (n:Person) WHERE n.entity_id = 'p01' RETURN labels(n)[0..1] AS l",  # slices stay refused
     "MATCH (e:Person {entity_id: 'p01'})-[:MEMBER_OF*1..2]-(x) RETURN x.entity_id",
     "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n)",  # only an integer literal index folds

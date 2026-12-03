@@ -13,7 +13,13 @@ use crate::translate::TranslateError;
 type Res<T> = Result<T, TranslateError>;
 
 pub(crate) const MAX_COMBINATIONS: usize = 64;
-const TOO_MANY: TranslateError = TranslateError::Unsupported {
+/// Table references summed over the selects of every union in one query. DuckDB keeps about
+/// 1 MiB per scan and hash join of such a plan however small the tables are (measured
+/// 2026-12-03 with DuckDB 1.5.5 and 2 threads on the per-type test fixture: 125 references
+/// needed at most 155 MiB, 448 needed 322 MiB), so 150 keeps the worst accepted union well
+/// inside the default 256 MiB `virtual_duckdb_memory_mib`.
+pub(crate) const MAX_UNION_TABLE_REFS: usize = 150;
+pub(crate) const TOO_MANY: TranslateError = TranslateError::Unsupported {
     construct: "ambiguous pattern (too many table combinations)",
 };
 /// Search steps before giving up: a bound on work for patterns whose partial paths die late.
@@ -59,22 +65,11 @@ fn hop_candidates<'a>(m: &'a VirtualMapping, rel: &RelPat) -> Res<Vec<Hop<'a>>> 
             construct: "variable-length relationship",
         });
     }
-    let mut edges: Vec<&EdgeTable> = vec![];
-    if rel.types.is_empty() {
-        edges.extend(&m.edges);
-    } else {
-        for t in &rel.types {
-            match m.edge(t) {
-                Some(e) if !edges.iter().any(|x| x.rel_type == e.rel_type) => edges.push(e),
-                Some(_) => {}
-                None => {
-                    return Err(TranslateError::Semantic(format!(
-                        "unknown relationship type {t}"
-                    )))
-                }
-            }
-        }
-    }
+    // Like a stored graph, a type the mapping does not declare matches nothing.
+    let edges = m
+        .edges
+        .iter()
+        .filter(|e| rel.types.is_empty() || rel.types.contains(&e.rel_type));
     let mut out = vec![];
     for edge in edges {
         let hop = |dir, both| Hop { edge, dir, both };
@@ -89,8 +84,9 @@ fn hop_candidates<'a>(m: &'a VirtualMapping, rel: &RelPat) -> Res<Vec<Hop<'a>>> 
     Ok(out)
 }
 
-/// The tables a node pattern can be: its explicit label, the labels its variable already has
-/// (`bound`), or every label.
+/// The tables a node pattern can be: its explicit label (none when the mapping does not declare
+/// it, as a stored graph matches nothing), the labels its variable already has (`bound`), or
+/// every label.
 fn node_candidates<'a>(
     m: &'a VirtualMapping,
     np: &NodePat,
@@ -101,17 +97,10 @@ fn node_candidates<'a>(
             construct: "multiple labels",
         });
     }
-    let explicit = match np.labels.first() {
-        Some(l) => match m.vertex(l) {
-            Some(v) => Some(v),
-            None => return Err(TranslateError::Semantic(format!("unknown label {l}"))),
-        },
-        None => None,
-    };
     let from_var = np.var.as_ref().and_then(|n| bound.get(n));
     Ok(m.nodes
         .iter()
-        .filter(|v| explicit.is_none_or(|e| e.label == v.label))
+        .filter(|v| np.labels.first().is_none_or(|l| *l == v.label))
         .filter(|v| from_var.is_none_or(|b| b.iter().any(|x| x.label == v.label)))
         .collect())
 }

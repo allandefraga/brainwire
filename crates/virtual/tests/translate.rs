@@ -322,9 +322,24 @@ fn refuses_path_variable() {
     );
 }
 #[test]
-fn unknown_type_among_alternatives_is_semantic() {
-    let m = semantic("MATCH (a:Customer)-[:BOUGHT|VIEWED]->(b:Product) RETURN a");
-    assert!(m.contains("VIEWED"), "{m}");
+fn unknown_labels_and_types_match_nothing_like_a_stored_graph() {
+    // An unknown alternative is skipped; the known one still matches.
+    let t = ok(
+        "MATCH (a:Customer)-[r:BOUGHT|VIEWED]->(b:Product) RETURN r",
+        &[],
+    );
+    assert!(matches!(&t.columns[0], OutputColumn::Rel { rel_type, .. } if rel_type == "BOUGHT"));
+    assert!(!t.sql.contains("FALSE"), "{}", t.sql);
+    for q in [
+        "MATCH (a)-[:VIEWED]->(b) RETURN count(*) AS c",
+        "MATCH (a:Customer)-[r:VIEWED|LIKED]->(b) RETURN r",
+        "MATCH (n:Nope) RETURN n",
+        "MATCH (a:Customer)-[r:BOUGHT]->(b:Nope) RETURN count(r) AS c",
+        "MATCH (a:Customer) OPTIONAL MATCH (a)-[r:VIEWED]->(b) RETURN a.name, r",
+    ] {
+        let t = ok(q, &[]);
+        assert!(t.sql.contains("FALSE"), "{q}: {}", t.sql);
+    }
 }
 #[test]
 fn refuses_multiple_labels() {
@@ -1032,6 +1047,20 @@ fn undirected_hop_between_unknown_endpoints_reads_both_orientations() {
 }
 
 #[test]
+fn a_union_with_no_named_variable_still_selects_a_column() {
+    for q in [
+        "MATCH ()-[]-() RETURN count(*) AS c",
+        "MATCH ()-->() RETURN count(*) AS c",
+        "MATCH ()--() WITH 1 AS x RETURN count(x) AS c",
+    ] {
+        let t = ok(q, &[]);
+        assert!(branches(&t) > 1, "{q}: {}", t.sql);
+        assert!(!t.sql.contains("SELECT  FROM"), "{q}: {}", t.sql);
+        assert!(t.sql.contains("TRUE AS \"bw:row\""), "{q}: {}", t.sql);
+    }
+}
+
+#[test]
 fn one_possible_combination_is_a_plain_join() {
     let t = ok("MATCH (a:Customer)-[r]->(b:Product) RETURN r", &[]);
     assert!(!t.sql.contains("UNION"), "{}", t.sql);
@@ -1054,54 +1083,64 @@ fn an_impossible_pattern_matches_nothing() {
     }
 }
 
-#[test]
-fn more_than_64_table_combinations_are_refused() {
-    // Each undirected untyped hop from a Customer has two continuations (BOUGHT to a Product,
-    // KNOWS to a Customer) and one from a Product: seven hops give 55 combinations, eight 89.
-    let chain = |hops: usize| {
-        let mut q = String::from("MATCH (n0)");
-        for i in 1..=hops {
-            q.push_str(&format!("-[]-(n{i})"));
-        }
-        q + " RETURN count(*) AS c"
-    };
-    assert_eq!(branches(&ok(&chain(7), &[])), 55);
-    assert_eq!(
-        refused(&chain(8)),
-        "ambiguous pattern (too many table combinations)"
-    );
-}
+const TOO_MANY: &str = "ambiguous pattern (too many table combinations)";
 
 #[test]
-fn exactly_64_table_combinations_are_accepted() {
-    // A hub with two outgoing types: each two undirected untyped hops double the walks.
-    let m = VirtualMapping::from_json(
-        r#"{"version": "1", "source": {"kind": "duckdb", "path": "/x"},
-  "nodes": [{"label": "C", "table": "c", "key": ["id"], "properties": {}},
-            {"label": "P", "table": "p", "key": ["id"], "properties": {}},
-            {"label": "S", "table": "s", "key": ["id"], "properties": {}}],
-  "edges": [{"type": "B", "table": "b", "key": ["id"], "source": {"label": "C", "columns": ["c"]},
-             "target": {"label": "P", "columns": ["p"]}, "properties": {}},
-            {"type": "V", "table": "v", "key": ["id"], "source": {"label": "C", "columns": ["c"]},
-             "target": {"label": "S", "columns": ["s"]}, "properties": {}}]}"#,
-    )
-    .unwrap();
-    let chain = |hops: usize| {
-        let q = (1..=hops).fold(String::from("MATCH (n0)"), |q, i| q + &format!("--(n{i})"));
+fn more_than_64_table_combinations_are_refused() {
+    // `(a), (b)` over n labels is n * n combinations of two table references each.
+    let labels = |n: usize| {
+        let nodes: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    r#"{{"label": "L{i}", "table": "t{i}", "key": ["id"], "properties": {{}}}}"#
+                )
+            })
+            .collect();
+        VirtualMapping::from_json(&format!(
+            r#"{{"version": "1", "source": {{"kind": "duckdb", "path": "/x"}},
+                "nodes": [{}], "edges": []}}"#,
+            nodes.join(",")
+        ))
+        .unwrap()
+    };
+    let go = |n| {
         translate(
-            &brainwire_cypher::parse(&(q + " RETURN count(*) AS c")).unwrap(),
-            &m,
+            &brainwire_cypher::parse("MATCH (a), (b) RETURN count(*) AS c").unwrap(),
+            &labels(n),
             &BTreeMap::new(),
             &TranslateOptions::default(),
         )
     };
-    assert_eq!(branches(&chain(9).unwrap()), 64);
+    assert_eq!(branches(&go(8).unwrap()), 64);
     assert_eq!(
-        chain(10).err(),
+        go(9).err(),
         Some(TranslateError::Unsupported {
-            construct: "ambiguous pattern (too many table combinations)"
+            construct: TOO_MANY
         })
     );
+}
+
+#[test]
+fn unions_over_150_table_references_are_refused() {
+    // Each undirected untyped hop from a Customer has two continuations (BOUGHT to a Product,
+    // KNOWS to a Customer) and one from a Product: four hops are 13 combinations of 9 table
+    // references (117), five 21 of 11 (231).
+    let walk = |hops: usize, v: &str| {
+        (1..=hops).fold(format!("MATCH ({v}0)"), |q, i| q + &format!("-[]-({v}{i})"))
+    };
+    let t = ok(&format!("{} RETURN count(*) AS c", walk(4, "n")), &[]);
+    assert_eq!(branches(&t), 13);
+    assert_eq!(
+        refused(&format!("{} RETURN count(*) AS c", walk(5, "n"))),
+        TOO_MANY
+    );
+    // The references of every union in the query count together: 117 + 13 * (1 + 9).
+    let twice = format!(
+        "{} WITH count(*) AS k {} RETURN k, count(*) AS c",
+        walk(4, "n"),
+        walk(4, "m")
+    );
+    assert_eq!(refused(&twice), TOO_MANY);
 }
 
 #[test]

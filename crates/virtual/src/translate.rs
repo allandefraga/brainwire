@@ -24,7 +24,7 @@ use brainwire_cypher::ast::{
     AGGREGATES,
 };
 
-use crate::expand::{combinations, Combo, Hop};
+use crate::expand::{combinations, Combo, Hop, MAX_UNION_TABLE_REFS, TOO_MANY};
 use crate::mapping::{AclColumns, EdgeTable, VertexTable, VirtualMapping};
 use crate::sql::{
     render, BinOp, Join, JoinKind, JoinSource, Select, SelectItem, SqlExpr, SqlQuery, TableRef,
@@ -664,6 +664,8 @@ struct Cx<'a> {
     binds: Vec<Value>,
     vars: Vec<(String, Var<'a>)>,
     counter: usize,
+    /// Table references in the selects of the query's unions so far (`MAX_UNION_TABLE_REFS`).
+    union_refs: usize,
     from: Option<TableRef>,
     joins: Vec<Join>,
     wh: Vec<SqlExpr>,
@@ -736,6 +738,7 @@ pub fn translate(
         binds: vec![],
         vars: vec![],
         counter: 0,
+        union_refs: 0,
         from: None,
         joins: vec![],
         wh: vec![],
@@ -981,6 +984,7 @@ impl<'a> Cx<'a> {
         let right = if selects.len() == 1 {
             JoinSource::Sub(Box::new(selects.remove(0)), oalias.into())
         } else {
+            self.charge_union(&selects)?;
             let name = self.cte("u");
             self.ctes.push((name.clone(), selects));
             JoinSource::Table(TableRef {
@@ -1151,8 +1155,13 @@ impl<'a> Cx<'a> {
             self.match_branch(patterns, where_, c)?;
             let mut items = vec![];
             fields = self.project_slots(&slots, &mut items)?;
+            if items.is_empty() {
+                // No named variable: the rows still count.
+                items.push(SelectItem::Expr(SqlExpr::Bool(true), Some("bw:row".into())));
+            }
             selects.push(self.close(items));
         }
+        self.charge_union(&selects)?;
         let (name, w) = (self.cte("u"), self.alias("w"));
         self.ctes.push((name.clone(), selects));
         self.from = Some(TableRef {
@@ -1163,6 +1172,23 @@ impl<'a> Cx<'a> {
         self.joins.clear();
         self.wh.clear();
         self.vars = bind_fields(fields, &w);
+        Ok(())
+    }
+
+    /// Counts a union's table references against `MAX_UNION_TABLE_REFS`: DuckDB's memory for
+    /// such a plan grows with them even over tiny tables.
+    fn charge_union(&mut self, selects: &[Select]) -> Res<()> {
+        fn refs(s: &Select) -> usize {
+            let joined = s.joins.iter().map(|j| match &j.right {
+                JoinSource::Table(_) => 1,
+                JoinSource::Sub(sub, _) => refs(sub),
+            });
+            usize::from(s.from.is_some()) + joined.sum::<usize>()
+        }
+        self.union_refs += selects.iter().map(refs).sum::<usize>();
+        if self.union_refs > MAX_UNION_TABLE_REFS {
+            return Err(TOO_MANY);
+        }
         Ok(())
     }
 

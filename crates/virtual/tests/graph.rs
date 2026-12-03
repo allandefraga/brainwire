@@ -1262,3 +1262,32 @@ fn a_pattern_no_table_combination_allows_matches_nothing() {
         vec![vec![Out::Value(Value::Null), Out::Value(Value::Null)]]
     );
 }
+
+#[test]
+fn anonymous_unions_and_unknown_names_follow_the_stored_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    // 7 relationships, a self-loop among them: 13 undirected matches.
+    assert_eq!(table(&g, "MATCH ()-[]-() RETURN count(*)"), [["13"]]);
+    assert_eq!(table(&g, "MATCH ()-->() RETURN count(*)"), [["7"]]);
+    assert_eq!(
+        table(&g, "MATCH ()--() WITH 1 AS x RETURN count(x)"),
+        [["13"]]
+    );
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (:Person {id: 'a'})-[r:MEMBER_OF|NOPE]->() RETURN r.edge_id"
+        ),
+        [["m1"], ["m3"]]
+    );
+    assert_eq!(table(&g, "MATCH (n:Nope) RETURN count(n)"), [["0"]]);
+    assert_eq!(table(&g, "MATCH ()-[r:NOPE]->() RETURN count(r)"), [["0"]]);
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (p:Person {id: 'c'}) OPTIONAL MATCH (p)-[r:NOPE|ALSO]->(x) RETURN p.name, r"
+        ),
+        [["Cy", "null"]]
+    );
+}
