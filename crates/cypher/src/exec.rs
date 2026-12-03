@@ -1107,13 +1107,15 @@ fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
 /// `catalog` instead of the one stored in `db`, with exactly the YIELD/WHERE/RETURN forms, row
 /// shapes and errors of a stored graph. A host that has a schema but no store of its own (a virtual
 /// graph) passes an empty `db`; nothing is read from or written to it. The run gets `budget`'s
-/// per-query limits, pool, deadline and cancellation, as a stored RUN does.
+/// per-query limits, pool, deadline and cancellation, as a stored RUN does; `access` authorizes
+/// each procedure as it would on a stored graph.
 pub fn run_catalog_query(
     db: &Database,
     catalog: Catalog,
     query: &str,
     params: &BTreeMap<String, Value>,
     visibility: Option<ReadVisibility>,
+    access: QueryAccess,
     budget: &ExternalQueryBudget,
 ) -> Result<QueryOutput, ExecError> {
     let mut transaction = QueryTransaction::begin_with_pool(db, budget.limits(), budget.pool())?;
@@ -1125,18 +1127,10 @@ pub fn run_catalog_query(
         transaction = transaction.with_read_visibility(visibility)?;
     }
     let cancellation = budget.cancellation();
-    transaction.run_authorized(
-        query,
-        params,
-        QueryAccess {
-            write: false,
-            instance_admin: false,
-        },
-        |txn, env, plan| {
-            env.budget.set_cancellation(cancellation);
-            run::execute(txn, env, plan)
-        },
-    )
+    transaction.run_authorized(query, params, access, |txn, env, plan| {
+        env.budget.set_cancellation(cancellation);
+        run::execute(txn, env, plan)
+    })
 }
 
 /// Execute and atomically commit a single query.

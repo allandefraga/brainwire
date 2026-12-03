@@ -428,6 +428,7 @@ fn worker(
                         &receiver,
                         &databases,
                         &graph,
+                        query_access,
                         visibility,
                         deadline,
                         name,

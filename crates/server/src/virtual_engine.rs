@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use brainwire_bolt::auth::AccessContext;
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryResult};
 use brainwire_core::acl::ReadVisibility;
-use brainwire_cypher::ExternalQueryBudget;
+use brainwire_cypher::{ExternalQueryBudget, QueryAccess};
 use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::{VirtualGraph, VirtualTxn};
 
@@ -117,6 +117,7 @@ pub(super) fn serve(
     receiver: &mpsc::Receiver<Command>,
     databases: &Databases,
     graph: &VirtualGraph,
+    query_access: QueryAccess,
     visibility: Option<ReadVisibility>,
     deadline: Option<Instant>,
     name: &str,
@@ -129,7 +130,7 @@ pub(super) fn serve(
         return;
     }
     let mut txn = match graph.begin(visibility.as_ref()) {
-        Ok(txn) => txn,
+        Ok(txn) => txn.with_access(query_access),
         Err(e) => {
             let _ = reply.send(Err(virtual_error(e)));
             return;

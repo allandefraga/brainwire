@@ -10,7 +10,7 @@ use brainwire_core::schema::ScalarType;
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::Clause;
 use brainwire_cypher::{
-    ExecError, ExternalQueryBudget, NodeOut, Out, QueryOutput, RelationshipOut,
+    ExecError, ExternalQueryBudget, NodeOut, Out, QueryAccess, QueryOutput, RelationshipOut,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -99,6 +99,10 @@ impl VirtualGraph {
             graph: self.inner.clone(),
             txn: self.inner.source.begin(visibility)?,
             visibility: visibility.cloned(),
+            access: QueryAccess {
+                write: false,
+                instance_admin: false,
+            },
         })
     }
 }
@@ -107,6 +111,16 @@ pub struct VirtualTxn {
     graph: Arc<Inner>,
     txn: SourceTxn,
     visibility: Option<ReadVisibility>,
+    /// What the caller may run among the catalog procedures (`db.memory` is for administrators).
+    access: QueryAccess,
+}
+
+impl VirtualTxn {
+    /// The caller's access; writes stay refused whatever it says.
+    pub fn with_access(mut self, access: QueryAccess) -> Self {
+        self.access = access;
+        self
+    }
 }
 
 /// The scalar type a stored graph would declare for a column; lists and other types are untyped.
@@ -254,6 +268,10 @@ impl VirtualTxn {
                 text,
                 params,
                 self.visibility.clone(),
+                QueryAccess {
+                    write: false,
+                    ..self.access
+                },
                 budget,
             )
             .map_err(|e| match e {

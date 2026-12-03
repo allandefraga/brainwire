@@ -947,7 +947,7 @@ fn discovery_is_the_same_for_every_reader_and_other_calls_stay_refused() {
         assert_eq!(seen, open);
     }
     for q in [
-        "CALL db.memory() YIELD poolLimitBytes RETURN poolLimitBytes",
+        "CALL db.checkpoint()",
         "CALL db.createLabel('X')",
         "CALL graph.degree()",
         "CALL db.labels() YIELD label MATCH (c:Customer) RETURN label",
@@ -955,6 +955,12 @@ fn discovery_is_the_same_for_every_reader_and_other_calls_stay_refused() {
         let e = go(&mut g.begin(None).unwrap(), q, &[]).err().unwrap();
         assert!(matches!(e, VirtualError::Unsupported { .. }), "{q}: {e:?}");
     }
+    // `db.memory` is answered, for instance administrators only, as on a stored graph.
+    let q = "CALL db.memory() YIELD poolLimitBytes RETURN poolLimitBytes";
+    let e = go(&mut g.begin(None).unwrap(), q, &[]).err().unwrap();
+    assert_eq!(e.code(), "Neo.ClientError.Security.Forbidden");
+    let admin = brainwire_cypher::QueryAccess::UNRESTRICTED;
+    assert!(go(&mut g.begin(None).unwrap().with_access(admin), q, &[]).is_ok());
     // The stored executor's own refusal, with its code.
     let e = go(
         &mut g.begin(None).unwrap(),

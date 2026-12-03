@@ -594,6 +594,52 @@ fn virtual_graph_requires_a_grant() {
 }
 
 #[test]
+fn db_memory_reports_the_server_pool_to_administrators_only() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let principal = |id: &str, admin: bool| {
+        format!(
+            r#"{{"id":"{id}","token_sha256":"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb","graphs":{{"default":"read","shop":"read"}},"instance_admin":{admin}}}"#
+        )
+    };
+    std::fs::write(
+        dir.path().join("policy.json"),
+        format!(
+            r#"{{"principals":[{},{}]}}"#,
+            principal("admin", true),
+            principal("reader", false)
+        ),
+    )
+    .unwrap();
+    let (_server, address) = serve(
+        dir.path(),
+        &[(
+            "BRAINWIRE_SERVER_AUTH_FILE",
+            dir.path().join("policy.json").display().to_string(),
+        )],
+    );
+    let q = "CALL db.memory() YIELD poolLimitBytes, poolRejections RETURN poolLimitBytes, poolRejections";
+    // One pool serves both kinds of graph.
+    let mut admin = Bolt::connect(&address, Some("admin"));
+    let stored = admin.read("default", q).unwrap();
+    let virtual_rows = admin.read("shop", q).unwrap();
+    assert!(
+        matches!(virtual_rows[0][0], PackValue::Int(n) if n > 0),
+        "{virtual_rows:?}"
+    );
+    assert_eq!(virtual_rows, stored);
+    let mut reader = Bolt::connect(&address, Some("reader"));
+    let stored = reader.read("default", q).unwrap_err();
+    reader.control(0x0f, vec![]);
+    let failure = reader.read("shop", q).unwrap_err();
+    assert_eq!(
+        (code(&failure), message(&failure)),
+        (code(&stored), message(&stored))
+    );
+    assert_eq!(code(&failure), "Neo.ClientError.Security.Forbidden");
+}
+
+#[test]
 fn virtual_graph_refuses_unauthenticated() {
     let dir = tempfile::tempdir().unwrap();
     create_graph(dir.path(), "shop", false);
@@ -789,7 +835,7 @@ fn bolt_answers_the_adapter_discovery_calls() {
         )
         .unwrap();
     assert!(indexes.is_empty());
-    let failure = bolt.read("shop", "CALL db.memory()").unwrap_err();
+    let failure = bolt.read("shop", "CALL db.checkpoint()").unwrap_err();
     assert_eq!(code(&failure), "Neo.ClientError.Statement.NotSupported");
 }
 

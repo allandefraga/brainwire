@@ -526,7 +526,7 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN id(c) LIMIT 1",
     "CREATE (:Customer {name: 'Dee'})",
     "MATCH (c:Customer {entity_id: '1'}) SET c.name = 'x'",
-    "CALL db.memory()",  # instance-admin procedures are not part of the discovery set
+    "CALL db.checkpoint()",  # operations on the store itself
     "CALL graph.degree()",
     "CALL db.createLabel('X')",
     "CALL db.labels() YIELD label MATCH (c:Customer) RETURN label",  # discovery cannot share a query with a MATCH
