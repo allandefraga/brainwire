@@ -161,5 +161,39 @@ class Judging(unittest.TestCase):
             self.assertTrue(vd.open_canary_failures(**dict(good, **patch)), patch)
 
 
+class Discovery(unittest.TestCase):
+    def test_scrub_removes_only_the_declared_stored_differences(self):
+        node = ("map", (("label", "A"), ("properties", ("list", ("b", "entity_id", "a")))))
+        rel = ("map", (("mergeKeyFields", ("list", ("edge_key",))), ("properties", ("list", ("edge_key", "q"))),
+                       ("propertyTypes", ("map", (("edge_key", "string"), ("q", "integer"))))))
+        stored = vd.scrub_rows([(("list", (node, rel)),), ("edge_key",), ("q",)], True)
+        virtual = vd.scrub_rows([(("list", (node, ("map", (("properties", ("list", ("q",))),
+                                                            ("propertyTypes", ("map", (("q", "integer"),))))))),),
+                                 ("q",)], False)
+        self.assertEqual(stored, virtual)
+        self.assertEqual(stored[0][0][1][0], ("map", (("label", "A"), ("properties", ("list", ("a", "b", "entity_id"))))))
+
+    def test_scrub_keeps_real_differences(self):
+        a = [(("map", (("properties", ("list", ("q",))),)),)]
+        b = [(("map", (("properties", ("list", ("q", "extra"))),)),)]
+        self.assertNotEqual(vd.scrub_rows(a, False), vd.scrub_rows(b, True))
+        self.assertNotEqual(vd.scrub_rows([("edge_key",)], False), [])
+
+    def test_judging(self):
+        err = ("error", "C", "m")
+        self.assertIsNone(vd.judge_discovery(None, [("x",)], [("x",)]))
+        self.assertIsNotNone(vd.judge_discovery(None, [("x",)], [("y",)]))
+        self.assertIsNotNone(vd.judge_discovery(None, err, err))
+        self.assertIsNone(vd.judge_discovery("C", err, err))
+        self.assertIsNotNone(vd.judge_discovery("C", [], err))
+
+    def test_property_types_follow_the_source_types(self):
+        self.assertEqual([vd.scalar_type(t) for t in ("BIGINT", "DOUBLE", "VARCHAR", "TIMESTAMP WITH TIME ZONE", "BOOLEAN", "VARCHAR[]")],
+                         ["integer", "float", "string", "string", "boolean", None])
+        types = {"customers": {"customer_id": "integer", "name": "string", "acl_allow": None}}
+        self.assertEqual(vd.typed(vd.NODES[0], types)["customer_id"], "integer")
+        self.assertNotIn("acl_allow", vd.typed(vd.NODES[0], types))
+
+
 if __name__ == "__main__":
     unittest.main()

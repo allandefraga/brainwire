@@ -188,12 +188,45 @@ def exposed(spec):
     return props
 
 
-def oracle_ontology(fx=None):
+def scalar_type(duck_type):
+    """The scalar type the virtual graph declares for a source column (lists and others: none)."""
+    t = duck_type.upper()
+    if t == "BOOLEAN":
+        return "boolean"
+    if t in ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT"):
+        return "integer"
+    if t in ("FLOAT", "DOUBLE"):
+        return "float"
+    if t in ("VARCHAR", "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS"):
+        return "string"
+    return None
+
+
+def source_types(path, fx):
+    """{table: {column: scalar type}} of the fixture's tables, read from the source file."""
+    import duckdb
+    con = duckdb.connect(str(path), read_only=True)
+    try:
+        return {t: {name: scalar_type(kind) for name, kind, *_ in con.execute(f"DESCRIBE {t}").fetchall()}
+                for t in [x["table"] for x in fx.nodes + fx.edges]}
+    finally:
+        con.close()
+
+
+def typed(spec, types):
+    """`property_types` of the oracle, matching the virtual graph's column types."""
+    by_column = (types or {}).get(spec["table"], {})
+    return {p: by_column[c] for p, c in exposed(spec).items() if by_column.get(c)}
+
+
+def oracle_ontology(fx=None, types=None):
     fx = fx or SHOP
     return {"version": "1",
-            "nodes": [{"label": n["label"], "properties": list(exposed(n))} for n in fx.nodes],
+            "nodes": [{"label": n["label"], "properties": list(exposed(n)), "property_types": typed(n, types)}
+                      for n in fx.nodes],
             "edges": [{"type": e["type"], "from": {"label": e["source"]["label"]}, "to": {"label": e["target"]["label"]},
-                       "properties": ["edge_key"] + list(exposed(e)), "merge_key_fields": ["edge_key"]}
+                       "properties": ["edge_key"] + list(exposed(e)), "property_types": typed(e, types),
+                       "merge_key_fields": ["edge_key"]}
                       for e in fx.edges]}
 
 
@@ -426,7 +459,10 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN id(c) LIMIT 1",
     "CREATE (:Customer {name: 'Dee'})",
     "MATCH (c:Customer {entity_id: '1'}) SET c.name = 'x'",
-    "CALL db.labels() YIELD label RETURN label",
+    "CALL db.memory()",  # instance-admin procedures are not part of the discovery set
+    "CALL graph.degree()",
+    "CALL db.createLabel('X')",
+    "CALL db.labels() YIELD label MATCH (c:Customer) RETURN label",  # discovery cannot share a query with a MATCH
 ]
 
 
@@ -606,17 +642,72 @@ OUT_OF_SCOPE2 = [
     "MATCH (e:Person {entity_id: 'p01'})-[]-(m)-[r2]-(n) RETURN count(*) AS c",  # phase 3
     "MATCH (a:Person)-[r]->(b) WHERE a.entity_id IN ['p01', 'p02'] AND b.entity_id IN ['t1', 'd01'] RETURN type(r) AS t, count(*) AS c",  # phase 3
     "MATCH (e:Person {entity_id: 'p01'})-[r]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN ['created'] RETURN count(*) AS c",  # phase 3
-    "CALL db.labels() YIELD label RETURN label",  # phase 2
-    "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",  # phase 2
-    "CALL db.propertyKeys() YIELD propertyKey RETURN propertyKey",  # phase 2
-    "CALL db.schema() YIELD nodes, relationships RETURN nodes, relationships",  # phase 2
-    "SHOW INDEXES",  # phase 2
     "MATCH (n:Person) WHERE n.entity_id = 'p01' RETURN labels(n)[0..1] AS l",  # slices stay refused
     "MATCH (e:Person {entity_id: 'p01'})-[:MEMBER_OF*1..2]-(x) RETURN x.entity_id",
     "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n)",  # only an integer literal index folds
     "MATCH (n:Person) RETURN [x IN labels(n) | toUpper(x)] AS l LIMIT 1",
     "MATCH (n:Person) SET n.x = 1",
 ]
+
+# Catalog inspection, answered from the mapping: (query, params, expected error code or None). Both
+# graphs must return the same rows (or fail with the same code) for every reader. The stored copy
+# differs from the virtual graph in exactly three declared ways, removed by `scrub`: the oracle's
+# `edge_key` relationship property (and its `mergeKeyFields`), and property list order.
+DISCOVERY = [
+    ("CALL dbms.components() YIELD name, versions RETURN name, versions", {}, None),
+    ("CALL dbms.components()", {}, None),
+    ("CALL db.schema() YIELD nodes, relationships RETURN nodes, relationships", {}, None),
+    ("CALL db.schema() YIELD nodes RETURN size(nodes) AS n", {}, None),
+    ("CALL db.schema() YIELD version, indexesReady RETURN version, indexesReady", {}, None),
+    ("CALL db.schema()", {}, None),
+    ("CALL db.indexes() YIELD label, property, state RETURN label, property, state", {}, None),
+    ("CALL db.indexes()", {}, None),
+    ("CALL db.showIndexes()", {}, None),
+    ("SHOW INDEXES", {}, None),
+    ("SHOW INDEXES YIELD name, state RETURN name, state", {}, None),
+    ("CALL db.labels() YIELD label RETURN label", {}, None),
+    ("CALL db.labels() YIELD label WHERE label STARTS WITH 'P' RETURN label", {}, None),
+    ("CALL db.labels() YIELD label WHERE label IN $names RETURN count(*) AS c", {"names": ["Person", "Customer", "Nope"]}, None),
+    ("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType", {}, None),
+    ("CALL db.propertyKeys() YIELD propertyKey WHERE propertyKey <> 'entity_id' RETURN propertyKey", {}, None),
+    ("CALL db.propertyKeys()", {}, None),
+    ("CALL db.labels(1) YIELD label RETURN label", {}, "Neo.ClientError.Statement.SemanticError"),
+    ("CALL db.labels() YIELD nope RETURN nope", {}, "Neo.ClientError.Statement.SemanticError"),
+]
+
+
+def scrub(value, stored):
+    """Removes the declared stored-only differences from a normalised value (see DISCOVERY)."""
+    if isinstance(value, tuple) and value and value[0] == "map":
+        items = []
+        for key, inner in value[1]:
+            if key == "mergeKeyFields":
+                continue
+            inner = scrub(inner, stored)
+            if key == "properties" and isinstance(inner, tuple) and inner[0] == "list":
+                inner = ("list", tuple(sorted(x for x in inner[1] if not (stored and x == "edge_key"))))
+            if key == "propertyTypes" and stored:
+                inner = ("map", tuple(kv for kv in inner[1] if kv[0] != "edge_key"))
+            items.append((key, inner))
+        return ("map", tuple(items))
+    if isinstance(value, tuple) and value and value[0] == "list":
+        return ("list", tuple(scrub(x, stored) for x in value[1]))
+    return value
+
+
+def scrub_rows(rows, stored):
+    if is_error(rows):
+        return rows
+    rows = [tuple(scrub(v, stored) for v in row) for row in rows]
+    return [r for r in rows if not (stored and r == ("edge_key",))]
+
+
+def judge_discovery(code, actual, expected):
+    if code is not None:
+        ok = is_error(actual) and is_error(expected) and actual[1] == expected[1] == code
+        return None if ok else f"expected both graphs to fail with {code}"
+    return None if same(False, actual, expected) else "results differ or one side errored"
+
 
 SHOP = SimpleNamespace(name="shop", nodes=NODES, edges=EDGES, ddl=DDL, dataset=dataset, in_scope=IN_SCOPE,
                        out_of_scope=OUT_OF_SCOPE, canary_query=CANARY_QUERY, count_table="customers",
@@ -663,7 +754,7 @@ def start(binary, root, datasets):
         write_source(source, data, fx.ddl)
         (root / f"{fx.name}.json").write_text(json.dumps(mapping_json(source, fx=fx)))
         (root / f"{fx.name}_open.json").write_text(json.dumps(mapping_json(source, governed=False, fx=fx)))
-        (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx)))
+        (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx, source_types(source, fx))))
         for kind, suffix in (("governed", ""), ("ungoverned", "_open")):
             virtual, stored = fx.graphs[kind]
             run_cli(binary, env, "db", "create", stored, "--ontology", str(root / f"{fx.name}_ontology.json"))
@@ -737,6 +828,16 @@ def compare(drivers, virtual_graph, stored_graph, fx):
                 if reason:
                     failures.append({"reader": reader, "query": query, "params": params, "reason": reason,
                                      "virtual": repr(actual)[:400], "stored": repr(expected)[:400]})
+            for query, params, code in DISCOVERY:
+                actual = scrub_rows(execute(virtual, query, params, claims, ()), False)
+                expected = scrub_rows(execute(stored, query, params, claims, ()), True)
+                counts[reader + "_discovery"] = counts.get(reader + "_discovery", 0) + 1
+                if not is_error(actual) and actual:
+                    counts[reader + "_discovery_rows"] = counts.get(reader + "_discovery_rows", 0) + 1
+                reason = judge_discovery(code, actual, expected)
+                if reason:
+                    failures.append({"reader": reader, "query": query, "params": params, "reason": reason,
+                                     "virtual": repr(actual)[:400], "stored": repr(expected)[:400]})
             for query in fx.out_of_scope:
                 actual = execute(virtual, query, {}, claims, ())
                 counts[reader + "_out_of_scope"] = counts.get(reader + "_out_of_scope", 0) + 1
@@ -745,6 +846,7 @@ def compare(drivers, virtual_graph, stored_graph, fx):
     return failures, counts, errors, empty, canary
 
 
+MIN_DISCOVERY_ROWS = 10  # of the DISCOVERY queries (the index inventories are empty by design)
 MAX_EMPTY_UNRESTRICTED = 8  # of the in-scope queries; more means the corpus or the data went vacuous
 
 
@@ -802,6 +904,9 @@ def main():
                         pair_failures, counts, errors, empty, canary = compare(drivers, virtual, stored_graph, fx)
                         failures += [dict(f, graphs=f"{fx.name}/{pair}") for f in pair_failures]
                         rows = len(data[fx.count_table])
+                        problems += [f"{fx.name}/{pair}: {reader} got rows from only {counts.get(reader + '_discovery_rows', 0)} "
+                                     f"discovery queries" for reader in READERS
+                                     if counts.get(reader + "_discovery_rows", 0) < MIN_DISCOVERY_ROWS]
                         problems += (canary_failures(canary, empty, acl, rows) if pair == "governed"
                                      else open_canary_failures(canary, empty, rows))
                         report[fx.name][pair] = {"queries_per_reader": counts, "error_pairs": errors,
