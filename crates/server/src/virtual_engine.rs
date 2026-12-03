@@ -118,23 +118,20 @@ impl Results {
         self.live.is_some() || !self.rows.is_empty()
     }
 
-    /// Takes the transaction back: `ended` after the stream returned its end or an error,
-    /// otherwise the producer is stopped (DuckDB interrupted).
-    fn close(&mut self, ended: bool) {
+    /// Takes the transaction back once the stream returned its end or an error. A producer that
+    /// panicked loses the transaction: its failure ends it.
+    fn finish(&mut self) -> Result<(), EngineError> {
         if let Some(live) = self.live.take() {
-            self.txn = Some(if ended {
-                live.stream
-                    .finish()
-                    .unwrap_or_else(|e| panic!("virtual result: {e}"))
-            } else {
-                live.stream.stop()
-            });
+            self.txn = Some(live.stream.finish().map_err(virtual_error)?);
         }
+        Ok(())
     }
 
-    /// Drops the current result, read or not.
+    /// Drops the current result, read or not, stopping the producer (DuckDB interrupted).
     fn discard(&mut self) {
-        self.close(false);
+        if let Some(live) = self.live.take() {
+            self.txn = Some(live.stream.stop());
+        }
         self.rows.clear();
     }
 
@@ -167,7 +164,9 @@ impl Results {
             };
         // Both move into the producer: the watch needs its own copies.
         let query_deadline = budget.deadline();
-        let txn = self.txn.take().expect("no result is open");
+        let Some(txn) = self.txn.take() else {
+            return (Err(transaction_lost()), None);
+        };
         let interrupt = txn.interrupt_handle();
         let (started, interrupted, pending) = watched(
             receiver,
@@ -246,15 +245,24 @@ impl Results {
                         self.discard();
                         return (Err(e), pending);
                     }
-                    if last {
-                        if let Some(live) = self.live.as_mut() {
-                            let end = live.stream.next();
-                            debug_assert!(matches!(end, Ok(None)), "a short page ends the result");
-                        }
-                        self.close(true);
+                    if !last {
+                        continue;
+                    }
+                    if let Some(live) = self.live.as_mut() {
+                        let end = live.stream.next();
+                        debug_assert!(matches!(end, Ok(None)), "a short page ends the result");
+                    }
+                    if let Err(e) = self.finish() {
+                        self.rows.clear();
+                        return (Err(e), pending);
                     }
                 }
-                Ok(None) => self.close(true),
+                Ok(None) => {
+                    if let Err(e) = self.finish() {
+                        self.rows.clear();
+                        return (Err(e), pending);
+                    }
+                }
                 Err(e) => {
                     self.discard();
                     return (Err(e), pending);
@@ -325,6 +333,14 @@ impl Results {
         };
         (Ok(pulled), pending)
     }
+}
+
+/// A RUN after a result producer panicked: the transaction went with it.
+fn transaction_lost() -> EngineError {
+    error(
+        "Neo.ClientError.Transaction.TransactionNotFound",
+        "the transaction ended with a failed result; roll it back",
+    )
 }
 
 /// The error of a page the worker interrupted: a command arrived, or a deadline passed.
@@ -732,6 +748,31 @@ mod tests {
         assert_eq!(explain(&mut engine), before);
         engine.commit().unwrap();
         assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn a_run_timed_out_before_its_first_row_leaves_the_transaction_usable() {
+        let (_dir, databases) = fixture_with(2_000, 64 << 10, |c| c.server.query_timeout_ms = 300);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        // A cross join that computes for minutes before its only row.
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
+        let Err(error) = engine.run(Some("shop"), slow, &PackValue::Map(vec![])) else {
+            panic!("the RUN must end at its deadline");
+        };
+        assert_eq!(error.code, "Neo.ClientError.Statement.ExecutionTimedOut");
+        let count = engine
+            .run(
+                Some("shop"),
+                "MATCH (c:Customer) RETURN count(c)",
+                &PackValue::Map(vec![]),
+            )
+            .unwrap();
+        assert_eq!(int(&count.rows), 2_000);
+        drop(count);
+        engine.commit().unwrap();
         drop(engine);
         settle(databases);
     }

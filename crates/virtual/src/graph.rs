@@ -238,6 +238,17 @@ impl Interner {
 }
 
 impl VirtualTxn {
+    /// Restarts the source transaction on the same snapshot after a possible interrupt, which
+    /// aborts it. A failure surfaces as the next query's source error.
+    fn restart_source(&mut self) {
+        if let Err(e) = self.txn.restart() {
+            eprintln!(
+                "virtual graph '{}': restarting the source transaction failed: {e}",
+                self.graph.name
+            );
+        }
+    }
+
     pub fn interrupt_handle(&self) -> Arc<duckdb::InterruptHandle> {
         self.txn.interrupt_handle()
     }
@@ -290,7 +301,14 @@ impl VirtualTxn {
         page_rows: usize,
     ) -> Result<Streaming, (VirtualTxn, VirtualError)> {
         let t = match self.plan(query, params, &mut budget) {
-            Err(e) => return Err((self, e)),
+            Err(e) => {
+                // The caller's watch may have interrupted the source meanwhile: a deadline or a
+                // cancellation leaves it ready for the next query, as `Streaming::stop` does.
+                if matches!(e, VirtualError::Cancelled | VirtualError::TimedOut) {
+                    self.restart_source();
+                }
+                return Err((self, e));
+            }
             Ok(Plan::Sql(t)) => t,
             Ok(Plan::Done(output)) => {
                 let page = match lease(&budget, output.rows, 0) {
@@ -772,7 +790,14 @@ impl Streaming {
         // A producer waiting to hand over a page sees the consumer gone and stops.
         self.pages = None;
         match self.producer.take().expect("a result ends once") {
-            Producer::Done(txn) => Ok(*txn),
+            Producer::Done(mut txn) => {
+                // No producer read the source, but the caller's watch may have interrupted it
+                // while the result was planned.
+                if interrupt {
+                    txn.restart_source();
+                }
+                Ok(*txn)
+            }
             Producer::Running {
                 thread,
                 stop,
@@ -791,12 +816,7 @@ impl Streaming {
                 // An interrupt aborts DuckDB's transaction, whoever sent it (this stop, or the
                 // caller's watch on a deadline or a new command) and even after the producer
                 // ended; restarting is harmless otherwise, so it always happens.
-                if let Err(e) = txn.txn.restart() {
-                    eprintln!(
-                        "virtual graph '{}': restarting the source transaction failed: {e}",
-                        txn.graph.name
-                    );
-                }
+                txn.restart_source();
                 Ok(txn)
             }
         }

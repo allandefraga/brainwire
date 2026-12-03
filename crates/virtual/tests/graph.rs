@@ -1780,6 +1780,46 @@ fn a_result_larger_than_the_budget_streams_in_pages() {
 }
 
 #[test]
+fn a_start_refused_at_its_deadline_leaves_the_transaction_usable() {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    let txn = g.begin(None).unwrap();
+    // The caller's watch interrupts while the result is planned and the deadline has passed.
+    let limits = ExecutionLimits {
+        timeout: Some(std::time::Duration::from_millis(1)),
+        ..ExecutionLimits::default()
+    };
+    let expired =
+        ExternalQueryBudget::begin(&limits, &pool(), Arc::new(AtomicBool::new(false))).unwrap();
+    txn.interrupt_handle().interrupt();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let Err((mut txn, e)) = txn.start(SLOW, &BTreeMap::new(), expired, 100) else {
+        panic!("the deadline refuses the start")
+    };
+    assert!(matches!(e, VirtualError::TimedOut), "{e:?}");
+    assert_eq!(
+        go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
+            .unwrap()
+            .rows,
+        [[int(4000)]]
+    );
+    // EXPLAIN reads no source rows; stopping it after an interrupt restarts the source too.
+    let handle = txn.interrupt_handle();
+    let s = txn
+        .start(&format!("EXPLAIN {SLOW}"), &BTreeMap::new(), budget(), 100)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    handle.interrupt();
+    let mut txn = s.stop();
+    assert_eq!(
+        go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
+            .unwrap()
+            .rows,
+        [[int(4000)]]
+    );
+}
+
+#[test]
 fn an_interrupt_from_outside_leaves_the_transaction_usable() {
     let d = tempfile::tempdir().unwrap();
     let g = big_graph(d.path());
