@@ -85,11 +85,38 @@ compares every query for three readers. Materialization replaces that loader:
 the oracle then proves, query by query, that a materialized graph equals the
 virtual one, after the first load and after each change cycle.
 
+## M0 measurement (2026-12-03)
+
+The existing DuckLake sync, release build on a laptop under some load, 4
+workers, 500-row batches, tables one after another, on a per-element export of
+4 labels and 4 relationship types with 1,000,000 rows each (UUID keys, ACL
+lists on every node):
+
+| Run | Seconds |
+| --- | --- |
+| First load, each node table with ACL (1M rows) | 17.9–23.3 |
+| First load, each edge table (1M rows) | 9.8–10.3 |
+| First load, all 8 tables (8M rows) | 125 |
+| Incremental, nodes: 110,000 upserts, 10,000 deletes | 3.9 |
+| Incremental, edges: 19,722 endpoint moves | 1.6 |
+| No new snapshot, per table | 0.6–0.9 |
+
+Server peak RSS about 1.3 GiB. Counts and spot checks matched the lake. Two
+findings shape M1:
+
+- **Dangling edges.** Deleting a node in the lake while its edge rows stay
+  makes the next edge run fail ("both endpoints … must already exist"); the
+  missing-endpoint policy is bound into the checkpoint, so it cannot be relaxed
+  for a retry. M1 should treat an edge whose endpoint is gone as deleted (the
+  stored graph already removed it with the node) and report it, not stop.
+- **Idle cost.** A no-change run is dominated by process start and attaching
+  the lake (0.6–0.9 s per table). In-process refresh over all tables of a
+  mapping should make it one attach per run.
+
 ## Plan
 
-- **M0, now:** accept the virtual-graph mapping in the DuckLake sync (one
-  translation function), and measure the existing sync on 1M-row per-element
-  tables. No new engine code.
+- **M0:** measure the existing sync on 1M-row per-element tables (done, above);
+  next, accept the virtual-graph mapping in it (one translation function).
 - **M1:** `brainwire vgraph materialize` in Rust, DuckLake and DuckDB sources,
   in-process writes, cursor and lease in the graph, oracle on the materialized
   graph.
