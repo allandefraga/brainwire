@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Virtual-graph results stream to the client in pages of 1,000 rows instead of
+  being held in memory until consumed, and the time waiting for the client no
+  longer counts toward the query timeout. Reading 1,000,000 whole nodes now
+  works (19 s, about 218 MB peak server memory). See
+  [Measured on real per-element tables](docs/virtual-graphs.md#10-measured-on-real-per-element-tables).
+
 ## 0.27.0-beta.1 — experimental candidate
 
 - Add `brainwire vgraph materialize <name> --into <graph>` (builds with
