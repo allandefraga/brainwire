@@ -58,7 +58,7 @@ jobs:
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
 
-      - name: Pin the tagged commit and require the acceptance script
+      - name: Pin the tagged commit and require the build argument
         id: sha
         run: |
           sha="$(git rev-parse HEAD)"
@@ -68,7 +68,6 @@ jobs:
             exit 1
           fi
           grep -q '^ARG FEATURES' Dockerfile
-          test -f crates/server/tests/virtual_container.py
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   image:
@@ -92,9 +91,13 @@ jobs:
       IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/brainwire
       ARCH: ${{ matrix.arch }}
     steps:
+      # The workflow's own commit supplies the acceptance script; the tag is
+      # only the Docker build context.
+      - uses: actions/checkout@v6
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.resolve.outputs.sha }}
+          path: tag-src
 
       - name: Name the candidate
         run: echo "CANDIDATE=$IMAGE_REPOSITORY:$RELEASE_TAG-virtual-$RELEASE_SHA-$ARCH" >> "$GITHUB_ENV"
@@ -132,7 +135,7 @@ jobs:
         if: steps.candidate.outputs.exists != 'true'
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: tag-src
           platforms: linux/${{ matrix.arch }}
           load: true
           build-args: FEATURES=virtual-duckdb
