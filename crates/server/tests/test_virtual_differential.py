@@ -119,6 +119,10 @@ class PerTypeFixture(unittest.TestCase):
         self.assertTrue(any((b, a) in pairs and a != b for a, b in pairs))  # a mutual pair
         self.assertLess(len(pairs), len(reports))  # parallel edges
         self.assertTrue(any(r["from_id"] is None for r in self.data["e_AUTHORED__Person__Document"]))
+        ids = [{r["entity_id"] for r in self.data[n["table"]]} for n in vd.NODES2]
+        shared = {i for a in range(len(ids)) for b in range(a) for i in ids[a] & ids[b]}
+        self.assertTrue(shared)  # one entity id under two labels
+        self.assertTrue(any(r["from_id"] == r["to_id"] for r in self.data["e_MEMBER_OF__Person__Team"]))
 
 
 class Judging(unittest.TestCase):

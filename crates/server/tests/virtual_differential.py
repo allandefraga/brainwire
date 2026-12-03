@@ -616,6 +616,9 @@ def pertype_dataset(seed=23):
     authored += [{"edge_id": "a-ghost", "from_id": "p99", "to_id": "d01", "event_type": "created"},
                  {"edge_id": "a-null", "from_id": None, "to_id": "d01", "event_type": "created"}]
     member[0]["since"] = None
+    # One entity id under two labels: a Team "p02" beside the Person "p02", and an edge between them.
+    teams.append({"entity_id": "p02", "name": "Team p02", "visible_to": ["user:a"], "hidden_from": None})
+    member.append({"edge_id": "m-shared", "from_id": "p02", "to_id": "p02", "event_type": "joined", "since": 2020})
     return {"n_Person": persons, "n_Team": teams, "n_Event": events, "n_Document": documents,
             "e_MEMBER_OF__Person__Team": member, "e_REPORTS_TO__Person__Person": reports,
             "e_AUTHORED__Person__Document": authored, "e_ATTENDED__Person__Event": attended,
@@ -767,6 +770,18 @@ IN_SCOPE2 = [
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[:AUTHORED]->(d:Document) OPTIONAL MATCH (p)-[:ATTENDED]->(e:Event) "
             "RETURN p.entity_id AS id, d = d AS dd, d <> e AS de, d = e AS ee, d IS NULL AS dn, e IS NOT NULL AS en, p = d AS pd, p <> 1 AS p1", {}),
     (False, "MATCH (a:Person {entity_id: 'p01'})-[r]-(x) RETURN r = r AS rr, r <> a AS ra, x = a AS xa, x <> r AS xr, a = null AS an, count(*) AS c", {}),
+    # One entity id under two labels (Person and Team "p02"): two nodes, never equal, never joined.
+    (False, "MATCH (n) RETURN count(DISTINCT n) AS k, count(n) AS c", {}),
+    (False, "MATCH (n) WHERE n.entity_id = 'p02' RETURN count(DISTINCT n) AS k, count(*) AS c", {}),
+    (False, "MATCH (n) WHERE n.entity_id = 'p02' RETURN labels(n)[0] AS l, n.name AS name", {}),
+    (False, "MATCH (x), (y) WHERE x.entity_id = 'p02' AND y.entity_id = 'p02' "
+            "RETURN labels(x)[0] AS a, labels(y)[0] AS b, x <> y AS d, x = y AS s", {}),
+    (False, "MATCH (a)-[r:MEMBER_OF]-(b) WHERE a.entity_id = b.entity_id "
+            "RETURN labels(a)[0] AS la, labels(b)[0] AS lb, a <> b AS d, r.edge_id AS e", {}),
+    (False, "MATCH (n) WHERE n.entity_id = 'p02' WITH n MATCH (n)-[r]-(m) "
+            "RETURN labels(n)[0] AS l, type(r) AS t, m.entity_id AS id, labels(m)[0] AS ml", {}),
+    (False, "MATCH (n) WHERE n.entity_id = 'p02' WITH n OPTIONAL MATCH (n)<-[r:MEMBER_OF]-(m) "
+            "RETURN labels(n)[0] AS l, m.entity_id AS id", {}),
     # ORDER BY a constant is a no-op: a missing property, labels(n)[k] out of range, a property no
     # table of a union has, a literal, a parameter; in RETURN and in WITH.
     (True, "MATCH (n:Person) RETURN n.entity_id AS id ORDER BY n.missing, id LIMIT 5", {}),
