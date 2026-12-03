@@ -41,7 +41,7 @@ const T_STR: u8 = 5;
 const T_LIST: u8 = 6;
 const T_MAP: u8 = 7;
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push((v as u8) | 0x80);
         v >>= 7;
@@ -49,7 +49,7 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn get_varint(input: &mut &[u8]) -> Result<u64, CodecError> {
+pub fn get_varint(input: &mut &[u8]) -> Result<u64, CodecError> {
     let mut result = 0u64;
     for shift in (0..64).step_by(7) {
         let (&byte, rest) = input.split_first().ok_or(CodecError::Truncated)?;

@@ -575,7 +575,15 @@ pub(crate) fn property_value<'a>(row: &'a Row, ty: &NodeType, field: &str) -> Op
         .or_else(|| row.extra.get(field))
 }
 
-fn update_node_indexes(txn: &mut Txn<'_>, ty: &NodeType, id: NodeId, old: &Row, new: &Row) {
+/// Keep scalar and full-text index entries exact for a node going from `old`
+/// to `new` (`Row::default()` when absent). Every node-row writer calls this.
+fn update_node_indexes(
+    txn: &mut Txn<'_>,
+    ty: &NodeType,
+    id: NodeId,
+    old: &Row,
+    new: &Row,
+) -> Result<(), GraphError> {
     for field in &ty.indexed {
         let prefix = index_field_prefix(ty.id, field);
         let old_key = property_value(old, ty, field).and_then(|v| index_key(&prefix, v, id));
@@ -590,6 +598,7 @@ fn update_node_indexes(txn: &mut Txn<'_>, ty: &NodeType, id: NodeId, old: &Row, 
             txn.put(Cf::Idx, key, Vec::new());
         }
     }
+    crate::fulltext::maintain(txn, ty, id, old, new)
 }
 
 fn pk_prefix(entity_id: &str) -> Vec<u8> {
@@ -772,7 +781,7 @@ pub fn merge_node(
             id
         }
     };
-    update_node_indexes(txn, ty, id, &old, &row);
+    update_node_indexes(txn, ty, id, &old, &row)?;
     txn.put(Cf::Node, node_key(id), encode_node(entity_id, &row));
     Ok(id)
 }
@@ -1902,7 +1911,7 @@ pub fn detach_delete(txn: &mut Txn, id: NodeId) -> Result<(), GraphError> {
             }
         }
         if let Some(ty) = catalog.node_types.iter().find(|ty| ty.id == id.type_id()) {
-            update_node_indexes(txn, ty, id, &row, &Row::default());
+            update_node_indexes(txn, ty, id, &row, &Row::default())?;
         }
     }
     for key in removals {
@@ -1998,7 +2007,7 @@ pub fn detach_delete_with_control<E: From<GraphError> + From<StoreError>>(
         txn.delete(Cf::RelationshipIdx, key);
     }
     if let Some(ty) = ty {
-        update_node_indexes(txn, ty, id, &record.row, &Row::default());
+        update_node_indexes(txn, ty, id, &record.row, &Row::default())?;
     }
     for edge in outgoing {
         txn.delete(Cf::Out, edge_key(id, edge.edge_type, edge.other, edge.id));

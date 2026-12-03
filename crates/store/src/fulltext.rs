@@ -3,11 +3,20 @@
 //! A declaration starts `Populating` with a `fulltext-build/<id>` job; a drop
 //! removes it from the catalog at once and leaves `fulltext-drop/<id>` to
 //! delete its keys. See docs/design/2026-12-04-fulltext-bm25-design.md §1, §8.
+//!
+//! Postings and document entries live in `idx` under `FF 'f' <index u32 BE>`
+//! (§2) and are kept exact by every node write in the writing transaction (§4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use brainwire_core::fulltext::{Analyzer, MAX_FIELDS, MAX_INDEXES};
-use brainwire_core::schema::{Catalog, FulltextIndex, FulltextState, GraphMapping};
+use brainwire_core::codec::{get_varint, put_varint, CodecError, Row};
+use brainwire_core::fulltext::{
+    tokens, Analyzer, MAX_DOC_TERMS, MAX_FIELDS, MAX_FIELD_TOKENS, MAX_INDEXES,
+};
+use brainwire_core::ids::NodeId;
+use brainwire_core::keys::put_bytes;
+use brainwire_core::schema::{Catalog, FulltextIndex, FulltextState, GraphMapping, NodeType};
+use brainwire_core::value::Value;
 
 use crate::catalog::{self, index_name_exists, store_next};
 use crate::db::StoreError;
@@ -215,4 +224,291 @@ pub(crate) fn reconcile_ontology(
         declare(txn, next, label, index)?;
     }
     Ok(())
+}
+
+/// Reserved first bytes of every full-text key in `idx`. Scalar keys start
+/// with a type id below 4096, so their first byte is at most `0x0F`.
+const NAMESPACE: [u8; 2] = [0xFF, b'f'];
+
+/// True for postings and document entries. They are never recorded in or
+/// checked against the committer's conflict history: each one is derived
+/// from a node row the same transaction writes, and that row conflicts.
+pub fn is_fulltext_key(cf: Cf, key: &[u8]) -> bool {
+    cf == Cf::Idx && key.starts_with(&NAMESPACE)
+}
+
+pub fn index_prefix(index: u32) -> Vec<u8> {
+    [&NAMESPACE[..], &index.to_be_bytes()].concat()
+}
+
+pub fn term_prefix(index: u32, term: &str) -> Vec<u8> {
+    let mut key = index_prefix(index);
+    key.push(b'p');
+    put_bytes(&mut key, term.as_bytes());
+    key
+}
+
+pub fn posting_key(index: u32, term: &str, node: NodeId) -> Vec<u8> {
+    let mut key = term_prefix(index, term);
+    key.extend_from_slice(&node.0.to_be_bytes());
+    key
+}
+
+pub fn doc_key(index: u32, node: NodeId) -> Vec<u8> {
+    let mut key = index_prefix(index);
+    key.push(b'd');
+    key.extend_from_slice(&node.0.to_be_bytes());
+    key
+}
+
+/// The node id in the last 8 bytes of a posting or document key.
+pub fn key_node(key: &[u8]) -> Result<NodeId, StoreError> {
+    key.len()
+        .checked_sub(8)
+        .and_then(|start| <[u8; 8]>::try_from(&key[start..]).ok())
+        .map(|raw| NodeId(u64::from_be_bytes(raw)))
+        .ok_or_else(|| StoreError::Corrupt("full-text key".into()))
+}
+
+/// One field of a document that holds a term: term frequency and field length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldHit {
+    pub field: u8,
+    pub tf: u32,
+    pub len: u32,
+}
+
+fn get_u32(input: &mut &[u8]) -> Result<u32, StoreError> {
+    u32::try_from(get_varint(input)?).map_err(|_| StoreError::Corrupt("full-text varint".into()))
+}
+
+fn get_field(input: &mut &[u8]) -> Result<u8, StoreError> {
+    let (&field, rest) = input.split_first().ok_or(CodecError::Truncated)?;
+    *input = rest;
+    Ok(field)
+}
+
+pub fn encode_posting(hits: &[FieldHit]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hits.len() * 4);
+    for hit in hits {
+        out.push(hit.field);
+        put_varint(&mut out, hit.tf.into());
+        put_varint(&mut out, hit.len.into());
+    }
+    out
+}
+
+pub fn decode_posting(mut bytes: &[u8]) -> Result<Vec<FieldHit>, StoreError> {
+    let mut hits = Vec::new();
+    while !bytes.is_empty() {
+        let field = get_field(&mut bytes)?;
+        let tf = get_u32(&mut bytes)?;
+        let len = get_u32(&mut bytes)?;
+        hits.push(FieldHit { field, tf, len });
+    }
+    Ok(hits)
+}
+
+/// A document entry: the per-field lengths of fields with a kept token, and
+/// whether a limit cut the text (owner decision 5: flagged, never refused).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocEntry {
+    pub truncated: bool,
+    pub lengths: Vec<(u8, u32)>,
+}
+
+pub fn encode_doc(entry: &DocEntry) -> Vec<u8> {
+    let mut out = vec![u8::from(entry.truncated)];
+    for &(field, len) in &entry.lengths {
+        out.push(field);
+        put_varint(&mut out, len.into());
+    }
+    out
+}
+
+pub fn decode_doc(bytes: &[u8]) -> Result<DocEntry, StoreError> {
+    let (&flags, mut rest) = bytes.split_first().ok_or(CodecError::Truncated)?;
+    if flags > 1 {
+        return Err(StoreError::Corrupt("full-text document flags".into()));
+    }
+    let mut lengths = Vec::new();
+    while !rest.is_empty() {
+        let field = get_field(&mut rest)?;
+        lengths.push((field, get_u32(&mut rest)?));
+    }
+    Ok(DocEntry {
+        truncated: flags == 1,
+        lengths,
+    })
+}
+
+/// What one node contributes to one index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    pub entry: DocEntry,
+    pub postings: BTreeMap<String, Vec<FieldHit>>,
+}
+
+/// Analyze the index's fields of `row`. Only string values count. A field's
+/// length is its kept tokens, at most `MAX_FIELD_TOKENS`; the first
+/// `MAX_DOC_TERMS` distinct terms (first occurrence, fields in declaration
+/// order) get postings, later ones only count in the length. Either cut sets
+/// `truncated`. `None` when no token is kept.
+pub fn analyze_document(index: &FulltextIndex, ty: &NodeType, row: &Row) -> Option<Document> {
+    let mut entry = DocEntry::default();
+    let mut postings: BTreeMap<String, Vec<FieldHit>> = BTreeMap::new();
+    let mut distinct = 0usize;
+    for (position, name) in index.fields.iter().enumerate() {
+        let Some(Value::Str(text)) = crate::graph::property_value(row, ty, name) else {
+            continue;
+        };
+        let field = position as u8;
+        let mut len = 0u32;
+        let mut tf: BTreeMap<String, u32> = BTreeMap::new();
+        for token in tokens(index.analyzer, text) {
+            if len as usize == MAX_FIELD_TOKENS {
+                entry.truncated = true;
+                break;
+            }
+            len += 1;
+            if let Some(count) = tf.get_mut(&token) {
+                *count += 1;
+            } else if postings.contains_key(&token) {
+                tf.insert(token, 1);
+            } else if distinct < MAX_DOC_TERMS {
+                distinct += 1;
+                tf.insert(token, 1);
+            } else {
+                entry.truncated = true;
+            }
+        }
+        if len == 0 {
+            continue;
+        }
+        entry.lengths.push((field, len));
+        for (term, tf) in tf {
+            postings
+                .entry(term)
+                .or_default()
+                .push(FieldHit { field, tf, len });
+        }
+    }
+    (!entry.lengths.is_empty()).then_some(Document { entry, postings })
+}
+
+/// Keep every full-text index of `ty` (populating ones too) exact for a node
+/// whose row goes from `old` to `new` (`Row::default()` for absent). An index
+/// none of whose fields changed writes nothing. The old document's postings
+/// are removed only when its entry exists: a populating index may not have
+/// reached this node yet, and then the build writes it later.
+pub(crate) fn maintain(
+    txn: &mut Txn,
+    ty: &NodeType,
+    id: NodeId,
+    old: &Row,
+    new: &Row,
+) -> Result<(), GraphError> {
+    use crate::graph::property_value;
+    for index in &ty.fulltext {
+        if index
+            .fields
+            .iter()
+            .all(|field| property_value(old, ty, field) == property_value(new, ty, field))
+        {
+            continue;
+        }
+        let entry_key = doc_key(index.id, id);
+        // Plain read: the node key the caller writes serializes writers.
+        let existed = txn.get(Cf::Idx, &entry_key)?.is_some();
+        if existed {
+            for term in analyze_document(index, ty, old)
+                .into_iter()
+                .flat_map(|doc| doc.postings.into_keys())
+            {
+                txn.delete(Cf::Idx, posting_key(index.id, &term, id));
+            }
+        }
+        match analyze_document(index, ty, new) {
+            Some(doc) => {
+                for (term, hits) in &doc.postings {
+                    txn.put(
+                        Cf::Idx,
+                        posting_key(index.id, term, id),
+                        encode_posting(hits),
+                    );
+                }
+                txn.put(Cf::Idx, entry_key, encode_doc(&doc.entry));
+            }
+            None if existed => txn.delete(Cf::Idx, entry_key),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_round_trip() {
+        let hits = [
+            FieldHit {
+                field: 0,
+                tf: 1,
+                len: 3,
+            },
+            FieldHit {
+                field: 15,
+                tf: u32::MAX,
+                len: u32::MAX,
+            },
+        ];
+        assert_eq!(decode_posting(&encode_posting(&hits)).unwrap(), hits);
+        assert_eq!(decode_posting(&[]).unwrap(), []);
+        for truncated in [false, true] {
+            let entry = DocEntry {
+                truncated,
+                lengths: vec![(0, 3), (1, u32::MAX)],
+            };
+            assert_eq!(decode_doc(&encode_doc(&entry)).unwrap(), entry);
+        }
+        assert_eq!(encode_doc(&DocEntry::default()), [0]);
+        let node = NodeId(0x0102_0304_0506_0708);
+        assert_eq!(key_node(&posting_key(7, "deploy", node)).unwrap(), node);
+        assert_eq!(key_node(&doc_key(7, node)).unwrap(), node);
+        assert!(is_fulltext_key(Cf::Idx, &doc_key(0, node)));
+        assert!(!is_fulltext_key(Cf::Node, &doc_key(0, node)));
+        assert!(!is_fulltext_key(Cf::Idx, &[0x0F, 0xFF]));
+    }
+
+    #[test]
+    fn decode_rejects_truncated_bytes() {
+        let posting = encode_posting(&[FieldHit {
+            field: 1,
+            tf: 300,
+            len: 70_000,
+        }]);
+        for end in 1..posting.len() {
+            assert!(
+                decode_posting(&posting[..end]).is_err(),
+                "posting cut at {end}"
+            );
+        }
+        let doc = encode_doc(&DocEntry {
+            truncated: true,
+            lengths: vec![(2, 70_000)],
+        });
+        assert!(decode_doc(&[]).is_err());
+        for end in 2..doc.len() {
+            assert!(decode_doc(&doc[..end]).is_err(), "doc cut at {end}");
+        }
+        assert!(decode_doc(&[2]).is_err());
+        // A varint above u32::MAX is corrupt, not silently cut.
+        let mut big = vec![0];
+        put_varint(&mut big, u64::from(u32::MAX) + 1);
+        put_varint(&mut big, 1);
+        assert!(decode_posting(&big).is_err());
+        assert!(key_node(&[1, 2, 3]).is_err());
+    }
 }
