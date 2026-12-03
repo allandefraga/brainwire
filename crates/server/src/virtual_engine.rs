@@ -202,15 +202,19 @@ impl Results {
         let stream = match started {
             Ok(stream) if interrupted => {
                 self.txn = stream.stop();
-                return (Err(interruption(pending.is_some())), pending);
+                let e = match pending {
+                    Some(_) => interruption(true),
+                    None => expired(query_deadline),
+                };
+                return (Err(e), pending);
             }
             Ok(stream) => stream,
             Err((txn, e)) => {
                 self.txn = Some(txn);
-                let e = if interrupted {
-                    interruption(pending.is_some())
-                } else {
-                    virtual_error(e)
+                let e = match e {
+                    _ if pending.is_some() => interruption(true),
+                    VirtualError::Cancelled if interrupted => expired(query_deadline),
+                    e => virtual_error(e),
                 };
                 return (Err(e), pending);
             }
@@ -246,16 +250,16 @@ impl Results {
                 &live.interrupt,
                 || stream.next(),
             );
-            let item = if deadline.is_some_and(|d| Instant::now() >= d) {
-                Err(timeout_error())
-            } else if interrupted {
-                match item {
-                    // The producer saw the query deadline itself.
-                    Err(e) if pending.is_none() => Err(virtual_error(e)),
-                    _ => Err(interruption(pending.is_some())),
-                }
-            } else {
-                item.map_err(virtual_error)
+            // The query's own deadline is never later than the transaction's, so when both have
+            // passed the query is the one that ran out, as on a stored graph.
+            let item = match item {
+                _ if pending.is_some() => Err(interruption(true)),
+                // The producer's own error, including the query deadline it saw itself.
+                Err(e) if !matches!(e, VirtualError::Cancelled) => Err(virtual_error(e)),
+                Err(_) => Err(expired(live_deadline)),
+                Ok(_) if passed(deadline) => Err(timeout_error()),
+                Ok(_) if interrupted => Err(expired(live_deadline)),
+                ok => ok.map_err(virtual_error),
             };
             match item {
                 Ok(Some(page)) => {
@@ -376,6 +380,20 @@ fn transaction_lost() -> EngineError {
 }
 
 /// The error of a page the worker interrupted: a command arrived, or a deadline passed.
+fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
+/// The timeout for a run the watch interrupted on a deadline: the query's own when it has
+/// passed (it is never later than the transaction's), else the transaction's.
+fn expired(query_deadline: Option<Instant>) -> EngineError {
+    if passed(query_deadline) {
+        virtual_error(VirtualError::TimedOut)
+    } else {
+        timeout_error()
+    }
+}
+
 fn interruption(by_command: bool) -> EngineError {
     if by_command {
         virtual_error(VirtualError::Cancelled)
@@ -582,6 +600,23 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_passed_query_deadline_is_the_query_timeout_not_the_transaction_one() {
+        let past = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
+        let future = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        let query = super::expired(past);
+        assert_eq!(query.code, "Neo.ClientError.Statement.ExecutionTimedOut");
+        assert_eq!(query.message, "query execution deadline exceeded");
+        assert_eq!(
+            super::expired(future).message,
+            "transaction deadline exceeded"
+        );
+        assert_eq!(
+            super::expired(None).message,
+            "transaction deadline exceeded"
+        );
     }
 
     fn reserved(databases: &Databases) -> usize {
