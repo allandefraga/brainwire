@@ -198,8 +198,9 @@ static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static HOST: Mutex<Option<Arc<Host>>> = Mutex::new(None);
 
 /// Places the process-wide host in `dir` (private, mode 0700, wiped and recreated when the host is
-/// first opened). Without it, the host lives in a temporary directory removed with the process's
-/// normal exit.
+/// first opened). Without it (tests, embedders), the host lives in a temporary directory that is
+/// left behind when the process exits: the static holding the host is never dropped. The server
+/// always configures a directory under its data directory.
 pub fn configure(dir: PathBuf) {
     let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
     *host = None; // closes the database before a later wipe
