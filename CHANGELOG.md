@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.26.0-beta.3 — experimental candidate
+
 - Read a directory of DuckDB files as one virtual-graph source: each
   `*.duckdb` file is attached read-only under its name and tables are
   `file.schema.table`, so a per-element export is read in place. The
@@ -21,7 +23,10 @@
 - `docker build --build-arg FEATURES=virtual-duckdb` builds an image with
   virtual graphs; the default image is unchanged.
 
-## 0.26.0-beta.2 — experimental candidate
+## 0.26.0-beta.2 — tagged, not published
+
+The release verification failed: a test binary aborted at exit after its
+tests passed (fixed in 0.26.0-beta.3). Its changes ship in 0.26.0-beta.3.
 
 - Widen the experimental virtual graph Cypher: `labels(n)` and its common
   forms, label inference from typed relationships, undirected, untyped and
