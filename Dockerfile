@@ -4,6 +4,8 @@ FROM rust:1.98.1-bookworm AS builder
 ENV RUSTUP_TOOLCHAIN=1.98.1
 # RocksDB's C++ compiler jobs can exhaust a shared Docker Desktop VM.
 ARG CARGO_BUILD_JOBS=2
+# Optional server features, e.g. `virtual-duckdb` for virtual graphs (bundles DuckDB).
+ARG FEATURES=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang libclang-dev cmake pkg-config && \
@@ -17,7 +19,7 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo clean --release --workspace && \
-    cargo build --release --locked -p brainwire-server && \
+    cargo build --release --locked -p brainwire-server ${FEATURES:+--features "$FEATURES"} && \
     cp target/release/brainwire /src/brainwire
 
 FROM debian:bookworm-slim
