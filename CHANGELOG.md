@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-## 0.27.0-beta.2 — experimental candidate
+## 0.27.0-beta.3 — experimental candidate
+
+- Report a virtual-graph query that ran out of time as "query execution
+  deadline exceeded", as on a stored graph, instead of the transaction's
+  deadline; the release verification of 0.27.0-beta.2 failed on this
+  intermittently.
+
+## 0.27.0-beta.2 — tagged, not published
+
+The release verification failed (see 0.27.0-beta.3); its changes ship in
+0.27.0-beta.3.
 
 - Virtual-graph results stream to the client in pages of 1,000 rows instead of
   being held in memory until consumed, and the time waiting for the client no
