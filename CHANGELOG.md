@@ -12,6 +12,12 @@
   DuckDB runs out, instead of reporting a zero-byte allocation.
 - `brainwire shell --overview --graph <virtual>` explains that virtual graphs
   are inspected with `--connect`.
+- A virtual-graph query that returns whole nodes or relationships with a
+  `LIMIT` joins only their keys and fetches properties for the returned rows,
+  so a `LIMIT 100` over million-row tables no longer runs out of memory.
+- The default `server.virtual_duckdb_memory_mib` is 1024 (was 256).
+- Close the shared catalog host at exit; a test process could abort after a
+  clean run.
 - `docker build --build-arg FEATURES=virtual-duckdb` builds an image with
   virtual graphs; the default image is unchanged.
 

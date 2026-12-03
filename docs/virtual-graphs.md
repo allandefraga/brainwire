@@ -314,19 +314,25 @@ lists stored graphs and points a virtual graph name at `--connect`.
 
 Release build on a laptop, 8 tables of 1,000,000 rows (4 labels, 4
 relationship types, UUID keys), read in place from a directory of DuckDB files
-by the Python driver, unrestricted reader:
+by an application adapter over the Python driver, default settings (1 GiB
+source memory). "Restricted" is a reader whose rows all go through the ACL rule.
 
-| Operation | Time |
-| --- | --- |
-| `vgraph create` (validates every table, 8M rows) | 1.9 s |
-| `count(n)` of a label | 8 ms |
-| Node by `entity_id`, one hop, 2-hop neighbourhood | 5–160 ms |
-| Keyset page of 500 ids | 28 ms |
-| Stream 1,000,000 rows of two columns | 14.6 s |
+| Operation | Unrestricted | Restricted |
+| --- | --- | --- |
+| `vgraph create` (validates every table, 8M rows) | 1.9 s | |
+| `count(n)` of a label | 8 ms | |
+| Keyset page of 500 ids | 16 ms | 100 ms |
+| Two-hop neighbourhood of one node | 143 ms | 160 ms |
+| `MATCH (n)-[r:T]->(m) RETURN n, m LIMIT 100` | 156 ms | 520 ms |
+| `MATCH (n)-[r]->(m) RETURN n, m LIMIT 100` | 405 ms | 886 ms |
+| `MATCH ()-[r]->() RETURN type(r), count(r)` | 432 ms | 1.1 s |
+| 100,000 whole nodes (`RETURN n LIMIT 100000`) | 2.6 s | 2.8 s |
+| Stream 1,000,000 rows of two columns | 14.6 s | |
 
-A query that joins whole million-row tables before a `LIMIT` (for example
-`MATCH (n)-[r]->(m) RETURN n, m LIMIT 100`) can exceed the default 256 MiB and
-fail with the memory error.
+A query that returns whole nodes with a `LIMIT` joins only keys and fetches
+properties for the rows it returns. A query that returns a million whole nodes
+in one result is refused by the per-query memory budget (the result is held in
+memory until it is consumed); page it by key instead.
 
 ## 11. Limits
 
