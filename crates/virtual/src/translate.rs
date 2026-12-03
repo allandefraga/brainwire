@@ -918,11 +918,12 @@ impl<'a> Cx<'a> {
         let combos = self.combos(patterns)?;
         let outer = self.outer.clone();
         if combos.is_empty() {
+            // Joined on FALSE; the WHERE stays in the sub-select so its binds are used.
             let absent = self.absent(patterns, &outer);
             self.vars.extend(absent.clone());
             self.filter(where_)?;
             let one = SelectItem::Expr(SqlExpr::Bool(true), Some("present".into()));
-            let sub = JoinSource::Sub(Box::new(select_of(vec![one], None)), oalias.into());
+            let sub = JoinSource::Sub(Box::new(self.close(vec![one])), oalias.into());
             return Ok((sub, SqlExpr::Bool(false), absent));
         }
         let slots = self.slots(patterns, &combos, &[], &outer);

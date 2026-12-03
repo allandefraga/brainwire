@@ -680,7 +680,8 @@ IN_SCOPE2 = [
            "RETURN type(r) AS t, labels(x)[0] AS l, x.entity_id AS id, r.event_type AS et ORDER BY id, et, t", {"id": "p01", "types": T}),
     (False, "MATCH (p:Person {entity_id: $id})-[r:MEMBER_OF|AUTHORED|REPORTS_TO]-(x) RETURN r, x", {"id": "p02"}),
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)-[r]-(x) RETURN p.entity_id AS p, type(r) AS t, x", {}),
-    (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)<-[r]-(x:Document) RETURN p.entity_id AS p, r, x", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)<-[r]-(x:Document) WHERE type(r) <> 'X' "
+            "RETURN p.entity_id AS p, r, x", {}),  # no Document points at a Person: always absent
     (False, "MATCH (n) WHERE n.entity_id IN $ids WITH n MATCH (n)-[r]->(m) RETURN n.entity_id AS a, type(r) AS t, m.entity_id AS b",
      {"ids": ["p01", "d02", "t1"]}),
     (False, "MATCH (n) WHERE n.entity_id IN $ids WITH n OPTIONAL MATCH (n)-[r:MEMBER_OF]->(t) RETURN n.entity_id AS a, t.name AS team",

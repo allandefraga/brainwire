@@ -1233,3 +1233,32 @@ fn union_nodes_are_filtered_and_rechecked_for_restricted_readers() {
     let out = go(&mut g.begin(Some(&a)).unwrap(), "MATCH (n) RETURN n", &[]).unwrap();
     assert_eq!(out.rows.len(), 3);
 }
+
+#[test]
+fn a_pattern_no_table_combination_allows_matches_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    // A Team is never the source of a relationship.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (t:Team)-[r]->(x) WHERE type(r) = 'KNOWS' RETURN count(r)"
+        ),
+        [["0"]]
+    );
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (t:Team) OPTIONAL MATCH (t)-[r]->(x) WHERE type(r) = 'KNOWS' RETURN t.entity_id, type(r), x.name"
+        ),
+        [["t1", "null", "null"], ["t2", "null", "null"]]
+    );
+    let out = rows(
+        &g,
+        "MATCH (t:Team {tid: 't1'}) OPTIONAL MATCH (t)-[r]->(x) RETURN r, x",
+    );
+    assert_eq!(
+        out,
+        vec![vec![Out::Value(Value::Null), Out::Value(Value::Null)]]
+    );
+}
