@@ -174,11 +174,12 @@ def acl_columns(spec):
 def mapping_json(path, governed=True, fx=None):
     """The governed mapping reads the ACL columns; the ungoverned one declares none."""
     fx = fx or SHOP
-    nodes = [{"label": n["label"], "table": n["table"], "key": n["key"], "properties": n["properties"],
+    table = getattr(fx, "qualify", lambda t: t)  # a directory source names `file.graph.view`
+    nodes = [{"label": n["label"], "table": table(n["table"]), "key": n["key"], "properties": n["properties"],
               **({"acl": dict(zip(("allow", "deny"), acl_columns(n)))} if n["acl"] and governed else {})}
              for n in fx.nodes]
     return {"version": "1", "source": {"kind": "duckdb", "path": str(path)}, "governed": governed,
-            "nodes": nodes, "edges": fx.edges}
+            "nodes": nodes, "edges": [dict(e, table=table(e["table"])) for e in fx.edges]}
 
 
 def exposed(spec):
@@ -878,7 +879,26 @@ SHOP = SimpleNamespace(name="shop", nodes=NODES, edges=EDGES, ddl=DDL, dataset=d
 PERTYPE = SimpleNamespace(name="pertype", nodes=NODES2, edges=EDGES2, ddl=DDL2, dataset=pertype_dataset,
                           in_scope=IN_SCOPE2, out_of_scope=OUT_OF_SCOPE2, canary_query=CANARY2, count_table="n_Person",
                           graphs={"governed": ("vtype", "stored_type"), "ungoverned": ("vtype_open", "stored_type_open")})
-FIXTURES = [SHOP, PERTYPE]
+# The PERTYPE data and corpus again, read from a directory with one DuckDB file per table: the data
+# in schema `w`, a view `graph."<table>"` over it inside the same file.
+PERFILE = SimpleNamespace(**dict(vars(PERTYPE), name="perfile", per_file=True, qualify=lambda t: f"{t}.graph.{t}",
+                                 graphs={"governed": ("vfile", "stored_file"),
+                                         "ungoverned": ("vfile_open", "stored_file_open")}))
+FIXTURES = [SHOP, PERTYPE, PERFILE]
+
+
+def split_per_file(source, directory, fx):
+    """Copy each table of `source` into its own file under `directory`, with the view the mapping names."""
+    import duckdb
+    directory.mkdir()
+    con = duckdb.connect()
+    con.execute(f"ATTACH '{source}' AS src (READ_ONLY)")
+    for t in [x["table"] for x in fx.nodes + fx.edges]:
+        con.execute(f"ATTACH '{directory / (t + '.duckdb')}' AS \"{t}\"")
+        con.execute(f'CREATE SCHEMA "{t}".w; CREATE SCHEMA "{t}".graph; CREATE TABLE "{t}".w."{t}" AS SELECT * FROM src.main."{t}"')
+        con.execute(f'CREATE VIEW "{t}".graph."{t}" AS SELECT * FROM "{t}".w."{t}"')
+        con.execute(f'DETACH "{t}"')
+    con.close()
 
 
 # ---------------------------------------------------------------- server
@@ -915,9 +935,14 @@ def start(binary, root, datasets):
     for fx, data in zip(FIXTURES, datasets):
         source = root / f"{fx.name}.duckdb"
         write_source(source, data, fx.ddl)
+        if getattr(fx, "per_file", False):
+            split_per_file(source, root / f"{fx.name}_files", fx)
+            source, types = root / f"{fx.name}_files", source_types(source, fx)
+        else:
+            types = source_types(source, fx)
         (root / f"{fx.name}.json").write_text(json.dumps(mapping_json(source, fx=fx)))
         (root / f"{fx.name}_open.json").write_text(json.dumps(mapping_json(source, governed=False, fx=fx)))
-        (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx, source_types(source, fx))))
+        (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx, types)))
         for kind, suffix in (("governed", ""), ("ungoverned", "_open")):
             virtual, stored = fx.graphs[kind]
             run_cli(binary, env, "db", "create", stored, "--ontology", str(root / f"{fx.name}_ontology.json"))
