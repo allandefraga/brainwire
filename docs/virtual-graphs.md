@@ -358,7 +358,9 @@ brainwire vgraph materialize shop --into shop_copy --full --batch-size 5000
 ```
 
 The server must be stopped: the command opens the target store exclusively, like
-`brainwire db`. `--into` is created with the virtual graph's ontology when it
+`brainwire db`. As an offline batch job it opens the store with a 1 GiB block
+cache and 256 MiB of memtables unless `memory.cache` / `memory.memtables` are set
+in the config file or environment. `--into` is created with the virtual graph's ontology when it
 does not exist; it cannot be a virtual graph name. `--batch-size` is rows per
 store transaction (1 to 100000, default 2000). The report is pretty JSON on
 stdout:
@@ -391,26 +393,27 @@ million node rows and 145 MB per million edge rows, plus the same again while a
 run writes the next state.
 
 **Measured** (release build, laptop, default settings: DuckDB 1 GiB and 2
-threads, RocksDB cache 10 GiB; 4 labels and 4 relationship types of 1,000,000
-rows each, UUID keys, ACL lists on every node; one run each, machine under some
-load):
+threads; 4 labels and 4 relationship types of 1,000,000 rows each, UUID keys,
+ACL lists on every node; one run each, machine under some load):
 
 | Run | Before (first version) | Now | Peak RSS now |
 | --- | --- | --- | --- |
-| First load, 8M rows | 307 s, failed at 1 GiB (needed 12 GiB) | 102.7 s | 2.8 GB |
-| No change | 17.9 s | 4.2 s | 1.3 GB |
-| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB |
-| `--full` over the loaded graph, 8M rows | not measured | 161.7 s | 5.9 GB |
+| First load, 8M rows | 307 s, failed at 1 GiB (needed 12 GiB) | 102.2 s | 2.1 GB |
+| No change | 17.9 s | 4.2 s | 1.3 GB * |
+| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB * |
+| `--full` over the loaded graph, 8M rows | not measured | 145.7 s | 2.2 GB |
+
+\* Measured before the store budget was capped, with the server's 10 GiB
+RocksDB cache; a cap can only lower them. Without the cap the first load peaked
+at 2.8 GB and `--full` at 5.9 GB.
 
 For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and
-5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets
-(DuckDB up to its limit, RocksDB's cache): with a 1 GiB RocksDB cache the first
-load peaks at 2.1 GB. Counts of the copy equal the virtual graph's after the
-change cycle. `--full` (and recovery after a stopped run) rewrites every row of
-a graph that already holds them, reading the stored rows back, which is where
-its time and memory go (the RocksDB cache fills: with a 1 GiB cache the same
-run peaks at 2.4 GB in 154 s); its previous state is read from the graph into a DuckDB
-file in the private scratch directory, under the same DuckDB limits.
+5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets:
+DuckDB up to its 1 GiB limit plus the 1 GiB RocksDB cache. Counts of the copy
+equal the virtual graph's after the change cycle. `--full` (and recovery after a
+stopped run) rewrites every row of a graph that already holds them, so it is
+slower than a first load; its previous state is read from the graph into a
+DuckDB file in the private scratch directory, under the same DuckDB limits.
 
 **Guarantees.**
 

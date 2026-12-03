@@ -122,17 +122,19 @@ threads), one run each, laptop under some load:
 
 | Run | First version | Diff inside DuckDB | M0 |
 | --- | --- | --- | --- |
-| First load, 8 tables (8M rows) | 307 s (needed 12 GiB of DuckDB memory) | 102.7 s | 125 s |
+| First load, 8 tables (8M rows) | 307 s (needed 12 GiB of DuckDB memory) | 102.2 s | 125 s |
 | No change, 8 tables | 17.9 s | 4.2 s | ~6 s (0.6–0.9 s per table) |
 | Incremental | 25.8 s | 6.1 s | 5.5 s (two tables only) |
-| `--full` over the loaded graph | not measured | 161.7 s, 5.9 GB (2.4 GB with a 1 GiB RocksDB cache) | n/a |
-| Peak RSS | 4.5 GB | 2.8 GB (first load), 1.3 GB (no change), 2.2 GB (incremental) | 1.3 GiB |
+| `--full` over the loaded graph | not measured | 145.7 s | n/a |
+| Peak RSS | 4.5 GB | 2.1 GB (first load), 2.2 GB (`--full`); 1.3 GB (no change) and 2.2 GB (incremental) measured before the cap | 1.3 GiB |
 
 The first version joined a key table against the whole source table once per
 batch and held every key and hash in the process. The second keeps the state as
 Parquet files, diffs them inside DuckDB, and reads full rows in one streaming
-scan per table. Peak RSS is mostly DuckDB's limit plus RocksDB's 10 GiB-default
-cache (2.1 GB with a 1 GiB cache); it is above the 2 GB aim. The no-change floor
+scan per table. Materialize opens the target store with a 1 GiB block cache and
+256 MiB of memtables unless set explicitly (with the server's 10 GiB default the
+first load peaked at 2.8 GB and `--full` at 5.9 GB). Peak RSS is then DuckDB's
+1 GiB limit plus that cache: 2.1–2.2 GB, just above the 2 GB aim. The no-change floor
 is hashing every source row: 4.2 s for 8M unchanged rows at 2 threads.
 
 ## Plan

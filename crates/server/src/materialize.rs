@@ -492,6 +492,29 @@ fn graph_state(
     Ok(())
 }
 
+/// Materialize is an offline batch job: unless the operator set them (config file or
+/// environment), the target store's block cache is capped at 1 GiB and its memtables at
+/// 256 MiB instead of the server's sizes. Memtables set at or above the cap keep the cache as
+/// loaded, which already holds them.
+pub fn offline_budget(loaded: &crate::config::Loaded) -> Config {
+    use crate::config::Source;
+    let explicit = |key| {
+        matches!(
+            loaded.sources.get(key),
+            Some(Source::File(_) | Source::Env(_))
+        )
+    };
+    let mut config = loaded.config.clone();
+    let memory = &mut config.memory;
+    if !explicit("memory.memtables") {
+        memory.memtables.0 = memory.memtables.0.min(256 << 20);
+    }
+    if !explicit("memory.cache") && memory.memtables.0 < 1 << 30 {
+        memory.cache.0 = memory.cache.0.min(1 << 30);
+    }
+    config
+}
+
 pub fn materialize(
     config: &Config,
     virtual_name: &str,
@@ -1310,5 +1333,40 @@ mod tests {
         assert_eq!(counts(&r, "Customer"), (3, 0, 0, 0));
         assert_eq!(counts(&r, "BOUGHT"), (3, 0, 0, 1));
         assert_eq!(graph(&fx, "mat"), before);
+    }
+
+    #[test]
+    fn the_store_budget_is_capped_unless_set() {
+        use crate::config::load;
+        let env = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let budget = |pairs: &[(&str, &str)]| {
+            let c = offline_budget(&load(None, &env(pairs)).unwrap());
+            (c.memory.cache.0, c.memory.memtables.0)
+        };
+        let (cache, memtables) = budget(&[]);
+        assert!(
+            cache <= 1 << 30 && memtables <= 256 << 20,
+            "{cache} {memtables}"
+        );
+        assert_eq!(
+            budget(&[
+                ("BRAINWIRE_MEMORY_CACHE", "4GiB"),
+                ("BRAINWIRE_MEMORY_MEMTABLES", "512MiB")
+            ]),
+            (4 << 30, 512 << 20)
+        );
+        assert_eq!(
+            budget(&[("BRAINWIRE_MEMORY_CACHE", "4GiB")]).0,
+            4 << 30,
+            "an explicit cache wins"
+        );
+        let (cache, memtables) = budget(&[("BRAINWIRE_MEMORY_MEMTABLES", "2GiB")]);
+        assert_eq!(memtables, 2 << 30, "explicit memtables win");
+        assert!(cache > memtables, "the cache still holds them: {cache}");
     }
 }

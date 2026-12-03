@@ -12,12 +12,14 @@ use crate::config;
 use crate::databases::Databases;
 
 fn load_config(explicit_config: Option<&Path>) -> Result<config::Config, String> {
+    load_with_sources(explicit_config).map(|loaded| loaded.config)
+}
+
+fn load_with_sources(explicit_config: Option<&Path>) -> Result<config::Loaded, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
     let implicit = config::find_file(&cwd);
     let env: BTreeMap<String, String> = std::env::vars().collect();
-    let loaded = config::load(explicit_config.or(implicit.as_deref()), &env)
-        .map_err(|e| format!("config: {e}"))?;
-    Ok(loaded.config)
+    config::load(explicit_config.or(implicit.as_deref()), &env).map_err(|e| format!("config: {e}"))
 }
 
 fn open_registry(explicit_config: Option<&Path>) -> Result<Databases, String> {
@@ -732,7 +734,7 @@ pub fn vgraph_materialize(
     batch_size: usize,
     config: Option<&Path>,
 ) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = crate::materialize::offline_budget(&load_with_sources(config)?);
     let options = crate::materialize::MaterializeOptions { full, batch_size };
     let report = crate::materialize::materialize(&config, name, into, &options)?;
     println!(
