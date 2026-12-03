@@ -128,3 +128,20 @@
 - [ ] **Step 1:** Release build; on a directory of 8 per-element tables of 1,000,000 rows (kept outside the repo), time: first run, a run after changing 10% / deleting 1% / inserting 1% of one node table and moving 2% of one edge table, and a run without changes; record peak RSS.
 - [ ] **Step 2:** Compare with M0 (125 s first load, 3.9 s incremental, 0.6–0.9 s per table without changes) and write both tables in the docs. State the machine and that it is one local run.
 - [ ] **Step 3: Commit** — `docs(virtual): measure materialize at 1M rows per table`.
+
+### Task 6: Make materialize faster than the Python sync at 1M rows
+
+**Why:** the first measurement (8 tables x 1,000,000 rows, release build) was slower than the Python DuckLake sync it replaces and ran out of the default 1 GiB source memory: first load 307 s (M0 125 s), no-change run 17.9 s (M0 ~6 s), incremental 25.8 s (M0 5.5 s), peak RSS 4.5 GB (it succeeded only with 12 GiB of source memory). Causes: `rows()` joins a TEMP key table against the whole source table once per chunk (hundreds of full scans per table on a first load), and every key and hash of every table is held in Rust next to the previous state.
+
+**Files:**
+- Modify: `crates/server/src/materialize.rs`, `crates/virtual/src/export.rs` (and its tests), `docs/virtual-graphs.md`, the design doc's M1 measurement
+
+**Interfaces:**
+- Keep `materialize(config, virtual_name, target, &MaterializeOptions) -> Result<Report, String>`, the CLI, the report, the marker/refusal semantics and every existing test.
+- The diff runs inside DuckDB: the state becomes one Parquet file per mapped table (`key, hash, source, target`) under the same private state directory; each run first writes the current `key, hash, source, target` of a table to a temporary Parquet file with `COPY (…) TO`, then computes new/changed keys, deleted keys (with their old endpoints) and dangling edges with joins between the current and previous Parquet files (node key sets for dangling detection come from the node tables' current Parquet files). Only changed and deleted keys reach Rust. The temporary files are renamed into place after the graph writes commit, under the same in-progress marker rule.
+- Full rows: a first load (no previous state) or a table where most keys changed streams the whole table once; otherwise all changed keys go into one TEMP table and the joined rows are read in one streaming query, consumed `batch_size` rows at a time. No per-chunk full scans.
+
+- [ ] **Step 1:** Keep all existing tests green; add a test that a table with 50,000 rows materializes with `memory_limit_mib: 64` and that a run without changes reads no full rows (count calls or rows).
+- [ ] **Step 2:** Implement.
+- [ ] **Step 3:** Measure on the 1M-row per-element tables (outside the repo) with the default settings: targets first load < 125 s, no-change < 5 s for all 8 tables, incremental (10% / 1% / 1% / 2% cycle) < 10 s, peak RSS < 2 GB. Record the numbers in `docs/virtual-graphs.md` and the design doc next to M0, whatever they are.
+- [ ] **Step 4: Commit** — `perf(server): diff materialize state inside DuckDB`.
