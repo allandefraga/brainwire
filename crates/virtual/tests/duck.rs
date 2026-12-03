@@ -306,7 +306,10 @@ fn memory_limit_is_enforced() {
         )
         .unwrap_err();
     assert!(matches!(err, VirtualError::SourceMemory(_)), "{err:?}");
-    assert!(err.to_string().contains("virtual_duckdb_memory_mib"), "{err}");
+    assert!(
+        err.to_string().contains("virtual_duckdb_memory_mib"),
+        "{err}"
+    );
 }
 
 #[test]
