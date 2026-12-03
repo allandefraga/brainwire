@@ -342,12 +342,14 @@ only the keys whose content changed.
 
 ```mermaid
 graph TD
-  S[Source tables, one pinned snapshot] -->|key + content hash per row| K[Compare with the state file]
-  K -->|unchanged| U[Counted, not written]
-  K -->|new or changed| F[Fetch full rows for those keys]
+  S[Source tables, one pinned snapshot] -->|key + content hash per row, COPY| C[Current Parquet per table]
+  P[Previous Parquet per table] --> J[Join inside DuckDB]
+  C --> J
+  J -->|unchanged| U[Counted, never leaves DuckDB]
+  J -->|new or changed keys| F[One streaming scan of those rows]
   F -->|batches of one transaction| G[Stored graph]
-  K -->|key gone| D[Delete node or relationship]
-  G --> W[Rewrite the state file, remove the marker]
+  J -->|key gone or edge moved| D[Delete node or relationship]
+  G --> W[Current replaces previous, remove the marker]
 ```
 
 ```sh
@@ -369,15 +371,41 @@ Per label and relationship type: `upserted` rows written, `deleted` removed,
 `unchanged` skipped by hash, `dangling` edge rows whose source or target is not a
 current row (not written, and removed if an earlier run wrote them).
 
-**State.** Hashes are kept in `data_dir/.vgraphs/materialized/<virtual>@<target>.duckdb`
-(directory 0700, file 0600), rewritten only after every batch of the run
-committed. Before the first commit a run creates `<state>.inprogress`; it removes
-it after the new state is in place. A run that finds the marker (a previous run
-stopped after writing) reconciles the whole graph, like `--full`: it rewrites
-every row and deletes mapped-label nodes the source no longer has. A first run
-into a graph that already holds nodes of a mapped label, with no state file,
-refuses: the graph has data materialize did not write; rerun with `--full` to
-take it over.
+**State.** Hashes are kept in `data_dir/.vgraphs/materialized/<virtual>@<target>/`,
+one Parquet file per mapped table (`key, hash, source, target`; directory 0700,
+files 0600). The comparison runs inside the source's DuckDB, in the run's pinned
+transaction: the current keys and hashes of each table are written to a new
+Parquet file, joined with the previous one, and only new, changed and gone keys
+reach the process; full rows are read in one streaming scan per table, never per
+batch. Edge rows whose endpoints are not current node keys are found by a join
+against the node files. The new files replace the old ones only after every
+batch of the run committed. Before the first commit (or the swap, if nothing was
+written) a run creates `<state>.inprogress`; it removes it after the new state is
+in place. A run that finds the marker (a previous run stopped after writing)
+reconciles the whole graph, like `--full`: its previous state is read from the
+graph itself, so it rewrites every row and deletes mapped-label nodes the source
+no longer has. A first run into a graph that already holds nodes of a mapped
+label, with no state, refuses: the graph has data materialize did not write;
+rerun with `--full` to take it over. The state takes disk: about 45 MB per
+million node rows and 145 MB per million edge rows, plus the same again while a
+run writes the next state.
+
+**Measured** (release build, laptop, default settings: DuckDB 1 GiB and 2
+threads, RocksDB cache 10 GiB; 4 labels and 4 relationship types of 1,000,000
+rows each, UUID keys, ACL lists on every node; one run each, machine under some
+load):
+
+| Run | Before (first version) | Now | Peak RSS now |
+| --- | --- | --- | --- |
+| First load, 8M rows | 307 s, failed at 1 GiB (needed 12 GiB) | 102.7 s | 2.8 GB |
+| No change | 17.9 s | 4.2 s | 1.3 GB |
+| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB |
+
+For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and
+5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets
+(DuckDB up to its limit, RocksDB's cache): with a 1 GiB RocksDB cache the first
+load peaks at 2.1 GB. Counts of the copy equal the virtual graph's after the
+change cycle.
 
 **Guarantees.**
 
@@ -394,8 +422,9 @@ take it over.
 - Offline only: stop the server while it runs, then restart to serve the copy.
 - Materialize owns the mapped labels and relationship types of the target:
   anything else a run finds there is overwritten or deleted by `--full`.
-- Every run reads every key and content hash of the source, so its time grows
-  with the source, not with the change. There is no change feed yet.
+- Every run hashes every row of the source inside DuckDB, so its time grows
+  with the source, not with the change (about 0.5 s per million rows). There is
+  no change feed yet.
 
 ## 12. Limits
 

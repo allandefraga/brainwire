@@ -568,6 +568,23 @@ impl SourceTxn {
         binds: &[Value],
         charge: &mut dyn FnMut(usize) -> Result<(), VirtualError>,
     ) -> Result<Vec<Vec<Value>>, VirtualError> {
+        let mut out = Vec::new();
+        self.for_each(sql, binds, &mut |values: Vec<Value>| {
+            charge(values.iter().map(size).sum::<usize>() + 24)?;
+            out.push(values);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Runs `sql` as a streaming query and hands each row to `f` as DuckDB produces it; an error
+    /// from `f` drops the result and DuckDB stops.
+    pub fn for_each<E: From<VirtualError>>(
+        &mut self,
+        sql: &str,
+        binds: &[Value],
+        f: &mut dyn FnMut(Vec<Value>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let params = binds.iter().map(bind).collect::<Result<Vec<_>, _>>()?;
         let mut stmt = self.conn.prepare(sql).map_err(classify)?;
         // `stream_arrow` executes with `duckdb_execute_prepared_streaming`; its iterator panics on
@@ -580,16 +597,14 @@ impl SourceTxn {
             .map(|i| matches!(stmt.column_type(i), DataType::Timestamp(_, Some(_))))
             .collect();
         let mut rows = stmt.raw_query();
-        let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(classify)? {
             let mut values = Vec::with_capacity(utc.len());
             for (i, utc) in utc.iter().enumerate() {
                 values.push(convert(row.get::<_, DValue>(i).map_err(classify)?, *utc)?);
             }
-            charge(values.iter().map(size).sum::<usize>() + 24)?;
-            out.push(values);
+            f(values)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {

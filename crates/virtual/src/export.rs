@@ -1,14 +1,13 @@
 //! Export queries for materializing a virtual graph into a stored one: per mapped table, each
-//! row's canonical identity and content hash, and the full rows of chosen keys. Identity and
-//! value conversions are the translator's own (`entity_id_sql`, `bw_iso`).
+//! row's canonical identity and content hash (as SQL, so a caller can diff it inside DuckDB), and
+//! the full rows of a table or of chosen keys, streamed. Identity and value conversions are the
+//! translator's own (`entity_id_sql`, `bw_iso`).
 use crate::discovery::{properties, PropertyTypes};
 use crate::duck::{ColumnType, SourceTxn};
 use crate::error::VirtualError;
 use crate::graph::property_type;
 use crate::mapping::{AclColumns, EdgeTable, VertexTable, VirtualMapping};
-use crate::sql::{
-    render, BinOp, Join, JoinKind, JoinSource, Select, SelectItem, SqlExpr, SqlQuery, TableRef,
-};
+use crate::sql::{render, Select, SelectItem, SqlExpr, SqlQuery, TableRef};
 use crate::translate::{bx, call, col, entity_id_sql, select_of};
 use brainwire_core::acl::NodeAcl;
 use brainwire_core::schema::{GraphMapping, ScalarType};
@@ -189,10 +188,6 @@ fn from(txn: &SourceTxn, table: &str) -> Option<TableRef> {
     })
 }
 
-fn item(e: SqlExpr) -> SelectItem {
-    SelectItem::Expr(e, None)
-}
-
 /// Source and target endpoint keys; empty for a vertex table.
 fn endpoints(t: Table<'_>, r: &Reader) -> Vec<SqlExpr> {
     match t {
@@ -211,20 +206,14 @@ fn hashed(t: Table<'_>, r: &Reader) -> Vec<SqlExpr> {
     v
 }
 
-fn run(
-    txn: &mut SourceTxn,
-    body: Select,
-    with: Vec<(String, Vec<Select>)>,
-    binds: &[Value],
-) -> Result<Vec<Vec<Value>>, VirtualError> {
+fn sql_of(body: Select) -> String {
     let q = SqlQuery {
-        with,
+        with: vec![],
         materialized: vec![],
         body,
         unions: vec![],
     };
-    // Memory is bounded by the caller's chunking.
-    txn.query(&render(&q, binds), binds, &mut |_| Ok(()))
+    render(&q, &[])
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -234,21 +223,45 @@ fn text(v: &Value) -> Option<String> {
     }
 }
 
-/// One row per source row with a key, as the virtual graph sees it (a NULL first key column is
-/// an absent node).
+fn named(e: SqlExpr, name: &str) -> SelectItem {
+    SelectItem::Expr(e, Some(name.into()))
+}
+
+/// Every source row with a key, as the virtual graph sees it (a NULL first key column is an
+/// absent node), with the given items.
+fn keyed_select(txn: &SourceTxn, table: Table<'_>, r: &Reader, items: Vec<SelectItem>) -> Select {
+    let mut sel = select_of(items, from(txn, table.name()));
+    sel.where_ = Some(SqlExpr::IsNull(bx(r.col(&table.key()[0])), true));
+    sel
+}
+
+/// SQL of `key, hash, source, target` (VARCHAR, UBIGINT, VARCHAR, VARCHAR), one row per source
+/// row with a key; `source` and `target` are the endpoint keys of an edge and NULL for a vertex.
+pub fn keys_sql(txn: &SourceTxn, table: Table<'_>) -> Result<String, VirtualError> {
+    let r = Reader::of(txn, table.name())?;
+    let null = || SqlExpr::Cast(bx(SqlExpr::Null), "VARCHAR".into());
+    let mut ends = endpoints(table, &r).into_iter();
+    let items = vec![
+        named(r.id(table.key()), "key"),
+        named(call("hash", hashed(table, &r)), "hash"),
+        named(ends.next().unwrap_or_else(null), "source"),
+        named(ends.next().unwrap_or_else(null), "target"),
+    ];
+    Ok(sql_of(keyed_select(txn, table, &r, items)))
+}
+
+/// One row per source row with a key: identity, content hash and endpoints (`keys_sql`).
 pub fn keys(
     txn: &mut SourceTxn,
     _mapping: &VirtualMapping,
     table: Table<'_>,
 ) -> Result<Vec<KeyRow>, VirtualError> {
-    let r = Reader::of(txn, table.name())?;
     // DuckDB's `hash` is UBIGINT; text keeps the full 64 bits through the Value type.
-    let hash = SqlExpr::Cast(bx(call("hash", hashed(table, &r))), "VARCHAR".into());
-    let mut items = vec![item(r.id(table.key())), item(hash)];
-    items.extend(endpoints(table, &r).into_iter().map(item));
-    let mut sel = select_of(items, from(txn, table.name()));
-    sel.where_ = Some(SqlExpr::IsNull(bx(r.col(&table.key()[0])), true));
-    run(txn, sel, vec![], &[])?
+    let sql = format!(
+        "SELECT key, CAST(hash AS VARCHAR), source, target FROM ({})",
+        keys_sql(txn, table)?
+    );
+    txn.query(&sql, &[], &mut |_| Ok(()))?
         .into_iter()
         .map(|row| {
             let hash = text(&row[1])
@@ -257,8 +270,8 @@ pub fn keys(
             Ok(KeyRow {
                 key: text(&row[0]).unwrap_or_default(),
                 hash,
-                source: row.get(2).and_then(text),
-                target: row.get(3).and_then(text),
+                source: text(&row[2]),
+                target: text(&row[3]),
             })
         })
         .collect()
@@ -306,67 +319,87 @@ pub fn rows(
     if keys.is_empty() {
         return Ok(vec![]);
     }
-    let r = Reader::of(txn, table.name())?;
-    let props = table.props();
-    let acl = table.acl();
-    let mut items = vec![item(r.id(table.key()))];
-    items.extend(props.iter().map(|(_, c)| item(r.col(c))));
-    if let Some(a) = acl {
-        items.extend(
-            acl_cols(a)
-                .into_iter()
-                .map(|c| item(c.map_or(SqlExpr::Null, |c| r.col(c)))),
-        );
-    }
-    items.extend(endpoints(table, &r).into_iter().map(item));
-    let mut sel = select_of(items, from(txn, table.name()));
-    // The requested keys in a TEMP table of the pinned source transaction, joined on the
-    // canonical id expression.
+    // The requested keys in a TEMP table of the pinned source transaction.
     load_keys(txn, keys)?;
-    sel.joins.push(Join {
-        kind: JoinKind::Inner,
-        right: JoinSource::Table(TableRef {
-            name: KEYS_TABLE.into(),
-            alias: "w".into(),
-            at_version: None,
-        }),
-        on: SqlExpr::Bin(BinOp::Eq, bx(r.id(table.key())), bx(col("w", "key"))),
+    let mut out = Vec::new();
+    let result = full_rows(txn, table, Some(KEYS_TABLE), &mut |row| {
+        out.push(row);
+        Ok::<_, VirtualError>(())
     });
-    let result = run(txn, sel, vec![], &[]);
     let _ = txn.query(
         &format!("DROP TABLE IF EXISTS {KEYS_TABLE}"),
         &[],
         &mut |_| Ok(()),
     );
-    let result = result?;
+    result.map(|()| out)
+}
+
+/// Streams the full rows of `table` to `f`, one source scan. `only`, when given, is a relation
+/// with a `key` column (a table name or `read_parquet(…)`): just the rows whose canonical key it
+/// holds.
+pub fn full_rows<E: From<VirtualError>>(
+    txn: &mut SourceTxn,
+    table: Table<'_>,
+    only: Option<&str>,
+    f: &mut dyn FnMut(FullRow) -> Result<(), E>,
+) -> Result<(), E> {
+    let r = Reader::of(txn, table.name())?;
+    let props = table.props();
+    let acl = table.acl();
+    let mut exprs = vec![r.id(table.key())];
+    exprs.extend(props.iter().map(|(_, c)| r.col(c)));
+    if let Some(a) = acl {
+        exprs.extend(
+            acl_cols(a)
+                .into_iter()
+                .map(|c| c.map_or(SqlExpr::Null, |c| r.col(c))),
+        );
+    }
+    exprs.extend(endpoints(table, &r));
+    // Named so the semi-join below can wrap the scan.
+    let items = exprs
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| {
+            named(
+                e,
+                &if i == 0 {
+                    "key".into()
+                } else {
+                    format!("c{i}")
+                },
+            )
+        })
+        .collect();
+    let mut sql = sql_of(keyed_select(txn, table, &r, items));
+    if let Some(only) = only {
+        sql = format!("SELECT s.* FROM ({sql}) AS s WHERE s.key IN (SELECT key FROM {only})");
+    }
     let acl_at = 1 + props.len();
     let end_at = acl_at + if acl.is_some() { 5 } else { 0 };
-    Ok(result
-        .into_iter()
-        .map(|row| {
-            let node_acl = acl.and_then(|_| {
-                let a = &row[acl_at..acl_at + 5];
-                // A NULL `allow` is a row without ACL metadata.
-                (!matches!(a[0], Value::Null)).then(|| NodeAcl {
-                    allow: strings(&a[0]),
-                    deny: strings(&a[1]),
-                    connector_ids: strings(&a[2]),
-                    source_table: text(&a[3]).filter(|s| !s.is_empty()),
-                    sources: strings(&a[4]),
-                })
-            });
-            FullRow {
-                key: text(&row[0]).unwrap_or_default(),
-                props: props
-                    .iter()
-                    .zip(&row[1..acl_at])
-                    .filter(|(_, v)| !matches!(v, Value::Null))
-                    .map(|((n, _), v)| (n.clone(), v.clone()))
-                    .collect(),
-                acl: node_acl,
-                source: row.get(end_at).and_then(text),
-                target: row.get(end_at + 1).and_then(text),
-            }
+    txn.for_each(&sql, &[], &mut |row: Vec<Value>| {
+        let node_acl = acl.and_then(|_| {
+            let a = &row[acl_at..acl_at + 5];
+            // A NULL `allow` is a row without ACL metadata.
+            (!matches!(a[0], Value::Null)).then(|| NodeAcl {
+                allow: strings(&a[0]),
+                deny: strings(&a[1]),
+                connector_ids: strings(&a[2]),
+                source_table: text(&a[3]).filter(|s| !s.is_empty()),
+                sources: strings(&a[4]),
+            })
+        });
+        f(FullRow {
+            key: text(&row[0]).unwrap_or_default(),
+            props: props
+                .iter()
+                .zip(&row[1..acl_at])
+                .filter(|(_, v)| !matches!(v, Value::Null))
+                .map(|((n, _), v)| (n.clone(), v.clone()))
+                .collect(),
+            acl: node_acl,
+            source: row.get(end_at).and_then(text),
+            target: row.get(end_at + 1).and_then(text),
         })
-        .collect())
+    })
 }

@@ -113,6 +113,27 @@ findings shape M1:
   the lake (0.6–0.9 s per table). In-process refresh over all tables of a
   mapping should make it one attach per run.
 
+## M1 measurement (2026-12-03)
+
+`brainwire vgraph materialize`, release build, same data and change cycle as M0
+(10% of one node table updated, 1% deleted, 1% inserted; 2% of one edge table
+moved; dangling edges left in place), default settings (DuckDB 1 GiB, 2
+threads), one run each, laptop under some load:
+
+| Run | First version | Diff inside DuckDB | M0 |
+| --- | --- | --- | --- |
+| First load, 8 tables (8M rows) | 307 s (needed 12 GiB of DuckDB memory) | 102.7 s | 125 s |
+| No change, 8 tables | 17.9 s | 4.2 s | ~6 s (0.6–0.9 s per table) |
+| Incremental | 25.8 s | 6.1 s | 5.5 s (two tables only) |
+| Peak RSS | 4.5 GB | 2.8 GB (first load), 1.3 GB (no change), 2.2 GB (incremental) | 1.3 GiB |
+
+The first version joined a key table against the whole source table once per
+batch and held every key and hash in the process. The second keeps the state as
+Parquet files, diffs them inside DuckDB, and reads full rows in one streaming
+scan per table. Peak RSS is mostly DuckDB's limit plus RocksDB's 10 GiB-default
+cache (2.1 GB with a 1 GiB cache); it is above the 2 GB aim. The no-change floor
+is hashing every source row (about 0.5 s per million rows at 2 threads).
+
 ## Plan
 
 - **M0:** measure the existing sync on 1M-row per-element tables (done, above);

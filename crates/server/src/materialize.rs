@@ -1,14 +1,18 @@
 //! Offline copy of a virtual graph into a stored graph. The first run writes every row; later
 //! runs compare each key's content hash with the one kept from the last run and write only the
-//! keys that changed. The hashes live in a private DuckDB file next to the virtual definitions,
-//! rewritten only after every graph batch of the run committed. A marker file next to it is
-//! created before the first commit and removed after the new state is in place; a run that finds
-//! the marker (a previous run stopped after writing), runs with `--full`, or is the first load
-//! into an empty graph reconciles the whole graph: it rewrites every row and deletes what the
-//! source no longer has. A first run into a graph that already holds nodes of a mapped label
-//! refuses unless `--full`.
+//! keys that changed. The comparison runs inside the source's DuckDB: the state is one Parquet
+//! file per mapped table (`key, hash, source, target`) in a private directory next to the virtual
+//! definitions. A run writes the current keys of each table to a new directory and joins it with
+//! the previous one, so only changed and deleted keys reach this process; full rows are read in
+//! one streaming scan per table. The new directory replaces the old one only after every graph
+//! batch of the run committed. A marker file next to it is created before the first commit and
+//! removed after the new state is in place; a run that finds the marker (a previous run stopped
+//! after writing), runs with `--full`, or is the first load reconciles the whole graph: its
+//! previous state is read from the graph itself, keys without hashes, so it rewrites every row
+//! and deletes what the source no longer has. A first run into a graph that already holds nodes
+//! of a mapped label refuses unless `--full`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,7 +23,7 @@ use brainwire_store::db::Database;
 use brainwire_store::graph::{self as store, NodeRecord};
 use brainwire_store::txn::{Cf, Txn};
 use brainwire_virtual::duck::{DuckSource, SourceTxn};
-use brainwire_virtual::export::{self, KeyRow, Table};
+use brainwire_virtual::export::{self, Table};
 use brainwire_virtual::mapping::VirtualMapping;
 use serde::Serialize;
 
@@ -45,16 +49,6 @@ pub struct Report {
     pub seconds: f64,
 }
 
-/// What the last run wrote for one key.
-struct Prev {
-    hash: u64,
-    source: Option<String>,
-    target: Option<String>,
-}
-
-/// Per mapped table (`node:<label>` / `edge:<type>`), key → what the last run wrote.
-type State = HashMap<String, HashMap<String, Prev>>;
-
 fn node_table(label: &str) -> String {
     format!("node:{label}")
 }
@@ -63,97 +57,61 @@ fn edge_table(rel: &str) -> String {
     format!("edge:{rel}")
 }
 
+/// The state directory: one `<table>.parquet` per mapped table.
 fn state_path(data_dir: &Path, virtual_name: &str, target: &str) -> PathBuf {
     data_dir
         .join(".vgraphs")
         .join("materialized")
-        .join(format!("{virtual_name}@{target}.duckdb"))
+        .join(format!("{virtual_name}@{target}"))
+}
+
+/// `<state>.<suffix>`, next to the state directory.
+fn sibling(state: &Path, suffix: &str) -> PathBuf {
+    let mut name = state.as_os_str().to_owned();
+    name.push(format!(".{suffix}"));
+    PathBuf::from(name)
+}
+
+fn marker_path(state: &Path) -> PathBuf {
+    sibling(state, "inprogress")
+}
+
+/// Labels and relationship types are identifiers, so the name is a plain file name.
+fn file_of(table: &str) -> String {
+    format!("{}.parquet", table.replace(':', "-"))
+}
+
+/// A path as a SQL string literal.
+fn lit(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', "''"))
+}
+
+fn scan(p: &Path) -> String {
+    format!("read_parquet({})", lit(p))
 }
 
 fn duck(e: duckdb::Error) -> String {
     format!("materialize state: {e}")
 }
 
-fn read_state(path: &Path) -> Result<Option<State>, String> {
-    if !path.exists() {
-        return Ok(None);
+fn remove_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", dir.display()))
+        }
+        _ => Ok(()),
     }
-    let conn = duckdb::Connection::open(path).map_err(duck)?;
-    let tables: Vec<String> = conn
-        .prepare("SELECT table_name FROM information_schema.tables")
-        .map_err(duck)?
-        .query_map([], |r| r.get(0))
-        .map_err(duck)?
-        .collect::<Result<_, _>>()
-        .map_err(duck)?;
-    let mut state = State::new();
-    for table in tables {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT key, hash, source, target FROM \"{}\"",
-                table.replace('"', "\"\"")
-            ))
-            .map_err(duck)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    Prev {
-                        hash: r.get(1)?,
-                        source: r.get(2)?,
-                        target: r.get(3)?,
-                    },
-                ))
-            })
-            .map_err(duck)?
-            .collect::<Result<HashMap<_, _>, _>>()
-            .map_err(duck)?;
-        state.insert(table, rows);
-    }
-    Ok(Some(state))
 }
 
-fn remove_db_file(path: &Path) -> Result<(), String> {
-    for p in [path.to_path_buf(), path.with_extension("duckdb.wal")] {
-        match std::fs::remove_file(&p) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("cannot remove {}: {e}", p.display()))
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Writes the state to a temporary file and renames it into place.
-fn write_state(path: &Path, state: &BTreeMap<String, Vec<KeyRow>>) -> Result<(), String> {
-    let tmp = path.with_extension("duckdb.tmp");
-    remove_db_file(&tmp)?;
-    {
-        let conn = duckdb::Connection::open(&tmp).map_err(duck)?;
-        for (table, rows) in state {
-            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
-            conn.execute_batch(&format!(
-                "CREATE OR REPLACE TABLE {quoted}(key VARCHAR, hash UBIGINT, source VARCHAR, \
-                 target VARCHAR)"
-            ))
-            .map_err(duck)?;
-            let mut app = conn.appender(table).map_err(duck)?;
-            for r in rows {
-                app.append_row(duckdb::params![r.key, r.hash, r.source, r.target])
-                    .map_err(duck)?;
-            }
-            app.flush().map_err(duck)?;
-        }
-    }
+/// Makes every file of `dir` private.
+fn restrict_files(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
-    {
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("materialize state: {e}"))? {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("materialize state: {e}"))?;
+        let path = entry.map_err(|e| format!("materialize state: {e}"))?.path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {}: {e}", path.display()))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("materialize state: {e}"))?;
-    let _ = std::fs::remove_file(tmp.with_extension("tmp.wal"));
     Ok(())
 }
 
@@ -173,12 +131,6 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
     }
     Ok(())
-}
-
-fn marker_path(state_file: &Path) -> PathBuf {
-    let mut name = state_file.as_os_str().to_owned();
-    name.push(".inprogress");
-    PathBuf::from(name)
 }
 
 fn create_marker(path: &Path) -> Result<(), String> {
@@ -205,6 +157,8 @@ fn remove_marker(path: &Path) -> Result<(), String> {
 thread_local! {
     /// Test hook: end the run with an error right after its first committed batch.
     static STOP_AFTER_FIRST_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Full rows read from the source, for the tests.
+    static FULL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Store writes in batches of one transaction each. The state file stops describing the graph
@@ -393,6 +347,119 @@ fn holds_mapped_nodes(
     Ok(false)
 }
 
+/// The one integer `sql` returns (a count, or the rows a `COPY` wrote).
+fn count(stxn: &mut SourceTxn, sql: &str) -> Result<u64, String> {
+    let rows = stxn.query(sql, &[], &mut |_| Ok(())).map_err(src_err)?;
+    match rows.first().and_then(|r| r.first()) {
+        Some(Value::Int(n)) => Ok(*n as u64),
+        other => Err(format!("materialize state: unexpected count {other:?}")),
+    }
+}
+
+/// Writes the result of `query` to a Parquet file in the source transaction; returns its rows.
+fn copy(stxn: &mut SourceTxn, query: &str, to: &Path) -> Result<u64, String> {
+    count(
+        stxn,
+        &format!("COPY ({query}) TO {} (FORMAT parquet)", lit(to)),
+    )
+}
+
+/// Hands what `feed` pushes to `commit`, `size` items at a time.
+fn in_batches<T>(
+    size: usize,
+    feed: impl FnOnce(&mut dyn FnMut(T) -> Result<(), String>) -> Result<(), String>,
+    mut commit: impl FnMut(Vec<T>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut buf = Vec::with_capacity(size);
+    feed(&mut |item| {
+        buf.push(item);
+        if buf.len() >= size {
+            commit(std::mem::replace(&mut buf, Vec::with_capacity(size)))?;
+        }
+        Ok(())
+    })?;
+    if !buf.is_empty() {
+        commit(buf)?;
+    }
+    Ok(())
+}
+
+fn text_at(row: &[Value], i: usize) -> String {
+    match row.get(i) {
+        Some(Value::Str(s)) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// The state the graph itself holds, for a reconciling run: the key of every node of each mapped
+/// label and of every relationship of each mapped type with its endpoints, without hashes, so
+/// every current row counts as changed and every other key as gone.
+fn graph_state(
+    db: &Database,
+    catalog: &Catalog,
+    mapping: &VirtualMapping,
+    dir: &Path,
+) -> Result<(), String> {
+    type Row = (String, Option<String>, Option<String>);
+    let conn = duckdb::Connection::open_in_memory().map_err(duck)?;
+    let write = |table: &str, rows: Vec<Row>| -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE OR REPLACE TABLE s(key VARCHAR, hash UBIGINT, source VARCHAR, target VARCHAR)",
+        )
+        .map_err(duck)?;
+        {
+            let mut app = conn.appender("s").map_err(duck)?;
+            for (key, source, target) in rows {
+                app.append_row(duckdb::params![key, None::<u64>, source, target])
+                    .map_err(duck)?;
+            }
+            app.flush().map_err(duck)?;
+        }
+        let to = dir.join(file_of(table));
+        conn.execute_batch(&format!("COPY s TO {} (FORMAT parquet)", lit(&to)))
+            .map_err(duck)
+    };
+    let txn = db.begin();
+    for v in &mapping.nodes {
+        let ty = catalog.node_type(&v.label).expect("checked").id;
+        let mut ids = Vec::new();
+        store::visit_nodes_of_type::<store::GraphError>(&txn, ty, |id| {
+            ids.push(id);
+            Ok(())
+        })
+        .map_err(graph_err)?;
+        let rows = ids
+            .into_iter()
+            .map(|id| Ok((entity_id(&txn, id)?, None, None)))
+            .collect::<Result<_, String>>()?;
+        write(&node_table(&v.label), rows)?;
+    }
+    for e in &mapping.edges {
+        let et = catalog.edge_type(&e.rel_type).expect("checked").id;
+        let st = catalog.node_type(&e.source.label).expect("checked").id;
+        let mut edges = Vec::new();
+        store::visit_nodes_of_type::<store::GraphError>(&txn, st, |src| {
+            store::visit_edges_of_type(&txn, Cf::Out, src, et, |r| {
+                edges.push((src, r.other, r.id));
+                Ok(())
+            })
+        })
+        .map_err(graph_err)?;
+        let mut rows = Vec::new();
+        for (src, dst, id) in edges {
+            if let Some(key) = edge_key_of(&txn, catalog, &e.rel_type, (src, dst, id))? {
+                rows.push((
+                    key,
+                    Some(entity_id(&txn, src)?),
+                    Some(entity_id(&txn, dst)?),
+                ));
+            }
+        }
+        write(&edge_table(&e.rel_type), rows)?;
+    }
+    Ok(())
+}
+
 pub fn materialize(
     config: &Config,
     virtual_name: &str,
@@ -427,23 +494,34 @@ pub fn materialize(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("graph {target:?} has no ontology"))?;
     check_catalog(&catalog, &mapping, target)?;
-    let state_file = state_path(data_dir, virtual_name, target);
-    create_private_dir(state_file.parent().expect("has a parent"))?;
-    let marker = marker_path(&state_file);
-    let previous = if options.full || marker.exists() {
-        None
+    let state = state_path(data_dir, virtual_name, target);
+    create_private_dir(state.parent().expect("has a parent"))?;
+    let marker = marker_path(&state);
+    let reconcile = options.full || marker.exists() || !state.is_dir();
+    if !options.full
+        && !marker.exists()
+        && !state.is_dir()
+        && holds_mapped_nodes(&db, &catalog, &mapping)?
+    {
+        return Err(format!(
+            "graph {target:?} already holds data that materialize did not write; \
+             rerun with --full to take it over"
+        ));
+    }
+    // This run's state, and its working files; a stopped run's leftovers are discarded.
+    let (next, scratch) = (sibling(&state, "next"), sibling(&state, "scratch"));
+    for dir in [&next, &scratch] {
+        remove_dir(dir)?;
+        create_private_dir(dir)?;
+    }
+    let previous = if reconcile {
+        let dir = scratch.join("graph");
+        create_private_dir(&dir)?;
+        graph_state(&db, &catalog, &mapping, &dir)?;
+        dir
     } else {
-        let state = read_state(&state_file)?;
-        if state.is_none() && holds_mapped_nodes(&db, &catalog, &mapping)? {
-            return Err(format!(
-                "graph {target:?} already holds data that materialize did not write; \
-                 rerun with --full to take it over"
-            ));
-        }
-        state
+        state.clone()
     };
-    let reconcile = previous.is_none();
-    let previous = previous.unwrap_or_default();
     let names = ontology_props(&ontology);
     let mut writer = Writer {
         db: &db,
@@ -455,18 +533,28 @@ pub fn materialize(
         mapping: &mapping,
         catalog: &catalog,
         batch: options.batch_size,
-        previous: &previous,
         names: &names,
+        previous: &previous,
+        next: &next,
+        scratch: &scratch,
         reports: BTreeMap::new(),
-        next: BTreeMap::new(),
     };
-    let node_keys = run.nodes(&mut writer)?;
-    run.edges(&mut writer, &node_keys, reconcile)?;
-    run.delete_nodes(&mut writer, &node_keys, reconcile)?;
-    write_state(&state_file, &run.next)?;
+    run.nodes(&mut writer)?;
+    run.edges(&mut writer)?;
+    run.delete_nodes(&mut writer)?;
+    let reports = run.reports;
+    drop(stxn);
+    remove_dir(&scratch)?;
+    restrict_files(&next)?;
+    // The swap below is not atomic: the marker covers it even when nothing was written.
+    if !writer.marker_created {
+        create_marker(&marker)?;
+    }
+    remove_dir(&state)?;
+    std::fs::rename(&next, &state).map_err(|e| format!("materialize state: {e}"))?;
     remove_marker(&marker)?;
     Ok(Report {
-        tables: run.reports,
+        tables: reports,
         seconds: started.elapsed().as_secs_f64(),
     })
 }
@@ -476,251 +564,231 @@ struct Run<'a> {
     mapping: &'a VirtualMapping,
     catalog: &'a Catalog,
     batch: usize,
-    previous: &'a State,
     names: &'a HashMap<String, Vec<String>>,
+    /// The last run's state directory (or the graph's own, when reconciling).
+    previous: &'a Path,
+    /// This run's state directory.
+    next: &'a Path,
+    scratch: &'a Path,
     /// By label or relationship type.
     reports: BTreeMap<String, TableReport>,
-    /// The state this run leaves, by state table.
-    next: BTreeMap<String, Vec<KeyRow>>,
 }
 
 impl Run<'_> {
-    /// Splits current keys into unchanged and changed against the last run.
-    fn diff(&self, table: &str, rows: &[KeyRow], report: &mut TableReport) -> Vec<String> {
-        let prev = self.previous.get(table);
-        let mut changed = Vec::new();
-        for r in rows {
-            if prev
-                .and_then(|p| p.get(&r.key))
-                .is_some_and(|p| p.hash == r.hash)
-            {
-                report.unchanged += 1;
-            } else {
-                changed.push(r.key.clone());
-            }
-        }
-        changed
+    fn current_of(&self, table: &str) -> PathBuf {
+        self.next.join(file_of(table))
     }
 
-    /// Upserts new and changed nodes; returns the current keys per label.
-    fn nodes(&mut self, w: &mut Writer) -> Result<HashMap<String, HashSet<String>>, String> {
-        let mut current: HashMap<String, HashSet<String>> = HashMap::new();
+    /// Joins this run's keys of `table` with the last run's and writes every key that is new,
+    /// gone or whose hash differs to a scratch file, old and current side by side: `old_key,
+    /// old_source, old_target, key, source, target` (a side is NULL where the key is absent).
+    /// Returns how many current keys changed, and the file.
+    fn diff(&mut self, table: &str) -> Result<(u64, String), String> {
+        let previous = self.previous.join(file_of(table));
+        // A table the last run did not have: nothing before.
+        let previous = if previous.exists() {
+            scan(&previous)
+        } else {
+            "(SELECT NULL::VARCHAR AS key, NULL::UBIGINT AS hash, NULL::VARCHAR AS source, \
+             NULL::VARCHAR AS target WHERE false)"
+                .into()
+        };
+        let query = format!(
+            "SELECT p.key AS old_key, p.source AS old_source, p.target AS old_target, \
+             c.key AS key, c.source AS source, c.target AS target \
+             FROM {previous} AS p FULL JOIN {} AS c ON p.key = c.key \
+             WHERE p.key IS NULL OR c.key IS NULL OR p.hash IS DISTINCT FROM c.hash",
+            scan(&self.current_of(table))
+        );
+        let file = self.scratch.join(format!("diff-{}", file_of(table)));
+        copy(self.stxn, &query, &file)?;
+        let diff = scan(&file);
+        let changed = count(
+            self.stxn,
+            &format!("SELECT count(DISTINCT key) FROM {diff}"),
+        )?;
+        Ok((changed, diff))
+    }
+
+    /// Upserts new and changed nodes and writes each label's current keys.
+    fn nodes(&mut self, w: &mut Writer) -> Result<(), String> {
         for v in &self.mapping.nodes {
             let table = node_table(&v.label);
-            let rows = export::keys(self.stxn, self.mapping, Table::Vertex(v)).map_err(src_err)?;
-            let mut report = TableReport::default();
-            let changed = self.diff(&table, &rows, &mut report);
+            let keys = export::keys_sql(self.stxn, Table::Vertex(v)).map_err(src_err)?;
+            let current = copy(self.stxn, &keys, &self.current_of(&table))?;
+            let (changed, diff) = self.diff(&table)?;
+            let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
+            let mut report = TableReport {
+                unchanged: current.saturating_sub(changed),
+                ..TableReport::default()
+            };
             let governed = self.mapping.governed && v.acl.is_some();
             let names = &self.names[&table];
-            for chunk in changed.chunks(self.batch) {
-                let full = export::rows(self.stxn, self.mapping, Table::Vertex(v), chunk)
-                    .map_err(src_err)?;
-                report.upserted += full.len() as u64;
-                w.commit(|txn| {
-                    for row in full {
-                        let props = with_nulls(names, row.props);
-                        let id = store::merge_node(txn, self.catalog, &v.label, &row.key, &props)
-                            .map_err(graph_err)?;
-                        if governed {
-                            match &row.acl {
-                                Some(acl) => store::set_node_acl(txn, id, acl),
-                                None => store::clear_node_acl(txn, id),
+            if changed > 0 {
+                // Every key changed (a first load): one plain scan, no join.
+                let only = (changed < current).then_some(only.as_str());
+                in_batches(
+                    self.batch,
+                    |push| export::full_rows(self.stxn, Table::Vertex(v), only, push),
+                    |full| {
+                        #[cfg(test)]
+                        FULL_ROWS.with(|c| c.set(c.get() + full.len() as u64));
+                        report.upserted += full.len() as u64;
+                        w.commit(|txn| {
+                            for row in full {
+                                let props = with_nulls(names, row.props);
+                                let id = store::merge_node(
+                                    txn,
+                                    self.catalog,
+                                    &v.label,
+                                    &row.key,
+                                    &props,
+                                )
+                                .map_err(graph_err)?;
+                                if governed {
+                                    match &row.acl {
+                                        Some(acl) => store::set_node_acl(txn, id, acl),
+                                        None => store::clear_node_acl(txn, id),
+                                    }
+                                    .map_err(graph_err)?;
+                                }
                             }
-                            .map_err(graph_err)?;
-                        }
-                    }
-                    Ok(())
-                })?;
+                            Ok(())
+                        })
+                    },
+                )?;
             }
-            current
-                .entry(v.label.clone())
-                .or_default()
-                .extend(rows.iter().map(|r| r.key.clone()));
             self.reports.insert(v.label.clone(), report);
-            self.next.insert(table, rows);
-        }
-        Ok(current)
-    }
-
-    /// Deletes removed and moved relationships, then upserts new and changed ones. A row whose
-    /// endpoint is NULL or not a current node is dangling: skipped, and deleted if written before.
-    fn edges(
-        &mut self,
-        w: &mut Writer,
-        node_keys: &HashMap<String, HashSet<String>>,
-        reconcile: bool,
-    ) -> Result<(), String> {
-        let is_node = |label: &str, key: &Option<String>| {
-            key.as_ref()
-                .is_some_and(|k| node_keys.get(label).is_some_and(|s| s.contains(k)))
-        };
-        for e in &self.mapping.edges {
-            let table = edge_table(&e.rel_type);
-            let (sl, tl) = (e.source.label.as_str(), e.target.label.as_str());
-            let mut report = TableReport::default();
-            let (rows, dangling): (Vec<KeyRow>, Vec<KeyRow>) =
-                export::keys(self.stxn, self.mapping, Table::Edge(e))
-                    .map_err(src_err)?
-                    .into_iter()
-                    .partition(|r| is_node(sl, &r.source) && is_node(tl, &r.target));
-            report.dangling = dangling.len() as u64;
-            let now: HashMap<&str, (&str, &str)> = rows
-                .iter()
-                .map(|r| {
-                    let ends = (r.source.as_deref().unwrap(), r.target.as_deref().unwrap());
-                    (r.key.as_str(), ends)
-                })
-                .collect();
-            // (source key, target key, edge key) to delete, and whether the key is gone.
-            let mut stale: Vec<(String, String, String, bool)> = Vec::new();
-            if reconcile {
-                let txn = w.db.begin();
-                let et = self.catalog.edge_type(&e.rel_type).expect("checked").id;
-                let st = self.catalog.node_type(sl).expect("checked").id;
-                let mut edges = Vec::new();
-                store::visit_nodes_of_type::<store::GraphError>(&txn, st, |src| {
-                    store::visit_edges_of_type(&txn, Cf::Out, src, et, |r| {
-                        edges.push((src, r.other, r.id));
-                        Ok(())
-                    })
-                })
-                .map_err(graph_err)?;
-                for (src, dst, id) in edges {
-                    let Some(key) = edge_key_of(&txn, self.catalog, &e.rel_type, (src, dst, id))?
-                    else {
-                        continue;
-                    };
-                    let ends = (entity_id(&txn, src)?, entity_id(&txn, dst)?);
-                    match now.get(key.as_str()) {
-                        Some(&(s, t)) if (s, t) == (ends.0.as_str(), ends.1.as_str()) => {}
-                        found => stale.push((ends.0, ends.1, key, found.is_none())),
-                    }
-                }
-            } else if let Some(prev) = self.previous.get(&table) {
-                for (key, p) in prev {
-                    let (Some(s), Some(t)) = (&p.source, &p.target) else {
-                        continue;
-                    };
-                    match now.get(key.as_str()) {
-                        Some(&(ns, nt)) if (ns, nt) == (s.as_str(), t.as_str()) => {}
-                        found => stale.push((s.clone(), t.clone(), key.clone(), found.is_none())),
-                    }
-                }
-            }
-            for chunk in stale.chunks(self.batch) {
-                w.commit(|txn| {
-                    for (s, t, key, gone) in chunk {
-                        let deleted = delete_keyed_edge(
-                            txn,
-                            self.catalog,
-                            &e.rel_type,
-                            (sl, s),
-                            (tl, t),
-                            key,
-                        )?;
-                        if deleted && *gone {
-                            report.deleted += 1;
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            let changed = self.diff(&table, &rows, &mut report);
-            let names = &self.names[&table];
-            for chunk in changed.chunks(self.batch) {
-                let full = export::rows(self.stxn, self.mapping, Table::Edge(e), chunk)
-                    .map_err(src_err)?;
-                report.upserted += full.len() as u64;
-                w.commit(|txn| {
-                    for row in full {
-                        let find = |label: &str, key: &Option<String>| {
-                            let key = key.as_deref().unwrap_or_default();
-                            let ty = self.catalog.node_type(label).expect("checked").id;
-                            store::find_typed_entity_id(txn, key, ty)
-                                .map_err(graph_err)?
-                                .ok_or_else(|| {
-                                    format!(
-                                        "node {label} {key:?} is missing from the graph; \
-                                     rerun with --full"
-                                    )
-                                })
-                        };
-                        let (src, dst) = (find(sl, &row.source)?, find(tl, &row.target)?);
-                        let mut props = with_nulls(names, row.props);
-                        props.insert("edge_key".into(), Value::Str(row.key));
-                        store::merge_keyed_edge::<store::GraphError>(
-                            txn,
-                            self.catalog,
-                            src,
-                            &e.rel_type,
-                            dst,
-                            false,
-                            &props,
-                            |_| Ok(()),
-                        )
-                        .map_err(graph_err)?;
-                    }
-                    Ok(())
-                })?;
-            }
-            self.reports.insert(e.rel_type.clone(), report);
-            self.next.insert(table, rows);
         }
         Ok(())
     }
 
-    /// Deletes nodes whose keys left the source: those the last run wrote, or, when
-    /// reconciling, every stored node of a mapped label.
-    fn delete_nodes(
-        &mut self,
-        w: &mut Writer,
-        node_keys: &HashMap<String, HashSet<String>>,
-        reconcile: bool,
-    ) -> Result<(), String> {
-        for v in &self.mapping.nodes {
-            let ty = self.catalog.node_type(&v.label).expect("checked").id;
-            let current = &node_keys[&v.label];
-            let gone: Vec<String> = if reconcile {
-                let txn = w.db.begin();
-                let mut ids = Vec::new();
-                store::visit_nodes_of_type::<store::GraphError>(&txn, ty, |id| {
-                    ids.push(id);
-                    Ok(())
-                })
-                .map_err(graph_err)?;
-                let mut gone = Vec::new();
-                for id in ids {
-                    let key = entity_id(&txn, id)?;
-                    if !current.contains(&key) {
-                        gone.push(key);
-                    }
-                }
-                gone
-            } else {
-                self.previous
-                    .get(&node_table(&v.label))
-                    .map(|p| {
-                        p.keys()
-                            .filter(|k| !current.contains(*k))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let mut deleted = 0;
-            for chunk in gone.chunks(self.batch) {
-                w.commit(|txn| {
-                    for key in chunk {
-                        if let Some(id) =
-                            store::find_typed_entity_id(txn, key, ty).map_err(graph_err)?
-                        {
-                            store::detach_delete(txn, id).map_err(graph_err)?;
-                            deleted += 1;
+    /// Deletes removed and moved relationships, then upserts new and changed ones. A row whose
+    /// endpoint is NULL or not a current node is dangling: skipped, and deleted if written before.
+    fn edges(&mut self, w: &mut Writer) -> Result<(), String> {
+        for e in &self.mapping.edges {
+            let table = edge_table(&e.rel_type);
+            let (sl, tl) = (e.source.label.as_str(), e.target.label.as_str());
+            let mut report = TableReport::default();
+            // Every keyed row, then those whose endpoints are both current nodes.
+            let keys = export::keys_sql(self.stxn, Table::Edge(e)).map_err(src_err)?;
+            let all = count(self.stxn, &format!("SELECT count(*) FROM ({keys})"))?;
+            let query = format!(
+                "SELECT * FROM ({keys}) AS k WHERE k.source IN (SELECT key FROM {}) \
+                 AND k.target IN (SELECT key FROM {})",
+                scan(&self.current_of(&node_table(sl))),
+                scan(&self.current_of(&node_table(tl)))
+            );
+            let kept = copy(self.stxn, &query, &self.current_of(&table))?;
+            report.dangling = all - kept;
+            let (changed, diff) = self.diff(&table)?;
+            // Written before, and now gone, dangling or moved: (source, target, key, gone).
+            let stale = format!(
+                "SELECT old_source, old_target, old_key, key IS NULL FROM {diff} \
+                     WHERE old_source IS NOT NULL AND old_target IS NOT NULL \
+                     AND (key IS NULL OR source IS DISTINCT FROM old_source \
+                     OR target IS DISTINCT FROM old_target)"
+            );
+            in_batches(
+                self.batch,
+                |push| self.stxn.for_each(&stale, &[], push),
+                |chunk| {
+                    w.commit(|txn| {
+                        for row in &chunk {
+                            let (s, t, key) = (text_at(row, 0), text_at(row, 1), text_at(row, 2));
+                            let gone = matches!(row.get(3), Some(Value::Bool(true)));
+                            let deleted = delete_keyed_edge(
+                                txn,
+                                self.catalog,
+                                &e.rel_type,
+                                (sl, &s),
+                                (tl, &t),
+                                &key,
+                            )?;
+                            if deleted && gone {
+                                report.deleted += 1;
+                            }
                         }
-                    }
-                    Ok(())
-                })?;
+                        Ok(())
+                    })
+                },
+            )?;
+            let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
+            report.unchanged = kept.saturating_sub(changed);
+            let names = &self.names[&table];
+            if changed > 0 {
+                in_batches(
+                    self.batch,
+                    |push| export::full_rows(self.stxn, Table::Edge(e), Some(&only), push),
+                    |full| {
+                        #[cfg(test)]
+                        FULL_ROWS.with(|c| c.set(c.get() + full.len() as u64));
+                        report.upserted += full.len() as u64;
+                        w.commit(|txn| {
+                            for row in full {
+                                let find = |label: &str, key: &Option<String>| {
+                                    let key = key.as_deref().unwrap_or_default();
+                                    let ty = self.catalog.node_type(label).expect("checked").id;
+                                    store::find_typed_entity_id(txn, key, ty)
+                                        .map_err(graph_err)?
+                                        .ok_or_else(|| {
+                                            format!(
+                                                "node {label} {key:?} is missing from the graph; \
+                                             rerun with --full"
+                                            )
+                                        })
+                                };
+                                let (src, dst) = (find(sl, &row.source)?, find(tl, &row.target)?);
+                                let mut props = with_nulls(names, row.props);
+                                props.insert("edge_key".into(), Value::Str(row.key));
+                                store::merge_keyed_edge::<store::GraphError>(
+                                    txn,
+                                    self.catalog,
+                                    src,
+                                    &e.rel_type,
+                                    dst,
+                                    false,
+                                    &props,
+                                    |_| Ok(()),
+                                )
+                                .map_err(graph_err)?;
+                            }
+                            Ok(())
+                        })
+                    },
+                )?;
             }
+            self.reports.insert(e.rel_type.clone(), report);
+        }
+        Ok(())
+    }
+
+    /// Deletes nodes whose keys left the source: those of the last run's state (or, when
+    /// reconciling, of the graph) that are not current.
+    fn delete_nodes(&mut self, w: &mut Writer) -> Result<(), String> {
+        for v in &self.mapping.nodes {
+            let table = node_table(&v.label);
+            let ty = self.catalog.node_type(&v.label).expect("checked").id;
+            let diff = self.scratch.join(format!("diff-{}", file_of(&table)));
+            let gone = format!("SELECT old_key FROM {} WHERE key IS NULL", scan(&diff));
+            let mut deleted = 0;
+            in_batches(
+                self.batch,
+                |push| self.stxn.for_each(&gone, &[], push),
+                |chunk| {
+                    w.commit(|txn| {
+                        for row in &chunk {
+                            if let Some(id) = store::find_typed_entity_id(txn, &text_at(row, 0), ty)
+                                .map_err(graph_err)?
+                            {
+                                store::detach_delete(txn, id).map_err(graph_err)?;
+                                deleted += 1;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
             self.reports.entry(v.label.clone()).or_default().deleted += deleted;
         }
         Ok(())
@@ -1029,7 +1097,7 @@ mod tests {
         let other = run_into(&fx, "other", false, 2000);
         assert!(other.is_ok());
         let state = state_path(&fx.config.server.data_dir, "shop", "other");
-        std::fs::remove_file(&state).unwrap();
+        std::fs::remove_dir_all(&state).unwrap();
         {
             let db = Databases::open_existing(&fx.config, "other").unwrap();
             let catalog = db.catalog().unwrap().unwrap();
@@ -1067,7 +1135,15 @@ mod tests {
         run(&fx);
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(dir), 0o700);
-        assert_eq!(mode(&state), 0o600);
+        assert_eq!(mode(&state), 0o700);
+        let files: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 3, "one file per mapped table");
+        for f in files {
+            assert_eq!(mode(&f), 0o600, "{}", f.display());
+        }
         // The marker is private as well while a run is stopped.
         exec(&fx.source, "UPDATE customers SET name = name || '!'");
         STOP_AFTER_FIRST_BATCH.with(|s| s.set(true));
@@ -1095,5 +1171,47 @@ mod tests {
         assert!(err.contains("--full"), "{err}");
         run_into(&fx, "mat", true, 2000).unwrap();
         assert_eq!(graph(&fx, "mat").edges.len(), 3);
+    }
+
+    #[test]
+    fn a_large_table_fits_a_small_source_memory_and_no_change_reads_no_rows() {
+        let fx = fixture();
+        exec(
+            &fx.source,
+            "INSERT INTO customers SELECT 'x' || i, 'name ' || i, 'city', ['user:a', 'user:' || i]
+             FROM range(50000) AS r(i);
+             INSERT INTO bought SELECT 100 + i, 'x' || i, 'p1', i FROM range(50000) AS r(i);",
+        );
+        let mut config = fx.config.clone();
+        config.server.virtual_duckdb_memory_mib = 64;
+        let go = || {
+            FULL_ROWS.with(|c| c.set(0));
+            let r = materialize(
+                &config,
+                "shop",
+                "mat",
+                &MaterializeOptions {
+                    full: false,
+                    batch_size: 2000,
+                },
+            )
+            .unwrap();
+            (r, FULL_ROWS.with(|c| c.get()))
+        };
+        let (r, read) = go();
+        assert_eq!(counts(&r, "Customer"), (50_003, 0, 0, 0));
+        assert_eq!(counts(&r, "BOUGHT"), (50_003, 0, 0, 1));
+        assert_eq!(read, 50_003 + 2 + 50_003);
+        let (r, read) = go();
+        assert_eq!(counts(&r, "Customer"), (0, 0, 50_003, 0));
+        assert_eq!(counts(&r, "BOUGHT"), (0, 0, 50_003, 1));
+        assert_eq!(read, 0, "a run without changes reads no full rows");
+        exec(
+            &fx.source,
+            "UPDATE customers SET city = 'moved' WHERE id = 'x7'",
+        );
+        let (r, read) = go();
+        assert_eq!(counts(&r, "Customer"), (1, 0, 50_002, 0));
+        assert_eq!(read, 1);
     }
 }

@@ -40,6 +40,13 @@ pub enum VirtualError {
     AclRecheck,
 }
 
+/// Lets callers that report errors as text pass their own errors through a streaming callback.
+impl From<VirtualError> for String {
+    fn from(e: VirtualError) -> Self {
+        e.to_string()
+    }
+}
+
 impl VirtualError {
     pub fn code(&self) -> &'static str {
         match self {
