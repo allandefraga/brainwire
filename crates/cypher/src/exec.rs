@@ -339,6 +339,10 @@ impl QueryAccess {
                     | "graph.project" | "graph.degree" | "graph.reachable"
                     | "graph.shortestPath" | "graph.pagerank" | "graph.wcc" | "graph.scc"
                     | "knowledge.rank" => {}
+                    // Refused with a hint by `procedures::fields`.
+                    "db.index.fulltext.createNodeIndex"
+                    | "db.index.fulltext.createRelationshipIndex"
+                    | "db.index.fulltext.queryRelationships" => {}
                     "db.setNodeAcl" | "db.setNodeAcls" => {
                         if !self.write || !self.instance_admin {
                             return Err(ExecError::Forbidden(
@@ -352,6 +356,7 @@ impl QueryAccess {
                         }
                     }
                     "db.createIndex"
+                    | "db.createFulltextIndex"
                     | "db.dropIndex"
                     | "db.createLabel"
                     | "db.createRelationshipType"

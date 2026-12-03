@@ -279,6 +279,9 @@ impl<'a> Parser<'a> {
             }
             "MERGE" => self.parse_merge(),
             "CREATE" if self.keyword_at(1, "INDEX") => self.parse_create_index(),
+            "CREATE" if self.keyword_at(1, "FULLTEXT") && self.keyword_at(2, "INDEX") => {
+                self.parse_create_fulltext_index()
+            }
             "CREATE" => self.parse_create(),
             "DROP" => self.parse_drop_index(),
             "SET" => {
@@ -531,6 +534,70 @@ impl<'a> Parser<'a> {
         Ok(Clause::Call {
             name: "db.createIndex".into(),
             args,
+            yields: vec![],
+            where_: None,
+        })
+    }
+
+    /// `CREATE FULLTEXT INDEX name [IF NOT EXISTS] FOR (v:Label) ON EACH [v.a, ...]
+    /// [OPTIONS {...}]`, as `CALL db.createFulltextIndex(name, label, [fields],
+    /// options_or_null, if_not_exists)`. The procedure validates the options.
+    fn parse_create_fulltext_index(&mut self) -> Result<Clause, ParseError> {
+        self.advance(); // CREATE
+        self.advance(); // FULLTEXT
+        self.advance(); // INDEX
+        let name = self.expect_ident("an index name")?;
+        let mut if_not_exists = false;
+        if self.eat_keyword("IF") {
+            self.expect_keyword("NOT")?;
+            self.expect_keyword("EXISTS")?;
+            if_not_exists = true;
+        }
+        self.expect_keyword("FOR")?;
+        self.expect(Tok::LParen, "'('")?;
+        if self.check(&Tok::RParen) {
+            return Err(self.error_here("full-text indexes on relationships are not supported"));
+        }
+        let var = self.expect_ident("a variable")?;
+        self.expect(Tok::Colon, "':'")?;
+        let label = self.expect_ident("a label")?;
+        if self.check(&Tok::Pipe) || self.check(&Tok::Colon) {
+            return Err(self.error_here("full-text indexes on several labels are not supported"));
+        }
+        self.expect(Tok::RParen, "')'")?;
+        self.expect_keyword("ON")?;
+        self.expect_keyword("EACH")?;
+        self.expect(Tok::LBracket, "'['")?;
+        let mut fields = Vec::new();
+        loop {
+            let owner = self.expect_ident("a variable")?;
+            if owner != var {
+                return Err(self.error_here("index property must belong to the pattern variable"));
+            }
+            self.expect(Tok::Dot, "'.'")?;
+            fields.push(Expr::Literal(Value::Str(
+                self.expect_ident("a property key")?,
+            )));
+            if !self.check(&Tok::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(Tok::RBracket, "']'")?;
+        let options = if self.eat_keyword("OPTIONS") {
+            self.parse_expr()?
+        } else {
+            Expr::Literal(Value::Null)
+        };
+        Ok(Clause::Call {
+            name: "db.createFulltextIndex".into(),
+            args: vec![
+                Expr::Literal(Value::Str(name)),
+                Expr::Literal(Value::Str(label)),
+                Expr::List(fields),
+                options,
+                Expr::Literal(Value::Bool(if_not_exists)),
+            ],
             yields: vec![],
             where_: None,
         })
@@ -1891,6 +1958,55 @@ mod tests {
         assert!(matches!(&q.clauses[0], Clause::Call { args, .. }
             if args[3] == Expr::Literal(Value::Bool(true))));
         assert!(parse("CREATE INDEX FOR (n:L) ON (m.p)").is_err());
+    }
+
+    #[test]
+    fn fulltext_ddl_maps_to_its_catalog_procedure() {
+        let q = parse(
+            "CREATE FULLTEXT INDEX t IF NOT EXISTS FOR (n:L) ON EACH [n.a, n.`b c`] \
+             OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-folding'}}",
+        )
+        .unwrap();
+        let Clause::Call { name, args, .. } = &q.clauses[0] else {
+            panic!()
+        };
+        assert_eq!(name, "db.createFulltextIndex");
+        assert_eq!(args[0], Expr::Literal(Value::Str("t".into())));
+        assert_eq!(args[1], Expr::Literal(Value::Str("L".into())));
+        assert_eq!(
+            args[2],
+            Expr::List(vec![
+                Expr::Literal(Value::Str("a".into())),
+                Expr::Literal(Value::Str("b c".into())),
+            ])
+        );
+        assert!(matches!(&args[3], Expr::Map(items) if items[0].0 == "indexConfig"));
+        assert_eq!(args[4], Expr::Literal(Value::Bool(true)));
+        let q = parse("CREATE FULLTEXT INDEX t FOR (n:L) ON EACH [n.a]").unwrap();
+        assert!(matches!(&q.clauses[0], Clause::Call { args, .. }
+            if args[3] == Expr::Literal(Value::Null) && args[4] == Expr::Literal(Value::Bool(false))));
+        for (source, message) in [
+            (
+                "CREATE FULLTEXT INDEX t FOR (n:A|B) ON EACH [n.a]",
+                "full-text indexes on several labels are not supported",
+            ),
+            (
+                "CREATE FULLTEXT INDEX t FOR (n:A:B) ON EACH [n.a]",
+                "full-text indexes on several labels are not supported",
+            ),
+            (
+                "CREATE FULLTEXT INDEX t FOR ()-[r:T]-() ON EACH [r.a]",
+                "full-text indexes on relationships are not supported",
+            ),
+            (
+                "CREATE FULLTEXT INDEX t FOR (n:L) ON EACH [m.a]",
+                "index property must belong to the pattern variable",
+            ),
+        ] {
+            assert_eq!(parse(source).unwrap_err().message, message, "{source}");
+        }
+        assert!(parse("CREATE FULLTEXT INDEX t FOR (n:L) ON EACH []").is_err());
+        assert!(parse("CREATE FULLTEXT INDEX FOR (n:L) ON EACH [n.a]").is_err());
     }
 
     #[test]

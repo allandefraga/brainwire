@@ -1,5 +1,6 @@
 //! Read-only, transaction-local analytics and inspection procedures.
 use super::*;
+use brainwire_core::fulltext::Analyzer;
 use brainwire_store::graph::{
     sparse_projection_with_visibility_and_control, ProjectionError, ProjectionOptions,
 };
@@ -53,8 +54,60 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "graph.reachable" | "graph.shortestPath" => Ok(&["node", "depth"]),
         "graph.pagerank" => Ok(&["node", "score", "iterations", "converged", "residual"]),
         "knowledge.rank" => Ok(&["node", "score", "contributions"]),
+        "db.index.fulltext.createNodeIndex" => Err(ExecError::Unsupported(
+            "db.index.fulltext.createNodeIndex is not supported; use CREATE FULLTEXT INDEX <name> FOR (n:Label) ON EACH [n.property]".into(),
+        )),
+        "db.index.fulltext.createRelationshipIndex" | "db.index.fulltext.queryRelationships" => Err(
+            ExecError::Unsupported("full-text indexes on relationships are not supported".into()),
+        ),
         _ => Err(ExecError::Unsupported(format!("unknown procedure {name}"))),
     }
+}
+
+/// `OPTIONS {indexConfig: {...}}` of `CREATE FULLTEXT INDEX`; null means defaults.
+fn fulltext_analyzer(options: Option<&Value>) -> Result<Analyzer, ExecError> {
+    let mut analyzer = Analyzer::StandardFolding;
+    let options = match options {
+        None | Some(Value::Null) => return Ok(analyzer),
+        Some(Value::Map(options)) => options,
+        Some(_) => return Err(semantic("full-text index OPTIONS must be a map")),
+    };
+    for (key, config) in options {
+        if key != "indexConfig" {
+            return Err(semantic(format!(
+                "unknown full-text index option {key}; supported: indexConfig"
+            )));
+        }
+        let Value::Map(config) = config else {
+            return Err(semantic("indexConfig must be a map"));
+        };
+        for (setting, value) in config {
+            match (setting.as_str(), value) {
+                ("fulltext.analyzer", Value::Str(name)) => {
+                    analyzer = Analyzer::from_name(name).ok_or_else(|| {
+                        semantic(format!(
+                            "unknown full-text analyzer {name}; available: standard-folding, standard-no-stop-words"
+                        ))
+                    })?;
+                }
+                ("fulltext.analyzer", _) => {
+                    return Err(semantic("fulltext.analyzer must be a string"))
+                }
+                ("fulltext.eventually_consistent", Value::Bool(false)) => {}
+                ("fulltext.eventually_consistent", _) => {
+                    return Err(ExecError::Unsupported(
+                        "fulltext.eventually_consistent is not supported; full-text indexes are consistent at commit".into(),
+                    ))
+                }
+                _ => {
+                    return Err(semantic(format!(
+                        "unknown full-text index setting {setting}; supported: fulltext.analyzer, fulltext.eventually_consistent"
+                    )))
+                }
+            }
+        }
+    }
+    Ok(analyzer)
 }
 
 struct Options {
@@ -924,6 +977,32 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
             } else {
                 catalog::create_index(txn, text(0)?, text(1)?, index_name, flag(3)?)?
             }
+        }
+        "db.createFulltextIndex" => {
+            arity(5..=5)?;
+            let Some(Value::List(values)) = args.get(2) else {
+                return Err(semantic(format!(
+                    "{name} argument 3 must be a list of strings"
+                )));
+            };
+            let fields = values
+                .iter()
+                .map(|value| match value {
+                    Value::Str(field) => Ok(field.clone()),
+                    _ => Err(semantic(format!(
+                        "{name} argument 3 must be a list of strings"
+                    ))),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let analyzer = fulltext_analyzer(args.get(3))?;
+            brainwire_store::fulltext::create_fulltext_index(
+                txn,
+                text(1)?,
+                text(0)?,
+                &fields,
+                analyzer,
+                flag(4)?,
+            )?
         }
         "db.dropIndex" => {
             arity(1..=2)?;

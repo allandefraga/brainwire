@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fulltext::Analyzer;
 use crate::ids::{EdgeTypeId, TypeId};
 use crate::value::Value;
 
@@ -47,6 +48,9 @@ pub struct NodeSpec {
     pub identifier_columns: BTreeMap<String, String>,
     #[serde(default)]
     pub display_color: Option<String>,
+    /// Properties of the label's ontology full-text index, `fulltext_<Label>`.
+    #[serde(default)]
+    pub fulltext_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -139,6 +143,28 @@ pub struct NodeType {
     /// still stored under them can never resurface under a new property.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_columns: Vec<u16>,
+    /// Full-text indexes on this label (declared by DDL or by the ontology).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fulltext: Vec<FulltextIndex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FulltextIndex {
+    pub id: u32,
+    pub name: String,
+    pub fields: Vec<String>,
+    pub analyzer: Analyzer,
+    pub state: FulltextState,
+    /// Declared by the ontology's `fulltext_fields`, so a re-apply may change it.
+    #[serde(default)]
+    pub ontology: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FulltextState {
+    Populating,
+    Ready,
 }
 
 impl NodeType {
@@ -485,6 +511,7 @@ impl Catalog {
                         index_names: BTreeMap::new(),
                         populating: vec![],
                         retired_columns: vec![],
+                        fulltext: vec![],
                     });
                 }
             }
@@ -703,6 +730,7 @@ mod tests {
                 indexed_fields: vec![],
                 identifier_columns: BTreeMap::new(),
                 display_color: None,
+                fulltext_fields: vec![],
             })
             .collect();
         let m = GraphMapping {
@@ -756,6 +784,7 @@ mod tests {
                 index_names: BTreeMap::new(),
                 populating: vec![],
                 retired_columns: vec![],
+                fulltext: vec![],
             }],
             edge_types: vec![],
             streams: vec![],
@@ -771,6 +800,7 @@ mod tests {
                 indexed_fields: vec![],
                 identifier_columns: BTreeMap::new(),
                 display_color: None,
+                fulltext_fields: vec![],
             }],
             edges: vec![],
             timeline: vec![],
@@ -797,6 +827,7 @@ mod tests {
                     index_names: BTreeMap::new(),
                     populating: vec![],
                     retired_columns: vec![],
+                    fulltext: vec![],
                 },
                 NodeType {
                     description: None,
@@ -809,6 +840,7 @@ mod tests {
                     index_names: BTreeMap::new(),
                     populating: vec![],
                     retired_columns: vec![],
+                    fulltext: vec![],
                 },
             ],
             edge_types: vec![EdgeType {
@@ -834,6 +866,7 @@ mod tests {
                     indexed_fields: vec![],
                     identifier_columns: BTreeMap::new(),
                     display_color: None,
+                    fulltext_fields: vec![],
                 },
                 NodeSpec {
                     description: None,
@@ -844,6 +877,7 @@ mod tests {
                     indexed_fields: vec![],
                     identifier_columns: BTreeMap::new(),
                     display_color: None,
+                    fulltext_fields: vec![],
                 },
             ],
             edges: vec![EdgeSpec {
@@ -882,6 +916,7 @@ mod tests {
             indexed_fields: vec![],
             identifier_columns: BTreeMap::new(),
             display_color: display_color.map(String::from),
+            fulltext_fields: vec![],
         }
     }
 

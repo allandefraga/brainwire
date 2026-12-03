@@ -422,16 +422,24 @@ impl Database {
                 "typed properties require a fresh standalone graph".into(),
             ));
         }
-        let relationship_names: HashSet<_> = next
+        crate::fulltext::reconcile_ontology(txn, mapping, &mut next)?;
+        // Scalar names from the ontology must not take a name a relationship
+        // or full-text index already holds.
+        let other_names: HashSet<_> = next
             .edge_types
             .iter()
             .flat_map(|ty| ty.property_indexes.iter().map(|index| index.name.as_str()))
+            .chain(
+                next.node_types
+                    .iter()
+                    .flat_map(|ty| ty.fulltext.iter().map(|index| index.name.as_str())),
+            )
             .collect();
-        if !relationship_names.is_empty() {
+        if !other_names.is_empty() {
             for ty in &next.node_types {
                 for field in &ty.indexed {
                     let name = ty.index_name(field);
-                    if relationship_names.contains(name.as_str()) {
+                    if other_names.contains(name.as_str()) {
                         return Err(GraphError::Catalog(format!(
                             "an index named {name} already exists"
                         )));
@@ -4111,6 +4119,7 @@ mod tests {
                 indexed_fields: vec![],
                 identifier_columns: BTreeMap::new(),
                 display_color: None,
+                fulltext_fields: vec![],
             }],
             edges: vec![],
             timeline: vec![],

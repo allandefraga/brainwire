@@ -98,6 +98,10 @@ pub(crate) fn index_name_exists(catalog: &Catalog, name: &str) -> bool {
             .edge_types
             .iter()
             .any(|ty| ty.property_indexes.iter().any(|index| index.name == name))
+        || catalog
+            .node_types
+            .iter()
+            .any(|ty| ty.fulltext.iter().any(|index| index.name == name))
 }
 
 fn find_index(catalog: &Catalog, target: &IndexTarget) -> Option<(TypeId, String)> {
@@ -215,7 +219,9 @@ pub fn create_index(
 pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result<(), GraphError> {
     let mut catalog = load(txn)?;
     if let IndexTarget::Name(name) = &target {
-        if crate::relationship_index::drop(txn, &mut catalog, name)? {
+        if crate::relationship_index::drop(txn, &mut catalog, name)?
+            || crate::fulltext::drop_by_name(txn, &mut catalog, name)?
+        {
             return Ok(());
         }
     }
@@ -261,6 +267,7 @@ pub fn create_label(txn: &mut Txn, label: &str) -> Result<(), GraphError> {
         indexed_fields: vec![],
         identifier_columns: BTreeMap::new(),
         display_color: None,
+        fulltext_fields: vec![],
     };
     let next =
         Catalog::apply(&mapping(vec![spec], vec![]), Some(&catalog)).map_err(schema_error)?;
@@ -343,6 +350,16 @@ pub fn drop_property(txn: &mut Txn, label: &str, property: &str) -> Result<(), G
         return Err(rejected(format!(
             "drop index {} before dropping {label}.{property}",
             ty.index_name(property)
+        )));
+    }
+    if let Some(index) = ty
+        .fulltext
+        .iter()
+        .find(|index| index.fields.iter().any(|field| field == property))
+    {
+        return Err(rejected(format!(
+            "drop index {} before dropping {label}.{property}",
+            index.name
         )));
     }
     let Some(position) = ty.columns.iter().position(|c| c.name == property) else {

@@ -64,6 +64,7 @@ fn node(label: &str, id: u16) -> NodeType {
         index_names: Default::default(),
         populating: vec![],
         retired_columns: vec![],
+        fulltext: vec![],
     }
 }
 fn catalog() -> Catalog {
