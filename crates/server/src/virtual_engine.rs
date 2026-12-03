@@ -97,11 +97,17 @@ struct Live {
     stream: Streaming,
     interrupt: Arc<duckdb::InterruptHandle>,
     cancel: Arc<AtomicBool>,
-    /// The query's deadline, moved by the time the worker spent waiting for the client between
-    /// pages (the producer moves its own by the time it waited to hand a page over).
-    deadline: Option<Instant>,
-    /// When the worker last stopped waiting for a page.
-    paused: Instant,
+    /// The query's deadline when it started; see [`Live::deadline`].
+    started_deadline: Option<Instant>,
+}
+
+impl Live {
+    /// The query's deadline, moved by the time the producer spent blocked handing pages over
+    /// (waiting for the client), exactly as the producer moves its own: time it spends
+    /// computing the next page while the client is idle still counts.
+    fn deadline(&self) -> Option<Instant> {
+        self.started_deadline.map(|d| d + self.stream.waited())
+    }
 }
 
 /// The transaction and the result being read from it. While the producer runs it owns the
@@ -111,11 +117,27 @@ struct Results {
     live: Option<Live>,
     /// Rows received and not yet pulled, each holding its page's lease.
     rows: VecDeque<(Vec<PackValue>, Arc<QueryOutputLease>)>,
+    /// The result reached its query deadline while the client was idle: the next PULL fails.
+    timed_out: bool,
 }
 
 impl Results {
     fn open(&self) -> bool {
-        self.live.is_some() || !self.rows.is_empty()
+        self.live.is_some() || !self.rows.is_empty() || self.timed_out
+    }
+
+    /// Ends the result if its query deadline passed while the client was idle: the producer was
+    /// computing the next page, not waiting. The next PULL reports the timeout.
+    fn expire_if_late(&mut self) {
+        if self
+            .live
+            .as_ref()
+            .and_then(Live::deadline)
+            .is_some_and(|d| Instant::now() >= d)
+        {
+            self.discard();
+            self.timed_out = true;
+        }
     }
 
     /// Takes the transaction back once the stream returned its end or an error. A producer that
@@ -127,12 +149,14 @@ impl Results {
         Ok(())
     }
 
-    /// Drops the current result, read or not, stopping the producer (DuckDB interrupted).
+    /// Drops the current result, read or not, stopping the producer (DuckDB interrupted). A
+    /// producer that panicked loses the transaction.
     fn discard(&mut self) {
         if let Some(live) = self.live.take() {
-            self.txn = Some(live.stream.stop());
+            self.txn = live.stream.stop();
         }
         self.rows.clear();
+        self.timed_out = false;
     }
 
     /// Starts `query` and waits for its first page.
@@ -177,7 +201,7 @@ impl Results {
         );
         let stream = match started {
             Ok(stream) if interrupted => {
-                self.txn = Some(stream.stop());
+                self.txn = stream.stop();
                 return (Err(interruption(pending.is_some())), pending);
             }
             Ok(stream) => stream,
@@ -196,8 +220,7 @@ impl Results {
             stream,
             interrupt,
             cancel,
-            deadline: query_deadline,
-            paused: Instant::now(),
+            started_deadline: query_deadline,
         });
         let (filled, pending) = self.fill(1, receiver, deadline);
         (filled.map(|()| fields), pending)
@@ -214,18 +237,15 @@ impl Results {
             let Some(live) = self.live.as_mut() else {
                 break;
             };
-            if let Some(d) = live.deadline.as_mut() {
-                *d += live.paused.elapsed();
-            }
+            let live_deadline = live.deadline();
             let stream = &mut live.stream;
             let (item, interrupted, pending) = watched(
                 receiver,
-                [live.deadline, deadline],
+                [live_deadline, deadline],
                 &live.cancel,
                 &live.interrupt,
                 || stream.next(),
             );
-            live.paused = Instant::now();
             let item = if deadline.is_some_and(|d| Instant::now() >= d) {
                 Err(timeout_error())
             } else if interrupted {
@@ -248,9 +268,18 @@ impl Results {
                     if !last {
                         continue;
                     }
-                    if let Some(live) = self.live.as_mut() {
-                        let end = live.stream.next();
-                        debug_assert!(matches!(end, Ok(None)), "a short page ends the result");
+                    // A short page is only ever the last; anything after it would be lost.
+                    let end = self.live.as_mut().map(|live| live.stream.next());
+                    if let Some(end @ (Ok(Some(_)) | Err(_))) = end {
+                        self.discard();
+                        let e = match end {
+                            Err(e) => virtual_error(e),
+                            _ => error(
+                                "Neo.DatabaseError.General.UnknownError",
+                                "a virtual result continued after its last page",
+                            ),
+                        };
+                        return (Err(e), pending);
                     }
                     if let Err(e) = self.finish() {
                         self.rows.clear();
@@ -313,6 +342,9 @@ impl Results {
                 "no deferred rows to pull",
             );
             return (Err(e), None);
+        }
+        if std::mem::take(&mut self.timed_out) {
+            return (Err(virtual_error(VirtualError::TimedOut)), None);
         }
         if discard && n == LAZY_OPEN {
             self.discard();
@@ -381,28 +413,37 @@ pub(super) fn serve(
         txn: Some(txn),
         live: None,
         rows: VecDeque::new(),
+        timed_out: false,
     };
     let mut pending: Option<Command> = None;
     loop {
         let command = match pending.take() {
             Some(command) => command,
-            None => match deadline {
-                Some(deadline) => {
-                    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    {
-                        Ok(command) => command,
-                        Err(RecvTimeoutError::Timeout) => {
+            // Also wakes at an open result's query deadline, which passes only while its
+            // producer computes; the client may be idle meanwhile.
+            None => loop {
+                let wake = [deadline, results.live.as_ref().and_then(Live::deadline)]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                let received = match wake {
+                    Some(wake) => {
+                        receiver.recv_timeout(wake.saturating_duration_since(Instant::now()))
+                    }
+                    None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match received {
+                    Ok(command) => break command,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
                             drop(results);
                             expired_transaction(receiver, access, None, ());
                             return;
                         }
-                        Err(RecvTimeoutError::Disconnected) => return,
+                        results.expire_if_late();
                     }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                None => match receiver.recv() {
-                    Ok(command) => command,
-                    Err(_) => return,
-                },
             },
         };
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -775,6 +816,97 @@ mod tests {
         engine.commit().unwrap();
         drop(engine);
         settle(databases);
+    }
+
+    #[test]
+    fn a_query_deadline_passed_while_the_producer_computes_ends_the_result() {
+        // The worker's view of a result whose producer computes while the client is idle: the
+        // serve loop wakes at the deadline and calls `expire_if_late`.
+        let (_dir, databases) = fixture(2_000, 64 << 10);
+        let graph = databases.virtual_graph("shop").unwrap();
+        let txn = graph.begin(None).unwrap();
+        let limits = brainwire_cypher::ExecutionLimits {
+            timeout: Some(std::time::Duration::from_millis(300)),
+            ..databases.query_limits()
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let budget = brainwire_cypher::ExternalQueryBudget::begin(
+            &limits,
+            &databases.query_pool(),
+            Arc::clone(&cancel),
+        )
+        .unwrap();
+        let started_deadline = budget.deadline();
+        let interrupt = txn.interrupt_handle();
+        // A cross join that computes for minutes before its only row.
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
+        let stream = txn
+            .start(slow, &Default::default(), budget, super::LAZY_PAGE)
+            .map_err(|(_, e)| e)
+            .unwrap();
+        let mut results = super::Results {
+            txn: None,
+            live: Some(super::Live {
+                stream,
+                interrupt,
+                cancel,
+                started_deadline,
+            }),
+            rows: Default::default(),
+            timed_out: false,
+        };
+        results.expire_if_late();
+        assert!(results.live.is_some(), "not yet late");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let started = std::time::Instant::now();
+        results.expire_if_late();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(results.live.is_none() && results.txn.is_some());
+        let (_tx, receiver) = std::sync::mpsc::channel();
+        let (pulled, _) = results.pull(1000, false, &receiver, None);
+        assert_eq!(
+            pulled.unwrap_err().code,
+            "Neo.ClientError.Statement.ExecutionTimedOut"
+        );
+        // The transaction still works.
+        let mut budget = brainwire_cypher::ExternalQueryBudget::begin(
+            &databases.query_limits(),
+            &databases.query_pool(),
+            Default::default(),
+        )
+        .unwrap();
+        let count = results
+            .txn
+            .as_mut()
+            .unwrap()
+            .run(
+                "MATCH (c:Customer) RETURN count(c)",
+                &Default::default(),
+                &mut budget,
+            )
+            .unwrap();
+        assert_eq!(count.rows.len(), 1);
+        drop((results, graph));
+        settle(databases);
+    }
+
+    #[test]
+    fn a_client_gone_mid_stream_leaves_no_worker() {
+        let (_dir, databases) = fixture(50_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        assert_eq!(engine.pull(1000, false).unwrap().len(), 1000);
+        drop(engine.take_pull_memory());
+        drop(engine);
+        // The worker and its producer release the stores and every page.
+        let pool = databases.query_pool();
+        settle(databases);
+        assert_eq!(pool.usage().reserved_bytes, 0);
     }
 
     #[test]

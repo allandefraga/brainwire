@@ -733,7 +733,7 @@ impl ExternalQueryBudget {
     pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancellation)
     }
-    pub fn charge(&mut self, bytes: usize) -> Result<(), ExecError> {
+    pub fn charge(&self, bytes: usize) -> Result<(), ExecError> {
         self.budget.charge(bytes)
     }
     pub fn check(&self) -> Result<(), ExecError> {

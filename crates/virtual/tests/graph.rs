@@ -1719,7 +1719,7 @@ fn stop_after_the_first_page_keeps_the_transaction() {
         .map_err(|(_, e)| e)
         .unwrap();
     assert_eq!(s.next().unwrap().unwrap().rows.len(), 100);
-    let mut txn = s.stop();
+    let mut txn = s.stop().unwrap();
     assert_eq!(go(&mut txn, explain, &[]).unwrap().rows, before);
     assert_eq!(
         go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
@@ -1734,7 +1734,7 @@ fn stop_after_the_first_page_keeps_the_transaction() {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     let start = std::time::Instant::now();
-    let mut txn = s.stop();
+    let mut txn = s.stop().unwrap();
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
     assert_eq!(go(&mut txn, explain, &[]).unwrap().rows, before);
     assert_eq!(
@@ -1749,7 +1749,9 @@ fn stop_after_the_first_page_keeps_the_transaction() {
 fn a_result_larger_than_the_budget_streams_in_pages() {
     let d = tempfile::tempdir().unwrap();
     let g = big_graph(d.path());
-    let q = "MATCH (c:Customer) RETURN c";
+    // Properties, not whole nodes: distinct nodes are charged for their identity on top
+    // (`distinct_entities_count_toward_the_query_limit`).
+    let q = "MATCH (c:Customer) RETURN c.name, c.segment";
     let limited = || {
         ExternalQueryBudget::begin(
             &ExecutionLimits {
@@ -1810,7 +1812,7 @@ fn a_start_refused_at_its_deadline_leaves_the_transaction_usable() {
         .map_err(|(_, e)| e)
         .unwrap();
     handle.interrupt();
-    let mut txn = s.stop();
+    let mut txn = s.stop().unwrap();
     assert_eq!(
         go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
             .unwrap()
@@ -1819,12 +1821,98 @@ fn a_start_refused_at_its_deadline_leaves_the_transaction_usable() {
     );
 }
 
+/// Reads a stream to its end and returns how many rows it had.
+fn drain(s: &mut brainwire_virtual::graph::Streaming) -> Result<usize, VirtualError> {
+    let mut n = 0;
+    while let Some(page) = s.next()? {
+        n += page.rows.len();
+    }
+    Ok(n)
+}
+
+#[test]
+fn distinct_entities_count_toward_the_query_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    // 4000 distinct nodes need about 270 KB of identity entries; two pages fit in 200 KB.
+    let limited = || {
+        let limits = ExecutionLimits {
+            memory_bytes: 200 << 10,
+            ..ExecutionLimits::default()
+        };
+        ExternalQueryBudget::begin(&limits, &pool(), Arc::new(AtomicBool::new(false))).unwrap()
+    };
+    let txn = g.begin(None).unwrap();
+    let mut s = txn
+        .start(
+            "MATCH (c:Customer) RETURN c.name",
+            &BTreeMap::new(),
+            limited(),
+            100,
+        )
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert_eq!(drain(&mut s).unwrap(), 4000);
+    let txn = s.stop().unwrap();
+    let mut s = txn
+        .start(
+            "MATCH (c:Customer) RETURN c",
+            &BTreeMap::new(),
+            limited(),
+            100,
+        )
+        .map_err(|(_, e)| e)
+        .unwrap();
+    let e = drain(&mut s).unwrap_err();
+    assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
+    let mut txn = s.stop().unwrap();
+    // The materialised run charges them too.
+    let mut budget = limited();
+    let e = txn
+        .run("MATCH (c:Customer) RETURN c", &BTreeMap::new(), &mut budget)
+        .unwrap_err();
+    assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
+}
+
+#[test]
+fn waited_counts_only_time_blocked_on_the_consumer() {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    let txn = g.begin(None).unwrap();
+    let mut s = txn
+        .start(
+            "MATCH (c:Customer) RETURN c.name",
+            &BTreeMap::new(),
+            budget(),
+            100,
+        )
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert!(s.next().unwrap().is_some());
+    // The producer has the next page ready and waits for this consumer.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        s.waited() >= std::time::Duration::from_millis(250),
+        "{:?}",
+        s.waited()
+    );
+    let txn = s.stop().unwrap();
+    // A producer that computes has not waited at all.
+    let s = txn
+        .start(SLOW, &BTreeMap::new(), budget(), 100)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(s.waited(), std::time::Duration::ZERO);
+    drop(s.stop().unwrap());
+}
+
 #[test]
 fn an_interrupt_from_outside_leaves_the_transaction_usable() {
     let d = tempfile::tempdir().unwrap();
     let g = big_graph(d.path());
     let txn = g.begin(None).unwrap();
-    // The caller's watch interrupts (a deadline, DISCARD or a new command), as `run_watched` does.
+    // The caller's watch interrupts (a deadline, DISCARD or a new command), as the server does.
     let handle = txn.interrupt_handle();
     let mut s = txn
         .start(SLOW, &BTreeMap::new(), budget(), 100)
@@ -1840,7 +1928,7 @@ fn an_interrupt_from_outside_leaves_the_transaction_usable() {
     };
     assert!(matches!(e, VirtualError::Cancelled), "{e:?}");
     watch.join().unwrap();
-    let mut txn = s.stop();
+    let mut txn = s.stop().unwrap();
     assert_eq!(
         go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
             .unwrap()

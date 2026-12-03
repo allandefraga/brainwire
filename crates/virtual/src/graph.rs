@@ -16,7 +16,7 @@ use brainwire_cypher::{
     ExecError, ExternalQueryBudget, NodeOut, Out, QueryAccess, QueryOutput, RelationshipOut,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -208,13 +208,19 @@ fn node_acl(a: &[Value]) -> (Option<NodeAcl>, bool) {
     )
 }
 
-/// Per-RUN identity: the same node (or relationship) returned twice is one id.
+/// Per-RUN identity: the same node (or relationship) returned twice is one id. It keeps one entry
+/// per distinct entity of the result, so its growth is charged to the query budget.
 #[derive(Default)]
 struct Interner {
     nodes: HashMap<(usize, String), NodeId>,
     next_node: u64,
     rels: HashMap<(String, String), i64>,
+    /// Bytes added since the last [`Interner::charge`].
+    grown: usize,
 }
+
+/// What one interned entity costs besides its key text: the key, the id and the table slot.
+const INTERNED_ENTRY_BYTES: usize = 64;
 
 impl Interner {
     fn node(&mut self, label: usize, entity: &str) -> Result<NodeId, VirtualError> {
@@ -225,15 +231,28 @@ impl Interner {
             .map_err(|e| VirtualError::Source(format!("virtual node id: {e:?}")))?;
         self.next_node += 1;
         self.nodes.insert((label, entity.to_string()), id);
+        self.grown += INTERNED_ENTRY_BYTES + entity.len();
         Ok(id)
     }
 
     fn rel(&mut self, rel_type: &str, entity: &str) -> i64 {
         let next = self.rels.len() as i64;
-        *self
-            .rels
-            .entry((rel_type.to_string(), entity.to_string()))
-            .or_insert(next)
+        let key = (rel_type.to_string(), entity.to_string());
+        if let Some(id) = self.rels.get(&key) {
+            return *id;
+        }
+        self.grown += INTERNED_ENTRY_BYTES + rel_type.len() + entity.len();
+        self.rels.insert(key, next);
+        next
+    }
+
+    /// Charges the entries added since the last call: they live until the result ends.
+    fn charge(&mut self, budget: &ExternalQueryBudget) -> Result<(), VirtualError> {
+        let grown = std::mem::take(&mut self.grown);
+        if grown > 0 {
+            budget.charge(grown).map_err(exec)?;
+        }
+        Ok(())
     }
 }
 
@@ -279,6 +298,7 @@ impl VirtualTxn {
                 row,
                 &mut ids,
             )?);
+            ids.charge(budget)?;
         }
         Ok(QueryOutput {
             fields: fields(&t),
@@ -322,6 +342,7 @@ impl VirtualTxn {
                     pages: Some(pages),
                     producer: Some(Producer::Done(Box::new(self))),
                     ended: false,
+                    waited: Arc::new(Waited::new()),
                 });
             }
         };
@@ -332,8 +353,10 @@ impl VirtualTxn {
         let stop = Arc::new(AtomicBool::new(false));
         let interrupt = self.interrupt_handle();
         let stopped = Arc::clone(&stop);
+        let waited = Arc::new(Waited::new());
+        let blocked = Arc::clone(&waited);
         let thread = std::thread::spawn(move || {
-            self.produce(&t, &mut budget, page_rows.max(1), &tx, &stopped);
+            self.produce(&t, &mut budget, page_rows.max(1), &tx, &stopped, &blocked);
             self
         });
         Ok(Streaming {
@@ -345,6 +368,7 @@ impl VirtualTxn {
                 interrupt,
             }),
             ended: false,
+            waited,
         })
     }
 
@@ -356,15 +380,16 @@ impl VirtualTxn {
         page_rows: usize,
         tx: &mpsc::SyncSender<Result<Page, VirtualError>>,
         stop: &AtomicBool,
+        waited: &Waited,
     ) {
         let budget = &*budget;
         let send = |rows: Vec<Vec<Out>>, bytes: usize| -> Result<(), VirtualError> {
             let page = lease(budget, rows, bytes)?;
-            let waited = Instant::now();
+            let started = waited.block();
             // The consumer left: stop reading the source.
             let sent = tx.send(Ok(page)).map_err(|_| VirtualError::Cancelled);
             // Waiting for the client's next PULL is not execution time, as on a stored graph.
-            budget.extend_deadline(waited.elapsed());
+            budget.extend_deadline(waited.unblock(started));
             sent
         };
         let (graph, visibility) = (&self.graph, self.visibility.as_ref());
@@ -380,6 +405,7 @@ impl VirtualTxn {
                 budget.check().map_err(exec)?;
                 bytes += row_bytes(&row);
                 rows.push(convert_row(graph, visibility, &t.columns, row, &mut ids)?);
+                ids.charge(budget)?;
                 if rows.len() == page_rows {
                     send(std::mem::take(&mut rows), std::mem::take(&mut bytes))?;
                 }
@@ -752,11 +778,66 @@ pub struct Streaming {
     producer: Option<Producer>,
     /// `next` returned `None` or an error.
     ended: bool,
+    waited: Arc<Waited>,
+}
+
+/// The time the producer spent blocked handing a page to the consumer, published so the
+/// consumer can tell its own idle time from the producer's execution time.
+struct Waited {
+    base: Instant,
+    /// Completed waits, in nanoseconds.
+    total: AtomicU64,
+    /// When the current wait started (nanoseconds after `base`, plus one), 0 when not waiting.
+    since: AtomicU64,
+}
+
+impl Waited {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            total: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+        }
+    }
+
+    fn nanos(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.base).as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn block(&self) -> Instant {
+        let now = Instant::now();
+        self.since.store(self.nanos(now) + 1, Ordering::Release);
+        now
+    }
+
+    fn unblock(&self, started: Instant) -> Duration {
+        let waited = started.elapsed();
+        let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+        self.total.fetch_add(nanos, Ordering::AcqRel);
+        self.since.store(0, Ordering::Release);
+        waited
+    }
+
+    /// Completed waits plus the one in progress.
+    fn get(&self) -> Duration {
+        let since = self.since.load(Ordering::Acquire);
+        let current = match since {
+            0 => 0,
+            since => self.nanos(Instant::now()).saturating_sub(since - 1),
+        };
+        Duration::from_nanos(self.total.load(Ordering::Acquire).saturating_add(current))
+    }
 }
 
 impl Streaming {
     pub fn fields(&self) -> &[String] {
         &self.fields
+    }
+
+    /// How long the producer has been blocked handing pages over: time spent waiting for the
+    /// consumer, not executing. The query deadline is moved by exactly this.
+    pub fn waited(&self) -> Duration {
+        self.waited.get()
     }
 
     /// Blocks for the next page; `None` at the end. An error is the last item.
@@ -772,10 +853,9 @@ impl Streaming {
     }
 
     /// Stops the producer (interrupting the source if it is still reading) and returns the
-    /// transaction, still on the same snapshot.
-    pub fn stop(mut self) -> VirtualTxn {
-        self.end(true)
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    /// transaction, still on the same snapshot; `None` if the producer panicked.
+    pub fn stop(mut self) -> Option<VirtualTxn> {
+        self.end(true).ok()
     }
 
     /// Returns the transaction once `next` has returned `None` or an error (call `stop` to end

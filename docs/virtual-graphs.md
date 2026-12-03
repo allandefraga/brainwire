@@ -328,12 +328,12 @@ source memory). "Restricted" is a reader whose rows all go through the ACL rule.
 | `MATCH ()-[r]->() RETURN type(r), count(r)` | 432 ms | 1.1 s |
 | 100,000 whole nodes (`RETURN n LIMIT 100000`) | 2.6 s | 2.8 s |
 | Stream 1,000,000 rows of two columns | 14.6 s | |
-| 1,000,000 whole nodes (`MATCH (n:Usuario) RETURN n`), read to the end | 19.3 s | |
+| 1,000,000 whole nodes (`MATCH (n:<Label>) RETURN n`), read to the end | 19.3 s | |
 | 1,000,000 ids (`RETURN n.entity_id`), read to the end | 6.2 s | |
 
 A query that returns whole nodes with a `LIMIT` joins only keys and fetches
 properties for the rows it returns. Results stream to the client in pages of
-1,000 rows, so about one page is in memory at a time, and the time spent
+1,000 rows, so up to two pages are in memory at a time, and the time spent
 waiting for the client does not count toward the query timeout. Reading the
 1,000,000 whole nodes above kept the server at a peak of about 218 MB resident
 (sampled every second, including the id query). An application adapter suite of
@@ -457,9 +457,14 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   clause and 150 table references per query, but a large result can still reach
   the DuckDB memory limit and fail with the memory error.
 - Each `RUN` streams from DuckDB in pages of 1,000 rows, so a result of any
-  size is read with about one page in memory; the time waiting for the client
-  is not counted toward the query timeout. DuckDB's own memory is per graph and
-  never spills to disk (see section 1).
+  size is read with up to two pages in memory; the time waiting for the client
+  is not counted toward the query timeout, but time the server spends computing
+  the next page while the client is idle is. DuckDB's own memory is per graph
+  and never spills to disk (see section 1).
+- Each distinct node or relationship a result returns keeps an identity entry
+  (about 64 bytes plus its key) until the result ends, and these count toward
+  the per-query memory limit: a result returning more distinct entities than the
+  limit allows fails with the memory error instead of growing the server.
 - Graphs are loaded at server start; the source must be a DuckDB file, a
   directory of DuckDB files or a DuckLake catalog. Delta, Redshift and Iceberg
   are not implemented.
