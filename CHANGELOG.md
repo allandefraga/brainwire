@@ -2,11 +2,19 @@
 
 ## Unreleased
 
+## 0.27.0-beta.1 — experimental candidate
+
 - Add `brainwire vgraph materialize <name> --into <graph>` (builds with
   `virtual-duckdb`, offline): copies a virtual graph into a stored graph, then
   on each run writes only the keys whose content hash changed, with the same
   node and relationship identity as the virtual graph. See
   [Materialize into a stored graph](docs/virtual-graphs.md#11-materialize-into-a-stored-graph).
+  The state is one Parquet file per table and the diff runs inside DuckDB. On
+  8 per-element tables of 1,000,000 rows: first load 102 s, a run without
+  changes 4.2 s, an incremental cycle 6.1 s (one local run each). A recreated
+  or restored target is reloaded, a first run into a graph it did not write
+  needs `--full`, and edges whose node left the source are counted as
+  dangling instead of failing the run.
 
 ## 0.26.0-beta.4 — experimental candidate
 
