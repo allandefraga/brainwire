@@ -19,6 +19,8 @@ import json
 from pathlib import Path
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -156,15 +158,15 @@ def run(image):
     suffix = uuid.uuid4().hex[:12]
     container = volume = f"brainwire-vgraph-{suffix}"
     root = tempfile.mkdtemp(prefix="brainwire-vgraph-")
-    write_data(root)
     mounts = ("--mount", f"type=bind,src={root},dst={MOUNT},readonly",
               "--mount", f"type=volume,src={volume},dst=/data")
 
     def cli(*args):
         return docker("run", "--rm", *mounts, *ENV, image, *args).stdout
 
-    docker("volume", "create", volume)
     try:
+        write_data(root)
+        docker("volume", "create", volume)
         cli("db", "create", "main")
         for name in ("file", "dir"):
             cli("vgraph", "create", f"v_{name}", "--mapping", f"{MOUNT}/{name}.json")
@@ -185,7 +187,8 @@ def run(image):
                               "--timeout-ms", "500", check=False).returncode == 0:
                         break
             except OSError:
-                time.sleep(0.1)
+                pass
+            time.sleep(0.1)
         else:
             raise RuntimeError("Bolt listener did not become ready")
         with GraphDatabase.driver(f"bolt://{host}:{port}", auth=None) as driver:
@@ -206,7 +209,9 @@ def run(image):
                     else:
                         raise AssertionError("a write on a virtual graph succeeded")
         print("virtual graphs, materialize and read-only refusal: ok")
-    except Exception:
+    except Exception as error:
+        if isinstance(error, subprocess.CalledProcessError):
+            print(error.stderr)
         print(docker("logs", container, check=False).stdout)
         raise
     finally:
@@ -215,6 +220,8 @@ def run(image):
             if docker("volume", "rm", volume, check=False).returncode == 0:
                 break
             time.sleep(0.1)
+        else:
+            print(f"warning: could not remove temporary volume {volume}", file=sys.stderr)
         shutil.rmtree(root, ignore_errors=True)
 
 

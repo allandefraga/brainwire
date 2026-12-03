@@ -28,6 +28,7 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
        startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-24.04
     permissions:
@@ -39,7 +40,6 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       EVENT_NAME: ${{ github.event_name }}
       RUN_TAG: ${{ github.event.workflow_run.head_branch }}
-      RUN_SHA: ${{ github.event.workflow_run.head_sha }}
       INPUT_TAG: ${{ inputs.tag }}
     steps:
       - name: Validate the tag and require its release
@@ -58,13 +58,20 @@ jobs:
         with:
           ref: refs/tags/${{ steps.tag.outputs.tag }}
 
-      - name: Pin the tagged commit and require the build argument
+      - name: Require the tag to still point at the released commit
         id: sha
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           sha="$(git rev-parse HEAD)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$EVENT_NAME" == workflow_run && "$sha" != "$RUN_SHA" ]]; then
-            echo "tag does not point at the commit that was released" >&2
+          # Release always attaches release-metadata.txt; its source= is the released commit.
+          mkdir release-check
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern release-metadata.txt --dir release-check
+          released="$(sed -n 's/^source=//p' release-check/release-metadata.txt)"
+          if [[ "$released" != "$sha" ]]; then
+            echo "tag $TAG points at $sha but the release was built from ${released:-unknown}" >&2
             exit 1
           fi
           grep -q '^ARG FEATURES' Dockerfile
@@ -189,10 +196,9 @@ jobs:
     needs: [resolve, image]
     runs-on: ubuntu-24.04
     permissions:
-      contents: write # edits the release notes only
+      contents: read
       packages: write
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
       VIRTUAL_IMAGE: ghcr.io/${{ github.repository_owner }}/brainwire:${{ needs.resolve.outputs.tag }}-virtual
@@ -265,7 +271,18 @@ jobs:
               raise SystemExit("anonymous virtual manifest differs from the tested image")
           PY
 
-      - name: Mention the virtual image in the release notes
+  notes:
+    name: Mention the virtual image in the release notes
+    needs: [resolve, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # edits the release notes only
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      VIRTUAL_IMAGE: ghcr.io/${{ github.repository_owner }}/brainwire:${{ needs.resolve.outputs.tag }}-virtual
+    steps:
+      - name: Append a line about the image, once
         run: |
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
           if ! grep -qF "$VIRTUAL_IMAGE" notes.md; then

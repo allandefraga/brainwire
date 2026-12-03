@@ -196,13 +196,14 @@ docker run --detach --name brainwire-local --init --restart unless-stopped \
 To create a real graph, mount your ontology JSON read-only and pass its container
 path to `db create`. That command refuses to replace an existing graph. The
 container runs as UID/GID 10001; bind-mounted data must be writable by that user.
-All named graphs live below `/data`.
-For [virtual graphs](virtual-graphs.md) and `vgraph materialize`, use the
-`<tag>-virtual` image of the same release instead (for example
-`ghcr.io/<owner>/brainwire:v0.27.0-beta.1-virtual`); the plain tag has neither
-and is unchanged. The `-virtual` image bundles DuckDB but no DuckDB extensions,
-so DuckLake sources need an extension directory. The image includes the CLI and license at
+All named graphs live below `/data`. The image includes the CLI and license at
 `/usr/share/licenses/brainwire/LICENSE`.
+
+For [virtual graphs](virtual-graphs.md) and `vgraph materialize`, use the
+`<tag>-virtual` image of the same release instead
+(`ghcr.io/<owner>/brainwire:<tag>-virtual`); the plain tag has neither and is
+unchanged. The `-virtual` image bundles DuckDB but no DuckDB extensions, so
+DuckLake sources need an extension directory.
 
 One volume can hold multiple independent named graphs. Stop the server before
 creating another graph, then use the same volume and a different name:
