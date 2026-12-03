@@ -13,7 +13,7 @@ use brainwire_cypher::{
     ExecError, ExternalQueryBudget, NodeOut, Out, QueryOutput, RelationshipOut,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// Virtual node ids use the highest partition whose ids still fit Bolt's signed 64-bit integer
 /// (partition 1023 would set bit 63); stored graphs use partition 0.
@@ -26,8 +26,6 @@ struct Inner {
     column_types: ColumnTypes,
     temporal: BTreeMap<String, BTreeSet<String>>,
     property_types: discovery::PropertyTypes,
-    /// The empty store catalog inspections run on, opened by the first one.
-    host: OnceLock<Result<discovery::Host, String>>,
 }
 
 #[derive(Clone)]
@@ -88,7 +86,6 @@ impl VirtualGraph {
                 column_types,
                 temporal,
                 property_types,
-                host: OnceLock::new(),
             }),
         })
     }
@@ -248,10 +245,7 @@ impl VirtualTxn {
         }
         let g = self.graph.clone();
         if !explain && discovery::is_discovery(&parsed) {
-            let host = g
-                .host
-                .get_or_init(discovery::Host::open)
-                .as_ref()
+            let host = discovery::host()
                 .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
             let catalog = discovery::catalog(&g.mapping, &g.property_types);
             return brainwire_cypher::run_catalog_query(

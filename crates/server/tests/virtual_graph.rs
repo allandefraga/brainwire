@@ -736,3 +736,26 @@ fn a_read_only_delegate_may_inspect_under_any_visibility() {
     let mut denied = Bolt::connect(&address, Some("delegate"));
     assert!(denied.read("shop", q).is_err());
 }
+
+#[test]
+fn the_catalog_host_is_private_under_the_definitions_dir_and_wiped_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    create_graph(dir.path(), "shop2", false);
+    let host = dir.path().join("data/.vgraphs/.catalog-host");
+    let q = "CALL db.labels() YIELD label RETURN label";
+    {
+        let (_server, address) = serve(dir.path(), &[]);
+        let mut bolt = Bolt::connect(&address, None);
+        // Two virtual graphs, one host.
+        assert_eq!(names(bolt.read("shop", q).unwrap()), ["Customer"]);
+        assert_eq!(names(bolt.read("shop2", q).unwrap()), ["Customer"]);
+        assert!(host.is_dir());
+        std::fs::write(host.join("stale"), b"x").unwrap();
+    } // killed, not shut down: nothing cleaned up
+    let (_server, address) = serve(dir.path(), &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    // The definitions scan skips the host directory, and the first inspection wipes the leftovers.
+    assert_eq!(names(bolt.read("shop", q).unwrap()), ["Customer"]);
+    assert!(!host.join("stale").exists());
+}

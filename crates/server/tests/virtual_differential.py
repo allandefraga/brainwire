@@ -463,6 +463,7 @@ OUT_OF_SCOPE = [
     "CALL graph.degree()",
     "CALL db.createLabel('X')",
     "CALL db.labels() YIELD label MATCH (c:Customer) RETURN label",  # discovery cannot share a query with a MATCH
+    "CALL db.labels() YIELD label RETURN label, exists((:Customer)-[:BOUGHT]->(:Product)) AS e",  # a pattern reads graph data
 ]
 
 
@@ -647,6 +648,7 @@ OUT_OF_SCOPE2 = [
     "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n)",  # only an integer literal index folds
     "MATCH (n:Person) RETURN [x IN labels(n) | toUpper(x)] AS l LIMIT 1",
     "MATCH (n:Person) SET n.x = 1",
+    "CALL db.labels() YIELD label WHERE exists((:Person)-[:MEMBER_OF]->(:Team)) RETURN label",  # a pattern reads graph data
 ]
 
 # Catalog inspection, answered from the mapping: (query, params, expected error code or None). Both

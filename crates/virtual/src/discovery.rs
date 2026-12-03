@@ -3,13 +3,17 @@
 //! The mapping (and the source's column types) is described as the catalog a stored graph with the
 //! same ontology would hold, and the stored executor runs the query against it, so the YIELD/WHERE/
 //! RETURN forms, row shapes, value types and errors are the stored graph's own. The executor needs a
-//! store only to exist: it is an empty one, never read or written.
+//! store to run on: one process-wide store with an empty ontology. Opening it writes that ontology and
+//! each query reads the store's catalog and index marker (the catalog is then replaced by the
+//! graph's); no graph data is ever read from or written to it.
 use crate::mapping::VirtualMapping;
 use brainwire_core::ids::{EdgeTypeId, TypeId};
 use brainwire_core::schema::{Catalog, Column, EdgeType, GraphMapping, NodeType, ScalarType};
-use brainwire_cypher::ast::{Clause, Query};
+use brainwire_cypher::ast::{Clause, Expr, MapItem, Query};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Property types by table and source column.
 pub type PropertyTypes = BTreeMap<String, BTreeMap<String, ScalarType>>;
@@ -25,19 +29,79 @@ const PROCEDURES: [&str; 7] = [
     "db.showIndexes",
 ];
 
-/// A query made only of supported procedure calls, `WITH` and `RETURN`. Anything else with a `CALL`
-/// is not supported on a virtual graph.
+/// A query made only of supported procedure calls, `WITH` and `RETURN`, none of whose expressions
+/// reads graph data (a pattern such as `exists((a)-[]->(b))` would run on the empty store and answer
+/// falsely). Anything else with a `CALL` is not supported on a virtual graph.
 pub fn is_discovery(query: &Query) -> bool {
+    let proj = |p: &brainwire_cypher::ast::Projection| {
+        !p.items.iter().any(|i| reads_graph(&i.expr))
+            && !p.order.iter().any(|i| reads_graph(&i.expr))
+            && ![&p.skip, &p.limit, &p.where_]
+                .into_iter()
+                .flatten()
+                .any(reads_graph)
+    };
     query.unions.is_empty()
         && query
             .clauses
             .iter()
             .any(|c| matches!(c, Clause::Call { .. }))
         && query.clauses.iter().all(|c| match c {
-            Clause::Call { name, .. } => PROCEDURES.contains(&name.as_str()),
-            Clause::Return(_) | Clause::With(_) => true,
+            Clause::Call {
+                name, args, where_, ..
+            } => {
+                PROCEDURES.contains(&name.as_str())
+                    && !args.iter().any(reads_graph)
+                    && !where_.as_ref().is_some_and(reads_graph)
+            }
+            Clause::Return(p) | Clause::With(p) => proj(p),
             _ => false,
         })
+}
+
+/// Whether an expression contains a graph pattern.
+fn reads_graph(e: &Expr) -> bool {
+    let any = |l: &[Expr]| l.iter().any(reads_graph);
+    let opt = |o: &Option<Box<Expr>>| o.as_deref().is_some_and(reads_graph);
+    match e {
+        Expr::Exists(_) => true,
+        Expr::Literal(_) | Expr::Param(_) | Expr::Var(_) | Expr::CountStar => false,
+        Expr::Prop(a, _) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::Not(a) => reads_graph(a),
+        Expr::HasLabels(a, _) => reads_graph(a),
+        Expr::Call { args, .. } | Expr::List(args) => any(args),
+        Expr::Map(items) => items.iter().any(|(_, v)| reads_graph(v)),
+        Expr::Cmp(a, _, b)
+        | Expr::Arith(a, _, b)
+        | Expr::Text(a, _, b)
+        | Expr::In(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Xor(a, b)
+        | Expr::Index(a, b) => reads_graph(a) || reads_graph(b),
+        Expr::Slice(a, b, c) => reads_graph(a) || opt(b) || opt(c),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => {
+            opt(operand)
+                || whens.iter().any(|(w, t)| reads_graph(w) || reads_graph(t))
+                || opt(otherwise)
+        }
+        Expr::ListComp {
+            list, filter, map, ..
+        } => reads_graph(list) || opt(filter) || opt(map),
+        Expr::Quantifier {
+            list, predicate, ..
+        } => reads_graph(list) || reads_graph(predicate),
+        Expr::Reduce {
+            init, list, expr, ..
+        } => reads_graph(init) || reads_graph(list) || reads_graph(expr),
+        Expr::MapProjection { items, .. } => items.iter().any(|i| match i {
+            MapItem::Entry(_, v) => reads_graph(v),
+            MapItem::Prop(_) | MapItem::AllProps => false,
+        }),
+    }
 }
 
 /// Declared properties and key columns (ordinary properties) as `(name, source column)`, sorted by
@@ -120,23 +184,71 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
     }
 }
 
-/// The empty store the stored executor runs on. Removed with the graph.
+/// The empty store the stored executor runs on: one per process, shared by every virtual graph.
 pub struct Host {
     // Drop order: the database before the directory it lives in.
     db: Database,
     _resources: Resources,
-    _dir: tempfile::TempDir,
+    _scratch: Option<tempfile::TempDir>,
+}
+
+/// Where the host lives (set once by the server) and the opened host. An open that fails is not
+/// remembered: the next call retries.
+static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static HOST: Mutex<Option<Arc<Host>>> = Mutex::new(None);
+
+/// Places the process-wide host in `dir` (private, mode 0700, wiped and recreated when the host is
+/// first opened). Without it, the host lives in a temporary directory removed with the process's
+/// normal exit.
+pub fn configure(dir: PathBuf) {
+    let mut host = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    *host = None; // closes the database before a later wipe
+    *DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+}
+
+/// The shared host, opened by the first call that finds none.
+pub fn host() -> Result<Arc<Host>, String> {
+    let mut slot = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(host) = &*slot {
+        return Ok(host.clone());
+    }
+    let dir = DIR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let host = Arc::new(Host::open(dir.as_deref())?);
+    *slot = Some(host.clone());
+    Ok(host)
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 impl Host {
-    pub fn open() -> Result<Self, String> {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    fn open(dir: Option<&Path>) -> Result<Self, String> {
+        let (scratch, path) = match dir {
+            Some(dir) => {
+                private_dir(dir).map_err(|e| format!("catalog host {}: {e}", dir.display()))?;
+                (None, dir.to_path_buf())
+            }
+            None => {
+                let t = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let p = t.path().to_path_buf();
+                (Some(t), p)
+            }
+        };
         let resources = Resources::new(StoreConfig {
             cache_bytes: 1 << 20,
             memtable_bytes: 1 << 20,
             ..StoreConfig::for_tests()
         });
-        let db = Database::open(dir.path(), &resources).map_err(|e| e.to_string())?;
+        let db = Database::open(&path, &resources).map_err(|e| e.to_string())?;
         // As every stored graph, the host declares no (hence only ready) indexes.
         let empty: GraphMapping = serde_json::from_str(r#"{"version":"1","nodes":[],"edges":[]}"#)
             .map_err(|e| e.to_string())?;
@@ -144,7 +256,7 @@ impl Host {
         Ok(Self {
             db,
             _resources: resources,
-            _dir: dir,
+            _scratch: scratch,
         })
     }
 

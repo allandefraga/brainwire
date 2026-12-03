@@ -257,6 +257,11 @@ impl Databases {
     #[cfg(feature = "virtual-duckdb")]
     fn load_virtuals(&mut self, config: &Config) -> Result<(), String> {
         let options = duck_options(config);
+        // The catalog-inspection store: private, in the dot-prefixed definitions directory that no
+        // graph scan reads (it is wiped and recreated when the first inspection opens it).
+        brainwire_virtual::discovery::configure(
+            brainwire_virtual::catalog::definitions_dir(&self.data_dir).join(".catalog-host"),
+        );
         let definitions = brainwire_virtual::catalog::load_all(&self.data_dir)
             .map_err(|error| format!("cannot load virtual graph definitions: {error}"))?;
         for (name, mapping) in definitions {

@@ -965,3 +965,24 @@ fn discovery_is_the_same_for_every_reader_and_other_calls_stay_refused() {
     .unwrap();
     assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError");
 }
+
+#[test]
+fn inspection_that_reads_graph_data_stays_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    for q in [
+        "CALL db.labels() YIELD label RETURN label, exists((:Customer)-[:BOUGHT]->(:Product)) AS e",
+        "CALL db.labels() YIELD label WITH label, (:Customer)-[:BOUGHT]->(:Product) AS e RETURN label",
+        "CALL db.labels() YIELD label WHERE exists((:Customer)-[:BOUGHT]->()) RETURN label",
+        "CALL db.labels() YIELD label RETURN label ORDER BY CASE WHEN exists((:Customer)--()) THEN 1 ELSE 0 END",
+        "CALL db.labels() YIELD label RETURN [x IN [1] WHERE exists((:Customer)--())] AS l",
+    ] {
+        let e = go(&mut g.begin(None).unwrap(), q, &[]).err();
+        assert!(matches!(e, Some(VirtualError::Unsupported { .. })), "{q}: {e:?}");
+    }
+    // Plain expressions are still inspection.
+    assert_eq!(
+        rows(&g, "CALL db.labels() YIELD label WHERE size(label) > 4 RETURN label ORDER BY label LIMIT 1"),
+        vec![vec![st("Customer")]]
+    );
+}
