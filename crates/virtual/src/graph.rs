@@ -124,7 +124,7 @@ impl VirtualTxn {
 }
 
 /// The scalar type a stored graph would declare for a column; lists and other types are untyped.
-fn property_type(t: &ColumnType) -> Option<ScalarType> {
+pub(crate) fn property_type(t: &ColumnType) -> Option<ScalarType> {
     Some(match t {
         ColumnType::Boolean => ScalarType::Boolean,
         ColumnType::Integer => ScalarType::Integer,

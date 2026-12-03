@@ -108,7 +108,10 @@ fn reads_graph(e: &Expr) -> bool {
 
 /// Declared properties and key columns (ordinary properties) as `(name, source column)`, sorted by
 /// name; `entity_id` is the graph's own identity and is not listed.
-fn properties(props: &BTreeMap<String, String>, key: &[String]) -> Vec<(String, String)> {
+pub(crate) fn properties(
+    props: &BTreeMap<String, String>,
+    key: &[String],
+) -> Vec<(String, String)> {
     let mut all: BTreeMap<&str, &str> = props
         .iter()
         .map(|(n, c)| (n.as_str(), c.as_str()))

@@ -9,6 +9,8 @@ pub mod duck;
 pub mod error;
 mod expand;
 #[cfg(feature = "duckdb")]
+pub mod export;
+#[cfg(feature = "duckdb")]
 pub mod graph;
 pub mod mapping;
 pub(crate) mod sql;

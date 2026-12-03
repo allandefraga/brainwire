@@ -218,7 +218,7 @@ fn int_literal(e: &Expr) -> Option<i64> {
     }
 }
 
-fn bx(e: SqlExpr) -> Box<SqlExpr> {
+pub(crate) fn bx(e: SqlExpr) -> Box<SqlExpr> {
     Box::new(e)
 }
 
@@ -226,7 +226,7 @@ fn bin(op: BinOp, l: SqlExpr, r: SqlExpr) -> SqlExpr {
     SqlExpr::Bin(op, bx(l), bx(r))
 }
 
-fn call(name: &str, args: Vec<SqlExpr>) -> SqlExpr {
+pub(crate) fn call(name: &str, args: Vec<SqlExpr>) -> SqlExpr {
     SqlExpr::Func {
         name: name.into(),
         distinct: false,
@@ -242,7 +242,7 @@ fn fold(op: BinOp, empty: bool, parts: Vec<SqlExpr>) -> SqlExpr {
         .unwrap_or(SqlExpr::Bool(empty))
 }
 
-fn select_of(items: Vec<SelectItem>, from: Option<TableRef>) -> Select {
+pub(crate) fn select_of(items: Vec<SelectItem>, from: Option<TableRef>) -> Select {
     Select {
         distinct: false,
         items,
@@ -257,7 +257,7 @@ fn select_of(items: Vec<SelectItem>, from: Option<TableRef>) -> Select {
     }
 }
 
-fn col(alias: &str, c: &str) -> SqlExpr {
+pub(crate) fn col(alias: &str, c: &str) -> SqlExpr {
     SqlExpr::Column(Some(alias.into()), c.into())
 }
 
@@ -308,7 +308,7 @@ fn null_if_absent(first: SqlExpr, e: SqlExpr) -> SqlExpr {
 }
 
 /// The SQL text of `mapping::entity_id` over the key columns; NULL for an absent variable.
-fn entity_id_sql(cols: Vec<SqlExpr>) -> SqlExpr {
+pub(crate) fn entity_id_sql(cols: Vec<SqlExpr>) -> SqlExpr {
     match <[SqlExpr; 1]>::try_from(cols) {
         Ok([c]) => SqlExpr::Cast(bx(c), "VARCHAR".into()),
         // `json_array(NULL, NULL)` is the text `[null,null]`, not NULL.
