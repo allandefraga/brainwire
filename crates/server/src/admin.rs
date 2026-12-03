@@ -723,6 +723,36 @@ pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// `brainwire vgraph materialize`: copies a virtual graph into a stored graph, prints the report.
+#[cfg(feature = "virtual-duckdb")]
+pub fn vgraph_materialize(
+    name: &str,
+    into: &str,
+    full: bool,
+    batch_size: usize,
+    config: Option<&Path>,
+) -> Result<(), String> {
+    let config = load_config(config)?;
+    let options = crate::materialize::MaterializeOptions { full, batch_size };
+    let report = crate::materialize::materialize(&config, name, into, &options)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn vgraph_materialize(
+    _: &str,
+    _: &str,
+    _: bool,
+    _: usize,
+    _: Option<&Path>,
+) -> Result<(), String> {
+    no_virtual_support()
+}
+
 #[cfg(not(feature = "virtual-duckdb"))]
 pub fn vgraph_create(_: &str, _: &Path, _: Option<&Path>, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()

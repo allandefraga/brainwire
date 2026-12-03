@@ -1,9 +1,12 @@
 //! Offline copy of a virtual graph into a stored graph. The first run writes every row; later
 //! runs compare each key's content hash with the one kept from the last run and write only the
 //! keys that changed. The hashes live in a private DuckDB file next to the virtual definitions,
-//! rewritten only after every graph batch of the run committed. A run that finds no such file
-//! (first run, `--full`, or a previous run that stopped after writing) reconciles the whole
-//! graph: it rewrites every row and deletes what the source no longer has.
+//! rewritten only after every graph batch of the run committed. A marker file next to it is
+//! created before the first commit and removed after the new state is in place; a run that finds
+//! the marker (a previous run stopped after writing), runs with `--full`, or is the first load
+//! into an empty graph reconciles the whole graph: it rewrites every row and deletes what the
+//! source no longer has. A first run into a graph that already holds nodes of a mapped label
+//! refuses unless `--full`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -161,7 +164,41 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
         .create(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // An existing directory keeps its mode under `create`: tighten it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn marker_path(state_file: &Path) -> PathBuf {
+    let mut name = state_file.as_os_str().to_owned();
+    name.push(".inprogress");
+    PathBuf::from(name)
+}
+
+fn create_marker(path: &Path) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .map(drop)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+fn remove_marker(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("cannot remove {}: {e}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -171,20 +208,20 @@ thread_local! {
 }
 
 /// Store writes in batches of one transaction each. The state file stops describing the graph
-/// at the first commit, so it is removed just before it.
+/// at the first commit, so the in-progress marker is created just before it.
 struct Writer<'a> {
     db: &'a Database,
-    state_file: &'a Path,
-    state_removed: bool,
+    marker: &'a Path,
+    marker_created: bool,
 }
 
 impl Writer<'_> {
     fn commit(&mut self, write: impl FnOnce(&mut Txn) -> Result<(), String>) -> Result<(), String> {
         let mut txn = self.db.begin();
         write(&mut txn)?;
-        if !self.state_removed {
-            remove_db_file(self.state_file)?;
-            self.state_removed = true;
+        if !self.marker_created {
+            create_marker(self.marker)?;
+            self.marker_created = true;
         }
         txn.commit()
             .map_err(|e| format!("cannot commit a batch: {e}"))?;
@@ -332,6 +369,30 @@ fn check_catalog(catalog: &Catalog, mapping: &VirtualMapping, target: &str) -> R
     Ok(())
 }
 
+/// Whether the graph holds any node of a mapped label.
+fn holds_mapped_nodes(
+    db: &Database,
+    catalog: &Catalog,
+    mapping: &VirtualMapping,
+) -> Result<bool, String> {
+    let txn = db.begin();
+    for n in &mapping.nodes {
+        let ty = catalog.node_type(&n.label).expect("checked").id;
+        // Stop at the first node instead of walking the label.
+        let mut found = false;
+        let walked = store::visit_nodes_of_type::<store::GraphError>(&txn, ty, |_| {
+            found = true;
+            Err(store::GraphError::UnknownLabel(String::new()))
+        });
+        match walked {
+            Err(_) if found => return Ok(true),
+            Err(e) => return Err(graph_err(e)),
+            Ok(()) => {}
+        }
+    }
+    Ok(false)
+}
+
 pub fn materialize(
     config: &Config,
     virtual_name: &str,
@@ -368,18 +429,26 @@ pub fn materialize(
     check_catalog(&catalog, &mapping, target)?;
     let state_file = state_path(data_dir, virtual_name, target);
     create_private_dir(state_file.parent().expect("has a parent"))?;
-    let previous = if options.full {
+    let marker = marker_path(&state_file);
+    let previous = if options.full || marker.exists() {
         None
     } else {
-        read_state(&state_file)?
+        let state = read_state(&state_file)?;
+        if state.is_none() && holds_mapped_nodes(&db, &catalog, &mapping)? {
+            return Err(format!(
+                "graph {target:?} already holds data that materialize did not write; \
+                 rerun with --full to take it over"
+            ));
+        }
+        state
     };
     let reconcile = previous.is_none();
     let previous = previous.unwrap_or_default();
     let names = ontology_props(&ontology);
     let mut writer = Writer {
         db: &db,
-        state_file: &state_file,
-        state_removed: false,
+        marker: &marker,
+        marker_created: false,
     };
     let mut run = Run {
         stxn: &mut stxn,
@@ -395,6 +464,7 @@ pub fn materialize(
     run.edges(&mut writer, &node_keys, reconcile)?;
     run.delete_nodes(&mut writer, &node_keys, reconcile)?;
     write_state(&state_file, &run.next)?;
+    remove_marker(&marker)?;
     Ok(Report {
         tables: run.reports,
         seconds: started.elapsed().as_secs_f64(),
@@ -568,7 +638,12 @@ impl Run<'_> {
                             let ty = self.catalog.node_type(label).expect("checked").id;
                             store::find_typed_entity_id(txn, key, ty)
                                 .map_err(graph_err)?
-                                .ok_or_else(|| format!("node {label} {key:?} is missing"))
+                                .ok_or_else(|| {
+                                    format!(
+                                        "node {label} {key:?} is missing from the graph; \
+                                     rerun with --full"
+                                    )
+                                })
                         };
                         let (src, dst) = (find(sl, &row.source)?, find(tl, &row.target)?);
                         let mut props = with_nulls(names, row.props);
@@ -944,5 +1019,81 @@ mod tests {
         let g = graph(&fx, "mat");
         assert!(!g.nodes.contains_key(&("Customer".into(), "stray".into())));
         assert_eq!(g.nodes.len(), 5);
+    }
+
+    #[test]
+    fn a_first_run_refuses_a_graph_it_did_not_write() {
+        let fx = fixture();
+        run(&fx);
+        // A graph holding a mapped-label node but no state: not ours.
+        let other = run_into(&fx, "other", false, 2000);
+        assert!(other.is_ok());
+        let state = state_path(&fx.config.server.data_dir, "shop", "other");
+        std::fs::remove_file(&state).unwrap();
+        {
+            let db = Databases::open_existing(&fx.config, "other").unwrap();
+            let catalog = db.catalog().unwrap().unwrap();
+            let mut txn = db.begin();
+            store::merge_node(&mut txn, &catalog, "Customer", "stray", &Props::new()).unwrap();
+            txn.commit().unwrap();
+        }
+        let err = run_into(&fx, "other", false, 2000).unwrap_err();
+        assert!(err.contains("--full"), "{err}");
+        let r = run_into(&fx, "other", true, 2000).unwrap();
+        assert_eq!(counts(&r, "Customer"), (3, 1, 0, 0));
+        assert!(!graph(&fx, "other")
+            .nodes
+            .contains_key(&("Customer".into(), "stray".into())));
+    }
+
+    #[test]
+    fn the_marker_is_gone_after_a_complete_run() {
+        let fx = fixture();
+        run(&fx);
+        let state = state_path(&fx.config.server.data_dir, "shop", "mat");
+        assert!(state.exists());
+        assert!(!marker_path(&state).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_directory_and_file_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture();
+        let state = state_path(&fx.config.server.data_dir, "shop", "mat");
+        let dir = state.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(&fx);
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir), 0o700);
+        assert_eq!(mode(&state), 0o600);
+        // The marker is private as well while a run is stopped.
+        exec(&fx.source, "UPDATE customers SET name = name || '!'");
+        STOP_AFTER_FIRST_BATCH.with(|s| s.set(true));
+        run_into(&fx, "mat", false, 1).unwrap_err();
+        assert_eq!(mode(&marker_path(&state)), 0o600);
+    }
+
+    #[test]
+    fn an_edge_endpoint_missing_from_the_graph_suggests_full() {
+        let fx = fixture();
+        run(&fx);
+        {
+            let db = Databases::open_existing(&fx.config, "mat").unwrap();
+            let catalog = db.catalog().unwrap().unwrap();
+            let mut txn = db.begin();
+            let ty = catalog.node_type("Product").unwrap().id;
+            let id = store::find_typed_entity_id(&txn, "p1", ty)
+                .unwrap()
+                .unwrap();
+            store::detach_delete(&mut txn, id).unwrap();
+            txn.commit().unwrap();
+        }
+        exec(&fx.source, "UPDATE bought SET qty = 9 WHERE line = 1");
+        let err = run_into(&fx, "mat", false, 2000).unwrap_err();
+        assert!(err.contains("--full"), "{err}");
+        run_into(&fx, "mat", true, 2000).unwrap();
+        assert_eq!(graph(&fx, "mat").edges.len(), 3);
     }
 }

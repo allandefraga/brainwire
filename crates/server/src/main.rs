@@ -8,9 +8,7 @@ mod config;
 mod cypher;
 mod databases;
 mod engine;
-// The `vgraph materialize` command arrives with the CLI; until then only the tests call it.
 #[cfg(feature = "virtual-duckdb")]
-#[cfg_attr(not(test), allow(dead_code))]
 mod materialize;
 mod memory_pressure;
 mod probe;
@@ -247,6 +245,21 @@ enum VgraphCommands {
     /// Remove a virtual graph definition; the source data is untouched.
     Drop {
         name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Copy a virtual graph into a stored graph (offline); later runs write only what changed.
+    Materialize {
+        name: String,
+        /// The stored graph to write; created with the virtual graph's ontology if missing.
+        #[arg(long)]
+        into: String,
+        /// Rewrite every row and delete stored nodes of mapped labels the source no longer has.
+        #[arg(long)]
+        full: bool,
+        /// Rows per store transaction (1 to 100000).
+        #[arg(long, default_value_t = 2000)]
+        batch_size: usize,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -525,6 +538,13 @@ fn main() {
                 admin::vgraph_status(name.as_deref(), json, config.as_deref())
             }
             VgraphCommands::Drop { name, config } => admin::vgraph_drop(&name, config.as_deref()),
+            VgraphCommands::Materialize {
+                name,
+                into,
+                full,
+                batch_size,
+                config,
+            } => admin::vgraph_materialize(&name, &into, full, batch_size, config.as_deref()),
         },
         Commands::Db { command } => match command {
             DbCommands::List { config } => admin::list(config.as_deref()),

@@ -334,7 +334,70 @@ properties for the rows it returns. A query that returns a million whole nodes
 in one result is refused by the per-query memory budget (the result is held in
 memory until it is consumed); page it by key instead.
 
-## 11. Limits
+## 11. Materialize into a stored graph
+
+When a stored copy is wanted (topology index, writes, stored-graph features), the
+same mapping can fill one. The first run writes every row; each later run writes
+only the keys whose content changed.
+
+```mermaid
+graph TD
+  S[Source tables, one pinned snapshot] -->|key + content hash per row| K[Compare with the state file]
+  K -->|unchanged| U[Counted, not written]
+  K -->|new or changed| F[Fetch full rows for those keys]
+  F -->|batches of one transaction| G[Stored graph]
+  K -->|key gone| D[Delete node or relationship]
+  G --> W[Rewrite the state file, remove the marker]
+```
+
+```sh
+brainwire vgraph materialize shop --into shop_copy
+brainwire vgraph materialize shop --into shop_copy --full --batch-size 5000
+```
+
+The server must be stopped: the command opens the target store exclusively, like
+`brainwire db`. `--into` is created with the virtual graph's ontology when it
+does not exist; it cannot be a virtual graph name. `--batch-size` is rows per
+store transaction (1 to 100000, default 2000). The report is pretty JSON on
+stdout:
+
+```json
+{"tables": {"Customer": {"upserted": 2, "deleted": 1, "unchanged": 1, "dangling": 0}}, "seconds": 0.4}
+```
+
+Per label and relationship type: `upserted` rows written, `deleted` removed,
+`unchanged` skipped by hash, `dangling` edge rows whose source or target is not a
+current row (not written, and removed if an earlier run wrote them).
+
+**State.** Hashes are kept in `data_dir/.vgraphs/materialized/<virtual>@<target>.duckdb`
+(directory 0700, file 0600), rewritten only after every batch of the run
+committed. Before the first commit a run creates `<state>.inprogress`; it removes
+it after the new state is in place. A run that finds the marker (a previous run
+stopped after writing) reconciles the whole graph, like `--full`: it rewrites
+every row and deletes mapped-label nodes the source no longer has. A first run
+into a graph that already holds nodes of a mapped label, with no state file,
+refuses: the graph has data materialize did not write; rerun with `--full` to
+take it over.
+
+**Guarantees.**
+
+- Identity equals the virtual graph's: `entity_id` of a node and `edge_key` of a
+  relationship are the values the virtual graph returns.
+- Properties convert as the virtual graph converts them; a source value that
+  becomes NULL removes the property (and an ACL that becomes NULL removes the
+  stored ACL).
+- Dangling edges are counted and removed, never fatal.
+- A run that stops part way converges on the next run.
+
+**Limits.**
+
+- Offline only: stop the server while it runs, then restart to serve the copy.
+- Materialize owns the mapped labels and relationship types of the target:
+  anything else a run finds there is overwritten or deleted by `--full`.
+- Every run reads every key and content hash of the source, so its time grows
+  with the source, not with the change. There is no change feed yet.
+
+## 12. Limits
 
 - Pushdown only: multi-hop patterns run as SQL joins, with no local topology
   index and no cost guard yet.

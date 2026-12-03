@@ -926,3 +926,57 @@ fn the_catalog_host_is_private_under_the_definitions_dir_and_wiped_on_restart() 
     assert_eq!(names(bolt.read("shop", q).unwrap()), ["Customer"]);
     assert!(!host.join("stale").exists());
 }
+
+const CUSTOMER_ROWS: &str = "MATCH (c:Customer) RETURN c.entity_id, c.name ORDER BY c.entity_id";
+
+#[test]
+fn materialize_cli_loads_then_applies_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = create_graph(root, "shop", false);
+    let report: serde_json::Value = serde_json::from_str(&ok(run(
+        root,
+        &["vgraph", "materialize", "shop", "--into", "stored"],
+    )))
+    .unwrap();
+    assert_eq!(report["tables"]["Customer"]["upserted"], 3, "{report}");
+    assert!(report["seconds"].is_number());
+    let read = |db: &str| {
+        let (_server, address) = serve(root, &[]);
+        let mut bolt = Bolt::connect(&address, None);
+        format!("{:?}", bolt.read(db, CUSTOMER_ROWS).unwrap())
+    };
+    assert_eq!(read("stored"), read("shop"));
+    source(
+        &db,
+        "UPDATE customers SET name = 'Ana B' WHERE customer_id = 1;
+         DELETE FROM customers WHERE customer_id = 3;
+         INSERT INTO customers VALUES (4,'Di',['user:a']);",
+    );
+    let report: serde_json::Value = serde_json::from_str(&ok(run(
+        root,
+        &["vgraph", "materialize", "shop", "--into", "stored"],
+    )))
+    .unwrap();
+    let t = &report["tables"]["Customer"];
+    assert_eq!(
+        (&t["upserted"], &t["deleted"], &t["unchanged"]),
+        (&2.into(), &1.into(), &1.into()),
+        "{report}"
+    );
+    assert_eq!(read("stored"), read("shop"));
+}
+
+#[test]
+fn materialize_refuses_a_virtual_target_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    create_graph(root, "shop", false);
+    create_graph(root, "other", false);
+    let out = run(root, &["vgraph", "materialize", "shop", "--into", "other"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("virtual graph"),
+        "{out:?}"
+    );
+}

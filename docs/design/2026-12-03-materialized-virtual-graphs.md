@@ -1,6 +1,6 @@
 # Materialized virtual graphs: one mapping, incremental refresh
 
-Status: **approved**, 2026-12-03 (owner: "evolua tudo"); M1 in progress ([plan](../superpowers/plans/2026-12-03-vgraph-materialize-m1.md)). Roadmap item
+Status: **approved**, 2026-12-03 (owner: "evolua tudo"); M1 implemented (offline) ([plan](../superpowers/plans/2026-12-03-vgraph-materialize-m1.md)). Roadmap item
 [#47](../../ROADMAP-v2.md#4-lakehouse-ingestion-and-virtual-graphs). Builds on
 [virtual graphs](2026-12-02-virtual-graphs.md) and the
 [DuckLake sync](../parallel-ingestion.md#ducklake-full-load-then-incremental).

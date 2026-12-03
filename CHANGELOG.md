@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add `brainwire vgraph materialize <name> --into <graph>` (builds with
+  `virtual-duckdb`, offline): copies a virtual graph into a stored graph, then
+  on each run writes only the keys whose content hash changed, with the same
+  node and relationship identity as the virtual graph. See
+  [Materialize into a stored graph](docs/virtual-graphs.md#11-materialize-into-a-stored-graph).
+
 ## 0.26.0-beta.4 — experimental candidate
 
 - Fix the test that made the release verification of 0.26.0-beta.2 and
