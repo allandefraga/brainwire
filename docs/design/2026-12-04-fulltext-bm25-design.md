@@ -126,12 +126,15 @@ Rejected:
 
 **Conflicts.** A posting key is derived from the row that the same transaction
 writes under the `node` key. Two writers of the same node already conflict on
-that key. Writers of different nodes never share a full-text key. Full-text
+that key. Writers of different nodes never share a full-text key. Posting
 keys are therefore **excluded from the committer's conflict history**. Without
 the exclusion, a 1,000-document batch writes on the order of 10^5 keys, which
 would evict the 1,000,000-key history quickly and make unrelated long-running
-transactions fail closed. The online build stays safe because it reads nodes
-with `get_for_update`, as `build_batch` does today.
+transactions fail closed. Document keys (one per node and index) stay in the
+history, and writers read them with `get_for_update`: the online build writes
+a node's document without writing its row, so a build batch and an in-flight
+writer of the same node must conflict on the document key. The build also
+reads nodes with `get_for_update`, as `build_batch` does today.
 
 **Statistics.** BM25 needs N (documents), and per field the document count and
 the total length (for avgdl), plus df per term.
@@ -211,7 +214,7 @@ sequenceDiagram
     G->>T: stage stats delta (N, per-field count and length)
   end
   Q->>K: COMMIT
-  K->>K: conflict check (node keys; FT keys excluded)
+  K->>K: conflict check (node and document keys; postings excluded)
   K->>R: one synchronous batch: rows + scalar + FT + commit sequence
   K->>K: apply stats delta under lock
 ```
@@ -222,7 +225,8 @@ from its three callers (`merge_node`, `detach_delete`,
 tombstoned**: the old row is in hand, so the exact old keys are known. With
 tombstones, queries would need a liveness check per posting and a compaction
 job, and this design rules out such jobs. If no field of the index changed, the
-transaction writes nothing for it. Otherwise it deletes all the old document's
+transaction writes nothing for it. Otherwise it reads the document entry with
+`get_for_update`, deletes all the old document's
 postings and writes the new ones; the overlay folds a delete and a later put of
 the same key into the put. ACL changes write no postings, because visibility is
 checked when the query runs. Populating indexes are maintained by writers too,

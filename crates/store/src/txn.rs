@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
-use crate::fulltext::is_fulltext_key;
+use crate::fulltext::is_posting_key;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cf {
@@ -233,9 +233,9 @@ impl CommitState {
     /// that has already happened or allocating its key clones.
     fn record_history(&mut self, seq: u64, writes: &BTreeMap<Key, Option<Vec<u8>>>) {
         let marker = (Cf::Meta, COMMIT_SEQUENCE_KEY.to_vec());
-        // Full-text keys follow a node row of the same commit, which is
+        // Postings follow a document key of the same commit, which is
         // recorded; keeping them would let one indexed batch evict the history.
-        let recorded = || writes.keys().filter(|(cf, key)| !is_fulltext_key(*cf, key));
+        let recorded = || writes.keys().filter(|(cf, key)| !is_posting_key(*cf, key));
         let bytes = recorded().fold(Self::key_bytes(&marker), |sum, key| {
             sum.saturating_add(Self::key_bytes(key))
         });
@@ -679,7 +679,7 @@ impl<'db> Txn<'db> {
             || self
                 .writes
                 .keys()
-                .filter(|(cf, key)| !is_fulltext_key(*cf, key))
+                .filter(|(cf, key)| !is_posting_key(*cf, key))
                 .chain(self.depends.iter())
                 .any(|k| st.last_write.get(k).is_some_and(|&s| s > start))
             || self.depends_prefix.iter().any(|(cf, prefix)| {

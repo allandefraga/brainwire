@@ -15,10 +15,12 @@ fn nfc_and_nfd_fold_to_the_same_terms() {
 
 #[test]
 fn folding_table_pins_latin_letters() {
-    let got = toks(F, "ç ã õ é ñ ß æ ø œ ł đ þ");
+    let got = toks(F, "ç ã õ é ñ ß æ ø œ ł đ þ ŧ Ŧ");
     assert_eq!(
         got,
-        "c a o e n ss ae o oe l d th".split(' ').collect::<Vec<_>>()
+        "c a o e n ss ae o oe l d th t t"
+            .split(' ')
+            .collect::<Vec<_>>()
     );
 }
 

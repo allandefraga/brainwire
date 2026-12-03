@@ -8,8 +8,8 @@ use brainwire_core::schema::{Catalog, FulltextState, GraphMapping, NodeType};
 use brainwire_core::value::Value;
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use brainwire_store::fulltext::{
-    decode_doc, decode_posting, doc_key, index_prefix, key_node, posting_key, term_prefix,
-    DocEntry, FieldHit,
+    analyze_document, decode_doc, decode_posting, doc_key, encode_doc, encode_posting,
+    index_prefix, key_node, posting_key, term_prefix, DocEntry, FieldHit,
 };
 use brainwire_store::graph;
 use brainwire_store::txn::{Cf, TxnError};
@@ -207,33 +207,47 @@ fn unrelated_changes_write_nothing() {
         &db,
         &catalog,
         "t1",
-        &[("title", text("Falha no deploy")), ("body", text("x"))],
+        &[("title", text("Falha no deploy")), ("body", Value::Int(1))],
     );
     let before = index_keys(&db, id);
+    // The same catalog without the full-text index: the reference for what an
+    // unrelated write stages (bytes of writes and dependencies).
+    let mut plain = catalog.clone();
+    plain
+        .node_types
+        .iter_mut()
+        .for_each(|ty| ty.fulltext.clear());
 
-    let mut txn = db.begin();
-    graph::merge_node(
-        &mut txn,
-        &catalog,
-        "Ticket",
-        "t1",
-        &props(&[
-            ("priority", Value::Int(3)),
-            ("title", text("Falha no deploy")),
-        ]),
-    )
-    .unwrap();
-    graph::set_node_acl(
-        &mut txn,
-        node,
-        &NodeAcl {
-            allow: vec!["user".into()],
-            ..NodeAcl::default()
-        },
-    )
-    .unwrap();
-    // Nothing full-text is even staged.
-    assert_eq!(txn.scan_prefix(Cf::Idx, &index_prefix(id)).unwrap(), before);
+    let staged = |catalog: &Catalog| {
+        let mut txn = db.begin();
+        graph::merge_node(
+            &mut txn,
+            catalog,
+            "Ticket",
+            "t1",
+            &props(&[
+                ("priority", Value::Int(3)),
+                ("title", text("Falha no deploy")),
+                // An indexed field going between two non-string values.
+                ("body", Value::Int(2)),
+            ]),
+        )
+        .unwrap();
+        graph::set_node_acl(
+            &mut txn,
+            node,
+            &NodeAcl {
+                allow: vec!["user".into()],
+                ..NodeAcl::default()
+            },
+        )
+        .unwrap();
+        txn
+    };
+    let reference = staged(&plain).estimated_memory_bytes();
+    let txn = staged(&catalog);
+    // Nothing full-text is staged or read for update.
+    assert_eq!(txn.estimated_memory_bytes(), reference);
     txn.commit().unwrap();
     assert_eq!(index_keys(&db, id), before);
 }
@@ -476,4 +490,95 @@ fn rollback_and_same_transaction_rewrites_leave_exact_keys() {
             posting_key(id, "c", node),
         ]
     );
+}
+
+/// What the online build (Task 5) does for one node: read the row for update
+/// and write its document from that row, without writing the row.
+fn build_node(txn: &mut brainwire_store::txn::Txn, catalog: &Catalog, node: NodeId) {
+    let ty = ticket(catalog);
+    let index = &ty.fulltext[0];
+    txn.get_for_update(Cf::Node, &node.0.to_be_bytes()).unwrap();
+    let row = graph::get_node(txn, node).unwrap().unwrap().row;
+    let doc = analyze_document(index, ty, &row).unwrap();
+    for (term, hits) in &doc.postings {
+        txn.put(
+            Cf::Idx,
+            posting_key(index.id, term, node),
+            encode_posting(hits),
+        );
+    }
+    txn.put(Cf::Idx, doc_key(index.id, node), encode_doc(&doc.entry));
+}
+
+#[test]
+fn a_build_batch_and_a_writer_of_the_same_node_conflict() {
+    let (_dir, _res, db, catalog) = setup();
+    let id = ticket(&catalog).fulltext[0].id;
+    let unbuilt = |name: &str| {
+        let node = write(&db, &catalog, name, &[("title", text("old text"))]);
+        // As if the node predates the index and the build has not reached it.
+        let mut txn = db.begin();
+        for (key, _) in txn.scan_prefix(Cf::Idx, &index_prefix(id)).unwrap() {
+            if key_node(&key).unwrap() == node {
+                txn.delete(Cf::Idx, key);
+            }
+        }
+        txn.commit().unwrap();
+        node
+    };
+
+    // The build commits first: the in-flight writer conflicts on the
+    // document key it read for update, so no `old` posting survives.
+    let x = unbuilt("x");
+    let mut writer = db.begin();
+    graph::merge_node(
+        &mut writer,
+        &catalog,
+        "Ticket",
+        "x",
+        &props(&[("title", text("new"))]),
+    )
+    .unwrap();
+    let mut build = db.begin();
+    build_node(&mut build, &catalog, x);
+    build.commit().unwrap();
+    assert!(matches!(writer.commit(), Err(TxnError::Conflict)));
+
+    // A writer that removes all text writes no document key; its read for
+    // update still makes it conflict with the build.
+    let z = unbuilt("z");
+    let mut writer = db.begin();
+    graph::merge_node(
+        &mut writer,
+        &catalog,
+        "Ticket",
+        "z",
+        &props(&[("title", Value::Null)]),
+    )
+    .unwrap();
+    let mut build = db.begin();
+    build_node(&mut build, &catalog, z);
+    build.commit().unwrap();
+    assert!(matches!(writer.commit(), Err(TxnError::Conflict)));
+
+    // The writer commits first: the build conflicts on the node row.
+    let y = unbuilt("y");
+    let mut build = db.begin();
+    build_node(&mut build, &catalog, y);
+    let mut writer = db.begin();
+    graph::merge_node(
+        &mut writer,
+        &catalog,
+        "Ticket",
+        "y",
+        &props(&[("title", text("new"))]),
+    )
+    .unwrap();
+    writer.commit().unwrap();
+    assert!(matches!(build.commit(), Err(TxnError::Conflict)));
+    assert!(db
+        .begin()
+        .get(Cf::Idx, &posting_key(id, "old", y))
+        .unwrap()
+        .is_none());
 }

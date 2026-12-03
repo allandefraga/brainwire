@@ -230,11 +230,16 @@ pub(crate) fn reconcile_ontology(
 /// with a type id below 4096, so their first byte is at most `0x0F`.
 const NAMESPACE: [u8; 2] = [0xFF, b'f'];
 
-/// True for postings and document entries. They are never recorded in or
-/// checked against the committer's conflict history: each one is derived
-/// from a node row the same transaction writes, and that row conflicts.
+/// True for postings and document entries.
 pub fn is_fulltext_key(cf: Cf, key: &[u8]) -> bool {
     cf == Cf::Idx && key.starts_with(&NAMESPACE)
+}
+
+/// True for postings only. They are never recorded in or checked against
+/// the committer's conflict history: each one follows a document key the
+/// same transaction reads for update and writes, and that key conflicts.
+pub(crate) fn is_posting_key(cf: Cf, key: &[u8]) -> bool {
+    is_fulltext_key(cf, key) && key.get(NAMESPACE.len() + 4) == Some(&b'p')
 }
 
 pub fn index_prefix(index: u32) -> Vec<u8> {
@@ -398,7 +403,7 @@ pub fn analyze_document(index: &FulltextIndex, ty: &NodeType, row: &Row) -> Opti
 
 /// Keep every full-text index of `ty` (populating ones too) exact for a node
 /// whose row goes from `old` to `new` (`Row::default()` for absent). An index
-/// none of whose fields changed writes nothing. The old document's postings
+/// none of whose string fields changed writes nothing. The old document's postings
 /// are removed only when its entry exists: a populating index may not have
 /// reached this node yet, and then the build writes it later.
 pub(crate) fn maintain(
@@ -410,16 +415,21 @@ pub(crate) fn maintain(
 ) -> Result<(), GraphError> {
     use crate::graph::property_value;
     for index in &ty.fulltext {
+        let text = |row, field: &String| match property_value(row, ty, field) {
+            Some(Value::Str(text)) => Some(text),
+            _ => None,
+        };
         if index
             .fields
             .iter()
-            .all(|field| property_value(old, ty, field) == property_value(new, ty, field))
+            .all(|field| text(old, field) == text(new, field))
         {
             continue;
         }
         let entry_key = doc_key(index.id, id);
-        // Plain read: the node key the caller writes serializes writers.
-        let existed = txn.get(Cf::Idx, &entry_key)?.is_some();
+        // For update: the online build writes this key without the node
+        // row, so it is what makes a build batch and this writer conflict.
+        let existed = txn.get_for_update(Cf::Idx, &entry_key)?.is_some();
         if existed {
             for term in analyze_document(index, ty, old)
                 .into_iter()
@@ -480,6 +490,12 @@ mod tests {
         assert!(is_fulltext_key(Cf::Idx, &doc_key(0, node)));
         assert!(!is_fulltext_key(Cf::Node, &doc_key(0, node)));
         assert!(!is_fulltext_key(Cf::Idx, &[0x0F, 0xFF]));
+        assert!(is_posting_key(Cf::Idx, &posting_key(0, "p", node)));
+        assert!(!is_posting_key(
+            Cf::Idx,
+            &doc_key(u32::from_be_bytes(*b"pppp"), node)
+        ));
+        assert!(!is_posting_key(Cf::Node, &posting_key(0, "p", node)));
     }
 
     #[test]
