@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.26.0-beta.1 — experimental candidate
+
 - Add experimental read-only virtual graphs over DuckDB and DuckLake tables
   (`brainwire vgraph create|status|drop`, build feature `virtual-duckdb`). A
   limited Cypher subset is translated to DuckDB SQL. Restricted readers go
