@@ -303,6 +303,7 @@ impl VirtualTxn {
                     fields: output.fields,
                     pages: Some(pages),
                     producer: Some(Producer::Done(Box::new(self))),
+                    ended: false,
                 });
             }
         };
@@ -325,6 +326,7 @@ impl VirtualTxn {
                 stop,
                 interrupt,
             }),
+            ended: false,
         })
     }
 
@@ -726,6 +728,8 @@ pub struct Streaming {
     fields: Vec<String>,
     pages: Option<mpsc::Receiver<Result<Page, VirtualError>>>,
     producer: Option<Producer>,
+    /// `next` returned `None` or an error.
+    ended: bool,
 }
 
 impl Streaming {
@@ -737,10 +741,12 @@ impl Streaming {
     // Not an `Iterator`: a page is fallible and the end hands the transaction back.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Page>, VirtualError> {
-        match self.pages.as_ref().map(mpsc::Receiver::recv) {
+        let item = match self.pages.as_ref().map(mpsc::Receiver::recv) {
             Some(Ok(page)) => page.map(Some),
             _ => Ok(None),
-        }
+        };
+        self.ended = !matches!(item, Ok(Some(_)));
+        item
     }
 
     /// Stops the producer (interrupting the source if it is still reading) and returns the
@@ -750,8 +756,10 @@ impl Streaming {
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
-    /// Returns the transaction once `next` has returned `None`.
+    /// Returns the transaction once `next` has returned `None` or an error (call `stop` to end
+    /// a result early).
     pub fn finish(mut self) -> Result<VirtualTxn, VirtualError> {
+        debug_assert!(self.ended, "finish before the end of the result");
         self.end(false)
             .map_err(|_| VirtualError::Source("the result producer panicked".into()))
     }
@@ -766,8 +774,7 @@ impl Streaming {
                 stop,
                 interrupt: handle,
             } => {
-                let interrupted = interrupt && !thread.is_finished();
-                if interrupted {
+                if interrupt && !thread.is_finished() {
                     stop.store(true, Ordering::Release);
                     // Resent until the producer exits: DuckDB clears the flag when it prepares
                     // and when it starts a query, so one interrupt can be lost.
@@ -777,10 +784,14 @@ impl Streaming {
                     }
                 }
                 let mut txn = thread.join()?;
-                if interrupted {
-                    // An interrupt aborts DuckDB's transaction; a failed restart surfaces as the
-                    // next query's source error.
-                    let _ = txn.txn.restart();
+                // An interrupt aborts DuckDB's transaction, whoever sent it (this stop, or the
+                // caller's watch on a deadline or a new command) and even after the producer
+                // ended; restarting is harmless otherwise, so it always happens.
+                if let Err(e) = txn.txn.restart() {
+                    eprintln!(
+                        "virtual graph '{}': restarting the source transaction failed: {e}",
+                        txn.graph.name
+                    );
                 }
                 Ok(txn)
             }

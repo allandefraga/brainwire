@@ -1778,3 +1778,33 @@ fn a_result_larger_than_the_budget_streams_in_pages() {
     };
     assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
 }
+
+#[test]
+fn an_interrupt_from_outside_leaves_the_transaction_usable() {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    let txn = g.begin(None).unwrap();
+    // The caller's watch interrupts (a deadline, DISCARD or a new command), as `run_watched` does.
+    let handle = txn.interrupt_handle();
+    let mut s = txn
+        .start(SLOW, &BTreeMap::new(), budget(), 100)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    let watch = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        handle.interrupt();
+    });
+    // The producer ends on its own with the interrupt before anyone stops it.
+    let Err(e) = s.next() else {
+        panic!("the interrupt ends the result")
+    };
+    assert!(matches!(e, VirtualError::Cancelled), "{e:?}");
+    watch.join().unwrap();
+    let mut txn = s.stop();
+    assert_eq!(
+        go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
+            .unwrap()
+            .rows,
+        [[int(4000)]]
+    );
+}
