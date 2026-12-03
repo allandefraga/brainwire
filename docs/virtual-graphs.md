@@ -181,14 +181,40 @@ See [node ACL](node-acl.md).
 | --- | --- |
 | Fixed-length `MATCH`: directed, undirected, untyped (`-[r]-`, `-[r]->`) and multi-type (`[:A\|B]`) relationships; unlabeled nodes (`MATCH (n)`) | Variable-length relationships, path variables |
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
-| `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | `collect` of nodes or relationships |
+| `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | Other aggregates (for example `stdev`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
 | `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
 | `toLower`, `toUpper`, `trim`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`, `substring`, `replace`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
-The refusal names the construct. Each node has exactly one label, so
-`labels(n)` is a one-element list.
+Each node has exactly one label, so `labels(n)` is a one-element list.
+
+A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
+`unsupported on a virtual graph: <construct>`, where the construct is one of:
+
+| Construct | Example |
+| --- | --- |
+| `variable-length relationship` | `(a)-[:KNOWS*1..2]->(b)` |
+| `path variable` | `p = (a)-->(b)` |
+| `multiple labels` | `(n:A:B)`, `n:A:B` |
+| `label test on a value` | a label test on an expression, not a variable |
+| `node or relationship used as a value` | `collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)` |
+| `ordering of nodes or relationships` | `a < b` between nodes |
+| `keys() of a value` | `keys(x)` where `x` is not a node or relationship |
+| `property access on a value` | a property of an expression, not a variable |
+| `property with different types across labels` | `n.code` on a union where `code` is an integer for one label and a string for another |
+| `ambiguous pattern (too many table combinations)` | see below |
+| `variable outside the pattern in OPTIONAL MATCH` | `OPTIONAL MATCH (x:B) WHERE x.name = a.name` with `a` from an earlier `MATCH` |
+| `UNWIND`, `EXISTS`, `list comprehension`, `reduce`, `quantifier`, `map projection`, `regular expression`, `index or slice`, `id()`, `CALL` | the construct itself (`quantifier`: over anything but `labels(n)`; `EXISTS`: also a pattern predicate) |
+| `function <name>` | `function round` for `round(x)` |
+| `aggregate function` | `stdev(x)`, `percentileDisc(x, 0.5)` |
+| `list or map value` | `[1, 2]`, `{a: 1}`, a list or map parameter used as a value |
+| `IN over a non-literal list` | `x IN n.tags` |
+| `mixed-type arithmetic` | `n.name + 1` |
+| `RETURN without MATCH`, `WITH without MATCH` | `RETURN 1` |
+| `UNION of differently shaped results` | a `UNION` whose parts return a node and a value in the same column |
+
+A write fails with the same code and `virtual graphs are read-only`.
 
 How patterns resolve:
 
@@ -219,7 +245,9 @@ errors as a stored graph:
 
 A virtual graph has no indexes, so the index calls return no rows. A graph
 reading expression inside a procedure call is refused. Every other `CALL` is
-refused.
+refused. The calls run under the same per-query memory limit and timeout as
+any other query and fail with the same memory and timeout errors as on a
+stored graph.
 
 To answer them, the server keeps one shared catalog host per process at
 `<data_dir>/.vgraphs/.catalog-host` (mode 0700). It is wiped the first time it

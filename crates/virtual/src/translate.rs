@@ -2354,6 +2354,7 @@ impl<'a> Cx<'a> {
                         let l = self.bind(Value::Str(labels.first().cloned().unwrap_or_default()));
                         bin(BinOp::Eq, u.disc.clone(), l)
                     }
+                    Var::Scalar { .. } => return unsup("label test on a value"),
                     _ => return semantic("label test on a relationship".into()),
                 };
                 let first = first_key(&var).expect("a node has a key");

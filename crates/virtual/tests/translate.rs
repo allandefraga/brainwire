@@ -1284,3 +1284,11 @@ fn keys_and_identity_comparison_translate() {
         "keys() of a value"
     );
 }
+
+#[test]
+fn a_label_test_on_a_value_is_refused_as_documented() {
+    assert_eq!(
+        refused("MATCH (c:Customer) WITH c.name AS n RETURN n:Customer AS x"),
+        "label test on a value"
+    );
+}
