@@ -2547,6 +2547,12 @@ impl<'a> Cx<'a> {
                 }
                 None => {
                     let t = self.expr(&s.expr)?;
+                    // Ordering by a constant (a literal, a parameter, a property no table has) is
+                    // a no-op in Cypher, and DuckDB refuses a bare constant sort key. Literals and
+                    // parameters are still unbound values here, so dropping one leaves no bind.
+                    if matches!(t.e, E::Val(_) | E::Sql(SqlExpr::Null | SqlExpr::Bool(_))) {
+                        continue;
+                    }
                     self.sx(t.e)
                 }
             };

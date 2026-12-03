@@ -1433,3 +1433,47 @@ fn keys_and_identity_comparison_follow_the_stored_graph() {
         [["true", "true", "false", "2"]]
     );
 }
+
+#[test]
+fn order_by_a_constant_is_ignored_as_on_a_stored_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let first = |q: &str| -> Vec<Out> {
+        go(&mut g.begin(None).unwrap(), q, &[("k", Value::Int(1))])
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect()
+    };
+    for q in [
+        "MATCH (c:Customer) RETURN c.customer_id AS id ORDER BY c.missing, id DESC LIMIT 3",
+        "MATCH (c:Customer) RETURN c.customer_id AS id ORDER BY labels(c)[1], id DESC LIMIT 3",
+        "MATCH (c:Customer) RETURN c.customer_id AS id ORDER BY labels(c)[0], id DESC LIMIT 3",
+        "MATCH (c:Customer) RETURN c.customer_id AS id ORDER BY $k, 'x', null, true, id DESC LIMIT 3",
+        "MATCH (c:Customer) WITH c ORDER BY c.missing, $k, c.customer_id DESC LIMIT 3 \
+         RETURN c.customer_id AS id ORDER BY id DESC",
+        "MATCH (c:Customer) WITH c ORDER BY labels(c)[2], 'x', c.customer_id DESC LIMIT 3 \
+         RETURN c.customer_id AS id ORDER BY id DESC",
+    ] {
+        assert_eq!(first(q), [int(5), int(4), int(3)], "{q}");
+    }
+    // Only constants: no order at all.
+    assert_eq!(
+        first("MATCH (c:Customer) RETURN c.customer_id AS id ORDER BY $k, c.missing").len(),
+        5
+    );
+    // A property no table of a union has.
+    let d = tempfile::tempdir().unwrap();
+    let t = teams(d.path(), false);
+    assert_eq!(
+        rows(
+            &t,
+            "MATCH (a:Person {id: 'a'})-[r]-(n) RETURN r.edge_id AS e ORDER BY r.nope, e"
+        )
+        .into_iter()
+        .map(|r| strs(&r))
+        .collect::<Vec<_>>(),
+        [["k1"], ["k2"], ["k4"], ["m1"], ["m3"]]
+    );
+}

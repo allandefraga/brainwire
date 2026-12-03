@@ -450,6 +450,11 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (a)-[r]-(b) WHERE a = b RETURN count(*) AS c", {}),
     (False, "MATCH (a)-[r]-(b) WHERE a <> b RETURN count(*) AS c", {}),
     (False, "MATCH (a:Customer)-[r:BOUGHT]->(p:Product) RETURN a = p AS ap, a <> p AS nap, r = r AS rr, r <> a AS ra, a = null AS an, p <> 1 AS p1 LIMIT 5", {}),
+    # ORDER BY a constant (a missing property, a literal, a parameter) is a no-op.
+    (True, "MATCH (c:Customer) RETURN c.entity_id AS id ORDER BY c.missing, id LIMIT 5", {}),
+    (True, "MATCH (c:Customer) RETURN c.entity_id AS id ORDER BY $k, 'x', null, true, id DESC LIMIT 5", {"k": 1}),
+    (True, "MATCH (c:Customer) WITH c ORDER BY c.missing, $k, c.entity_id DESC LIMIT 3 RETURN c.entity_id AS id ORDER BY id",
+     {"k": "x"}),
 ]
 
 
@@ -762,6 +767,19 @@ IN_SCOPE2 = [
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[:AUTHORED]->(d:Document) OPTIONAL MATCH (p)-[:ATTENDED]->(e:Event) "
             "RETURN p.entity_id AS id, d = d AS dd, d <> e AS de, d = e AS ee, d IS NULL AS dn, e IS NOT NULL AS en, p = d AS pd, p <> 1 AS p1", {}),
     (False, "MATCH (a:Person {entity_id: 'p01'})-[r]-(x) RETURN r = r AS rr, r <> a AS ra, x = a AS xa, x <> r AS xr, a = null AS an, count(*) AS c", {}),
+    # ORDER BY a constant is a no-op: a missing property, labels(n)[k] out of range, a property no
+    # table of a union has, a literal, a parameter; in RETURN and in WITH.
+    (True, "MATCH (n:Person) RETURN n.entity_id AS id ORDER BY n.missing, id LIMIT 5", {}),
+    (True, "MATCH (n:Person) RETURN n.entity_id AS id ORDER BY labels(n)[1], id DESC LIMIT 5", {}),
+    (True, "MATCH (n:Person) RETURN n.entity_id AS id ORDER BY labels(n)[0], id LIMIT 5", {}),
+    (True, "MATCH (n:Person) RETURN n.entity_id AS id ORDER BY $k, 'x', null, true, id LIMIT 5", {"k": 1}),
+    (True, "MATCH (p:Person {entity_id: 'p01'})-[r]-(x) RETURN r.edge_id AS id ORDER BY r.nope, id", {}),
+    (True, "MATCH (n) RETURN n.entity_id AS id, labels(n)[0] AS l ORDER BY n.nope, l, id LIMIT 8", {}),
+    (True, "MATCH (n:Person) WITH n ORDER BY n.missing, n.entity_id LIMIT 3 RETURN n.entity_id AS id ORDER BY id", {}),
+    (True, "MATCH (n:Person) WITH n ORDER BY labels(n)[3], $k, n.entity_id DESC LIMIT 3 RETURN n.entity_id AS id ORDER BY id",
+     {"k": "x"}),
+    (True, "MATCH (p:Person {entity_id: 'p01'})-[r]-(x) WITH r ORDER BY r.nope, 'x', r.edge_id LIMIT 3 "
+           "RETURN r.edge_id AS id ORDER BY id", {}),
 ]
 
 # Constructs outside V1.1. Each stays NotSupported.
