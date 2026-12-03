@@ -156,7 +156,7 @@ class ReleaseFileTests(unittest.TestCase):
             files[Path("docs-site/index.html")],
         )
         lock = files[Path("Cargo.lock")]
-        self.assertEqual(lock.count(f'version = "{next_candidate}"'), 7)
+        self.assertEqual(lock.count(f'version = "{next_candidate}"'), release.workspace_member_count())
         self.assertIn(f'version = "{release.python_version(next_candidate)}"',
                       files[Path("pyproject.toml")])
 

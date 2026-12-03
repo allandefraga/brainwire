@@ -154,6 +154,14 @@ def replace_workspace_version(text: str, old: str, new: str) -> str:
     return updated
 
 
+def workspace_member_count() -> int:
+    manifest = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    members = re.search(r"(?ms)^\[workspace\].*?^members\s*=\s*\[(.*?)\]", manifest)
+    if not members:
+        raise ValueError("Cargo.toml has no [workspace] members list")
+    return len(re.findall(r'"[^"]+"', members.group(1)))
+
+
 def replace_lock_versions(text: str, old: str, new: str) -> str:
     names: set[str] = set()
     blocks = re.split(r"(?m)(?=^\[\[package\]\]$)", text)
@@ -171,8 +179,11 @@ def replace_lock_versions(text: str, old: str, new: str) -> str:
             if count != 1:
                 raise ValueError(f"Cargo.lock has a stale version for {name.group(1)}")
         updated_blocks.append(block)
-    if len(names) != 7:
-        raise ValueError(f"expected seven Brainwire workspace crates in Cargo.lock, found {len(names)}")
+    expected = workspace_member_count()
+    if len(names) != expected:
+        raise ValueError(
+            f"expected {expected} Brainwire workspace crates in Cargo.lock, found {len(names)}"
+        )
     return "".join(updated_blocks)
 
 
