@@ -550,6 +550,11 @@ fn size(v: &Value) -> usize {
     }
 }
 
+/// What a source row costs: the measure a materialised run charges per row.
+pub(crate) fn row_bytes(values: &[Value]) -> usize {
+    values.iter().map(size).sum::<usize>() + 24
+}
+
 impl SourceTxn {
     pub fn snapshot(&self) -> Option<u64> {
         self.snapshot
@@ -557,6 +562,15 @@ impl SourceTxn {
 
     pub fn interrupt_handle(&self) -> Arc<InterruptHandle> {
         self.conn.interrupt_handle()
+    }
+
+    /// A new DuckDB transaction on the same connection, after an interrupt aborted the current
+    /// one. Reads stay on the same data: a DuckLake source reads its pinned snapshot by version,
+    /// and a DuckDB file is open read-only.
+    pub fn restart(&mut self) -> Result<(), VirtualError> {
+        self.conn
+            .execute_batch("ROLLBACK; BEGIN TRANSACTION;")
+            .map_err(classify)
     }
 
     /// Runs `sql` as a streaming query: DuckDB produces one chunk at a time and each row is
@@ -570,7 +584,7 @@ impl SourceTxn {
     ) -> Result<Vec<Vec<Value>>, VirtualError> {
         let mut out = Vec::new();
         self.for_each(sql, binds, &mut |values: Vec<Value>| {
-            charge(values.iter().map(size).sum::<usize>() + 24)?;
+            charge(row_bytes(&values))?;
             out.push(values);
             Ok(())
         })?;

@@ -1,19 +1,25 @@
 //! Runs a Cypher query on a virtual graph: translate, execute on the source, rebuild `Out`s.
 use crate::discovery;
-use crate::duck::{ColumnType, DuckOptions, DuckSource, SourceTxn};
+use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{entity_id, SourceSpec, VirtualMapping};
-use crate::translate::{translate, ColumnTypes, OutputColumn, TranslateError, TranslateOptions};
+use crate::translate::{
+    translate, ColumnTypes, OutputColumn, TranslateError, TranslateOptions, Translation,
+};
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::ids::{NodeId, TypeId};
 use brainwire_core::schema::ScalarType;
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::Clause;
+use brainwire_cypher::exec::QueryOutputLease;
 use brainwire_cypher::{
     ExecError, ExternalQueryBudget, NodeOut, Out, QueryAccess, QueryOutput, RelationshipOut,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Virtual node ids use the highest partition whose ids still fit Bolt's signed 64-bit integer
 /// (partition 1023 would set bit 63); stored graphs use partition 0.
@@ -242,6 +248,140 @@ impl VirtualTxn {
         params: &BTreeMap<String, Value>,
         budget: &mut ExternalQueryBudget,
     ) -> Result<QueryOutput, VirtualError> {
+        let t = match self.plan(query, params, budget)? {
+            Plan::Done(output) => return Ok(output),
+            Plan::Sql(t) => t,
+        };
+        let raw = self
+            .txn
+            .query(&t.sql, &t.binds, &mut |bytes| {
+                budget.charge(bytes).map_err(exec)
+            })
+            .map_err(|e| self.source_error(e, budget.deadline()))?;
+        let mut ids = Interner::default();
+        let mut rows = Vec::with_capacity(raw.len());
+        for row in raw {
+            rows.push(convert_row(
+                &self.graph,
+                self.visibility.as_ref(),
+                &t.columns,
+                row,
+                &mut ids,
+            )?);
+        }
+        Ok(QueryOutput {
+            fields: fields(&t),
+            rows,
+        })
+    }
+
+    /// Runs `query` as a stream of pages of at most `page_rows` rows. A producer thread owns the
+    /// transaction while the source is read and gives it back on [`Streaming::stop`] or
+    /// [`Streaming::finish`]. Each page holds its own lease from the query pool until the
+    /// consumer drops it, so the whole result is never reserved at once. EXPLAIN, discovery and
+    /// refusals take the complete path: one page, no thread.
+    // The transaction comes back with the error, so the caller can keep using it.
+    #[allow(clippy::result_large_err)]
+    pub fn start(
+        mut self,
+        query: &str,
+        params: &BTreeMap<String, Value>,
+        mut budget: ExternalQueryBudget,
+        page_rows: usize,
+    ) -> Result<Streaming, (VirtualTxn, VirtualError)> {
+        let t = match self.plan(query, params, &mut budget) {
+            Err(e) => return Err((self, e)),
+            Ok(Plan::Sql(t)) => t,
+            Ok(Plan::Done(output)) => {
+                let page = match lease(&budget, output.rows, 0) {
+                    Ok(page) => page,
+                    Err(e) => return Err((self, e)),
+                };
+                let (tx, pages) = mpsc::sync_channel(1);
+                let _ = tx.send(Ok(page));
+                return Ok(Streaming {
+                    fields: output.fields,
+                    pages: Some(pages),
+                    producer: Some(Producer::Done(Box::new(self))),
+                });
+            }
+        };
+        let fields = fields(&t);
+        // Rendezvous: the producer holds at most one finished page while the consumer holds
+        // another, so two pages are in flight at most.
+        let (tx, pages) = mpsc::sync_channel(0);
+        let stop = Arc::new(AtomicBool::new(false));
+        let interrupt = self.interrupt_handle();
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            self.produce(&t, &mut budget, page_rows.max(1), &tx, &stopped);
+            self
+        });
+        Ok(Streaming {
+            fields,
+            pages: Some(pages),
+            producer: Some(Producer::Running {
+                thread,
+                stop,
+                interrupt,
+            }),
+        })
+    }
+
+    /// Streams `t` into pages; a failure is sent as the last item unless the consumer left.
+    fn produce(
+        &mut self,
+        t: &Translation,
+        budget: &mut ExternalQueryBudget,
+        page_rows: usize,
+        tx: &mpsc::SyncSender<Result<Page, VirtualError>>,
+        stop: &AtomicBool,
+    ) {
+        let budget = &*budget;
+        let send = |rows: Vec<Vec<Out>>, bytes: usize| -> Result<(), VirtualError> {
+            let page = lease(budget, rows, bytes)?;
+            // The consumer left: stop reading the source.
+            tx.send(Ok(page)).map_err(|_| VirtualError::Cancelled)
+        };
+        let (graph, visibility) = (&self.graph, self.visibility.as_ref());
+        let mut ids = Interner::default();
+        let mut rows = Vec::with_capacity(page_rows);
+        let mut bytes = 0;
+        let result = self
+            .txn
+            .for_each(&t.sql, &t.binds, &mut |row: Vec<Value>| {
+                if stop.load(Ordering::Acquire) {
+                    return Err(VirtualError::Cancelled);
+                }
+                budget.check().map_err(exec)?;
+                bytes += row_bytes(&row);
+                rows.push(convert_row(graph, visibility, &t.columns, row, &mut ids)?);
+                if rows.len() == page_rows {
+                    send(std::mem::take(&mut rows), std::mem::take(&mut bytes))?;
+                }
+                Ok(())
+            })
+            .and_then(|()| {
+                if rows.is_empty() {
+                    Ok(())
+                } else {
+                    send(rows, bytes)
+                }
+            });
+        if let Err(e) = result {
+            if !stop.load(Ordering::Acquire) {
+                let _ = tx.send(Err(self.source_error(e, budget.deadline())));
+            }
+        }
+    }
+
+    /// Everything before reading the source: refusals, EXPLAIN, discovery and translation.
+    fn plan(
+        &self,
+        query: &str,
+        params: &BTreeMap<String, Value>,
+        budget: &mut ExternalQueryBudget,
+    ) -> Result<Plan, VirtualError> {
         budget.check().map_err(exec)?;
         let (explain, text) = match explain_prefix(query) {
             Some(rest) => (true, rest),
@@ -257,7 +397,7 @@ impl VirtualTxn {
         if writes {
             return Err(VirtualError::ReadOnly);
         }
-        let g = self.graph.clone();
+        let g = &self.graph;
         if !explain && discovery::is_discovery(&parsed) {
             let host = discovery::host()
                 .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
@@ -274,6 +414,7 @@ impl VirtualTxn {
                 },
                 budget,
             )
+            .map(Plan::Done)
             .map_err(|e| match e {
                 ExecError::TimedOut
                 | ExecError::MemoryLimit { .. }
@@ -294,57 +435,49 @@ impl VirtualTxn {
             },
             TranslateError::Semantic(m) => VirtualError::Semantic(m),
         })?;
-        if explain {
-            let kind = match g.mapping.source {
-                SourceSpec::DuckDb { .. } => "duckdb",
-                SourceSpec::DuckLake { .. } => "ducklake",
-            };
-            let snapshot = self
-                .txn
-                .snapshot()
-                .map_or(Value::Null, |s| Value::Int(s as i64));
-            return Ok(QueryOutput {
-                fields: ["tier", "source", "snapshot", "sql"]
-                    .map(String::from)
-                    .to_vec(),
-                rows: vec![vec![
-                    Out::Value(Value::Str("pushdown".into())),
-                    Out::Value(Value::Str(kind.into())),
-                    Out::Value(snapshot),
-                    Out::Value(Value::Str(t.sql)),
-                ]],
-            });
+        if !explain {
+            return Ok(Plan::Sql(t));
         }
-        let raw = self
+        let kind = match g.mapping.source {
+            SourceSpec::DuckDb { .. } => "duckdb",
+            SourceSpec::DuckLake { .. } => "ducklake",
+        };
+        let snapshot = self
             .txn
-            .query(&t.sql, &t.binds, &mut |bytes| {
-                budget.charge(bytes).map_err(exec)
-            })
-            .map_err(|e| match e {
-                VirtualError::Source(m)
-                    if m.starts_with("Catalog Error:") || m.starts_with("Binder Error:") =>
-                {
-                    self.diagnose(m)
-                }
-                VirtualError::Source(m) => VirtualError::Source(format!("graph '{}': {m}", g.name)),
-                // The deadline fires the interrupt: an expired deadline is a timeout, not a
-                // client cancellation.
-                VirtualError::Cancelled
-                    if budget
-                        .deadline()
-                        .is_some_and(|d| std::time::Instant::now() >= d) =>
-                {
-                    VirtualError::TimedOut
-                }
-                e => e,
-            })?;
-        let mut ids = Interner::default();
-        let mut rows = Vec::with_capacity(raw.len());
-        for row in raw {
-            rows.push(self.convert_row(&t.columns, row, &mut ids)?);
+            .snapshot()
+            .map_or(Value::Null, |s| Value::Int(s as i64));
+        Ok(Plan::Done(QueryOutput {
+            fields: ["tier", "source", "snapshot", "sql"]
+                .map(String::from)
+                .to_vec(),
+            rows: vec![vec![
+                Out::Value(Value::Str("pushdown".into())),
+                Out::Value(Value::Str(kind.into())),
+                Out::Value(snapshot),
+                Out::Value(Value::Str(t.sql)),
+            ]],
+        }))
+    }
+
+    /// A source failure as the caller sees it: a missing table or column is diagnosed, other
+    /// source errors name the graph, and an interrupt after the deadline is a timeout.
+    fn source_error(&self, e: VirtualError, deadline: Option<Instant>) -> VirtualError {
+        match e {
+            VirtualError::Source(m)
+                if m.starts_with("Catalog Error:") || m.starts_with("Binder Error:") =>
+            {
+                self.diagnose(m)
+            }
+            VirtualError::Source(m) => {
+                VirtualError::Source(format!("graph '{}': {m}", self.graph.name))
+            }
+            // The deadline fires the interrupt: an expired deadline is a timeout, not a client
+            // cancellation.
+            VirtualError::Cancelled if deadline.is_some_and(|d| Instant::now() >= d) => {
+                VirtualError::TimedOut
+            }
+            e => e,
         }
-        let fields = t.columns.iter().map(|c| c.name().to_string()).collect();
-        Ok(QueryOutput { fields, rows })
     }
 
     /// A catalog or binder error caused by a missing table or column names graph, table and
@@ -403,137 +536,262 @@ impl VirtualTxn {
         }
         VirtualError::Source(format!("graph '{name}': {message}"))
     }
+}
 
-    fn convert_row(
-        &self,
-        columns: &[OutputColumn],
-        row: Vec<Value>,
-        ids: &mut Interner,
-    ) -> Result<Vec<Out>, VirtualError> {
-        let mut at = row.into_iter();
-        columns
+fn convert_row(
+    graph: &Inner,
+    visibility: Option<&ReadVisibility>,
+    columns: &[OutputColumn],
+    row: Vec<Value>,
+    ids: &mut Interner,
+) -> Result<Vec<Out>, VirtualError> {
+    let mut at = row.into_iter();
+    columns
+        .iter()
+        .map(|c| convert(graph, visibility, c, &mut at, ids))
+        .collect()
+}
+
+/// One output column from the next values of `at`.
+fn convert(
+    graph: &Inner,
+    visibility: Option<&ReadVisibility>,
+    c: &OutputColumn,
+    at: &mut std::vec::IntoIter<Value>,
+    ids: &mut Interner,
+) -> Result<Out, VirtualError> {
+    let m = &graph.mapping;
+    let label_index = |label: &str| {
+        m.nodes
             .iter()
-            .map(|c| self.convert(c, &mut at, ids))
-            .collect()
+            .position(|n| n.label == label)
+            .ok_or_else(|| VirtualError::Mapping(format!("unknown label {label}")))
+    };
+    let mut take = |n: usize| -> Vec<Value> { at.by_ref().take(n).collect() };
+    Ok(match c {
+        OutputColumn::Scalar { .. } => Out::Value(take(1).remove(0)),
+        // Label (type) and entity id, then one slice per table: only the row's own slice
+        // has values, every other one reads as an absent variable.
+        OutputColumn::Union { slices, .. } => {
+            drop(take(2));
+            let mut out = Out::Value(Value::Null);
+            for s in slices {
+                let o = convert(graph, visibility, s, at, ids)?;
+                if !matches!(o, Out::Value(Value::Null)) {
+                    out = o;
+                }
+            }
+            out
+        }
+        OutputColumn::Node {
+            label,
+            key_width,
+            props,
+            acl,
+            ..
+        } => {
+            let key = take(*key_width);
+            let values = take(props.len());
+            let acl_values = if *acl { take(6) } else { vec![] };
+            if all_null(&key) {
+                return Ok(Out::Value(Value::Null));
+            }
+            let idx = label_index(label)?;
+            // Every node a restricted reader gets is rechecked in Rust; a table without ACL
+            // columns is a node without ACL metadata.
+            if let Some(v) = visibility {
+                let (node_acl, doc) = if *acl {
+                    node_acl(&acl_values)
+                } else {
+                    (None, false)
+                };
+                if !v.is_visible(node_acl.as_ref(), doc) {
+                    return Err(VirtualError::AclRecheck);
+                }
+            }
+            let entity = entity_id(&key);
+            let mut p: BTreeMap<String, Value> = props
+                .iter()
+                .cloned()
+                .zip(values)
+                .filter(|(_, v)| !matches!(v, Value::Null))
+                .collect();
+            p.insert("entity_id".into(), Value::Str(entity.clone()));
+            Out::Node(NodeOut {
+                id: ids.node(idx, &entity)?,
+                label: label.clone(),
+                props: p,
+                element_id: Some(format!("v:{label}:{entity}")),
+            })
+        }
+        OutputColumn::Rel {
+            rel_type,
+            key_width,
+            props,
+            source_label,
+            target_label,
+            ..
+        } => {
+            let edge = m.edge(rel_type).ok_or_else(|| {
+                VirtualError::Mapping(format!("unknown relationship type {rel_type}"))
+            })?;
+            let key = take(*key_width);
+            let source = take(edge.source.columns.len());
+            let target = take(edge.target.columns.len());
+            let values = take(props.len());
+            if all_null(&key) {
+                return Ok(Out::Value(Value::Null));
+            }
+            let mut end = |label: &str, key: &[Value]| -> Result<(NodeId, String), VirtualError> {
+                let entity = entity_id(key);
+                Ok((
+                    ids.node(label_index(label)?, &entity)?,
+                    format!("v:{label}:{entity}"),
+                ))
+            };
+            let (start, start_element) = end(source_label, &source)?;
+            let (end_id, end_element) = end(target_label, &target)?;
+            let entity = entity_id(&key);
+            let p = props
+                .iter()
+                .cloned()
+                .zip(values)
+                .filter(|(_, v)| !matches!(v, Value::Null))
+                .collect();
+            Out::Relationship(RelationshipOut {
+                id: ids.rel(rel_type, &entity),
+                element_id: format!("v:{rel_type}:{entity}"),
+                start,
+                end: end_id,
+                start_element_id: Some(start_element),
+                end_element_id: Some(end_element),
+                rel_type: rel_type.clone(),
+                props: p,
+            })
+        }
+    })
+}
+
+fn fields(t: &Translation) -> Vec<String> {
+    t.columns.iter().map(|c| c.name().to_string()).collect()
+}
+
+/// A page of rows with its lease from the query pool (released when the page is dropped).
+fn lease(
+    budget: &ExternalQueryBudget,
+    rows: Vec<Vec<Out>>,
+    bytes: usize,
+) -> Result<Page, VirtualError> {
+    let output = QueryOutput {
+        fields: vec![],
+        rows,
+    };
+    let lease = budget
+        .retain_output(&output)
+        .map_err(VirtualError::Memory)?;
+    Ok(Page {
+        rows: output.rows,
+        bytes,
+        lease,
+    })
+}
+
+enum Plan {
+    /// Answered without reading the source rows (EXPLAIN, discovery).
+    Done(QueryOutput),
+    Sql(Translation),
+}
+
+/// Rows of a streamed result.
+pub struct Page {
+    pub rows: Vec<Vec<Out>>,
+    /// Source bytes read for these rows (the measure `run` charges per row); 0 for a result
+    /// answered without reading the source.
+    pub bytes: usize,
+    /// Keeps the page reserved from the query pool; drop it once the rows are written.
+    pub lease: QueryOutputLease,
+}
+
+enum Producer {
+    Done(Box<VirtualTxn>),
+    Running {
+        thread: JoinHandle<VirtualTxn>,
+        stop: Arc<AtomicBool>,
+        interrupt: Arc<duckdb::InterruptHandle>,
+    },
+}
+
+/// A result being read page by page; see [`VirtualTxn::start`]. Dropping it stops the producer.
+pub struct Streaming {
+    fields: Vec<String>,
+    pages: Option<mpsc::Receiver<Result<Page, VirtualError>>>,
+    producer: Option<Producer>,
+}
+
+impl Streaming {
+    pub fn fields(&self) -> &[String] {
+        &self.fields
     }
 
-    /// One output column from the next values of `at`.
-    fn convert(
-        &self,
-        c: &OutputColumn,
-        at: &mut std::vec::IntoIter<Value>,
-        ids: &mut Interner,
-    ) -> Result<Out, VirtualError> {
-        let m = &self.graph.mapping;
-        let label_index = |label: &str| {
-            m.nodes
-                .iter()
-                .position(|n| n.label == label)
-                .ok_or_else(|| VirtualError::Mapping(format!("unknown label {label}")))
-        };
-        let mut take = |n: usize| -> Vec<Value> { at.by_ref().take(n).collect() };
-        Ok(match c {
-            OutputColumn::Scalar { .. } => Out::Value(take(1).remove(0)),
-            // Label (type) and entity id, then one slice per table: only the row's own slice
-            // has values, every other one reads as an absent variable.
-            OutputColumn::Union { slices, .. } => {
-                drop(take(2));
-                let mut out = Out::Value(Value::Null);
-                for s in slices {
-                    let o = self.convert(s, at, ids)?;
-                    if !matches!(o, Out::Value(Value::Null)) {
-                        out = o;
+    /// Blocks for the next page; `None` at the end. An error is the last item.
+    // Not an `Iterator`: a page is fallible and the end hands the transaction back.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Page>, VirtualError> {
+        match self.pages.as_ref().map(mpsc::Receiver::recv) {
+            Some(Ok(page)) => page.map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Stops the producer (interrupting the source if it is still reading) and returns the
+    /// transaction, still on the same snapshot.
+    pub fn stop(mut self) -> VirtualTxn {
+        self.end(true)
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// Returns the transaction once `next` has returned `None`.
+    pub fn finish(mut self) -> Result<VirtualTxn, VirtualError> {
+        self.end(false)
+            .map_err(|_| VirtualError::Source("the result producer panicked".into()))
+    }
+
+    fn end(&mut self, interrupt: bool) -> std::thread::Result<VirtualTxn> {
+        // A producer waiting to hand over a page sees the consumer gone and stops.
+        self.pages = None;
+        match self.producer.take().expect("a result ends once") {
+            Producer::Done(txn) => Ok(*txn),
+            Producer::Running {
+                thread,
+                stop,
+                interrupt: handle,
+            } => {
+                let interrupted = interrupt && !thread.is_finished();
+                if interrupted {
+                    stop.store(true, Ordering::Release);
+                    // Resent until the producer exits: DuckDB clears the flag when it prepares
+                    // and when it starts a query, so one interrupt can be lost.
+                    while !thread.is_finished() {
+                        handle.interrupt();
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                out
-            }
-            OutputColumn::Node {
-                label,
-                key_width,
-                props,
-                acl,
-                ..
-            } => {
-                let key = take(*key_width);
-                let values = take(props.len());
-                let acl_values = if *acl { take(6) } else { vec![] };
-                if all_null(&key) {
-                    return Ok(Out::Value(Value::Null));
+                let mut txn = thread.join()?;
+                if interrupted {
+                    // An interrupt aborts DuckDB's transaction; a failed restart surfaces as the
+                    // next query's source error.
+                    let _ = txn.txn.restart();
                 }
-                let idx = label_index(label)?;
-                // Every node a restricted reader gets is rechecked in Rust; a table without ACL
-                // columns is a node without ACL metadata.
-                if let Some(v) = &self.visibility {
-                    let (node_acl, doc) = if *acl {
-                        node_acl(&acl_values)
-                    } else {
-                        (None, false)
-                    };
-                    if !v.is_visible(node_acl.as_ref(), doc) {
-                        return Err(VirtualError::AclRecheck);
-                    }
-                }
-                let entity = entity_id(&key);
-                let mut p: BTreeMap<String, Value> = props
-                    .iter()
-                    .cloned()
-                    .zip(values)
-                    .filter(|(_, v)| !matches!(v, Value::Null))
-                    .collect();
-                p.insert("entity_id".into(), Value::Str(entity.clone()));
-                Out::Node(NodeOut {
-                    id: ids.node(idx, &entity)?,
-                    label: label.clone(),
-                    props: p,
-                    element_id: Some(format!("v:{label}:{entity}")),
-                })
+                Ok(txn)
             }
-            OutputColumn::Rel {
-                rel_type,
-                key_width,
-                props,
-                source_label,
-                target_label,
-                ..
-            } => {
-                let edge = m.edge(rel_type).ok_or_else(|| {
-                    VirtualError::Mapping(format!("unknown relationship type {rel_type}"))
-                })?;
-                let key = take(*key_width);
-                let source = take(edge.source.columns.len());
-                let target = take(edge.target.columns.len());
-                let values = take(props.len());
-                if all_null(&key) {
-                    return Ok(Out::Value(Value::Null));
-                }
-                let mut end =
-                    |label: &str, key: &[Value]| -> Result<(NodeId, String), VirtualError> {
-                        let entity = entity_id(key);
-                        Ok((
-                            ids.node(label_index(label)?, &entity)?,
-                            format!("v:{label}:{entity}"),
-                        ))
-                    };
-                let (start, start_element) = end(source_label, &source)?;
-                let (end_id, end_element) = end(target_label, &target)?;
-                let entity = entity_id(&key);
-                let p = props
-                    .iter()
-                    .cloned()
-                    .zip(values)
-                    .filter(|(_, v)| !matches!(v, Value::Null))
-                    .collect();
-                Out::Relationship(RelationshipOut {
-                    id: ids.rel(rel_type, &entity),
-                    element_id: format!("v:{rel_type}:{entity}"),
-                    start,
-                    end: end_id,
-                    start_element_id: Some(start_element),
-                    end_element_id: Some(end_element),
-                    rel_type: rel_type.clone(),
-                    props: p,
-                })
-            }
-        })
+        }
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        if self.producer.is_some() {
+            let _ = self.end(true);
+        }
     }
 }

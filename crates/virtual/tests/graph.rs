@@ -1624,3 +1624,157 @@ fn late_fetch_with_a_duplicate_key_keeps_limit_and_visibility() {
     };
     assert_eq!(c.props["name"], Value::Str("Ana".into()));
 }
+
+/// A streamed result read to the end: its fields, its pages' rows, and the transaction back.
+type Streamed = (Vec<String>, Vec<Vec<Vec<Out>>>, VirtualTxn);
+
+fn stream(
+    txn: VirtualTxn,
+    q: &str,
+    budget: ExternalQueryBudget,
+    page_rows: usize,
+) -> Result<Streamed, VirtualError> {
+    let mut s = txn
+        .start(q, &BTreeMap::new(), budget, page_rows)
+        .map_err(|(_, e)| e)?;
+    let fields = s.fields().to_vec();
+    let mut pages = vec![];
+    while let Some(page) = s.next()? {
+        pages.push(page.rows);
+    }
+    Ok((fields, pages, s.finish()?))
+}
+
+#[test]
+fn pages_concatenate_to_the_run_result() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let d2 = tempfile::tempdir().unwrap();
+    let gov = governed(d2.path());
+    let reader = vis(&["user:a"], None);
+    let cases: [(&VirtualGraph, Option<&ReadVisibility>, &str); 6] = [
+        (&g, None, "MATCH (c:Customer) RETURN c"),
+        (
+            &g,
+            None,
+            "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN c, b, p ORDER BY b.quantity DESC LIMIT 3",
+        ),
+        (
+            &g,
+            None,
+            "MATCH (c:Customer) OPTIONAL MATCH (c)-[b:BOUGHT]->(p:Product) \
+             RETURN c, b, p ORDER BY c.customer_id, b.quantity",
+        ),
+        (&gov, Some(&reader), "MATCH (c:Customer) RETURN c ORDER BY c.customer_id"),
+        (&g, None, "EXPLAIN MATCH (c:Customer) RETURN c"),
+        (&g, None, "MATCH (c:Customer) WHERE c.customer_id > 99 RETURN c"),
+    ];
+    for (g, v, q) in cases {
+        let whole = go(&mut g.begin(v).unwrap(), q, &[]).unwrap();
+        for page_rows in [1, 2, 1000] {
+            let (fields, pages, mut txn) =
+                stream(g.begin(v).unwrap(), q, budget(), page_rows).unwrap();
+            assert_eq!(fields, whole.fields, "{q}");
+            assert!(
+                pages.iter().all(|p| !p.is_empty() && p.len() <= page_rows),
+                "{q}"
+            );
+            assert_eq!(pages.concat(), whole.rows, "{q} in pages of {page_rows}");
+            // The transaction comes back usable.
+            assert_eq!(go(&mut txn, q, &[]).unwrap().rows.len(), whole.rows.len());
+        }
+    }
+    // A refusal hands the transaction back with the error.
+    let Err((mut txn, e)) =
+        g.begin(None)
+            .unwrap()
+            .start("CREATE (n:Customer)", &BTreeMap::new(), budget(), 10)
+    else {
+        panic!()
+    };
+    assert!(matches!(e, VirtualError::ReadOnly), "{e:?}");
+    assert_eq!(
+        go(&mut txn, "MATCH (c:Customer) RETURN c", &[])
+            .unwrap()
+            .rows
+            .len(),
+        5
+    );
+}
+
+#[test]
+fn stop_after_the_first_page_keeps_the_transaction() {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    let explain = "EXPLAIN MATCH (c:Customer) RETURN c";
+    let mut txn = g.begin(None).unwrap();
+    let before = go(&mut txn, explain, &[]).unwrap().rows;
+    let mut s = txn
+        .start(
+            "MATCH (c:Customer) RETURN c",
+            &BTreeMap::new(),
+            budget(),
+            100,
+        )
+        .map_err(|(_, e)| e)
+        .unwrap();
+    assert_eq!(s.next().unwrap().unwrap().rows.len(), 100);
+    let mut txn = s.stop();
+    assert_eq!(go(&mut txn, explain, &[]).unwrap().rows, before);
+    assert_eq!(
+        go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
+            .unwrap()
+            .rows,
+        [[int(4000)]]
+    );
+    // Stopped while the source is still computing its first row: DuckDB is interrupted.
+    let s = txn
+        .start(SLOW, &BTreeMap::new(), budget(), 100)
+        .map_err(|(_, e)| e)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let start = std::time::Instant::now();
+    let mut txn = s.stop();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(go(&mut txn, explain, &[]).unwrap().rows, before);
+    assert_eq!(
+        go(&mut txn, "MATCH (c:Customer) RETURN count(c)", &[])
+            .unwrap()
+            .rows,
+        [[int(4000)]]
+    );
+}
+
+#[test]
+fn a_result_larger_than_the_budget_streams_in_pages() {
+    let d = tempfile::tempdir().unwrap();
+    let g = big_graph(d.path());
+    let q = "MATCH (c:Customer) RETURN c";
+    let limited = || {
+        ExternalQueryBudget::begin(
+            &ExecutionLimits {
+                memory_bytes: 200_000,
+                timeout: None,
+            },
+            &pool(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    };
+    // Whole, the result does not fit.
+    let e = g
+        .begin(None)
+        .unwrap()
+        .run(q, &BTreeMap::new(), &mut limited())
+        .unwrap_err();
+    assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
+    // Page by page it does.
+    let (_, pages, _) = stream(g.begin(None).unwrap(), q, limited(), 50).unwrap();
+    assert_eq!(pages.len(), 80);
+    assert_eq!(pages.concat().len(), 4000);
+    // A page that alone exceeds the limit is the memory error.
+    let Err(e) = stream(g.begin(None).unwrap(), q, limited(), 4000) else {
+        panic!("one page of the whole result fits")
+    };
+    assert!(matches!(e, VirtualError::Memory(_)), "{e:?}");
+}
