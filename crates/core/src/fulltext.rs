@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const K1: f64 = 1.2;
@@ -51,54 +52,55 @@ impl Analyzer {
     }
 }
 
-/// Latin-1 Supplement and Latin Extended-A, lowercase input only; combining
-/// marks U+0300-U+036F are dropped.
+/// Letters that do not decompose canonically, mapped to their ASCII spelling.
 fn fold_char(c: char, out: &mut String) {
-    let s = match c {
-        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+    out.push_str(match c {
         'æ' => "ae",
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
-        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
-        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
-        'ð' | 'ď' | 'đ' => "d",
-        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
-        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
-        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
-        'ý' | 'ÿ' | 'ŷ' => "y",
+        'œ' => "oe",
+        'ø' => "o",
+        'ð' | 'đ' => "d",
+        'ħ' => "h",
+        'ł' | 'ŀ' => "l",
+        'ŋ' | 'ŉ' => "n",
+        'ı' => "i",
+        'ĳ' => "ij",
+        'ĸ' => "k",
+        'ſ' => "s",
         'þ' => "th",
         'ß' => "ss",
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
-        'ĥ' | 'ħ' => "h",
-        'ĳ' => "ij",
-        'ĵ' => "j",
-        'ķ' | 'ĸ' => "k",
-        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
-        'œ' => "oe",
-        'ŕ' | 'ŗ' | 'ř' => "r",
-        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => "s",
-        'ţ' | 'ť' | 'ŧ' => "t",
-        'ŵ' => "w",
-        'ź' | 'ż' | 'ž' => "z",
-        '\u{300}'..='\u{36f}' => "",
         _ => {
             out.push(c);
             return;
         }
-    };
-    out.push_str(s);
+    });
+}
+
+/// Lowercase, decompose (NFD), drop every combining mark, recompose (NFC so
+/// Hangul stays whole), then map the non-decomposable Latin letters.
+fn fold(word: &str) -> String {
+    let lower: String = word.chars().flat_map(char::to_lowercase).collect();
+    let stripped: String = lower
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect::<String>()
+        .nfc()
+        .collect();
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        fold_char(c, &mut out);
+    }
+    out
 }
 
 /// Lazy token stream; callers stop at `MAX_FIELD_TOKENS`.
+/// `StandardNoStopWords` does no normalization: NFC and NFD spellings differ.
+/// The 128-byte token limit applies after lowercasing and folding.
 pub fn tokens(analyzer: Analyzer, text: &str) -> impl Iterator<Item = String> + '_ {
     text.unicode_words().filter_map(move |w| {
-        let mut out = String::with_capacity(w.len());
-        for c in w.chars().flat_map(char::to_lowercase) {
-            if analyzer == Analyzer::StandardFolding {
-                fold_char(c, &mut out);
-            } else {
-                out.push(c);
-            }
-        }
+        let out = match analyzer {
+            Analyzer::StandardFolding => fold(w),
+            Analyzer::StandardNoStopWords => w.chars().flat_map(char::to_lowercase).collect(),
+        };
         (!out.is_empty() && out.len() <= MAX_TOKEN_BYTES).then_some(out)
     })
 }
@@ -185,7 +187,7 @@ pub fn parse_query(analyzer: Analyzer, text: &str) -> Result<FulltextQuery, Quer
                     ':' => return Err(syntax("field", i)),
                     '(' | ')' => return Err(syntax("group", i)),
                     '[' | ']' | '{' | '}' => return Err(syntax("range", i)),
-                    '!' if first => return Err(syntax("boolean keyword", i)),
+                    '!' if buf.is_empty() => return Err(syntax("boolean keyword", i)),
                     '&' | '|' if rest.starts_with("&&") || rest.starts_with("||") => {
                         return Err(syntax("boolean keyword", i));
                     }

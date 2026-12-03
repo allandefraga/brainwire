@@ -120,3 +120,47 @@ fn query_refusals_name_the_construct_and_offset() {
         "fulltext query has more than 32 distinct terms"
     );
 }
+
+#[test]
+fn nfc_and_nfd_agree_outside_the_latin_table() {
+    for (nfc, nfd, want) in [
+        ("й", "и\u{306}", "и"),
+        ("ế", "e\u{302}\u{301}", "e"),
+        ("ǎ", "a\u{30c}", "a"),
+        ("São", "Sa\u{303}o", "sao"),
+        ("ação", "ac\u{327}a\u{303}o", "acao"),
+    ] {
+        assert_eq!(toks(F, nfc), [want], "{nfc}");
+        assert_eq!(toks(F, nfd), [want], "{nfd}");
+    }
+    assert_eq!(toks(F, "한국어"), ["한국어"]);
+    assert_eq!(toks(F, "İstanbul ẞ"), ["istanbul", "ss"]);
+    assert_eq!(toks(N, "e\u{301}"), ["e\u{301}"]);
+}
+
+#[test]
+fn query_edge_cases() {
+    use Occur::*;
+    assert_eq!(q("+-x"), [("x".into(), Must)]);
+    for t in ["+", "", "  "] {
+        assert_eq!(parse_query(F, t), Err(QueryError::NoPositiveTerm), "{t:?}");
+    }
+    assert_eq!(q("a\\"), [("a".into(), Should)]);
+    assert_eq!(q("Sa\u{303}o"), [("sao".into(), Should)]);
+    for (t, off) in [("+!a", 1), ("-!a", 1), ("!a", 0)] {
+        assert_eq!(
+            parse_query(F, t),
+            Err(QueryError::Syntax {
+                construct: "boolean keyword",
+                offset: off
+            })
+        );
+    }
+    assert_eq!(
+        parse_query(F, "é*"),
+        Err(QueryError::Syntax {
+            construct: "prefix/wildcard",
+            offset: 2
+        })
+    );
+}
