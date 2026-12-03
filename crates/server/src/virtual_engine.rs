@@ -274,6 +274,20 @@ mod tests {
         (dir, databases)
     }
 
+    /// Waits until the test holds the last reference. The engine's query worker owns a
+    /// reference and releases it on its own thread after the engine is dropped; closing the
+    /// stores there while the test process exits aborts it in RocksDB on Linux.
+    fn settle(databases: Arc<Databases>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&databases) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a worker kept the stores"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn reserved(databases: &Databases) -> usize {
         databases.query_pool().usage().reserved_bytes
     }
@@ -301,6 +315,8 @@ mod tests {
         assert!(reserved(&databases) > 0);
         drop(result);
         assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
     }
 
     #[test]
@@ -317,6 +333,8 @@ mod tests {
         };
         assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
         assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
     }
 
     #[test]
@@ -330,8 +348,9 @@ mod tests {
         let query = vec![branch; 300].join(" UNION ALL ");
         let (done, finished) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
+        let shared = Arc::clone(&databases);
         let runner = std::thread::spawn(move || {
-            let mut engine = DbEngine::new(databases, "default".into()).unwrap();
+            let mut engine = DbEngine::new(shared, "default".into()).unwrap();
             engine.begin(Some("shop")).unwrap();
             let result = engine.run(Some("shop"), &query, &PackValue::Map(vec![]));
             let _ = done.send(result.err().map(|e| e.code));
@@ -342,6 +361,7 @@ mod tests {
         eprintln!("ended after {:?} with {code:?}", started.elapsed());
         // The thread owns the stores: let it close them before the test (and the process) ends.
         runner.join().unwrap();
+        settle(databases);
         assert_eq!(
             code.as_deref(),
             Some("Neo.ClientError.Statement.ExecutionTimedOut")
@@ -351,8 +371,10 @@ mod tests {
     #[test]
     fn an_unauthenticated_engine_is_refused() {
         let (_dir, databases) = fixture(1, 4096);
-        let mut engine = DbEngine::new_protected(databases, "default".into()).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
         let error = engine.begin(Some("shop")).unwrap_err();
         assert_eq!(error.code, "Neo.ClientError.Security.Forbidden");
+        drop(engine);
+        settle(databases);
     }
 }
