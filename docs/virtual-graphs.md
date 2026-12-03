@@ -6,10 +6,10 @@ into one DuckDB SQL statement, runs it against the source and returns the rows
 over Bolt. Nothing is copied into a stored graph, so there is no sync to run
 and no second copy to keep current.
 
-This is an experimental V1, unreleased. It is **read-only**, runs **pushdown
+This is experimental (0.26.0 betas). It is **read-only**, runs **pushdown
 queries only** (no local topology index yet), and exists only in a build with
 the `virtual-duckdb` feature: the default build and the published images have no
-virtual graphs. Only a standalone server loads them; cluster and replica nodes
+virtual graphs ([build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
 do not. Create or drop a graph, then **restart the server**; definitions load at
 start. Results stream from DuckDB and are materialised per query within the
 query budget. Brainwire never downloads DuckDB extensions at run time. Performance targets in the
@@ -30,7 +30,13 @@ graph LR
 DuckDB 1.5.5 is bundled by the `duckdb` crate, so no system DuckDB is needed:
 
 ```sh
-cargo build -p brainwire-server --features virtual-duckdb --bins
+cargo build --release -p brainwire-server --features virtual-duckdb --bins
+```
+
+Or build a container image with the feature (the published image has none):
+
+```sh
+docker build --build-arg FEATURES=virtual-duckdb -t brainwire:virtual .
 ```
 
 Optional settings, in the `[server]` table of the config file or as
@@ -48,8 +54,11 @@ installed or autoloaded.
 
 Each virtual graph opens its own DuckDB instance with these limits, so N graphs
 can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
-DuckDB never spills to disk: a sort or aggregate that needs more memory fails
-with the memory error (`Neo.TransientError.General.MemoryPressure`).
+DuckDB never spills to disk: a join, sort or aggregate that needs more memory
+fails with the memory error (`Neo.TransientError.General.MemoryPressure`,
+message `virtual graph source out of memory (server.virtual_duckdb_memory_mib)`).
+Raise the limit for large tables: a hash join builds over a whole table, so
+joining tables of millions of rows needs hundreds of MiB.
 
 ## 2. Describe the graph
 
@@ -80,9 +89,32 @@ Sample tables in `shop.duckdb`: `customers(id, name, region, allow)`,
 }
 ```
 
-A DuckLake source is
-`{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
-(`snapshot` is `"latest"` or a number; it is resolved once per Bolt transaction).
+### Sources
+
+```mermaid
+graph LR
+  F["duckdb: one file<br/>table, schema.table"] --> V[Virtual graph]
+  D["duckdb: a directory<br/>file.schema.table"] --> V
+  L["ducklake: catalog + data path<br/>pinned snapshot"] --> V
+```
+
+- **One DuckDB file:** `{"kind":"duckdb","path":"/data/shop.duckdb"}`. Tables
+  are `table` or `schema.table`.
+- **A directory of DuckDB files:** the same kind with a directory path,
+  `{"kind":"duckdb","path":"/data/export"}`. Every `*.duckdb` file in it is
+  attached read-only under its file name without the extension, and a table is
+  `file.schema.table`. This reads a per-element export (one file per label and
+  one per relationship type) in place, with no copy. Files added later are seen
+  after a restart.
+
+  ```json
+  {"label": "Person", "table": "n_Person.graph.n_Person", "key": ["entity_id"]}
+  ```
+
+- **DuckLake:**
+  `{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
+  (`snapshot` is `"latest"` or a number; it is resolved once per Bolt
+  transaction).
 
 **SQL/PGQ DDL** (`shop.sql`) describes the same structure. A companion JSON
 (`shop-companion.json`, passed as `--mapping`) holds what DDL cannot express:
@@ -241,7 +273,9 @@ errors as a stored graph:
 
 `CALL dbms.components()`, `CALL db.labels()`, `CALL db.relationshipTypes()`,
 `CALL db.propertyKeys()`, `CALL db.schema()`, `CALL db.indexes()`,
-`CALL db.showIndexes()` and `SHOW INDEXES`.
+`CALL db.showIndexes()` and `SHOW INDEXES`. `CALL db.memory()` reports the
+server's query memory pool, which virtual queries share with stored ones; as on
+a stored graph, only instance administrators may call it.
 
 A virtual graph has no indexes, so the index calls return no rows. A graph
 reading expression inside a procedure call is refused. Every other `CALL` is
@@ -253,7 +287,47 @@ To answer them, the server keeps one shared catalog host per process at
 `<data_dir>/.vgraphs/.catalog-host` (mode 0700). It is wiped the first time it
 is used after the server starts, so it holds nothing between runs.
 
-## 9. Limits
+## 9. Use from Python, agents and the terminal
+
+The Python client, the context API and the MCP server read a virtual graph like
+a stored one; writes fail with `NotSupported`.
+
+```python
+from brainwire import connect
+from brainwire.context import ContextClient
+
+with connect("bolt://127.0.0.1:7687", "shop", auth=("reader", token)) as graph:
+    print(graph.run_cypher("MATCH (c:Customer) RETURN count(c) AS n"))
+    print(ContextClient(graph).neighbors("Customer", "42", "ORDERED", "Product"))
+```
+
+```sh
+brainwire-mcp --database shop --auth-file reader.json   # Python 3.11 or newer
+brainwire shell --connect 127.0.0.1:7687 --graph shop  # ontology, memory, indexes, graph
+```
+
+The offline overview (`brainwire shell --overview`) opens local stores only; it
+lists stored graphs and points a virtual graph name at `--connect`.
+
+## 10. Measured on real per-element tables
+
+Release build on a laptop, 8 tables of 1,000,000 rows (4 labels, 4
+relationship types, UUID keys), read in place from a directory of DuckDB files
+by the Python driver, unrestricted reader:
+
+| Operation | Time |
+| --- | --- |
+| `vgraph create` (validates every table, 8M rows) | 1.9 s |
+| `count(n)` of a label | 8 ms |
+| Node by `entity_id`, one hop, 2-hop neighbourhood | 5–160 ms |
+| Keyset page of 500 ids | 28 ms |
+| Stream 1,000,000 rows of two columns | 14.6 s |
+
+A query that joins whole million-row tables before a `LIMIT` (for example
+`MATCH (n)-[r]->(m) RETURN n, m LIMIT 100`) can exceed the default 256 MiB and
+fail with the memory error.
+
+## 11. Limits
 
 - Pushdown only: multi-hop patterns run as SQL joins, with no local topology
   index and no cost guard yet.
@@ -263,8 +337,9 @@ is used after the server starts, so it holds nothing between runs.
 - Each `RUN` streams from DuckDB and is materialised within the query memory
   budget; the memory stays reserved until the result is consumed. DuckDB's own
   memory is per graph and never spills to disk (see section 1).
-- Graphs are loaded at server start; the source must be a DuckDB file or a
-  DuckLake catalog. Delta, Redshift and Iceberg are not implemented.
+- Graphs are loaded at server start; the source must be a DuckDB file, a
+  directory of DuckDB files or a DuckLake catalog. Delta, Redshift and Iceberg
+  are not implemented.
 - No freshness modes: one snapshot is pinned per Bolt transaction.
 - Only a standalone server loads virtual graphs; cluster and replica nodes do
   not.
@@ -279,5 +354,6 @@ is used after the server starts, so it holds nothing between runs.
   time.
 - Verification: `crates/server/tests/virtual_differential.py` loads the same
   data into stored graphs and compares a governed and an ungoverned virtual
-  graph with them for three readers (CI job `virtual`). No performance target
-  has been measured.
+  graph with them for three readers (CI job `virtual`), on three fixtures: one
+  file, a per-type table layout, and the same layout as a directory of files.
+  The design's performance targets have not been measured.

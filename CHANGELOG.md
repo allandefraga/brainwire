@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Read a directory of DuckDB files as one virtual-graph source: each
+  `*.duckdb` file is attached read-only under its name and tables are
+  `file.schema.table`, so a per-element export is read in place. The
+  differential oracle runs the per-type corpus on such a directory.
+- Answer `CALL db.memory()` on virtual graphs (instance administrators only,
+  as on stored graphs); the terminal's memory view works on them again.
+- Name the source memory limit (`server.virtual_duckdb_memory_mib`) when
+  DuckDB runs out, instead of reporting a zero-byte allocation.
+- `brainwire shell --overview --graph <virtual>` explains that virtual graphs
+  are inspected with `--connect`.
+- `docker build --build-arg FEATURES=virtual-duckdb` builds an image with
+  virtual graphs; the default image is unchanged.
+
 ## 0.26.0-beta.2 — experimental candidate
 
 - Widen the experimental virtual graph Cypher: `labels(n)` and its common

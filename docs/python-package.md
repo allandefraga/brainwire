@@ -1,6 +1,8 @@
 # Use Brainwire from Python
 
-You need Python 3.9 or newer and a Brainwire checkout. From the checkout, run:
+You need Python 3.9 or newer (3.11 or newer for the [MCP server](agent-mcp.md);
+the `python3` that ships with macOS is 3.9) and a Brainwire checkout. From the
+checkout, run:
 
 ```sh
 python3 scripts/setup_python.py
