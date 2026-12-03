@@ -3,18 +3,21 @@
 use brainwire_core::value::Value;
 
 pub(crate) struct SqlQuery {
-    pub with: Vec<(String, Select)>,
+    /// Named CTEs; several selects are one `UNION ALL`.
+    pub with: Vec<(String, Vec<Select>)>,
     pub body: Select,
     /// `(all, select)` pairs appended with `UNION [ALL]`.
     pub unions: Vec<(bool, Select)>,
 }
 
+#[derive(Clone)]
 pub(crate) enum SelectItem {
     /// `*`, or `* REPLACE (expr AS column, …)` when the list is not empty.
     Star(Vec<(SqlExpr, String)>),
     Expr(SqlExpr, Option<String>),
 }
 
+#[derive(Clone)]
 pub(crate) struct TableRef {
     /// `schema.table` is quoted per part; a CTE name is a plain one-part name.
     pub name: String,
@@ -23,22 +26,26 @@ pub(crate) struct TableRef {
     pub at_version: Option<u64>,
 }
 
+#[derive(Clone)]
 pub(crate) enum JoinKind {
     Inner,
     Left,
 }
 
+#[derive(Clone)]
 pub(crate) enum JoinSource {
     Table(TableRef),
     Sub(Box<Select>, String),
 }
 
+#[derive(Clone)]
 pub(crate) struct Join {
     pub kind: JoinKind,
     pub right: JoinSource,
     pub on: SqlExpr,
 }
 
+#[derive(Clone)]
 pub(crate) struct Select {
     pub distinct: bool,
     pub items: Vec<SelectItem>,
@@ -137,7 +144,10 @@ pub(crate) fn render(query: &SqlQuery, binds: &[Value]) -> String {
         let ctes: Vec<String> = query
             .with
             .iter()
-            .map(|(n, s)| format!("{} AS ({})", quote_ident(n), r.select(s)))
+            .map(|(n, s)| {
+                let s: Vec<String> = s.iter().map(|s| r.select(s)).collect();
+                format!("{} AS ({})", quote_ident(n), s.join(" UNION ALL "))
+            })
             .collect();
         out.push_str(&format!("WITH {} ", ctes.join(", ")));
     }
@@ -424,13 +434,26 @@ mod tests {
         }];
         let b = sel(tref("c", ""));
         let query = SqlQuery {
-            with: vec![("k".into(), sel(tref("z", "")))],
+            with: vec![("k".into(), vec![sel(tref("z", ""))])],
             body: a,
             unions: vec![(true, b)],
         };
         assert_eq!(
             render(&query, &[]),
             "WITH \"k\" AS (SELECT * FROM \"z\") (SELECT * FROM \"a\" AS \"x\" LEFT JOIN \"b\" AS \"y\" ON (\"x\".\"id\" = \"y\".\"id\")) UNION ALL (SELECT * FROM \"c\")"
+        );
+    }
+
+    #[test]
+    fn a_cte_of_several_selects_is_their_union_all() {
+        let query = SqlQuery {
+            with: vec![("u".into(), vec![sel(tref("a", "")), sel(tref("b", ""))])],
+            body: sel(tref("u", "")),
+            unions: vec![],
+        };
+        assert_eq!(
+            render(&query, &[]),
+            "WITH \"u\" AS (SELECT * FROM \"a\" UNION ALL SELECT * FROM \"b\") SELECT * FROM \"u\""
         );
     }
 

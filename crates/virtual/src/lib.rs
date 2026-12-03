@@ -7,6 +7,7 @@ pub mod discovery;
 #[cfg(feature = "duckdb")]
 pub mod duck;
 pub mod error;
+mod expand;
 #[cfg(feature = "duckdb")]
 pub mod graph;
 pub mod mapping;

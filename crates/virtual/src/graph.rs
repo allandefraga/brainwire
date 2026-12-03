@@ -324,15 +324,7 @@ impl VirtualTxn {
         for row in raw {
             rows.push(self.convert_row(&t.columns, row, &mut ids)?);
         }
-        let fields = t
-            .columns
-            .iter()
-            .map(|c| match c {
-                OutputColumn::Scalar { name }
-                | OutputColumn::Node { name, .. }
-                | OutputColumn::Rel { name, .. } => name.clone(),
-            })
-            .collect();
+        let fields = t.columns.iter().map(|c| c.name().to_string()).collect();
         Ok(QueryOutput { fields, rows })
     }
 
@@ -399,109 +391,130 @@ impl VirtualTxn {
         row: Vec<Value>,
         ids: &mut Interner,
     ) -> Result<Vec<Out>, VirtualError> {
-        let m = &self.graph.mapping;
-        let label_index = |label: &str| m.nodes.iter().position(|n| n.label == label);
         let mut at = row.into_iter();
+        columns
+            .iter()
+            .map(|c| self.convert(c, &mut at, ids))
+            .collect()
+    }
+
+    /// One output column from the next values of `at`.
+    fn convert(
+        &self,
+        c: &OutputColumn,
+        at: &mut std::vec::IntoIter<Value>,
+        ids: &mut Interner,
+    ) -> Result<Out, VirtualError> {
+        let m = &self.graph.mapping;
+        let label_index = |label: &str| {
+            m.nodes
+                .iter()
+                .position(|n| n.label == label)
+                .ok_or_else(|| VirtualError::Mapping(format!("unknown label {label}")))
+        };
         let mut take = |n: usize| -> Vec<Value> { at.by_ref().take(n).collect() };
-        let mut out = Vec::with_capacity(columns.len());
-        for c in columns {
-            out.push(match c {
-                OutputColumn::Scalar { .. } => Out::Value(take(1).remove(0)),
-                OutputColumn::Node {
-                    label,
-                    key_width,
-                    props,
-                    acl,
-                    ..
-                } => {
-                    let key = take(*key_width);
-                    let values = take(props.len());
-                    let acl_values = if *acl { take(6) } else { vec![] };
-                    if all_null(&key) {
-                        Out::Value(Value::Null)
-                    } else {
-                        let idx = label_index(label).ok_or_else(|| {
-                            VirtualError::Mapping(format!("unknown label {label}"))
-                        })?;
-                        // Every node a restricted reader gets is rechecked in Rust; a table
-                        // without ACL columns is a node without ACL metadata.
-                        if let Some(v) = &self.visibility {
-                            let (node_acl, doc) = if *acl {
-                                node_acl(&acl_values)
-                            } else {
-                                (None, false)
-                            };
-                            if !v.is_visible(node_acl.as_ref(), doc) {
-                                return Err(VirtualError::AclRecheck);
-                            }
-                        }
-                        let entity = entity_id(&key);
-                        let mut p: BTreeMap<String, Value> = props
-                            .iter()
-                            .cloned()
-                            .zip(values)
-                            .filter(|(_, v)| !matches!(v, Value::Null))
-                            .collect();
-                        p.insert("entity_id".into(), Value::Str(entity.clone()));
-                        Out::Node(NodeOut {
-                            id: ids.node(idx, &entity)?,
-                            label: label.clone(),
-                            props: p,
-                            element_id: Some(format!("v:{label}:{entity}")),
-                        })
+        Ok(match c {
+            OutputColumn::Scalar { .. } => Out::Value(take(1).remove(0)),
+            // Label (type) and entity id, then one slice per table: only the row's own slice
+            // has values, every other one reads as an absent variable.
+            OutputColumn::Union { slices, .. } => {
+                drop(take(2));
+                let mut out = Out::Value(Value::Null);
+                for s in slices {
+                    let o = self.convert(s, at, ids)?;
+                    if !matches!(o, Out::Value(Value::Null)) {
+                        out = o;
                     }
                 }
-                OutputColumn::Rel {
-                    rel_type,
-                    key_width,
-                    props,
-                    source_label,
-                    target_label,
-                    ..
-                } => {
-                    let edge = m.edge(rel_type).ok_or_else(|| {
-                        VirtualError::Mapping(format!("unknown relationship type {rel_type}"))
-                    })?;
-                    let key = take(*key_width);
-                    let source = take(edge.source.columns.len());
-                    let target = take(edge.target.columns.len());
-                    let values = take(props.len());
-                    if all_null(&key) {
-                        Out::Value(Value::Null)
+                out
+            }
+            OutputColumn::Node {
+                label,
+                key_width,
+                props,
+                acl,
+                ..
+            } => {
+                let key = take(*key_width);
+                let values = take(props.len());
+                let acl_values = if *acl { take(6) } else { vec![] };
+                if all_null(&key) {
+                    return Ok(Out::Value(Value::Null));
+                }
+                let idx = label_index(label)?;
+                // Every node a restricted reader gets is rechecked in Rust; a table without ACL
+                // columns is a node without ACL metadata.
+                if let Some(v) = &self.visibility {
+                    let (node_acl, doc) = if *acl {
+                        node_acl(&acl_values)
                     } else {
-                        let mut end =
-                            |label: &str,
-                             key: &[Value]|
-                             -> Result<(NodeId, String), VirtualError> {
-                                let idx = label_index(label).ok_or_else(|| {
-                                    VirtualError::Mapping(format!("unknown label {label}"))
-                                })?;
-                                let entity = entity_id(key);
-                                Ok((ids.node(idx, &entity)?, format!("v:{label}:{entity}")))
-                            };
-                        let (start, start_element) = end(source_label, &source)?;
-                        let (end_id, end_element) = end(target_label, &target)?;
-                        let entity = entity_id(&key);
-                        let p = props
-                            .iter()
-                            .cloned()
-                            .zip(values)
-                            .filter(|(_, v)| !matches!(v, Value::Null))
-                            .collect();
-                        Out::Relationship(RelationshipOut {
-                            id: ids.rel(rel_type, &entity),
-                            element_id: format!("v:{rel_type}:{entity}"),
-                            start,
-                            end: end_id,
-                            start_element_id: Some(start_element),
-                            end_element_id: Some(end_element),
-                            rel_type: rel_type.clone(),
-                            props: p,
-                        })
+                        (None, false)
+                    };
+                    if !v.is_visible(node_acl.as_ref(), doc) {
+                        return Err(VirtualError::AclRecheck);
                     }
                 }
-            });
-        }
-        Ok(out)
+                let entity = entity_id(&key);
+                let mut p: BTreeMap<String, Value> = props
+                    .iter()
+                    .cloned()
+                    .zip(values)
+                    .filter(|(_, v)| !matches!(v, Value::Null))
+                    .collect();
+                p.insert("entity_id".into(), Value::Str(entity.clone()));
+                Out::Node(NodeOut {
+                    id: ids.node(idx, &entity)?,
+                    label: label.clone(),
+                    props: p,
+                    element_id: Some(format!("v:{label}:{entity}")),
+                })
+            }
+            OutputColumn::Rel {
+                rel_type,
+                key_width,
+                props,
+                source_label,
+                target_label,
+                ..
+            } => {
+                let edge = m.edge(rel_type).ok_or_else(|| {
+                    VirtualError::Mapping(format!("unknown relationship type {rel_type}"))
+                })?;
+                let key = take(*key_width);
+                let source = take(edge.source.columns.len());
+                let target = take(edge.target.columns.len());
+                let values = take(props.len());
+                if all_null(&key) {
+                    return Ok(Out::Value(Value::Null));
+                }
+                let mut end =
+                    |label: &str, key: &[Value]| -> Result<(NodeId, String), VirtualError> {
+                        let entity = entity_id(key);
+                        Ok((
+                            ids.node(label_index(label)?, &entity)?,
+                            format!("v:{label}:{entity}"),
+                        ))
+                    };
+                let (start, start_element) = end(source_label, &source)?;
+                let (end_id, end_element) = end(target_label, &target)?;
+                let entity = entity_id(&key);
+                let p = props
+                    .iter()
+                    .cloned()
+                    .zip(values)
+                    .filter(|(_, v)| !matches!(v, Value::Null))
+                    .collect();
+                Out::Relationship(RelationshipOut {
+                    id: ids.rel(rel_type, &entity),
+                    element_id: format!("v:{rel_type}:{entity}"),
+                    start,
+                    end: end_id,
+                    start_element_id: Some(start_element),
+                    end_element_id: Some(end_element),
+                    rel_type: rel_type.clone(),
+                    props: p,
+                })
+            }
+        })
     }
 }

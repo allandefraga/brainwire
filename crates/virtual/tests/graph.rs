@@ -986,3 +986,250 @@ fn inspection_that_reads_graph_data_stays_refused() {
         vec![vec![st("Customer")]]
     );
 }
+
+// ---- Phase 3: union expansion of untyped, multi-type and unlabeled patterns
+
+const TEAMS: &str = "
+CREATE TABLE people(id VARCHAR, name VARCHAR, age BIGINT, allow VARCHAR[]);
+INSERT INTO people VALUES ('a','Ana',30,['user:a']), ('b','Bo',NULL,['user:b']), ('c','Cy',41,['user:a']);
+CREATE TABLE teams(tid VARCHAR, name VARCHAR, allow VARCHAR[]);
+INSERT INTO teams VALUES ('t1','Core',['user:a']), ('t2','Ops',NULL);
+CREATE TABLE knows(edge_id VARCHAR, from_id VARCHAR, to_id VARCHAR);
+INSERT INTO knows VALUES ('k1','a','b'), ('k2','b','a'), ('k3','c','c'), ('k4','a','c');
+CREATE TABLE member(edge_id VARCHAR, person VARCHAR, team VARCHAR, since BIGINT);
+INSERT INTO member VALUES ('m1','a','t1',2020), ('m2','b','t1',NULL), ('m3','a','t2',2021);";
+
+fn teams(dir: &Path, governed: bool) -> VirtualGraph {
+    let acl = if governed {
+        r#","acl":{"allow":"allow"}"#
+    } else {
+        ""
+    };
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":"PATH"}},"governed":{governed},
+ "nodes":[{{"label":"Person","table":"people","key":["id"],"properties":{{"name":"name","age":"age"}}{acl}}},
+          {{"label":"Team","table":"teams","key":["tid"],"properties":{{"name":"name"}}{acl}}}],
+ "edges":[{{"type":"KNOWS","table":"knows","key":["edge_id"],
+   "source":{{"label":"Person","columns":["from_id"]}},"target":{{"label":"Person","columns":["to_id"]}},"properties":{{}}}},
+  {{"type":"MEMBER_OF","table":"member","key":["edge_id"],
+   "source":{{"label":"Person","columns":["person"]}},"target":{{"label":"Team","columns":["team"]}},
+   "properties":{{"since":"since"}}}}]}}"#
+    );
+    graph_in(dir, TEAMS, &json)
+}
+
+fn strs(row: &[Out]) -> Vec<String> {
+    row.iter()
+        .map(|o| match o {
+            Out::Value(Value::Str(s)) => s.clone(),
+            Out::Value(Value::Int(i)) => i.to_string(),
+            Out::Value(Value::Bool(b)) => b.to_string(),
+            Out::Value(Value::Null) => "null".into(),
+            o => panic!("{o:?}"),
+        })
+        .collect()
+}
+
+fn table(g: &VirtualGraph, q: &str) -> Vec<Vec<String>> {
+    let mut r: Vec<_> = rows(g, q).iter().map(|r| strs(r)).collect();
+    r.sort();
+    r
+}
+
+#[test]
+fn untyped_neighbourhood_mixes_labels_and_types() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (a:Person {id: 'a'})-[r]-(n) RETURN type(r), labels(n)[0], n.entity_id, r.edge_id"
+        ),
+        [
+            ["KNOWS", "Person", "b", "k1"],
+            ["KNOWS", "Person", "b", "k2"],
+            ["KNOWS", "Person", "c", "k4"],
+            ["MEMBER_OF", "Team", "t1", "m1"],
+            ["MEMBER_OF", "Team", "t2", "m3"],
+        ]
+    );
+    // A self-loop is found once, from either end.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (c:Person {id: 'c'})-[r]-(n) RETURN r.edge_id, n.entity_id"
+        ),
+        [["k3", "c"], ["k4", "a"]]
+    );
+    // Undirected, both ends unbound: every relationship from both ends, a self-loop once.
+    assert_eq!(
+        table(&g, "MATCH (a)-[r]-(b) RETURN type(r), count(*)"),
+        [["KNOWS", "7"], ["MEMBER_OF", "6"]]
+    );
+    assert_eq!(
+        table(&g, "MATCH (a:Person)-[r:KNOWS|MEMBER_OF]->(b) WHERE a.entity_id = 'b' RETURN labels(b)[0], b.entity_id"),
+        [["Person", "a"], ["Team", "t1"]]
+    );
+}
+
+#[test]
+fn union_nodes_and_relationships_keep_their_own_label_and_properties() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    let out = rows(&g, "MATCH (n) RETURN n");
+    assert_eq!(out.len(), 5);
+    let mut seen = vec![];
+    for r in &out {
+        let Out::Node(n) = &r[0] else { panic!("{r:?}") };
+        seen.push(n.element_id.clone().unwrap());
+        if n.label == "Team" {
+            assert!(!n.props.contains_key("age"), "{n:?}");
+            assert!(n.props.contains_key("tid"), "{n:?}");
+        } else {
+            assert_eq!(n.label, "Person");
+            assert!(!n.props.contains_key("tid"), "{n:?}");
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "v:Person:a",
+            "v:Person:b",
+            "v:Person:c",
+            "v:Team:t1",
+            "v:Team:t2"
+        ]
+    );
+    // The same node reached through two branches is one id.
+    let out = rows(
+        &g,
+        "MATCH (a:Person {id: 'a'})-[r]->(n) RETURN r, n ORDER BY r.edge_id",
+    );
+    let rels: Vec<_> = out
+        .iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (Out::Relationship(r), Out::Node(n)) => {
+                assert_eq!(r.end, n.id);
+                (
+                    r.rel_type.clone(),
+                    r.element_id.clone(),
+                    r.end_element_id.clone().unwrap(),
+                )
+            }
+            o => panic!("{o:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rels,
+        [
+            ("KNOWS".into(), "v:KNOWS:k1".into(), "v:Person:b".into()),
+            ("KNOWS".into(), "v:KNOWS:k4".into(), "v:Person:c".into()),
+            (
+                "MEMBER_OF".into(),
+                "v:MEMBER_OF:m1".into(),
+                "v:Team:t1".into()
+            ),
+            (
+                "MEMBER_OF".into(),
+                "v:MEMBER_OF:m3".into(),
+                "v:Team:t2".into()
+            ),
+        ]
+    );
+    let Out::Relationship(m1) = &out[2][0] else {
+        panic!()
+    };
+    assert_eq!(m1.props["since"], Value::Int(2020));
+}
+
+#[test]
+fn union_expressions_follow_the_stored_graph() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (n) WHERE any(l IN labels(n) WHERE l IN ['Team']) OR n.age > 35 \
+             WITH n RETURN n.entity_id, n.name, labels(n)[0], size(labels(n)), n:Team, 'Person' IN labels(n), elementId(n)"
+        ),
+        [
+            ["c", "Cy", "Person", "1", "false", "true", "v:Person:c"],
+            ["t1", "Core", "Team", "1", "true", "false", "v:Team:t1"],
+            ["t2", "Ops", "Team", "1", "true", "false", "v:Team:t2"],
+        ]
+    );
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (a:Person)-[]-(n) RETURN count(DISTINCT n), count(n)"
+        ),
+        [["5", "10"]]
+    );
+    // A carried union node re-matched later keeps only the label the pattern allows.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (n) WITH n MATCH (n)-[:MEMBER_OF]->(t) RETURN n.entity_id, t.entity_id"
+        ),
+        [["a", "t1"], ["a", "t2"], ["b", "t1"]]
+    );
+    // OPTIONAL MATCH over a union keeps every outer row.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (p) OPTIONAL MATCH (p)-[r:MEMBER_OF|KNOWS]->(x {entity_id: 't1'}) RETURN p.entity_id, type(r), x.name"
+        ),
+        [
+            ["a", "MEMBER_OF", "Core"],
+            ["b", "MEMBER_OF", "Core"],
+            ["c", "null", "null"],
+            ["t1", "null", "null"],
+            ["t2", "null", "null"],
+        ]
+    );
+}
+
+#[test]
+fn relationships_in_one_match_are_distinct_across_branches() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), false);
+    // From b: k1 and k2 lead to a; from a, the second hop may not reuse the first edge.
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (x:Person {id: 'b'})-[r]-(y)-[s]-(z) RETURN r.edge_id, s.edge_id"
+        ),
+        [
+            ["k1", "k2"],
+            ["k1", "k4"],
+            ["k1", "m1"],
+            ["k1", "m3"],
+            ["k2", "k1"],
+            ["k2", "k4"],
+            ["k2", "m1"],
+            ["k2", "m3"],
+            ["m2", "m1"],
+        ]
+    );
+}
+
+#[test]
+fn union_nodes_are_filtered_and_rechecked_for_restricted_readers() {
+    let d = tempfile::tempdir().unwrap();
+    let g = teams(d.path(), true);
+    let a = vis(&["user:a"], None);
+    assert_eq!(count(&g, &a, "MATCH (n) RETURN count(n)"), 3); // a, c, t1
+    assert_eq!(
+        count(
+            &g,
+            &vis(&["user:nobody"], None),
+            "MATCH (n) RETURN count(n)"
+        ),
+        0
+    );
+    // A relationship needs both endpoints visible: a-c (k4), c-c (k3), a-t1 (m1).
+    assert_eq!(count(&g, &a, "MATCH ()-[r]->() RETURN count(r)"), 3);
+    let out = go(&mut g.begin(Some(&a)).unwrap(), "MATCH (n) RETURN n", &[]).unwrap();
+    assert_eq!(out.rows.len(), 3);
+}

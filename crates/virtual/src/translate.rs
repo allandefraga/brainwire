@@ -1,4 +1,4 @@
-//! Translates a fixed-length, directed Cypher query into one DuckDB statement.
+//! Translates a fixed-length Cypher query into one DuckDB statement.
 //!
 //! Every value (literals, parameters, constants taken from the mapping) is a bind. Identifiers
 //! come only from the validated mapping. Each `WITH` becomes a CTE whose columns are positional
@@ -8,15 +8,23 @@
 //! `LEFT JOIN` to a sub-select that holds the whole pattern and its own `WHERE`, correlated on
 //! the keys of the variables it reuses. `UNION` branches are translated independently and share
 //! the bind list.
+//!
+//! A `MATCH` binds each table combination its patterns allow (`expand`). When there are several
+//! (untyped or multi-type relationships, unlabeled nodes, undirected hops between unknown
+//! labels) the clause is a CTE with one select per combination (`UNION ALL`), and a variable
+//! whose table differs between them is a union: a label (type) column, the entity id text and
+//! one column group per table, NULL in rows of another table.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{
-    ArithOp, Clause, CmpOp, Direction, Expr, NodePat, Pattern, Projection, Quantifier, Query,
-    RelPat, TextOp, AGGREGATES,
+    ArithOp, Clause, CmpOp, Expr, NodePat, Pattern, Projection, Quantifier, Query, TextOp,
+    AGGREGATES,
 };
 
+use crate::expand::{combinations, Combo, Hop};
 use crate::mapping::{AclColumns, EdgeTable, VertexTable, VirtualMapping};
 use crate::sql::{
     render, BinOp, Join, JoinKind, JoinSource, Select, SelectItem, SqlExpr, SqlQuery, TableRef,
@@ -74,6 +82,24 @@ pub enum OutputColumn {
         source_label: String,
         target_label: String,
     },
+    /// A node or relationship whose label (type) differs per row: the label (type), the entity
+    /// id text, then the columns of each slice (a `Node` or `Rel` column, named like the
+    /// field). Only the slice of the row's own label is non-null.
+    Union {
+        name: String,
+        slices: Vec<OutputColumn>,
+    },
+}
+
+impl OutputColumn {
+    pub fn name(&self) -> &str {
+        match self {
+            OutputColumn::Scalar { name }
+            | OutputColumn::Node { name, .. }
+            | OutputColumn::Rel { name, .. }
+            | OutputColumn::Union { name, .. } => name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +155,7 @@ enum Ty {
 }
 
 /// A value not yet bound (so a dropped value never leaves an unused bind) or SQL.
+#[derive(Clone)]
 enum E {
     Val(Value),
     Sql(SqlExpr),
@@ -215,6 +242,21 @@ fn fold(op: BinOp, empty: bool, parts: Vec<SqlExpr>) -> SqlExpr {
         .unwrap_or(SqlExpr::Bool(empty))
 }
 
+fn select_of(items: Vec<SelectItem>, from: Option<TableRef>) -> Select {
+    Select {
+        distinct: false,
+        items,
+        from,
+        joins: vec![],
+        where_: None,
+        group_by: vec![],
+        having: None,
+        order: vec![],
+        limit: None,
+        offset: None,
+    }
+}
+
 fn col(alias: &str, c: &str) -> SqlExpr {
     SqlExpr::Column(Some(alias.into()), c.into())
 }
@@ -277,6 +319,63 @@ fn entity_id_sql(cols: Vec<SqlExpr>) -> SqlExpr {
     }
 }
 
+/// A vertex or edge table: what a union variable can be in a row.
+#[derive(Clone, Copy)]
+enum Tbl<'a> {
+    V(&'a VertexTable),
+    E(&'a EdgeTable),
+}
+
+impl<'a> Tbl<'a> {
+    /// The label or relationship type.
+    fn name(self) -> &'a str {
+        match self {
+            Tbl::V(v) => &v.label,
+            Tbl::E(e) => &e.rel_type,
+        }
+    }
+    fn table(self) -> &'a str {
+        match self {
+            Tbl::V(v) => &v.table,
+            Tbl::E(e) => &e.table,
+        }
+    }
+    fn key(self) -> &'a [String] {
+        match self {
+            Tbl::V(v) => &v.key,
+            Tbl::E(e) => &e.key,
+        }
+    }
+    fn props(self) -> &'a BTreeMap<String, String> {
+        match self {
+            Tbl::V(v) => &v.properties,
+            Tbl::E(e) => &e.properties,
+        }
+    }
+    fn same(self, o: Tbl) -> bool {
+        matches!((self, o), (Tbl::V(_), Tbl::V(_)) | (Tbl::E(_), Tbl::E(_)))
+            && self.name() == o.name()
+    }
+}
+
+/// A node or relationship variable whose label (type) differs per row: the rows of a `UNION
+/// ALL` over table combinations.
+struct Union<'a> {
+    /// The row's label or type; NULL exactly when the variable is absent.
+    disc: SqlExpr,
+    /// The row's entity id text.
+    eid: SqlExpr,
+    /// Each table the variable can be, with the alias and carried columns it is read from; the
+    /// columns of every other table are NULL in a row.
+    slices: Vec<(Tbl<'a>, String, Carried)>,
+    rel: bool,
+}
+
+/// Carried-column names of a union's label and entity id; `:` keeps them apart from table
+/// columns.
+const DISC: &str = "bw:disc";
+const EID: &str = "bw:eid";
+
 #[derive(Clone)]
 enum Var<'a> {
     /// `carried` maps table columns to the columns of a CTE or sub-select; `None` is a plain
@@ -297,6 +396,82 @@ enum Var<'a> {
         ty: Ty,
         nullable: bool,
     },
+    Union(Rc<Union<'a>>),
+}
+
+impl<'a> Var<'a> {
+    /// The alias and carried columns of table `t`, when the variable can be of it.
+    fn source(&self, t: Tbl<'a>) -> Option<(String, Option<Carried>)> {
+        match self {
+            Var::Node { v, alias, carried } if t.same(Tbl::V(v)) => {
+                Some((alias.clone(), carried.clone()))
+            }
+            Var::Rel { e, alias, carried } if t.same(Tbl::E(e)) => {
+                Some((alias.clone(), carried.clone()))
+            }
+            Var::Union(u) => u
+                .slices
+                .iter()
+                .find(|(x, ..)| x.same(t))
+                .map(|(_, a, c)| (a.clone(), Some(c.clone()))),
+            _ => None,
+        }
+    }
+}
+
+/// How a clause's result carries a variable: a scalar, the columns of one table, or a union.
+#[derive(Clone)]
+enum Slot<'a> {
+    Scalar,
+    Tables {
+        tables: Vec<Tbl<'a>>,
+        union: bool,
+        rel: bool,
+    },
+}
+
+fn slot_of<'a>(var: &Var<'a>) -> Slot<'a> {
+    let one = |t, rel| Slot::Tables {
+        tables: vec![t],
+        union: false,
+        rel,
+    };
+    match var {
+        Var::Scalar { .. } => Slot::Scalar,
+        Var::Node { v, .. } => one(Tbl::V(v), false),
+        Var::Rel { e, .. } => one(Tbl::E(e), true),
+        Var::Union(u) => Slot::Tables {
+            tables: u.slices.iter().map(|s| s.0).collect(),
+            union: true,
+            rel: u.rel,
+        },
+    }
+}
+
+/// A variable no combination can bind: absent in every row.
+fn absent<'a>(rel: bool) -> Var<'a> {
+    Var::Union(Rc::new(Union {
+        disc: SqlExpr::Null,
+        eid: SqlExpr::Null,
+        slices: vec![],
+        rel,
+    }))
+}
+
+/// The one label of a node variable (a constant, or a union's label column) and an expression
+/// that is NULL exactly when the variable is absent.
+fn node_label(var: &Var) -> Option<(E, SqlExpr)> {
+    let label = match var {
+        Var::Node { v, .. } => E::Val(Value::Str(v.label.clone())),
+        Var::Union(u) if !u.rel => E::Sql(u.disc.clone()),
+        _ => return None,
+    };
+    Some((label, first_key(var)?))
+}
+
+/// The node patterns of a pattern, in order.
+fn node_pats(p: &Pattern) -> impl Iterator<Item = &NodePat> {
+    std::iter::once(&p.start).chain(p.hops.iter().map(|(_, n)| n))
 }
 
 /// `(table column, SQL, is key)` of a node, in output order: key, properties, then the six ACL
@@ -346,28 +521,25 @@ fn rel_entries(
     out
 }
 
-/// What a node or relationship counts as in `count(x)`: its key, NULL when it is absent.
-fn ident(var: &Var) -> Option<SqlExpr> {
-    let (alias, carried, key) = match var {
-        Var::Node { v, alias, carried } => (alias, carried, &v.key),
-        Var::Rel { e, alias, carried } => (alias, carried, &e.key),
-        Var::Scalar { .. } => return None,
-    };
-    let keys: Vec<SqlExpr> = key
-        .iter()
-        .map(|k| vcol(alias, carried.as_ref(), k))
-        .collect();
-    if keys.len() == 1 {
-        return keys.into_iter().next();
+fn entries(
+    t: Tbl,
+    alias: &str,
+    carried: Option<&Carried>,
+    with_acl: bool,
+) -> Vec<(Option<String>, SqlExpr, bool)> {
+    match t {
+        Tbl::V(v) => node_entries(v, alias, carried, with_acl),
+        Tbl::E(e) => rel_entries(e, alias, carried),
     }
-    Some(entity_id_sql(keys))
 }
 
-/// The first key column of a node or relationship variable: NULL exactly when it is absent.
+/// The first key column of a node or relationship variable (a union's label): NULL exactly
+/// when it is absent.
 fn first_key(var: &Var) -> Option<SqlExpr> {
     match var {
         Var::Node { v, alias, carried } => Some(vcol(alias, carried.as_ref(), &v.key[0])),
         Var::Rel { e, alias, carried } => Some(vcol(alias, carried.as_ref(), &e.key[0])),
+        Var::Union(u) => Some(u.disc.clone()),
         Var::Scalar { .. } => None,
     }
 }
@@ -378,6 +550,67 @@ enum PField<'a> {
     Node(String, &'a VertexTable, Carried),
     Rel(String, &'a EdgeTable, Carried),
     Scalar(String, Ty, bool, String),
+    /// The label (type) and entity id columns, and each table's carried columns.
+    Union {
+        name: String,
+        disc: String,
+        eid: String,
+        slices: Vec<(Tbl<'a>, Carried)>,
+        rel: bool,
+    },
+}
+
+/// The variables of projected fields, read through `alias`.
+fn bind_fields<'a>(fields: Vec<PField<'a>>, alias: &str) -> Vec<(String, Var<'a>)> {
+    let alias = alias.to_string();
+    fields
+        .into_iter()
+        .map(|f| match f {
+            PField::Node(n, v, c) => (
+                n,
+                Var::Node {
+                    v,
+                    alias: alias.clone(),
+                    carried: Some(c),
+                },
+            ),
+            PField::Rel(n, e, c) => (
+                n,
+                Var::Rel {
+                    e,
+                    alias: alias.clone(),
+                    carried: Some(c),
+                },
+            ),
+            PField::Scalar(n, ty, nullable, column) => (
+                n,
+                Var::Scalar {
+                    alias: alias.clone(),
+                    column,
+                    ty,
+                    nullable,
+                },
+            ),
+            PField::Union {
+                name,
+                disc,
+                eid,
+                slices,
+                rel,
+            } => (
+                name,
+                Var::Union(Rc::new(Union {
+                    disc: col(&alias, &disc),
+                    eid: col(&alias, &eid),
+                    slices: slices
+                        .into_iter()
+                        .map(|(t, c)| (t, alias.clone(), c))
+                        .collect(),
+                    rel,
+                })),
+            ),
+        })
+        .collect()
 }
 
 struct Proj<'a> {
@@ -410,7 +643,9 @@ fn push_entries(
             format!("c{}", items.len())
         };
         let e = if grouping && is_key {
-            group_by.push(e.clone());
+            if !matches!(e, SqlExpr::Null) {
+                group_by.push(e.clone());
+            }
             e
         } else if grouping && c.is_some() {
             call("any_value", vec![e])
@@ -434,8 +669,9 @@ struct Cx<'a> {
     wh: Vec<SqlExpr>,
     /// Relationships already matched in the current `MATCH`: `(type, alias, table)`.
     clause_rels: Vec<(&'a str, String, &'a EdgeTable)>,
-    /// One CTE per `WITH` (and the one-row `dual`), shared by every `UNION` branch.
-    ctes: Vec<(String, Select)>,
+    /// One CTE per `WITH` (and the one-row `dual`, and each union of table combinations),
+    /// shared by every `UNION` branch.
+    ctes: Vec<(String, Vec<Select>)>,
     dual: bool,
     /// While translating an `OPTIONAL MATCH` sub-select: the enclosing scope, and the outer
     /// variables the pattern reused as `(name, alias of the inner copy)`.
@@ -443,34 +679,47 @@ struct Cx<'a> {
     corr: Vec<(String, String)>,
     agg_allowed: bool,
     in_agg: bool,
-    /// Quantifier variables bound to a constant (`any(l IN labels(n) WHERE …)`), innermost last.
-    consts: Vec<(String, Value)>,
+    /// Quantifier variables bound to the one label of `labels(n)` (`any(l IN labels(n) WHERE
+    /// …)`): a constant, or a union's label column; innermost last.
+    consts: Vec<(String, E)>,
+}
+
+fn table_column(name: &str, t: Tbl, with_acl: bool) -> OutputColumn {
+    let props = props_of(t.props(), t.key())
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    match t {
+        Tbl::V(v) => OutputColumn::Node {
+            name: name.into(),
+            label: v.label.clone(),
+            key_width: v.key.len(),
+            props,
+            acl: with_acl && v.acl.is_some(),
+        },
+        Tbl::E(e) => OutputColumn::Rel {
+            name: name.into(),
+            rel_type: e.rel_type.clone(),
+            key_width: e.key.len(),
+            props,
+            source_label: e.source.label.clone(),
+            target_label: e.target.label.clone(),
+        },
+    }
 }
 
 fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
     match f {
-        PField::Node(name, v, _) => OutputColumn::Node {
-            name: name.clone(),
-            label: v.label.clone(),
-            key_width: v.key.len(),
-            props: props_of(&v.properties, &v.key)
-                .into_iter()
-                .map(|(n, _)| n)
-                .collect(),
-            acl: with_acl && v.acl.is_some(),
-        },
-        PField::Rel(name, e, _) => OutputColumn::Rel {
-            name: name.clone(),
-            rel_type: e.rel_type.clone(),
-            key_width: e.key.len(),
-            props: props_of(&e.properties, &e.key)
-                .into_iter()
-                .map(|(n, _)| n)
-                .collect(),
-            source_label: e.source.label.clone(),
-            target_label: e.target.label.clone(),
-        },
+        PField::Node(name, v, _) => table_column(name, Tbl::V(v), with_acl),
+        PField::Rel(name, e, _) => table_column(name, Tbl::E(e), with_acl),
         PField::Scalar(name, ..) => OutputColumn::Scalar { name: name.clone() },
+        PField::Union { name, slices, .. } => OutputColumn::Union {
+            name: name.clone(),
+            slices: slices
+                .iter()
+                .map(|(t, _)| table_column(name, *t, with_acl))
+                .collect(),
+        },
     }
 }
 
@@ -507,13 +756,7 @@ pub fn translate(
         }
         let (select, cols) = cx.branch(clauses)?;
         let names = |c: &[OutputColumn]| -> Vec<String> {
-            c.iter()
-                .map(|c| match c {
-                    OutputColumn::Scalar { name }
-                    | OutputColumn::Node { name, .. }
-                    | OutputColumn::Rel { name, .. } => name.clone(),
-                })
-                .collect()
+            c.iter().map(|c| c.name().to_string()).collect()
         };
         if names(&cols) != names(&columns) {
             return semantic("all sub queries in a UNION must have the same field names".into());
@@ -583,7 +826,7 @@ impl<'a> Cx<'a> {
     fn with_clause(&mut self, p: &Projection) -> Res<()> {
         let Proj { select, fields } = self.projection(p, true)?;
         let (cte, w) = (self.cte("s"), self.alias("w"));
-        self.ctes.push((cte.clone(), select));
+        self.ctes.push((cte.clone(), vec![select]));
         self.from = Some(TableRef {
             name: cte,
             alias: w.clone(),
@@ -591,40 +834,14 @@ impl<'a> Cx<'a> {
         });
         self.joins.clear();
         self.wh.clear();
-        self.vars.clear();
         self.clause_rels.clear();
-        for f in fields {
-            let alias = w.clone();
-            self.vars.push(match f {
-                PField::Node(n, v, carried) => (
-                    n,
-                    Var::Node {
-                        v,
-                        alias,
-                        carried: Some(carried),
-                    },
-                ),
-                PField::Rel(n, e, carried) => (
-                    n,
-                    Var::Rel {
-                        e,
-                        alias,
-                        carried: Some(carried),
-                    },
-                ),
-                PField::Scalar(n, ty, nullable, column) => (
-                    n,
-                    Var::Scalar {
-                        alias,
-                        column,
-                        ty,
-                        nullable,
-                    },
-                ),
-            });
-        }
+        self.vars = bind_fields(fields, &w);
         // Cypher filters after ORDER BY / SKIP / LIMIT, i.e. on the projected rows.
-        if let Some(w) = &p.where_ {
+        self.filter(p.where_.as_ref())
+    }
+
+    fn filter(&mut self, where_: Option<&Expr>) -> Res<()> {
+        if let Some(w) = where_ {
             let t = self.expr(w)?;
             let e = self.sx(t.e);
             self.wh.push(e);
@@ -632,35 +849,39 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
-    /// The pattern and its own `WHERE` become a sub-select that is `LEFT JOIN`ed on the keys of
-    /// the variables it reuses; no match leaves the new variables NULL.
-    fn optional_match(&mut self, patterns: &[Pattern], where_: Option<&Expr>) -> Res<()> {
-        if self.from.is_none() {
-            if !self.dual {
-                self.dual = true;
-                self.ctes.push((
-                    DUAL.into(),
-                    Select {
-                        distinct: false,
-                        items: vec![SelectItem::Expr(SqlExpr::Bool(true), Some("d".into()))],
-                        from: None,
-                        joins: vec![],
-                        where_: None,
-                        group_by: vec![],
-                        having: None,
-                        order: vec![],
-                        limit: None,
-                        offset: None,
-                    },
-                ));
-            }
-            let u = self.alias("u");
-            self.from = Some(TableRef {
-                name: DUAL.into(),
-                alias: u,
-                at_version: None,
-            });
+    /// A block needs a source: the one-row `dual` CTE when no `MATCH` came before.
+    fn ensure_from(&mut self) {
+        if self.from.is_some() {
+            return;
         }
+        if !self.dual {
+            self.dual = true;
+            let one = SelectItem::Expr(SqlExpr::Bool(true), Some("d".into()));
+            self.ctes
+                .push((DUAL.into(), vec![select_of(vec![one], None)]));
+        }
+        let u = self.alias("u");
+        self.from = Some(TableRef {
+            name: DUAL.into(),
+            alias: u,
+            at_version: None,
+        });
+    }
+
+    /// The current block as a select of `items`.
+    fn close(&mut self, items: Vec<SelectItem>) -> Select {
+        let wh = std::mem::take(&mut self.wh);
+        Select {
+            joins: std::mem::take(&mut self.joins),
+            where_: (!wh.is_empty()).then(|| fold(BinOp::And, true, wh)),
+            ..select_of(items, self.from.take())
+        }
+    }
+
+    /// The pattern and its own `WHERE` become a sub-select that is `LEFT JOIN`ed on the
+    /// identity of the variables it reuses; no match leaves the new variables NULL.
+    fn optional_match(&mut self, patterns: &[Pattern], where_: Option<&Expr>) -> Res<()> {
+        self.ensure_from();
         let oalias = self.alias("o");
         self.outer = self.vars.clone();
         let saved = (
@@ -674,88 +895,104 @@ impl<'a> Cx<'a> {
         (self.from, self.joins, self.wh, self.vars, self.clause_rels) = saved;
         self.outer.clear();
         self.corr.clear();
-        let (select, on, new_vars) = sub?;
+        let (right, on, new_vars) = sub?;
         self.joins.push(Join {
             kind: JoinKind::Left,
-            right: JoinSource::Sub(Box::new(select), oalias),
+            right,
             on,
         });
         self.vars.extend(new_vars);
         Ok(())
     }
 
+    /// One select per table combination (a CTE of their `UNION ALL` when there are several),
+    /// each with the reused variables' identity for the join: the key of a node of one label,
+    /// the label and entity id of a union.
     #[allow(clippy::type_complexity)]
     fn optional_sub(
         &mut self,
         patterns: &[Pattern],
         where_: Option<&Expr>,
         oalias: &str,
-    ) -> Res<(Select, SqlExpr, Vec<(String, Var<'a>)>)> {
-        for p in patterns {
-            self.pattern(p)?;
+    ) -> Res<(JoinSource, SqlExpr, Vec<(String, Var<'a>)>)> {
+        let combos = self.combos(patterns)?;
+        let outer = self.outer.clone();
+        if combos.is_empty() {
+            let absent = self.absent(patterns, &outer);
+            self.vars.extend(absent.clone());
+            self.filter(where_)?;
+            let one = SelectItem::Expr(SqlExpr::Bool(true), Some("present".into()));
+            let sub = JoinSource::Sub(Box::new(select_of(vec![one], None)), oalias.into());
+            return Ok((sub, SqlExpr::Bool(false), absent));
         }
-        if let Some(w) = where_ {
-            let t = self.expr(w)?;
-            let e = self.sx(t.e);
-            self.wh.push(e);
-        }
-        let mut items = vec![SelectItem::Expr(
-            SqlExpr::Bool(true),
-            Some("present".into()),
-        )];
-        let mut on = vec![];
-        for (i, (name, inner)) in self.corr.iter().enumerate() {
-            let Some((_, Var::Node { v, alias, carried })) =
-                self.outer.iter().find(|(n, _)| n == name)
-            else {
-                continue;
-            };
-            for (j, k) in v.key.iter().enumerate() {
-                let jk = format!("jk{i}_{j}");
-                items.push(SelectItem::Expr(col(inner, k), Some(jk.clone())));
-                on.push(bin(
-                    BinOp::Eq,
-                    col(oalias, &jk),
-                    vcol(alias, carried.as_ref(), k),
-                ));
+        let slots = self.slots(patterns, &combos, &[], &outer);
+        let (mut selects, mut on, mut fields) = (vec![], vec![], vec![]);
+        for c in &combos {
+            self.from = None;
+            self.joins.clear();
+            self.wh.clear();
+            self.vars.clear();
+            self.corr.clear();
+            self.match_branch(patterns, where_, c)?;
+            let mut items = vec![SelectItem::Expr(
+                SqlExpr::Bool(true),
+                Some("present".into()),
+            )];
+            on.clear();
+            for (i, (name, inner)) in self.corr.clone().into_iter().enumerate() {
+                let found = |vars: &[(String, Var<'a>)]| {
+                    vars.iter()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, v)| v.clone())
+                };
+                let (Some(outer), Some(Var::Node { v, .. })) = (found(&outer), found(&self.vars))
+                else {
+                    continue;
+                };
+                match outer {
+                    Var::Union(u) => {
+                        let keys = v.key.iter().map(|k| col(&inner, k)).collect();
+                        let label = self.bind(Value::Str(v.label.clone()));
+                        let (jd, je) = (format!("jd{i}"), format!("je{i}"));
+                        let label = SqlExpr::Cast(bx(label), "VARCHAR".into());
+                        items.push(SelectItem::Expr(label, Some(jd.clone())));
+                        items.push(SelectItem::Expr(entity_id_sql(keys), Some(je.clone())));
+                        on.push(bin(BinOp::Eq, col(oalias, &jd), u.disc.clone()));
+                        on.push(bin(BinOp::Eq, col(oalias, &je), u.eid.clone()));
+                    }
+                    Var::Node { v, alias, carried } => {
+                        for (j, k) in v.key.iter().enumerate() {
+                            let jk = format!("jk{i}_{j}");
+                            items.push(SelectItem::Expr(col(&inner, k), Some(jk.clone())));
+                            on.push(bin(
+                                BinOp::Eq,
+                                col(oalias, &jk),
+                                vcol(&alias, carried.as_ref(), k),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
+            fields = self.project_slots(&slots, &mut items)?;
+            selects.push(self.close(items));
         }
-        let mut new_vars = vec![];
-        for (name, var) in &self.vars {
-            if self.corr.iter().any(|(n, _)| n == name) {
-                continue;
-            }
-            let entries = match var {
-                Var::Node { v, alias, .. } => node_entries(v, alias, None, self.acl_on()),
-                Var::Rel { e, alias, .. } => rel_entries(e, alias, None),
-                Var::Scalar { .. } => continue,
-            };
-            let carried = push_entries(entries, true, false, &mut items, &mut vec![]);
-            let carried = Some(carried);
-            let alias = oalias.to_string();
-            new_vars.push((
-                name.clone(),
-                match var {
-                    Var::Node { v, .. } => Var::Node { v, alias, carried },
-                    Var::Rel { e, .. } => Var::Rel { e, alias, carried },
-                    Var::Scalar { .. } => unreachable!(),
-                },
-            ));
-        }
-        let wh = std::mem::take(&mut self.wh);
-        let select = Select {
-            distinct: false,
-            items,
-            from: self.from.take(),
-            joins: std::mem::take(&mut self.joins),
-            where_: (!wh.is_empty()).then(|| fold(BinOp::And, true, wh)),
-            group_by: vec![],
-            having: None,
-            order: vec![],
-            limit: None,
-            offset: None,
+        let right = if selects.len() == 1 {
+            JoinSource::Sub(Box::new(selects.remove(0)), oalias.into())
+        } else {
+            let name = self.cte("u");
+            self.ctes.push((name.clone(), selects));
+            JoinSource::Table(TableRef {
+                name,
+                alias: oalias.into(),
+                at_version: None,
+            })
         };
-        Ok((select, fold(BinOp::And, true, on), new_vars))
+        Ok((
+            right,
+            fold(BinOp::And, true, on),
+            bind_fields(fields, oalias),
+        ))
     }
 
     fn alias(&mut self, prefix: &str) -> String {
@@ -818,19 +1055,12 @@ impl<'a> Cx<'a> {
             return self.table_ref(table, alias);
         }
         let name = self.cte(if filter.is_some() { "v" } else { "t" });
+        let from = Some(self.table_ref(table, ""));
         let select = Select {
-            distinct: false,
-            items: vec![SelectItem::Star(replace)],
-            from: Some(self.table_ref(table, "")),
-            joins: vec![],
             where_: filter,
-            group_by: vec![],
-            having: None,
-            order: vec![],
-            limit: None,
-            offset: None,
+            ..select_of(vec![SelectItem::Star(replace)], from)
         };
-        self.ctes.push((name.clone(), select));
+        self.ctes.push((name.clone(), vec![select]));
         TableRef {
             name,
             alias: alias.into(),
@@ -891,47 +1121,338 @@ impl<'a> Cx<'a> {
 
     // ---- patterns -------------------------------------------------------------------------
 
+    /// A clause binds each table combination its patterns allow (`expand`): one is a plain
+    /// join on the current block; none matches nothing; several are a CTE with one select per
+    /// combination (`UNION ALL`), each over a copy of the block, that the next clauses read.
     fn match_clause(&mut self, patterns: &[Pattern], where_: Option<&Expr>) -> Res<()> {
-        self.clause_rels.clear();
-        for p in patterns {
-            self.pattern(p)?;
+        let combos = self.combos(patterns)?;
+        match combos.as_slice() {
+            [c] => return self.match_branch(patterns, where_, c),
+            [] => {
+                self.ensure_from();
+                self.wh.push(SqlExpr::Bool(false));
+                let absent = self.absent(patterns, &self.vars);
+                self.vars.extend(absent);
+                return self.filter(where_);
+            }
+            _ => {}
         }
-        if let Some(w) = where_ {
-            let t = self.expr(w)?;
-            let e = self.sx(t.e);
-            self.wh.push(e);
+        let block = (
+            self.from.clone(),
+            self.joins.clone(),
+            self.wh.clone(),
+            self.vars.clone(),
+        );
+        let slots = self.slots(patterns, &combos, &block.3, &[]);
+        let (mut selects, mut fields) = (vec![], vec![]);
+        for c in &combos {
+            (self.from, self.joins, self.wh, self.vars) = block.clone();
+            self.match_branch(patterns, where_, c)?;
+            let mut items = vec![];
+            fields = self.project_slots(&slots, &mut items)?;
+            selects.push(self.close(items));
         }
+        let (name, w) = (self.cte("u"), self.alias("w"));
+        self.ctes.push((name.clone(), selects));
+        self.from = Some(TableRef {
+            name,
+            alias: w.clone(),
+            at_version: None,
+        });
+        self.joins.clear();
+        self.wh.clear();
+        self.vars = bind_fields(fields, &w);
         Ok(())
     }
 
-    /// `labels(n)` of a node variable: its one label, and the first key column that is NULL
-    /// exactly when the variable is an unmatched `OPTIONAL MATCH` one.
-    fn label_list(&self, e: &Expr) -> Res<Option<(String, SqlExpr)>> {
+    /// One combination of a clause, joined onto the current block.
+    fn match_branch(
+        &mut self,
+        patterns: &[Pattern],
+        where_: Option<&Expr>,
+        c: &Combo<'a>,
+    ) -> Res<()> {
+        self.clause_rels.clear();
+        self.restrict(patterns, c);
+        for (i, p) in patterns.iter().enumerate() {
+            self.pattern(p, &c.nodes[i], &c.hops[i])?;
+        }
+        self.filter(where_)
+    }
+
+    fn combos(&self, patterns: &[Pattern]) -> Res<Vec<Combo<'a>>> {
+        // The tables each node variable already has, from earlier clauses or the scope
+        // enclosing an OPTIONAL MATCH.
+        let mut bound = BTreeMap::new();
+        for np in patterns.iter().flat_map(node_pats) {
+            let Some(name) = &np.var else { continue };
+            let Some((_, var)) = self.vars.iter().chain(&self.outer).find(|(n, _)| n == name)
+            else {
+                continue;
+            };
+            let tables = match var {
+                Var::Node { v, .. } => vec![*v],
+                Var::Union(u) if !u.rel => u
+                    .slices
+                    .iter()
+                    .filter_map(|(t, ..)| match t {
+                        Tbl::V(v) => Some(*v),
+                        Tbl::E(_) => None,
+                    })
+                    .collect(),
+                Var::Rel { .. } | Var::Union(_) => {
+                    return semantic(format!("variable {name} is a relationship"))
+                }
+                Var::Scalar { .. } => return semantic(format!("variable {name} is not a node")),
+            };
+            bound.insert(name.clone(), tables);
+        }
+        combinations(self.m, patterns, &bound)
+    }
+
+    /// In one combination a union variable the patterns reuse is of one table: keep the rows of
+    /// that label and read the variable as that table.
+    fn restrict(&mut self, patterns: &[Pattern], c: &Combo<'a>) {
+        for (p, pat) in patterns.iter().enumerate() {
+            for (np, v) in node_pats(pat).zip(&c.nodes[p]) {
+                let Some(name) = &np.var else { continue };
+                let Some(at) = self.vars.iter().position(|(n, _)| n == name) else {
+                    continue;
+                };
+                let Var::Union(u) = &self.vars[at].1 else {
+                    continue;
+                };
+                let disc = u.disc.clone();
+                let Some((alias, carried)) = self.vars[at].1.source(Tbl::V(v)) else {
+                    continue;
+                };
+                self.vars[at].1 = Var::Node { v, alias, carried };
+                let label = self.bind(Value::Str(v.label.clone()));
+                self.wh.push(bin(BinOp::Eq, disc, label));
+            }
+        }
+    }
+
+    /// The named variables of `patterns` outside `scope`, bound as absent.
+    fn absent(&self, patterns: &[Pattern], scope: &[(String, Var<'a>)]) -> Vec<(String, Var<'a>)> {
+        let mut out: Vec<(String, Var<'a>)> = vec![];
+        for p in patterns {
+            let rels = p.hops.iter().map(|(r, _)| (&r.var, true));
+            for (name, rel) in node_pats(p).map(|n| (&n.var, false)).chain(rels) {
+                let Some(name) = name else { continue };
+                if !scope.iter().chain(&out).any(|(n, _)| n == name) {
+                    out.push((name.clone(), absent(rel)));
+                }
+            }
+        }
+        out
+    }
+
+    /// The layout of the variables a clause leaves bound: those of `base` keep theirs, those the
+    /// patterns bind (except the ones in `outer`) take the tables of every combination, a union
+    /// when there are several.
+    fn slots(
+        &self,
+        patterns: &[Pattern],
+        combos: &[Combo<'a>],
+        base: &[(String, Var<'a>)],
+        outer: &[(String, Var<'a>)],
+    ) -> Vec<(String, Slot<'a>)> {
+        let mut out: Vec<(String, Slot<'a>)> =
+            base.iter().map(|(n, v)| (n.clone(), slot_of(v))).collect();
+        let order = |t: &Tbl| match t {
+            Tbl::V(v) => self.m.nodes.iter().position(|x| x.label == v.label),
+            Tbl::E(e) => self.m.edges.iter().position(|x| x.rel_type == e.rel_type),
+        };
+        let mut add = |name: &Option<String>, rel: bool, found: Vec<Tbl<'a>>| {
+            let Some(name) = name else { return };
+            if outer.iter().any(|(n, _)| n == name) {
+                return;
+            }
+            let mut tables: Vec<Tbl<'a>> = vec![];
+            for t in found {
+                if !tables.iter().any(|x| x.same(t)) {
+                    tables.push(t);
+                }
+            }
+            tables.sort_by_key(order);
+            let slot = Slot::Tables {
+                union: tables.len() > 1,
+                tables,
+                rel,
+            };
+            match out.iter_mut().find(|(n, _)| n == name) {
+                Some(s) => s.1 = slot,
+                None => out.push((name.clone(), slot)),
+            }
+        };
+        for (p, pat) in patterns.iter().enumerate() {
+            for (i, np) in node_pats(pat).enumerate() {
+                add(
+                    &np.var,
+                    false,
+                    combos.iter().map(|c| Tbl::V(c.nodes[p][i])).collect(),
+                );
+                if let Some((rel, _)) = pat.hops.get(i) {
+                    add(
+                        &rel.var,
+                        true,
+                        combos.iter().map(|c| Tbl::E(c.hops[p][i].edge)).collect(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Projects every slot's variable, in a `WITH`-style carried layout.
+    fn project_slots(
+        &mut self,
+        slots: &[(String, Slot<'a>)],
+        items: &mut Vec<SelectItem>,
+    ) -> Res<Vec<PField<'a>>> {
+        let mut fields = vec![];
+        for (name, slot) in slots {
+            let var = self.var(name)?;
+            fields.push(self.project(name, &var, slot, true, false, items, &mut vec![])?);
+        }
+        Ok(fields)
+    }
+
+    /// Appends variable `var` to a projection as `slot`: a scalar's column, the columns of the
+    /// variable's one table, or a union: label (type) and entity id, then one column group per
+    /// table, NULL where the variable is not of it. Grouping keeps one row per key (per label
+    /// and entity id for a union) and carries every other column along.
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &mut self,
+        name: &str,
+        var: &Var<'a>,
+        slot: &Slot<'a>,
+        with: bool,
+        grouping: bool,
+        items: &mut Vec<SelectItem>,
+        group_by: &mut Vec<SqlExpr>,
+    ) -> Res<PField<'a>> {
+        let acl = self.acl_on();
+        let tables = match (slot, var) {
+            (
+                Slot::Scalar,
+                Var::Scalar {
+                    alias,
+                    column,
+                    ty,
+                    nullable,
+                },
+            ) => {
+                let w = format!("w{}", items.len());
+                items.push(SelectItem::Expr(col(alias, column), Some(w.clone())));
+                return Ok(PField::Scalar(name.into(), *ty, *nullable, w));
+            }
+            (Slot::Tables { tables, union, rel }, _) => (tables, *union, *rel),
+            _ => return semantic(format!("variable {name} changed kind")),
+        };
+        let (tables, union, rel) = tables;
+        if !union {
+            let t = tables[0];
+            let Some((alias, carried)) = var.source(t) else {
+                return semantic(format!("variable {name} is not a {}", t.name()));
+            };
+            let c = push_entries(
+                entries(t, &alias, carried.as_ref(), acl),
+                with,
+                grouping,
+                items,
+                group_by,
+            );
+            return Ok(match t {
+                Tbl::V(v) => PField::Node(name.into(), v, c),
+                Tbl::E(e) => PField::Rel(name.into(), e, c),
+            });
+        }
+        let (disc, eid) = self.identity(var);
+        let head = vec![
+            (Some(DISC.into()), disc, true),
+            (Some(EID.into()), eid, true),
+        ];
+        let head = push_entries(head, with, grouping, items, group_by);
+        let mut slices = vec![];
+        for &t in tables {
+            let cols = match var.source(t) {
+                Some((alias, carried)) => entries(t, &alias, carried.as_ref(), acl)
+                    .into_iter()
+                    .map(|(c, e, _)| (c, e, false))
+                    .collect(),
+                None => entries(t, "", None, acl)
+                    .into_iter()
+                    .map(|(c, _, _)| (c, SqlExpr::Null, false))
+                    .collect(),
+            };
+            slices.push((t, push_entries(cols, with, grouping, items, group_by)));
+        }
+        let pos = |k: &str| head.get(k).cloned().unwrap_or_default();
+        Ok(PField::Union {
+            name: name.into(),
+            disc: pos(DISC),
+            eid: pos(EID),
+            slices,
+            rel,
+        })
+    }
+
+    /// The label (type) and entity id text of a node or relationship variable.
+    fn identity(&mut self, var: &Var<'a>) -> (SqlExpr, SqlExpr) {
+        let (t, alias, carried) = match var {
+            Var::Union(u) => return (u.disc.clone(), u.eid.clone()),
+            Var::Node { v, alias, carried } => (Tbl::V(v), alias, carried),
+            Var::Rel { e, alias, carried } => (Tbl::E(e), alias, carried),
+            Var::Scalar { .. } => return (SqlExpr::Null, SqlExpr::Null),
+        };
+        let keys: Vec<SqlExpr> = t
+            .key()
+            .iter()
+            .map(|k| vcol(alias, carried.as_ref(), k))
+            .collect();
+        let label = self.bind(Value::Str(t.name().into()));
+        let label = SqlExpr::Cast(bx(label), "VARCHAR".into());
+        (null_if_absent(keys[0].clone(), label), entity_id_sql(keys))
+    }
+
+    /// What a node or relationship counts as in `count(x)`: its key (a union's label and entity
+    /// id), NULL when it is absent.
+    fn ident(&mut self, var: &Var<'a>) -> Option<SqlExpr> {
+        if let Var::Union(u) = var {
+            // A label has no `:`, so `label:id` is one value per node.
+            let sep = self.bind(Value::Str(":".into()));
+            let head = bin(BinOp::Concat, u.disc.clone(), sep);
+            return Some(bin(BinOp::Concat, head, u.eid.clone()));
+        }
+        let (alias, carried, key) = match var {
+            Var::Node { v, alias, carried } => (alias, carried, &v.key),
+            Var::Rel { e, alias, carried } => (alias, carried, &e.key),
+            _ => return None,
+        };
+        let keys: Vec<SqlExpr> = key
+            .iter()
+            .map(|k| vcol(alias, carried.as_ref(), k))
+            .collect();
+        if keys.len() == 1 {
+            return keys.into_iter().next();
+        }
+        Some(entity_id_sql(keys))
+    }
+
+    /// `labels(n)` of a node variable: its one label (a constant, or a union's label column),
+    /// and an expression that is NULL exactly when the variable is an unmatched `OPTIONAL
+    /// MATCH` one.
+    fn label_list(&self, e: &Expr) -> Res<Option<(E, SqlExpr)>> {
         let Expr::Call { name, args, .. } = e else {
             return Ok(None);
         };
         let (true, [Expr::Var(v)]) = (name.eq_ignore_ascii_case("labels"), args.as_slice()) else {
             return Ok(None);
         };
-        let var = self.var(v)?;
-        let Var::Node { v, .. } = &var else {
-            return Ok(None);
-        };
-        let first = first_key(&var).expect("a node has a key");
-        Ok(Some((v.label.clone(), first)))
-    }
-
-    /// The label a node pattern is already known to carry: its own, or the one of the variable
-    /// it re-uses.
-    fn known_label(&self, np: &NodePat) -> Option<String> {
-        if let Some(l) = np.labels.first() {
-            return Some(l.clone());
-        }
-        let name = np.var.as_ref()?;
-        match self.vars.iter().chain(&self.outer).find(|(n, _)| n == name) {
-            Some((_, Var::Node { v, .. })) => Some(v.label.clone()),
-            _ => None,
-        }
+        Ok(node_label(&self.var(v)?))
     }
 
     /// An edge table read in both orientations, for an undirected hop over a self-typed edge:
@@ -943,27 +1464,15 @@ impl<'a> Cx<'a> {
         let table = self.source_ref(&e.table, "", None);
         let ints = [0, 1].map(|i| SqlExpr::Cast(bx(self.bind(Value::Int(i))), "BIGINT".into()));
         let both = self.cte("x");
-        self.ctes.push((
-            both.clone(),
-            Select {
-                distinct: false,
-                items: vec![
-                    SelectItem::Star(vec![]),
-                    SelectItem::Expr(
-                        call("unnest", vec![call("list_value", ints.to_vec())]),
-                        Some("bw_o".into()),
-                    ),
-                ],
-                from: Some(table),
-                joins: vec![],
-                where_: None,
-                group_by: vec![],
-                having: None,
-                order: vec![],
-                limit: None,
-                offset: None,
-            },
-        ));
+        let items = vec![
+            SelectItem::Star(vec![]),
+            SelectItem::Expr(
+                call("unnest", vec![call("list_value", ints.to_vec())]),
+                Some("bw_o".into()),
+            ),
+        ];
+        self.ctes
+            .push((both.clone(), vec![select_of(items, Some(table))]));
         let column = |c: &String| SqlExpr::Column(None, c.clone());
         let forward = bin(
             BinOp::Eq,
@@ -983,103 +1492,30 @@ impl<'a> Cx<'a> {
             apart.push(bin(BinOp::Ne, column(s), column(t)));
         }
         let name = self.cte("y");
-        self.ctes.push((
-            name.clone(),
-            Select {
-                distinct: false,
-                items,
-                from: Some(TableRef {
-                    name: both,
-                    alias: String::new(),
-                    at_version: None,
-                }),
-                joins: vec![],
-                where_: Some(bin(
-                    BinOp::Or,
-                    forward.clone(),
-                    fold(BinOp::Or, false, apart),
-                )),
-                group_by: vec![],
-                having: None,
-                order: vec![],
-                limit: None,
-                offset: None,
-            },
-        ));
+        let from = TableRef {
+            name: both,
+            alias: String::new(),
+            at_version: None,
+        };
+        let select = Select {
+            where_: Some(bin(
+                BinOp::Or,
+                forward.clone(),
+                fold(BinOp::Or, false, apart),
+            )),
+            ..select_of(items, Some(from))
+        };
+        self.ctes.push((name.clone(), vec![select]));
         name
     }
 
-    fn hop_edge(&self, rel: &RelPat) -> Res<&'a EdgeTable> {
-        if rel.length.is_some() {
-            return unsup("variable-length relationship");
-        }
-        let ty = match rel.types.as_slice() {
-            [] => return unsup("untyped relationship"),
-            [t] => t,
-            _ => return unsup("multiple relationship types"),
-        };
-        match self.m.edge(ty) {
-            Some(e) => Ok(e),
-            None => semantic(format!("unknown relationship type {ty}")),
-        }
-    }
-
-    fn pattern(&mut self, p: &Pattern) -> Res<()> {
-        if p.path.is_some() {
-            return unsup("path variable");
-        }
-        let edges: Vec<&'a EdgeTable> = p
-            .hops
-            .iter()
-            .map(|(r, _)| self.hop_edge(r))
-            .collect::<Res<_>>()?;
-        let near = |e: &'a EdgeTable, d: Direction| {
-            if d == Direction::Out {
-                &e.source
-            } else {
-                &e.target
-            }
-        };
-        let far = |e: &'a EdgeTable, d: Direction| {
-            if d == Direction::Out {
-                &e.target
-            } else {
-                &e.source
-            }
-        };
-        // An undirected hop keeps the orientations the known labels allow. One left: it is a
-        // directed hop. Both left (a self-typed edge): both are read, see `symmetric_edge`.
-        // None left: no row can match, the directed form below adds the `FALSE`.
-        let mut dirs: Vec<(Direction, bool)> = vec![];
-        let mut left = self.known_label(&p.start);
-        for ((rel, to), e) in p.hops.iter().zip(&edges) {
-            let right = self.known_label(to);
-            let fits = |d: Direction| {
-                left.as_deref().is_none_or(|l| l == near(e, d).label)
-                    && right.as_deref().is_none_or(|r| r == far(e, d).label)
-            };
-            let dir = match rel.direction {
-                Direction::Both => match (fits(Direction::Out), fits(Direction::In)) {
-                    (true, true) if e.source.label == e.target.label => (Direction::Out, true),
-                    (true, true) => return unsup("undirected relationship"),
-                    (false, true) => (Direction::In, false),
-                    _ => (Direction::Out, false),
-                },
-                d => (d, false),
-            };
-            left = Some(far(e, dir.0).label.clone());
-            dirs.push(dir);
-        }
-
-        let hint = dirs.first().map(|(d, _)| near(edges[0], *d).label.as_str());
-        let (mut cur_v, mut cur) = self.node(&p.start, hint, None)?;
-        for (((rel, to), e), (dir, both)) in p.hops.iter().zip(&edges).zip(&dirs) {
-            let (n, f) = (near(e, *dir), far(e, *dir));
-            if cur_v.label != n.label {
-                self.wh.push(SqlExpr::Bool(false));
-            }
+    fn pattern(&mut self, p: &Pattern, nodes: &[&'a VertexTable], hops: &[Hop<'a>]) -> Res<()> {
+        let mut cur = self.node(&p.start, nodes[0], None)?;
+        for (((rel, to), h), v) in p.hops.iter().zip(hops).zip(&nodes[1..]) {
+            let e = h.edge;
+            let (n, f) = (h.near(), h.far());
             let ralias = self.alias("r");
-            let (ncols, fcols, edges) = if *both {
+            let (ncols, fcols, edges) = if h.both {
                 let cte = self.symmetric_edge(e);
                 let name = |p: &str| -> Vec<String> {
                     (0..n.columns.len()).map(|i| format!("bw_{p}{i}")).collect()
@@ -1137,69 +1573,38 @@ impl<'a> Cx<'a> {
                     },
                 ));
             }
+            let var = Var::Rel {
+                e,
+                alias: ralias.clone(),
+                carried: None,
+            };
             for (k, v) in &rel.props {
-                let lhs = self.prop_tx(
-                    &Var::Rel {
-                        e,
-                        alias: ralias.clone(),
-                        carried: None,
-                    },
-                    k,
-                );
+                let lhs = self.prop_tx(&var, k)?;
                 let rhs = self.expr(v)?;
                 let c = self.cmp(CmpOp::Eq, lhs, rhs);
                 let c = self.sx(c.e);
                 self.wh.push(c);
             }
-            (cur_v, cur) = self.node(to, Some(&f.label), Some((&ralias, &fcols)))?;
+            cur = self.node(to, v, Some((&ralias, &fcols)))?;
         }
         Ok(())
     }
 
-    /// Introduces (or re-uses) the node `np`; `link` ties its key to the columns of an edge alias.
-    /// Returns the node's table and its key columns as SQL.
+    /// Introduces (or reuses) the node `np` as table `v`, which its combination chose; `link`
+    /// ties its key to the columns of an edge alias. Returns its key columns as SQL.
     fn node(
         &mut self,
         np: &NodePat,
-        hint: Option<&str>,
+        v: &'a VertexTable,
         link: Option<(&str, &[String])>,
-    ) -> Res<(&'a VertexTable, Vec<SqlExpr>)> {
-        if np.labels.len() > 1 {
-            return unsup("multiple labels");
-        }
-        let explicit = np.labels.first().map(String::as_str);
-        let find = |vars: &[(String, Var<'a>)]| {
-            np.var
-                .as_ref()
-                .and_then(|n| vars.iter().find(|(x, _)| x == n))
-                .map(|(_, v)| v.clone())
-        };
-        let bound = find(&self.vars);
-        // In an OPTIONAL MATCH sub-select a reused outer node is scanned again and correlated.
-        let mut reused: Option<&'a VertexTable> = None;
-        if bound.is_none() {
-            match find(&self.outer) {
-                Some(Var::Node { v, .. }) => reused = Some(v),
-                Some(Var::Rel { .. }) => {
-                    return semantic(format!(
-                        "variable {} is a relationship",
-                        np.var.as_deref().unwrap_or("")
-                    ))
-                }
-                Some(Var::Scalar { .. }) => {
-                    return semantic(format!(
-                        "variable {} is not a node",
-                        np.var.as_deref().unwrap_or("")
-                    ))
-                }
-                None => {}
-            }
-        }
-        let (v, alias, carried) = match bound {
-            Some(Var::Node { v, alias, carried }) => {
-                if [explicit, hint].into_iter().flatten().any(|l| l != v.label) {
-                    self.wh.push(SqlExpr::Bool(false));
-                }
+    ) -> Res<Vec<SqlExpr>> {
+        let bound = np
+            .var
+            .as_ref()
+            .and_then(|n| self.vars.iter().find(|(x, _)| x == n))
+            .map(|(_, v)| v.clone());
+        let (alias, carried) = match bound {
+            Some(Var::Node { alias, carried, .. }) => {
                 if let Some((ea, cols)) = link {
                     for (kc, ec) in v.key.iter().zip(cols) {
                         self.wh.push(bin(
@@ -1209,38 +1614,16 @@ impl<'a> Cx<'a> {
                         ));
                     }
                 }
-                (v, alias, carried)
+                (alias, carried)
             }
-            Some(Var::Rel { .. }) => {
-                return semantic(format!(
-                    "variable {} is a relationship",
-                    np.var.as_deref().unwrap_or("")
-                ))
-            }
-            Some(Var::Scalar { .. }) => {
+            // `combos` refused relationships and scalars, and `restrict` resolved unions.
+            Some(_) => {
                 return semantic(format!(
                     "variable {} is not a node",
                     np.var.as_deref().unwrap_or("")
                 ))
             }
             None => {
-                let base = reused.map(|v| v.label.as_str());
-                for l in [explicit, hint].into_iter().flatten() {
-                    if base.is_some_and(|b| b != l) {
-                        self.wh.push(SqlExpr::Bool(false));
-                    }
-                }
-                if let (Some(l), Some(h)) = (explicit, hint) {
-                    if l != h {
-                        self.wh.push(SqlExpr::Bool(false));
-                    }
-                }
-                let Some(label) = base.or(hint).or(explicit) else {
-                    return unsup("unlabeled node");
-                };
-                let Some(v) = self.m.vertex(label) else {
-                    return semantic(format!("unknown label {label}"));
-                };
                 let alias = self.alias("n");
                 let t = self.vertex_ref(v, &alias);
                 if self.from.is_none() {
@@ -1268,7 +1651,9 @@ impl<'a> Cx<'a> {
                     self.wh.push(SqlExpr::IsNull(bx(col(&alias, k)), true));
                 }
                 if let Some(n) = &np.var {
-                    if reused.is_some() {
+                    // In an OPTIONAL MATCH sub-select a reused outer node is scanned again and
+                    // correlated.
+                    if self.outer.iter().any(|(x, _)| x == n) {
                         self.corr.push((n.clone(), alias.clone()));
                     }
                     self.vars.push((
@@ -1280,7 +1665,7 @@ impl<'a> Cx<'a> {
                         },
                     ));
                 }
-                (v, alias, None)
+                (alias, None)
             }
         };
         let var = Var::Node {
@@ -1289,23 +1674,22 @@ impl<'a> Cx<'a> {
             carried: carried.clone(),
         };
         for (k, e) in &np.props {
-            let lhs = self.prop_tx(&var, k);
+            let lhs = self.prop_tx(&var, k)?;
             let rhs = self.expr(e)?;
             let c = self.cmp(CmpOp::Eq, lhs, rhs);
             let c = self.sx(c.e);
             self.wh.push(c);
         }
-        let keys = v
-            .key
+        Ok(v.key
             .iter()
             .map(|k| vcol(&alias, carried.as_ref(), k))
-            .collect();
-        Ok((v, keys))
+            .collect())
     }
 
     // ---- expressions ----------------------------------------------------------------------
 
-    fn prop_tx(&self, var: &Var<'a>, name: &str) -> Tx {
+    fn prop_tx(&self, var: &Var<'a>, name: &str) -> Res<Tx> {
+        let string = Ty::Known(ScalarKind::String);
         let (alias, carried, table, key, props) = match var {
             Var::Node { v, alias, carried } => {
                 (alias, carried.as_ref(), &v.table, &v.key, &v.properties)
@@ -1313,16 +1697,46 @@ impl<'a> Cx<'a> {
             Var::Rel { e, alias, carried } => {
                 (alias, carried.as_ref(), &e.table, &e.key, &e.properties)
             }
-            Var::Scalar { .. } => return Tx::null(),
+            Var::Scalar { .. } => return Ok(Tx::null()),
+            Var::Union(u) if name == "entity_id" => {
+                return Ok(Tx::sql(u.eid.clone(), string, true))
+            }
+            // Only the row's own table has non-NULL columns: the first non-NULL one is it.
+            Var::Union(u) => {
+                let (mut parts, mut ty) = (vec![], Ty::Unknown);
+                for (t, alias, carried) in &u.slices {
+                    let found = props_of(t.props(), t.key())
+                        .into_iter()
+                        .find(|(n, _)| n == name);
+                    let Some((_, c)) = found else { continue };
+                    let cty = self.column_ty(t.table(), &c);
+                    if let (Ty::Known(a), Ty::Known(b)) = (ty, cty) {
+                        if a != b {
+                            return unsup("property with different types across labels");
+                        }
+                    }
+                    if cty != Ty::Unknown {
+                        ty = cty;
+                    }
+                    parts.push(vcol(alias, Some(carried), &c));
+                }
+                return Ok(match parts.len() {
+                    0 => Tx::null(),
+                    1 => Tx::sql(parts.remove(0), ty, true),
+                    _ => Tx::sql(call("coalesce", parts), ty, true),
+                });
+            }
         };
         if name == "entity_id" {
             let keys = key.iter().map(|k| vcol(alias, carried, k)).collect();
-            return Tx::sql(entity_id_sql(keys), Ty::Known(ScalarKind::String), true);
+            return Ok(Tx::sql(entity_id_sql(keys), string, true));
         }
-        match props_of(props, key).into_iter().find(|(n, _)| n == name) {
-            Some((_, c)) => Tx::sql(vcol(alias, carried, &c), self.column_ty(table, &c), true),
-            None => Tx::null(),
-        }
+        Ok(
+            match props_of(props, key).into_iter().find(|(n, _)| n == name) {
+                Some((_, c)) => Tx::sql(vcol(alias, carried, &c), self.column_ty(table, &c), true),
+                None => Tx::null(),
+            },
+        )
     }
 
     /// `null` when a nullable operand is null, else `tail`.
@@ -1468,13 +1882,15 @@ impl<'a> Cx<'a> {
                     return semantic(format!("{name}() takes a variable"));
                 };
                 let var = self.var(v)?;
-                match (name, var.clone()) {
-                    // Constant for a present variable, NULL for an unmatched OPTIONAL one.
-                    ("labels", Var::Node { v, .. }) => {
-                        let b = self.bind(Value::Str(v.label.clone()));
+                match (name, &var) {
+                    // One label: a constant for a present variable, NULL for an unmatched one.
+                    ("labels", Var::Node { .. }) | ("labels", Var::Union(_)) => {
+                        let Some((label, first)) = node_label(&var) else {
+                            return semantic("labels() applied to a relationship".into());
+                        };
+                        let l = self.sx(label);
                         let list =
-                            SqlExpr::Cast(bx(call("list_value", vec![b])), "VARCHAR[]".into());
-                        let first = first_key(&var).expect("a node has a key");
+                            SqlExpr::Cast(bx(call("list_value", vec![l])), "VARCHAR[]".into());
                         Ok(Tx::sql(null_if_absent(first, list), k(StringList), true))
                     }
                     ("type", Var::Rel { e, .. }) => {
@@ -1482,21 +1898,23 @@ impl<'a> Cx<'a> {
                         let first = first_key(&var).expect("a relationship has a key");
                         Ok(Tx::sql(null_if_absent(first, b), k(Str), true))
                     }
+                    ("type", Var::Union(u)) if u.rel => Ok(Tx::sql(u.disc.clone(), k(Str), true)),
                     ("elementid", Var::Node { v, alias, carried }) => {
-                        let keys = v
-                            .key
-                            .iter()
-                            .map(|k| vcol(&alias, carried.as_ref(), k))
-                            .collect();
-                        Ok(self.element_id(&v.label, entity_id_sql(keys)))
+                        let keys = v.key.iter().map(|k| vcol(alias, carried.as_ref(), k));
+                        Ok(self.element_id(&v.label, entity_id_sql(keys.collect())))
                     }
                     ("elementid", Var::Rel { e, alias, carried }) => {
-                        let keys = e
-                            .key
-                            .iter()
-                            .map(|k| vcol(&alias, carried.as_ref(), k))
-                            .collect();
-                        Ok(self.element_id(&e.rel_type, entity_id_sql(keys)))
+                        let keys = e.key.iter().map(|k| vcol(alias, carried.as_ref(), k));
+                        Ok(self.element_id(&e.rel_type, entity_id_sql(keys.collect())))
+                    }
+                    ("elementid", Var::Union(_)) => {
+                        let (disc, eid) = self.identity(&var);
+                        let (prefix, sep) = (
+                            self.bind(Value::Str("v:".into())),
+                            self.bind(Value::Str(":".into())),
+                        );
+                        let head = bin(BinOp::Concat, bin(BinOp::Concat, prefix, disc), sep);
+                        Ok(Tx::sql(bin(BinOp::Concat, head, eid), k(Str), true))
                     }
                     _ => semantic(format!("{name}() applied to the wrong kind of variable")),
                 }
@@ -1548,7 +1966,8 @@ impl<'a> Cx<'a> {
         let int = Ty::Known(ScalarKind::Integer);
         // `count(n)` of a node or relationship counts its key.
         if let (Some(Expr::Var(v)), "count") = (args.first(), name) {
-            if let Some(id) = ident(&self.var(v)?) {
+            let var = self.var(v)?;
+            if let Some(id) = self.ident(&var) {
                 return Ok(Tx::sql(agg("count", id), int, false));
             }
         }
@@ -1646,15 +2065,11 @@ impl<'a> Cx<'a> {
                 None => semantic(format!("missing parameter ${p}")),
             },
             Expr::Var(v) if self.consts.iter().any(|(n, _)| n == v) => {
-                let value = self
-                    .consts
-                    .iter()
-                    .rev()
-                    .find(|(n, _)| n == v)
-                    .unwrap()
-                    .1
-                    .clone();
-                Tx::val(&value)
+                let (_, e) = self.consts.iter().rev().find(|(n, _)| n == v).unwrap();
+                Ok(match e.clone() {
+                    E::Val(value) => Tx::val(&value)?,
+                    E::Sql(s) => Tx::sql(s, Ty::Known(ScalarKind::String), true),
+                })
             }
             Expr::Var(v) => match self.var(v)? {
                 Var::Scalar {
@@ -1666,7 +2081,7 @@ impl<'a> Cx<'a> {
                 _ => unsup("node or relationship used as a value"),
             },
             Expr::Prop(base, name) => match &**base {
-                Expr::Var(v) => Ok(self.prop_tx(&self.var(v)?, name)),
+                Expr::Var(v) => self.prop_tx(&self.var(v)?, name),
                 _ => unsup("property access on a value"),
             },
             Expr::Call {
@@ -1732,9 +2147,14 @@ impl<'a> Cx<'a> {
             }
             Expr::In(a, list) => {
                 if let Some((label, first)) = self.label_list(list)? {
-                    // `x IN labels(n)` is `x IN [<its one label>]`, NULL for an absent variable.
-                    let one = Expr::List(vec![Expr::Literal(Value::Str(label))]);
-                    let t = self.expr(&Expr::In(a.clone(), Box::new(one)))?;
+                    // `x IN labels(n)` is `x = <its one label>`, NULL for an absent variable.
+                    let a = self.expr(a)?;
+                    let label = Tx {
+                        nullable: matches!(label, E::Sql(_)),
+                        e: label,
+                        ty: Ty::Known(ScalarKind::String),
+                    };
+                    let t = self.cmp(CmpOp::Eq, a, label);
                     let e = self.sx(t.e);
                     return Ok(Tx::boolean(null_if_absent(first, e)));
                 }
@@ -1781,15 +2201,21 @@ impl<'a> Cx<'a> {
                     return unsup("label test on a value");
                 };
                 let var = self.var(v)?;
-                let Var::Node { v, .. } = &var else {
-                    return semantic("label test on a relationship".into());
-                };
                 if labels.len() > 1 {
                     return unsup("multiple labels");
                 }
-                let holds = labels.first().is_some_and(|l| *l == v.label);
+                let holds = match &var {
+                    Var::Node { v, .. } => {
+                        SqlExpr::Bool(labels.first().is_some_and(|l| *l == v.label))
+                    }
+                    Var::Union(u) if !u.rel => {
+                        let l = self.bind(Value::Str(labels.first().cloned().unwrap_or_default()));
+                        bin(BinOp::Eq, u.disc.clone(), l)
+                    }
+                    _ => return semantic("label test on a relationship".into()),
+                };
                 let first = first_key(&var).expect("a node has a key");
-                Ok(Tx::boolean(null_if_absent(first, SqlExpr::Bool(holds))))
+                Ok(Tx::boolean(null_if_absent(first, holds)))
             }
             Expr::Index(base, index) => {
                 let (Some((label, first)), Some(k)) = (self.label_list(base)?, int_literal(index))
@@ -1800,7 +2226,7 @@ impl<'a> Cx<'a> {
                 if k != 0 && k != -1 {
                     return Ok(Tx::null());
                 }
-                let b = self.bind(Value::Str(label));
+                let b = self.sx(label);
                 Ok(Tx::sql(
                     null_if_absent(first, b),
                     Ty::Known(ScalarKind::String),
@@ -1863,7 +2289,7 @@ impl<'a> Cx<'a> {
                 };
                 // Over the one-element `labels(n)`, `any`, `all` and `single` are the predicate
                 // itself and `none` its negation; an absent variable makes the list NULL.
-                self.consts.push((var.clone(), Value::Str(label)));
+                self.consts.push((var.clone(), label));
                 let p = self.expr(predicate);
                 self.consts.pop();
                 let p = self.sx(p?.e);
@@ -1939,15 +2365,11 @@ impl<'a> Cx<'a> {
                 _ => None,
             };
             match var {
-                Some(Var::Node { v, alias, carried }) => {
-                    let entries = node_entries(v, &alias, carried.as_ref(), self.acl_on());
-                    let cols = push_entries(entries, with, grouping, &mut items, &mut group_by);
-                    out.push(PField::Node(name.clone(), v, cols));
-                }
-                Some(Var::Rel { e, alias, carried }) => {
-                    let entries = rel_entries(e, &alias, carried.as_ref());
-                    let cols = push_entries(entries, with, grouping, &mut items, &mut group_by);
-                    out.push(PField::Rel(name.clone(), e, cols));
+                Some(var @ (Var::Node { .. } | Var::Rel { .. } | Var::Union(_))) => {
+                    let slot = slot_of(&var);
+                    let f =
+                        self.project(name, &var, &slot, with, grouping, &mut items, &mut group_by)?;
+                    out.push(f);
                 }
                 _ => {
                     let t = self.expr(expr)?;

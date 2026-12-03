@@ -322,25 +322,9 @@ fn refuses_path_variable() {
     );
 }
 #[test]
-fn refuses_undirected_relationship_with_unknown_endpoints() {
-    assert_eq!(
-        refused("MATCH (a)-[:BOUGHT]-(b) RETURN a"),
-        "undirected relationship"
-    );
-}
-#[test]
-fn refuses_untyped_relationship() {
-    assert_eq!(
-        refused("MATCH (a:Customer)-[]->(b:Product) RETURN a"),
-        "untyped relationship"
-    );
-}
-#[test]
-fn refuses_multiple_relationship_types() {
-    assert_eq!(
-        refused("MATCH (a:Customer)-[:BOUGHT|VIEWED]->(b:Product) RETURN a"),
-        "multiple relationship types"
-    );
+fn unknown_type_among_alternatives_is_semantic() {
+    let m = semantic("MATCH (a:Customer)-[:BOUGHT|VIEWED]->(b:Product) RETURN a");
+    assert!(m.contains("VIEWED"), "{m}");
 }
 #[test]
 fn refuses_multiple_labels() {
@@ -968,4 +952,235 @@ fn undirected_self_typed_relationship_reads_both_orientations_once() {
         "MATCH (a:Customer) OPTIONAL MATCH (a)-[r:KNOWS]-(b) RETURN a.name, b.name, r.since",
         &[],
     );
+}
+
+// ---- phase 3: union expansion of untyped, multi-type and unlabeled patterns -----------------
+
+fn union_slices(c: &OutputColumn) -> Vec<String> {
+    match c {
+        OutputColumn::Union { slices, .. } => slices
+            .iter()
+            .map(|s| match s {
+                OutputColumn::Node { label, .. } => label.clone(),
+                OutputColumn::Rel { rel_type, .. } => rel_type.clone(),
+                s => panic!("{s:?}"),
+            })
+            .collect(),
+        c => panic!("expected a union column, got {c:?}"),
+    }
+}
+
+fn branches(t: &Translation) -> usize {
+    t.sql.matches(" UNION ALL ").count() + 1
+}
+
+#[test]
+fn untyped_neighbourhood_expands_to_the_possible_edge_tables() {
+    // From a Customer: BOUGHT outward (to a Product) and KNOWS both ways (self-typed, read once
+    // in both orientations); BOUGHT inward would need a Product start, so it is pruned.
+    let t = ok(
+        "MATCH (c:Customer {customer_id: $id})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c",
+        &[("id", Value::Int(1))],
+    );
+    assert_eq!(branches(&t), 2, "{}", t.sql);
+    assert!(t.sql.contains("\"order_lines\"") && t.sql.contains("\"referrals\""));
+    assert!(!t.sql.contains("\"regions\""), "{}", t.sql);
+    assert_eq!(t.columns.len(), 3);
+    assert!(t.sql.contains("GROUP BY"), "{}", t.sql);
+}
+
+#[test]
+fn unlabeled_node_is_a_union_of_every_label() {
+    let t = ok("MATCH (n) RETURN n", &[]);
+    assert_eq!(branches(&t), 3, "{}", t.sql);
+    assert_eq!(
+        union_slices(&t.columns[0]),
+        ["Customer", "Product", "Region"]
+    );
+    let t = ok(
+        "MATCH (n {entity_id: $id}) RETURN n",
+        &[("id", Value::Str("7".into()))],
+    );
+    assert_eq!(branches(&t), 3, "{}", t.sql);
+    // Every value stays a bind, discriminator constants included.
+    assert!(!t.sql.contains("'"), "{}", t.sql);
+    assert!(
+        t.binds.contains(&Value::Str("Region".into())),
+        "{:?}",
+        t.binds
+    );
+}
+
+#[test]
+fn multi_type_relationship_is_a_union_of_its_types() {
+    let t = ok(
+        "MATCH (a:Customer {customer_id: 1})-[r:BOUGHT|KNOWS]->(b) RETURN r, b",
+        &[],
+    );
+    assert_eq!(branches(&t), 2, "{}", t.sql);
+    assert_eq!(union_slices(&t.columns[0]), ["BOUGHT", "KNOWS"]);
+    assert_eq!(union_slices(&t.columns[1]), ["Customer", "Product"]);
+}
+
+#[test]
+fn undirected_hop_between_unknown_endpoints_reads_both_orientations() {
+    let t = ok(
+        "MATCH (a)-[:BOUGHT]-(b) RETURN labels(a)[0] AS a, count(*) AS c",
+        &[],
+    );
+    assert_eq!(branches(&t), 2, "{}", t.sql);
+}
+
+#[test]
+fn one_possible_combination_is_a_plain_join() {
+    let t = ok("MATCH (a:Customer)-[r]->(b:Product) RETURN r", &[]);
+    assert!(!t.sql.contains("UNION"), "{}", t.sql);
+    assert!(matches!(&t.columns[0], OutputColumn::Rel { rel_type, .. } if rel_type == "BOUGHT"));
+    // Unlabeled, but only one table can hold it.
+    let t = ok("MATCH (a)-[r]->(b:Product) RETURN a", &[]);
+    assert!(matches!(&t.columns[0], OutputColumn::Node { label, .. } if label == "Customer"));
+}
+
+#[test]
+fn an_impossible_pattern_matches_nothing() {
+    // A Product is never the source of a relationship.
+    for q in [
+        "MATCH (a:Product)-[r]->(b) RETURN count(r) AS c",
+        "MATCH (a:Region)-[r:BOUGHT|KNOWS]-(b) RETURN r",
+        "MATCH (a:Customer) OPTIONAL MATCH (a)<-[r:BOUGHT]-(b) RETURN a.name, r, b",
+    ] {
+        let t = ok(q, &[]);
+        assert!(t.sql.contains("FALSE"), "{q}: {}", t.sql);
+    }
+}
+
+#[test]
+fn more_than_64_table_combinations_are_refused() {
+    // Each undirected untyped hop from a Customer has two continuations (BOUGHT to a Product,
+    // KNOWS to a Customer) and one from a Product: seven hops give 55 combinations, eight 89.
+    let chain = |hops: usize| {
+        let mut q = String::from("MATCH (n0)");
+        for i in 1..=hops {
+            q.push_str(&format!("-[]-(n{i})"));
+        }
+        q + " RETURN count(*) AS c"
+    };
+    assert_eq!(branches(&ok(&chain(7), &[])), 55);
+    assert_eq!(
+        refused(&chain(8)),
+        "ambiguous pattern (too many table combinations)"
+    );
+}
+
+#[test]
+fn union_variables_read_their_discriminator() {
+    let t = ok(
+        "MATCH (n) WHERE n.name IS NOT NULL WITH n \
+         RETURN labels(n) AS l, labels(n)[0] AS f, labels(n)[1] AS g, size(labels(n)) AS s, \
+         'Customer' IN labels(n) AS i, n:Product AS p, n.entity_id AS id, elementId(n) AS e, \
+         n.name AS nm, any(x IN labels(n) WHERE x IN $types) AS q",
+        &[("types", Value::List(vec![Value::Str("Product".into())]))],
+    );
+    assert_eq!(t.columns.len(), 10);
+    // After the WITH, `n.name` reads the column of whichever label the row has (Region has
+    // none, so its rows read null).
+    assert!(t.sql.contains("coalesce("), "{}", t.sql);
+    let r = ok(
+        "MATCH (a:Customer {customer_id: 1})-[r]->(b) RETURN type(r) AS t, elementId(r) AS e, r.since AS s",
+        &[],
+    );
+    assert_eq!(r.columns.len(), 3);
+}
+
+#[test]
+fn a_property_read_across_labels_with_different_types_is_refused() {
+    let mut types = types();
+    types
+        .get_mut("products")
+        .unwrap()
+        .insert("name".into(), ScalarKind::Integer);
+    let opts = TranslateOptions {
+        visibility_filter: false,
+        snapshot: None,
+        column_types: types,
+        temporal: BTreeMap::new(),
+    };
+    let r = translate(
+        &brainwire_cypher::parse("MATCH (n) WITH n RETURN n.name AS x").unwrap(),
+        &VirtualMapping::from_json(MAPPING).unwrap(),
+        &BTreeMap::new(),
+        &opts,
+    );
+    assert!(
+        matches!(r, Err(TranslateError::Unsupported { construct }) if construct.contains("different types")),
+        "{:?}",
+        r.map(|t| t.sql)
+    );
+}
+
+#[test]
+fn a_carried_union_node_rematches_on_its_label() {
+    let t = ok("MATCH (n) WITH n MATCH (n)-[:BOUGHT]->(p) RETURN n, p", &[]);
+    // Only a Customer can buy: the carried node is filtered to that label and returned as one.
+    assert!(matches!(&t.columns[0], OutputColumn::Node { label, .. } if label == "Customer"));
+    assert!(t.binds.contains(&Value::Str("Customer".into())));
+    let t = ok(
+        "MATCH (n) WITH n MATCH (n)-[r]-(m) RETURN labels(n)[0] AS a, labels(m)[0] AS b, count(*) AS c",
+        &[],
+    );
+    assert!(branches(&t) > 2, "{}", t.sql);
+}
+
+#[test]
+fn count_distinct_over_a_union_counts_label_and_id() {
+    let t = ok(
+        "MATCH (a:Customer)-[]-(n) RETURN count(DISTINCT n) AS k, count(n) AS c",
+        &[],
+    );
+    assert!(t.sql.contains("count(DISTINCT"), "{}", t.sql);
+    assert!(t.binds.contains(&Value::Str(":".into())), "{:?}", t.binds);
+}
+
+#[test]
+fn optional_match_with_an_untyped_hop_left_joins_the_union() {
+    let t = ok(
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[r]-(x) RETURN c.name, type(r) AS t, labels(x) AS l, x",
+        &[],
+    );
+    assert!(t.sql.contains("LEFT JOIN \"bw:"), "{}", t.sql);
+    assert_eq!(union_slices(&t.columns[3]), ["Customer", "Product"]);
+    // A carried union node correlates on label and entity id.
+    let t = ok(
+        "MATCH (n) WITH n OPTIONAL MATCH (n)-[r:BOUGHT]->(p) RETURN n, p.name",
+        &[],
+    );
+    assert!(t.sql.contains("LEFT JOIN ("), "{}", t.sql);
+}
+
+#[test]
+fn relationships_of_one_match_stay_distinct_in_every_branch() {
+    let t = ok(
+        "MATCH (a:Customer {customer_id: 1})-[r]-(b)-[s]-(c) RETURN count(*) AS n",
+        &[],
+    );
+    // Branches with KNOWS twice compare the two keys.
+    assert!(t.sql.contains("\"referral_id\" <> "), "{}", t.sql);
+}
+
+#[test]
+fn every_branch_reads_visible_vertices_only() {
+    let t = gov("MATCH (n) RETURN n", true);
+    assert_eq!(visible_calls(&t), 2, "{}", t.sql);
+    match &t.columns[0] {
+        OutputColumn::Union { slices, .. } => assert!(
+            slices
+                .iter()
+                .all(|s| matches!(s, OutputColumn::Node { acl: true, .. })),
+            "{slices:?}"
+        ),
+        c => panic!("{c:?}"),
+    }
+    let t = gov("MATCH (a)-[r]-(b) RETURN count(*) AS c", true);
+    // Two orientations, two endpoints each.
+    assert_eq!(visible_calls(&t), 4, "{}", t.sql);
 }
