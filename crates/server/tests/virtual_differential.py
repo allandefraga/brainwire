@@ -1022,13 +1022,6 @@ def serve(binary, root, env):
     raise RuntimeError("server did not start")
 
 
-def start(binary, root, datasets, materialize=False):
-    """Serve every fixture: one source file, a governed and an ungoverned virtual graph, a stored oracle each."""
-    env, tokens, reports = prepare(binary, root, datasets, materialize)
-    process, uri = serve(binary, root, env)
-    return process, uri, tokens
-
-
 def apply_changes(root, fx):
     """Mutate the fixture's source files (the table's own file for a directory source)."""
     import duckdb

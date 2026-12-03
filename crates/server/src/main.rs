@@ -254,7 +254,8 @@ enum VgraphCommands {
         /// The stored graph to write; created with the virtual graph's ontology if missing.
         #[arg(long)]
         into: String,
-        /// Rewrite every row and delete stored nodes of mapped labels the source no longer has.
+        /// Rewrite every row and reconcile the mapped labels and relationship types: delete
+        /// stored nodes and `edge_key` relationships of mapped types that the source lacks.
         #[arg(long)]
         full: bool,
         /// Rows per store transaction (1 to 100000).

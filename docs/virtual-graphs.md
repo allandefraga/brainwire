@@ -374,21 +374,27 @@ Per label and relationship type: `upserted` rows written, `deleted` removed,
 current row (not written, and removed if an earlier run wrote them).
 
 **State.** Hashes are kept in `data_dir/.vgraphs/materialized/<virtual>@<target>/`,
-one Parquet file per mapped table (`key, hash, source, target`; directory 0700,
+one Parquet file per mapped table, named in hex (`key, hash, source, target`; directory 0700,
 files 0600). The comparison runs inside the source's DuckDB, in the run's pinned
 transaction: the current keys and hashes of each table are written to a new
 Parquet file, joined with the previous one, and only new, changed and gone keys
 reach the process; full rows are read in one streaming scan per table, never per
 batch. Edge rows whose endpoints are not current node keys are found by a join
 against the node files. The new files replace the old ones only after every
-batch of the run committed. Before the first commit (or the swap, if nothing was
-written) a run creates `<state>.inprogress`; it removes it after the new state is
-in place. A run that finds the marker (a previous run stopped after writing)
-reconciles the whole graph, like `--full`: its previous state is read from the
-graph itself, so it rewrites every row and deletes mapped-label nodes the source
-no longer has. A first run into a graph that already holds nodes of a mapped
-label, with no state, refuses: the graph has data materialize did not write;
-rerun with `--full` to take it over. The state takes disk: about 45 MB per
+batch of the run committed. Before the first commit a run creates
+`<state>.inprogress`; it removes it after the new state is in place. Each run
+also stores a random token in the state and, in its last transaction, in the
+target store. A run that finds the marker (a previous run stopped after
+writing), or a token that differs from the target's (the target was recreated
+or restored from an older copy), reconciles the whole graph, like `--full`: its
+previous state is read from the graph itself, so it rewrites every row and
+deletes mapped-label nodes and mapped-type relationships the source no longer
+has. Two runs refuse, since the graph has data materialize did not write: a
+first run (no state) into a graph that already holds nodes of a mapped label,
+and a run whose mapping gained a label that already holds nodes. Rerun with
+`--full` to take it over. Source keys must be unique per table: duplicate keys
+are rewritten every run, last write wins. Change detection uses DuckDB's
+`hash()`, so a DuckDB upgrade rewrites every row once. The state takes disk: about 45 MB per
 million node rows and 145 MB per million edge rows, plus the same again while a
 run writes the next state.
 
@@ -428,8 +434,11 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
 **Limits.**
 
 - Offline only: stop the server while it runs, then restart to serve the copy.
-- Materialize owns the mapped labels and relationship types of the target:
-  anything else a run finds there is overwritten or deleted by `--full`.
+- Materialize owns the mapped labels and relationship types of the target. A
+  run always deletes the keys its previous state owned and the source no longer
+  has; `--full`, recovery from the marker and a token mismatch reconcile the
+  mapped labels and types against the source, deleting any stored node or
+  `edge_key` relationship of them that the source lacks.
 - Every run hashes every row of the source inside DuckDB, so its time grows
   with the source, not with the change (4.2 s for 8M unchanged rows above).
   There is no change feed yet.

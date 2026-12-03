@@ -6,11 +6,14 @@
 //! the previous one, so only changed and deleted keys reach this process; full rows are read in
 //! one streaming scan per table. The new directory replaces the old one only after every graph
 //! batch of the run committed. A marker file next to it is created before the first commit and
-//! removed after the new state is in place; a run that finds the marker (a previous run stopped
-//! after writing), runs with `--full`, or is the first load reconciles the whole graph: its
-//! previous state is read from the graph itself, keys without hashes, so it rewrites every row
-//! and deletes what the source no longer has. A first run into a graph that already holds nodes
-//! of a mapped label refuses unless `--full`.
+//! removed after the new state is in place. Each run stores a random token in the state and, in
+//! its last transaction, in the target store. A run that finds the marker (a previous run stopped
+//! after writing), runs with `--full`, finds a different token (the target was recreated or
+//! restored from a copy), lacks a table's state, or is the first load reconciles the whole graph:
+//! its previous state is read from the graph itself, keys without hashes, so it rewrites every
+//! row and deletes what the source no longer has. A first run into a graph that already holds
+//! nodes of a mapped label, or a run whose state lacks a label that already holds nodes, refuses
+//! unless `--full`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -76,9 +79,18 @@ fn marker_path(state: &Path) -> PathBuf {
     sibling(state, "inprogress")
 }
 
-/// Labels and relationship types are identifiers, so the name is a plain file name.
+/// Hex, so names that differ only in case stay apart on a case-insensitive filesystem.
 fn file_of(table: &str) -> String {
-    format!("{}.parquet", table.replace(':', "-"))
+    let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}.parquet")
+}
+
+/// The run's token, in the state and in the target store (its last transaction): a mismatch
+/// means the target is not the graph the state describes (recreated, or restored from a copy).
+const TOKEN_FILE: &str = "token";
+
+fn token_key(virtual_name: &str) -> Vec<u8> {
+    format!("materialized/{virtual_name}").into_bytes()
 }
 
 /// A path as a SQL string literal.
@@ -323,15 +335,15 @@ fn check_catalog(catalog: &Catalog, mapping: &VirtualMapping, target: &str) -> R
     Ok(())
 }
 
-/// Whether the graph holds any node of a mapped label.
-fn holds_mapped_nodes(
+/// The first of `labels` that holds a node in the graph.
+fn label_with_nodes<'a>(
     db: &Database,
     catalog: &Catalog,
-    mapping: &VirtualMapping,
-) -> Result<bool, String> {
+    labels: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<&'a str>, String> {
     let txn = db.begin();
-    for n in &mapping.nodes {
-        let ty = catalog.node_type(&n.label).expect("checked").id;
+    for label in labels {
+        let ty = catalog.node_type(label).expect("checked").id;
         // Stop at the first node instead of walking the label.
         let mut found = false;
         let walked = store::visit_nodes_of_type::<store::GraphError>(&txn, ty, |_| {
@@ -339,12 +351,12 @@ fn holds_mapped_nodes(
             Err(store::GraphError::UnknownLabel(String::new()))
         });
         match walked {
-            Err(_) if found => return Ok(true),
+            Err(_) if found => return Ok(Some(label)),
             Err(e) => return Err(graph_err(e)),
             Ok(()) => {}
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The one integer `sql` returns (a count, or the rows a `COPY` wrote).
@@ -560,24 +572,46 @@ pub fn materialize(
     check_catalog(&catalog, &mapping, target)?;
     create_private_dir(state.parent().expect("has a parent"))?;
     let marker = marker_path(&state);
-    // A state missing any mapped table cannot say what that table's last run wrote.
-    let complete = state.is_dir()
-        && mapping
-            .nodes
-            .iter()
-            .map(|n| node_table(&n.label))
-            .chain(mapping.edges.iter().map(|e| edge_table(&e.rel_type)))
-            .all(|t| state.join(file_of(&t)).is_file());
-    let reconcile = options.full || marker.exists() || !complete;
-    if !options.full
-        && !marker.exists()
-        && !state.is_dir()
-        && holds_mapped_nodes(&db, &catalog, &mapping)?
-    {
-        return Err(format!(
-            "graph {target:?} already holds data that materialize did not write; \
-             rerun with --full to take it over"
-        ));
+    let key = token_key(virtual_name);
+    let stored = db.begin().get(Cf::Meta, &key).map_err(|e| e.to_string())?;
+    let matches = stored.is_some() && std::fs::read(state.join(TOKEN_FILE)).ok() == stored;
+    // A state missing a mapped table cannot say what that table's last run wrote.
+    let missing = |t: &str| !state.join(file_of(t)).is_file();
+    let complete = mapping
+        .nodes
+        .iter()
+        .map(|n| node_table(&n.label))
+        .chain(mapping.edges.iter().map(|e| edge_table(&e.rel_type)))
+        .all(|t| !missing(&t));
+    let reconcile = options.full || marker.exists() || !state.is_dir() || !matches || !complete;
+    if !options.full && !marker.exists() {
+        // No state: nothing here is ours. A matching state without a label's table (a newly
+        // mapped label): that label's nodes are not ours.
+        let unowned = if !state.is_dir() {
+            label_with_nodes(
+                &db,
+                &catalog,
+                mapping.nodes.iter().map(|n| n.label.as_str()),
+            )?
+        } else if matches {
+            label_with_nodes(
+                &db,
+                &catalog,
+                mapping
+                    .nodes
+                    .iter()
+                    .map(|n| n.label.as_str())
+                    .filter(|l| missing(&node_table(l))),
+            )?
+        } else {
+            None
+        };
+        if let Some(label) = unowned {
+            return Err(format!(
+                "graph {target:?} already holds {label} nodes that materialize did not write; \
+                 rerun with --full to take them over"
+            ));
+        }
     }
     // This run's state, and its working files; a stopped run's leftovers are discarded.
     let (next, scratch) = (sibling(&state, "next"), sibling(&state, "scratch"));
@@ -623,11 +657,14 @@ pub fn materialize(
     let reports = run.reports;
     drop(stxn);
     remove_dir(&scratch)?;
+    // The run's last transaction; its marker also covers the swap below, which is not atomic.
+    let token = uuid::Uuid::new_v4().to_string().into_bytes();
+    std::fs::write(next.join(TOKEN_FILE), &token).map_err(|e| format!("materialize state: {e}"))?;
+    writer.commit(|txn| {
+        txn.put(Cf::Meta, key, token);
+        Ok(())
+    })?;
     restrict_files(&next)?;
-    // The swap below is not atomic: the marker covers it even when nothing was written.
-    if !writer.marker_created {
-        create_marker(&marker)?;
-    }
     remove_dir(&state)?;
     std::fs::rename(&next, &state).map_err(|e| format!("materialize state: {e}"))?;
     remove_marker(&marker)?;
@@ -901,14 +938,19 @@ mod tests {
     }
 
     fn fixture() -> Fx {
+        fixture_of(SETUP, MAPPING)
+    }
+
+    /// A source built by `setup`, mapped as the virtual graph `shop`.
+    fn fixture_of(setup: &str, mapping: &str) -> Fx {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("shop.duckdb");
-        exec(&source, SETUP);
+        exec(&source, setup);
         let mut config = Config::default();
         config.server.data_dir = dir.path().join("data");
         config.memory.cache = crate::size::ByteSize(64 << 20);
         config.memory.memtables = crate::size::ByteSize(16 << 20);
-        let json = MAPPING.replace("PATH", &source.display().to_string());
+        let json = mapping.replace("PATH", &source.display().to_string());
         brainwire_virtual::catalog::save(
             &config.server.data_dir,
             "shop",
@@ -1211,7 +1253,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
-        assert_eq!(files.len(), 3, "one file per mapped table");
+        assert_eq!(files.len(), 4, "one file per mapped table, and the token");
         for f in files {
             assert_eq!(mode(&f), 0o600, "{}", f.display());
         }
@@ -1311,7 +1353,7 @@ mod tests {
         let fx = fixture();
         run(&fx);
         let state = state_path(&fx.config.server.data_dir, "shop", "mat");
-        std::fs::remove_file(state.join(file_of("node:Product"))).unwrap();
+        std::fs::remove_file(state.join(file_of("edge:BOUGHT"))).unwrap();
         exec(&fx.source, "DELETE FROM products WHERE sku = 'p2'");
         let r = run(&fx);
         // Every row rewritten, and the deleted product found from the graph.
@@ -1333,6 +1375,115 @@ mod tests {
         assert_eq!(counts(&r, "Customer"), (3, 0, 0, 0));
         assert_eq!(counts(&r, "BOUGHT"), (3, 0, 0, 1));
         assert_eq!(graph(&fx, "mat"), before);
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let (src, dst) = (entry.path(), to.join(entry.file_name()));
+            if src.is_dir() {
+                copy_dir(&src, &dst);
+            } else {
+                std::fs::copy(&src, &dst).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_recreated_target_is_reloaded() {
+        let fx = fixture();
+        run(&fx);
+        std::fs::remove_dir_all(fx.config.server.data_dir.join("mat")).unwrap();
+        let r = run(&fx);
+        assert_eq!(counts(&r, "Customer"), (3, 0, 0, 0));
+        assert_eq!(counts(&r, "Product"), (2, 0, 0, 0));
+        assert_eq!(counts(&r, "BOUGHT"), (3, 0, 0, 1));
+        run_into(&fx, "fresh", false, 2000).unwrap();
+        assert_eq!(graph(&fx, "mat"), graph(&fx, "fresh"));
+    }
+
+    #[test]
+    fn a_target_restored_from_an_older_checkpoint_is_reconciled() {
+        let fx = fixture();
+        run(&fx);
+        let store = fx.config.server.data_dir.join("mat");
+        let older = fx._dir.path().join("older");
+        copy_dir(&store, &older);
+        exec(
+            &fx.source,
+            "UPDATE customers SET name = name || '!';
+             DELETE FROM products WHERE sku = 'p2';
+             INSERT INTO customers VALUES ('c4','Di','Oslo',['user:d']);",
+        );
+        run(&fx);
+        std::fs::remove_dir_all(&store).unwrap();
+        copy_dir(&older, &store);
+        run(&fx);
+        run_into(&fx, "fresh", false, 2000).unwrap();
+        assert_eq!(graph(&fx, "mat"), graph(&fx, "fresh"));
+    }
+
+    #[test]
+    fn labels_differing_only_in_case_keep_separate_state() {
+        let fx = fixture_of(
+            "CREATE TABLE big(id VARCHAR); INSERT INTO big VALUES ('u1'), ('u2');
+             CREATE TABLE small(id VARCHAR); INSERT INTO small VALUES ('l1');
+             CREATE TABLE link(id VARCHAR, u VARCHAR, l VARCHAR);
+             INSERT INTO link VALUES ('k1', 'u1', 'l1');",
+            r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},
+             "nodes":[{"label":"Item","table":"big","key":["id"],"properties":{}},
+                      {"label":"item","table":"small","key":["id"],"properties":{}}],
+             "edges":[{"type":"LINK","table":"link","key":["id"],
+               "source":{"label":"Item","columns":["u"]},
+               "target":{"label":"item","columns":["l"]},"properties":{}}]}"#,
+        );
+        let r = run(&fx);
+        assert_eq!(counts(&r, "Item"), (2, 0, 0, 0));
+        assert_eq!(counts(&r, "item"), (1, 0, 0, 0));
+        assert_eq!(counts(&r, "LINK"), (1, 0, 0, 0));
+        let r = run(&fx);
+        assert_eq!(counts(&r, "Item"), (0, 0, 2, 0));
+        assert_eq!(counts(&r, "item"), (0, 0, 1, 0));
+        assert_eq!(counts(&r, "LINK"), (0, 0, 1, 0));
+        let g = graph(&fx, "mat");
+        assert_eq!(g.nodes.len(), 3);
+        assert_eq!(ends(&g), set(&[("k1", "u1", "l1")]));
+    }
+
+    #[test]
+    fn a_newly_mapped_label_with_existing_nodes_needs_full() {
+        let fx = fixture();
+        run(&fx);
+        let data_dir = &fx.config.server.data_dir;
+        let full = brainwire_virtual::catalog::load_all(data_dir)
+            .unwrap()
+            .into_iter()
+            .find(|(n, _)| n == "shop")
+            .unwrap()
+            .1;
+        let mut customers = full.clone();
+        customers.nodes.retain(|n| n.label == "Customer");
+        customers.edges.clear();
+        let go = |full: bool| {
+            materialize(
+                &fx.config,
+                "shop2",
+                "mat",
+                &MaterializeOptions {
+                    full,
+                    batch_size: 2000,
+                },
+            )
+        };
+        brainwire_virtual::catalog::save(data_dir, "shop2", &customers).unwrap();
+        go(true).unwrap();
+        // The mapping grows a label whose nodes another virtual graph wrote.
+        brainwire_virtual::catalog::remove(data_dir, "shop2").unwrap();
+        brainwire_virtual::catalog::save(data_dir, "shop2", &full).unwrap();
+        let err = go(false).unwrap_err();
+        assert!(err.contains("Product") && err.contains("--full"), "{err}");
+        go(true).unwrap();
     }
 
     #[test]
