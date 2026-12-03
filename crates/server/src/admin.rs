@@ -169,6 +169,17 @@ fn safe_text(text: &str) -> String {
         .collect()
 }
 
+/// A virtual graph has no local store for the offline overview to open; say where to look instead.
+pub fn refuse_virtual_overview(config: Option<&Path>, name: &str) -> Result<(), String> {
+    if brainwire_virtual::catalog::exists(&load_config(config)?.server.data_dir, name) {
+        return Err(format!(
+            "{name:?} is a virtual graph, which has no local store to inspect; \
+             open it on a running server with `brainwire shell --connect <IP:PORT> --graph {name}`"
+        ));
+    }
+    Ok(())
+}
+
 pub fn graph_summaries(
     config: Option<&Path>,
     estimated: bool,

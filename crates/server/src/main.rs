@@ -495,6 +495,11 @@ fn main() {
                 // Opening the schema should never require a full instance count scan.
                 let quick_counts = estimated || options.view == "ontology";
                 admin::graph_summaries(config.as_deref(), quick_counts).and_then(|graphs| {
+                    if let Some(name) = graph.as_deref() {
+                        if !graphs.iter().any(|g| g.name == name) {
+                            admin::refuse_virtual_overview(config.as_deref(), name)?;
+                        }
+                    }
                     brainwire_tui::run_overview(&options, graphs, graph.as_deref())
                 })
             } else {
