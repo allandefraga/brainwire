@@ -23,6 +23,12 @@ pub enum VirtualError {
     Source(String),
     #[error(transparent)]
     Memory(ExecError),
+    /// The source's own memory limit (`server.virtual_duckdb_memory_mib`); DuckDB spills nothing.
+    #[error(
+        "virtual graph source out of memory (server.virtual_duckdb_memory_mib); \
+         narrow the query or raise the limit: {0}"
+    )]
+    SourceMemory(String),
     /// A catalog inspection refused or failed in the stored executor, with the stored code.
     #[error("{0}")]
     Procedure(ExecError),
@@ -56,7 +62,7 @@ impl VirtualError {
             Self::Cancelled => "Neo.TransientError.Transaction.Terminated",
             Self::AclRecheck => "Neo.DatabaseError.General.UnknownError",
             // Same code as `brainwire_bolt::session::MEMORY_REFUSED`.
-            Self::Memory(_) => "Neo.TransientError.General.MemoryPressure",
+            Self::Memory(_) | Self::SourceMemory(_) => "Neo.TransientError.General.MemoryPressure",
         }
     }
 }

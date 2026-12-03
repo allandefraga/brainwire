@@ -252,11 +252,8 @@ fn classify(e: duckdb::Error) -> VirtualError {
     if is("INTERRUPT Error:") {
         VirtualError::Cancelled
     } else if is("Out of Memory Error:") {
-        // The memory error code clients already know; DuckDB does not report byte counts.
-        VirtualError::Memory(brainwire_cypher::ExecError::MemoryLimit {
-            limit: 0,
-            attempted: 0,
-        })
+        // DuckDB reports the limit, not what the query needed; its first line says enough.
+        VirtualError::SourceMemory(m.lines().next().unwrap_or_default().to_string())
     } else if is("Conversion Error:") {
         VirtualError::TypeMismatch(m)
     } else if is("Out of Range Error:") || is("Divide by Zero Error:") {

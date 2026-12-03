@@ -305,7 +305,8 @@ fn memory_limit_is_enforced() {
             &mut no_charge,
         )
         .unwrap_err();
-    assert!(matches!(err, VirtualError::Memory(_)), "{err:?}");
+    assert!(matches!(err, VirtualError::SourceMemory(_)), "{err:?}");
+    assert!(err.to_string().contains("virtual_duckdb_memory_mib"), "{err}");
 }
 
 #[test]
@@ -328,7 +329,7 @@ fn a_large_sort_fails_instead_of_spilling_to_disk() {
             &mut no_charge,
         )
         .unwrap_err();
-    assert!(matches!(err, VirtualError::Memory(_)), "{err:?}");
+    assert!(matches!(err, VirtualError::SourceMemory(_)), "{err:?}");
     let entries: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
