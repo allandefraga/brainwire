@@ -2,11 +2,16 @@
 
 ## Unreleased
 
+## 0.27.0-beta.2 — experimental candidate
+
 - Virtual-graph results stream to the client in pages of 1,000 rows instead of
   being held in memory until consumed, and the time waiting for the client no
   longer counts toward the query timeout. Reading 1,000,000 whole nodes now
   works (19 s, about 218 MB peak server memory). See
   [Measured on real per-element tables](docs/virtual-graphs.md#10-measured-on-real-per-element-tables).
+  Distinct nodes and relationships returned by one result count toward the
+  per-query memory limit, so an enormous result fails with the memory error
+  instead of growing the process.
 - Publish a `-virtual` image variant after each release,
   `ghcr.io/<owner>/brainwire:<tag>-virtual`: the release built with virtual
   graphs and `vgraph materialize` (`virtual-duckdb`). It is verified per
