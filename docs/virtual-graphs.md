@@ -8,8 +8,8 @@ and no second copy to keep current.
 
 This is experimental (0.26.0 betas). It is **read-only**, runs **pushdown
 queries only** (no local topology index yet), and exists only in a build with
-the `virtual-duckdb` feature: the default build and the published images have no
-virtual graphs ([build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
+the `virtual-duckdb` feature: the default build and the plain published image have no
+virtual graphs ([use the `-virtual` image or build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
 do not. Create or drop a graph, then **restart the server**; definitions load at
 start. Results stream from DuckDB and are materialised per query within the
 query budget. Brainwire never downloads DuckDB extensions at run time. Performance targets in the
@@ -33,7 +33,12 @@ DuckDB 1.5.5 is bundled by the `duckdb` crate, so no system DuckDB is needed:
 cargo build --release -p brainwire-server --features virtual-duckdb --bins
 ```
 
-Or build a container image with the feature (the published image has none):
+Or use the published `-virtual` image, `ghcr.io/<owner>/brainwire:<tag>-virtual`
+(for example `v0.27.0-beta.1-virtual`). It is the release built with this
+feature: virtual graphs and `vgraph materialize` on top of the plain image, with
+DuckDB 1.5.5 bundled. It bundles no DuckDB extensions, so a DuckLake source
+still needs an extension directory mounted and set (below). The plain `<tag>`
+image is unchanged and has neither. Or build the image yourself:
 
 ```sh
 docker build --build-arg FEATURES=virtual-duckdb -t brainwire:virtual .

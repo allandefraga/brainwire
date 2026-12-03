@@ -7,6 +7,12 @@
   longer counts toward the query timeout. Reading 1,000,000 whole nodes now
   works (19 s, about 218 MB peak server memory). See
   [Measured on real per-element tables](docs/virtual-graphs.md#10-measured-on-real-per-element-tables).
+- Publish a `-virtual` image variant after each release,
+  `ghcr.io/<owner>/brainwire:<tag>-virtual`: the release built with virtual
+  graphs and `vgraph materialize` (`virtual-duckdb`). It is verified per
+  architecture by `crates/server/tests/virtual_container.py` before the manifest
+  is created; the plain `<tag>` image is unchanged. See
+  [Build with virtual graphs](docs/virtual-graphs.md#1-build-with-virtual-graphs).
 
 ## 0.27.0-beta.1 — experimental candidate
 
