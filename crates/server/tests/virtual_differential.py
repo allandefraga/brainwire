@@ -12,6 +12,11 @@ graph with Neo.ClientError.Statement.NotSupported.
 
     python crates/server/tests/virtual_differential.py --binary target/debug/brainwire
 
+With `--oracle materialize` the stored graphs are built by `brainwire vgraph materialize` from the
+same mappings instead; the source files are then changed (updates, a delete that leaves dangling
+edge rows, an insert, an edge moved to another endpoint), materialized again, and the whole corpus
+is compared again.
+
 Needs `duckdb==1.5.5` (the version the binary embeds) and the neo4j driver. Exit 1 on any
 difference.
 """
@@ -888,11 +893,36 @@ def judge_discovery(code, actual, expected):
     return None if same(False, actual, expected) else "results differ or one side errored"
 
 
+# The change cycle of `--oracle materialize`: (table, statement with `{t}` for the table) applied to the
+# source files between the two materializations. An update (one property set to NULL), a delete of a
+# node whose edge rows stay behind (they turn dangling), an insert of a node and of an edge, and one
+# edge moved to another endpoint.
+SHOP_CHANGES = [
+    ("customers", "UPDATE {t} SET name = 'Renamed', city = NULL WHERE customer_id = 5"),
+    ("customers", "UPDATE {t} SET age = 77 WHERE customer_id = 6"),
+    ("products", "UPDATE {t} SET price = 99.5 WHERE sku = 'sku-01'"),
+    ("customers", "DELETE FROM {t} WHERE customer_id = 8"),
+    ("customers", "INSERT INTO {t} VALUES (41, 'New', 'Rio', 30, true, 1.5, '2024-05-05', "
+                  "'2024-05-05T01:02:03Z', ['user:a'], NULL)"),
+    ("order_lines", "INSERT INTO {t} VALUES (156, 41, 'sku-02', 2, 'new edge')"),
+    ("order_lines", "UPDATE {t} SET sku = 'sku-02' WHERE line_id = 10"),
+]
+PERTYPE_CHANGES = [
+    ("n_Person", "UPDATE {t} SET name = 'Renamed', role = NULL WHERE entity_id = 'p10'"),
+    ("n_Person", "UPDATE {t} SET age = 55 WHERE entity_id = 'p11'"),
+    ("n_Person", "DELETE FROM {t} WHERE entity_id = 'p03'"),  # its REPORTS_TO rows (r-dup1, r-dup2) dangle
+    ("n_Person", "INSERT INTO {t} VALUES ('p31', 'New', 'dev', 33, ['user:a'], NULL)"),
+    ("e_MEMBER_OF__Person__Team", "INSERT INTO {t} VALUES ('m-new', 'p31', 't1', 'joined', 2024)"),
+    ("e_ATTENDED__Person__Event", "UPDATE {t} SET to_id = 'e01' WHERE edge_id = 'v0'"),
+]
+
 SHOP = SimpleNamespace(name="shop", nodes=NODES, edges=EDGES, ddl=DDL, dataset=dataset, in_scope=IN_SCOPE,
                        out_of_scope=OUT_OF_SCOPE, canary_query=CANARY_QUERY, count_table="customers",
+                       changes=SHOP_CHANGES, deleted_edge="BOUGHT",
                        graphs={"governed": ("vshop", "stored"), "ungoverned": ("vshop_open", "stored_open")})
 PERTYPE = SimpleNamespace(name="pertype", nodes=NODES2, edges=EDGES2, ddl=DDL2, dataset=pertype_dataset,
                           in_scope=IN_SCOPE2, out_of_scope=OUT_OF_SCOPE2, canary_query=CANARY2, count_table="n_Person",
+                          changes=PERTYPE_CHANGES, deleted_edge="REPORTS_TO",
                           graphs={"governed": ("vtype", "stored_type"), "ungoverned": ("vtype_open", "stored_type_open")})
 # The PERTYPE data and corpus again, read from a directory with one DuckDB file per table: the data
 # in schema `w`, a view `graph."<table>"` over it inside the same file.
@@ -932,8 +962,15 @@ def run_cli(binary, env, *args):
     subprocess.check_call([str(binary), *args], env=env, stdout=subprocess.DEVNULL)
 
 
-def start(binary, root, datasets):
-    """Serve every fixture: one source file, a governed and an ungoverned virtual graph, a stored oracle each."""
+def cli_json(binary, env, *args):
+    return json.loads(subprocess.check_output([str(binary), *args], env=env))
+
+
+def prepare(binary, root, datasets, materialize=False):
+    """Write the sources, the mappings and the policy, create every virtual graph and the stored oracles.
+
+    In materialize mode the stored oracles are not created here: `vgraph materialize` creates each one
+    from its virtual graph. Returns (env, tokens, reports of the first materializations)."""
     graphs = [g for fx in FIXTURES for pair in fx.graphs.values() for g in pair]
     tokens = {"admin": secrets.token_hex(32), "delegate": secrets.token_hex(32)}
     policy = {"principals": [
@@ -947,6 +984,7 @@ def start(binary, root, datasets):
     env.update(BRAINWIRE_SERVER_DATA_DIR=str(root / "data"), BRAINWIRE_SERVER_DEFAULT_DATABASE=SHOP.graphs["governed"][1],
                BRAINWIRE_SERVER_LISTEN=f"127.0.0.1:{port}", BRAINWIRE_SERVER_AUTH_FILE=str(root / "policy.json"),
                BRAINWIRE_MEMORY_CACHE="128MiB", BRAINWIRE_MEMORY_MEMTABLES="32MiB", BRAINWIRE_MEMORY_QUERY="256MiB")
+    reports = {}
     for fx, data in zip(FIXTURES, datasets):
         source = root / f"{fx.name}.duckdb"
         write_source(source, data, fx.ddl)
@@ -960,20 +998,59 @@ def start(binary, root, datasets):
         (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx, types)))
         for kind, suffix in (("governed", ""), ("ungoverned", "_open")):
             virtual, stored = fx.graphs[kind]
-            run_cli(binary, env, "db", "create", stored, "--ontology", str(root / f"{fx.name}_ontology.json"))
+            if not materialize:
+                run_cli(binary, env, "db", "create", stored, "--ontology", str(root / f"{fx.name}_ontology.json"))
             run_cli(binary, env, "vgraph", "create", virtual, "--mapping", str(root / f"{fx.name}{suffix}.json"))
-    log = (root / "server.log").open("w")
+            if materialize:
+                reports[(fx.name, kind)] = cli_json(binary, env, "vgraph", "materialize", virtual, "--into", stored)
+    return env, tokens, reports
+
+
+def serve(binary, root, env):
+    log = (root / "server.log").open("a")
     process = subprocess.Popen([str(binary), "serve"], env=env, stdout=log, stderr=log)
+    host, port = env["BRAINWIRE_SERVER_LISTEN"].rsplit(":", 1)
     for _ in range(800):
         if process.poll() is not None:
             raise RuntimeError((root / "server.log").read_text())
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
-            return process, f"bolt://127.0.0.1:{port}", tokens
+            socket.create_connection((host, int(port)), timeout=0.1).close()
+            return process, f"bolt://{host}:{port}"
         except OSError:
             time.sleep(0.025)
     process.kill()
     raise RuntimeError("server did not start")
+
+
+def start(binary, root, datasets, materialize=False):
+    """Serve every fixture: one source file, a governed and an ungoverned virtual graph, a stored oracle each."""
+    env, tokens, reports = prepare(binary, root, datasets, materialize)
+    process, uri = serve(binary, root, env)
+    return process, uri, tokens
+
+
+def apply_changes(root, fx):
+    """Mutate the fixture's source files (the table's own file for a directory source)."""
+    import duckdb
+    for table, statement in fx.changes:
+        per_file = getattr(fx, "per_file", False)
+        path = root / f"{fx.name}_files" / f"{table}.duckdb" if per_file else root / f"{fx.name}.duckdb"
+        con = duckdb.connect(str(path))
+        con.execute(statement.format(t=f'w."{table}"' if per_file else f'"{table}"'))
+        con.close()
+
+
+def source_rows(root, fx):
+    """Row count of the fixture's count table, read from its source file."""
+    import duckdb
+    per_file = getattr(fx, "per_file", False)
+    t = fx.count_table
+    con = duckdb.connect(str(root / f"{fx.name}_files" / f"{t}.duckdb" if per_file else root / f"{fx.name}.duckdb"),
+                         read_only=True)
+    try:
+        return con.execute(f'SELECT count(*) FROM {"w." if per_file else ""}"{t}"').fetchone()[0]
+    finally:
+        con.close()
 
 
 # ---------------------------------------------------------------- comparison
@@ -1063,8 +1140,8 @@ def canary_failures(canary, empty, acl, customers):
         problems.append(f"restricted reader must see strictly fewer (but some) customers: {restricted} vs {unrestricted}")
     if nothing != 0:
         problems.append(f"the nothing reader must see 0 customers, saw {nothing}")
-    sent, updated = acl
-    if not (sent > 0 and updated == sent):
+    sent, updated = acl or (0, 0)
+    if acl is not None and not (sent > 0 and updated == sent):
         problems.append(f"db.setNodeAcls updated {updated} of {sent} entries")
     if empty.get("unrestricted", 0) > MAX_EMPTY_UNRESTRICTED:
         problems.append(f"{empty['unrestricted']} unrestricted in-scope queries returned no rows (bound {MAX_EMPTY_UNRESTRICTED})")
@@ -1084,42 +1161,103 @@ def open_canary_failures(canary, empty, customers):
     return problems
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--oracle", choices=("bolt", "materialize"), default="bolt",
+                        help="how the stored oracle is built: loaded over Bolt (default), or by `vgraph materialize`, "
+                             "then changed at the source, materialized again and compared again")
+    return parser.parse_args(argv)
+
+
+def check_pairs(drivers, fx, rows, acl):
+    """Compare each pair of a fixture; returns ({pair: report}, failures, problems)."""
+    report, failures, problems = {}, [], []
+    for pair, (virtual, stored_graph) in fx.graphs.items():
+        pair_failures, counts, errors, empty, canary = compare(drivers, virtual, stored_graph, fx)
+        failures += [dict(f, graphs=f"{fx.name}/{pair}") for f in pair_failures]
+        problems += [f"{fx.name}/{pair}: {reader} got rows from only {counts.get(reader + '_discovery_rows', 0)} "
+                     f"discovery queries" for reader in READERS
+                     if counts.get(reader + "_discovery_rows", 0) < MIN_DISCOVERY_ROWS]
+        problems += (canary_failures(canary, empty, acl, rows) if pair == "governed"
+                     else open_canary_failures(canary, empty, rows))
+        report[pair] = {"queries_per_reader": counts, "error_pairs": errors, "empty_results": empty, "canary_rows": canary}
+    return report, failures, problems
+
+
+def connect(uri, tokens):
+    return {name: GraphDatabase.driver(uri, auth=(name, token), max_transaction_retry_time=0)
+            for name, token in tokens.items()}
+
+
+def stop(process):
+    process.terminate()
+    process.wait(timeout=30)
+
+
+def materialize_problems(fx, kind, first, second):
+    """The second materialization must be incremental and must have seen the deleted node's edges dangle."""
+    tables = second["tables"]
+    problems = [f"{fx.name}/{kind}: {name} rewrote everything (unchanged 0)" for name, t in tables.items()
+                if t["unchanged"] <= 0]
+    before, after = first["tables"][fx.deleted_edge]["dangling"], tables[fx.deleted_edge]["dangling"]
+    if after <= before:
+        problems.append(f"{fx.name}/{kind}: dangling {fx.deleted_edge} went {before} -> {after}, expected an increase")
+    return problems
+
+
+def main():
+    args = parse_args()
+    materialize = args.oracle == "materialize"
     datasets = [fx.dataset() for fx in FIXTURES]
     with tempfile.TemporaryDirectory(prefix="brainwire-virtual-differential-") as temporary:
-        process, uri, tokens = start(args.binary.resolve(), Path(temporary), datasets)
+        root, binary = Path(temporary), args.binary.resolve()
+        report, failures, problems = {}, [], []
+        env, tokens, first = prepare(binary, root, datasets, materialize)
+        process, uri = serve(binary, root, env)
         try:
-            drivers = {name: GraphDatabase.driver(uri, auth=(name, token), max_transaction_retry_time=0)
-                       for name, token in tokens.items()}
+            drivers = connect(uri, tokens)
             try:
-                report, failures, problems = {}, [], []
                 for fx, data in zip(FIXTURES, datasets):
-                    (_, stored), (_, stored_open) = fx.graphs["governed"], fx.graphs["ungoverned"]
-                    with drivers["admin"].session(database=stored) as session:
-                        acl = load_oracle(session, data, fx=fx)
-                    with drivers["admin"].session(database=stored_open) as session:
-                        load_oracle(session, data, governed=False, fx=fx)
-                    report[fx.name] = {"acl_sent_updated": acl}
-                    for pair, (virtual, stored_graph) in fx.graphs.items():
-                        pair_failures, counts, errors, empty, canary = compare(drivers, virtual, stored_graph, fx)
-                        failures += [dict(f, graphs=f"{fx.name}/{pair}") for f in pair_failures]
-                        rows = len(data[fx.count_table])
-                        problems += [f"{fx.name}/{pair}: {reader} got rows from only {counts.get(reader + '_discovery_rows', 0)} "
-                                     f"discovery queries" for reader in READERS
-                                     if counts.get(reader + "_discovery_rows", 0) < MIN_DISCOVERY_ROWS]
-                        problems += (canary_failures(canary, empty, acl, rows) if pair == "governed"
-                                     else open_canary_failures(canary, empty, rows))
-                        report[fx.name][pair] = {"queries_per_reader": counts, "error_pairs": errors,
-                                                 "empty_results": empty, "canary_rows": canary}
+                    acl = None
+                    if not materialize:
+                        (_, stored), (_, stored_open) = fx.graphs["governed"], fx.graphs["ungoverned"]
+                        with drivers["admin"].session(database=stored) as session:
+                            acl = load_oracle(session, data, fx=fx)
+                        with drivers["admin"].session(database=stored_open) as session:
+                            load_oracle(session, data, governed=False, fx=fx)
+                    pairs, pair_failures, pair_problems = check_pairs(drivers, fx, len(data[fx.count_table]), acl)
+                    report[fx.name] = dict({"acl_sent_updated": acl} if acl else {}, **pairs)
+                    failures += pair_failures
+                    problems += pair_problems
             finally:
                 for driver in drivers.values():
                     driver.close()
         finally:
-            process.terminate()
-            process.wait(timeout=30)
+            stop(process)
+        if materialize and not (failures or problems):
+            for fx in FIXTURES:
+                apply_changes(root, fx)
+            for fx in FIXTURES:
+                for kind, (virtual, stored) in fx.graphs.items():
+                    second = cli_json(binary, env, "vgraph", "materialize", virtual, "--into", stored)
+                    problems += materialize_problems(fx, kind, first[(fx.name, kind)], second)
+                    report[fx.name].setdefault("materialize", {})[kind] = {"first": first[(fx.name, kind)]["tables"],
+                                                                           "second": second["tables"]}
+            process, uri = serve(binary, root, env)
+            try:
+                drivers = connect(uri, tokens)
+                try:
+                    for fx in FIXTURES:
+                        pairs, pair_failures, pair_problems = check_pairs(drivers, fx, source_rows(root, fx), None)
+                        report[fx.name]["after_change"] = pairs
+                        failures += [dict(f, phase="after_change") for f in pair_failures]
+                        problems += [f"after change: {p}" for p in pair_problems]
+                finally:
+                    for driver in drivers.values():
+                        driver.close()
+            finally:
+                stop(process)
     print(json.dumps(dict(report, canary_problems=problems, failures=failures), indent=1, ensure_ascii=False))
     sys.exit(1 if failures or problems else 0)
 

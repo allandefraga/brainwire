@@ -199,5 +199,23 @@ class Discovery(unittest.TestCase):
         self.assertNotIn("acl_allow", vd.typed(vd.NODES[0], types))
 
 
+class Arguments(unittest.TestCase):
+    def test_bolt_loader_is_the_default_oracle(self):
+        self.assertEqual(vd.parse_args(["--binary", "b"]).oracle, "bolt")
+        self.assertEqual(vd.parse_args(["--binary", "b", "--oracle", "materialize"]).oracle, "materialize")
+        with self.assertRaises(SystemExit):
+            vd.parse_args(["--binary", "b", "--oracle", "nope"])
+
+    def test_every_fixture_has_a_change_cycle_that_deletes_a_node(self):
+        for fx in vd.FIXTURES:
+            self.assertTrue(any(stmt.startswith("DELETE") for _, stmt in fx.changes), fx.name)
+            self.assertIn(fx.deleted_edge, [e["type"] for e in fx.edges], fx.name)
+
+    def test_canary_skips_the_acl_count_when_materialized(self):
+        canary = {"unrestricted": 10, "restricted": 4, "nothing": 0}
+        self.assertEqual(vd.canary_failures(canary, {}, None, 10), [])
+        self.assertTrue(vd.canary_failures(canary, {}, (5, 3), 10))
+
+
 if __name__ == "__main__":
     unittest.main()

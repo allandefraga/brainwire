@@ -335,6 +335,7 @@ jobs:
         run: |
           python -m unittest crates/server/tests/test_virtual_differential.py
           python crates/server/tests/virtual_differential.py --binary target/debug/brainwire
+          python crates/server/tests/virtual_differential.py --binary target/debug/brainwire --oracle materialize
 
       - name: Save Rust build artifacts
         if: ${{ always() && !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
