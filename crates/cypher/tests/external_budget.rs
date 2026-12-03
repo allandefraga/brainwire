@@ -12,8 +12,7 @@ fn limits(memory_bytes: usize, timeout: Option<Duration>) -> ExecutionLimits {
 #[test]
 fn charge_beyond_limit_is_the_memory_error() {
     let pool = Arc::new(QueryMemoryPool::new(1 << 20));
-    let budget =
-        ExternalQueryBudget::begin(&limits(1000, None), &pool, Arc::default()).unwrap();
+    let budget = ExternalQueryBudget::begin(&limits(1000, None), &pool, Arc::default()).unwrap();
     budget.charge(600).unwrap();
     assert!(matches!(
         budget.charge(600),
@@ -57,8 +56,7 @@ fn deadline_is_reported() {
 #[test]
 fn drop_releases_the_pool() {
     let pool = Arc::new(QueryMemoryPool::new(1 << 20));
-    let budget =
-        ExternalQueryBudget::begin(&limits(1 << 20, None), &pool, Arc::default()).unwrap();
+    let budget = ExternalQueryBudget::begin(&limits(1 << 20, None), &pool, Arc::default()).unwrap();
     budget.charge(4096).unwrap();
     assert_eq!(pool.usage().reserved_bytes, 4096);
     drop(budget);
