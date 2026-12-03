@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.26.0-beta.2 — experimental candidate
+
 - Widen the experimental virtual graph Cypher: `labels(n)` and its common
   forms, label inference from typed relationships, undirected, untyped and
   multi-type relationships and unlabeled nodes (expanded into a `UNION ALL` of

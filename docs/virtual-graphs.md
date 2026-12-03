@@ -197,7 +197,7 @@ A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
 | `variable-length relationship` | `(a)-[:KNOWS*1..2]->(b)` |
 | `path variable` | `p = (a)-->(b)` |
 | `multiple labels` | `(n:A:B)`, `n:A:B` |
-| `label test on a value` | a label test on an expression, not a variable |
+| `label test on a value` | a label test on anything but a node variable (an expression or a scalar variable) |
 | `node or relationship used as a value` | `collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)` |
 | `ordering of nodes or relationships` | `a < b` between nodes |
 | `keys() of a value` | `keys(x)` where `x` is not a node or relationship |
@@ -212,7 +212,7 @@ A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
 | `IN over a non-literal list` | `x IN n.tags` |
 | `mixed-type arithmetic` | `n.name + 1` |
 | `RETURN without MATCH`, `WITH without MATCH` | `RETURN 1` |
-| `UNION of differently shaped results` | a `UNION` whose parts return a node and a value in the same column |
+| `UNION of differently shaped results` | a `UNION` whose parts return different shapes in the same column (a node and a value, or nodes of different labels) |
 
 A write fails with the same code and `virtual graphs are read-only`.
 
