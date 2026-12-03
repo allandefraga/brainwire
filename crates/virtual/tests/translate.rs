@@ -950,7 +950,7 @@ fn undirected_self_typed_relationship_reads_both_orientations_once() {
         &[("id", Value::Int(1))],
     );
     assert!(t.sql.contains("unnest"), "{}", t.sql);
-    assert!(t.sql.contains("\"bw_o\""), "{}", t.sql);
+    assert!(t.sql.contains("\"bw:o\""), "{}", t.sql);
     // The directed form needs no expansion.
     let d = ok(
         "MATCH (a:Customer)-[r:KNOWS]->(b) RETURN b.customer_id",

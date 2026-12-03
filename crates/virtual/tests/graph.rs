@@ -1477,3 +1477,26 @@ fn order_by_a_constant_is_ignored_as_on_a_stored_graph() {
         [["k1"], ["k2"], ["k4"], ["m1"], ["m3"]]
     );
 }
+
+#[test]
+fn source_columns_named_like_generated_ones_do_not_collide() {
+    let d = tempfile::tempdir().unwrap();
+    let setup = "
+CREATE TABLE people(id VARCHAR, name VARCHAR);
+INSERT INTO people VALUES ('a','Ana'), ('b','Bo');
+CREATE TABLE knows(edge_id VARCHAR, from_id VARCHAR, to_id VARCHAR, bw_o BIGINT, bw_s0 VARCHAR, bw_t0 VARCHAR);
+INSERT INTO knows VALUES ('k1','a','b',7,'s1','t1'), ('k2','b','a',8,'s2','t2');";
+    let json = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},"governed":false,
+ "nodes":[{"label":"Person","table":"people","key":["id"],"properties":{"name":"name"}}],
+ "edges":[{"type":"KNOWS","table":"knows","key":["edge_id"],
+   "source":{"label":"Person","columns":["from_id"]},"target":{"label":"Person","columns":["to_id"]},
+   "properties":{"bw_o":"bw_o","bw_s0":"bw_s0","bw_t0":"bw_t0"}}]}"#;
+    let g = graph_in(d.path(), setup, json);
+    assert_eq!(
+        table(
+            &g,
+            "MATCH (a:Person {id: 'a'})-[r:KNOWS]-(b) RETURN r.edge_id, b.id, r.bw_o, r.bw_s0, r.bw_t0"
+        ),
+        [["k1", "b", "7", "s1", "t1"], ["k2", "b", "8", "s2", "t2"]]
+    );
+}

@@ -1483,9 +1483,9 @@ impl<'a> Cx<'a> {
     }
 
     /// An edge table read in both orientations, for an undirected hop over a self-typed edge:
-    /// `bw_s<i>` / `bw_t<i>` are the near and far endpoint columns of each orientation, the
+    /// `bw:s<i>` / `bw:t<i>` are the near and far endpoint columns of each orientation, the
     /// table's own columns (and so the relationship's source, target and properties) stay as
-    /// stored. A self-loop is one row, like the stored graph returns it. The two orientations
+    /// stored; no mapped column can take these names (a `:` is not an identifier character). A self-loop is one row, like the stored graph returns it. The two orientations
     /// are the rows of the table paired with 0 and 1 (`UNNEST`), then filtered.
     fn symmetric_edge(&mut self, e: &'a EdgeTable) -> String {
         let table = self.source_ref(&e.table, "", None);
@@ -1495,7 +1495,7 @@ impl<'a> Cx<'a> {
             SelectItem::Star(vec![]),
             SelectItem::Expr(
                 call("unnest", vec![call("list_value", ints.to_vec())]),
-                Some("bw_o".into()),
+                Some("bw:o".into()),
             ),
         ];
         self.ctes
@@ -1503,7 +1503,7 @@ impl<'a> Cx<'a> {
         let column = |c: &String| SqlExpr::Column(None, c.clone());
         let forward = bin(
             BinOp::Eq,
-            SqlExpr::Column(None, "bw_o".into()),
+            SqlExpr::Column(None, "bw:o".into()),
             self.bind(Value::Int(0)),
         );
         let pick = |a: &String, b: &String| SqlExpr::Case {
@@ -1514,8 +1514,8 @@ impl<'a> Cx<'a> {
         let mut items = vec![SelectItem::Star(vec![])];
         let mut apart = vec![];
         for (i, (s, t)) in e.source.columns.iter().zip(&e.target.columns).enumerate() {
-            items.push(SelectItem::Expr(pick(s, t), Some(format!("bw_s{i}"))));
-            items.push(SelectItem::Expr(pick(t, s), Some(format!("bw_t{i}"))));
+            items.push(SelectItem::Expr(pick(s, t), Some(format!("bw:s{i}"))));
+            items.push(SelectItem::Expr(pick(t, s), Some(format!("bw:t{i}"))));
             apart.push(bin(BinOp::Ne, column(s), column(t)));
         }
         let name = self.cte("y");
@@ -1545,7 +1545,7 @@ impl<'a> Cx<'a> {
             let (ncols, fcols, edges) = if h.both {
                 let cte = self.symmetric_edge(e);
                 let name = |p: &str| -> Vec<String> {
-                    (0..n.columns.len()).map(|i| format!("bw_{p}{i}")).collect()
+                    (0..n.columns.len()).map(|i| format!("bw:{p}{i}")).collect()
                 };
                 let t = TableRef {
                     name: cte,
