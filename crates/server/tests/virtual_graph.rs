@@ -350,6 +350,51 @@ fn bolt_reads_virtual_nodes() {
     assert_eq!(names(rows), ["Ana", "Bo", "Cy"]);
 }
 
+#[test]
+fn bolt_reads_a_result_larger_than_the_query_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("big.duckdb");
+    source(
+        &db,
+        "CREATE TABLE customers AS SELECT i AS customer_id, repeat('x', 64) AS name,
+           ['user:a'] AS acl_allow FROM range(50000) t(i);",
+    );
+    let file = dir.path().join("big.json");
+    std::fs::write(&file, mapping(&db, false)).unwrap();
+    ok(run(
+        dir.path(),
+        &[
+            "vgraph",
+            "create",
+            "big",
+            "--mapping",
+            file.to_str().unwrap(),
+        ],
+    ));
+    // 50,000 whole nodes reserve well over 8 MiB at once; pages of 1000 fit.
+    let (_server, address) = serve(
+        dir.path(),
+        &[("BRAINWIRE_MEMORY_QUERY", "8MiB".to_string())],
+    );
+    let mut bolt = Bolt::connect(&address, None);
+    let rows = bolt.read("big", "MATCH (c:Customer) RETURN c").unwrap();
+    assert_eq!(rows.len(), 50_000);
+    let rows = bolt
+        .read(
+            "big",
+            "MATCH (c:Customer) RETURN c.customer_id ORDER BY c.customer_id",
+        )
+        .unwrap();
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|row| match row[..] {
+            [PackValue::Int(id)] => id,
+            _ => panic!("{row:?}"),
+        })
+        .collect();
+    assert_eq!(ids, (0..50_000).collect::<Vec<_>>());
+}
+
 /// One file per element, the table behind a view in another schema: the layout a
 /// per-element exporter writes. The view must bind inside its own file once attached.
 fn element_file(dir: &Path, name: &str, columns: &str, rows: &str) {

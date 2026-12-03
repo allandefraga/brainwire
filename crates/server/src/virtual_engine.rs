@@ -1,24 +1,28 @@
 //! One Bolt transaction on a read-only virtual graph.
 //!
-//! The worker owns the transaction like it owns a stored one, but the query runs on a scoped
-//! thread so this thread can watch the deadline and the command channel and interrupt DuckDB.
-//! Results are materialised per RUN within the query budget; the Bolt session pages them.
+//! The worker owns the transaction like it owns a stored one. A RUN streams its result in pages
+//! ([`VirtualTxn::start`]): RUN waits for the first page and PULL for the next ones, each on a
+//! scoped thread so this thread can watch the deadlines and the command channel and interrupt
+//! DuckDB. Only the pages in flight are reserved from the query pool, never the whole result.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::AccessContext;
+use brainwire_bolt::packstream::PackValue;
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryResult};
 use brainwire_core::acl::ReadVisibility;
-use brainwire_cypher::{ExternalQueryBudget, QueryAccess};
+use brainwire_cypher::exec::QueryOutputLease;
+use brainwire_cypher::{ExternalQueryBudget, QueryAccess, QueryOutput};
 use brainwire_virtual::error::VirtualError;
-use brainwire_virtual::graph::{VirtualGraph, VirtualTxn};
+use brainwire_virtual::graph::{Page, Streaming, VirtualGraph, VirtualTxn};
 
 use super::{
     error, execution_error, expired_transaction, forbidden, output_to_bolt, params_from_pack,
-    timeout_error, Command,
+    timeout_error, Command, PulledRows, LAZY_OPEN, LAZY_PAGE,
 };
 use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
@@ -33,56 +37,33 @@ fn virtual_error(e: VirtualError) -> EngineError {
     }
 }
 
-/// Runs one query and returns its result. A command that arrives meanwhile (the session is
-/// gone, reset or discarding) or a passed deadline interrupts DuckDB; the command is handed back.
-fn run_watched(
-    txn: &mut VirtualTxn,
+/// Runs `work` on a scoped thread and returns its value. A command that arrives meanwhile (the
+/// session is gone, reset or discarding) or a passed deadline sets `cancel` and interrupts
+/// DuckDB until `work` returns; the command is handed back, and `true` says it was interrupted.
+fn watched<T: Send>(
     receiver: &mpsc::Receiver<Command>,
-    databases: &Databases,
-    deadline: Option<Instant>,
-    query: &str,
-    params: &std::collections::BTreeMap<String, brainwire_core::value::Value>,
-) -> (Result<QueryResult, EngineError>, Option<Command>) {
-    let mut limits = databases.query_limits();
-    if let Some(deadline) = deadline {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        limits.timeout = Some(
-            limits
-                .timeout
-                .map_or(remaining, |server| server.min(remaining)),
-        );
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut budget =
-        match ExternalQueryBudget::begin(&limits, &databases.query_pool(), Arc::clone(&cancel)) {
-            Ok(budget) => budget,
-            Err(e) => return (Err(execution_error(e)), None),
-        };
-    // The executor tells a timeout from a cancellation by this very instant.
-    let run_deadline = budget.deadline();
-    let interrupt = txn.interrupt_handle();
+    deadlines: [Option<Instant>; 2],
+    cancel: &AtomicBool,
+    interrupt: &duckdb::InterruptHandle,
+    work: impl FnOnce() -> T + Send,
+) -> (T, bool, Option<Command>) {
     let mut pending = None;
-    let output = std::thread::scope(|scope| {
+    let mut interrupted = false;
+    let value = std::thread::scope(|scope| {
         let (done, finished) = mpsc::channel();
         scope.spawn(move || {
-            let result = txn.run(query, params, &mut budget).and_then(|output| {
-                // The rows stay reserved from the pool until the session has consumed them.
-                let lease = budget
-                    .retain_output(&output)
-                    .map_err(VirtualError::Memory)?;
-                Ok((output, lease))
-            });
-            let _ = done.send(result);
+            let _ = done.send(work());
         });
-        let mut interrupted = false;
         loop {
             match finished.recv_timeout(WATCH_SLICE) {
-                Ok(output) => break output,
+                Ok(value) => break Some(value),
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break Err(VirtualError::Cancelled),
+                // The work panicked: the scope resumes the panic.
+                Err(RecvTimeoutError::Disconnected) => break None,
             }
             if !interrupted {
-                if run_deadline.is_some_and(|d| Instant::now() >= d) {
+                let now = Instant::now();
+                if deadlines.iter().flatten().any(|d| now >= *d) {
                     interrupted = true;
                 } else {
                     match receiver.try_recv() {
@@ -97,19 +78,262 @@ fn run_watched(
             }
             if interrupted {
                 cancel.store(true, Ordering::Release);
-                // Sent on every slice until the result arrives: DuckDB clears the flag when it
+                // Sent on every slice until the work returns: DuckDB clears the flag when it
                 // prepares and when it starts a query, so one interrupt sent just before either
                 // is lost. Interrupting an interrupted query is harmless.
                 interrupt.interrupt();
             }
         }
     });
-    let result = output.map_err(virtual_error).and_then(|(output, lease)| {
-        let mut result = output_to_bolt(output)?;
-        result.memory = Some(OutputMemory::new(lease));
-        Ok(result)
-    });
-    (result, pending)
+    (
+        value.expect("the watched work panicked"),
+        interrupted,
+        pending,
+    )
+}
+
+/// The result of the last RUN while the producer still reads the source.
+struct Live {
+    stream: Streaming,
+    interrupt: Arc<duckdb::InterruptHandle>,
+    cancel: Arc<AtomicBool>,
+    /// The query's deadline, moved by the time the worker spent waiting for the client between
+    /// pages (the producer moves its own by the time it waited to hand a page over).
+    deadline: Option<Instant>,
+    /// When the worker last stopped waiting for a page.
+    paused: Instant,
+}
+
+/// The transaction and the result being read from it. While the producer runs it owns the
+/// transaction; it comes back when the result ends or is discarded.
+struct Results {
+    txn: Option<VirtualTxn>,
+    live: Option<Live>,
+    /// Rows received and not yet pulled, each holding its page's lease.
+    rows: VecDeque<(Vec<PackValue>, Arc<QueryOutputLease>)>,
+}
+
+impl Results {
+    fn open(&self) -> bool {
+        self.live.is_some() || !self.rows.is_empty()
+    }
+
+    /// Takes the transaction back: `ended` after the stream returned its end or an error,
+    /// otherwise the producer is stopped (DuckDB interrupted).
+    fn close(&mut self, ended: bool) {
+        if let Some(live) = self.live.take() {
+            self.txn = Some(if ended {
+                live.stream
+                    .finish()
+                    .unwrap_or_else(|e| panic!("virtual result: {e}"))
+            } else {
+                live.stream.stop()
+            });
+        }
+    }
+
+    /// Drops the current result, read or not.
+    fn discard(&mut self) {
+        self.close(false);
+        self.rows.clear();
+    }
+
+    /// Starts `query` and waits for its first page.
+    // `VirtualTxn::start` hands the transaction back with its error.
+    #[allow(clippy::result_large_err)]
+    fn start(
+        &mut self,
+        receiver: &mpsc::Receiver<Command>,
+        databases: &Databases,
+        deadline: Option<Instant>,
+        query: &str,
+        params: &std::collections::BTreeMap<String, brainwire_core::value::Value>,
+    ) -> (Result<Vec<String>, EngineError>, Option<Command>) {
+        let mut limits = databases.query_limits();
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            limits.timeout = Some(
+                limits
+                    .timeout
+                    .map_or(remaining, |server| server.min(remaining)),
+            );
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let budget =
+            match ExternalQueryBudget::begin(&limits, &databases.query_pool(), Arc::clone(&cancel))
+            {
+                Ok(budget) => budget,
+                Err(e) => return (Err(execution_error(e)), None),
+            };
+        // Both move into the producer: the watch needs its own copies.
+        let query_deadline = budget.deadline();
+        let txn = self.txn.take().expect("no result is open");
+        let interrupt = txn.interrupt_handle();
+        let (started, interrupted, pending) = watched(
+            receiver,
+            [query_deadline, deadline],
+            &cancel,
+            &interrupt,
+            move || txn.start(query, params, budget, LAZY_PAGE),
+        );
+        let stream = match started {
+            Ok(stream) if interrupted => {
+                self.txn = Some(stream.stop());
+                return (Err(interruption(pending.is_some())), pending);
+            }
+            Ok(stream) => stream,
+            Err((txn, e)) => {
+                self.txn = Some(txn);
+                let e = if interrupted {
+                    interruption(pending.is_some())
+                } else {
+                    virtual_error(e)
+                };
+                return (Err(e), pending);
+            }
+        };
+        let fields = stream.fields().to_vec();
+        self.live = Some(Live {
+            stream,
+            interrupt,
+            cancel,
+            deadline: query_deadline,
+            paused: Instant::now(),
+        });
+        let (filled, pending) = self.fill(1, receiver, deadline);
+        (filled.map(|()| fields), pending)
+    }
+
+    /// Receives pages until `n` rows are buffered or the result ends. An error ends the result.
+    fn fill(
+        &mut self,
+        n: usize,
+        receiver: &mpsc::Receiver<Command>,
+        deadline: Option<Instant>,
+    ) -> (Result<(), EngineError>, Option<Command>) {
+        while self.rows.len() < n {
+            let Some(live) = self.live.as_mut() else {
+                break;
+            };
+            if let Some(d) = live.deadline.as_mut() {
+                *d += live.paused.elapsed();
+            }
+            let stream = &mut live.stream;
+            let (item, interrupted, pending) = watched(
+                receiver,
+                [live.deadline, deadline],
+                &live.cancel,
+                &live.interrupt,
+                || stream.next(),
+            );
+            live.paused = Instant::now();
+            let item = if deadline.is_some_and(|d| Instant::now() >= d) {
+                Err(timeout_error())
+            } else if interrupted {
+                match item {
+                    // The producer saw the query deadline itself.
+                    Err(e) if pending.is_none() => Err(virtual_error(e)),
+                    _ => Err(interruption(pending.is_some())),
+                }
+            } else {
+                item.map_err(virtual_error)
+            };
+            match item {
+                Ok(Some(page)) => {
+                    // A short page is the last one: the producer has already ended.
+                    let last = page.rows.len() < LAZY_PAGE;
+                    if let Err(e) = self.absorb(page) {
+                        self.discard();
+                        return (Err(e), pending);
+                    }
+                    if last {
+                        if let Some(live) = self.live.as_mut() {
+                            let end = live.stream.next();
+                            debug_assert!(matches!(end, Ok(None)), "a short page ends the result");
+                        }
+                        self.close(true);
+                    }
+                }
+                Ok(None) => self.close(true),
+                Err(e) => {
+                    self.discard();
+                    return (Err(e), pending);
+                }
+            }
+        }
+        (Ok(()), None)
+    }
+
+    fn absorb(&mut self, page: Page) -> Result<(), EngineError> {
+        let lease = Arc::new(page.lease);
+        let rows = output_to_bolt(QueryOutput {
+            fields: vec![],
+            rows: page.rows,
+        })?
+        .rows;
+        self.rows
+            .extend(rows.into_iter().map(|row| (row, Arc::clone(&lease))));
+        Ok(())
+    }
+
+    /// Up to `n` buffered rows, their memory, and what is left (`LAZY_OPEN` while more may come).
+    fn take(&mut self, n: usize) -> (Vec<Vec<PackValue>>, Option<OutputMemory>, usize) {
+        let mut rows = Vec::new();
+        let mut leases: Vec<Arc<QueryOutputLease>> = Vec::new();
+        for (row, lease) in self.rows.drain(..n.min(self.rows.len())) {
+            if !leases.last().is_some_and(|last| Arc::ptr_eq(last, &lease)) {
+                leases.push(lease);
+            }
+            rows.push(row);
+        }
+        let memory = (!leases.is_empty()).then(|| OutputMemory::new(leases));
+        let left = if self.open() { LAZY_OPEN } else { 0 };
+        (rows, memory, left)
+    }
+
+    /// Answers a PULL from the current result.
+    fn pull(
+        &mut self,
+        n: usize,
+        discard: bool,
+        receiver: &mpsc::Receiver<Command>,
+        deadline: Option<Instant>,
+    ) -> (Result<PulledRows, EngineError>, Option<Command>) {
+        if !self.open() {
+            let e = error(
+                "Neo.ClientError.Request.Invalid",
+                "no deferred rows to pull",
+            );
+            return (Err(e), None);
+        }
+        if discard && n == LAZY_OPEN {
+            self.discard();
+            return (Ok((vec![], 0, None, 0)), None);
+        }
+        // One page at a time, also when discarding: the session asks again for the rest.
+        let n = n.min(LAZY_PAGE);
+        let (filled, pending) = self.fill(n, receiver, deadline);
+        if let Err(e) = filled {
+            return (Err(e), pending);
+        }
+        let (rows, memory, left) = self.take(n);
+        let consumed = rows.len();
+        let pulled = if discard {
+            (vec![], left, None, consumed)
+        } else {
+            (rows, left, memory, consumed)
+        };
+        (Ok(pulled), pending)
+    }
+}
+
+/// The error of a page the worker interrupted: a command arrived, or a deadline passed.
+fn interruption(by_command: bool) -> EngineError {
+    if by_command {
+        virtual_error(VirtualError::Cancelled)
+    } else {
+        timeout_error()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,7 +353,7 @@ pub(super) fn serve(
         let _ = reply.send(Err(timeout_error()));
         return;
     }
-    let mut txn = match graph.begin(visibility.as_ref()) {
+    let txn = match graph.begin(visibility.as_ref()) {
         Ok(txn) => txn.with_access(query_access),
         Err(e) => {
             let _ = reply.send(Err(virtual_error(e)));
@@ -137,6 +361,11 @@ pub(super) fn serve(
         }
     };
     let _ = reply.send(Ok(()));
+    let mut results = Results {
+        txn: Some(txn),
+        live: None,
+        rows: VecDeque::new(),
+    };
     let mut pending: Option<Command> = None;
     loop {
         let command = match pending.take() {
@@ -147,7 +376,7 @@ pub(super) fn serve(
                     {
                         Ok(command) => command,
                         Err(RecvTimeoutError::Timeout) => {
-                            drop(txn);
+                            drop(results);
                             expired_transaction(receiver, access, None, ());
                             return;
                         }
@@ -161,9 +390,13 @@ pub(super) fn serve(
             },
         };
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            drop(txn);
+            drop(results);
             expired_transaction(receiver, access, Some(command), ());
             return;
+        }
+        // As on a stored graph, anything but PULL or a check ends an open result unread.
+        if !matches!(command, Command::Pull(..) | Command::Check(_)) {
+            results.discard();
         }
         match command {
             Command::SetAccess(next, reply) => {
@@ -180,27 +413,33 @@ pub(super) fn serve(
                     Some(refusal) => Err(refusal),
                     None => params_from_pack(&params),
                 };
-                let (result, interrupting) = match params {
+                let (started, interrupting) = match params {
                     Err(e) => (Err(e), None),
-                    Ok(params) => {
-                        run_watched(&mut txn, receiver, databases, deadline, &query, &params)
-                    }
+                    Ok(params) => results.start(receiver, databases, deadline, &query, &params),
                 };
-                let result = result.and_then(|output| {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        Err(timeout_error())
+                let result = started.map(|fields| {
+                    // A result that already ended is answered whole, as before paging.
+                    let (rows, memory, left) = if results.live.is_none() {
+                        results.take(usize::MAX)
                     } else {
-                        Ok((output, 0))
-                    }
+                        (vec![], None, LAZY_OPEN)
+                    };
+                    (
+                        QueryResult {
+                            memory,
+                            fields,
+                            rows,
+                        },
+                        left,
+                    )
                 });
                 let _ = reply.send(result);
                 pending = interrupting;
             }
-            Command::Pull(_, _, reply) => {
-                let _ = reply.send(Err(error(
-                    "Neo.ClientError.Request.Invalid",
-                    "no deferred rows to pull",
-                )));
+            Command::Pull(n, discard, reply) => {
+                let (pulled, interrupting) = results.pull(n, discard, receiver, deadline);
+                let _ = reply.send(pulled);
+                pending = interrupting;
             }
             Command::Check(reply) => {
                 let _ = reply.send(Ok(()));
@@ -319,20 +558,228 @@ mod tests {
         settle(databases);
     }
 
+    const ALL: &str = "MATCH (c:Customer) RETURN c.name";
+
+    fn int(rows: &[Vec<PackValue>]) -> i64 {
+        match rows {
+            [row] => match row[..] {
+                [PackValue::Int(n)] => n,
+                _ => panic!("{rows:?}"),
+            },
+            _ => panic!("{rows:?}"),
+        }
+    }
+
+    /// Pulls pages until the result ends, dropping each page's memory as a session would once
+    /// written; returns the row count and the most reserved meanwhile.
+    fn drain(engine: &mut DbEngine, databases: &Databases) -> (usize, usize) {
+        let (mut total, mut peak) = (0, reserved(databases));
+        while engine.deferred_rows() > 0 {
+            let rows = engine.pull(1000, false).unwrap();
+            let memory = engine.take_pull_memory();
+            peak = peak.max(reserved(databases));
+            total += rows.len();
+            drop((rows, memory));
+        }
+        (total, peak)
+    }
+
     #[test]
-    fn a_result_larger_than_the_pool_is_refused_with_the_memory_error() {
-        let (_dir, databases) = fixture(20_000, 256);
+    fn a_result_larger_than_the_pool_streams_in_pages() {
+        // 20,000 rows reserve about 10 MiB as a whole; the pool holds a few pages of 0.5 MiB.
+        let (_dir, databases) = fixture(20_000, 4096);
         let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
         engine.begin(Some("shop")).unwrap();
-        let Err(error) = engine.run(
-            Some("shop"),
-            "MATCH (c:Customer) RETURN c.name",
-            &PackValue::Map(vec![]),
-        ) else {
-            panic!("an oversized result must be refused");
+        let result = engine
+            .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+            .unwrap();
+        assert!(result.rows.is_empty(), "the rows come with PULL");
+        assert_eq!(engine.deferred_rows(), super::LAZY_OPEN);
+        drop(result);
+        let (total, peak) = drain(&mut engine, &databases);
+        assert_eq!(total, 20_000);
+        assert!(peak < 2 << 20, "at most two pages reserved: {peak}");
+        engine.commit().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn an_oversized_page_is_the_memory_error() {
+        // One page of 1000 rows needs about 0.5 MiB; the pool has 256 KiB.
+        let (_dir, databases) = fixture(5_000, 256);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        let Err(error) = engine.run(Some("shop"), ALL, &PackValue::Map(vec![])) else {
+            panic!("an oversized page must be refused");
         };
         assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        engine.abort().unwrap();
         assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn commit_after_one_page_stops_the_producer() {
+        let (_dir, databases) = fixture(50_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        let page = engine.pull(1000, false).unwrap();
+        assert_eq!(page.len(), 1000);
+        assert_eq!(engine.deferred_rows(), super::LAZY_OPEN);
+        let memory = engine.take_pull_memory();
+        let started = std::time::Instant::now();
+        engine.commit().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Only the page the session still holds is reserved: the producer and its page are gone.
+        drop((page, memory));
+        assert_eq!(reserved(&databases), 0);
+        // The worker is free for the next transaction.
+        engine.begin(Some("shop")).unwrap();
+        let count = engine
+            .run(
+                Some("shop"),
+                "MATCH (c:Customer) RETURN count(c)",
+                &PackValue::Map(vec![]),
+            )
+            .unwrap();
+        assert_eq!(int(&count.rows), 50_000);
+        engine.commit().unwrap();
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn discard_drops_a_page_or_the_rest() {
+        let (_dir, databases) = fixture(5_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        // A DISCARD of n drops one page at most; the session asks again for the rest.
+        assert!(engine.pull(1500, true).unwrap().is_empty());
+        assert_eq!(engine.last_pull_consumed(), Some(1000));
+        assert_eq!(engine.deferred_rows(), super::LAZY_OPEN);
+        let (rest, _) = drain(&mut engine, &databases);
+        assert_eq!(rest, 4_000);
+        // DISCARD of everything stops the producer.
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        engine.pull(super::LAZY_OPEN, true).unwrap();
+        assert_eq!(engine.deferred_rows(), 0);
+        let count = engine
+            .run(
+                Some("shop"),
+                "MATCH (c:Customer) RETURN count(c)",
+                &PackValue::Map(vec![]),
+            )
+            .unwrap();
+        assert_eq!(int(&count.rows), 5_000);
+        drop(count);
+        engine.commit().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn a_second_run_discards_the_first_and_sees_the_same_snapshot() {
+        let (_dir, databases) = fixture(5_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        let explain = |engine: &mut DbEngine| {
+            engine
+                .run(
+                    Some("shop"),
+                    &format!("EXPLAIN {ALL}"),
+                    &PackValue::Map(vec![]),
+                )
+                .unwrap()
+                .rows
+        };
+        let before = explain(&mut engine);
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        assert_eq!(engine.pull(1000, false).unwrap().len(), 1000);
+        drop(engine.take_pull_memory());
+        // As on a stored graph, the new RUN ends the first result unread.
+        let count = engine
+            .run(
+                Some("shop"),
+                "MATCH (c:Customer) RETURN count(c)",
+                &PackValue::Map(vec![]),
+            )
+            .unwrap();
+        assert_eq!(int(&count.rows), 5_000);
+        assert_eq!(engine.deferred_rows(), 0);
+        drop(count);
+        assert_eq!(explain(&mut engine), before);
+        engine.commit().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn a_deadline_between_pulls_is_a_timeout() {
+        let (_dir, databases) = fixture(5_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        let timeout = std::time::Duration::from_millis(300);
+        engine
+            .begin_with_timeout(Some("shop"), true, None, None, Some(timeout))
+            .unwrap();
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        assert_eq!(engine.pull(1000, false).unwrap().len(), 1000);
+        drop(engine.take_pull_memory());
+        std::thread::sleep(timeout * 2);
+        let error = engine.pull(1000, false).unwrap_err();
+        assert_eq!(error.code, "Neo.ClientError.Statement.ExecutionTimedOut");
+        engine.abort().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
+    fn waiting_for_the_client_does_not_count_toward_the_query_timeout() {
+        // Three pages, each read well within the timeout; the waits add up to twice it.
+        let (_dir, databases) =
+            fixture_with(3_000, 64 << 10, |c| c.server.query_timeout_ms = 1_000);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        drop(
+            engine
+                .run(Some("shop"), ALL, &PackValue::Map(vec![]))
+                .unwrap(),
+        );
+        let mut total = 0;
+        while engine.deferred_rows() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            total += engine.pull(1000, false).unwrap().len();
+            drop(engine.take_pull_memory());
+        }
+        assert_eq!(total, 3_000);
+        engine.commit().unwrap();
         drop(engine);
         settle(databases);
     }

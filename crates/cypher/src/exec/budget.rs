@@ -745,6 +745,10 @@ impl ExternalQueryBudget {
     pub fn deadline(&self) -> Option<Instant> {
         self.budget.deadline.get()
     }
+    /// Moves the deadline by time spent waiting on the consumer; see [`Budget::extend_deadline`].
+    pub fn extend_deadline(&self, by: Duration) {
+        self.budget.extend_deadline(by)
+    }
     /// Reserves the materialised result from the same pool and returns the lease that keeps it
     /// reserved. It outlives this budget; the owner of the rows drops it once they are consumed.
     pub fn retain_output(

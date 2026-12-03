@@ -342,8 +342,12 @@ impl VirtualTxn {
         let budget = &*budget;
         let send = |rows: Vec<Vec<Out>>, bytes: usize| -> Result<(), VirtualError> {
             let page = lease(budget, rows, bytes)?;
+            let waited = Instant::now();
             // The consumer left: stop reading the source.
-            tx.send(Ok(page)).map_err(|_| VirtualError::Cancelled)
+            let sent = tx.send(Ok(page)).map_err(|_| VirtualError::Cancelled);
+            // Waiting for the client's next PULL is not execution time, as on a stored graph.
+            budget.extend_deadline(waited.elapsed());
+            sent
         };
         let (graph, visibility) = (&self.graph, self.visibility.as_ref());
         let mut ids = Interner::default();
