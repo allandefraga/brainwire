@@ -50,9 +50,9 @@ V1 implementation notes. **Previous plan:** [V1](2026-12-02-virtual-graph-v1.md)
 - Undirected typed relationships `(a)-[r:T]-(b)`: enumerate the edge table's
   two orientations, prune those whose endpoint labels contradict known labels;
   if exactly one orientation remains translate it as directed; if both remain
-  (self-typed edges, or unknown endpoints) translate as `UNION ALL` of the two
-  orientations only when no other ambiguity exists, preserving Cypher's
-  semantics for self-loops (compare with the stored graph).
+  (self-typed edges) translate as a symmetric read, preserving Cypher's
+  semantics for self-loops (compare with the stored graph). The case of
+  unknown endpoints with different labels moved to Phase 3 (union expansion).
 - Tests: translator unit tests for each fold and inference; executor tests;
   harness cases.
 

@@ -375,6 +375,14 @@ this design for V1 only:
   memory error instead of writing outside every limit. Results stream from
   DuckDB and are charged to the query budget row by row.
 
+- **V1.1.** Untyped, multi-type and undirected relationships and ambiguous
+  unlabeled nodes expand into a `UNION ALL` of table combinations (64 per
+  clause, 150 table references per query, measured against DuckDB's per-scan
+  memory); `labels(n)` folds statically or reads the row's discriminator.
+  Schema discovery procedures run through the stored executor over a catalog
+  built from the mapping, so shapes and errors match stored graphs. Variable
+  length, multi-label nodes and `EXISTS` stay refused.
+
 ## Measurement targets (all **Not measured**)
 
 | Measure | Target | Baseline |

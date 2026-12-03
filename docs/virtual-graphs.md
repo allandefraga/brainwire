@@ -179,19 +179,58 @@ See [node ACL](node-acl.md).
 
 | Supported | Refused (`NotSupported`) |
 | --- | --- |
-| Fixed-length, directed `MATCH`, one relationship type per hop | Variable-length relationships, path variables |
-| `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Undirected, untyped or multi-type relationships; multi-label nodes |
-| `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | `collect` of nodes or relationships |
-| `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, quantifiers, map projection |
-| `toLower`, `toUpper`, `trim`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice, `id()`, `CALL`, writes, any other function (for example `round`, `substring`, `replace`) |
+| Fixed-length `MATCH`: directed, undirected, untyped (`-[r]-`, `-[r]->`) and multi-type (`[:A\|B]`) relationships; unlabeled nodes (`MATCH (n)`) | Variable-length relationships, path variables |
+| `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
+| `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | `collect` of nodes or relationships, nodes or relationships used as a value |
+| `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
+| `toLower`, `toUpper`, `trim`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`, `substring`, `replace`) |
+| `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
-The refusal names the construct. List output of nodes or relationships and the
-wider function set are planned with the later operators.
+The refusal names the construct. Each node has exactly one label, so
+`labels(n)` is a one-element list.
 
-## 8. Limits
+How patterns resolve:
+
+- A node with no label takes the label that the typed relationships around it
+  allow, when only one label fits.
+- An undirected typed relationship tries both directions and drops the one the
+  known labels rule out. A self-loop is returned once.
+- A pattern that is still ambiguous (an untyped or multi-type relationship, or
+  a node with no label and no constraint) expands into a `UNION ALL` of every
+  table combination that fits. Each row carries its own label or type, so
+  `labels(n)` and `type(r)` give the right value row by row.
+- A label or type the mapping does not declare matches nothing, as in a stored
+  graph. In `[:A|B]` the declared alternatives still match.
+- A clause may expand into at most 64 table combinations, and one query may
+  reference at most 150 tables across all its unions. Beyond that the query is
+  refused with `ambiguous pattern (too many table combinations)`. Name a label
+  or a type to narrow it.
+
+## 8. Discovery procedures
+
+Database tools usually start by asking for the schema. These read-only calls
+work on a virtual graph and answer from the mapping, with the same columns and
+errors as a stored graph:
+
+`CALL dbms.components()`, `CALL db.labels()`, `CALL db.relationshipTypes()`,
+`CALL db.propertyKeys()`, `CALL db.schema()`, `CALL db.indexes()`,
+`CALL db.showIndexes()` and `SHOW INDEXES`.
+
+A virtual graph has no indexes, so the index calls return no rows. A graph
+reading expression inside a procedure call is refused. Every other `CALL` is
+refused.
+
+To answer them, the server keeps one shared catalog host per process at
+`<data_dir>/.vgraphs/.catalog-host` (mode 0700). It is wiped the first time it
+is used after the server starts, so it holds nothing between runs.
+
+## 9. Limits
 
 - Pushdown only: multi-hop patterns run as SQL joins, with no local topology
   index and no cost guard yet.
+- A `UNION ALL` expansion (section 7) is bounded by 64 table combinations per
+  clause and 150 table references per query, but a large result can still reach
+  the DuckDB memory limit and fail with the memory error.
 - Each `RUN` streams from DuckDB and is materialised within the query memory
   budget; the memory stays reserved until the result is consumed. DuckDB's own
   memory is per graph and never spills to disk (see section 1).

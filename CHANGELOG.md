@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Widen the experimental virtual graph Cypher: `labels(n)` and its common
+  forms, label inference from typed relationships, undirected, untyped and
+  multi-type relationships and unlabeled nodes (expanded into a `UNION ALL` of
+  table combinations, capped at 64 per clause and 150 table references per
+  query).
+- Answer the schema discovery procedures (`dbms.components()`, `db.labels()`,
+  `db.relationshipTypes()`, `db.propertyKeys()`, `db.schema()`, index calls and
+  `SHOW INDEXES`) on virtual graphs from the mapping, and extend the
+  differential oracle with a per-type table layout. See the
+  [guide](docs/virtual-graphs.md).
+
 ## 0.26.0-beta.1 — experimental candidate
 
 - Add experimental read-only virtual graphs over DuckDB and DuckLake tables
