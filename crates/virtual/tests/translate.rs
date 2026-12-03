@@ -1073,6 +1073,38 @@ fn more_than_64_table_combinations_are_refused() {
 }
 
 #[test]
+fn exactly_64_table_combinations_are_accepted() {
+    // A hub with two outgoing types: each two undirected untyped hops double the walks.
+    let m = VirtualMapping::from_json(
+        r#"{"version": "1", "source": {"kind": "duckdb", "path": "/x"},
+  "nodes": [{"label": "C", "table": "c", "key": ["id"], "properties": {}},
+            {"label": "P", "table": "p", "key": ["id"], "properties": {}},
+            {"label": "S", "table": "s", "key": ["id"], "properties": {}}],
+  "edges": [{"type": "B", "table": "b", "key": ["id"], "source": {"label": "C", "columns": ["c"]},
+             "target": {"label": "P", "columns": ["p"]}, "properties": {}},
+            {"type": "V", "table": "v", "key": ["id"], "source": {"label": "C", "columns": ["c"]},
+             "target": {"label": "S", "columns": ["s"]}, "properties": {}}]}"#,
+    )
+    .unwrap();
+    let chain = |hops: usize| {
+        let q = (1..=hops).fold(String::from("MATCH (n0)"), |q, i| q + &format!("--(n{i})"));
+        translate(
+            &brainwire_cypher::parse(&(q + " RETURN count(*) AS c")).unwrap(),
+            &m,
+            &BTreeMap::new(),
+            &TranslateOptions::default(),
+        )
+    };
+    assert_eq!(branches(&chain(9).unwrap()), 64);
+    assert_eq!(
+        chain(10).err(),
+        Some(TranslateError::Unsupported {
+            construct: "ambiguous pattern (too many table combinations)"
+        })
+    );
+}
+
+#[test]
 fn union_variables_read_their_discriminator() {
     let t = ok(
         "MATCH (n) WHERE n.name IS NOT NULL WITH n \

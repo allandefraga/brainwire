@@ -382,20 +382,51 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer)-[:VISITED]-(s:Store {region: 'norte'}) RETURN s.entity_id, count(*) AS n", {}),
     (False, "MATCH (a)-[:VISITED]->(b) RETURN labels(a)[0] AS a, labels(b)[0] AS b, count(*) AS n", {}),
     (False, "MATCH (c:Customer) WHERE c.entity_id < '4' RETURN labels(c) AS l, 'Customer' IN labels(c) AS i, labels(c)[0] AS f", {}),
+    # Phase 3: untyped, multi-type and unlabeled patterns (a union of table combinations).
+    (False, "MATCH (n) RETURN count(n) AS n", {}),
+    (False, "MATCH (n) RETURN labels(n) AS l, count(*) AS c", {}),
+    (False, "MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c", {}),
+    (False, "MATCH (a)-[:BOUGHT]-(b) RETURN count(*) AS c", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'})-[r]->(x) RETURN type(r)", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT|VISITED]->(x) RETURN x.entity_id", {}),
+    (False, "MATCH (c:Customer {entity_id: '5'})-[:BOUGHT]-(x) RETURN x.entity_id", {}),
+    (False, "MATCH (c:Customer {entity_id: '5'})-[r]->(x) RETURN type(r) AS t, labels(x) AS l, count(*) AS c", {}),
+    (False, "MATCH (c:Customer {entity_id: '5'})--(x) RETURN count(x) AS c", {}),
+    (False, "MATCH (e:Customer {entity_id: '7'}) WITH e MATCH (e)-[r]-(neighbor) RETURN e, r, neighbor", {}),
+    (False, "MATCH (e:Customer {entity_id: '7'}) WITH e OPTIONAL MATCH (e)-[r:BOUGHT|VISITED]-(neighbor) "
+            "WHERE NOT neighbor:Store RETURN e AS a, r AS r, neighbor AS b", {}),
+    (True, "MATCH (e:Customer {entity_id: '7'}) WITH e MATCH (e)-[r]-(n) WHERE NOT n:Store "
+           "RETURN type(r) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, rel, label", {}),
+    (True, "MATCH (e:Customer {entity_id: '7'})-[]-(m)-[r2]-(n) WHERE NOT m:Store AND n.entity_id <> e.entity_id "
+           "RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label", {}),
+    (False, "MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN $types) AND n.missing IS NULL RETURN count(n) AS c",
+     {"types": ["Customer", "Store"]}),
+    (False, "MATCH (n) WHERE NOT 'Customer' IN labels(n) RETURN count(n) AS c", {}),
+    (False, "MATCH (n:Customer)-[r]->(m) RETURN count(r) AS c", {}),
+    (False, "MATCH (e:Customer {entity_id: $id})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c", {"id": "1"}),
+    (False, "MATCH (e:Customer {entity_id: $id})-[]-(m)-[r2]-(n) "
+            "RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c", {"id": "3"}),
+    (False, "MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN $types) RETURN n", {"types": ["Product", "Store"]}),
+    (False, "MATCH (a)-[r]->(b) WHERE a.entity_id IN $ids AND b.entity_id IN $ids RETURN r",
+     {"ids": ["1", "2", "3", "4", "sku-01", "sku-02", '["norte",1]', '["sul",1]']}),
+    (False, "MATCH (n {entity_id: $id}) RETURN n", {"id": "7"}),
+    (False, "MATCH (n {entity_id: $id}) RETURN n, labels(n) AS l", {"id": '["são paulo",10]'}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' OPTIONAL MATCH (c)-[r]-(x) RETURN c.entity_id AS c, type(r) AS t, x, r", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' OPTIONAL MATCH (c)<-[r]-(x) RETURN c.entity_id AS c, r, x", {}),
+    (False, "MATCH (c:Customer)-[r:BOUGHT|VISITED]->(x) WHERE c.entity_id < '2' RETURN r, x", {}),
+    (False, "MATCH (n) WHERE n.entity_id IN $ids WITH n MATCH (n)-[r]-(m) RETURN n.entity_id AS a, type(r) AS t, m.entity_id AS b",
+     {"ids": ["2", "sku-01", '["norte",2]']}),
+    (False, "MATCH (c:Customer)-[]-(n) RETURN count(DISTINCT n) AS k, count(n) AS c", {}),
+    (False, "MATCH (n) WITH n WHERE n.name IS NOT NULL RETURN labels(n)[0] AS l, n.name AS name, n.entity_id AS id", {}),
+    (False, "MATCH (a {entity_id: '1'})-[]-(b)-[]-(c {entity_id: '1'})-[]-(d) RETURN count(*) AS c, count(DISTINCT d) AS k", {}),
 ]
 
 
 # differential.py queries with no counterpart above, and why. A construct outside V1 is still
 # checked through OUT_OF_SCOPE (one query per construct, not one per dropped query).
 DROPPED = [
-    ("MATCH (n) RETURN count(n) AS n", "unlabeled node pattern (out of scope)"),
-    ("MATCH (n) RETURN labels(n) AS l, count(*) AS c", "unlabeled node pattern (out of scope)"),
-    ("MATCH ()-[r]->() RETURN type(r) AS t, count(*) AS c", "untyped relationship (out of scope)"),
     ("MATCH (p:Person {entity_id: 'p0005'})-[:KNOWS*1..2]->(x) RETURN DISTINCT x.entity_id", "variable-length relationship (out of scope)"),
     ("MATCH (p:Person {entity_id: 'p0005'})-[r:KNOWS*2]->(x) RETURN x.entity_id, size(r) AS hops", "variable-length relationship (out of scope)"),
-    ("MATCH (p:Person {entity_id: 'p0005'})-[:KNOWS]-(x) RETURN x.entity_id", "undirected relationship (out of scope)"),
-    ("MATCH (p:Person {entity_id: 'p0005'})-[r]->(x) RETURN type(r) AS t, labels(x) AS l, count(*) AS c", "untyped relationship (out of scope)"),
-    ("MATCH (p:Person {entity_id: 'p0005'})--(x) RETURN count(x) AS c", "undirected, untyped relationship (out of scope)"),
     ("UNWIND $ids AS id MATCH (p:Person {entity_id: id}) RETURN id, p.name", "UNWIND (out of scope)"),
     ("UNWIND [1, 2, 3] AS x UNWIND [x, x * 10] AS y RETURN x, y", "UNWIND (out of scope)"),
     ("MATCH (p:Person) WHERE p.entity_id < 'p0010' RETURN p.entity_id, [t IN p.tags WHERE t STARTS WITH 't' | toUpper(t)] AS tags", "list comprehension (out of scope); no list property in this fixture"),
@@ -413,14 +444,7 @@ DROPPED = [
     ("MATCH (p:Person {entity_id: 'p0005'})-[:OWNS]->(c) RETURN collect(c) AS cars", "collect of nodes (known V1 limit)"),
     ("MATCH (p:Person {entity_id: 'p0005'}) MATCH (p)-[r:KNOWS]->() RETURN startNode(r) = p AS starts, endNode(r) <> p AS other", "startNode()/endNode() outside the function list; nodes are not values"),
     ("RETURN toInteger(3.9) AS a, toFloat('2.5') AS b, abs(-4) AS c, ceil(1.2) AS d, floor(-1.2) AS e, sqrt(16) AS f, sign(-3) AS g, coalesce(null, null) AS h", "ceil/floor/sqrt/sign outside the function list, RETURN without MATCH; toInteger differences are a known limit"),
-    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e MATCH (e)-[r]-(neighbor) RETURN e, r, neighbor", "undirected, untyped relationship (out of scope)"),
-    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r:KNOWS|WORKS_AT]-(neighbor) WHERE NOT neighbor:City RETURN e AS a, r AS r, neighbor AS b", "undirected, multi-type relationship (out of scope)"),
-    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "undirected, untyped relationships (out of scope)"),
-    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e MATCH (e)-[r]-(n) WHERE NOT n:City RETURN type(r) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, rel, label", "undirected, untyped relationship and index (out of scope)"),
-    ("MATCH (e:Person {entity_id: 'p0007'})-[]-(m)-[r2]-(n) WHERE NOT m:City AND NOT n:City AND n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label", "undirected, untyped relationships and index (out of scope)"),
-    ("MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN $types) AND n.missing IS NULL RETURN count(n) AS c", "unlabeled node pattern and quantifier (out of scope)"),
-    ("MATCH (n) WHERE NOT 'Person' IN labels(n) RETURN count(n) AS c", "unlabeled node pattern; IN over a non-literal list (out of scope)"),
-    ("MATCH (n:Company)-[r]->(m) RETURN count(r) AS c", "untyped relationship (out of scope)"),
+    ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "node comparison (`neighbor <> e`) and a UNION whose parts return differently shaped columns (out of scope)"),
     ("MATCH (a:Person)-[r:KNOWS]->(b) WHERE a.entity_id = 'p0001' RETURN labels(a) AS la, labels(b) AS lb, keys(r) AS k", "keys() is outside the function list"),
     ("MATCH path = (p:Person {entity_id: 'p0009'})-[*1..2]->(x) RETURN labels(x)[0] AS label, length(path) AS hops, count(*) AS c", "path variable, variable length, untyped (out of scope)"),
     ("UNWIND range(1, 600, 37) AS i MATCH (p:Person {entity_id: 'p' + substring(toString(10000 + i), 1)}) RETURN p.entity_id AS id ORDER BY id", "UNWIND (out of scope)"),
@@ -432,10 +456,11 @@ DROPPED = [
 # Rewritten without part of them: round() (outside the function list) in the two avg queries;
 # replace/substring/split and toInteger('12') in the string-function query; the [0..0] slice in
 # the count(DISTINCT) query; 2 ^ 10, -3 % 2, 'x' + 1 and [1] + [2, 3] in the literal arithmetic
-# query (pow returns a float, mixed-type arithmetic and list literals are refused).
+# query (pow returns a float, mixed-type arithmetic and list literals are refused); `n <> e` in the
+# two-hop schema query (node comparison) as `n.entity_id <> e.entity_id`, which agrees here because
+# no two labels share an entity id.
 
 OUT_OF_SCOPE = [
-    "MATCH (n) RETURN count(n) AS n",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT]->(p) RETURN collect(p) AS items",
     "RETURN 1 AS one",
     "MATCH (c:Customer) RETURN substring(c.name, 0, 2) AS f LIMIT 1",
@@ -443,9 +468,9 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN replace(c.name, 'a', '_') AS e LIMIT 1",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT*1..2]->(x) RETURN x.entity_id",
     "MATCH p = (c:Customer {entity_id: '1'})-[:BOUGHT]->(x) RETURN p",
-    "MATCH (a)-[:BOUGHT]-(b) RETURN count(*) AS c",  # phase 3: both orientations, different endpoint labels
-    "MATCH (c:Customer {entity_id: '1'})-[r]->(x) RETURN type(r)",
-    "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT|VISITED]->(x) RETURN x.entity_id",
+    # 96 table combinations, over the cap of 64.
+    "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e)-[]-(f)-[]-(g)-[]-(h)-[]-(i)-[]-(j)-[]-(k) RETURN count(*) AS c",
+    "MATCH (a)-[r]-(b) WHERE a = b RETURN count(*) AS c",  # node comparison
     "MATCH (n:Customer:Product) RETURN count(n)",
     "UNWIND [1, 2] AS x MATCH (c:Customer {entity_id: toString(x)}) RETURN c.name",
     "MATCH (c:Customer) WHERE exists((c)-[:BOUGHT]->()) RETURN count(c)",
@@ -630,19 +655,45 @@ IN_SCOPE2 = [
     (False, "MATCH (a:Person)-[r:REPORTS_TO]-(b) RETURN r", {}),
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:REPORTS_TO]-(q) RETURN p.entity_id, q.entity_id, r.edge_id", {}),
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:MEMBER_OF]-(t) RETURN p.entity_id, t.entity_id, labels(t)[0] AS l", {}),
+    # Phase 3: untyped, multi-type and unlabeled patterns (a union of table combinations).
+    (False, "MATCH (n) RETURN count(n) AS n", {}),
+    (False, "MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN ['Person', 'Team']) RETURN count(n) AS c", {}),
+    (False, "MATCH (n) WHERE NOT 'Event' IN labels(n) RETURN count(n) AS c", {}),
+    (False, "MATCH (a)-[r:MEMBER_OF]-(b) RETURN count(r) AS c", {}),
+    (False, "MATCH (e:Person {entity_id: 'p01'})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c", {}),
+    (False, "MATCH (e:Person {entity_id: 'p01'})-[r:MEMBER_OF|AUTHORED]-(n) RETURN count(r) AS c", {}),
+    (False, "MATCH (e:Person {entity_id: 'p01'})-[]-(m)-[r2]-(n) RETURN count(*) AS c", {}),
+    (False, "MATCH (a:Person)-[r]->(b) WHERE a.entity_id IN ['p01', 'p02'] AND b.entity_id IN ['t1', 'd01'] "
+            "RETURN type(r) AS t, count(*) AS c", {}),
+    (False, "MATCH (e:Person {entity_id: 'p01'})-[r]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN ['created'] "
+            "RETURN count(*) AS c", {}),
+    (False, "MATCH (e:Person {entity_id: $id})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c", {"id": "p05"}),
+    (False, "MATCH (e:Document {entity_id: $id})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c", {"id": "d01"}),
+    (False, "MATCH (e:Person {entity_id: $id})-[]-(m)-[r2]-(n) WHERE n.entity_id <> e.entity_id "
+            "RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c", {"id": "p01"}),
+    (False, "MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN $types) RETURN n", {"types": ["Team", "Event"]}),
+    (False, "MATCH (a)-[r]->(b) WHERE a.entity_id IN $ids AND b.entity_id IN $ids RETURN r",
+     {"ids": ["p01", "p02", "p03", "p04", "p05", "t1", "d01", "e01"]}),
+    (False, "MATCH (n {entity_id: $id}) RETURN n", {"id": "t1"}),
+    (False, "MATCH (n {entity_id: $id}) RETURN n, labels(n) AS l", {"id": "d04\"é"}),
+    (True, "MATCH (p:Person {entity_id: $id})-[r]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN $types "
+           "RETURN type(r) AS t, labels(x)[0] AS l, x.entity_id AS id, r.event_type AS et ORDER BY id, et, t", {"id": "p01", "types": T}),
+    (False, "MATCH (p:Person {entity_id: $id})-[r:MEMBER_OF|AUTHORED|REPORTS_TO]-(x) RETURN r, x", {"id": "p02"}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)-[r]-(x) RETURN p.entity_id AS p, type(r) AS t, x", {}),
+    (False, "MATCH (p:Person) WHERE p.entity_id < 'p04' OPTIONAL MATCH (p)<-[r]-(x:Document) RETURN p.entity_id AS p, r, x", {}),
+    (False, "MATCH (n) WHERE n.entity_id IN $ids WITH n MATCH (n)-[r]->(m) RETURN n.entity_id AS a, type(r) AS t, m.entity_id AS b",
+     {"ids": ["p01", "d02", "t1"]}),
+    (False, "MATCH (n) WHERE n.entity_id IN $ids WITH n OPTIONAL MATCH (n)-[r:MEMBER_OF]->(t) RETURN n.entity_id AS a, t.name AS team",
+     {"ids": ["p01", "p02", "t1", "e01"]}),
+    (False, "MATCH (p:Person)-[]-(n) RETURN count(DISTINCT n) AS k, count(n) AS c", {}),
+    (False, "MATCH (a)-[r]-(b) RETURN type(r) AS t, count(*) AS c", {}),
+    (False, "MATCH (n) WITH n RETURN labels(n)[0] AS l, n.title AS title, n.kind AS kind, n.entity_id AS id", {}),
+    (False, "MATCH (a)-[]-(b)-[]-(c) RETURN count(*) AS c, count(DISTINCT c) AS k", {}),  # 25 table combinations
 ]
 
-# Constructs a later phase enables. Each stays NotSupported until then.
+# Constructs outside V1.1. Each stays NotSupported.
 OUT_OF_SCOPE2 = [
-    "MATCH (n) RETURN count(n) AS n",  # phase 3: unlabeled node
-    "MATCH (n) WHERE any(lbl IN labels(n) WHERE lbl IN ['Person', 'Team']) RETURN count(n) AS c",  # phase 3
-    "MATCH (n) WHERE NOT 'Event' IN labels(n) RETURN count(n) AS c",  # phase 3
-    "MATCH (a)-[r:MEMBER_OF]-(b) RETURN count(r) AS c",  # phase 3: both orientations, different endpoint labels
-    "MATCH (e:Person {entity_id: 'p01'})-[r]-(n) RETURN type(r) AS t, labels(n)[0] AS l, count(*) AS c",  # phase 3
-    "MATCH (e:Person {entity_id: 'p01'})-[r:MEMBER_OF|AUTHORED]-(n) RETURN count(r) AS c",  # phase 3
-    "MATCH (e:Person {entity_id: 'p01'})-[]-(m)-[r2]-(n) RETURN count(*) AS c",  # phase 3
-    "MATCH (a:Person)-[r]->(b) WHERE a.entity_id IN ['p01', 'p02'] AND b.entity_id IN ['t1', 'd01'] RETURN type(r) AS t, count(*) AS c",  # phase 3
-    "MATCH (e:Person {entity_id: 'p01'})-[r]-(x) WHERE NOT 'Event' IN labels(x) AND r.event_type IN ['created'] RETURN count(*) AS c",  # phase 3
+    "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e) RETURN count(*) AS c",  # 169 table combinations, over the cap of 64
     "MATCH (n:Person) WHERE n.entity_id = 'p01' RETURN labels(n)[0..1] AS l",  # slices stay refused
     "MATCH (e:Person {entity_id: 'p01'})-[:MEMBER_OF*1..2]-(x) RETURN x.entity_id",
     "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n)",  # only an integer literal index folds
