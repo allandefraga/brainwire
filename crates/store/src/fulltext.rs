@@ -13,7 +13,7 @@ use brainwire_core::codec::{get_varint, put_varint, CodecError, Row};
 use brainwire_core::fulltext::{
     tokens, Analyzer, MAX_DOC_TERMS, MAX_FIELDS, MAX_FIELD_TOKENS, MAX_INDEXES,
 };
-use brainwire_core::ids::NodeId;
+use brainwire_core::ids::{NodeId, TypeId};
 use brainwire_core::keys::put_bytes;
 use brainwire_core::schema::{Catalog, FulltextIndex, FulltextState, GraphMapping, NodeType};
 use brainwire_core::value::Value;
@@ -25,6 +25,33 @@ use crate::txn::{Cf, Txn};
 
 pub(crate) const BUILD_JOB: &[u8] = b"fulltext-build/";
 pub(crate) const DROP_JOB: &[u8] = b"fulltext-drop/";
+/// Per label: its full-text declarations without state, absent for none.
+/// Rewritten only when they change (create, drop, ontology), never on the
+/// ready flip, so a writer depends on its own label's declarations only.
+const DECL_KEY: &[u8] = b"fulltext-decl/";
+
+fn decl_key(ty: TypeId) -> Vec<u8> {
+    [DECL_KEY, &ty.0.to_be_bytes()].concat()
+}
+
+/// Encoding of a label's declarations (id, name, fields, analyzer); empty for none.
+fn decl_value(indexes: &[FulltextIndex]) -> Vec<u8> {
+    if indexes.is_empty() {
+        return Vec::new();
+    }
+    let plain: Vec<_> = indexes
+        .iter()
+        .map(|index| (index.id, &index.name, &index.fields, index.analyzer))
+        .collect();
+    serde_json::to_vec(&plain).expect("plain data serializes")
+}
+
+fn store_decl(txn: &mut Txn, ty: &NodeType) {
+    match decl_value(&ty.fulltext) {
+        value if value.is_empty() => txn.delete(Cf::Meta, decl_key(ty.id)),
+        value => txn.put(Cf::Meta, decl_key(ty.id), value),
+    }
+}
 
 pub(crate) fn job_key(tag: &[u8], id: u32) -> Vec<u8> {
     [tag, &id.to_be_bytes()].concat()
@@ -105,6 +132,7 @@ fn declare(
         .ok_or_else(|| GraphError::UnknownLabel(label.into()))?;
     stage_create(txn, id, index.fields.len());
     ty.fulltext.push(FulltextIndex { id, ..index });
+    store_decl(txn, ty);
     txn.put(Cf::Meta, job_key(BUILD_JOB, id), Vec::new());
     Ok(())
 }
@@ -114,6 +142,7 @@ fn remove(txn: &mut Txn, catalog: &mut Catalog, name: &str) -> bool {
     for ty in &mut catalog.node_types {
         if let Some(position) = ty.fulltext.iter().position(|index| index.name == name) {
             let id = ty.fulltext.remove(position).id;
+            store_decl(txn, ty);
             stage_drop(txn, id);
             txn.delete(Cf::Meta, job_key(BUILD_JOB, id));
             txn.put(Cf::Meta, job_key(DROP_JOB, id), Vec::new());
@@ -479,34 +508,14 @@ pub(crate) fn maintain(
 /// The writer's full-text declarations of `ty` must be the transaction's
 /// own. A writer holding an older catalog could otherwise put keys under an
 /// id that a drop freed and a new index reused, or skip an index it does not
-/// know. Reading the catalog for update also makes a catalog change that
-/// commits after this transaction began conflict at commit. State is
-/// ignored: populating and ready indexes are maintained alike.
+/// know. Reading the label's declaration key for update also makes a change
+/// to them that commits after this transaction began conflict at commit.
+/// State is not encoded: populating and ready indexes are maintained alike.
 fn check_declarations(txn: &mut Txn, ty: &NodeType) -> Result<(), GraphError> {
-    let bytes = txn
-        .get_for_update(Cf::Meta, CATALOG_KEY)?
-        .unwrap_or_default();
-    // ponytail: one catalog read per node write, parsed once per transaction
-    // unless the transaction rewrites the catalog.
-    if txn.fulltext.catalog.as_ref().map(|(seen, _)| seen) != Some(&bytes) {
-        let catalog = match bytes.is_empty() {
-            true => None,
-            false => Some(serde_json::from_slice(&bytes).map_err(catalog_error)?),
-        };
-        txn.fulltext.catalog = Some((bytes, catalog));
-    }
     let current = txn
-        .fulltext
-        .catalog
-        .as_ref()
-        .and_then(|(_, catalog)| catalog.as_ref())
-        .and_then(|catalog| catalog.node_types.iter().find(|now| now.id == ty.id))
-        .map_or(&[][..], |now| now.fulltext.as_slice());
-    let same = current.len() == ty.fulltext.len()
-        && current.iter().zip(&ty.fulltext).all(|(a, b)| {
-            a.id == b.id && a.name == b.name && a.fields == b.fields && a.analyzer == b.analyzer
-        });
-    match same {
+        .get_for_update(Cf::Meta, &decl_key(ty.id))?
+        .unwrap_or_default();
+    match current == decl_value(&ty.fulltext) {
         true => Ok(()),
         false => Err(GraphError::Catalog(
             "catalog changed; reload catalog".into(),
@@ -518,6 +527,35 @@ fn check_declarations(txn: &mut Txn, ty: &NodeType) -> Result<(), GraphError> {
 /// it stops (§8).
 const BUILD_NODES: usize = 256;
 const BUILD_POSTINGS: usize = 65_536;
+
+/// A build job value: the last node handled (8 bytes) and the highest
+/// population percent reported so far (1 byte). Empty before the first batch.
+fn job_cursor(value: &[u8]) -> Result<Option<(NodeId, u8)>, StoreError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let node = node_id_value(value.get(..8).unwrap_or(value))?;
+    Ok(Some((node, value.get(8).copied().unwrap_or(0))))
+}
+
+/// `cursor`'s share of the label's id counter, at most 99. The counter is
+/// the end of the last reserved id block, not the nodes in use, so it can
+/// grow while the cursor stands still; callers keep the highest value seen.
+fn live_percent(txn: &Txn, ty: TypeId, cursor: NodeId) -> Result<u8, StoreError> {
+    let counter = match txn.get(Cf::Meta, &crate::alloc::node_counter_key(ty))? {
+        Some(bytes) => u64::from_be_bytes(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Corrupt("id counter".into()))?,
+        ),
+        None => 0,
+    };
+    if counter == 0 {
+        return Ok(0);
+    }
+    Ok((u128::from(cursor.seq()) * 100 / u128::from(counter)).min(99) as u8)
+}
 
 fn job_id(job: &[u8], tag: &[u8]) -> Result<u32, StoreError> {
     <[u8; 4]>::try_from(&job[tag.len()..])
@@ -546,11 +584,10 @@ pub fn build_batch(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
         txn.delete(Cf::Meta, job.to_vec());
         return Ok(());
     };
+    // Partition 0 is the only partition the id allocator issues.
     let (lo, hi) = NodeId::type_range(0, ty.id)?;
-    let start = match cursor.as_deref() {
-        Some(last) if !last.is_empty() => node_id_value(last)?.0 + 1,
-        _ => lo.0,
-    };
+    let cursor = job_cursor(cursor.as_deref().unwrap_or_default())?;
+    let start = cursor.map_or(lo.0, |(last, _)| last.0 + 1);
     let keys = take_keys(BUILD_NODES, |visit| {
         txn.visit_range(
             Cf::Node,
@@ -587,7 +624,9 @@ pub fn build_batch(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
     }
     match last {
         Some(last) if keys.len() == BUILD_NODES || postings >= BUILD_POSTINGS => {
-            txn.put(Cf::Meta, job.to_vec(), last.clone());
+            let seen = cursor.map_or(0, |(_, seen)| seen);
+            let percent = live_percent(txn, ty.id, node_id_value(last)?)?.max(seen);
+            txn.put(Cf::Meta, job.to_vec(), [&last[..], &[percent]].concat());
         }
         _ => {
             for declared in catalog
@@ -624,8 +663,9 @@ pub(crate) fn drop_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), 
     Ok(())
 }
 
-/// Build progress: 100 when ready, else the cursor's share of the label's
-/// persisted id counter, at most 99 (0 before the first batch).
+/// Build progress: 100 when ready, 0 before the first batch, else the
+/// cursor's share of the label's id counter (the end of the reserved id
+/// block), at most 99 and never below the highest value already reported.
 pub fn population_percent(
     txn: &Txn,
     ty: &NodeType,
@@ -634,23 +674,13 @@ pub fn population_percent(
     if index.state == FulltextState::Ready {
         return Ok(100);
     }
-    let cursor = match txn.get(Cf::Meta, &job_key(BUILD_JOB, index.id))? {
-        Some(last) if !last.is_empty() => node_id_value(&last)?.seq(),
-        _ => return Ok(0),
-    };
-    let counter = match txn.get(Cf::Meta, &crate::alloc::node_counter_key(ty.id))? {
-        Some(bytes) => u64::from_be_bytes(
-            bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| StoreError::Corrupt("id counter".into()))?,
-        ),
-        None => 0,
-    };
-    if counter == 0 {
-        return Ok(0);
+    let value = txn
+        .get(Cf::Meta, &job_key(BUILD_JOB, index.id))?
+        .unwrap_or_default();
+    match job_cursor(&value)? {
+        Some((last, seen)) => Ok(live_percent(txn, ty.id, last)?.max(seen)),
+        None => Ok(0),
     }
-    Ok((u128::from(cursor) * 100 / u128::from(counter)).min(99) as u8)
 }
 
 /// What `audit` checked.
@@ -711,6 +741,7 @@ fn audit_index(txn: &Txn, ty: &NodeType, index: &FulltextIndex) -> Result<IndexS
     let mismatch = |key: &[u8]| GraphError::Catalog(format!("missing or wrong key {key:02x?}"));
     let mut stats = IndexStats::sized(index.fields.len());
     let mut expected = 0u64;
+    // Partition 0 is the only partition the id allocator issues.
     let (lo, hi) = NodeId::type_range(0, ty.id)?;
     txn.visit_range::<GraphError>(
         Cf::Node,
@@ -822,8 +853,6 @@ pub(crate) struct Delta {
     created: BTreeMap<u32, usize>,
     changes: BTreeMap<u32, Change>,
     dropped: BTreeSet<u32>,
-    /// The catalog bytes `check_declarations` last read, parsed.
-    catalog: Option<(Vec<u8>, Option<Catalog>)>,
 }
 
 /// Committed statistics of every declared index. Written only under the

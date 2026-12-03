@@ -6,16 +6,17 @@ use brainwire_core::fulltext::Analyzer;
 use brainwire_core::ids::NodeId;
 use brainwire_core::schema::{Catalog, FulltextIndex, FulltextState, GraphMapping};
 use brainwire_core::value::Value;
-use brainwire_store::catalog::{drop_index, IndexTarget, INDEX_BATCH};
+use brainwire_store::catalog::{create_index, create_label, drop_index, IndexTarget, INDEX_BATCH};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use brainwire_store::fulltext::{
-    audit, build_batch, create_fulltext_index, index_prefix, population_percent, posting_key,
+    audit, build_batch, create_fulltext_index, decode_doc, doc_key, encode_doc, index_prefix,
+    population_percent, posting_key,
 };
 use brainwire_store::graph::{self, GraphError};
 use brainwire_store::txn::{Cf, TxnError};
 
 const MAPPING: &str = r#"{"version":"1","nodes":[{"label":"Ticket",
-    "properties":["title","body"]}]}"#;
+    "properties":["title","body"]},{"label":"Agent","properties":["name"]}]}"#;
 
 fn open_at(dir: &std::path::Path, resources: &Resources) -> Database {
     let db = Database::open(dir, resources).unwrap();
@@ -270,7 +271,19 @@ fn audit_reports_a_missing_or_extra_key() {
 
     let mut txn = db.begin();
     txn.put(Cf::Idx, missing, value.clone());
-    txn.put(Cf::Idx, posting_key(0, "absent", ids[2]), value);
+    let extra = posting_key(0, "absent", ids[2]);
+    txn.put(Cf::Idx, extra.clone(), value);
+    txn.commit().unwrap();
+    let error = audit(&db).unwrap_err();
+    assert!(error.contains("tickets"), "{error}");
+
+    // A document entry with a wrong value.
+    let entry = doc_key(0, ids[0]);
+    let mut doc = decode_doc(&db.begin().get(Cf::Idx, &entry).unwrap().unwrap()).unwrap();
+    doc.truncated = !doc.truncated;
+    let mut txn = db.begin();
+    txn.delete(Cf::Idx, extra);
+    txn.put(Cf::Idx, entry, encode_doc(&doc));
     txn.commit().unwrap();
     let error = audit(&db).unwrap_err();
     assert!(error.contains("tickets"), "{error}");
@@ -303,4 +316,66 @@ fn a_writer_holding_an_old_catalog_never_writes_into_a_reused_id() {
     db.build_pending_indexes().unwrap();
     assert_eq!(keys(&db, 0), vec![], "no node has a body");
     audit(&db).unwrap();
+}
+
+#[test]
+fn a_writer_on_another_label_ignores_unrelated_catalog_changes() {
+    let (_dir, _res, db) = setup();
+    tickets(&db, 3);
+    let stale = catalog(&db);
+    let agent = |txn: &mut brainwire_store::txn::Txn, id: &str| {
+        let props = BTreeMap::from([("name".to_string(), Value::Str("ana".into()))]);
+        graph::merge_node(txn, &stale, "Agent", id, &props).unwrap();
+    };
+    let ddl = |change: &dyn Fn(&mut brainwire_store::txn::Txn) -> Result<(), GraphError>| {
+        let mut txn = db.begin();
+        change(&mut txn).unwrap();
+        txn.commit().unwrap();
+    };
+
+    // A label and a scalar index, built to ready, while the writer is open.
+    let mut writer = db.begin();
+    agent(&mut writer, "a1");
+    ddl(&|txn| create_label(txn, "Queue"));
+    ddl(&|txn| create_index(txn, "Ticket", "body", None, false));
+    db.build_pending_indexes().unwrap();
+    writer.commit().unwrap();
+
+    // A full-text index on another label, built to ready.
+    let mut writer = db.begin();
+    agent(&mut writer, "a2");
+    create(&db, "tickets", &["title"]);
+    db.build_pending_indexes().unwrap();
+    assert_eq!(declared(&db).state, FulltextState::Ready);
+    writer.commit().unwrap();
+}
+
+#[test]
+fn population_percent_never_goes_down() {
+    let (_dir, _res, db) = setup();
+    tickets(&db, 600);
+    create(&db, "tickets", &["title"]);
+    assert!(db.index_step(INDEX_BATCH).unwrap());
+    let first = percent(&db);
+    // More reserved ids raise the denominator; the reported value holds.
+    tickets_from(&db, 600, 2_000);
+    assert_eq!(percent(&db), first);
+    assert!(db.index_step(INDEX_BATCH).unwrap());
+    assert!(percent(&db) >= first);
+}
+
+fn tickets_from(db: &Database, from: usize, to: usize) {
+    let catalog = catalog(db);
+    let mut txn = db.begin();
+    for i in from..to {
+        graph::merge_node(
+            &mut txn,
+            &catalog,
+            "Ticket",
+            &format!("t{i}"),
+            &props("more"),
+        )
+        .unwrap();
+    }
+    txn.commit().unwrap();
 }
