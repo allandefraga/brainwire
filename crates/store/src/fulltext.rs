@@ -19,7 +19,7 @@ use brainwire_core::schema::{Catalog, FulltextIndex, FulltextState, GraphMapping
 use brainwire_core::value::Value;
 
 use crate::catalog::{self, index_name_exists, store_next};
-use crate::db::StoreError;
+use crate::db::{Database, StoreError};
 use crate::graph::GraphError;
 use crate::txn::{Cf, Txn};
 
@@ -103,6 +103,7 @@ fn declare(
         .iter_mut()
         .find(|ty| ty.label == label)
         .ok_or_else(|| GraphError::UnknownLabel(label.into()))?;
+    stage_create(txn, id, index.fields.len());
     ty.fulltext.push(FulltextIndex { id, ..index });
     txn.put(Cf::Meta, job_key(BUILD_JOB, id), Vec::new());
     Ok(())
@@ -113,6 +114,7 @@ fn remove(txn: &mut Txn, catalog: &mut Catalog, name: &str) -> bool {
     for ty in &mut catalog.node_types {
         if let Some(position) = ty.fulltext.iter().position(|index| index.name == name) {
             let id = ty.fulltext.remove(position).id;
+            stage_drop(txn, id);
             txn.delete(Cf::Meta, job_key(BUILD_JOB, id));
             txn.put(Cf::Meta, job_key(DROP_JOB, id), Vec::new());
             return true;
@@ -240,6 +242,12 @@ pub fn is_fulltext_key(cf: Cf, key: &[u8]) -> bool {
 /// same transaction reads for update and writes, and that key conflicts.
 pub(crate) fn is_posting_key(cf: Cf, key: &[u8]) -> bool {
     is_fulltext_key(cf, key) && key.get(NAMESPACE.len() + 4) == Some(&b'p')
+}
+
+/// The index id of a document key, `None` for any other key.
+fn doc_key_index(cf: Cf, key: &[u8]) -> Option<u32> {
+    let rest = key.strip_prefix(&NAMESPACE[..]).filter(|_| cf == Cf::Idx)?;
+    (rest.len() == 13 && rest[4] == b'd').then(|| u32::from_be_bytes(rest[..4].try_into().unwrap()))
 }
 
 pub fn index_prefix(index: u32) -> Vec<u8> {
@@ -429,7 +437,11 @@ pub(crate) fn maintain(
         let entry_key = doc_key(index.id, id);
         // For update: the online build writes this key without the node
         // row, so it is what makes a build batch and this writer conflict.
-        let existed = txn.get_for_update(Cf::Idx, &entry_key)?.is_some();
+        let old_entry = txn
+            .get_for_update(Cf::Idx, &entry_key)?
+            .map(|bytes| decode_doc(&bytes))
+            .transpose()?;
+        let existed = old_entry.is_some();
         if existed {
             for term in analyze_document(index, ty, old)
                 .into_iter()
@@ -438,7 +450,14 @@ pub(crate) fn maintain(
                 txn.delete(Cf::Idx, posting_key(index.id, &term, id));
             }
         }
-        match analyze_document(index, ty, new) {
+        let new_doc = analyze_document(index, ty, new);
+        stage_doc_change(
+            txn,
+            index.id,
+            old_entry.as_ref(),
+            new_doc.as_ref().map(|doc| &doc.entry),
+        );
+        match new_doc {
             Some(doc) => {
                 for (term, hits) in &doc.postings {
                     txn.put(
@@ -454,6 +473,249 @@ pub(crate) fn maintain(
         }
     }
     Ok(())
+}
+
+/// Corpus totals of one index (§2 Statistics). `fields` is by field position.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexStats {
+    pub documents: u64,
+    pub truncated: u64,
+    pub fields: Vec<FieldStats>,
+}
+
+/// Documents with a kept token in one field, and the sum of their lengths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldStats {
+    pub documents: u64,
+    pub length: u64,
+}
+
+impl IndexStats {
+    fn sized(fields: usize) -> IndexStats {
+        IndexStats {
+            fields: vec![FieldStats::default(); fields],
+            ..IndexStats::default()
+        }
+    }
+
+    fn add(&mut self, change: &Change) {
+        let add = |total: &mut u64, delta: i64| *total = total.saturating_add_signed(delta);
+        add(&mut self.documents, change.documents);
+        add(&mut self.truncated, change.truncated);
+        if self.fields.len() < change.fields.len() {
+            self.fields
+                .resize(change.fields.len(), FieldStats::default());
+        }
+        for (field, &(documents, length)) in self.fields.iter_mut().zip(&change.fields) {
+            add(&mut field.documents, documents);
+            add(&mut field.length, length);
+        }
+    }
+}
+
+/// Signed per-index counts a transaction contributes.
+#[derive(Clone, Debug, Default)]
+struct Change {
+    documents: i64,
+    truncated: i64,
+    /// `(documents, length)` by field position.
+    fields: Vec<(i64, i64)>,
+}
+
+impl Change {
+    fn entry(&mut self, entry: &DocEntry, sign: i64) {
+        self.documents += sign;
+        self.truncated += sign * i64::from(entry.truncated);
+        for &(field, len) in &entry.lengths {
+            let field = usize::from(field);
+            if self.fields.len() <= field {
+                self.fields.resize(field + 1, (0, 0));
+            }
+            self.fields[field].0 += sign;
+            self.fields[field].1 += sign * i64::from(len);
+        }
+    }
+}
+
+/// A transaction's staged statistics: applied by the committer after a
+/// successful write while it holds its lock, discarded otherwise.
+#[derive(Debug, Default)]
+pub(crate) struct Delta {
+    /// Indexes declared by this transaction, with their field counts.
+    created: BTreeMap<u32, usize>,
+    changes: BTreeMap<u32, Change>,
+    dropped: BTreeSet<u32>,
+}
+
+/// Committed statistics of every declared index. Written only under the
+/// committer lock. A delta for an index absent here (dropped, or written by
+/// a transaction holding an outdated catalog) is ignored, so a dropped id
+/// cannot come back with partial counts.
+#[derive(Debug, Default)]
+pub(crate) struct StatsTable(std::sync::RwLock<BTreeMap<u32, IndexStats>>);
+
+impl StatsTable {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<u32, IndexStats>> {
+        self.0
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<u32, IndexStats>> {
+        self.0
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Caller holds the committer lock and has made the transaction durable.
+    pub(crate) fn apply(&self, delta: &Delta) {
+        if delta.created.is_empty() && delta.changes.is_empty() && delta.dropped.is_empty() {
+            return;
+        }
+        let mut table = self.write();
+        apply_delta(&mut table, delta);
+    }
+}
+
+fn apply_delta(table: &mut BTreeMap<u32, IndexStats>, delta: &Delta) {
+    for (&id, &fields) in &delta.created {
+        table.entry(id).or_insert_with(|| IndexStats::sized(fields));
+    }
+    for (id, change) in &delta.changes {
+        if let Some(stats) = table.get_mut(id) {
+            stats.add(change);
+        }
+    }
+    for id in &delta.dropped {
+        table.remove(id);
+    }
+}
+
+/// Stage one document's change: `old` and `new` are the committed and the
+/// written entries (`None` for absent). The caller has read `old` for update.
+pub(crate) fn stage_doc_change(
+    txn: &mut Txn,
+    index: u32,
+    old: Option<&DocEntry>,
+    new: Option<&DocEntry>,
+) {
+    if old == new {
+        return;
+    }
+    let change = txn.fulltext.changes.entry(index).or_default();
+    if let Some(old) = old {
+        change.entry(old, -1);
+    }
+    if let Some(new) = new {
+        change.entry(new, 1);
+    }
+}
+
+pub(crate) fn stage_create(txn: &mut Txn, index: u32, fields: usize) {
+    txn.fulltext.created.insert(index, fields);
+}
+
+pub(crate) fn stage_drop(txn: &mut Txn, index: u32) {
+    txn.fulltext.dropped.insert(index);
+}
+
+/// Stage the change of every document key in a replicated batch, reading
+/// the old entry before the mutation is staged.
+pub(crate) fn stage_replicated(
+    txn: &mut Txn,
+    cf: Cf,
+    key: &[u8],
+    new: Option<&[u8]>,
+) -> Result<(), StoreError> {
+    let Some(index) = doc_key_index(cf, key) else {
+        return Ok(());
+    };
+    let old = txn
+        .get(cf, key)?
+        .map(|bytes| decode_doc(&bytes))
+        .transpose()?;
+    let new = new.map(decode_doc).transpose()?;
+    stage_doc_change(txn, index, old.as_ref(), new.as_ref());
+    Ok(())
+}
+
+fn count_entry(stats: &mut IndexStats, value: &[u8]) -> Result<(), StoreError> {
+    let mut change = Change::default();
+    change.entry(&decode_doc(value)?, 1);
+    stats.add(&change);
+    Ok(())
+}
+
+/// Statistics of `index` counted from its document entries in `txn`'s view
+/// (snapshot plus staged writes). The reference the in-memory table must equal.
+pub fn recount(txn: &Txn, index: &FulltextIndex) -> Result<IndexStats, StoreError> {
+    let mut stats = IndexStats::sized(index.fields.len());
+    let mut prefix = index_prefix(index.id);
+    prefix.push(b'd');
+    txn.visit_prefix::<StoreError>(Cf::Idx, &prefix, |_, value| count_entry(&mut stats, value))?;
+    Ok(stats)
+}
+
+/// Replace the table with a count of every declared index's document
+/// entries, from a snapshot taken under the committer lock (held throughout,
+/// so no commit's delta is lost between the snapshot and the swap).
+pub(crate) fn rebuild(db: &Database) -> Result<(), StoreError> {
+    db.committer.exclusive(|| {
+        let snapshot = db.db.snapshot();
+        let Some(bytes) = snapshot.get_cf(db.cf(Cf::Meta.name())?, crate::graph::CATALOG_KEY)?
+        else {
+            *db.fulltext.write() = BTreeMap::new();
+            return Ok(());
+        };
+        let catalog: Catalog = serde_json::from_slice(&bytes)
+            .map_err(|error| StoreError::Corrupt(format!("catalog: {error}")))?;
+        let mut table = BTreeMap::new();
+        for index in catalog.node_types.iter().flat_map(|ty| &ty.fulltext) {
+            let mut stats = IndexStats::sized(index.fields.len());
+            let mut prefix = index_prefix(index.id);
+            prefix.push(b'd');
+            let mut options = rocksdb::ReadOptions::default();
+            if let Some(end) = crate::txn::prefix_end(&prefix) {
+                options.set_iterate_upper_bound(end);
+            }
+            let mut iter = snapshot.raw_iterator_cf_opt(db.cf(Cf::Idx.name())?, options);
+            iter.seek(&prefix);
+            while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                count_entry(&mut stats, value)?;
+                iter.next();
+            }
+            iter.status()?;
+            table.insert(index.id, stats);
+        }
+        *db.fulltext.write() = table;
+        Ok(())
+    })
+}
+
+impl Database {
+    /// Committed statistics of a declared index; default for any other id.
+    pub fn fulltext_stats(&self, index: u32) -> IndexStats {
+        self.fulltext
+            .read()
+            .get(&index)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl Txn<'_> {
+    /// Committed statistics plus this transaction's staged delta.
+    pub fn fulltext_stats(&self, index: u32) -> IndexStats {
+        let mut table = BTreeMap::new();
+        if let Some(stats) = self.database().fulltext.read().get(&index) {
+            table.insert(index, stats.clone());
+        }
+        apply_delta(&mut table, &self.fulltext);
+        table.remove(&index).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -496,6 +758,38 @@ mod tests {
             &doc_key(u32::from_be_bytes(*b"pppp"), node)
         ));
         assert!(!is_posting_key(Cf::Node, &posting_key(0, "p", node)));
+    }
+
+    #[test]
+    fn an_unknown_write_outcome_is_recounted_on_reopen() {
+        use crate::db::{Resources, StoreConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let resources = Resources::new(StoreConfig::for_tests());
+        let mapping: GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Page","properties":["title"],"fulltext_fields":["title"]}]}"#,
+        )
+        .unwrap();
+        let write = |db: &Database, catalog: &Catalog, id: &str| {
+            let mut txn = db.begin();
+            let props = BTreeMap::from([("title".to_string(), Value::Str("a b".into()))]);
+            crate::graph::merge_node(&mut txn, catalog, "Page", id, &props).unwrap();
+            txn.commit()
+        };
+        let db = Database::open(dir.path(), &resources).unwrap();
+        let catalog = db.apply_ontology(&mapping).unwrap();
+        let index = catalog.node_types[0].fulltext[0].clone();
+        write(&db, &catalog, "p1").unwrap();
+        db.inject_unknown_result_after_next_write(StoreError::Corrupt("injected".into()));
+        assert!(write(&db, &catalog, "p2").is_err());
+        // The outcome is unknown: the table keeps the last known commit.
+        assert_eq!(db.fulltext_stats(index.id).documents, 1);
+        drop(db);
+        let db = Database::open(dir.path(), &resources).unwrap();
+        assert_eq!(db.fulltext_stats(index.id).documents, 2);
+        assert_eq!(
+            db.fulltext_stats(index.id),
+            recount(&db.begin(), &index).unwrap()
+        );
     }
 
     #[test]

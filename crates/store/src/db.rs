@@ -124,6 +124,7 @@ pub struct Database {
     pub(crate) alloc: crate::alloc::IdAllocator,
     pub(crate) id_block: u64,
     pub(crate) request_ledger: Option<request_ledger::LedgerState>,
+    pub(crate) fulltext: crate::fulltext::StatsTable,
 }
 
 fn family_options(res: &Resources) -> Options {
@@ -218,6 +219,7 @@ impl Database {
             alloc: crate::alloc::IdAllocator::default(),
             id_block: res.config.id_block,
             request_ledger: None,
+            fulltext: Default::default(),
         };
         if !create_typed
             && database
@@ -229,6 +231,7 @@ impl Database {
                 "typed properties catalog and storage format disagree".into(),
             ));
         }
+        crate::fulltext::rebuild(&database)?;
         Ok(database)
     }
 
@@ -426,13 +429,16 @@ impl Database {
     /// field (Task 8+).
     pub(crate) fn for_test(db: DB, conflict_history_keys: usize) -> Database {
         let sequence = load_commit_sequence(&db).expect("valid test database commit marker");
-        Database {
+        let database = Database {
             db,
             committer: crate::txn::Committer::new(conflict_history_keys, sequence),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: StoreConfig::for_tests().id_block,
             request_ledger: None,
-        }
+            fulltext: Default::default(),
+        };
+        crate::fulltext::rebuild(&database).expect("readable test database");
+        database
     }
 }
 

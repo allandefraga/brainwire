@@ -109,6 +109,12 @@ impl Committer {
         read()
     }
 
+    /// Run `f` while holding the committer lock: no commit lands meanwhile.
+    pub(crate) fn exclusive<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _state = self.lock();
+        f()
+    }
+
     /// The one place that locks the committer. A poisoned lock means an
     /// earlier holder panicked partway through updating `last_write` /
     /// `history` for a commit, so that update can no longer be trusted for
@@ -318,6 +324,8 @@ pub struct Txn<'db> {
     pub(crate) replicated_ids: bool,
     pub(crate) used_standalone_ids: bool,
     replication_valid: bool,
+    /// Full-text statistics staged by this transaction's writes.
+    pub(crate) fulltext: crate::fulltext::Delta,
 }
 
 impl Database {
@@ -357,6 +365,7 @@ impl Database {
             replicated_ids: false,
             used_standalone_ids: false,
             replication_valid: true,
+            fulltext: Default::default(),
         }
     }
 }
@@ -867,6 +876,7 @@ impl<'db> Txn<'db> {
             }
             st.seq = seq;
             st.tracked = true;
+            db.fulltext.apply(&self.fulltext);
             // Explicit point/prefix dependencies include the sequence marker.
             st.record_history(seq, &self.writes);
         }
@@ -878,7 +888,7 @@ impl<'db> Txn<'db> {
 }
 
 /// The smallest key greater than every key starting with `prefix`, if any.
-fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
         if last < u8::MAX {

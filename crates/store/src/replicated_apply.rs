@@ -417,7 +417,15 @@ pub fn apply(
             received: batch.index,
         });
     }
+    let mut catalog_changed = false;
     for (mutation, cf) in entries {
+        catalog_changed |= cf == Cf::Meta && mutation.key == CATALOG_KEY;
+        crate::fulltext::stage_replicated(
+            &mut transaction,
+            cf,
+            &mutation.key,
+            mutation.value.as_deref(),
+        )?;
         match &mutation.value {
             Some(value) => transaction.put(cf, mutation.key.clone(), value.clone()),
             None => transaction.delete(cf, mutation.key.clone()),
@@ -431,6 +439,10 @@ pub fn apply(
     transaction.put(Cf::Meta, LEDGER_KEY.to_vec(), marker);
     let sequence = transaction.commit()?;
     database.clear_id_cache_after_apply();
+    if catalog_changed {
+        // Declarations and drops are not staged by the batch; recount.
+        crate::fulltext::rebuild(database)?;
+    }
     Ok(ApplyReceipt {
         state,
         already_applied: false,
