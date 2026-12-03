@@ -1,6 +1,6 @@
 # Virtual graphs over lakehouse and warehouse tables
 
-Status: **approved**, 2026-12-02; V1 implemented, unreleased (guide: [virtual-graphs](../virtual-graphs.md)). V0 and V1 start now, before the v1 production
+Status: **approved**, 2026-12-02; V1 and V1.1 implemented, in the 0.26.0 betas (guide: [virtual-graphs](../virtual-graphs.md)). V0 and V1 start now, before the v1 production
 qualification gate (owner decision, 2026-12-02). Roadmap item [#45](../../ROADMAP-v2.md#4-lakehouse-ingestion-and-virtual-graphs).
 Only V1 is implemented (see the notes at the end). Every number below is a target, not a measurement.
 
