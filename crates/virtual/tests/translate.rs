@@ -1303,7 +1303,7 @@ WHERE (\"n0\".\"customer_id\" IS NOT NULL) LIMIT $1) \
 SELECT \"k2\".\"c0\" AS \"c0\", \"f3\".\"name\" AS \"c1\", \"f3\".\"segment\" AS \"c2\", \"f3\".\"customer_id\" AS \"c3\" \
 FROM \"bw:l1\" AS \"k2\" LEFT JOIN (SELECT * FROM \"customers\" AS \"x4\" \
 JOIN (SELECT DISTINCT \"k2\".\"c0\" AS \"bw:d0\" FROM \"bw:l1\" AS \"k2\") AS \"d5\" ON (\"x4\".\"customer_id\" = \"d5\".\"bw:d0\")) \
-AS \"f3\" ON (\"f3\".\"customer_id\" = \"k2\".\"c0\")"
+AS \"f3\" ON (\"f3\".\"customer_id\" = \"k2\".\"c0\") LIMIT $1"
     );
     // Without LIMIT, or without a whole entity, the SQL is the plain one.
     for q in [
@@ -1336,8 +1336,9 @@ fn late_fetch_resorts_by_carried_order_keys() {
         t.sql
     );
     assert!(
-        t.sql
-            .ends_with("ORDER BY \"k2\".\"bw:o0\" DESC NULLS FIRST, \"k2\".\"c4\" ASC NULLS LAST"),
+        t.sql.ends_with(
+            "ORDER BY \"k2\".\"bw:o0\" DESC NULLS FIRST, \"k2\".\"c4\" ASC NULLS LAST LIMIT $1"
+        ),
         "{}",
         t.sql
     );
@@ -1394,8 +1395,7 @@ fn late_fetch_reads_the_pinned_snapshot_and_acl_columns() {
     )
     .unwrap();
     assert!(
-        t.sql
-            .contains("(SELECT * FROM \"customers\" AS \"x5\" AT (VERSION => 4) JOIN"),
+        t.sql.contains("(SELECT * FROM \"bw:v7\" AS \"x5\" JOIN"),
         "{}",
         t.sql
     );
@@ -1404,6 +1404,13 @@ fn late_fetch_reads_the_pinned_snapshot_and_acl_columns() {
         "{}",
         t.sql
     );
-    // Visibility is decided in the CTE; the fetch adds no filter of its own.
-    assert_eq!(visible_calls(&t), 1, "{}", t.sql);
+    // The fetch reads through the same visibility filter (and snapshot) as the CTE.
+    assert!(
+        t.sql.contains(
+            "\"bw:v7\" AS (SELECT * FROM \"customers\" AT (VERSION => 4) WHERE bw_visible("
+        ),
+        "{}",
+        t.sql
+    );
+    assert_eq!(visible_calls(&t), 2, "{}", t.sql);
 }

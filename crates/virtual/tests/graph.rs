@@ -1604,3 +1604,23 @@ CREATE TABLE r AS SELECT i AS rid, i AS src, (i * 7) % 50000 AS dst FROM range(5
     let Out::Node(n) = &r[0][0] else { panic!() };
     assert!(matches!(&n.props["p1"], Value::Str(s) if s.starts_with("xxx")));
 }
+
+#[test]
+fn late_fetch_with_a_duplicate_key_keeps_limit_and_visibility() {
+    // Keys are unique by contract, but a live source can break it after `vgraph create`.
+    let setup =
+        format!("{SETUP} INSERT INTO customers VALUES (1, 'Dup', 'x', ['user:z'], NULL, NULL);");
+    let q = "MATCH (c:Customer) WHERE c.customer_id = 1 RETURN c LIMIT 1";
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), &setup, &mapping_json(false, ""));
+    assert_eq!(rows(&g, q).len(), 1);
+    // A governed reader never reads the hidden duplicate: the fetch filters like the query.
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), &setup, &mapping_json(true, ""));
+    let out = go(&mut g.begin(Some(&vis(&["user:a"], None))).unwrap(), q, &[]).unwrap();
+    assert_eq!(out.rows.len(), 1);
+    let Out::Node(c) = &out.rows[0][0] else {
+        panic!()
+    };
+    assert_eq!(c.props["name"], Value::Str("Ana".into()));
+}

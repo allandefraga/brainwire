@@ -836,9 +836,12 @@ impl<'a> Cx<'a> {
     /// for every other column. Joins and sorts then never carry wide rows, which a full-table
     /// hash join with every column would (and run out of memory without spilling). The join
     /// is `LEFT` on the key, so an absent `OPTIONAL MATCH` entity (NULL key) and the slices of
-    /// a union's other tables (NULL there) stay NULL; keys are unique per table, so it neither
-    /// adds nor drops rows. Visibility was decided in the CTE; the fetch reads the table
-    /// itself (same snapshot, temporal columns as text). The outer select re-sorts by the same
+    /// a union's other tables (NULL there) stay NULL. Keys are unique per table by the mapping
+    /// contract (checked at `vgraph create`, but the source is live): a duplicate key violates
+    /// it and may then return another row's properties, and the outer select repeats the
+    /// LIMIT so it stays an upper bound. A vertex table is fetched through the same visibility
+    /// filter as the CTE (`vertex_ref`), so a hidden duplicate is never read; snapshot and
+    /// temporal text apply as to every table reference. The outer select re-sorts by the same
     /// sort keys, carried out of the CTE. Anything else keeps its SQL unchanged.
     // ponytail: DISTINCT and grouped RETURNs keep the wide form; add them if they show up at scale.
     fn late_fetch(&mut self, select: Select, fields: &[PField<'a>]) -> Select {
@@ -909,6 +912,7 @@ impl<'a> Cx<'a> {
             order.push((col(&k, &carried), *desc));
         }
         inner.items = keep;
+        let limit = inner.limit.clone();
         self.ctes.push((cte.clone(), vec![inner]));
         self.materialized.push(cte.clone());
         let mut joins = vec![];
@@ -953,7 +957,10 @@ impl<'a> Cx<'a> {
                 }],
                 ..select_of(
                     vec![SelectItem::Star(vec![])],
-                    Some(self.source_ref(t.table(), &x, None)),
+                    Some(match t {
+                        Tbl::V(v) => self.vertex_ref(v, &x),
+                        Tbl::E(e) => self.source_ref(&e.table, &x, None),
+                    }),
                 )
             };
             joins.push(Join {
@@ -983,6 +990,7 @@ impl<'a> Cx<'a> {
         Select {
             joins,
             order,
+            limit,
             ..select_of(items, Some(from))
         }
     }
