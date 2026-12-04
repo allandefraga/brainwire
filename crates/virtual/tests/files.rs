@@ -19,8 +19,7 @@ fn ext_dir() -> Option<PathBuf> {
             let home = std::env::var_os("HOME")?;
             Some(Path::new(&home).join(".duckdb/extensions"))
         })
-        // DuckDB appends `<version>/<platform>` to the directory itself.
-        .filter(|d| d.join("v1.5.5/osx_arm64/delta.duckdb_extension").exists());
+        .filter(|d| has_extension(d, "delta"));
     if dir.is_none() {
         // CI must never turn a missing extension directory into a silent pass.
         assert!(
@@ -30,6 +29,15 @@ fn ext_dir() -> Option<PathBuf> {
         eprintln!("skipped: no DuckDB extension directory with delta");
     }
     dir
+}
+
+/// DuckDB appends `<version>/<platform>`; any platform directory will do.
+fn has_extension(dir: &Path, name: &str) -> bool {
+    std::fs::read_dir(dir.join("v1.5.5")).is_ok_and(|platforms| {
+        platforms
+            .flatten()
+            .any(|p| p.path().join(format!("{name}.duckdb_extension")).exists())
+    })
 }
 
 fn options(ext: Option<PathBuf>) -> DuckOptions {
@@ -335,7 +343,7 @@ fn err_free(table: &str) {
 #[test]
 fn files_s3_opens_without_credentials() {
     let Some(ext) = ext_dir() else { return };
-    if !ext.join("v1.5.5/osx_arm64/aws.duckdb_extension").exists() {
+    if !has_extension(&ext, "aws") {
         eprintln!("skipped: no aws extension");
         return;
     }
