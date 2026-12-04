@@ -123,7 +123,9 @@ not evidence that the load is safe. Sustained 2/4/8 GiB production-load
 qualification remains open for this beta.
 
 For design context and the limits of comparisons with other graph databases,
-see [memory reference notes](design/memory-reference-notes.md).
+see [memory reference notes](design/memory-reference-notes.md). For a store
+much larger than the cache (for example 8 GiB of cache in front of hundreds of
+GiB), see [reads on a stored graph larger than the cache](stored-read-performance.md).
 
 ## Shared Bolt input admission
 

@@ -97,7 +97,9 @@ its graph stores and accounts memtable reservations inside the cache budget.
 Neither budget measures all memory allocated by the process.
 
 The current store uses 16 KiB table blocks, LZ4 compression and Zstandard for
-the bottommost level. Flush and compaction jobs run in the background, with
+the bottommost level. Index and filter blocks are partitioned and charged to
+the block cache; upper levels carry Bloom filters. See
+[reads on a stored graph larger than the cache](stored-read-performance.md). Flush and compaction jobs run in the background, with
 parallelism derived from available CPUs. If compaction falls behind, RocksDB
 can slow or stop writes until it catches up. It also needs temporary free space
 while old and replacement files coexist. Monitor disk headroom and write
