@@ -1,0 +1,462 @@
+#![cfg(feature = "duckdb")]
+//! Virtual graphs over an S3-compatible store (MinIO) and a Postgres DuckLake catalog.
+//!
+//! Needs the containers and fixtures of `scripts/lake_it.sh`, which exports the variables read
+//! here and sets `BRAINWIRE_LAKE_IT=required`. Without `BRAINWIRE_LAKE_IT` every test prints a
+//! line and returns, so a plain `cargo test` stays hermetic.
+use brainwire_core::acl::ReadVisibility;
+use brainwire_core::value::Value;
+use brainwire_cypher::{ExecutionLimits, ExternalQueryBudget, Out, QueryMemoryPool};
+use brainwire_virtual::duck::DuckOptions;
+use brainwire_virtual::graph::{VirtualGraph, VirtualTxn};
+use brainwire_virtual::mapping::{SnapshotSpec, SourceSpec, VirtualMapping};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Lake {
+    endpoint: String,
+    ext: PathBuf,
+}
+
+fn lake() -> Option<Lake> {
+    if std::env::var_os("BRAINWIRE_LAKE_IT").is_none() {
+        eprintln!("skipped: BRAINWIRE_LAKE_IT is not set (run scripts/lake_it.sh)");
+        return None;
+    }
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+    Some(Lake {
+        endpoint: var("LAKE_S3_ENDPOINT"),
+        ext: var("BRAINWIRE_TEST_FILES_EXTENSION_DIR").into(),
+    })
+}
+
+impl Lake {
+    fn s3(&self) -> String {
+        format!(
+            r#""s3":{{"endpoint":"{}","url_style":"path","use_ssl":false}}"#,
+            self.endpoint
+        )
+    }
+
+    fn options(&self) -> DuckOptions {
+        DuckOptions {
+            memory_limit_mib: 512,
+            threads: 2,
+            extension_dir: Some(self.ext.clone()),
+            spill: None,
+        }
+    }
+
+    fn catalog(&self) -> String {
+        let v = |k: &str| std::env::var(k).unwrap();
+        format!(
+            "ducklake:postgres:dbname=lake_meta host={} port={} user={}",
+            v("PGHOST"),
+            v("PGPORT"),
+            v("PGUSER")
+        )
+    }
+
+    fn graph(&self, name: &str, json: &str, cache: Option<&Path>) -> VirtualGraph {
+        let m = VirtualMapping::from_json(json).unwrap();
+        let g = match cache {
+            Some(dir) => VirtualGraph::open_with_cache(name, m, &self.options(), Some(dir)),
+            None => VirtualGraph::open(name, m, &self.options()),
+        }
+        .unwrap();
+        if cache.is_some() {
+            wait_cached(&g);
+        }
+        g
+    }
+
+    /// Changes the `grow` tables through the Python fixture writer.
+    fn append(&self, what: &str) {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/lake_it_seed.py");
+        let py = std::env::var("LAKE_PY").unwrap_or_else(|_| "python3".into());
+        let out = std::process::Command::new(py)
+            .arg(script)
+            .arg(what)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn budget() -> ExternalQueryBudget {
+    ExternalQueryBudget::begin(
+        &ExecutionLimits::default(),
+        &Arc::new(QueryMemoryPool::new(1 << 30)),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap()
+}
+
+fn try_run(txn: &mut VirtualTxn, q: &str) -> Result<Vec<Vec<Out>>, String> {
+    txn.run(q, &BTreeMap::new(), &mut budget())
+        .map(|r| r.rows)
+        .map_err(|e| e.to_string())
+}
+
+fn run(txn: &mut VirtualTxn, q: &str) -> Vec<Vec<Out>> {
+    try_run(txn, q).unwrap_or_else(|e| panic!("{q}: {e}"))
+}
+
+fn rows(g: &VirtualGraph, v: Option<&ReadVisibility>, q: &str) -> Vec<String> {
+    let mut r: Vec<String> = run(&mut g.begin(v).unwrap(), q)
+        .iter()
+        .map(|r| format!("{r:?}"))
+        .collect();
+    r.sort();
+    r
+}
+
+fn count(txn: &mut VirtualTxn, label: &str) -> i64 {
+    match &run(txn, &format!("MATCH (n:{label}) RETURN count(n)"))[0][0] {
+        Out::Value(Value::Int(i)) => *i,
+        o => panic!("{o:?}"),
+    }
+}
+
+fn is_cached(g: &VirtualGraph) -> bool {
+    let out = run(&mut g.begin(None).unwrap(), "EXPLAIN MATCH (n) RETURN n");
+    out[0][4] == Out::Value(Value::Bool(true))
+}
+
+fn wait_cached(g: &VirtualGraph) {
+    let start = Instant::now();
+    while !is_cached(g) {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "cache never ready"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn user(p: &str) -> ReadVisibility {
+    ReadVisibility {
+        principals: vec![p.into()],
+        ..Default::default()
+    }
+}
+
+/// The DuckLake snapshot this transaction reads (EXPLAIN's `snapshot` column).
+fn snapshot(txn: &mut VirtualTxn) -> u64 {
+    match &run(txn, "EXPLAIN MATCH (n) RETURN n")[0][2] {
+        Out::Value(Value::Int(i)) => *i as u64,
+        o => panic!("no snapshot: {o:?}"),
+    }
+}
+
+// ---------------------------------------------------------------- Redshift UNLOAD output
+
+fn redshift_json(l: &Lake, cache: bool, props: &str) -> String {
+    format!(
+        r#"{{"version":"1","cache":{cache},"source":{{"kind":"files",{s3},"tables":{{
+  "orders":{{"format":"parquet","path":"s3://lake/redshift/orders/"}},
+  "customers":{{"format":"parquet","path":"s3://lake/redshift/customers_*.parquet"}},
+  "sales":{{"format":"parquet","path":"s3://lake/redshift/sales/"}}}}}},
+ "nodes":[
+  {{"label":"Customer","table":"customers","key":["customer_id"],"properties":{{"name":"name"}}}},
+  {{"label":"Order","table":"orders","key":["order_id"],"properties":{{{props}}}}},
+  {{"label":"Sale","table":"sales","key":["sale_id"],"properties":{{"total":"total","region":"region"}}}}],
+ "edges":[{{"type":"PLACED","table":"orders","key":["order_id"],
+   "source":{{"label":"Customer","columns":["customer_id"]}},
+   "target":{{"label":"Order","columns":["order_id"]}}}}]}}"#,
+        s3 = l.s3()
+    )
+}
+
+const ORDER_PROPS: &str = r#""placed_at":"placed_at","paid_at":"paid_at","paid":"paid","qty":"qty","note":"note","attrs":"attrs""#;
+
+#[test]
+fn redshift_unload_files_are_read_in_place() {
+    let Some(l) = lake() else { return };
+    let g = l.graph("rs", &redshift_json(&l, false, ORDER_PROPS), None);
+    let mut t = g.begin(None).unwrap();
+    // Two slice files in a folder (the `manifest` object is not read), a name prefix read
+    // as a glob, and a Hive folder per PARTITION BY value, where the null partition (`__HIVE_DEFAULT_PARTITION__`) reads as NULL.
+    assert_eq!(count(&mut t, "Order"), 6);
+    assert_eq!(count(&mut t, "Customer"), 3);
+    assert_eq!(count(&mut t, "Sale"), 4);
+    assert_eq!(
+        rows(&g, None, "MATCH (s:Sale) RETURN s.sale_id, s.region"),
+        [
+            r#"[Value(Int(1)), Value(Str("eu"))]"#,
+            r#"[Value(Int(2)), Value(Str("eu"))]"#,
+            r#"[Value(Int(3)), Value(Str("us"))]"#,
+            r#"[Value(Int(9)), Value(Null)]"#,
+        ]
+    );
+    // TIMESTAMP and TIMESTAMPTZ (written without a zone) as text, BOOLEAN, SMALLINT, VARCHAR
+    // (with NULLs in the second slice), SUPER as JSON text.
+    assert_eq!(
+        rows(&g, None, "MATCH (o:Order) WHERE o.entity_id = '2' RETURN o.placed_at, o.paid_at, o.paid, o.qty, o.note, o.attrs"),
+        [r#"[Value(Str("2024-03-03T12:00:00.5")), Value(Str("2024-03-02T08:00:00")), Value(Bool(true)), Value(Int(20)), Value(Str("order 2")), Value(Str("{\"gift\":true,\"tags\":[\"a\",\"b\"]}"))]"#]
+    );
+    assert_eq!(
+        rows(
+            &g,
+            None,
+            "MATCH (o:Order) WHERE o.entity_id = '5' RETURN o.note, o.paid"
+        ),
+        [r#"[Null, Bool(false)]"#
+            .replace("Null", "Value(Null)")
+            .replace("Bool(false)", "Value(Bool(false))")]
+    );
+    assert_eq!(
+        rows(
+            &g,
+            None,
+            "MATCH (c:Customer {customer_id: 1})-[:PLACED]->(o) RETURN o.entity_id"
+        ),
+        [r#"[Value(Str("3"))]"#, r#"[Value(Str("6"))]"#]
+    );
+}
+
+#[test]
+fn redshift_decimal_with_a_scale_is_refused_not_misread() {
+    let Some(l) = lake() else { return };
+    let props = format!(r#"{ORDER_PROPS},"amount":"amount""#);
+    let g = l.graph("rs", &redshift_json(&l, false, &props), None);
+    let e = try_run(
+        &mut g.begin(None).unwrap(),
+        "MATCH (o:Order) RETURN o.amount",
+    )
+    .unwrap_err();
+    assert!(e.contains("unsupported source value"), "{e}");
+    // A DECIMAL column that is not mapped does not matter.
+    let g = l.graph("rs", &redshift_json(&l, false, ORDER_PROPS), None);
+    assert_eq!(count(&mut g.begin(None).unwrap(), "Order"), 6);
+}
+
+#[test]
+fn redshift_unload_files_with_the_cache() {
+    let Some(l) = lake() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let plain = l.graph("rs", &redshift_json(&l, false, ORDER_PROPS), None);
+    let cached = l.graph("rs", &redshift_json(&l, true, ORDER_PROPS), Some(d.path()));
+    assert!(is_cached(&cached));
+    for q in [
+        "MATCH (c:Customer)-[r:PLACED]->(o:Order) RETURN c.name, o.entity_id, o.qty, o.placed_at",
+        "MATCH (o:Order {order_id: 2})-[r1]-(m)-[r2]-(x) RETURN m.entity_id, x.entity_id",
+        "MATCH (s:Sale) RETURN s.region, s.total",
+    ] {
+        let (a, b) = (rows(&plain, None, q), rows(&cached, None, q));
+        assert!(!a.is_empty(), "{q}");
+        assert_eq!(a, b, "{q}");
+    }
+}
+
+// ---------------------------------------------------------------- Delta on object storage
+
+fn delta_json(l: &Lake, cache: bool) -> String {
+    format!(
+        r#"{{"version":"1","cache":{cache},"governed":true,"source":{{"kind":"files",{s3},"tables":{{
+  "items":{{"format":"delta","path":"s3://lake/dbx/items"}}}}}},
+ "nodes":[{{"label":"Item","table":"items","key":["id"],
+   "properties":{{"v":"v","p":"p","extra":"extra"}},"acl":{{"allow":"acl_allow"}}}}]}}"#,
+        s3 = l.s3()
+    )
+}
+
+fn ids(g: &VirtualGraph, v: Option<&ReadVisibility>) -> Vec<i64> {
+    let mut ids: Vec<i64> = run(
+        &mut g.begin(v).unwrap(),
+        "MATCH (i:Item) RETURN i.entity_id",
+    )
+    .iter()
+    .map(|r| match &r[0] {
+        Out::Value(Value::Str(s)) => s.parse().unwrap(),
+        o => panic!("{o:?}"),
+    })
+    .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn delta_table_with_history_checkpoint_evolution_deletes_and_partitions() {
+    let Some(l) = lake() else { return };
+    let g = l.graph("dbx", &delta_json(&l, false), None);
+    // 5 rows, 12 appends, one with a new column, `DELETE id = 1` (rewritten file), and a
+    // deletion vector on id 2: neither deleted id comes back.
+    let mut want: Vec<i64> = vec![0, 3, 4, 200];
+    want.extend(100..112);
+    want.sort();
+    assert_eq!(ids(&g, None), want);
+    // The column added by a later commit is NULL for the rows written before it.
+    assert_eq!(
+        rows(
+            &g,
+            None,
+            "MATCH (i:Item) WHERE i.extra IS NOT NULL RETURN i.entity_id, i.extra"
+        ),
+        [r#"[Value(Str("200")), Value(Str("x"))]"#]
+    );
+    // The partition column is a column of the table.
+    assert_eq!(
+        rows(&g, None, "MATCH (i:Item {p: 'b'}) RETURN i.entity_id"),
+        [
+            r#"[Value(Str("200"))]"#,
+            r#"[Value(Str("3"))]"#,
+            r#"[Value(Str("4"))]"#
+        ]
+    );
+    // ACL read from the table: even ids are for user:a, odd for user:b.
+    let a = ids(&g, Some(&user("user:a")));
+    assert_eq!(a, [0, 4, 100, 102, 104, 106, 108, 110, 200]);
+    assert_eq!(ids(&g, Some(&user("user:b"))).len(), 7);
+    assert!(ids(&g, Some(&user("user:nobody"))).is_empty());
+}
+
+#[test]
+fn delta_column_mapping_by_name_is_read() {
+    let Some(l) = lake() else { return };
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"files",{s3},"tables":{{
+  "named":{{"format":"delta","path":"s3://lake/dbx/named"}}}}}},
+ "nodes":[{{"label":"Named","table":"named","key":["id"],"properties":{{"title":"title"}}}}]}}"#,
+        s3 = l.s3()
+    );
+    let g = l.graph("named", &json, None);
+    assert_eq!(
+        rows(&g, None, "MATCH (n:Named) RETURN n.id, n.title"),
+        [
+            r#"[Value(Int(0)), Value(Str("a"))]"#,
+            r#"[Value(Int(1)), Value(Str("b"))]"#,
+            r#"[Value(Int(2)), Value(Str("c"))]"#,
+            r#"[Value(Int(3)), Value(Str("d"))]"#,
+        ]
+    );
+}
+
+#[test]
+fn delta_with_the_cache_answers_like_the_source() {
+    let Some(l) = lake() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let plain = l.graph("dbx", &delta_json(&l, false), None);
+    let cached = l.graph("dbx", &delta_json(&l, true), Some(d.path()));
+    assert!(is_cached(&cached));
+    let a = user("user:a");
+    for v in [None, Some(&a)] {
+        let q = "MATCH (i:Item) RETURN i.entity_id, i.v, i.p, i.extra";
+        assert_eq!(rows(&plain, v, q), rows(&cached, v, q));
+    }
+}
+
+// ---------------------------------------------------------------- DuckLake: Postgres + S3
+
+fn ducklake_json(l: &Lake, table: &str, label: &str, snapshot: &str, cache: bool) -> String {
+    let (props, acl, governed) = if table == "people" {
+        (
+            r#""name":"name""#,
+            r#","acl":{"allow":"acl_allow"}"#,
+            "true",
+        )
+    } else {
+        ("", "", "false")
+    };
+    format!(
+        r#"{{"version":"1","cache":{cache},"governed":{governed},"source":{{"kind":"ducklake",
+ "catalog":"{catalog}","data_path":"s3://lake/ducklake/","snapshot":{snapshot},{s3}}},
+ "nodes":[{{"label":"{label}","table":"{table}","key":["id"],"properties":{{{props}}}{acl}}}]}}"#,
+        catalog = l.catalog(),
+        s3 = l.s3()
+    )
+}
+
+#[test]
+fn ducklake_on_postgres_and_object_storage() {
+    let Some(l) = lake() else { return };
+    let g = l.graph(
+        "dl",
+        &ducklake_json(&l, "people", "Person", r#""latest""#, false),
+        None,
+    );
+    let mut t = g.begin(None).unwrap();
+    assert_eq!(count(&mut t, "Person"), 3);
+    let _ = snapshot(&mut t);
+    let names = |p: &str| rows(&g, Some(&user(p)), "MATCH (p:Person) RETURN p.name");
+    assert_eq!(
+        names("user:a"),
+        [r#"[Value(Str("Ana"))]"#, r#"[Value(Str("Cy"))]"#]
+    );
+    assert_eq!(names("user:b").len(), 2);
+    // The cache follows the pinned snapshot.
+    let d = tempfile::tempdir().unwrap();
+    let cached = l.graph(
+        "dl",
+        &ducklake_json(&l, "people", "Person", r#""latest""#, true),
+        Some(d.path()),
+    );
+    let q = "MATCH (p:Person) RETURN p.id, p.name";
+    assert_eq!(rows(&g, None, q), rows(&cached, None, q));
+}
+
+#[test]
+fn ducklake_snapshot_pinning_and_pinned_version() {
+    let Some(l) = lake() else { return };
+    let latest = ducklake_json(&l, "grow", "Grow", r#""latest""#, false);
+    let g = l.graph("grow", &latest, None);
+    let mut open = g.begin(None).unwrap();
+    let snap = snapshot(&mut open);
+    let before = count(&mut open, "Grow");
+    l.append("append-ducklake");
+    // The open transaction keeps its snapshot, also after a restart; a new one sees the row.
+    assert_eq!(count(&mut open, "Grow"), before);
+    assert_eq!(count(&mut g.begin(None).unwrap(), "Grow"), before + 1);
+    // A mapping that names the snapshot reads it and nothing newer.
+    let pinned = ducklake_json(&l, "grow", "Grow", &snap.to_string(), false);
+    let m = VirtualMapping::from_json(&pinned).unwrap();
+    assert!(matches!(
+        m.source,
+        SourceSpec::DuckLake { snapshot: SnapshotSpec::Version(v), .. } if v == snap
+    ));
+    let gp = l.graph("grow", &pinned, None);
+    assert_eq!(count(&mut gp.begin(None).unwrap(), "Grow"), before);
+}
+
+// ---------------------------------------------------------------- pinned transactions
+
+#[test]
+fn parquet_listing_is_pinned_per_transaction() {
+    let Some(l) = lake() else { return };
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"files",{s3},"tables":{{
+  "grow":{{"format":"parquet","path":"s3://lake/redshift/grow/"}}}}}},
+ "nodes":[{{"label":"Grow","table":"grow","key":["id"]}}]}}"#,
+        s3 = l.s3()
+    );
+    let g = l.graph("g", &json, None);
+    let mut t = g.begin(None).unwrap();
+    let before = count(&mut t, "Grow");
+    l.append("append-parquet");
+    assert_eq!(count(&mut t, "Grow"), before);
+    assert_eq!(count(&mut g.begin(None).unwrap(), "Grow"), before + 1);
+}
+
+#[test]
+fn delta_version_is_pinned_per_transaction() {
+    let Some(l) = lake() else { return };
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"files",{s3},"tables":{{
+  "grow":{{"format":"delta","path":"s3://lake/dbx/grow"}}}}}},
+ "nodes":[{{"label":"Grow","table":"grow","key":["id"]}}]}}"#,
+        s3 = l.s3()
+    );
+    let g = l.graph("g", &json, None);
+    let mut t = g.begin(None).unwrap();
+    let before = count(&mut t, "Grow");
+    l.append("append-delta");
+    assert_eq!(count(&mut t, "Grow"), before);
+    assert_eq!(count(&mut g.begin(None).unwrap(), "Grow"), before + 1);
+}
