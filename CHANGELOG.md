@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `vgraph create` and `vgraph drop` say to restart the server when one is running on the data directory.
+
 ## 0.29.0-beta.1 — experimental candidate
 
 - Virtual graphs can keep a local sorted cache (`"cache": true` in the mapping):

@@ -614,6 +614,48 @@ fn no_virtual_support<T>() -> Result<T, String> {
     Err("built without virtual graph support (rebuild with --features virtual-duckdb)".into())
 }
 
+/// True when another process holds the default database's RocksDB lock, i.e. a server is
+/// running on this data dir. Best effort: any error answers false.
+#[cfg(all(feature = "virtual-duckdb", unix))]
+fn server_running(config: &crate::config::Config) -> bool {
+    use std::os::fd::AsRawFd;
+    let lock = config
+        .server
+        .data_dir
+        .join(&config.server.default_database)
+        .join("LOCK");
+    let Ok(file) = std::fs::File::open(lock) else {
+        return false;
+    };
+    // SAFETY: a zeroed `flock` is a valid argument; F_GETLK only reads the descriptor.
+    unsafe {
+        let mut probe: libc::flock = std::mem::zeroed();
+        probe.l_type = libc::F_WRLCK as _;
+        probe.l_whence = libc::SEEK_SET as _;
+        libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut probe) == 0
+            && probe.l_type != libc::F_UNLCK as libc::c_short
+    }
+}
+
+#[cfg(all(feature = "virtual-duckdb", not(unix)))]
+fn server_running(_: &crate::config::Config) -> bool {
+    false
+}
+
+/// The restart reminder printed after `vgraph create` and `vgraph drop`.
+#[cfg(feature = "virtual-duckdb")]
+fn restart_hint(config: &crate::config::Config, effect: &str) -> &'static str {
+    if server_running(config) {
+        // Definitions are read when the server starts.
+        match effect {
+            "load" => "; a server is running on this data directory: restart it to load the graph",
+            _ => "; a server is running on this data directory: restart it to unload the graph",
+        }
+    } else {
+        ""
+    }
+}
+
 /// `brainwire vgraph create`: validates the mapping against its source, then stores it.
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_create(
@@ -662,7 +704,7 @@ pub fn vgraph_create(
     .map_err(|e| e.to_string())?;
     let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
     catalog::save(data_dir, name, &parsed).map_err(|e| e.to_string())?;
-    println!("virtual graph {name} ready");
+    println!("virtual graph {name} ready{}", restart_hint(&config, "load"));
     println!("{}", report_json(&report));
     Ok(())
 }
@@ -728,7 +770,7 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
 pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     brainwire_virtual::catalog::remove(&config.server.data_dir, name).map_err(|e| e.to_string())?;
-    println!("virtual graph {name} dropped");
+    println!("virtual graph {name} dropped{}", restart_hint(&config, "unload"));
     Ok(())
 }
 

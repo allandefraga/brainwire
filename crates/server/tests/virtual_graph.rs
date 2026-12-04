@@ -1025,3 +1025,35 @@ fn materialize_refuses_a_virtual_target_name() {
         "{out:?}"
     );
 }
+
+/// Holds a POSIX write lock on the default database's LOCK file, like a running server does.
+#[cfg(unix)]
+fn hold_server_lock(root: &Path) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let dir = root.join("data").join("default");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::File::create(dir.join("LOCK")).unwrap();
+    unsafe {
+        let mut lock: libc::flock = std::mem::zeroed();
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        assert_eq!(libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock), 0);
+    }
+    file
+}
+
+#[cfg(unix)]
+#[test]
+fn create_and_drop_say_to_restart_only_when_a_server_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("shop.duckdb");
+    source(&db, CUSTOMERS);
+    std::fs::write(root.join("shop.json"), mapping(&db, false)).unwrap();
+    let create = |name: &str| run(root, &["vgraph", "create", name, "--mapping", "shop.json"]);
+    assert!(!ok(create("quiet")).contains("restart"));
+    assert!(!ok(run(root, &["vgraph", "drop", "quiet"])).contains("restart"));
+    let _lock = hold_server_lock(root);
+    assert!(ok(create("live")).contains("restart it to load"));
+    assert!(ok(run(root, &["vgraph", "drop", "live"])).contains("restart it to unload"));
+}
