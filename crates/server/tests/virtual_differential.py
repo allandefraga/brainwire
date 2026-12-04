@@ -334,6 +334,7 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer) WHERE c.entity_id < '10' RETURN c.entity_id, c.name + ' / ' + coalesce(c.city, '?') AS label, size(c.name) AS len", {}),
     (False, "MATCH (c:Customer) WHERE c.entity_id < '10' RETURN c.entity_id, c.age * 2 + 1 AS a, c.age / 7 AS b, c.age % 7 AS m, toFloat(c.age) / 4 AS d", {}),
     (False, "MATCH (c:Customer) WHERE c.entity_id < '10' RETURN toLower(c.name) AS a, toString(c.age) AS b, trim(' x ') AS d", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '10' RETURN c.entity_id, replace(c.name, 'a', '_') AS e, ltrim('  x ') AS l, rtrim(' x  ') AS r, trim(c.name) AS t", {}),
     (False, "MATCH (c:Customer) RETURN count(DISTINCT c.city) AS cities", {}),
     (True, "MATCH (c:Customer) RETURN DISTINCT c.city AS city ORDER BY city", {}),
     (True, "MATCH (c:Customer) RETURN c.entity_id AS id ORDER BY c.score DESC, id SKIP 5 LIMIT 5", {}),
@@ -508,7 +509,7 @@ DROPPED = [
     ("MATCH (p:Person) WHERE p.entity_id IN ['p0001', 'p0002'] SET p.touched = true RETURN count(p) AS c", "write (virtual graphs are read-only)"),
 ]
 # Rewritten without part of them: round() (outside the function list) in the two avg queries;
-# replace/substring/split and toInteger('12') in the string-function query; the [0..0] slice in
+# substring/split and toInteger('12') in the string-function query; the [0..0] slice in
 # the count(DISTINCT) query; 2 ^ 10, -3 % 2, 'x' + 1 and [1] + [2, 3] in the literal arithmetic
 # query (pow returns a float, mixed-type arithmetic and list literals are refused); `n <> e` in the
 # two-hop schema query (node comparison) as `n.entity_id <> e.entity_id`, which agrees here because
@@ -522,7 +523,6 @@ OUT_OF_SCOPE = [
     "RETURN 1 AS one",
     "MATCH (c:Customer) RETURN substring(c.name, 0, 2) AS f LIMIT 1",
     "MATCH (p:Product) RETURN round(avg(p.price), 2) AS a",
-    "MATCH (c:Customer) RETURN replace(c.name, 'a', '_') AS e LIMIT 1",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT*1..2]->(x) RETURN x.entity_id",
     "MATCH p = (c:Customer {entity_id: '1'})-[:BOUGHT]->(x) RETURN p",
     # 16 combinations of 11 table references: over the budget of 150.
