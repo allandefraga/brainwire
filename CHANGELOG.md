@@ -19,6 +19,10 @@
   The first run after the upgrade hashes once (the state gains `source.json` and
   the edges' dangling rows). Rows that take a new id are written in key order,
   then source order, so a repeated key keeps its last row as in a first load.
+- Hybrid graphs (M1, experimental): a stored graph can attach one virtual graph
+  (`brainwire hgraph attach|status|detach`) and link a stored label to a virtual
+  one by key, so one Cypher statement reads both. See
+  [hybrid graphs](docs/hybrid-graphs.md).
 
 ## 0.30.0-beta.1 — experimental candidate
 

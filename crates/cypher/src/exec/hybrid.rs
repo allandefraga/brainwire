@@ -1,0 +1,1981 @@
+//! Hybrid graphs, M1 (docs/design/2026-12-04-hybrid-graphs.md): labels and relationship types
+//! of one attached virtual graph inside a stored graph's queries.
+//!
+//! The planner splits each `MATCH` into stored patterns (planned as today) and one virtual
+//! island, which becomes an [`Op::Remote`]: a fragment the attachment runs as SQL. An island
+//! reaches the stored side through at most one link, whose stored endpoint is the boundary.
+//! A bind join sends the boundary keys of buffered rows in batches; a virtual anchor runs the
+//! fragment first and probes the stored primary key per row. Virtual nodes and relationships
+//! live in a per-RUN arena: `NodeId`s of partition 511 and relationships of type
+//! [`VIRTUAL_EDGE`], which never reach the store.
+use super::eval::predicate;
+use super::plan::*;
+use super::run::{stream, Emit, Flow, Row};
+use super::val::Val;
+use super::*;
+use brainwire_core::ids::{EdgeId, EdgeTypeId, TypeId};
+use brainwire_store::graph as store;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Virtual node ids use the partition virtual graphs use; stored nodes use partition 0.
+pub(super) const PARTITION: u16 = 511;
+/// The edge type of every virtual or link relationship value.
+const VIRTUAL_EDGE: EdgeTypeId = EdgeTypeId(u16::MAX);
+/// The first batch of a bind join is small, so a `LIMIT` does not pay for a large one.
+pub const FIRST_BATCH: usize = 64;
+/// Later batches; the attachment loads more than [`FIRST_BATCH`] keys into a key table.
+pub const BATCH: usize = 65_536;
+
+/// What backs a relationship type of the attached graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachedType {
+    /// An edge between two virtual labels.
+    Virtual,
+    /// A link: rows of a virtual table, one endpoint a stored label.
+    Link {
+        stored_label: String,
+        virtual_label: String,
+        /// The stored label is the relationship's source.
+        stored_is_source: bool,
+    },
+}
+
+/// Deadline and cancellation a fragment observes (the attachment interrupts DuckDB on either),
+/// and the query budget its rows are charged to.
+pub struct FragmentControl<'a> {
+    pub deadline: Option<Instant>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+}
+
+/// One fragment as `EXPLAIN` shows it.
+pub struct FragmentExplain {
+    pub source: String,
+    pub snapshot: Option<u64>,
+    pub sql: String,
+}
+
+/// The attached virtual graph of a stored graph, as the executor sees it. The implementation
+/// pins its source the first time a fragment runs and keeps it until the transaction ends.
+pub trait Attachments: Send {
+    /// The attached graph's name.
+    fn graph(&self) -> &str;
+    /// Whether `label` is a label of the attached graph.
+    fn has_label(&self, label: &str) -> bool;
+    /// A relationship type of the attached graph or one of its links.
+    fn rel_type(&self, rel_type: &str) -> Option<AttachedType>;
+    /// Runs `query` (one `MATCH` and a `RETURN`) on the attached graph. When `boundary` names
+    /// a node variable of a stored label, the first returned column is its `entity_id`, and
+    /// `keys` (if given) restricts it. Each row goes to `row` until it returns `false`.
+    #[allow(clippy::too_many_arguments)]
+    fn fragment(
+        &mut self,
+        query: &Query,
+        params: &BTreeMap<String, Value>,
+        boundary: Option<&str>,
+        keys: Option<&[String]>,
+        control: &FragmentControl<'_>,
+        row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
+    ) -> Result<(), ExecError>;
+    /// A query that reads only the attached graph, run whole by its own translator (rule 5).
+    fn whole(
+        &mut self,
+        query: &Query,
+        params: &BTreeMap<String, Value>,
+        control: &FragmentControl<'_>,
+    ) -> Result<QueryOutput, ExecError>;
+    /// Pins the source (when not pinned yet) or says why it cannot be read: called before a
+    /// plan with remote operators runs, so a query reading the attached graph fails even when
+    /// no fragment would run (a bind join without keys).
+    fn check(&mut self) -> Result<(), ExecError>;
+    /// A name the stored catalog took after attach: it counts as attached (so a query naming
+    /// it fails) instead of letting the stored side win.
+    fn clashes(&self, _name: &str) -> bool {
+        false
+    }
+    /// The SQL of a fragment, without running it.
+    fn explain(
+        &mut self,
+        query: &Query,
+        params: &BTreeMap<String, Value>,
+        boundary: Option<&str>,
+        keyed: bool,
+    ) -> Result<FragmentExplain, ExecError>;
+}
+
+/// `NotSupported` for a construct M1 refuses on a hybrid graph.
+pub fn unsupported(construct: impl std::fmt::Display) -> ExecError {
+    ExecError::External {
+        code: "Neo.ClientError.Statement.NotSupported",
+        message: format!("unsupported on a hybrid graph: {construct}"),
+    }
+}
+
+// ---- per-RUN state -------------------------------------------------------------------------
+
+struct VNode {
+    label: String,
+    element_id: String,
+    props: BTreeMap<String, Value>,
+}
+
+struct VRel {
+    rel_type: String,
+    element_id: String,
+    props: BTreeMap<String, Value>,
+    start: NodeId,
+    end: NodeId,
+}
+
+#[derive(Default)]
+struct Arena {
+    nodes: Vec<VNode>,
+    node_ids: HashMap<String, NodeId>,
+    rels: Vec<VRel>,
+    rel_ids: HashMap<String, u64>,
+}
+
+/// Rows a bind join holds until its batch is full or its input ends.
+#[derive(Default)]
+struct Buffer {
+    /// Each buffered row with its boundary key.
+    rows: Vec<(Row, Option<String>)>,
+    keys: Vec<String>,
+    seen: HashSet<String>,
+    batches: usize,
+}
+
+/// What one RUN of a query with attached labels holds besides the stored executor's state.
+pub(super) struct Run {
+    attach: RefCell<Box<dyn Attachments>>,
+    arena: RefCell<Arena>,
+    buffers: RefCell<HashMap<usize, Buffer>>,
+}
+
+impl Run {
+    pub(super) fn new(attach: Box<dyn Attachments>) -> Self {
+        Self {
+            attach: RefCell::new(attach),
+            arena: RefCell::default(),
+            buffers: RefCell::default(),
+        }
+    }
+    pub(super) fn into_inner(self) -> Box<dyn Attachments> {
+        self.attach.into_inner()
+    }
+    pub(super) fn has_label(&self, label: &str) -> bool {
+        self.attach.borrow().has_label(label)
+    }
+    pub(super) fn rel_type(&self, rel_type: &str) -> Option<AttachedType> {
+        self.attach.borrow().rel_type(rel_type)
+    }
+    pub(super) fn clashes(&self, name: &str) -> bool {
+        self.attach.borrow().clashes(name)
+    }
+    pub(super) fn check(&self) -> Result<(), ExecError> {
+        self.attach.borrow_mut().check()
+    }
+    pub(super) fn graph(&self) -> String {
+        self.attach.borrow().graph().to_string()
+    }
+}
+
+fn run_of<'a>(ctx: &Context<'a, '_>) -> Result<&'a Run, ExecError> {
+    ctx.hybrid
+        .ok_or_else(|| ExecError::Semantic("a virtual value outside its query".into()))
+}
+
+pub(super) fn is_virtual(id: NodeId) -> bool {
+    id.partition() == PARTITION
+}
+
+pub(super) fn is_virtual_rel(rel: &Relationship) -> bool {
+    rel.edge_type == VIRTUAL_EDGE
+}
+
+fn with_node<R>(
+    ctx: &Context<'_, '_>,
+    id: NodeId,
+    f: impl FnOnce(&VNode) -> R,
+) -> Result<R, ExecError> {
+    let arena = run_of(ctx)?.arena.borrow();
+    let node = arena
+        .nodes
+        .get(id.seq() as usize)
+        .ok_or_else(|| ExecError::Semantic("unknown virtual node".into()))?;
+    Ok(f(node))
+}
+
+fn with_rel<R>(
+    ctx: &Context<'_, '_>,
+    rel: &Relationship,
+    f: impl FnOnce(&VRel) -> R,
+) -> Result<R, ExecError> {
+    let arena = run_of(ctx)?.arena.borrow();
+    let r = arena
+        .rels
+        .get(rel.id.0 as usize)
+        .ok_or_else(|| ExecError::Semantic("unknown virtual relationship".into()))?;
+    Ok(f(r))
+}
+
+pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, ExecError> {
+    let out = with_node(ctx, id, |n| NodeOut {
+        id,
+        label: n.label.clone(),
+        props: n.props.clone(),
+        element_id: Some(n.element_id.clone()),
+    })?;
+    ctx.budget
+        .charge(budget::map_bytes(&out.props).saturating_add(out.label.len() + 128))?;
+    Ok(out)
+}
+
+pub(super) fn node_property(
+    ctx: &Context<'_, '_>,
+    id: NodeId,
+    name: &str,
+) -> Result<Value, ExecError> {
+    with_node(ctx, id, |n| {
+        n.props.get(name).cloned().unwrap_or(Value::Null)
+    })
+}
+
+pub(super) fn label(ctx: &Context<'_, '_>, id: NodeId) -> Result<String, ExecError> {
+    with_node(ctx, id, |n| n.label.clone())
+}
+
+pub(super) fn element_id(ctx: &Context<'_, '_>, id: NodeId) -> Result<String, ExecError> {
+    with_node(ctx, id, |n| n.element_id.clone())
+}
+
+pub(super) fn rel_type(ctx: &Context<'_, '_>, rel: &Relationship) -> Result<String, ExecError> {
+    with_rel(ctx, rel, |r| r.rel_type.clone())
+}
+
+pub(super) fn rel_element_id(
+    ctx: &Context<'_, '_>,
+    rel: &Relationship,
+) -> Result<String, ExecError> {
+    with_rel(ctx, rel, |r| r.element_id.clone())
+}
+
+pub(super) fn rel_props(
+    ctx: &Context<'_, '_>,
+    rel: &Relationship,
+) -> Result<BTreeMap<String, Value>, ExecError> {
+    with_rel(ctx, rel, |r| r.props.clone())
+}
+
+pub(super) fn rel_out(
+    ctx: &Context<'_, '_>,
+    rel: &Relationship,
+) -> Result<RelationshipOut, ExecError> {
+    let start_element = node_element(ctx, rel.source)?;
+    let end_element = node_element(ctx, rel.target)?;
+    with_rel(ctx, rel, |r| RelationshipOut {
+        id: rel.legacy_id(),
+        element_id: r.element_id.clone(),
+        start: r.start,
+        end: r.end,
+        start_element_id: Some(start_element),
+        end_element_id: Some(end_element),
+        rel_type: r.rel_type.clone(),
+        props: r.props.clone(),
+    })
+}
+
+fn node_element(ctx: &Context<'_, '_>, id: NodeId) -> Result<String, ExecError> {
+    if is_virtual(id) {
+        element_id(ctx, id)
+    } else {
+        Ok(id.element_id())
+    }
+}
+
+impl Arena {
+    fn node(&mut self, out: NodeOut) -> Result<(NodeId, usize), ExecError> {
+        let element = out.element_id.clone().unwrap_or_default();
+        if let Some(id) = self.node_ids.get(&element) {
+            return Ok((*id, 0));
+        }
+        let id = NodeId::new(PARTITION, TypeId(0), self.nodes.len() as u64)
+            .map_err(|e| ExecError::Semantic(format!("virtual node id: {e:?}")))?;
+        let bytes = 64 + element.len() * 2 + budget::map_bytes(&out.props);
+        self.node_ids.insert(element.clone(), id);
+        self.nodes.push(VNode {
+            label: out.label,
+            element_id: element,
+            props: out.props,
+        });
+        Ok((id, bytes))
+    }
+
+    fn rel(&mut self, out: RelationshipOut, start: NodeId, end: NodeId) -> (Relationship, usize) {
+        let index = match self.rel_ids.get(&out.element_id) {
+            Some(i) => *i,
+            None => {
+                let i = self.rels.len() as u64;
+                self.rel_ids.insert(out.element_id.clone(), i);
+                self.rels.push(VRel {
+                    rel_type: out.rel_type,
+                    element_id: out.element_id,
+                    props: out.props,
+                    start,
+                    end,
+                });
+                i
+            }
+        };
+        let bytes = 64 + budget::map_bytes(&self.rels[index as usize].props);
+        (
+            Relationship {
+                source: start,
+                edge_type: VIRTUAL_EDGE,
+                target: end,
+                id: EdgeId(index),
+            },
+            bytes,
+        )
+    }
+}
+
+// ---- the remote operator -------------------------------------------------------------------
+
+/// One island of a `MATCH`, run as a fragment on the attached graph.
+pub(super) struct RemotePlan {
+    /// Index of this operator's bind-join buffer within the RUN.
+    pub id: usize,
+    /// `MATCH <island> WHERE <pushed> RETURN [boundary.entity_id,] <island variables>`.
+    pub query: Query,
+    pub boundary: Option<Boundary>,
+    /// Stored first: the boundary is bound before this operator (bind join). Otherwise the
+    /// fragment runs first and the boundary is probed by key (virtual anchor).
+    pub bind: bool,
+    /// Per returned island variable: its slot (`None`: hidden, only rechecked).
+    pub outputs: Vec<Option<usize>>,
+    /// The link's relationship variable index in `outputs`, and whether the stored endpoint
+    /// is its source.
+    pub link: Option<(usize, bool)>,
+    pub optional: bool,
+    /// Slots this operator binds; `OPTIONAL MATCH` sets them to null on no match.
+    pub binds: Vec<usize>,
+    /// Conjuncts evaluated once the island is bound (not pushed into the fragment).
+    pub filter: Vec<Expr>,
+    /// Pushed conjuncts, for `EXPLAIN`.
+    pub pushed: usize,
+    /// Keys of the first bind-join batch: [`FIRST_BATCH`] when a later `LIMIT` without
+    /// `ORDER BY` can stop the query early, else [`BATCH`] (each batch costs a scan).
+    pub first_batch: usize,
+}
+
+pub(super) struct Boundary {
+    pub slot: usize,
+    /// The variable's name inside the fragment query.
+    pub var: String,
+    pub label: String,
+}
+
+fn control<'a>(
+    ctx: &Context<'_, '_>,
+    charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+) -> FragmentControl<'a> {
+    FragmentControl {
+        deadline: ctx.budget.deadline(),
+        cancel: ctx.budget.cancellation(),
+        charge,
+    }
+}
+
+/// The boundary key of a fragment row (its first column when the fragment has a boundary)
+/// and the rest of the row.
+fn split_key(remote: &RemotePlan, mut row: Vec<Out>) -> (Option<String>, Vec<Out>) {
+    if remote.boundary.is_none() || row.is_empty() {
+        return (None, row);
+    }
+    match row.remove(0) {
+        Out::Value(Value::Str(k)) => (Some(k), row),
+        _ => (None, row),
+    }
+}
+
+/// Interns a fragment row's nodes and relationships; `stored` is the boundary's stored node,
+/// the link's stored endpoint.
+fn convert(
+    ctx: &Context<'_, '_>,
+    remote: &RemotePlan,
+    outs: Vec<Out>,
+    stored: Option<NodeId>,
+) -> Result<Vec<Val>, ExecError> {
+    let run = run_of(ctx)?;
+    let mut arena = run.arena.borrow_mut();
+    let mut values = vec![Val::Null; outs.len()];
+    let mut elements: HashMap<String, NodeId> = HashMap::new();
+    let mut charged = 0usize;
+    for (i, o) in outs.iter().enumerate() {
+        if let Out::Node(n) = o {
+            let (id, bytes) = arena.node(n.clone())?;
+            charged += bytes;
+            elements.insert(n.element_id.clone().unwrap_or_default(), id);
+            values[i] = Val::Node(id);
+        }
+    }
+    for (i, o) in outs.into_iter().enumerate() {
+        if let Out::Relationship(r) = o {
+            let end = |element: &Option<String>, stored_side: bool| -> Result<NodeId, ExecError> {
+                if stored_side {
+                    return stored
+                        .ok_or_else(|| ExecError::Semantic("link without its stored node".into()));
+                }
+                element
+                    .as_ref()
+                    .and_then(|e| elements.get(e).copied())
+                    .ok_or_else(|| {
+                        ExecError::Semantic("virtual endpoint not in the fragment".into())
+                    })
+            };
+            let link = remote.link.filter(|(index, _)| *index == i);
+            let start = end(&r.start_element_id, link.is_some_and(|(_, s)| s))?;
+            let finish = end(&r.end_element_id, link.is_some_and(|(_, s)| !s))?;
+            let (rel, bytes) = arena.rel(r, start, finish);
+            charged += bytes;
+            values[i] = Val::Rel(rel);
+        }
+    }
+    drop(arena);
+    ctx.budget.retain(charged)?;
+    Ok(values)
+}
+
+/// Binds `values` into `row` and applies the operator's local filter.
+fn bind(
+    ctx: &Context<'_, '_>,
+    remote: &RemotePlan,
+    mut row: Row,
+    values: Vec<Val>,
+    stored: Option<NodeId>,
+) -> Result<Option<Row>, ExecError> {
+    if let (Some(b), Some(id)) = (&remote.boundary, stored) {
+        row[b.slot] = Val::Node(id);
+    }
+    for (slot, value) in remote.outputs.iter().zip(values) {
+        if let Some(slot) = slot {
+            row[*slot] = value;
+        }
+    }
+    for test in &remote.filter {
+        if !predicate(test, &row, ctx)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(row))
+}
+
+fn null_row(remote: &RemotePlan, mut row: Row) -> Row {
+    for slot in &remote.binds {
+        row[*slot] = Val::Null;
+    }
+    row
+}
+
+/// The stored node a virtual anchor's key names, if it exists and is visible.
+fn probe(ctx: &Context<'_, '_>, label: &str, key: &str) -> Result<Option<NodeId>, ExecError> {
+    let Some(ty) = ctx.catalog.node_type(label) else {
+        return Ok(None);
+    };
+    let Some(id) = store::find_typed_entity_id(ctx.txn, key, ty.id)? else {
+        return Ok(None);
+    };
+    if ctx.visibility.is_some() && !graph::visible(ctx, id)? {
+        return Ok(None);
+    }
+    Ok(Some(id))
+}
+
+/// The boundary's key in a bind join's input row: a stored node of the link's label.
+fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<String>, ExecError> {
+    let Val::Node(id) = &row[b.slot] else {
+        return Ok(None);
+    };
+    if is_virtual(*id) || *graph::label_of(ctx, *id)? != *b.label {
+        return Ok(None);
+    }
+    Ok(match graph::node_property(ctx, *id, "entity_id")? {
+        Value::Str(k) => Some(k),
+        _ => None,
+    })
+}
+
+/// Runs the remote operator for one input row: a virtual anchor runs its fragment now; a bind
+/// join buffers the row and runs a batch once it is full.
+pub(super) fn remote(
+    ctx: &Context<'_, '_>,
+    remote: &RemotePlan,
+    rest: &[Op],
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    if !remote.bind {
+        return anchor(ctx, remote, rest, row, emit);
+    }
+    let b = remote
+        .boundary
+        .as_ref()
+        .expect("a bind join has a boundary");
+    let key = bound_key(ctx, b, &row)?;
+    let full = {
+        let run = run_of(ctx)?;
+        let mut buffers = run.buffers.borrow_mut();
+        let buffer = buffers.entry(remote.id).or_default();
+        ctx.budget.retain_row(&row)?;
+        ctx.budget.retain(64)?;
+        if let Some(k) = &key {
+            if buffer.seen.insert(k.clone()) {
+                ctx.budget.retain(k.len() * 3 + 128)?;
+                buffer.keys.push(k.clone());
+            }
+        }
+        buffer.rows.push((row, key));
+        let limit = if buffer.batches == 0 {
+            remote.first_batch
+        } else {
+            BATCH
+        };
+        buffer.keys.len() >= limit
+    };
+    if full {
+        return batch(ctx, remote, emit);
+    }
+    Ok(())
+}
+
+/// Runs every buffered bind join of `segment`, in order: a batch can feed a later one.
+pub(super) fn flush(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let Some(run) = ctx.hybrid else {
+        return Ok(());
+    };
+    for (i, op) in segment.iter().enumerate() {
+        if let Op::Remote(r) = op {
+            if r.bind {
+                let rest = &segment[i + 1..];
+                let mut forward = |row: Row| stream(ctx, rest, row, emit);
+                batch(ctx, r, &mut forward)?;
+                run.buffers.borrow_mut().remove(&r.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One bind-join batch: the buffered rows' keys go to the fragment, its rows are joined back to
+/// the buffered rows by key, and the result continues down the segment in input order.
+fn batch(ctx: &Context<'_, '_>, remote: &RemotePlan, emit: &mut Emit<'_>) -> Result<(), Flow> {
+    let run = run_of(ctx)?;
+    let buffer = {
+        let mut buffers = run.buffers.borrow_mut();
+        let buffer = buffers.entry(remote.id).or_default();
+        let batches = buffer.batches + 1;
+        let taken = std::mem::take(buffer);
+        buffer.batches = batches;
+        taken
+    };
+    if buffer.rows.is_empty() {
+        return Ok(());
+    }
+    let b = remote
+        .boundary
+        .as_ref()
+        .expect("a bind join has a boundary");
+    let mut stored: HashMap<&str, NodeId> = HashMap::new();
+    for (row, key) in &buffer.rows {
+        if let (Some(k), Val::Node(id)) = (key, &row[b.slot]) {
+            stored.insert(k.as_str(), *id);
+        }
+    }
+    // Fragment rows by key, in fragment order.
+    let mut matched: HashMap<String, Vec<Vec<Val>>> = HashMap::new();
+    if !buffer.keys.is_empty() {
+        let charge = |bytes: usize| ctx.budget.retain(bytes);
+        let control = control(ctx, &charge);
+        let mut attach = run.attach.borrow_mut();
+        attach.fragment(
+            &remote.query,
+            ctx.params,
+            Some(&b.var),
+            Some(&buffer.keys),
+            &control,
+            &mut |out| {
+                ctx.budget.tick()?;
+                let (key, outs) = split_key(remote, out);
+                let Some(key) = key else { return Ok(true) };
+                let Some(id) = stored.get(key.as_str()).copied() else {
+                    return Ok(true);
+                };
+                let values = convert(ctx, remote, outs, Some(id))?;
+                matched.entry(key).or_default().push(values);
+                Ok(true)
+            },
+        )?;
+    }
+    for (row, key) in buffer.rows {
+        let mut found = false;
+        let id = match &row[b.slot] {
+            Val::Node(id) => Some(*id),
+            _ => None,
+        };
+        for values in key
+            .as_ref()
+            .and_then(|k| matched.get(k))
+            .into_iter()
+            .flatten()
+        {
+            if let Some(next) = bind(ctx, remote, row.clone(), values.clone(), id)? {
+                found = true;
+                emit(next)?;
+            }
+        }
+        if remote.optional && !found {
+            emit(null_row(remote, row))?;
+        }
+    }
+    Ok(())
+}
+
+/// A virtual anchor: the fragment runs for this row; each of its rows probes the boundary's
+/// stored node by key. With no later remote operator in the segment it streams, so a `LIMIT`
+/// stops DuckDB; otherwise its rows are collected first (one source connection).
+fn anchor(
+    ctx: &Context<'_, '_>,
+    remote: &RemotePlan,
+    rest: &[Op],
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let run = run_of(ctx)?;
+    let mut found = false;
+    let mut stop = false;
+    let streams = !rest.iter().any(|op| matches!(op, Op::Remote(_)));
+    let mut pending: Vec<(Option<NodeId>, Vec<Val>)> = vec![];
+    // The stored endpoint, or `Err(())` when the row does not match.
+    let resolve = |key: Option<String>| -> Result<Result<Option<NodeId>, ()>, ExecError> {
+        Ok(match (&remote.boundary, key) {
+            (Some(b), Some(k)) => probe(ctx, &b.label, &k)?.map(Some).ok_or(()),
+            (Some(_), None) => Err(()),
+            (None, _) => Ok(None),
+        })
+    };
+    let each = |stored: Option<NodeId>,
+                values: Vec<Val>,
+                found: &mut bool,
+                emit: &mut Emit<'_>|
+     -> Result<(), Flow> {
+        if let Some(next) = bind(ctx, remote, row.clone(), values, stored)? {
+            *found = true;
+            emit(next)?;
+        }
+        Ok(())
+    };
+    {
+        let charge = |bytes: usize| ctx.budget.retain(bytes);
+        let control = control(ctx, &charge);
+        let mut attach = run.attach.borrow_mut();
+        let boundary = remote.boundary.as_ref().map(|b| b.var.as_str());
+        attach.fragment(
+            &remote.query,
+            ctx.params,
+            boundary,
+            None,
+            &control,
+            &mut |out| {
+                ctx.budget.tick()?;
+                let (key, outs) = split_key(remote, out);
+                let Ok(stored) = resolve(key)? else {
+                    return Ok(true);
+                };
+                let values = convert(ctx, remote, outs, stored)?;
+                if !streams {
+                    pending.push((stored, values));
+                    return Ok(true);
+                }
+                match each(stored, values, &mut found, emit) {
+                    Ok(()) => Ok(true),
+                    Err(Flow::Stop) => {
+                        stop = true;
+                        Ok(false)
+                    }
+                    Err(Flow::Error(e)) => Err(e),
+                }
+            },
+        )?;
+    }
+    if stop {
+        return Err(Flow::Stop);
+    }
+    for (stored, values) in pending {
+        each(stored, values, &mut found, emit)?;
+    }
+    if remote.optional && !found {
+        emit(null_row(remote, row))?;
+    }
+    Ok(())
+}
+
+// ---- planning ------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Back {
+    Stored,
+    Virtual,
+}
+
+/// Per pattern: each node's backing and each hop's, `None` until inferred.
+type Classified = (Vec<Option<Back>>, Vec<Option<Hop>>);
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Hop {
+    Stored,
+    Virtual,
+    Link {
+        stored_is_source: bool,
+        stored_label: String,
+    },
+}
+
+/// A label of the attached graph that the stored catalog does not hold (one name, one
+/// backing: a stored label wins).
+fn virtual_label(run: &Run, catalog: &Catalog, label: &str) -> bool {
+    run.has_label(label) && (catalog.node_type(label).is_none() || run.clashes(label))
+}
+
+/// What backs `rel_type` when the attached graph has it and the stored catalog does not.
+fn attached_type(run: &Run, catalog: &Catalog, rel_type: &str) -> Option<AttachedType> {
+    match catalog.edge_type(rel_type) {
+        Some(_) if !run.clashes(rel_type) => None,
+        _ => run.rel_type(rel_type),
+    }
+}
+
+/// The direct sub-expressions of `e`, including the property values of a pattern predicate.
+fn children(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Literal(_) | Expr::Param(_) | Expr::Var(_) | Expr::CountStar => vec![],
+        Expr::Prop(a, _)
+        | Expr::Neg(a)
+        | Expr::Not(a)
+        | Expr::IsNull(a, _)
+        | Expr::HasLabels(a, _) => {
+            vec![a]
+        }
+        Expr::Cmp(a, _, b)
+        | Expr::Arith(a, _, b)
+        | Expr::Text(a, _, b)
+        | Expr::In(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Xor(a, b)
+        | Expr::Index(a, b) => vec![a, b],
+        Expr::Call { args, .. } | Expr::List(args) => args.iter().collect(),
+        Expr::Map(entries) => entries.iter().map(|(_, v)| v).collect(),
+        Expr::Slice(a, b, c) => std::iter::once(a.as_ref())
+            .chain(b.as_deref())
+            .chain(c.as_deref())
+            .collect(),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => operand
+            .as_deref()
+            .into_iter()
+            .chain(whens.iter().flat_map(|(w, t)| [w, t]))
+            .chain(otherwise.as_deref())
+            .collect(),
+        Expr::ListComp {
+            list, filter, map, ..
+        } => std::iter::once(list.as_ref())
+            .chain(filter.as_deref())
+            .chain(map.as_deref())
+            .collect(),
+        Expr::Quantifier {
+            list, predicate, ..
+        } => vec![list, predicate],
+        Expr::Reduce {
+            init, list, expr, ..
+        } => vec![init, list, expr],
+        Expr::MapProjection { items, .. } => items
+            .iter()
+            .filter_map(|i| match i {
+                MapItem::Entry(_, e) => Some(e),
+                _ => None,
+            })
+            .collect(),
+        Expr::Exists(p) => pattern_exprs(p),
+    }
+}
+
+fn pattern_exprs(p: &Pattern) -> Vec<&Expr> {
+    node_pats(p)
+        .flat_map(|n| n.props.iter().map(|(_, e)| e))
+        .chain(
+            p.hops
+                .iter()
+                .flat_map(|(r, _)| r.props.iter().map(|(_, e)| e)),
+        )
+        .collect()
+}
+
+/// Every pattern predicate (`exists(...)` or a bare pattern) in `e`, outermost first.
+fn predicates<'a>(e: &'a Expr, out: &mut Vec<&'a Pattern>) {
+    if let Expr::Exists(p) = e {
+        out.push(p);
+    }
+    for c in children(e) {
+        predicates(c, out);
+    }
+}
+
+fn set_values(items: &[SetItem]) -> impl Iterator<Item = &Expr> {
+    items.iter().filter_map(|i| match i {
+        SetItem::Prop { value, .. }
+        | SetItem::Replace { value, .. }
+        | SetItem::Merge { value, .. } => Some(value),
+        SetItem::Labels { .. } => None,
+    })
+}
+
+/// Every expression a query evaluates: clause expressions, pattern property values, `SET`
+/// values, projections, `ORDER BY`, `SKIP`, `LIMIT` and `WHERE`.
+fn query_exprs(query: &Query) -> Vec<&Expr> {
+    let mut out = vec![];
+    for c in query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+    {
+        match c {
+            Clause::Call { args, where_, .. } => out.extend(args.iter().chain(where_)),
+            Clause::Match {
+                patterns, where_, ..
+            } => {
+                out.extend(patterns.iter().flat_map(pattern_exprs));
+                out.extend(where_);
+            }
+            Clause::Merge {
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                out.extend(pattern_exprs(pattern));
+                out.extend(set_values(on_create).chain(set_values(on_match)));
+            }
+            Clause::Create(patterns) => out.extend(patterns.iter().flat_map(pattern_exprs)),
+            Clause::Set(items) | Clause::Remove(items) => out.extend(set_values(items)),
+            Clause::Delete { targets, .. } => out.extend(targets),
+            Clause::Unwind { expr, .. } => out.push(expr),
+            Clause::With(p) | Clause::Return(p) => {
+                out.extend(p.items.iter().map(|i| &i.expr));
+                out.extend(p.order.iter().map(|o| &o.expr));
+                out.extend(p.skip.iter().chain(&p.limit).chain(&p.where_));
+            }
+        }
+    }
+    out
+}
+
+/// Every pattern predicate of the query.
+fn query_predicates(query: &Query) -> Vec<&Pattern> {
+    let mut out = vec![];
+    for e in query_exprs(query) {
+        predicates(e, &mut out);
+    }
+    out
+}
+
+/// A pattern that names an attached label or type, or has an untyped relationship (whose
+/// backing is ambiguous on a hybrid graph).
+fn virtual_pattern(run: &Run, catalog: &Catalog, p: &Pattern) -> bool {
+    node_pats(p).any(|n| n.labels.iter().any(|l| virtual_label(run, catalog, l)))
+        || p.hops.iter().any(|(r, _)| {
+            r.types.is_empty()
+                || r.types
+                    .iter()
+                    .any(|t| attached_type(run, catalog, t).is_some())
+        })
+}
+
+fn predicate_refusal() -> ExecError {
+    unsupported("EXISTS and pattern predicates with a virtual part")
+}
+
+/// Refuses pattern predicates whose pattern reaches the attached graph: the stored engine
+/// would evaluate them against RocksDB only and answer `false`.
+pub(super) fn check_predicates(
+    run: &Run,
+    catalog: &Catalog,
+    query: &Query,
+) -> Result<(), ExecError> {
+    if query_predicates(query)
+        .into_iter()
+        .any(|p| virtual_pattern(run, catalog, p))
+    {
+        return Err(predicate_refusal());
+    }
+    Ok(())
+}
+
+impl Planner<'_, '_, '_> {
+    /// Refuses a pattern predicate over a variable bound to a virtual node.
+    pub(super) fn check_virtual_predicates(&self, e: &Expr) -> Result<(), ExecError> {
+        if self.virtual_vars.is_empty() {
+            return Ok(());
+        }
+        let mut found = vec![];
+        predicates(e, &mut found);
+        let uses_virtual = |p: &Pattern| {
+            node_pats(p).any(|n| {
+                n.var
+                    .as_ref()
+                    .is_some_and(|v| self.virtual_vars.contains(v))
+            })
+        };
+        if found.into_iter().any(uses_virtual) {
+            return Err(predicate_refusal());
+        }
+        Ok(())
+    }
+}
+
+/// Whether the query names any attached label or relationship type, in a pattern or a
+/// pattern predicate.
+pub(super) fn touches(run: &Run, catalog: &Catalog, query: &Query) -> bool {
+    let mut patterns: Vec<&Pattern> = query_predicates(query);
+    for c in query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+    {
+        match c {
+            Clause::Match { patterns: p, .. } | Clause::Create(p) => patterns.extend(p),
+            Clause::Merge { pattern, .. } => patterns.push(pattern),
+            _ => {}
+        }
+    }
+    patterns.into_iter().any(|p| {
+        node_pats(p).any(|n| n.labels.iter().any(|l| virtual_label(run, catalog, l)))
+            || p.hops.iter().any(|(r, _)| {
+                r.types
+                    .iter()
+                    .any(|t| attached_type(run, catalog, t).is_some())
+            })
+    })
+}
+
+/// Whether every label and type the query names is attached and no stored one is named: the
+/// whole query can run on the attached graph (rule 5).
+pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool {
+    let clauses: Vec<&Clause> = query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+        .collect();
+    let mut ok = true;
+    let mut any = false;
+    for c in &clauses {
+        match c {
+            Clause::Match { patterns, .. } => {
+                for p in patterns {
+                    for n in std::iter::once(&p.start).chain(p.hops.iter().map(|(_, n)| n)) {
+                        for l in &n.labels {
+                            any = true;
+                            ok &= virtual_label(run, catalog, l);
+                        }
+                        ok &=
+                            !n.labels.is_empty() || p.hops.iter().any(|(r, _)| !r.types.is_empty());
+                    }
+                    for (r, _) in &p.hops {
+                        ok &= !r.types.is_empty();
+                        for t in &r.types {
+                            ok &= matches!(
+                                attached_type(run, catalog, t),
+                                Some(AttachedType::Virtual)
+                            );
+                        }
+                    }
+                }
+            }
+            Clause::Unwind { .. } | Clause::With(_) | Clause::Return(_) => {}
+            _ => ok = false,
+        }
+    }
+    // Pattern predicates may name stored labels; leave them to the hybrid planner.
+    ok && any && query_predicates(query).is_empty()
+}
+
+fn node_pats(p: &Pattern) -> impl Iterator<Item = &NodePat> {
+    std::iter::once(&p.start).chain(p.hops.iter().map(|(_, n)| n))
+}
+
+/// The pattern read from its last node to its first.
+fn reversed(p: &Pattern) -> Pattern {
+    let nodes: Vec<&NodePat> = node_pats(p).collect();
+    let mut hops = vec![];
+    for i in (0..p.hops.len()).rev() {
+        let mut rel = p.hops[i].0.clone();
+        rel.direction = match rel.direction {
+            Direction::Out => Direction::In,
+            Direction::In => Direction::Out,
+            Direction::Both => Direction::Both,
+        };
+        hops.push((rel, nodes[i].clone()));
+    }
+    Pattern {
+        path: None,
+        start: nodes[nodes.len() - 1].clone(),
+        hops,
+    }
+}
+
+fn is_const(e: &Expr) -> bool {
+    matches!(e, Expr::Literal(_) | Expr::Param(_))
+}
+
+fn is_island_prop(e: &Expr, vars: &BTreeSet<String>) -> bool {
+    matches!(e, Expr::Prop(base, _) if matches!(base.as_ref(), Expr::Var(v) if vars.contains(v)))
+}
+
+/// The pushable set of the design (rule 3): property comparisons with a literal or parameter,
+/// boolean connectives, null tests, string predicates, `IN` a literal or parameter list, and
+/// label tests. Arithmetic and functions stay local.
+fn pushable(e: &Expr, vars: &BTreeSet<String>) -> bool {
+    let prop = |e: &Expr| is_island_prop(e, vars);
+    match e {
+        Expr::And(a, b) | Expr::Or(a, b) => pushable(a, vars) && pushable(b, vars),
+        Expr::Not(a) => pushable(a, vars),
+        Expr::IsNull(a, _) => prop(a),
+        Expr::Cmp(a, _, b) => (prop(a) && is_const(b)) || (is_const(a) && prop(b)),
+        Expr::Text(a, _, b) => prop(a) && is_const(b),
+        Expr::In(a, b) => {
+            prop(a)
+                && match b.as_ref() {
+                    Expr::Param(_) => true,
+                    Expr::List(items) => items.iter().all(|i| matches!(i, Expr::Literal(_))),
+                    _ => false,
+                }
+        }
+        Expr::HasLabels(a, _) => matches!(a.as_ref(), Expr::Var(v) if vars.contains(v)),
+        _ => false,
+    }
+}
+
+fn and_all(mut list: Vec<Expr>) -> Option<Expr> {
+    let first = if list.is_empty() {
+        return None;
+    } else {
+        list.remove(0)
+    };
+    Some(
+        list.into_iter()
+            .fold(first, |a, b| Expr::And(Box::new(a), Box::new(b))),
+    )
+}
+
+fn return_item(expr: Expr, name: &str) -> ReturnItem {
+    ReturnItem {
+        expr,
+        alias: Some(name.to_string()),
+        text: name.to_string(),
+    }
+}
+
+impl Planner<'_, '_, '_> {
+    fn backing_of_label(&self, run: &Run, n: &NodePat, scope: &Scope) -> Option<Back> {
+        if let Some(v) = &n.var {
+            if scope.contains_key(v) {
+                return Some(if self.virtual_vars.contains(v) {
+                    Back::Virtual
+                } else {
+                    Back::Stored
+                });
+            }
+        }
+        let first = n.labels.first()?;
+        Some(if virtual_label(run, self.ctx.catalog, first) {
+            Back::Virtual
+        } else {
+            Back::Stored
+        })
+    }
+
+    /// Splits a `MATCH` touching attached labels into stored patterns and one island, and
+    /// plans both. `None`: the clause has nothing attached (plan it as today).
+    pub(super) fn hybrid_match(
+        &mut self,
+        optional: bool,
+        patterns: &[Pattern],
+        where_: Option<&Expr>,
+        scope: &mut Scope,
+    ) -> Result<Option<Vec<Op>>, ExecError> {
+        let Some(run) = self.ctx.hybrid else {
+            return Ok(None);
+        };
+        // Classify nodes and hops.
+        let mut any_virtual = false;
+        let mut classified: Vec<Classified> = vec![];
+        for p in patterns {
+            let mut nodes: Vec<Option<Back>> = node_pats(p)
+                .map(|n| self.backing_of_label(run, n, scope))
+                .collect();
+            let mut hops = vec![];
+            for (i, (r, _)) in p.hops.iter().enumerate() {
+                let kinds: Vec<Option<AttachedType>> = r
+                    .types
+                    .iter()
+                    .map(|t| attached_type(run, self.ctx.catalog, t))
+                    .collect();
+                let hop = if kinds.is_empty() {
+                    None
+                } else if kinds.iter().all(|k| k.is_none()) {
+                    Some(Hop::Stored)
+                } else if kinds
+                    .iter()
+                    .all(|k| matches!(k, Some(AttachedType::Virtual)))
+                {
+                    Some(Hop::Virtual)
+                } else if let [Some(AttachedType::Link {
+                    stored_is_source,
+                    stored_label,
+                    ..
+                })] = kinds.as_slice()
+                {
+                    let (left_stored, right_stored) = match r.direction {
+                        Direction::Out => (*stored_is_source, !*stored_is_source),
+                        Direction::In => (!*stored_is_source, *stored_is_source),
+                        Direction::Both => {
+                            return Err(unsupported("an undirected link"));
+                        }
+                    };
+                    let side = |s: bool| if s { Back::Stored } else { Back::Virtual };
+                    for (index, s) in [(i, left_stored), (i + 1, right_stored)] {
+                        match nodes[index] {
+                            None => nodes[index] = Some(side(s)),
+                            Some(b) if b != side(s) => {
+                                return Err(unsupported(format!(
+                                    "link {} between nodes of the wrong backing",
+                                    r.types[0]
+                                )))
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Hop::Link {
+                        stored_is_source: *stored_is_source,
+                        stored_label: stored_label.clone(),
+                    })
+                } else {
+                    return Err(unsupported(
+                        "relationship types of different backings in one pattern",
+                    ));
+                };
+                if hop.as_ref().is_some_and(|h| *h != Hop::Stored) && r.length.is_some() {
+                    return Err(unsupported(
+                        "variable-length relationships through a virtual island or a link",
+                    ));
+                }
+                hops.push(hop);
+            }
+            // Infer untyped hops and unlabeled nodes from their neighbours.
+            for _ in 0..=p.hops.len() {
+                for i in 0..hops.len() {
+                    match hops[i] {
+                        Some(Hop::Stored) => {
+                            nodes[i].get_or_insert(Back::Stored);
+                            nodes[i + 1].get_or_insert(Back::Stored);
+                        }
+                        Some(Hop::Virtual) => {
+                            nodes[i].get_or_insert(Back::Virtual);
+                            nodes[i + 1].get_or_insert(Back::Virtual);
+                        }
+                        Some(Hop::Link { .. }) => {}
+                        None => match (nodes[i], nodes[i + 1]) {
+                            (Some(Back::Stored), Some(Back::Stored)) => hops[i] = Some(Hop::Stored),
+                            (Some(Back::Virtual), Some(Back::Virtual)) => {
+                                hops[i] = Some(Hop::Virtual)
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            }
+            any_virtual |= nodes.contains(&Some(Back::Virtual))
+                || hops
+                    .iter()
+                    .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })));
+            classified.push((nodes, hops));
+        }
+        if !any_virtual {
+            // Nothing attached here; an unlabeled, untyped part could still be virtual.
+            let ambiguous = classified
+                .iter()
+                .any(|(n, h)| n.contains(&None) || h.contains(&None));
+            if ambiguous {
+                return Err(unsupported(
+                    "pattern across backings without a label or type",
+                ));
+            }
+            return Ok(None);
+        }
+        if classified
+            .iter()
+            .any(|(n, h)| n.contains(&None) || h.contains(&None))
+        {
+            return Err(unsupported(
+                "pattern across backings without a label or type",
+            ));
+        }
+        // Split each pattern into stored chains and island chains.
+        let mut stored_patterns: Vec<Pattern> = vec![];
+        let mut island: Vec<Pattern> = vec![];
+        let mut boundary: Option<(NodePat, String)> = None; // (stored pattern node, var)
+        let mut link_rel: Option<(Option<String>, bool)> = None;
+        let name = |this: &mut Self, prefix: &str| {
+            this.hidden += 1;
+            format!(" {prefix}{}", this.hidden)
+        };
+        for (p, (nodes, hops)) in patterns.iter().zip(&classified) {
+            if p.path.is_some()
+                && (nodes.contains(&Some(Back::Virtual))
+                    || hops.iter().any(|h| h != &Some(Hop::Stored)))
+            {
+                return Err(unsupported("a path variable through a virtual island"));
+            }
+            let mut pats: Vec<NodePat> = node_pats(p).cloned().collect();
+            // Name the boundary of a link so both sides can refer to it.
+            for (i, h) in hops.iter().enumerate() {
+                if let Some(Hop::Link {
+                    stored_is_source,
+                    stored_label,
+                }) = h
+                {
+                    if boundary.is_some() {
+                        return Err(unsupported("more than one link in a MATCH"));
+                    }
+                    let stored_index = if nodes[i] == Some(Back::Stored) {
+                        i
+                    } else {
+                        i + 1
+                    };
+                    if pats[stored_index].var.is_none() {
+                        pats[stored_index].var = Some(name(self, "bwb"));
+                    }
+                    if pats[stored_index].labels.is_empty() {
+                        pats[stored_index].labels = vec![stored_label.clone()];
+                    }
+                    let n = pats[stored_index].clone();
+                    let var = n.var.clone().expect("named above");
+                    if n.labels.len() != 1 {
+                        return Err(unsupported("a link endpoint without its stored label"));
+                    }
+                    boundary = Some((n, var));
+                    link_rel = Some((p.hops[i].0.var.clone(), *stored_is_source));
+                }
+            }
+            // Stored chains: maximal runs of stored hops; lone stored nodes stay as patterns.
+            let mut start = 0;
+            let mut covered = vec![false; pats.len()];
+            while start <= hops.len() {
+                let mut end = start;
+                while end < hops.len() && hops[end] == Some(Hop::Stored) {
+                    end += 1;
+                }
+                if end > start {
+                    stored_patterns.push(Pattern {
+                        path: p.path.clone(),
+                        start: pats[start].clone(),
+                        hops: (start..end)
+                            .map(|h| (p.hops[h].0.clone(), pats[h + 1].clone()))
+                            .collect(),
+                    });
+                    for c in covered.iter_mut().take(end + 1).skip(start) {
+                        *c = true;
+                    }
+                }
+                start = end + 1;
+            }
+            for (i, n) in pats.iter().enumerate() {
+                if nodes[i] == Some(Back::Stored) && !covered[i] {
+                    stored_patterns.push(Pattern {
+                        path: None,
+                        start: n.clone(),
+                        hops: vec![],
+                    });
+                }
+            }
+            // Island chains: maximal runs of virtual or link hops, plus lone virtual nodes.
+            let mut start = 0;
+            let mut in_island = vec![false; pats.len()];
+            while start < hops.len() {
+                if hops[start] == Some(Hop::Stored) {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start;
+                while end < hops.len() && hops[end] != Some(Hop::Stored) {
+                    end += 1;
+                }
+                let mut chain_nodes: Vec<NodePat> =
+                    (start..=end).map(|i| pats[i].clone()).collect();
+                for (k, n) in chain_nodes.iter_mut().enumerate() {
+                    in_island[start + k] = true;
+                    if nodes[start + k] == Some(Back::Stored) {
+                        // The boundary inside the fragment: its label only.
+                        n.props.clear();
+                    } else if n.var.is_none() {
+                        n.var = Some(name(self, "bwv"));
+                    }
+                }
+                let mut chain = Pattern {
+                    path: None,
+                    start: chain_nodes[0].clone(),
+                    hops: (start..end)
+                        .map(|h| (p.hops[h].0.clone(), chain_nodes[h - start + 1].clone()))
+                        .collect(),
+                };
+                // The translator joins the stored endpoint through the link: put it last.
+                if nodes[start] == Some(Back::Stored) {
+                    chain = reversed(&chain);
+                }
+                island.push(chain);
+                start = end;
+            }
+            for (i, n) in pats.iter().enumerate() {
+                if nodes[i] == Some(Back::Virtual) && !in_island[i] {
+                    let mut n = n.clone();
+                    if n.var.is_none() {
+                        n.var = Some(name(self, "bwv"));
+                    }
+                    island.push(Pattern {
+                        path: None,
+                        start: n,
+                        hops: vec![],
+                    });
+                }
+            }
+        }
+        // Island variables: virtual nodes and relationships (not the boundary).
+        let boundary_var = boundary.as_ref().map(|(_, v)| v.clone());
+        let mut island_vars: Vec<(String, Kind)> = vec![];
+        for p in &island {
+            for n in node_pats(p) {
+                if let Some(v) = &n.var {
+                    if Some(v) != boundary_var.as_ref() && !island_vars.iter().any(|(x, _)| x == v)
+                    {
+                        if scope.contains_key(v) {
+                            return Err(unsupported(format!(
+                                "virtual variable {v} bound by an earlier clause"
+                            )));
+                        }
+                        island_vars.push((v.clone(), Kind::Node));
+                    }
+                }
+                for (k, e) in &n.props {
+                    if !is_const(e) {
+                        return Err(unsupported(format!(
+                            "a non-constant property {k} on a virtual node"
+                        )));
+                    }
+                }
+            }
+            for (r, _) in &p.hops {
+                if let Some(v) = &r.var {
+                    if scope.contains_key(v) {
+                        return Err(unsupported(format!(
+                            "relationship {v} bound by an earlier clause"
+                        )));
+                    }
+                    island_vars.push((v.clone(), Kind::Rel));
+                }
+                if r.props.iter().any(|(_, e)| !is_const(e)) {
+                    return Err(unsupported(
+                        "a non-constant property on a virtual relationship",
+                    ));
+                }
+            }
+        }
+        // A named relationship needs its endpoints returned; every island node already has a
+        // variable, so the fragment returns them all.
+        let before = scope.clone();
+        for (v, k) in &island_vars {
+            scope.insert(v.clone(), *k);
+            if *k == Kind::Node {
+                self.virtual_vars.insert(v.clone());
+            }
+        }
+        // Stored pattern variables enter the scope through `match_clause` below; check the
+        // WHERE against the full scope first.
+        let mut full = scope.clone();
+        for p in &stored_patterns {
+            for n in node_pats(p) {
+                if let Some(v) = &n.var {
+                    full.entry(v.clone()).or_insert(Kind::Node);
+                }
+            }
+            for (r, _) in &p.hops {
+                if let Some(v) = &r.var {
+                    full.entry(v.clone()).or_insert(if r.length.is_some() {
+                        Kind::RelList
+                    } else {
+                        Kind::Rel
+                    });
+                }
+            }
+            if let Some(path) = &p.path {
+                full.entry(path.clone()).or_insert(Kind::Path);
+            }
+        }
+        let mut conjunct_list = vec![];
+        if let Some(predicate) = where_ {
+            self.predicate(predicate, &full)?;
+            conjuncts_of(predicate.clone(), &mut conjunct_list);
+        }
+        let island_set: BTreeSet<String> = island_vars.iter().map(|(v, _)| v.clone()).collect();
+        let mut pushed = vec![];
+        let mut local = vec![];
+        for c in conjunct_list {
+            let mut free = BTreeSet::new();
+            free_vars(&c, &mut free);
+            if !free.is_empty() && free.is_subset(&island_set) && pushable(&c, &island_set) {
+                pushed.push(c);
+            } else {
+                local.push(c);
+            }
+        }
+        // Rule 4: the start side.
+        let bound_before = boundary_var
+            .as_ref()
+            .is_some_and(|v| before.contains_key(v));
+        let bind = match &boundary {
+            None => false,
+            Some(_) if bound_before => true,
+            Some(_) => {
+                // The trial sees the WHERE conjuncts on stored variables, so an anchor written
+                // as `WHERE c.entity_id = $k` counts like `{entity_id: $k}`.
+                let stored_names: BTreeSet<&String> =
+                    full.keys().filter(|k| !island_set.contains(*k)).collect();
+                let stored_only: Vec<Expr> = local
+                    .iter()
+                    .filter(|c| {
+                        let mut free = BTreeSet::new();
+                        free_vars(c, &mut free);
+                        free.iter().all(|v| stored_names.contains(v))
+                    })
+                    .cloned()
+                    .collect();
+                let mut trial = before.clone();
+                let plan = self.match_clause(
+                    false,
+                    &stored_patterns,
+                    and_all(stored_only).as_ref(),
+                    &mut trial,
+                )?;
+                let anchored = plan.steps.first().is_some_and(
+                    |s| matches!(&s.kind, StepKind::Anchor(n) if n.access.score() <= 4),
+                );
+                // 4.1 a stored anchor; 4.2 a pushed filter on the island; 4.3 (sizes) is not
+                // estimated in M1: the stored side starts.
+                anchored || pushed.is_empty()
+            }
+        };
+        // OPTIONAL MATCH: the island is optional for rows whose stored side is already bound;
+        // new stored variables would need the whole pattern optional at once.
+        if optional
+            && !stored_patterns.iter().all(|p| {
+                p.hops.is_empty()
+                    && p.start.props.is_empty()
+                    && p.start.var.as_ref().is_some_and(|v| before.contains_key(v))
+            })
+        {
+            return Err(unsupported(
+                "OPTIONAL MATCH binding new stored and virtual variables together",
+            ));
+        }
+        if optional {
+            stored_patterns.clear();
+        }
+        // The fragment query.
+        let mut items = vec![];
+        if let Some(v) = &boundary_var {
+            items.push(return_item(
+                Expr::Prop(Box::new(Expr::Var(v.clone())), "entity_id".into()),
+                "bw_key",
+            ));
+        }
+        let mut outputs = vec![];
+        let mut link = None;
+        let mut binds = vec![];
+        for (v, _) in &island_vars {
+            let slot = if v.starts_with(' ') {
+                None
+            } else {
+                Some(self.vars.add(v))
+            };
+            if let Some((Some(rv), stored_is_source)) = &link_rel {
+                if rv == v {
+                    link = Some((outputs.len(), *stored_is_source));
+                }
+            }
+            if let Some(s) = slot {
+                binds.push(s);
+            }
+            outputs.push(slot);
+            items.push(return_item(Expr::Var(v.clone()), v));
+        }
+        let pushed_count = pushed.len();
+        let query = Query {
+            clauses: vec![
+                Clause::Match {
+                    optional: false,
+                    patterns: island,
+                    where_: and_all(pushed),
+                },
+                Clause::Return(Projection {
+                    distinct: false,
+                    star: false,
+                    items,
+                    order: vec![],
+                    skip: None,
+                    limit: None,
+                    where_: None,
+                }),
+            ],
+            unions: vec![],
+        };
+        let id = self.remotes;
+        self.remotes += 1;
+        let mut remote = RemotePlan {
+            id,
+            query,
+            boundary: None,
+            bind,
+            outputs,
+            link,
+            optional,
+            binds,
+            filter: vec![],
+            pushed: pushed_count,
+            first_batch: FIRST_BATCH,
+        };
+        let mut ops = vec![];
+        match (&boundary, bind) {
+            (Some((_, var)), true) => {
+                // Stored first, then the bind join; conjuncts on stored variables only run in
+                // the stored match, the rest after the island is bound.
+                let stored_names: BTreeSet<String> = full
+                    .keys()
+                    .filter(|k| !island_set.contains(*k))
+                    .cloned()
+                    .collect();
+                let (stored_only, rest): (Vec<Expr>, Vec<Expr>) =
+                    local.into_iter().partition(|c| {
+                        let mut free = BTreeSet::new();
+                        free_vars(c, &mut free);
+                        free.is_subset(&stored_names)
+                    });
+                if !stored_patterns.is_empty() {
+                    ops.push(Op::Match(self.match_clause(
+                        false,
+                        &stored_patterns,
+                        and_all(stored_only).as_ref(),
+                        scope,
+                    )?));
+                } else if !stored_only.is_empty() {
+                    remote.filter.extend(stored_only);
+                }
+                let slot = self.vars.slot(var).expect("the boundary has a slot");
+                remote.boundary = Some(Boundary {
+                    slot,
+                    var: var.clone(),
+                    label: boundary.as_ref().expect("checked").0.labels[0].clone(),
+                });
+                remote.filter.extend(rest);
+                ops.push(Op::Remote(Box::new(remote)));
+            }
+            (Some((n, var)), false) => {
+                // Virtual anchor: the fragment first, the boundary probed by key, then the
+                // stored patterns with the boundary bound.
+                let slot = self.vars.add(var);
+                remote.boundary = Some(Boundary {
+                    slot,
+                    var: var.clone(),
+                    label: n.labels[0].clone(),
+                });
+                remote.binds.push(slot);
+                scope.insert(var.clone(), Kind::Node);
+                ops.push(Op::Remote(Box::new(remote)));
+                ops.push(Op::Match(self.match_clause(
+                    false,
+                    &stored_patterns,
+                    and_all(local).as_ref(),
+                    scope,
+                )?));
+            }
+            (None, _) => {
+                // An island without a link: the fragment once per input row, then any stored
+                // patterns (a cross product), then the conjuncts.
+                if stored_patterns.is_empty() {
+                    remote.filter = local;
+                    ops.push(Op::Remote(Box::new(remote)));
+                } else {
+                    ops.push(Op::Remote(Box::new(remote)));
+                    ops.push(Op::Match(self.match_clause(
+                        false,
+                        &stored_patterns,
+                        and_all(local).as_ref(),
+                        scope,
+                    )?));
+                }
+            }
+        }
+        if let Some(v) = boundary_var.filter(|v| v.starts_with(' ')) {
+            scope.remove(&v);
+        }
+        Ok(Some(ops))
+    }
+}
+
+fn conjuncts_of(e: Expr, out: &mut Vec<Expr>) {
+    match e {
+        Expr::And(a, b) => {
+            conjuncts_of(*a, out);
+            conjuncts_of(*b, out);
+        }
+        e => out.push(e),
+    }
+}
+
+/// Rule 6: a bind join starts with a small batch only when a later `LIMIT` without `ORDER BY`
+/// or aggregation can stop the pipeline; otherwise its first batch is a full one.
+pub(super) fn tune(plan: &mut Plan) {
+    for part in &mut plan.parts {
+        for i in 0..part.ops.len() {
+            let stops = part.ops[i + 1..].iter().any(|op| {
+                matches!(op, Op::Project(p) if p.limit.is_some() && p.order.is_empty() && p.aggregate.is_none())
+            });
+            if let Op::Remote(r) = &mut part.ops[i] {
+                r.first_batch = if stops { FIRST_BATCH } else { BATCH };
+            }
+        }
+    }
+}
+
+/// Refuses an online catalog change (`db.createLabel`, `db.createRelationshipType`) that
+/// would give the stored graph a name of the attached graph.
+pub(super) fn check_catalog_change(
+    run: &Run,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+) -> Result<(), ExecError> {
+    for c in &query.clauses {
+        let Clause::Call { name, args, .. } = c else {
+            continue;
+        };
+        if name != "db.createLabel" && name != "db.createRelationshipType" {
+            continue;
+        }
+        let new = match args.first() {
+            Some(Expr::Literal(Value::Str(s))) => s.clone(),
+            Some(Expr::Param(p)) => match params.get(p) {
+                Some(Value::Str(s)) => s.clone(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if run.has_label(&new) || run.rel_type(&new).is_some() {
+            return Err(unsupported(format!(
+                "{new} is a name of the attached graph {}",
+                run.graph()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses writes in a statement that reads an attached label, naming the virtual label a
+/// write targets when there is one.
+pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Result<(), ExecError> {
+    let clauses: Vec<&Clause> = query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+        .collect();
+    let writes = clauses.iter().any(|c| {
+        matches!(
+            c,
+            Clause::Create(_)
+                | Clause::Merge { .. }
+                | Clause::Set(_)
+                | Clause::Remove(_)
+                | Clause::Delete { .. }
+        ) || matches!(c, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls")
+    });
+    if !writes || !touches(run, catalog, query) {
+        return Ok(());
+    }
+    let graph = run.graph();
+    for c in &clauses {
+        let pats: Vec<&Pattern> = match c {
+            Clause::Create(p) => p.iter().collect(),
+            Clause::Merge { pattern, .. } => vec![pattern],
+            _ => continue,
+        };
+        for p in pats {
+            for n in node_pats(p) {
+                if let Some(l) = n.labels.iter().find(|l| virtual_label(run, catalog, l)) {
+                    return Err(read_only(l, &graph));
+                }
+            }
+            for (r, _) in &p.hops {
+                if let Some(t) = r
+                    .types
+                    .iter()
+                    .find(|t| attached_type(run, catalog, t).is_some())
+                {
+                    return Err(read_only(t, &graph));
+                }
+            }
+        }
+    }
+    Err(unsupported(
+        "writes in a statement that reads a virtual label",
+    ))
+}
+
+fn read_only(label: &str, graph: &str) -> ExecError {
+    ExecError::External {
+        code: "Neo.ClientError.Statement.NotSupported",
+        message: format!("label {label} is virtual (graph {graph}); write to its source table"),
+    }
+}
+
+// ---- EXPLAIN -------------------------------------------------------------------------------
+
+/// `EXPLAIN` rows: `id, parent, operator, tier, detail, source, snapshot, sql`.
+pub(super) fn explain(
+    ctx: &Context<'_, '_>,
+    plan: &Plan,
+    sequence: Option<u64>,
+) -> Result<QueryOutput, ExecError> {
+    let mut rows = vec![];
+    let mut parent: Option<i64> = None;
+    let stored_snapshot = sequence.map_or(Value::Null, |s| Value::Int(s as i64));
+    let push = |rows: &mut Vec<Vec<Out>>,
+                parent: &mut Option<i64>,
+                operator: &str,
+                tier: &str,
+                detail: String,
+                source: Value,
+                snapshot: Value,
+                sql: Value| {
+        let id = rows.len() as i64 + 1;
+        rows.push(vec![
+            Out::Value(Value::Int(id)),
+            Out::Value(parent.map_or(Value::Null, Value::Int)),
+            Out::Value(Value::Str(operator.into())),
+            Out::Value(Value::Str(tier.into())),
+            Out::Value(Value::Str(detail)),
+            Out::Value(source),
+            Out::Value(snapshot),
+            Out::Value(sql),
+        ]);
+        *parent = Some(id);
+    };
+    for part in &plan.parts {
+        for op in &part.ops {
+            match op {
+                Op::Match(m) => {
+                    for step in &m.steps {
+                        let (name, detail) = match &step.kind {
+                            StepKind::Anchor(n) => (
+                                "Anchor",
+                                format!(
+                                    "{}{} {}",
+                                    if n.bound { "bound " } else { "" },
+                                    n.labels.join(":"),
+                                    access_name(&n.access)
+                                ),
+                            ),
+                            StepKind::Expand(_) => ("Expand", String::new()),
+                            StepKind::Path { .. } => ("Path", String::new()),
+                        };
+                        let name = if m.optional {
+                            format!("Optional{name}")
+                        } else {
+                            name.into()
+                        };
+                        push(
+                            &mut rows,
+                            &mut parent,
+                            &name,
+                            "stored",
+                            detail,
+                            Value::Null,
+                            stored_snapshot.clone(),
+                            Value::Null,
+                        );
+                    }
+                }
+                Op::Remote(r) => {
+                    let run = run_of(ctx)?;
+                    let boundary = r.boundary.as_ref().map(|b| b.var.as_str());
+                    let f = run
+                        .attach
+                        .borrow_mut()
+                        .explain(&r.query, ctx.params, boundary, r.bind)?;
+                    let (operator, detail) = if r.bind {
+                        (
+                            "BindJoin",
+                            format!(
+                                "keys {} then {BATCH}, {} pushed, {} local filters",
+                                r.first_batch,
+                                r.pushed,
+                                r.filter.len()
+                            ),
+                        )
+                    } else {
+                        (
+                            "VirtualAnchor",
+                            format!(
+                                "{}{} pushed, {} local filters",
+                                match &r.boundary {
+                                    Some(b) => format!("probe {} by entity_id, ", b.label),
+                                    None => String::new(),
+                                },
+                                r.pushed,
+                                r.filter.len()
+                            ),
+                        )
+                    };
+                    let operator = if r.optional {
+                        format!("Optional{operator}")
+                    } else {
+                        operator.into()
+                    };
+                    push(
+                        &mut rows,
+                        &mut parent,
+                        &operator,
+                        "pushdown",
+                        detail,
+                        Value::Str(format!("{} ({})", run.graph(), f.source)),
+                        f.snapshot.map_or(Value::Null, |s| Value::Int(s as i64)),
+                        Value::Str(f.sql),
+                    );
+                }
+                Op::Project(p) => {
+                    let what = if p.aggregate.is_some() {
+                        "Aggregate"
+                    } else {
+                        "Project"
+                    };
+                    push(
+                        &mut rows,
+                        &mut parent,
+                        what,
+                        "local",
+                        String::new(),
+                        Value::Null,
+                        Value::Null,
+                        Value::Null,
+                    );
+                }
+                Op::Unwind { .. } => push(
+                    &mut rows,
+                    &mut parent,
+                    "Unwind",
+                    "local",
+                    String::new(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ),
+                Op::Call { name, .. } => push(
+                    &mut rows,
+                    &mut parent,
+                    "Call",
+                    "local",
+                    name.clone(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ),
+                _ => push(
+                    &mut rows,
+                    &mut parent,
+                    "Write",
+                    "stored",
+                    String::new(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ),
+            }
+        }
+    }
+    Ok(QueryOutput {
+        fields: [
+            "id", "parent", "operator", "tier", "detail", "source", "snapshot", "sql",
+        ]
+        .map(String::from)
+        .to_vec(),
+        rows,
+    })
+}
+
+fn access_name(a: &Access) -> &'static str {
+    match a {
+        Access::Empty => "Empty",
+        Access::Bound => "Bound",
+        Access::Scan => "Scan",
+        Access::EntityEq(_) => "EntityEq",
+        Access::EntityIn(_) => "EntityIn",
+        Access::EntityRange { .. } => "EntityRange",
+        Access::IndexEq(..) => "IndexEq",
+        Access::IndexIn(..) => "IndexIn",
+        Access::IndexRange { .. } => "IndexRange",
+        Access::IndexPrefix(..) => "IndexPrefix",
+        Access::NodeId(_) => "NodeId",
+    }
+}
+
+/// Rule 5: a query that reads only the attached graph runs whole on it.
+pub(super) fn run_whole(
+    run: &Run,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    limits: ExecutionLimits,
+    reservation: Option<&budget::Reservation>,
+    cancellation: Option<Arc<AtomicBool>>,
+) -> Result<QueryOutput, ExecError> {
+    let budget = Budget::new(limits, reservation);
+    if let Some(flag) = cancellation {
+        budget.set_cancellation(flag);
+    }
+    let charge = |bytes: usize| budget.retain(bytes);
+    let control = FragmentControl {
+        deadline: budget.deadline(),
+        cancel: budget.cancellation(),
+        charge: &charge,
+    };
+    let output = run.attach.borrow_mut().whole(query, params, &control)?;
+    for row in &output.rows {
+        budget.output(row)?;
+    }
+    Ok(output)
+}

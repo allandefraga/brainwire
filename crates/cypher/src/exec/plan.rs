@@ -22,7 +22,7 @@ impl Vars {
     pub fn slot(&self, name: &str) -> Option<usize> {
         self.names.get(name).copied()
     }
-    fn add(&mut self, name: &str) -> usize {
+    pub(super) fn add(&mut self, name: &str) -> usize {
         let next = self.names.len();
         *self.names.entry(name.to_string()).or_insert(next)
     }
@@ -41,7 +41,7 @@ pub(super) enum Kind {
     Any,
 }
 
-type Scope = BTreeMap<String, Kind>;
+pub(super) type Scope = BTreeMap<String, Kind>;
 
 pub(super) struct Plan {
     pub parts: Vec<Part>,
@@ -81,6 +81,8 @@ pub(super) enum Op {
         detach: bool,
         targets: Vec<Expr>,
     },
+    /// An island of a hybrid graph's `MATCH`, run on the attached virtual graph.
+    Remote(Box<super::hybrid::RemotePlan>),
 }
 
 impl Op {
@@ -181,7 +183,7 @@ pub(super) enum Access {
 }
 
 impl Access {
-    fn score(&self) -> u8 {
+    pub(super) fn score(&self) -> u8 {
         match self {
             Access::Empty | Access::Bound => 0,
             Access::NodeId(_) | Access::EntityEq(_) => 1,
@@ -294,10 +296,14 @@ pub(super) enum SetPlan {
     },
 }
 
-struct Planner<'c, 'a, 'db> {
-    ctx: &'c Context<'a, 'db>,
-    vars: Vars,
-    hidden: usize,
+pub(super) struct Planner<'c, 'a, 'db> {
+    pub(super) ctx: &'c Context<'a, 'db>,
+    pub(super) vars: Vars,
+    pub(super) hidden: usize,
+    /// Node variables bound to virtual nodes (hybrid graphs).
+    pub(super) virtual_vars: BTreeSet<String>,
+    /// Remote operators planned so far.
+    pub(super) remotes: usize,
 }
 
 /// Variables an expression reads (excluding list-comprehension locals).
@@ -428,6 +434,8 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
         ctx,
         vars: Vars::default(),
         hidden: 0,
+        virtual_vars: BTreeSet::new(),
+        remotes: 0,
     };
     let mut parts = vec![planner.part(&query.clauses, query.unions.is_empty())?];
     let mut union_all = vec![];
@@ -447,11 +455,15 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
     if parts.len() > 1 && parts.iter().any(|p| p.ops.iter().any(Op::is_write)) {
         return Err(unsupported("writes inside UNION"));
     }
-    Ok(Plan {
+    let mut plan = Plan {
         parts,
         union_all,
         vars: planner.vars,
-    })
+    };
+    if planner.remotes > 0 {
+        super::hybrid::tune(&mut plan);
+    }
+    Ok(plan)
 }
 
 impl Planner<'_, '_, '_> {
@@ -462,6 +474,7 @@ impl Planner<'_, '_, '_> {
     }
 
     fn expr(&mut self, e: &Expr, scope: &Scope, aggregates: bool) -> Result<(), ExecError> {
+        self.check_virtual_predicates(e)?;
         let mut locals = vec![];
         local_vars(e, &mut locals);
         for name in &locals {
@@ -518,7 +531,7 @@ impl Planner<'_, '_, '_> {
         Ok(())
     }
 
-    fn predicate(&mut self, e: &Expr, scope: &Scope) -> Result<(), ExecError> {
+    pub(super) fn predicate(&mut self, e: &Expr, scope: &Scope) -> Result<(), ExecError> {
         self.expr(e, scope, false)?;
         self.check_constants(e, true)
     }
@@ -559,12 +572,15 @@ impl Planner<'_, '_, '_> {
                     optional,
                     patterns,
                     where_,
-                } => ops.push(Op::Match(self.match_clause(
-                    *optional,
-                    patterns,
-                    where_.as_ref(),
-                    &mut scope,
-                )?)),
+                } => match self.hybrid_match(*optional, patterns, where_.as_ref(), &mut scope)? {
+                    Some(hybrid) => ops.extend(hybrid),
+                    None => ops.push(Op::Match(self.match_clause(
+                        *optional,
+                        patterns,
+                        where_.as_ref(),
+                        &mut scope,
+                    )?)),
+                },
                 Clause::Unwind { expr, var } => {
                     self.expr(expr, &scope, false)?;
                     if scope.contains_key(var) {
@@ -1177,7 +1193,7 @@ impl Planner<'_, '_, '_> {
             .expect("slot has a name")
     }
 
-    fn match_clause(
+    pub(super) fn match_clause(
         &mut self,
         optional: bool,
         patterns: &[Pattern],

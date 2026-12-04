@@ -12,6 +12,7 @@ mod eval;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
 mod graph;
+pub mod hybrid;
 mod parallel;
 mod plan;
 mod procedures;
@@ -152,6 +153,9 @@ pub enum ExecError {
     Conflict,
     #[error(transparent)]
     Graph(GraphError),
+    /// An error of an attached engine (a hybrid graph's virtual side), with its Bolt code.
+    #[error("{message}")]
+    External { code: &'static str, message: String },
 }
 impl From<brainwire_store::replicated_apply::ApplyError> for ExecError {
     fn from(error: brainwire_store::replicated_apply::ApplyError) -> Self {
@@ -238,6 +242,8 @@ struct Context<'a, 'db> {
     param_vals: Option<&'a BTreeMap<String, val::Val>>,
     /// A parallel worker's share of one label scan: (anchor slot, lo, hi).
     partition: Option<(usize, NodeId, NodeId)>,
+    /// The attached virtual graph's per-RUN state, when the plan reads it.
+    hybrid: Option<&'a hybrid::Run>,
 }
 
 /// Lets property reads reuse the value a label scan already holds.
@@ -425,6 +431,10 @@ pub struct QueryTransaction<'db> {
     replicated_mode: bool,
     identified_write: bool,
     checkpoint_dir: Option<std::path::PathBuf>,
+    /// The attached virtual graph of a hybrid graph; `None` for every other graph.
+    attachments: Option<Box<dyn hybrid::Attachments>>,
+    /// The session's cancellation flag during a lazy RUN: it interrupts hybrid fragments.
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -467,6 +477,8 @@ impl<'db> QueryTransaction<'db> {
             replicated_mode: false,
             identified_write: false,
             checkpoint_dir: None,
+            attachments: None,
+            cancellation: None,
         })
     }
 
@@ -543,6 +555,13 @@ impl<'db> QueryTransaction<'db> {
             .map_err(|error| ExecError::Semantic(error.to_string()))?;
         self.visibility = Some(policy);
         Ok(self)
+    }
+
+    /// Attach a hybrid graph's virtual side before the first RUN. Stored-only queries do not
+    /// touch it; the attachment pins its source the first time a query reads it.
+    pub fn with_attachments(mut self, attachments: Box<dyn hybrid::Attachments>) -> Self {
+        self.attachments = Some(attachments);
+        self
     }
 
     /// Enable `CALL db.checkpoint(name)` below this operator-owned directory.
@@ -642,6 +661,7 @@ impl<'db> QueryTransaction<'db> {
                     cache: None,
                     param_vals: None,
                     partition: None,
+                    hybrid: None,
                 };
                 run::output_rows(&ctx, &budget, Vec::new(), rows).map(|output| output.rows)
             })
@@ -680,6 +700,21 @@ impl<'db> QueryTransaction<'db> {
 
     /// Lazy transport integration: each returned row carries its owned credit.
     pub fn run_lazy_leased_with_access(
+        &mut self,
+        query: &str,
+        params: &BTreeMap<String, Value>,
+        access: QueryAccess,
+        fields: &mut dyn FnMut(&[String]) -> bool,
+        cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
+    ) -> Result<LazyRun, ExecError> {
+        self.cancellation = Some(std::sync::Arc::clone(&cancellation));
+        let result = self.run_lazy_leased_inner(query, params, access, fields, cancellation, rows);
+        self.cancellation = None;
+        result
+    }
+
+    fn run_lazy_leased_inner(
         &mut self,
         query: &str,
         params: &BTreeMap<String, Value>,
@@ -729,7 +764,7 @@ impl<'db> QueryTransaction<'db> {
         })
     }
 
-    fn run_authorized<T>(
+    fn run_authorized<T: FromOutput>(
         &mut self,
         query: &str,
         params: &BTreeMap<String, Value>,
@@ -738,6 +773,11 @@ impl<'db> QueryTransaction<'db> {
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
+        // `EXPLAIN` is answered on hybrid graphs only; elsewhere the parser refuses it.
+        let (explain, query) = match explain_prefix(query) {
+            Some(rest) if self.attachments.is_some() => (true, rest),
+            _ => (false, query),
+        };
         if query.len() > self.limits.memory_bytes {
             let error = ExecError::MemoryLimit {
                 limit: self.limits.memory_bytes,
@@ -753,7 +793,7 @@ impl<'db> QueryTransaction<'db> {
                     self.fail();
                     return Err(error);
                 }
-                self.run_parsed_with(&query, params, source_bytes, finish)
+                self.run_parsed_with(&query, params, source_bytes, explain, finish)
             }
             Err(error) => {
                 self.fail();
@@ -808,14 +848,15 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
     ) -> Result<QueryOutput, ExecError> {
-        self.run_parsed_with(query, params, source_bytes, run::execute)
+        self.run_parsed_with(query, params, source_bytes, false, run::execute)
     }
 
-    fn run_parsed_with<T>(
+    fn run_parsed_with<T: FromOutput>(
         &mut self,
         query: &Query,
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
+        explain: bool,
         finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
@@ -877,18 +918,50 @@ impl<'db> QueryTransaction<'db> {
                     .map_or(remaining, |server| server.min(remaining)),
             );
         }
-        let result = execute_clauses_with(
-            self.txn.as_mut().expect("active transaction"),
-            &self.catalog,
-            query,
-            params,
-            limits,
-            source_bytes,
-            self.reservation.as_ref(),
-            self.visibility.as_ref(),
-            self.checkpoint_dir.as_deref(),
-            finish,
-        );
+        let run = self.attachments.take().map(hybrid::Run::new);
+        // Refusals first, then the attached graph's grant and availability: a reader without
+        // the grant learns nothing about it, and a query naming it never matches nothing.
+        let checked = run.as_ref().map_or(Ok(()), |r| {
+            hybrid::check_predicates(r, &self.catalog, query)?;
+            hybrid::check_catalog_change(r, query, params)?;
+            if hybrid::touches(r, &self.catalog, query) {
+                r.check()?;
+            }
+            Ok(())
+        });
+        let result = match &run {
+            _ if checked.is_err() => Err(checked.expect_err("checked above")),
+            Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
+                hybrid::run_whole(
+                    r,
+                    query,
+                    params,
+                    limits,
+                    self.reservation.as_ref(),
+                    self.cancellation.clone(),
+                )
+                .map(|output| (T::from_output(output), false))
+            }
+            _ => run
+                .as_ref()
+                .map_or(Ok(()), |r| hybrid::check_writes(r, &self.catalog, query))
+                .and_then(|()| {
+                    execute_clauses_with(
+                        self.txn.as_mut().expect("active transaction"),
+                        &self.catalog,
+                        query,
+                        params,
+                        limits,
+                        source_bytes,
+                        self.reservation.as_ref(),
+                        self.visibility.as_ref(),
+                        self.checkpoint_dir.as_deref(),
+                        (run.as_ref(), explain, self.cancellation.clone()),
+                        finish,
+                    )
+                }),
+        };
+        self.attachments = run.map(hybrid::Run::into_inner);
         match result {
             Ok((output, wrote)) => {
                 self.wrote |= wrote;
@@ -1184,7 +1257,9 @@ fn finish_streaming(
     plan: &plan::Plan,
 ) -> Result<(RunOutput, bool), ExecError> {
     let (fields, rows, wrote) = run::execute_rows(txn, env, plan)?;
-    if wrote || !rows.iter().any(|row| row.iter().any(val::Val::has_entity)) {
+    // Virtual values live in this RUN's arena: materialize them now.
+    if wrote || env.hybrid.is_some() || !rows.iter().any(|row| row.iter().any(val::Val::has_entity))
+    {
         let output = run::output_rows(&env.ctx(txn), env.budget, fields, rows)?;
         return Ok((RunOutput::Ready(output), wrote));
     }
@@ -1202,7 +1277,7 @@ fn finish_streaming(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_clauses_with<T>(
+fn execute_clauses_with<T: FromOutput>(
     txn: &mut Txn<'_>,
     catalog: &Catalog,
     query: &Query,
@@ -1212,6 +1287,11 @@ fn execute_clauses_with<T>(
     reservation: Option<&budget::Reservation>,
     visibility: Option<&ReadVisibility>,
     checkpoint_dir: Option<&std::path::Path>,
+    (hybrid, explain, cancellation): (
+        Option<&hybrid::Run>,
+        bool,
+        Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ),
     finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
 ) -> Result<(T, bool), ExecError> {
     let clauses = query
@@ -1257,8 +1337,45 @@ fn execute_clauses_with<T>(
             cache: None,
             param_vals: None,
             partition: None,
+            hybrid,
         },
     )?;
+    let remotes = plan
+        .parts
+        .iter()
+        .any(|p| p.ops.iter().any(|op| matches!(op, plan::Op::Remote(_))));
+    if explain {
+        let ctx = Context {
+            txn,
+            catalog,
+            params,
+            budget: &budget,
+            visibility,
+            checkpoint_dir,
+            vars: &plan.vars,
+            cache: None,
+            param_vals: None,
+            partition: None,
+            hybrid,
+        };
+        return Ok((
+            T::from_output(hybrid::explain(
+                &ctx,
+                &plan,
+                txn.snapshot_commit_sequence(),
+            )?),
+            false,
+        ));
+    }
+    // A plan without remote operators runs exactly as on a graph without attachments.
+    let hybrid = hybrid.filter(|_| remotes);
+    if let Some(run) = hybrid {
+        run.check()?;
+        // Fragments watch the session's flag; a stored-only plan keeps today's path.
+        if let Some(flag) = cancellation {
+            budget.set_cancellation(flag);
+        }
+    }
     let param_vals = params
         .iter()
         .map(|(k, v)| (k.clone(), val::Val::from(v)))
@@ -1272,8 +1389,38 @@ fn execute_clauses_with<T>(
         vars: &plan.vars,
         cache: NodeCache::default(),
         param_vals: &param_vals,
+        hybrid,
     };
     finish(txn, &env, &plan)
+}
+
+/// What a RUN answers when it is complete before the stored executor runs (EXPLAIN, a query
+/// run whole on the attached graph).
+pub(crate) trait FromOutput {
+    fn from_output(output: QueryOutput) -> Self;
+}
+impl FromOutput for QueryOutput {
+    fn from_output(output: QueryOutput) -> Self {
+        output
+    }
+}
+impl FromOutput for RunOutput {
+    fn from_output(output: QueryOutput) -> Self {
+        RunOutput::Ready(output)
+    }
+}
+impl FromOutput for LazyRun {
+    fn from_output(output: QueryOutput) -> Self {
+        LazyRun::Output(RunOutput::Ready(output))
+    }
+}
+
+/// `EXPLAIN` (any case) and the rest of the statement.
+fn explain_prefix(q: &str) -> Option<&str> {
+    let q = q.trim_start();
+    let head = q.get(..7)?;
+    let rest = &q[7..];
+    (head.eq_ignore_ascii_case("explain") && rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
 #[cfg(test)]

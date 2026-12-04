@@ -25,6 +25,9 @@ pub struct Databases {
     standalone: bool,
     #[cfg(feature = "virtual-duckdb")]
     virtuals: BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>,
+    /// Stored graphs with an attached virtual graph (`data_dir/.hybrid/<graph>.json`).
+    #[cfg(feature = "virtual-duckdb")]
+    hybrids: BTreeMap<String, Arc<brainwire_virtual::hybrid::Attached>>,
 }
 
 /// Runs online index builds and drops of one database in bounded batches.
@@ -264,6 +267,8 @@ impl Databases {
             standalone: discover,
             #[cfg(feature = "virtual-duckdb")]
             virtuals: BTreeMap::new(),
+            #[cfg(feature = "virtual-duckdb")]
+            hybrids: BTreeMap::new(),
         };
         if !discover {
             return Ok(registry);
@@ -313,11 +318,14 @@ impl Databases {
         );
         let loaded = brainwire_virtual::catalog::load_catalog(&self.data_dir)
             .map_err(|error| format!("cannot load virtual graph definitions: {error}"))?;
-        for (name, error) in loaded.invalid {
+        for (name, error) in &loaded.invalid {
             eprintln!(
                 "virtual graph {name}: skipped, {error}; run `brainwire vgraph show {name}` for details"
             );
         }
+        let mappings: BTreeMap<String, brainwire_virtual::mapping::VirtualMapping> =
+            loaded.ok.iter().cloned().collect();
+        let invalid: BTreeMap<String, String> = loaded.invalid.iter().cloned().collect();
         for (name, mapping) in loaded.ok {
             if self.get(&name).is_some() {
                 return Err(format!(
@@ -340,7 +348,111 @@ impl Databases {
                 ),
             }
         }
+        self.load_hybrids(&mappings, &invalid);
         Ok(())
+    }
+
+    /// Wires each stored graph's attachment. An attached graph that failed to load (or a
+    /// link table that cannot be described) leaves the stored graph serving stored-only
+    /// queries; queries reading the attached labels fail with `DatabaseUnavailable`.
+    #[cfg(feature = "virtual-duckdb")]
+    fn load_hybrids(
+        &mut self,
+        mappings: &BTreeMap<String, brainwire_virtual::mapping::VirtualMapping>,
+        invalid: &BTreeMap<String, String>,
+    ) {
+        use brainwire_virtual::hybrid::{self, Attached};
+        let names: Vec<String> = self
+            .databases
+            .lock()
+            .expect("registry")
+            .keys()
+            .cloned()
+            .collect();
+        for name in names {
+            // Clients get no paths or parser details; the log has them.
+            let fail = |this: &mut Self, attached: &str, why: String| {
+                eprintln!("hybrid graph {name}: {why}; stored-only queries run");
+                this.hybrids
+                    .insert(name.clone(), Arc::new(Attached::unavailable(attached, why)));
+            };
+            let def = match hybrid::load(&self.data_dir, &name) {
+                Ok(Some(def)) => def,
+                Ok(None) => continue,
+                Err(error) => {
+                    // Kept, failed: queries naming a label or type the stored catalog lacks
+                    // fail with DatabaseUnavailable instead of matching nothing.
+                    eprintln!("hybrid graph {name}: {error}");
+                    let why = "the hybrid definition does not load (see the server log)";
+                    fail(self, "(unreadable)", why.into());
+                    continue;
+                }
+            };
+            let Some(attached_name) = def.attach.first().cloned() else {
+                fail(
+                    self,
+                    "(none)",
+                    "the hybrid definition attaches no virtual graph".into(),
+                );
+                continue;
+            };
+            let Some(mapping) = mappings.get(&attached_name) else {
+                let why = match invalid.get(&attached_name) {
+                    Some(error) => {
+                        eprintln!("hybrid graph {name}: virtual graph {attached_name}: {error}");
+                        format!("virtual graph {attached_name} has an invalid definition (see the server log)")
+                    }
+                    None => format!("virtual graph {attached_name} is not defined"),
+                };
+                fail(self, &attached_name, why);
+                continue;
+            };
+            // The definition against today's stored catalog: a label or type added after attach
+            // (ontology apply, materialize --into) must not let either side win silently.
+            let catalog = self.get(&name).and_then(|db| db.catalog().ok().flatten());
+            let labels: std::collections::BTreeSet<String> = catalog
+                .iter()
+                .flat_map(|c| c.node_types.iter().map(|t| t.label.clone()))
+                .collect();
+            let types: std::collections::BTreeSet<String> = catalog
+                .iter()
+                .flat_map(|c| c.edge_types.iter().map(|t| t.name.clone()))
+                .collect();
+            let clashes = def.clashes(mapping, &labels, &types);
+            let graph = if !clashes.is_empty() {
+                Err(format!(
+                    "{} named both in the stored graph and in {attached_name}; remove the name from one side",
+                    clashes.iter().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            } else if let Err(error) = def.validate(mapping, &labels, &types) {
+                Err(format!("the hybrid definition is invalid: {error}"))
+            } else {
+                self.virtuals
+                    .get(&attached_name)
+                    .map(|g| (**g).clone())
+                    .ok_or_else(|| format!("virtual graph {attached_name} failed to load"))
+            };
+            let attached = Attached::new(&def, mapping, graph)
+                .or_else(|error| {
+                    eprintln!("hybrid graph {name}: {error}");
+                    let why = "a link table cannot be described (see the server log)";
+                    Attached::new(&def, mapping, Err(why.into()))
+                })
+                .unwrap_or_else(|error| Attached::unavailable(&attached_name, error.to_string()))
+                .with_clashes(clashes);
+            match attached.status() {
+                Ok(()) => eprintln!("hybrid graph {name}: attached {attached_name}"),
+                Err(e) => eprintln!(
+                    "hybrid graph {name}: {attached_name} unavailable ({e}); stored-only queries run"
+                ),
+            }
+            self.hybrids.insert(name, Arc::new(attached));
+        }
+    }
+
+    #[cfg(feature = "virtual-duckdb")]
+    pub fn hybrid(&self, name: &str) -> Option<Arc<brainwire_virtual::hybrid::Attached>> {
+        self.hybrids.get(name).cloned()
     }
 
     #[cfg(feature = "virtual-duckdb")]

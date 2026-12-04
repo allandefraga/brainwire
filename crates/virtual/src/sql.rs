@@ -98,6 +98,8 @@ pub(crate) enum SqlExpr {
     Neg(Box<SqlExpr>),
     IsNull(Box<SqlExpr>, bool),
     In(Box<SqlExpr>, Vec<SqlExpr>),
+    /// `x IN (SELECT key FROM <table>)`: a hybrid graph's key table (a semi-join).
+    InKeys(Box<SqlExpr>, String),
     Func {
         name: String,
         distinct: bool,
@@ -312,6 +314,11 @@ impl Renderer {
                 )
             }
             SqlExpr::In(x, list) => format!("({} IN ({}))", self.expr(x), self.list(list)),
+            SqlExpr::InKeys(x, table) => format!(
+                "({} IN (SELECT \"key\" FROM {}))",
+                self.expr(x),
+                quote_path(table)
+            ),
             SqlExpr::Func {
                 name,
                 distinct,

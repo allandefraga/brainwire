@@ -1,6 +1,7 @@
 # Hybrid graphs: stored and virtual labels in one graph
 
-Status: **proposed**, 2026-12-04. Design only; nothing here is implemented.
+Status: **M1 implemented** (2026-12-04; see [hybrid graphs](../hybrid-graphs.md) for what
+shipped and its limits). M2 to M4 are proposed.
 Builds on [virtual graphs](2026-12-02-virtual-graphs.md) (its section 7,
 "Combining with stored graphs") and
 [materialized virtual graphs](2026-12-03-materialized-virtual-graphs.md).

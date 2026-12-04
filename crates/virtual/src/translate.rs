@@ -61,6 +61,25 @@ pub struct TranslateOptions {
     /// The attached cache database this transaction reads (`bwcache_<generation>`), built from
     /// exactly its snapshot; `None` reads the source. Cache references carry no `AT (VERSION)`.
     pub cache: Option<String>,
+    /// Hybrid graphs: tables read from the source even when a cache is in use (link tables,
+    /// which the cache does not copy).
+    pub uncached: BTreeSet<String>,
+    /// Hybrid graphs: the keys a stored endpoint ([`STORED_TABLE`]) is restricted to.
+    pub stored_keys: Option<StoredKeys>,
+}
+
+/// The table of a stored label's pseudo vertex in a hybrid fragment: it has no table; its key
+/// is the link's columns, and it is neither joined nor filtered by ACL (the stored side checks
+/// it).
+pub const STORED_TABLE: &str = "bw:stored";
+
+/// How a bind join's keys reach SQL.
+#[derive(Debug, Clone)]
+pub enum StoredKeys {
+    /// Few keys, each a bind.
+    Binds(Vec<Value>),
+    /// More keys, in a temporary table with one `key` column.
+    Table(String),
 }
 
 /// The cache table holding a vertex table's mapped columns sorted by key. The mapped name may
@@ -1226,12 +1245,12 @@ impl<'a> Cx<'a> {
     /// The source table, or its `cached` copy when the transaction reads a cache.
     fn table_ref(&self, table: &str, cached: &str, alias: &str) -> TableRef {
         match &self.opts.cache {
-            Some(db) => TableRef {
+            Some(db) if !self.opts.uncached.contains(table) => TableRef {
                 name: format!("{db}.main.{cached}"),
                 alias: alias.into(),
                 at_version: None,
             },
-            None => TableRef {
+            _ => TableRef {
                 name: table.into(),
                 alias: alias.into(),
                 at_version: self.opts.snapshot,
@@ -1256,7 +1275,7 @@ impl<'a> Cx<'a> {
         filter: Option<SqlExpr>,
     ) -> TableRef {
         // With a cache the map is keyed by the cache table (each copy holds its own columns).
-        let key = if self.opts.cache.is_some() {
+        let key = if self.opts.cache.is_some() && !self.opts.uncached.contains(table) {
             &cached
         } else {
             table
@@ -1870,6 +1889,38 @@ impl<'a> Cx<'a> {
                     "variable {} is not a node",
                     np.var.as_deref().unwrap_or("")
                 ))
+            }
+            None if v.table == STORED_TABLE => {
+                let Some((ea, cols)) = link else {
+                    return unsup("a stored node outside a link");
+                };
+                let carried: Carried =
+                    std::rc::Rc::new(v.key.iter().cloned().zip(cols.iter().cloned()).collect());
+                for c in cols {
+                    self.wh.push(SqlExpr::IsNull(bx(col(ea, c)), true));
+                }
+                match &self.opts.stored_keys {
+                    Some(StoredKeys::Binds(keys)) => {
+                        let list = keys.iter().map(|k| self.bind(k.clone())).collect();
+                        self.wh.push(SqlExpr::In(bx(col(ea, &cols[0])), list));
+                    }
+                    Some(StoredKeys::Table(t)) => {
+                        self.wh
+                            .push(SqlExpr::InKeys(bx(col(ea, &cols[0])), t.clone()));
+                    }
+                    None => {}
+                }
+                if let Some(n) = &np.var {
+                    self.vars.push((
+                        n.clone(),
+                        Var::Node {
+                            v,
+                            alias: ea.to_string(),
+                            carried: Some(carried.clone()),
+                        },
+                    ));
+                }
+                (ea.to_string(), Some(carried))
             }
             None => {
                 let alias = self.alias("n");

@@ -331,6 +331,12 @@ impl<'a> Budget<'a> {
         budget.reservation = Some(std::borrow::Cow::Owned(reservation));
         budget
     }
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline.get()
+    }
+    pub(super) fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        self.cancellation.borrow().clone()
+    }
     pub(super) fn set_cancellation(&self, cancellation: Arc<AtomicBool>) {
         *self.cancellation.borrow_mut() = Some(cancellation);
     }
@@ -901,6 +907,7 @@ mod tests {
                 cache: None,
                 param_vals: None,
                 partition: None,
+                hybrid: None,
             };
             ACCOUNTING_ALLOCATED.with(|counter| counter.set(Some(0)));
             let result = run::output_rows(&ctx, &budget, vec![], rows);
@@ -962,6 +969,7 @@ mod tests {
                 cache: None,
                 param_vals: None,
                 partition: None,
+                hybrid: None,
             };
             ACCOUNTING_ALLOCATED.with(|counter| counter.set(Some(0)));
             let result = graph::out(&ctx, value);
@@ -1010,6 +1018,7 @@ mod tests {
             cache: None,
             param_vals: None,
             partition: None,
+            hybrid: None,
         };
         for _ in 0..1000 {
             let output =
@@ -1140,6 +1149,7 @@ mod tests {
                 cache: None,
                 param_vals: Some(&param_vals),
                 partition: None,
+                hybrid: None,
             };
             let expr = Expr::Call {
                 name: name.into(),
@@ -1235,6 +1245,7 @@ mod tests {
             cache: None,
             param_vals: None,
             partition: None,
+            hybrid: None,
         };
         let plan = plan::plan(&parse("WITH {} AS doc RETURN doc{.title}").unwrap(), &ctx).unwrap();
         let ctx = Context {
@@ -1451,6 +1462,7 @@ mod tests {
             cache: None,
             param_vals: None,
             partition: None,
+            hybrid: None,
         };
         let plan = plan::plan(&parse("WITH {} AS doc RETURN doc{.a,.b}").unwrap(), &ctx).unwrap();
         let ctx = Context {
