@@ -1038,6 +1038,35 @@ impl SourceTxn {
         Ok(())
     }
 
+    /// Loads a hybrid bind join's keys into this transaction's temporary key table (created on
+    /// first use, emptied per batch) through the appender, and returns its name. Binding a long
+    /// list is the slow path (docs/design/2026-12-04-hybrid-graphs.md, spike).
+    pub fn load_keys(&mut self, integer: bool, keys: &[Value]) -> Result<String, VirtualError> {
+        let (table, ty) = if integer {
+            ("bw_keys_i", "BIGINT")
+        } else {
+            ("bw_keys_s", "VARCHAR")
+        };
+        self.conn
+            .execute_batch(&format!(
+                "CREATE TEMP TABLE IF NOT EXISTS {table}(key {ty}); DELETE FROM {table};"
+            ))
+            .map_err(classify)?;
+        let mut app = self
+            .conn
+            .appender_to_catalog_and_db(table, "temp", "main")
+            .map_err(classify)?;
+        for k in keys {
+            match k {
+                Value::Int(i) => app.append_row([i]).map_err(classify)?,
+                Value::Str(s) => app.append_row([s]).map_err(classify)?,
+                _ => {}
+            }
+        }
+        app.flush().map_err(classify)?;
+        Ok(format!("temp.main.{table}"))
+    }
+
     pub fn columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         let name = table
             .split('.')

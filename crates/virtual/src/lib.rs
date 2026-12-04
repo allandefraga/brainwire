@@ -14,6 +14,7 @@ mod expand;
 pub mod export;
 #[cfg(feature = "duckdb")]
 pub mod graph;
+pub mod hybrid;
 pub mod mapping;
 pub(crate) mod sql;
 pub mod translate;

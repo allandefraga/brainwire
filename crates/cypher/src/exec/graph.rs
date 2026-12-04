@@ -122,6 +122,10 @@ fn bound_value<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) ->
 }
 
 pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
+    // A virtual node was filtered in SQL and rechecked when it was bound.
+    if super::hybrid::is_virtual(id) {
+        return Ok(true);
+    }
     let _scope = ctx.budget.scope();
     match ctx.visibility {
         None => Ok(true),
@@ -199,19 +203,28 @@ pub(super) fn node_type<'a>(
         .ok_or_else(|| ExecError::Semantic("node type absent from catalog".into()))
 }
 
-pub(super) fn label_of<'a>(ctx: &'a Context<'_, '_>, id: NodeId) -> Result<&'a str, ExecError> {
-    Ok(&node_type(ctx, id)?.label)
+pub(super) fn label_of<'a>(
+    ctx: &'a Context<'_, '_>,
+    id: NodeId,
+) -> Result<std::borrow::Cow<'a, str>, ExecError> {
+    if super::hybrid::is_virtual(id) {
+        return super::hybrid::label(ctx, id).map(std::borrow::Cow::Owned);
+    }
+    Ok(std::borrow::Cow::Borrowed(&node_type(ctx, id)?.label))
 }
 
 pub(super) fn type_of<'a>(
     ctx: &'a Context<'_, '_>,
     rel: &Relationship,
-) -> Result<&'a str, ExecError> {
+) -> Result<std::borrow::Cow<'a, str>, ExecError> {
+    if super::hybrid::is_virtual_rel(rel) {
+        return super::hybrid::rel_type(ctx, rel).map(std::borrow::Cow::Owned);
+    }
     ctx.catalog
         .edge_types
         .iter()
         .find(|ty| ty.id == rel.edge_type)
-        .map(|ty| ty.name.as_str())
+        .map(|ty| std::borrow::Cow::Borrowed(ty.name.as_str()))
         .ok_or_else(|| ExecError::Semantic("relationship type absent from catalog".into()))
 }
 
@@ -265,6 +278,9 @@ fn node_record(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeRecord, ExecErro
 }
 
 pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, ExecError> {
+    if super::hybrid::is_virtual(id) {
+        return super::hybrid::node_out(ctx, id);
+    }
     let mut record = node_record(ctx, id)?;
     let ty = node_type(ctx, id)?;
     let columns = ty
@@ -310,6 +326,9 @@ pub(super) fn node_property(
     if acl_property(name) {
         return Ok(Value::Null);
     }
+    if super::hybrid::is_virtual(id) {
+        return super::hybrid::node_property(ctx, id, name);
+    }
     if ctx.visibility.is_some() && !visible(ctx, id)? {
         return Err(ExecError::Forbidden("node is not readable"));
     }
@@ -329,6 +348,9 @@ pub(super) fn node_property_after_visibility(
 }
 
 fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
+    if super::hybrid::is_virtual(id) {
+        return super::hybrid::node_property(ctx, id, name);
+    }
     let column = node_type(ctx, id)?.column(name);
     if let Some(value) = bound_value(ctx, id, |bytes| {
         let _scope = ctx.budget.scope();
@@ -378,6 +400,11 @@ pub(super) fn edge_property(
     if acl_property(name) {
         return Ok(Value::Null);
     }
+    if super::hybrid::is_virtual_rel(edge) {
+        return Ok(super::hybrid::rel_props(ctx, edge)?
+            .remove(name)
+            .unwrap_or(Value::Null));
+    }
     let value = {
         let _scope = ctx.budget.scope();
         let key = (edge.source, edge.edge_type, edge.target, edge.id);
@@ -405,6 +432,9 @@ pub(super) fn edge_props(
     ctx: &Context<'_, '_>,
     edge: &Relationship,
 ) -> Result<BTreeMap<String, Value>, ExecError> {
+    if super::hybrid::is_virtual_rel(edge) {
+        return super::hybrid::rel_props(ctx, edge);
+    }
     let key = (edge.source, edge.edge_type, edge.target, edge.id);
     let Some(mut row) =
         edge_row_with_control::<ExecError>(ctx.txn, key, |bytes| ctx.budget.charge(bytes))?
@@ -446,6 +476,9 @@ pub(super) fn rel_out(
     ctx: &Context<'_, '_>,
     rel: &Relationship,
 ) -> Result<RelationshipOut, ExecError> {
+    if super::hybrid::is_virtual_rel(rel) {
+        return super::hybrid::rel_out(ctx, rel);
+    }
     // Type and element identity are cloned; property payloads are moved below.
     ctx.budget
         .charge(type_of(ctx, rel)?.len().saturating_add(128))?;

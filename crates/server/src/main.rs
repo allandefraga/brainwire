@@ -158,6 +158,11 @@ enum Commands {
         #[command(subcommand)]
         command: VgraphCommands,
     },
+    /// Attach a virtual graph to a stored graph (a hybrid graph); stop the server first.
+    Hgraph {
+        #[command(subcommand)]
+        command: HgraphCommands,
+    },
     /// Inspect or create the config file.
     Config {
         #[command(subcommand)]
@@ -280,6 +285,32 @@ enum VgraphCommands {
         /// Memory budget of the bulk loader's buffers and key maps (for example 512MiB).
         #[arg(long, default_value = "1GiB")]
         bulk_memory: crate::size::ByteSize,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HgraphCommands {
+    /// Validate a hybrid definition and store it for the stored graph `name`.
+    Attach {
+        name: String,
+        #[arg(long)]
+        definition: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Print the stored definition and whether the attached source opens.
+    Status {
+        name: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Remove the attachment; both graphs are untouched.
+    Detach {
+        name: String,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -547,6 +578,19 @@ fn main() {
                 }
             }
         }
+        Commands::Hgraph { command } => match command {
+            HgraphCommands::Attach {
+                name,
+                definition,
+                config,
+            } => admin::hgraph_attach(&name, &definition, config.as_deref()),
+            HgraphCommands::Status { name, json, config } => {
+                admin::hgraph_status(&name, json, config.as_deref())
+            }
+            HgraphCommands::Detach { name, config } => {
+                admin::hgraph_detach(&name, config.as_deref())
+            }
+        },
         Commands::Vgraph { command } => match command {
             VgraphCommands::Create {
                 name,

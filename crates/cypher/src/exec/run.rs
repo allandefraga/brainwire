@@ -53,6 +53,7 @@ pub(super) struct Env<'a> {
     pub vars: &'a Vars,
     pub cache: NodeCache,
     pub param_vals: &'a BTreeMap<String, Val>,
+    pub hybrid: Option<&'a super::hybrid::Run>,
 }
 
 impl<'a> Env<'a> {
@@ -68,6 +69,7 @@ impl<'a> Env<'a> {
             cache: Some(&self.cache),
             param_vals: Some(self.param_vals),
             partition: None,
+            hybrid: self.hybrid,
         }
     }
 }
@@ -158,8 +160,12 @@ pub(super) fn lazy_part(plan: &Plan) -> Option<&Part> {
     let [part] = plan.parts.as_slice() else {
         return None;
     };
-    (!part.columns.is_empty() && !part.ops.iter().any(|op| op.blocking() || op.is_write()))
-        .then_some(part)
+    (!part.columns.is_empty()
+        && !part
+            .ops
+            .iter()
+            .any(|op| op.blocking() || op.is_write() || matches!(op, Op::Remote(_))))
+    .then_some(part)
 }
 
 /// Runs a [`lazy_part`] and hands each output row, materialized under the read
@@ -310,14 +316,16 @@ fn run_part(
                         .collect());
                 }
                 let mut rows = vec![];
+                let mut sink = |row| {
+                    let row = project_output(row, &outputs);
+                    env.budget.retain_row(&row)?;
+                    rows.push(row);
+                    Ok(())
+                };
                 for row in input {
-                    finish(stream(&ctx, segment, row, &mut |row| {
-                        let row = project_output(row, &outputs);
-                        env.budget.retain_row(&row)?;
-                        rows.push(row);
-                        Ok(())
-                    }))?;
+                    finish(stream(&ctx, segment, row, &mut sink))?;
                 }
+                finish(super::hybrid::flush(&ctx, segment, &mut sink))?;
                 return Ok(rows);
             }
             Some(Op::Project(projection)) => {
@@ -345,19 +353,27 @@ fn run_part(
                         Err(Flow::Error(error)) => return Err(error),
                     }
                 }
+                if !stopped {
+                    match super::hybrid::flush(&ctx, segment, &mut |row| acc.push(&ctx, row)) {
+                        Ok(()) | Err(Flow::Stop) => {}
+                        Err(Flow::Error(error)) => return Err(error),
+                    }
+                }
                 input = acc.finish(&ctx)?;
             }
             Some(op) => {
                 let mut rows = vec![];
                 {
                     let ctx = env.ctx(txn);
+                    let mut sink = |row: Row| {
+                        env.budget.retain_row(&row)?;
+                        rows.push(row);
+                        Ok(())
+                    };
                     for row in input {
-                        finish(stream(&ctx, segment, row, &mut |row| {
-                            env.budget.retain_row(&row)?;
-                            rows.push(row);
-                            Ok(())
-                        }))?;
+                        finish(stream(&ctx, segment, row, &mut sink))?;
                     }
+                    finish(super::hybrid::flush(&ctx, segment, &mut sink))?;
                 }
                 input = write::apply(txn, env, op, rows, wrote)?;
             }
@@ -385,6 +401,9 @@ pub(super) fn stream(
     ctx.budget.tick()?;
     match op {
         Op::Match(plan) => run_match(ctx, plan, row, &mut |row| stream(ctx, rest, row, emit)),
+        Op::Remote(remote) => super::hybrid::remote(ctx, remote, rest, row, &mut |row| {
+            stream(ctx, rest, row, emit)
+        }),
         Op::Unwind { expr, slot } => {
             let _scope = ctx.budget.scope();
             match eval(expr, &row, ctx)? {
@@ -1350,7 +1369,7 @@ fn node_ok_with_value(
 ) -> Result<bool, ExecError> {
     if !node.labels.is_empty() {
         let label = graph::label_of(ctx, id)?;
-        if node.labels.iter().any(|l| l != label) {
+        if node.labels.iter().any(|l| *l != *label) {
             return Ok(false);
         }
     }
@@ -2198,6 +2217,7 @@ mod merge_budget_tests {
             cache: None,
             param_vals: Some(&param_vals),
             partition: None,
+            hybrid: None,
         };
         check(&context);
     }
@@ -2238,6 +2258,7 @@ mod merge_budget_tests {
             cache: None,
             param_vals: None,
             partition: None,
+            hybrid: None,
         };
         let plan = plan::plan(&parse("MATCH (n)-[:LINK]->() RETURN n").unwrap(), &context).unwrap();
         let Op::Match(matched) = &plan.parts[0].ops[0] else {
@@ -2249,6 +2270,7 @@ mod merge_budget_tests {
         let context = Context {
             vars: &plan.vars,
             partition: Some((owner_slot, b, NodeId(b.0 + 1))),
+            hybrid: None,
             ..context
         };
         let mut owners = Vec::new();
@@ -2421,6 +2443,7 @@ mod merge_budget_tests {
             cache: None,
             param_vals: Some(&param_vals),
             partition: None,
+            hybrid: None,
         };
         let plan = plan::plan(&parse(query).unwrap(), &context).unwrap();
         let env = Env {
@@ -2534,6 +2557,7 @@ mod merge_budget_tests {
                 cache: enabled.then_some(&cache),
                 param_vals: Some(&param_vals),
                 partition: None,
+                hybrid: None,
             };
             let plan = plan::plan(&query, &context).unwrap();
             let env = Env {
@@ -2663,6 +2687,7 @@ mod merge_budget_tests {
                 cache: Some(&cache),
                 param_vals: None,
                 partition: None,
+                hybrid: None,
             };
             let step = NodeStep {
                 slot: 0,
@@ -2736,6 +2761,7 @@ mod merge_budget_tests {
             cache: Some(&cache),
             param_vals: None,
             partition: None,
+            hybrid: None,
         };
         let step = NodeStep {
             slot: 0,

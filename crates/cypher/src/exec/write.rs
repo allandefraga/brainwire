@@ -176,6 +176,7 @@ fn env_ctx<'t, 'db>(env: &'t Env<'_>, txn: &'t Txn<'db>) -> Context<'t, 'db> {
         cache: None,
         param_vals: Some(env.param_vals),
         partition: None,
+        hybrid: None,
     }
 }
 
@@ -434,7 +435,7 @@ fn set_items(
                         return Err(semantic("labels belong to nodes"));
                     };
                     let label = graph::label_of(&ctx, id)?;
-                    if labels.iter().any(|l| l != label) {
+                    if labels.iter().any(|l| *l != *label) {
                         return Err(ExecError::Unsupported(
                             "a node's label is fixed when it is created".into(),
                         ));

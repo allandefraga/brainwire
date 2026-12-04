@@ -5,13 +5,15 @@ use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{entity_id, SourceSpec, VirtualMapping};
 use crate::translate::{
-    translate, ColumnTypes, OutputColumn, TranslateError, TranslateOptions, Translation,
+    translate, ColumnTypes, OutputColumn, StoredKeys, TranslateError, TranslateOptions, Translation,
 };
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::ids::{NodeId, TypeId};
 use brainwire_core::schema::ScalarType;
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::Clause;
+use brainwire_cypher::ast::Query;
+use brainwire_cypher::exec::hybrid::FragmentControl;
 use brainwire_cypher::exec::QueryOutputLease;
 use brainwire_cypher::{
     ExecError, ExternalQueryBudget, NodeOut, Out, QueryAccess, QueryOutput, RelationshipOut,
@@ -136,6 +138,15 @@ impl VirtualGraph {
         &self.inner.name
     }
 
+    pub fn mapping(&self) -> &VirtualMapping {
+        &self.inner.mapping
+    }
+
+    /// The columns of a source table, at the current snapshot.
+    pub fn describe(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
+        self.inner.source.begin(None)?.columns(table)
+    }
+
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<VirtualTxn, VirtualError> {
         let txn = self.inner.source.begin(visibility)?;
         let cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));
@@ -163,7 +174,182 @@ pub struct VirtualTxn {
     access: QueryAccess,
 }
 
+/// Tables a hybrid fragment reads besides the mapped ones (link tables): their column types,
+/// temporal columns, and that the cache does not copy them.
+#[derive(Debug, Clone, Default)]
+pub struct FragmentExtra {
+    column_types: ColumnTypes,
+    temporal: BTreeMap<String, BTreeSet<String>>,
+    uncached: BTreeSet<String>,
+}
+
+impl FragmentExtra {
+    pub fn add_table(&mut self, table: &str, cols: &[(String, ColumnType)]) {
+        self.column_types.insert(
+            table.to_string(),
+            cols.iter()
+                .filter_map(|(c, t)| t.scalar_kind().map(|k| (c.clone(), k)))
+                .collect(),
+        );
+        self.temporal.insert(
+            table.to_string(),
+            cols.iter()
+                .filter(|(_, t)| *t == ColumnType::Temporal)
+                .map(|(c, _)| c.clone())
+                .collect(),
+        );
+        self.uncached.insert(table.to_string());
+    }
+}
+
+fn virtual_of(e: ExecError) -> VirtualError {
+    exec(e)
+}
+
 impl VirtualTxn {
+    fn mapped_options(&self, extra: &FragmentExtra, keys: Option<StoredKeys>) -> TranslateOptions {
+        let g = &self.graph;
+        let mut column_types = g.column_types.clone();
+        column_types.extend(extra.column_types.clone());
+        let mut temporal = if self.cache.is_some() {
+            g.temporal_cached.clone()
+        } else {
+            g.temporal.clone()
+        };
+        temporal.extend(extra.temporal.clone());
+        TranslateOptions {
+            visibility_filter: self.visibility.is_some(),
+            snapshot: self.txn.snapshot(),
+            column_types,
+            temporal,
+            cache: self.cache.as_ref().map(|c| c.alias.clone()),
+            uncached: extra.uncached.clone(),
+            stored_keys: keys,
+        }
+    }
+
+    fn source_kind(&self) -> &'static str {
+        match self.graph.mapping.source {
+            SourceSpec::DuckDb { .. } => "duckdb",
+            SourceSpec::DuckLake { .. } => "ducklake",
+            SourceSpec::Files { .. } => "files",
+        }
+    }
+
+    /// A hybrid fragment's SQL, its source kind and pinned snapshot, without running it. Keys
+    /// show as the key table, never as values.
+    pub fn explain_mapped(
+        &self,
+        mapping: &VirtualMapping,
+        extra: &FragmentExtra,
+        query: &Query,
+        params: &BTreeMap<String, Value>,
+        keyed: bool,
+    ) -> Result<(String, Option<u64>, String), VirtualError> {
+        let keys = keyed.then(|| StoredKeys::Table("temp.main.bw_keys".into()));
+        let t = translate(query, mapping, params, &self.mapped_options(extra, keys))
+            .map_err(translate_error)?;
+        Ok((self.source_kind().into(), self.txn.snapshot(), t.sql))
+    }
+
+    /// Runs `query` translated over `mapping` (the graph's own, or a hybrid fragment mapping)
+    /// and hands each converted row to `row` until it returns `false`. `keys` restricts the
+    /// stored endpoint: up to 64 as binds, more through a temporary key table; `true` converts
+    /// them to integers (a key that is not an integer's text matches nothing). The deadline and
+    /// the cancellation flag interrupt DuckDB; the source restarts on the same snapshot.
+    /// Returns the field names.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_mapped(
+        &mut self,
+        mapping: &VirtualMapping,
+        extra: &FragmentExtra,
+        query: &Query,
+        params: &BTreeMap<String, Value>,
+        keys: Option<(&[String], bool)>,
+        control: &FragmentControl<'_>,
+        row: &mut dyn FnMut(Vec<Out>) -> Result<bool, VirtualError>,
+    ) -> Result<Vec<String>, VirtualError> {
+        let stored_keys = match keys {
+            None => None,
+            Some((keys, integer)) => {
+                let values: Vec<Value> = keys
+                    .iter()
+                    .filter_map(|k| {
+                        if integer {
+                            k.parse::<i64>()
+                                .ok()
+                                .filter(|n| n.to_string() == *k)
+                                .map(Value::Int)
+                        } else {
+                            Some(Value::Str(k.clone()))
+                        }
+                    })
+                    .collect();
+                if values.is_empty() {
+                    let t = translate(query, mapping, params, &self.mapped_options(extra, None))
+                        .map_err(translate_error)?;
+                    return Ok(fields(&t));
+                }
+                if values.len() <= brainwire_cypher::exec::hybrid::FIRST_BATCH {
+                    Some(StoredKeys::Binds(values))
+                } else {
+                    Some(StoredKeys::Table(self.txn.load_keys(integer, &values)?))
+                }
+            }
+        };
+        let t = translate(
+            query,
+            mapping,
+            params,
+            &self.mapped_options(extra, stored_keys),
+        )
+        .map_err(translate_error)?;
+        let interrupt = self.txn.interrupt_handle();
+        let done = AtomicBool::new(false);
+        let fired = AtomicBool::new(false);
+        let visibility = self.visibility.clone();
+        let mut ids = Interner::default();
+        let txn = &mut self.txn;
+        let result = std::thread::scope(|scope| {
+            if control.deadline.is_some() || control.cancel.is_some() {
+                let (done, fired, interrupt) = (&done, &fired, &interrupt);
+                let (deadline, cancel) = (control.deadline, control.cancel.clone());
+                scope.spawn(move || {
+                    while !done.load(Ordering::Acquire) {
+                        let late = deadline.is_some_and(|d| Instant::now() >= d);
+                        let cancelled = cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
+                        if late || cancelled {
+                            fired.store(true, Ordering::Release);
+                            interrupt.interrupt();
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+            }
+            let mut stopped = false;
+            let r = txn.for_each(&t.sql, &t.binds, &mut |values: Vec<Value>| {
+                (control.charge)(row_bytes(&values)).map_err(virtual_of)?;
+                let out = convert_row(mapping, visibility.as_ref(), &t.columns, values, &mut ids)?;
+                if !row(out)? {
+                    stopped = true;
+                    return Err(VirtualError::Cancelled);
+                }
+                Ok(())
+            });
+            done.store(true, Ordering::Release);
+            match r {
+                Err(VirtualError::Cancelled) if stopped => Ok(()),
+                r => r,
+            }
+        });
+        if fired.load(Ordering::Acquire) {
+            self.restart_source();
+            return Err(VirtualError::TimedOut);
+        }
+        result.map_err(|e| self.source_error(e, control.deadline))?;
+        Ok(fields(&t))
+    }
+
     /// The caller's access; writes stay refused whatever it says.
     pub fn with_access(mut self, access: QueryAccess) -> Self {
         self.access = access;
@@ -346,7 +532,7 @@ impl VirtualTxn {
         let mut rows = Vec::with_capacity(raw.len());
         for row in raw {
             rows.push(convert_row(
-                &self.graph,
+                &self.graph.mapping,
                 self.visibility.as_ref(),
                 &t.columns,
                 row,
@@ -458,7 +644,13 @@ impl VirtualTxn {
                 }
                 budget.check().map_err(exec)?;
                 bytes += row_bytes(&row);
-                rows.push(convert_row(graph, visibility, &t.columns, row, &mut ids)?);
+                rows.push(convert_row(
+                    &graph.mapping,
+                    visibility,
+                    &t.columns,
+                    row,
+                    &mut ids,
+                )?);
                 ids.charge(budget)?;
                 if rows.len() == page_rows {
                     send(std::mem::take(&mut rows), std::mem::take(&mut bytes))?;
@@ -542,13 +734,9 @@ impl VirtualTxn {
                 g.temporal.clone()
             },
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
+            ..Default::default()
         };
-        let t = translate(&parsed, &g.mapping, params, &options).map_err(|e| match e {
-            TranslateError::Unsupported { construct } => VirtualError::Unsupported {
-                construct: construct.into(),
-            },
-            TranslateError::Semantic(m) => VirtualError::Semantic(m),
-        })?;
+        let t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;
         if !explain {
             return Ok(Plan::Sql(t));
         }
@@ -655,7 +843,7 @@ impl VirtualTxn {
 }
 
 fn convert_row(
-    graph: &Inner,
+    m: &VirtualMapping,
     visibility: Option<&ReadVisibility>,
     columns: &[OutputColumn],
     row: Vec<Value>,
@@ -664,19 +852,18 @@ fn convert_row(
     let mut at = row.into_iter();
     columns
         .iter()
-        .map(|c| convert(graph, visibility, c, &mut at, ids))
+        .map(|c| convert(m, visibility, c, &mut at, ids))
         .collect()
 }
 
 /// One output column from the next values of `at`.
 fn convert(
-    graph: &Inner,
+    m: &VirtualMapping,
     visibility: Option<&ReadVisibility>,
     c: &OutputColumn,
     at: &mut std::vec::IntoIter<Value>,
     ids: &mut Interner,
 ) -> Result<Out, VirtualError> {
-    let m = &graph.mapping;
     let label_index = |label: &str| {
         m.nodes
             .iter()
@@ -692,7 +879,7 @@ fn convert(
             drop(take(2));
             let mut out = Out::Value(Value::Null);
             for s in slices {
-                let o = convert(graph, visibility, s, at, ids)?;
+                let o = convert(m, visibility, s, at, ids)?;
                 if !matches!(o, Out::Value(Value::Null)) {
                     out = o;
                 }
@@ -786,6 +973,15 @@ fn convert(
             })
         }
     })
+}
+
+fn translate_error(e: TranslateError) -> VirtualError {
+    match e {
+        TranslateError::Unsupported { construct } => VirtualError::Unsupported {
+            construct: construct.into(),
+        },
+        TranslateError::Semantic(m) => VirtualError::Semantic(m),
+    }
 }
 
 fn fields(t: &Translation) -> Vec<String> {

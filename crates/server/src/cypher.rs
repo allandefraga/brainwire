@@ -119,6 +119,7 @@ fn category(e: &ExecError) -> &'static str {
         ExecError::Conflict => "conflict",
         ExecError::PreconditionFailed => "precondition-failed",
         ExecError::Graph(_) => "storage",
+        ExecError::External { .. } => "external",
     }
 }
 fn parse_params(text: &str) -> Result<BTreeMap<String, Value>, String> {

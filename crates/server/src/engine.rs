@@ -17,6 +17,9 @@ use brainwire_cypher::{
 use crate::cluster::Replica;
 use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
+#[cfg(all(test, feature = "virtual-duckdb"))]
+#[path = "hybrid_tests.rs"]
+mod hybrid_tests;
 #[path = "standalone_requests.rs"]
 mod standalone_requests;
 #[cfg(feature = "virtual-duckdb")]
@@ -536,6 +539,17 @@ fn worker(
                 }
                 if replica.is_some() {
                     transaction = transaction.with_replicated_ids();
+                }
+                #[cfg(feature = "virtual-duckdb")]
+                if let Some(attached) = databases.hybrid(name) {
+                    // The attached graph needs its own read grant; without it, queries reading
+                    // it are refused and stored-only queries run.
+                    let allowed = graph_access(&access, &attached.name).is_ok();
+                    let filtered = visibility
+                        .clone()
+                        .filter(|visibility| !visibility.sees_everything());
+                    transaction =
+                        transaction.with_attachments(Box::new(attached.begin(filtered, allowed)));
                 }
                 if let Some(visibility) = visibility {
                     transaction = match transaction.with_read_visibility(visibility) {
@@ -1384,6 +1398,7 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::Conflict => "Neo.TransientError.Transaction.Outdated",
         ExecError::PreconditionFailed => "Neo.ClientError.Transaction.PreconditionFailed",
         ExecError::Graph(_) => "Neo.DatabaseError.General.UnknownError",
+        ExecError::External { code, .. } => code,
     }
 }
 

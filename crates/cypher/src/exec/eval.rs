@@ -255,7 +255,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             Val::Null => Val::Null,
             Val::Node(id) => {
                 let label = graph::label_of(ctx, id)?;
-                Val::Bool(labels.iter().all(|l| l == label))
+                Val::Bool(labels.iter().all(|l| *l == *label))
             }
             other => return Err(type_error("a label predicate", &other)),
         },
@@ -859,6 +859,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             one(&args)?;
             match first() {
                 Val::Null => Val::Null,
+                Val::Node(id) if super::hybrid::is_virtual(id) => {
+                    Val::Str(super::hybrid::element_id(ctx, id)?)
+                }
+                Val::Rel(rel) if super::hybrid::is_virtual_rel(&rel) => {
+                    Val::Str(super::hybrid::rel_element_id(ctx, &rel)?)
+                }
                 Val::Node(id) => Val::Str(id.element_id()),
                 Val::Rel(rel) => Val::Str(rel.element_id()),
                 other => return Err(type_error("elementId", &other)),

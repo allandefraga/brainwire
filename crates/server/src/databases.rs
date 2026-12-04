@@ -25,6 +25,9 @@ pub struct Databases {
     standalone: bool,
     #[cfg(feature = "virtual-duckdb")]
     virtuals: BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>,
+    /// Stored graphs with an attached virtual graph (`data_dir/.hybrid/<graph>.json`).
+    #[cfg(feature = "virtual-duckdb")]
+    hybrids: BTreeMap<String, Arc<brainwire_virtual::hybrid::Attached>>,
 }
 
 /// Runs online index builds and drops of one database in bounded batches.
@@ -264,6 +267,8 @@ impl Databases {
             standalone: discover,
             #[cfg(feature = "virtual-duckdb")]
             virtuals: BTreeMap::new(),
+            #[cfg(feature = "virtual-duckdb")]
+            hybrids: BTreeMap::new(),
         };
         if !discover {
             return Ok(registry);
@@ -318,6 +323,8 @@ impl Databases {
                 "virtual graph {name}: skipped, {error}; run `brainwire vgraph show {name}` for details"
             );
         }
+        let mappings: BTreeMap<String, brainwire_virtual::mapping::VirtualMapping> =
+            loaded.ok.iter().cloned().collect();
         for (name, mapping) in loaded.ok {
             if self.get(&name).is_some() {
                 return Err(format!(
@@ -340,7 +347,69 @@ impl Databases {
                 ),
             }
         }
+        self.load_hybrids(&mappings);
         Ok(())
+    }
+
+    /// Wires each stored graph's attachment. An attached graph that failed to load (or a
+    /// link table that cannot be described) leaves the stored graph serving stored-only
+    /// queries; queries reading the attached labels fail with `DatabaseUnavailable`.
+    #[cfg(feature = "virtual-duckdb")]
+    fn load_hybrids(
+        &mut self,
+        mappings: &BTreeMap<String, brainwire_virtual::mapping::VirtualMapping>,
+    ) {
+        use brainwire_virtual::hybrid::{self, Attached};
+        let names: Vec<String> = self
+            .databases
+            .lock()
+            .expect("registry")
+            .keys()
+            .cloned()
+            .collect();
+        for name in names {
+            let def = match hybrid::load(&self.data_dir, &name) {
+                Ok(Some(def)) => def,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("hybrid graph {name}: attachment skipped, {error}");
+                    continue;
+                }
+            };
+            let Some(attached_name) = def.attach.first() else {
+                continue;
+            };
+            let Some(mapping) = mappings.get(attached_name) else {
+                eprintln!("hybrid graph {name}: virtual graph {attached_name} is not defined");
+                continue;
+            };
+            let graph = self
+                .virtuals
+                .get(attached_name)
+                .map(|g| (**g).clone())
+                .ok_or_else(|| format!("virtual graph {attached_name} failed to load"));
+            let attached = Attached::new(&def, mapping, graph).or_else(|error| {
+                eprintln!("hybrid graph {name}: {error}");
+                Attached::new(&def, mapping, Err(error.to_string()))
+            });
+            match attached {
+                Ok(a) => {
+                    match a.status() {
+                        Ok(()) => eprintln!("hybrid graph {name}: attached {attached_name}"),
+                        Err(e) => eprintln!(
+                            "hybrid graph {name}: {attached_name} unavailable ({e}); stored-only queries run"
+                        ),
+                    }
+                    self.hybrids.insert(name, Arc::new(a));
+                }
+                Err(error) => eprintln!("hybrid graph {name}: attachment skipped, {error}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "virtual-duckdb")]
+    pub fn hybrid(&self, name: &str) -> Option<Arc<brainwire_virtual::hybrid::Attached>> {
+        self.hybrids.get(name).cloned()
     }
 
     #[cfg(feature = "virtual-duckdb")]

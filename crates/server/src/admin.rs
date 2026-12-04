@@ -992,6 +992,106 @@ pub fn vgraph_materialize(
     no_virtual_support()
 }
 
+/// `brainwire hgraph attach`: validates a hybrid definition against the stored graph's
+/// catalog and the attached virtual graph's source, then stores it (server stopped).
+#[cfg(feature = "virtual-duckdb")]
+pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Result<(), String> {
+    use brainwire_virtual::hybrid::{self, Attached, HybridDefinition};
+    let config = load_config(config)?;
+    let text = std::fs::read_to_string(definition)
+        .map_err(|e| format!("{}: {e}", definition.display()))?;
+    let def = HybridDefinition::from_json(&text).map_err(|e| e.to_string())?;
+    let db = crate::databases::Databases::open_existing(&config, name)?;
+    let catalog = db.catalog().map_err(|e| e.to_string())?;
+    drop(db);
+    let labels = catalog
+        .iter()
+        .flat_map(|c| c.node_types.iter().map(|t| t.label.clone()))
+        .collect();
+    let types = catalog
+        .iter()
+        .flat_map(|c| c.edge_types.iter().map(|t| t.name.clone()))
+        .collect();
+    let attached = def
+        .attach
+        .first()
+        .ok_or("attach exactly one virtual graph (M1)")?;
+    let mapping = brainwire_virtual::catalog::load_one(&config.server.data_dir, attached)
+        .map_err(|e| e.to_string())?;
+    def.validate(&mapping, &labels, &types)
+        .map_err(|e| e.to_string())?;
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let graph = brainwire_virtual::graph::VirtualGraph::open(attached, mapping.clone(), &options)
+        .map_err(|e| format!("virtual graph {attached}: {e}"))?;
+    Attached::new(&def, &mapping, Ok(graph)).map_err(|e| e.to_string())?;
+    hybrid::save(&config.server.data_dir, name, &def).map_err(|e| e.to_string())?;
+    println!(
+        "graph {name}: attached {attached} with {} link(s){}",
+        def.links.len(),
+        restart_hint(&config, "load")
+    );
+    Ok(())
+}
+
+/// `brainwire hgraph status`: the stored definition and whether its source opens now.
+#[cfg(feature = "virtual-duckdb")]
+pub fn hgraph_status(name: &str, json: bool, config: Option<&Path>) -> Result<(), String> {
+    let config = load_config(config)?;
+    let def = brainwire_virtual::hybrid::load(&config.server.data_dir, name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("graph {name:?} has no attachment"))?;
+    let attached = def.attach.first().cloned().unwrap_or_default();
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let source = brainwire_virtual::catalog::load_one(&config.server.data_dir, &attached)
+        .map_err(|e| e.to_string())
+        .and_then(|m| {
+            brainwire_virtual::graph::VirtualGraph::open(&attached, m, &options)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+    let report = serde_json::json!({
+        "graph": name,
+        "definition": def,
+        "status": if source.is_ok() { "ok" } else { "failed" },
+        "error": source.err().map(|e| redact_secrets(&e)),
+    });
+    if json {
+        println!("{report}");
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
+}
+
+/// `brainwire hgraph detach`: removes the attachment; both graphs are untouched.
+#[cfg(feature = "virtual-duckdb")]
+pub fn hgraph_detach(name: &str, config: Option<&Path>) -> Result<(), String> {
+    let config = load_config(config)?;
+    if !brainwire_virtual::hybrid::remove(&config.server.data_dir, name)
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!("graph {name:?} has no attachment"));
+    }
+    println!("graph {name}: detached{}", restart_hint(&config, "unload"));
+    Ok(())
+}
+
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn hgraph_attach(_: &str, _: &Path, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn hgraph_status(_: &str, _: bool, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn hgraph_detach(_: &str, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+
 #[cfg(not(feature = "virtual-duckdb"))]
 pub fn vgraph_create(_: &str, _: &Path, _: Option<&Path>, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()

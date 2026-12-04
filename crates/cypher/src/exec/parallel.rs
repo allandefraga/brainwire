@@ -129,6 +129,7 @@ fn split<'p, T: Send>(
                         cache: Some(&cache),
                         param_vals,
                         partition: Some((slot, start, end)),
+                        hybrid: None,
                     };
                     let result = budget
                         .clone_row(row)
@@ -163,6 +164,10 @@ pub(super) fn streaming_scan(
     ctx: &Context<'_, '_>,
     segment: &[Op],
 ) -> Result<Option<StreamingScan>, ExecError> {
+    // Virtual values live in a per-RUN arena the workers cannot share.
+    if ctx.hybrid.is_some() {
+        return Ok(None);
+    }
     let Some(Op::Match(matched)) = segment.first() else {
         return Ok(None);
     };
@@ -263,6 +268,7 @@ pub(super) fn stream_leased(
                     cache: Some(&cache),
                     param_vals,
                     partition: Some((slot, start, end)),
+                    hybrid: None,
                 };
                 let page_limit = (budget.remaining() / 32).clamp(1, 32 << 10);
                 let mut page = Vec::new();
