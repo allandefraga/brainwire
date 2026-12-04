@@ -133,12 +133,24 @@ To reduce contention:
 Ten Python processes is a reasonable starting point. Measure before going
 higher. Concurrent commits share one synced WAL write (group commit): each
 transaction is checked for conflicts and given its sequence in commit order,
-and is acknowledged once the batch holding its writes is durable. Query
-execution, not the WAL, is what limits throughput on a fast local disk.
+and is acknowledged once the batch holding its writes is durable. Writes that
+maintain full-text statistics and identified requests still write alone, after
+the commits queued before them. Query execution, not the WAL, is what limits
+throughput for 1,000-row batches on a fast local disk.
 
 ### Measured: concurrent batched merges
 
-`benchmarks/merge_load.py` replays an ingestion client over Bolt: per 1,000-row
+Two changes landed together and are measured separately where possible.
+
+**Commit path (group commit), store level.** Measured by the change's
+reviewer with a store micro-benchmark (debug build, base and new binaries, 5
+interleaved rounds, medians, 200-byte values): 1 thread 30.9K vs 31.9K
+commits/s (parity); 4 threads writing one key each, 26.3K to 49.2K commits/s
+(1.9x); 8 threads writing 200 keys each, 1.64K to 2.28K commits/s (1.4x).
+
+**End to end over Bolt** (both changes: group commit, and fewer point reads
+for `SET` on a matched node, updates of an existing relationship and ACL
+stamps). `benchmarks/merge_load.py` replays an ingestion client over Bolt: per 1,000-row
 batch, one transaction reads the batch's nodes (22 properties), MERGEs them
 with 16 `SET` items and stamps their ACLs with `db.setNodeAcls`; edge batches
 read the existing pairs, then `MATCH` both endpoints and `MERGE` the
@@ -156,10 +168,17 @@ other work (v0.29.0-beta.1 against this change):
 | `MERGE ... SET n += map`, existing nodes | 202,678 | 234,590 |
 | `MATCH ... MERGE (a)-[e]->(b) SET e += map`, existing | 125,307 | 200,688 |
 
-The sessions spent over 95% of their time waiting on the server and a median
-commit took 2–3 ms against 30–90 ms of execution, so the client and the fsync
-were not the limit there. Most server time on existing rows goes to point
-reads: the read statement fetches the stored node once per returned property.
+Client CPU was about 10% of each session's time (the 95%+ spent waiting on
+the server also includes the Python driver's encoding), and a median commit
+took 2–3 ms against 30–90 ms of execution, so neither the client nor the
+commit path limits these batches; group commit is a small part of the end to
+end gains. Most server time on existing rows goes to point reads: the read
+statement fetches the stored node once per returned property. The edge phase
+puts `k1`/`k2` in the `MERGE` pattern of a type without a merge key; keyed
+relationships were not measured. With 100-row batches and 8 sessions, one
+3-round run showed the plain `merge` and conflict phases 9–13% slower after
+the change and the others faster; that run could not separate this from
+noise.
 
 ```sh
 python benchmarks/merge_load.py setup --uri bolt://127.0.0.1:7687 --database g --user writer
