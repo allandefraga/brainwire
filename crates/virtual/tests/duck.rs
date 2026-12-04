@@ -12,6 +12,7 @@ fn options() -> DuckOptions {
         memory_limit_mib: 512,
         threads: 2,
         extension_dir: None,
+        spill: None,
     }
 }
 
@@ -225,9 +226,18 @@ fn visibility() -> impl Strategy<Value = ReadVisibility> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]
     fn visibility_function_matches_rust_rule(v in visibility(), a in acl(), doc in any::<bool>()) {
+        prop_assert_eq!(check_visible(&v, a.as_ref(), doc), v.is_visible(a.as_ref(), doc));
+    }
+
+    /// Readers without document grants take the compiled SQL rule, not the Rust function.
+    #[test]
+    fn sql_rule_matches_rust_rule(mut v in visibility(), a in acl(), doc in any::<bool>()) {
+        v.allow_all = false;
+        v.deny_all = false;
+        v.knowledge_grants = None;
         prop_assert_eq!(check_visible(&v, a.as_ref(), doc), v.is_visible(a.as_ref(), doc));
     }
 }
@@ -288,6 +298,38 @@ fn interrupt_stops_a_long_query() {
 }
 
 #[test]
+fn spill_lets_a_sort_larger_than_memory_finish_and_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
+    let base = dir.path().join("spill");
+    let opts = |spill| DuckOptions {
+        memory_limit_mib: 64,
+        threads: 2,
+        extension_dir: None,
+        spill,
+    };
+    let sql = "SELECT count(*) FROM (SELECT md5(range::VARCHAR) || md5((range + 1)::VARCHAR) AS s \
+               FROM range(4000000) ORDER BY s OFFSET 1)";
+    let tight = DuckSource::open(&spec, &opts(None)).unwrap();
+    let err = tight
+        .begin(None)
+        .unwrap()
+        .query(sql, &[], &mut no_charge)
+        .unwrap_err();
+    assert!(matches!(err, VirtualError::SourceMemory(_)), "{err:?}");
+    let src = DuckSource::open(&spec, &opts(Some((base.clone(), 2048)))).unwrap();
+    let rows = src
+        .begin(None)
+        .unwrap()
+        .query(sql, &[], &mut no_charge)
+        .unwrap();
+    assert_eq!(rows, vec![vec![Value::Int(3_999_999)]]);
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 1);
+    drop(src);
+    assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+}
+
+#[test]
 fn memory_limit_is_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
@@ -295,6 +337,7 @@ fn memory_limit_is_enforced() {
         memory_limit_mib: 1,
         threads: 1,
         extension_dir: None,
+        spill: None,
     };
     let src = DuckSource::open(&spec, &tiny).unwrap();
     let mut txn = src.begin(None).unwrap();
@@ -321,6 +364,7 @@ fn a_large_sort_fails_instead_of_spilling_to_disk() {
         memory_limit_mib: 16,
         threads: 1,
         extension_dir: None,
+        spill: None,
     };
     let src = DuckSource::open(&spec, &tiny).unwrap();
     let mut txn = src.begin(None).unwrap();
@@ -376,6 +420,7 @@ fn a_result_larger_than_the_budget_streams_and_stops() {
         memory_limit_mib: 16,
         threads: 1,
         extension_dir: None,
+        spill: None,
     };
     let src = DuckSource::open(&spec, &tiny).unwrap();
     let mut txn = src.begin(None).unwrap();

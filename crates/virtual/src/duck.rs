@@ -22,6 +22,10 @@ pub struct DuckOptions {
     pub memory_limit_mib: u64,
     pub threads: u16,
     pub extension_dir: Option<PathBuf>,
+    /// Where a join, sort or aggregate larger than `memory_limit_mib` spills, and at most how
+    /// many MiB. Each source spills in its own fresh subdirectory, removed when it closes.
+    /// `None` (or 0 MiB) turns spilling off: such an operation fails with the memory error.
+    pub spill: Option<(PathBuf, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +241,8 @@ pub struct DuckSource {
     next: AtomicU64,
     lake: bool,
     snapshot: Option<u64>,
+    /// Dropped after `base`'s instance closes (field order), which removes the spill files.
+    _spill: Option<tempfile::TempDir>,
 }
 
 fn src(e: impl std::fmt::Display) -> VirtualError {
@@ -269,6 +275,54 @@ fn classify(e: duckdb::Error) -> VirtualError {
 
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// `ReadVisibility::is_visible` as a plain SQL expression over the `bw_visible` macro arguments
+/// (`a` allow, `b` deny, `c` connector ids), so DuckDB evaluates it vectorized, pushes it into
+/// the scan and, for a remote source, into the remote query. `None` keeps the Rust function:
+/// document grants (rare) and empty strings, which validated ACL lists never hold.
+fn visible_sql(v: &ReadVisibility) -> Option<String> {
+    let lists = [&v.principals, &v.open_connectors];
+    if v.knowledge_grants.is_some()
+        || lists.iter().any(|l| l.iter().any(String::is_empty))
+        || v.allowed_connectors.iter().flatten().any(String::is_empty)
+    {
+        return None;
+    }
+    if v.deny_all || (!v.allow_all && v.principals.is_empty()) {
+        return Some("false".into());
+    }
+    if v.allow_all {
+        return Some("true".into());
+    }
+    let lit = |l: &[String]| {
+        let items: Vec<String> = l.iter().map(|s| quote(s)).collect();
+        format!("[{}]::VARCHAR[]", items.join(","))
+    };
+    let p = lit(&v.principals);
+    // NULL lists and NULL elements count as absent, as `strings` reads them.
+    let row = format!(
+        "(coalesce(list_has_any(a, {p}), false) AND NOT coalesce(list_has_any(b, {p}), false))"
+    );
+    let Some(allowed) = &v.allowed_connectors else {
+        return Some(row);
+    };
+    let ids = "coalesce(list_filter(c, lambda x: x IS NOT NULL), []::VARCHAR[])";
+    let empty = if v.entry_strict { "false" } else { &row };
+    let open = if v.open_connectors.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "WHEN list_has_all({}, {ids}) THEN true ",
+            lit(&v.open_connectors)
+        )
+    };
+    Some(format!(
+        "(CASE WHEN len({ids}) = 0 THEN {empty} \
+         WHEN NOT coalesce(list_has_any(c, {}), false) THEN false \
+         {open}ELSE {row} END)",
+        lit(allowed)
+    ))
 }
 
 /// Every `*.duckdb` file of `dir`, attached read-only under its file stem (a database name the
@@ -318,9 +372,27 @@ impl DuckSource {
             SourceSpec::DuckLake { .. } => (Connection::open_in_memory().map_err(src)?, true, None),
         };
         // An empty temp_directory turns spilling off: an operation that would offload to disk
-        // fails with the memory error instead of writing outside every limit (V1).
+        // fails with the memory error. Otherwise it spills, capped, in a private directory.
+        let spill = match &options.spill {
+            Some((base, mib)) if *mib > 0 => {
+                std::fs::create_dir_all(base).map_err(src)?;
+                let dir = tempfile::Builder::new()
+                    .prefix("spill-")
+                    .tempdir_in(base)
+                    .map_err(src)?;
+                Some((dir, *mib))
+            }
+            _ => None,
+        };
+        let temp = match &spill {
+            Some((dir, mib)) => format!(
+                "SET temp_directory={}; SET max_temp_directory_size='{mib}MiB';",
+                quote(&dir.path().to_string_lossy())
+            ),
+            None => "SET temp_directory='';".into(),
+        };
         let mut setup = format!(
-            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={}; SET temp_directory='';",
+            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={}; {temp}",
             options.memory_limit_mib.max(1),
             options.threads.max(1)
         );
@@ -379,6 +451,7 @@ impl DuckSource {
             next: AtomicU64::new(1),
             lake,
             snapshot,
+            _spill: spill.map(|(dir, _)| dir),
         })
     }
 
@@ -402,11 +475,14 @@ impl DuckSource {
             registry: self.registry.clone(),
             snapshot: self.snapshot,
         };
-        let mut sql = format!(
-            "CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS bw_visible_with({id}::BIGINT, \
-             coalesce(a, ['']::VARCHAR[]), coalesce(b, []::VARCHAR[]), coalesce(c, []::VARCHAR[]), \
-             coalesce(d, ''), coalesce(e, []::VARCHAR[]), coalesce(f, false));"
-        );
+        let body = visibility.and_then(visible_sql).unwrap_or_else(|| {
+            format!(
+                "bw_visible_with({id}::BIGINT, \
+                 coalesce(a, ['']::VARCHAR[]), coalesce(b, []::VARCHAR[]), coalesce(c, []::VARCHAR[]), \
+                 coalesce(d, ''), coalesce(e, []::VARCHAR[]), coalesce(f, false))"
+            )
+        });
+        let mut sql = format!("CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS {body};");
         if self.lake {
             sql += &format!("USE {LAKE};");
         }
