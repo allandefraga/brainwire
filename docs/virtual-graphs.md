@@ -6,14 +6,14 @@ into one DuckDB SQL statement, runs it against the source and returns the rows
 over Bolt. Nothing is copied into a stored graph, so there is no sync to run
 and no second copy to keep current.
 
-This is experimental (0.26 and later betas). It is **read-only**, runs **pushdown
+This is experimental (beta). It is **read-only**, runs **pushdown
 queries only** (no local topology index yet), and exists only in a build with
 the `virtual-duckdb` feature: the default build and the plain published image have no
 virtual graphs ([use the `-virtual` image or build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
 do not. Create or drop a graph, then **restart the server**; definitions load at
 start. Results stream from DuckDB and are materialised per query within the
-query budget. Brainwire never downloads DuckDB extensions at run time. Performance targets in the
-[design](design/2026-12-02-virtual-graphs.md) are not measured.
+query budget. Brainwire never downloads DuckDB extensions at run time. Measured numbers are in section 10; not every target in the
+[design](design/2026-12-02-virtual-graphs.md) is measured.
 
 ```mermaid
 graph LR
@@ -34,7 +34,7 @@ cargo build --release -p brainwire-server --features virtual-duckdb --bins
 ```
 
 Or use the published `-virtual` image, `ghcr.io/<owner>/brainwire:<tag>-virtual`
-(the `<tag>` is a release tag, for example one starting with `v0.27`). It is the release built with this
+(the `<tag>` is a release tag, for example one starting with `v0.29`). It is the release built with this
 feature: virtual graphs and `vgraph materialize` on top of the plain image, with
 DuckDB 1.5.5 bundled. It bundles no DuckDB extensions, so a DuckLake source
 still needs an extension directory mounted and set (below). The plain `<tag>`
