@@ -1417,13 +1417,19 @@ fn anchor(
     let mut candidate = |id: NodeId, value: Option<&[u8]>| -> Result<(), Flow> {
         let _scope = ctx.budget.scope();
         ctx.budget.charge(16)?;
-        if !node_ok_with_value(ctx, node, id, &row, value)? {
-            return Ok(());
+        let mut rest = || {
+            if !node_ok_with_value(ctx, node, id, &row, value)? {
+                return Ok(());
+            }
+            let mut row = row.clone();
+            row[node.slot] = Val::Node(id);
+            ctx.budget.row(&row)?;
+            next(row)
+        };
+        match value {
+            Some(value) => graph::with_scanned_node(ctx, id, value, rest),
+            None => rest(),
         }
-        let mut row = row.clone();
-        row[node.slot] = Val::Node(id);
-        ctx.budget.row(&row)?;
-        next(row)
     };
     let ty = node
         .labels

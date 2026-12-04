@@ -987,6 +987,27 @@ pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
     })
 }
 
+/// `node_visible_with_control` for a node whose stored value the caller
+/// already holds from this transaction's view (a label scan streams it): the
+/// same row validation and ACL read, without a second point read of the row.
+/// Document grants keep the full-row path.
+pub fn node_bytes_visible_with_control<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    catalog: &Catalog,
+    id: NodeId,
+    node_bytes: &[u8],
+    policy: &ReadVisibility,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    if policy.knowledge_grants.is_some() {
+        return node_visible_with_control(txn, catalog, id, policy, control);
+    }
+    policy.validate().map_err(GraphError::from)?;
+    control(0)?;
+    estimate_node_allocation(node_bytes)?;
+    acl_visible(txn, id, policy, &mut control)
+}
+
 /// `node_visible_with_control` for a node the caller knows exists in
 /// `txn`'s view, such as one a full-text posting names (postings change in
 /// the transaction that changes the node): only the ACL is read, so the

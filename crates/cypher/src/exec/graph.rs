@@ -9,14 +9,72 @@ pub(super) fn acl_property(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acl_"))
 }
 
+/// The node a label scan is positioned on: (transaction address, node id,
+/// value pointer, value length). Set only by [`with_scanned_node`] for the
+/// duration of the scan callback, while RocksDB keeps the value pinned.
+type ScannedNode = Option<(usize, NodeId, *const u8, usize)>;
+
+thread_local! {
+    static SCANNED: std::cell::Cell<ScannedNode> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` (the rest of the pipeline for one scanned node) with that node's
+/// stored value visible to property and visibility reads on this thread, so
+/// they decode the bytes the scan already holds instead of reading the row
+/// again. Nothing is copied or retained: the value is the scan's own borrow,
+/// and the previous scanned node is restored when `f` returns or unwinds.
+pub(super) fn with_scanned_node<R>(
+    ctx: &Context<'_, '_>,
+    id: NodeId,
+    value: &[u8],
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(ScannedNode);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCANNED.with(|cell| cell.set(self.0));
+        }
+    }
+    let txn = ctx.txn as *const Txn<'_> as usize;
+    let current = Some((txn, id, value.as_ptr(), value.len()));
+    let _restore = Restore(SCANNED.with(|cell| cell.replace(current)));
+    f()
+}
+
+/// Apply `read` to the scanned value of `id` when this thread's pipeline is
+/// running inside the scan callback of that node in this same transaction.
+fn scanned_node<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let (txn, scanned, ptr, len) = SCANNED.with(std::cell::Cell::get)?;
+    if txn != ctx.txn as *const Txn<'_> as usize || scanned != id {
+        return None;
+    }
+    // SAFETY: `with_scanned_node` set this entry from a `&[u8]` borrowed for
+    // the whole call it wraps and restores the previous entry when that call
+    // ends, so a set entry always points at a live, unmodified value. The
+    // transaction check keeps a different snapshot on this thread from using
+    // it, and the slice does not escape `read`.
+    Some(read(unsafe { std::slice::from_raw_parts(ptr, len) }))
+}
+
 pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
     let _scope = ctx.budget.scope();
     match ctx.visibility {
         None => Ok(true),
         Some(policy) => {
-            node_visible_with_control::<ExecError>(ctx.txn, ctx.catalog, id, policy, |bytes| {
-                ctx.budget.charge(bytes)
-            })
+            let charge = |bytes| ctx.budget.charge(bytes);
+            if let Some(visible) = scanned_node(ctx, id, |value| {
+                node_bytes_visible_with_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    id,
+                    value,
+                    policy,
+                    charge,
+                )
+            }) {
+                return visible;
+            }
+            node_visible_with_control::<ExecError>(ctx.txn, ctx.catalog, id, policy, charge)
         }
     }
 }
@@ -157,6 +215,17 @@ pub(super) fn node_property_after_visibility(
 
 fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
     let column = node_type(ctx, id)?.column(name);
+    if let Some(value) = scanned_node(ctx, id, |bytes| {
+        let _scope = ctx.budget.scope();
+        decode_node_field_with_control::<ExecError>(bytes, column, name, |size| {
+            ctx.budget.charge(size)
+        })
+    }) {
+        let value = value?;
+        ctx.budget
+            .charge(budget::value_bytes(&value).saturating_mul(2))?;
+        return Ok(value);
+    }
     if let Some(cache) = ctx.cache {
         if let Some((cached, bytes)) = cache.0.borrow().as_ref() {
             if *cached == id {
