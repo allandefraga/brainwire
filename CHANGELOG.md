@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Behaviour change (virtual graphs):** a DuckLake definition whose Postgres
+  catalog string holds a password worked in 0.29 and is now refused. At start
+  the server skips that one graph (clients get `DatabaseNotFound` for it) and
+  serves the rest; `brainwire vgraph show <name>` explains why. Move the
+  password to `PGPASSWORD` or `~/.pgpass` and recreate the graph.
+- Stored-graph reads: a label scan decodes properties, filters, grouping,
+  aggregates, `ORDER BY` and the ACL check from the row bytes it already holds,
+  and a node bound by entity id, an index or an expansion reads its row once per
+  binding instead of once per property. Measured against 0.29 on the same store
+  (3 interleaved rounds, `benchmarks/stored-reads/`): avg/min/max of a property
+  for an ACL-restricted reader 2,806 -> 602 ms at a 64 MiB cache, count grouped
+  by property 533 -> 70 ms at 1 GiB, reading 1,000 ids x 22 properties 61.5 ->
+  17.1 ms (restricted) and 26.6 -> 14.7 ms (unrestricted). Point lookups, hops
+  and label counts are unchanged.
+- **Memory behaviour change (stored graphs):** index and filter blocks of every
+  column family now live in `memory.cache` (partitioned, L0 pinned, no filters on
+  the last level) instead of outside it. This bounds memory on large stores but
+  makes them compete with data blocks, including the index blocks of SST files
+  written by 0.29, which are not rewritten until RocksDB compacts them. Size
+  `memory.cache` for data plus index and filter blocks
+  (`docs/stored-read-performance.md` has an 8 GiB recipe). An older binary opens
+  a store written with these options but measured about 1.8x slower on
+  ACL-heavy reads.
 - One virtual graph definition that no longer loads (for example a mapping stored by an older version that today's rules refuse) no longer breaks the others: the server skips it with a log line, `vgraph status` and `list` report it as failed with the reason, `vgraph show` prints it as stored (secrets redacted), and `materialize` of another graph is unaffected.
 - Virtual graphs read S3-compatible object storage: a `files` or `ducklake` source
   takes an `s3` block (`endpoint`, `url_style`, `use_ssl`, `region`), so MinIO, R2

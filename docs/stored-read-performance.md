@@ -58,6 +58,12 @@ file by file). An older binary can open a store written with these options,
 but measured about 1.8 times slower on ACL-heavy reads; plan a downgrade with
 that in mind.
 
+**Upgrading a large store.** Index and filter blocks now count against
+`memory.cache`, including those of files written by 0.29, until compaction
+rewrites them. A cache sized only for data blocks on a large store will see
+more misses after the upgrade; this case was not measured. Size the cache for
+data plus index and filter blocks (the table below) before upgrading.
+
 ## Recipe: 8 GiB of cache, the rest on disk
 
 | Key | Value | Why |

@@ -174,7 +174,7 @@ with connect("bolt://127.0.0.1:7687", "demo", auth=None) as graph:
         <article><span class="feature-symbol" aria-hidden="true">▤</span><h3>Visible operations</h3><p>Inspect indexes, query-memory counters, persistent files and recovery. Keep a tested checkpoint outside the running volume.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backup and restore →</a></article>
         <article><span class="feature-symbol" aria-hidden="true">⌕</span><h3>Full-text search</h3><p>BM25 indexes over node properties with Neo4j's syntax. Results use the transaction's snapshot and each reader's node visibility.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md">Full-text guide →</a></article>
         <article><span class="feature-symbol" aria-hidden="true">◎</span><h3>Virtual graphs</h3><p>Query tables in DuckDB, DuckLake, Parquet or Delta with Cypher, without copying them. Each transaction reads one pinned snapshot.</p><a href="#virtual">Lakehouse sources →</a></article>
-        <article><span class="feature-symbol" aria-hidden="true">⤓</span><h3>Materialize</h3><p>Copy a virtual graph into a stored graph. Later runs write only the rows whose content changed and delete rows the source dropped.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#11-materialize-into-a-stored-graph">Materialize guide →</a></article>
+        <article><span class="feature-symbol" aria-hidden="true">⤓</span><h3>Materialize</h3><p>Copy a virtual graph into a stored graph. A first load writes sorted RocksDB files directly: 4M nodes and 4M relationships in about 17 s. Later runs write only changed rows.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#11-materialize-into-a-stored-graph">Materialize guide →</a></article>
       </div>
     </section>
 
@@ -190,8 +190,8 @@ with connect("bolt://127.0.0.1:7687", "demo", auth=None) as graph:
     <section id="virtual" class="doc-section">
       <div class="section-head"><p class="eyebrow">VIRTUAL GRAPHS</p><h2>Query lakehouse tables as a graph</h2><p>A virtual graph maps tables to node labels and relationship types. Each Cypher statement becomes one DuckDB SQL query over the source, so no data is copied. Build with the <code>-virtual</code> image or the <code>virtual-duckdb</code> feature.</p></div>
       <div class="two-column">
-        <article><h3>DuckDB and DuckLake</h3><p>Read a DuckDB file, a directory of DuckDB files or a DuckLake catalog. A DuckLake transaction reads one pinned snapshot.</p></article>
-        <article><h3>Parquet and Delta</h3><p>Read local files or object storage through the host's credential chain. Delta tables written by Databricks are read directly from storage, without SQL warehouse compute.</p></article>
+        <article><h3>DuckDB and DuckLake</h3><p>Read a DuckDB file, a directory of DuckDB files or a DuckLake catalog, including a Postgres catalog with data in object storage. A DuckLake transaction reads one pinned snapshot.</p></article>
+        <article><h3>Parquet and Delta</h3><p>Read local files or object storage (AWS S3 or S3-compatible stores such as MinIO and R2) through the host's credential chain. Delta tables written by Databricks are read directly from storage, without SQL warehouse compute. CI tests these paths against MinIO and Postgres containers.</p></article>
         <article><h3>Redshift</h3><p>Export each mapped table with <code>UNLOAD … FORMAT PARQUET</code> to object storage, then map the exported prefixes. The graph is as consistent as the export.</p></article>
         <article><h3>Local cache</h3><p>With <code>"cache": true</code>, sorted local copies serve a source snapshot they exactly match. A two-hop traversal over 1M rows per table took 17 ms instead of 104 ms.</p></article>
       </div>

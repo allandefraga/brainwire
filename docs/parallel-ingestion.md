@@ -157,7 +157,8 @@ read the existing pairs, then `MATCH` both endpoints and `MERGE` the
 relationship. It writes into a release-build store already holding 4,000,000
 nodes and 4,000,000 relationships, 4 sessions with disjoint keys. Rows/s, median
 of three interleaved rounds per build on one Apple Silicon laptop shared with
-other work (v0.29.0-beta.1 against this change):
+other work (v0.29.0-beta.1 against the write-path change alone, before the
+read change below was merged):
 
 | Phase | Before | After |
 | --- | --- | --- |
@@ -172,8 +173,11 @@ Client CPU was about 10% of each session's time (the 95%+ spent waiting on
 the server also includes the Python driver's encoding), and a median commit
 took 2–3 ms against 30–90 ms of execution, so neither the client nor the
 commit path limits these batches; group commit is a small part of the end to
-end gains. Most server time on existing rows goes to point reads: the read
-statement fetches the stored node once per returned property. The edge phase
+end gains. Most server time on existing rows went to point reads: the read
+statement fetched the stored node once per returned property. The same
+release now reads a looked-up node's row once per binding (see
+[stored-read performance](stored-read-performance.md)); these phases were
+not re-measured with both changes together. The edge phase
 puts `k1`/`k2` in the `MERGE` pattern of a type without a merge key; keyed
 relationships were not measured. With 100-row batches and 8 sessions, one
 3-round run showed the plain `merge` and conflict phases 9–13% slower after
