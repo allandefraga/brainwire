@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         memtable_bytes: 16 << 20,
         id_block: 1024,
         conflict_history_keys: 50_000,
+        fulltext_build_threads: 0,
     });
     if mode == "build" {
         let neighbors: usize = rest.first().map_or(Ok(10_000), |n| n.parse())?;

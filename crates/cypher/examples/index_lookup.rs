@@ -38,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         memtable_bytes: 16 << 20,
         id_block: 1024,
         conflict_history_keys: 50_000,
+        fulltext_build_threads: 0,
     });
     let db = Database::open(dir.path(), &resources)?;
     let mapping: GraphMapping = serde_json::from_str(

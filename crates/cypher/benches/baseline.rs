@@ -37,6 +37,7 @@ fn open(path: &Path) -> Database {
         memtable_bytes: 256 << 20,
         id_block: 1024,
         conflict_history_keys: 1_000_000,
+        fulltext_build_threads: 0,
     });
     Database::open(path, &resources).expect("open database")
 }

@@ -647,6 +647,7 @@ pub(crate) fn audit(cluster: &ClusterConfig, config_path: &Path) -> Result<(), S
             .map_err(|_| "memtables exceed address size")?,
         id_block: 1024,
         conflict_history_keys: 1_000_000,
+        fulltext_build_threads: 0,
     });
     let families = [
         Cf::Meta,

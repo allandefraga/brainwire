@@ -63,6 +63,7 @@ pub fn run(
             .map_err(|_| "config: memtables exceed platform address size")?,
         id_block: 1024,
         conflict_history_keys: 1_000_000,
+        fulltext_build_threads: 0,
     });
     let create_typed = ontology
         .as_ref()

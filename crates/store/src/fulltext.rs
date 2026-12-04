@@ -545,8 +545,8 @@ fn check_declarations(txn: &mut Txn, ty: &NodeType) -> Result<(), GraphError> {
 /// it stops (§8).
 const BUILD_NODES: usize = 1024;
 const BUILD_POSTINGS: usize = 262_144;
-/// Threads one build batch analyzes its documents on.
-const BUILD_THREADS: usize = 8;
+/// Rows per analysis thread in one wave of a build batch.
+const WAVE_ROWS: usize = 16;
 
 /// A build job value: the last node handled (8 bytes) and the highest
 /// population percent reported so far (1 byte). Empty before the first batch.
@@ -616,34 +616,55 @@ pub fn build_batch(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
             |key, _| visit(key),
         )
     })?;
-    // Read every node and its document key for update, in key order, then
-    // analyze in parallel (the analysis is pure and most of a batch's CPU),
-    // then stage in key order up to the posting budget.
-    let mut pending = Vec::new();
-    for (position, key) in keys.iter().enumerate() {
-        let node = node_id_value(key)?;
-        let Some(bytes) = txn.get_for_update(Cf::Node, key)? else {
-            continue;
-        };
-        if txn.get_for_update(Cf::Idx, &doc_key(id, node))?.is_some() {
-            continue;
-        }
-        pending.push((position, node, decode_node(&bytes)?.1));
-    }
-    let (entries, ranges) = analyze_parallel(&index, &ty, &pending);
+    // In waves of a few rows per thread: read each node and its document key
+    // for update, in key order; analyze the wave in parallel (the analysis is
+    // pure and most of a batch's CPU); stage in key order up to the posting
+    // budget, and read nothing after the wave that reaches it.
+    let threads = txn.database().build_threads.max(1);
+    let mut splitters = None;
+    let mut ranges: Vec<Vec<Postings>> = Vec::new();
     let mut postings = 0;
     let mut last = keys.last();
     let mut cut = None;
-    for ((position, node, _), entry) in pending.iter().zip(entries) {
-        let Some((entry, count)) = entry else {
-            continue;
-        };
-        postings += count;
-        stage_doc_change(txn, id, None, Some(&entry));
-        txn.put(Cf::Idx, doc_key(id, *node), encode_doc(&entry));
-        if postings >= BUILD_POSTINGS {
-            last = Some(&keys[*position]);
-            cut = Some(*node);
+    for (wave, chunk) in keys.chunks(threads * WAVE_ROWS).enumerate() {
+        let mut pending = Vec::new();
+        for (offset, key) in chunk.iter().enumerate() {
+            let node = node_id_value(key)?;
+            let Some(bytes) = txn.get_for_update(Cf::Node, key)? else {
+                continue;
+            };
+            if txn.get_for_update(Cf::Idx, &doc_key(id, node))?.is_some() {
+                continue;
+            }
+            pending.push((
+                wave * threads * WAVE_ROWS + offset,
+                node,
+                decode_node(&bytes)?.1,
+            ));
+        }
+        #[cfg(test)]
+        tests::BUILD_ROWS.with(|rows| rows.set(rows.get() + pending.len()));
+        let splitters =
+            splitters.get_or_insert_with(|| sample_splitters(&index, &ty, &pending, threads));
+        let (entries, wave_ranges) = analyze_parallel(&index, &ty, &pending, splitters, threads);
+        ranges.resize_with(wave_ranges.len(), Vec::new);
+        for (range, parts) in ranges.iter_mut().zip(wave_ranges) {
+            range.extend(parts);
+        }
+        for ((position, node, _), entry) in pending.iter().zip(entries) {
+            let Some((entry, count)) = entry else {
+                continue;
+            };
+            postings += count;
+            stage_doc_change(txn, id, None, Some(&entry));
+            txn.put(Cf::Idx, doc_key(id, *node), encode_doc(&entry));
+            if postings >= BUILD_POSTINGS {
+                last = Some(&keys[*position]);
+                cut = Some(*node);
+                break;
+            }
+        }
+        if cut.is_some() {
             break;
         }
     }
@@ -685,24 +706,23 @@ fn on_threads<T: Send>(threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<
         let work = &work;
         let spawned: Vec<_> = (1..threads).map(|n| scope.spawn(move || work(n))).collect();
         let mut out = vec![work(0)];
-        out.extend(spawned.into_iter().map(|w| w.join().expect("no panic")));
+        out.extend(
+            spawned
+                .into_iter()
+                .map(|worker| worker.join().expect("full-text build worker panicked")),
+        );
         out
     })
 }
 
-/// The parallel half of a build batch. Analyzes and encodes `rows` on up to
-/// `BUILD_THREADS` threads pulling small chunks, each posting dropped into
-/// one of as many key ranges (split at quantiles of a sample of the batch).
-/// Returns each row's entry and posting count, in order, and the postings
-/// by key range, so `sort_ranges` can sort the ranges in parallel too.
-#[allow(clippy::type_complexity)]
-fn analyze_parallel(
+/// Key-range boundaries for `threads` ranges: quantiles of the posting keys
+/// of the first 16 rows. Used for a whole batch; balance only, not order.
+fn sample_splitters(
     index: &FulltextIndex,
     ty: &NodeType,
     rows: &[(usize, NodeId, Row)],
-) -> (Vec<Option<(DocEntry, usize)>>, Vec<Vec<Postings>>) {
-    const CHUNK: usize = 8;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(BUILD_THREADS));
+    threads: usize,
+) -> Vec<Vec<u8>> {
     let mut sample: Vec<Vec<u8>> = rows
         .iter()
         .take(16)
@@ -714,9 +734,25 @@ fn analyze_parallel(
         })
         .collect();
     sample.sort_unstable();
-    let splitters: Vec<Vec<u8>> = (1..threads)
+    (1..threads)
         .filter_map(|n| sample.get(n * sample.len() / threads).cloned())
-        .collect();
+        .collect()
+}
+
+/// The parallel half of a build wave. Analyzes and encodes `rows` on
+/// `threads` threads pulling small chunks, each posting dropped into the key
+/// range `splitters` assign it. Returns each row's entry and posting count,
+/// in order, and the postings by key range, so `sort_ranges` can sort the
+/// ranges in parallel too.
+#[allow(clippy::type_complexity)]
+fn analyze_parallel(
+    index: &FulltextIndex,
+    ty: &NodeType,
+    rows: &[(usize, NodeId, Row)],
+    splitters: &[Vec<u8>],
+    threads: usize,
+) -> (Vec<Option<(DocEntry, usize)>>, Vec<Vec<Postings>>) {
+    const CHUNK: usize = 4;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let parts = on_threads(threads, |_| {
         let mut entries = Vec::new();
@@ -756,9 +792,16 @@ fn analyze_parallel(
 /// Each key range's postings of nodes up to `cut` (all for `None`), sorted
 /// in parallel: concatenated in range order they are one sorted run.
 fn sort_ranges(ranges: Vec<Vec<Postings>>, cut: Option<NodeId>) -> Vec<Postings> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
     let ranges: Vec<_> = ranges.into_iter().map(std::sync::Mutex::new).collect();
     on_threads(ranges.len(), |n| {
-        let parts = std::mem::take(&mut *ranges[n].lock().expect("no panic"));
+        let parts = std::mem::take(
+            &mut *ranges[n]
+                .lock()
+                .expect("full-text build worker panicked holding a range"),
+        );
         let mut range: Postings = parts.into_iter().flatten().collect();
         if let Some(cut) = cut {
             range.retain(|(key, _)| key_node(key).is_ok_and(|node| node <= cut));
@@ -838,13 +881,15 @@ pub fn audit(db: &Database) -> Result<AuditReport, String> {
         documents: 0,
     };
     for ty in catalog.iter().flat_map(|catalog| &catalog.node_types) {
-        for index in ty
-            .fulltext
-            .iter()
-            .filter(|i| i.state == FulltextState::Ready)
-        {
-            let stats = audit_index(&txn, ty, index)
-                .map_err(|e| format!("full-text index {}: {e}", index.name))?;
+        for index in &ty.fulltext {
+            // A populating index is complete only up to its build cursor, so
+            // its keys cannot be checked against the rows; its statistics
+            // still count exactly its document entries.
+            let stats = match index.state {
+                FulltextState::Ready => audit_index(&txn, ty, index),
+                FulltextState::Populating => recount(&txn, index).map_err(GraphError::from),
+            }
+            .map_err(|e| format!("full-text index {}: {e}", index.name))?;
             let persisted = txn
                 .get(Cf::Meta, &stats_key(index.id))
                 .map_err(|e| e.to_string())?
@@ -863,8 +908,10 @@ pub fn audit(db: &Database) -> Result<AuditReport, String> {
                     table.get(&index.id)
                 ));
             }
-            report.indexes += 1;
-            report.documents += stats.documents;
+            if index.state == FulltextState::Ready {
+                report.indexes += 1;
+                report.documents += stats.documents;
+            }
         }
     }
     Ok(report)
@@ -1507,6 +1554,50 @@ mod tests {
         txn.put_posting(posting(), vec![0, 1, 1]);
         txn.commit().unwrap();
         assert!(db.begin().get(Cf::Idx, &posting()).unwrap().is_some());
+    }
+
+    thread_local! {
+        /// Rows a build batch on this thread read for update and analyzed.
+        pub(super) static BUILD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_batch_of_large_documents_reads_at_most_one_wave_past_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, catalog) = open_pages(dir.path());
+        db.build_pending_indexes().unwrap();
+        for node in 0..200 {
+            let text: Vec<String> = (0..4_000).map(|word| format!("w{node}x{word}")).collect();
+            let mut txn = db.begin();
+            let props = BTreeMap::from([("title".to_string(), Value::Str(text.join(" ")))]);
+            crate::graph::merge_node(&mut txn, &catalog, "Page", &format!("p{node}"), &props)
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        let mut txn = db.begin();
+        let fields = ["title".to_string()];
+        create_fulltext_index(
+            &mut txn,
+            "Page",
+            "late",
+            &fields,
+            Analyzer::StandardFolding,
+            false,
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        let catalog = db.catalog().unwrap().unwrap();
+        let late = catalog.node_types[0].fulltext[1].clone();
+        BUILD_ROWS.with(|rows| rows.set(0));
+        assert!(db.index_step(crate::catalog::INDEX_BATCH).unwrap());
+        let written = recount(&db.begin(), &late).unwrap().documents as usize;
+        // 66 documents of 4,000 terms reach the 262,144-posting budget.
+        assert_eq!(written, 66);
+        let wave = db.build_threads * WAVE_ROWS;
+        let read = BUILD_ROWS.with(|rows| rows.get());
+        assert!(read < written + wave, "read {read}, wave {wave}");
+        db.build_pending_indexes().unwrap();
+        assert_stats_current(&db, &catalog, "built");
     }
 
     #[test]

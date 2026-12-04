@@ -62,6 +62,7 @@ fn resources(config: &Config) -> Result<Resources, String> {
             .map_err(|_| "memory.memtables exceeds platform address size")?,
         id_block: 1024,
         conflict_history_keys: 1_000_000,
+        fulltext_build_threads: usize::from(config.server.fulltext_build_threads),
     }))
 }
 

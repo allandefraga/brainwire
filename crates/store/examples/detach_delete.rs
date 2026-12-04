@@ -131,6 +131,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         memtable_bytes: 32 << 20,
         id_block: 4096,
         conflict_history_keys: 50_000,
+        fulltext_build_threads: 0,
     };
     let resources = Resources::new(config);
     let database = Database::open(directory.path(), &resources)?;

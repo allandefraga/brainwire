@@ -58,6 +58,22 @@ pub struct StoreConfig {
     /// own small cap explicitly instead (see `txn.rs`'s
     /// `a_transaction_older_than_the_pruned_history_conflicts_on_any_touch`).
     pub conflict_history_keys: usize,
+    /// Threads one online full-text build batch analyzes on, the worker
+    /// included. 0 picks half the available cores, at most 4, so a build
+    /// leaves most of the host to queries.
+    pub fulltext_build_threads: usize,
+}
+
+impl StoreConfig {
+    /// `fulltext_build_threads` with 0 resolved to its default.
+    pub fn build_threads(&self) -> usize {
+        match self.fulltext_build_threads {
+            0 => std::thread::available_parallelism()
+                .map_or(1, |n| n.get() / 2)
+                .clamp(1, 4),
+            n => n,
+        }
+    }
 }
 
 impl StoreConfig {
@@ -67,6 +83,7 @@ impl StoreConfig {
             memtable_bytes: 16 << 20,
             id_block: 4,
             conflict_history_keys: 1_000_000,
+            fulltext_build_threads: 0,
         }
     }
 }
@@ -125,6 +142,7 @@ pub struct Database {
     pub(crate) id_block: u64,
     pub(crate) request_ledger: Option<request_ledger::LedgerState>,
     pub(crate) fulltext: crate::fulltext::StatsTable,
+    pub(crate) build_threads: usize,
 }
 
 fn family_options(res: &Resources) -> Options {
@@ -231,6 +249,7 @@ impl Database {
             id_block: res.config.id_block,
             request_ledger: None,
             fulltext: Default::default(),
+            build_threads: res.config.build_threads(),
         };
         if !create_typed
             && database
@@ -447,6 +466,7 @@ impl Database {
             id_block: StoreConfig::for_tests().id_block,
             request_ledger: None,
             fulltext: Default::default(),
+            build_threads: StoreConfig::for_tests().build_threads(),
         };
         crate::fulltext::rebuild(&database, false).expect("readable test database");
         database

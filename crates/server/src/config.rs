@@ -52,6 +52,9 @@ pub struct ServerSection {
     pub virtual_duckdb_memory_mib: u64,
     /// DuckDB threads per virtual graph.
     pub virtual_duckdb_threads: u16,
+    /// Threads an online full-text build batch analyzes on; 0 picks half the
+    /// cores, at most 4.
+    pub fulltext_build_threads: u16,
     /// Directory the DuckLake extension loads from; nothing is downloaded at runtime.
     pub virtual_duckdb_extension_dir: Option<PathBuf>,
 }
@@ -76,6 +79,7 @@ impl Default for ServerSection {
             relationship_indexes: false,
             virtual_duckdb_memory_mib: 1024,
             virtual_duckdb_threads: 2,
+            fulltext_build_threads: 0,
             virtual_duckdb_extension_dir: None,
         }
     }
@@ -142,7 +146,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 22] = [
+pub(crate) const KEYS: [&str; 23] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -160,6 +164,7 @@ pub(crate) const KEYS: [&str; 22] = [
     "server.virtual_duckdb_memory_mib",
     "server.virtual_duckdb_threads",
     "server.virtual_duckdb_extension_dir",
+    "server.fulltext_build_threads",
     "memory.cache",
     "memory.memtables",
     "memory.query",
@@ -229,6 +234,8 @@ struct FileServerSection {
     virtual_duckdb_threads: Option<u16>,
     #[serde(default)]
     virtual_duckdb_extension_dir: Option<PathBuf>,
+    #[serde(default)]
+    fulltext_build_threads: Option<u16>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -380,6 +387,13 @@ fn apply_file(
         config.server.virtual_duckdb_threads = v;
         sources.insert(
             "server.virtual_duckdb_threads",
+            Source::File(path.to_path_buf()),
+        );
+    }
+    if let Some(v) = file.server.fulltext_build_threads {
+        config.server.fulltext_build_threads = v;
+        sources.insert(
+            "server.fulltext_build_threads",
             Source::File(path.to_path_buf()),
         );
     }
@@ -538,6 +552,17 @@ fn apply_env(
                     message: error.to_string(),
                 })?;
         sources.insert("server.virtual_duckdb_threads", Source::Env(var));
+    }
+    let var = env_var_name("server.fulltext_build_threads");
+    if let Some(value) = env.get(&var) {
+        config.server.fulltext_build_threads =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.fulltext_build_threads".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.fulltext_build_threads", Source::Env(var));
     }
     let var = env_var_name("server.virtual_duckdb_extension_dir");
     if let Some(value) = env.get(&var) {
@@ -768,6 +793,10 @@ pub fn default_file() -> String {
          # virtual_duckdb_threads = 2\n\
          # virtual_duckdb_extension_dir = \"/opt/duckdb-extensions\"\n\
          \n\
+         # Threads an online full-text index build analyzes on; 0 is half the\n\
+         # cores, at most 4.\n\
+         # fulltext_build_threads = 0\n\
+         \n\
          [memory]\n\
          # Leave these unset for detected host/container defaults. Commented values are legacy examples, not detected defaults.\n\
          # RocksDB block cache. The memtables below are charged inside it.\n\
@@ -939,6 +968,7 @@ fn value_text(config: &Config, key: &str) -> String {
             .unwrap_or_else(|| "<unset>".into()),
         "server.virtual_duckdb_memory_mib" => config.server.virtual_duckdb_memory_mib.to_string(),
         "server.virtual_duckdb_threads" => config.server.virtual_duckdb_threads.to_string(),
+        "server.fulltext_build_threads" => config.server.fulltext_build_threads.to_string(),
         "server.virtual_duckdb_extension_dir" => config
             .server
             .virtual_duckdb_extension_dir
@@ -1321,6 +1351,23 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn fulltext_build_threads_defaults_to_auto_and_parses() {
+        let loaded = load(None, &env(&[])).unwrap();
+        assert_eq!(loaded.config.server.fulltext_build_threads, 0);
+        let loaded = load(
+            None,
+            &env(&[("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "6")]),
+        )
+        .unwrap();
+        assert_eq!(loaded.config.server.fulltext_build_threads, 6);
+        assert!(load(
+            None,
+            &env(&[("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "-1")])
+        )
+        .is_err());
     }
 
     #[test]
@@ -1735,6 +1782,7 @@ mod tests {
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "512"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "4"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
+                ("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "3"),
                 ("BRAINWIRE_MEMORY_CACHE", "1GiB"),
                 ("BRAINWIRE_MEMORY_MEMTABLES", "64MiB"),
                 ("BRAINWIRE_MEMORY_QUERY", "128MiB"),
@@ -1755,6 +1803,7 @@ mod tests {
         assert_eq!(loaded.config.server.query_timeout_ms, 1250);
         assert_eq!(loaded.config.server.shutdown_grace_ms, 20000);
         assert!(loaded.config.server.relationship_indexes);
+        assert_eq!(loaded.config.server.fulltext_build_threads, 3);
         assert_eq!(
             loaded.config.server.auth_file.as_deref(),
             Some(Path::new("/run/secrets/policy.json"))
