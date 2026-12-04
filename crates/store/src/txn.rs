@@ -311,6 +311,10 @@ pub struct Txn<'db> {
     start_seq: u64,
     snapshot_commit_sequence: Option<u64>,
     writes: BTreeMap<Key, Option<Vec<u8>>>,
+    /// Full-text posting puts of the online build (`put_posting`): written
+    /// at commit after `writes`, invisible to this transaction's reads, and
+    /// never in the conflict history (like every posting key).
+    postings: Vec<(Vec<u8>, Vec<u8>)>,
     depends: BTreeSet<Key>,
     /// Range dependencies recorded by `scan_prefix_for_update`: (cf, prefix)
     /// pairs such that a write landing anywhere under that prefix, by a
@@ -357,6 +361,7 @@ impl Database {
             start_seq,
             snapshot_commit_sequence,
             writes: BTreeMap::new(),
+            postings: Vec::new(),
             depends: BTreeSet::new(),
             depends_prefix: BTreeSet::new(),
             done: false,
@@ -467,6 +472,19 @@ impl<'db> Txn<'db> {
 
     pub fn delete(&mut self, cf: Cf, key: Vec<u8>) {
         self.stage(cf, key, None);
+    }
+
+    /// A blind posting put that skips the ordered overlay: no read of this
+    /// transaction sees it. For a builder that writes each posting once and
+    /// never reads one back; the posting's document key, read for update
+    /// and written with `put`, is what conflicts.
+    pub(crate) fn put_posting(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        debug_assert!(crate::fulltext::is_posting_key(Cf::Idx, &key));
+        self.touch();
+        self.estimated_bytes = self
+            .estimated_bytes
+            .saturating_add(48 + key.len() + value.len());
+        self.postings.push((key, value));
     }
 
     fn stage(&mut self, cf: Cf, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -677,8 +695,10 @@ impl<'db> Txn<'db> {
 
     fn has_conflict(&self, st: &CommitState) -> bool {
         let start = self.start_seq;
-        let touched_anything =
-            !self.writes.is_empty() || !self.depends.is_empty() || !self.depends_prefix.is_empty();
+        let touched_anything = !self.writes.is_empty()
+            || !self.postings.is_empty()
+            || !self.depends.is_empty()
+            || !self.depends_prefix.is_empty();
         // A transaction old enough to predate `pruned_through` can no longer
         // be checked precisely — some eviction (safe or not) or a poison
         // recovery might have removed the one entry that mattered — so fail
@@ -725,6 +745,11 @@ impl<'db> Txn<'db> {
         if !self.replicated_ids || !self.replication_valid {
             return Err(ApplyError::Invalid(
                 "replicated IDs must be enabled before writes",
+            ));
+        }
+        if !self.postings.is_empty() {
+            return Err(ApplyError::Invalid(
+                "full-text builds require standalone storage",
             ));
         }
         if self.writes.is_empty() {
@@ -810,6 +835,12 @@ impl<'db> Txn<'db> {
         mut self,
         request: Option<crate::db::request_ledger::PreparedRequest>,
     ) -> Result<u64, crate::db::request_ledger::LedgerError> {
+        if !self.postings.is_empty() && (self.replicated_ids || request.is_some()) {
+            return Err(StoreError::Corrupt(
+                "full-text builds require standalone, unidentified commits".into(),
+            )
+            .into());
+        }
         if self.replicated_ids && (!self.writes.is_empty() || request.is_some()) {
             return Err(
                 StoreError::Corrupt("replicated write requires quorum preparation".into()).into(),
@@ -838,7 +869,8 @@ impl<'db> Txn<'db> {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
         }
         let mut batch = rocksdb::WriteBatch::default();
-        let next_sequence = if !self.writes.is_empty() || request.is_some() {
+        let writes = !self.writes.is_empty() || !self.postings.is_empty();
+        let next_sequence = if writes || request.is_some() {
             st.seq
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?
@@ -854,7 +886,7 @@ impl<'db> Txn<'db> {
             self.done = true;
             return Err(TxnError::Conflict.into());
         }
-        if !self.writes.is_empty() || request.is_some() {
+        if writes || request.is_some() {
             let seq = next_sequence;
             for ((cf, key), value) in &self.writes {
                 let handle = db.cf(cf.name())?;
@@ -862,6 +894,13 @@ impl<'db> Txn<'db> {
                     Some(v) => batch.put_cf(handle, key, v),
                     None => batch.delete_cf(handle, key),
                 }
+            }
+            // In key order: the memtable inserts a sorted run much faster.
+            // A stable sort merges the builder's presorted runs in O(n log runs).
+            self.postings.sort();
+            let idx = db.cf(Cf::Idx.name())?;
+            for (key, value) in &self.postings {
+                batch.put_cf(idx, key, value);
             }
             // Keep this internal write outside self.writes: ordinary disjoint
             // writers must not implicitly depend on the shared marker.

@@ -120,27 +120,27 @@ fn percent(db: &Database) -> u8 {
 #[test]
 fn the_build_indexes_existing_nodes_in_bounded_batches() {
     let (_dir, _res, db) = setup();
-    tickets(&db, 1_000);
+    tickets(&db, 4_000);
     create(&db, "tickets", &["title", "body"]);
     assert_eq!(percent(&db), 0);
     assert!(db.index_step(INDEX_BATCH).unwrap());
-    assert_eq!(documents(&db, 0), 256);
+    assert_eq!(documents(&db, 0), 1_024);
     assert_eq!(declared(&db).state, FulltextState::Populating);
     assert!((1..=99).contains(&percent(&db)), "{}", percent(&db));
     db.build_pending_indexes().unwrap();
     assert_eq!(declared(&db).state, FulltextState::Ready);
     assert_eq!(percent(&db), 100);
-    assert_eq!(documents(&db, 0), 1_000);
+    assert_eq!(documents(&db, 0), 4_000);
     let report = audit(&db).unwrap();
-    assert_eq!((report.indexes, report.documents), (1, 1_000));
-    assert_eq!(db.fulltext_stats(0).documents, 1_000);
+    assert_eq!((report.indexes, report.documents), (1, 4_000));
+    assert_eq!(db.fulltext_stats(0).documents, 4_000);
 }
 
 #[test]
-fn a_batch_stops_at_65536_posting_keys() {
+fn a_batch_stops_at_262144_posting_keys() {
     let (_dir, _res, db) = setup();
     let catalog = catalog(&db);
-    for node in 0..40 {
+    for node in 0..160 {
         let text: Vec<String> = (0..4_000).map(|word| format!("w{node}x{word}")).collect();
         let mut txn = db.begin();
         graph::merge_node(
@@ -155,30 +155,31 @@ fn a_batch_stops_at_65536_posting_keys() {
     }
     create(&db, "tickets", &["title"]);
     assert!(db.index_step(INDEX_BATCH).unwrap());
-    assert_eq!(documents(&db, 0), 17);
+    // 66 documents of 4,000 terms reach 262,144 postings.
+    assert_eq!(documents(&db, 0), 66);
     db.build_pending_indexes().unwrap();
-    assert_eq!(audit(&db).unwrap().documents, 40);
+    assert_eq!(audit(&db).unwrap().documents, 160);
 }
 
 /// The scenario of `writes_during_the_build_equal_a_rebuild`, replayed on
-/// `db`; `between` runs after the first 600 tickets exist.
+/// `db`; `between` runs after the first 2,400 tickets exist.
 fn scenario(db: &Database, ids: &[NodeId], between: impl FnOnce(&Database)) {
     between(db);
     set_title(db, "t10", "below the cursor rewritten");
-    set_title(db, "t500", "above the cursor rewritten");
+    set_title(db, "t2000", "above the cursor rewritten");
     delete(db, ids[20]);
-    delete(db, ids[550]);
+    delete(db, ids[2200]);
     set_title(db, "fresh", "created during the build");
 }
 
 #[test]
 fn writes_during_the_build_equal_a_rebuild() {
     let (_dir, _res, db) = setup();
-    let ids = tickets(&db, 600);
+    let ids = tickets(&db, 2_400);
     scenario(&db, &ids, |db| {
         create(db, "tickets", &["title", "body"]);
         assert!(db.index_step(INDEX_BATCH).unwrap());
-        assert_eq!(documents(db, 0), 256);
+        assert_eq!(documents(db, 0), 1_024);
     });
     db.build_pending_indexes().unwrap();
     assert_eq!(declared(&db).state, FulltextState::Ready);
@@ -186,7 +187,7 @@ fn writes_during_the_build_equal_a_rebuild() {
 
     let (_dir2, _res2, fresh) = setup();
     create(&fresh, "tickets", &["title", "body"]);
-    let fresh_ids = tickets(&fresh, 600);
+    let fresh_ids = tickets(&fresh, 2_400);
     assert_eq!(fresh_ids, ids);
     scenario(&fresh, &fresh_ids, |_| {});
     fresh.build_pending_indexes().unwrap();
@@ -223,10 +224,10 @@ fn a_conflicting_batch_is_retried() {
 #[test]
 fn drop_removes_every_key_in_batches_and_the_job_survives_restart() {
     let (dir, resources, db) = setup();
-    tickets(&db, 1_000);
+    tickets(&db, 4_000);
     create(&db, "tickets", &["title"]);
     db.build_pending_indexes().unwrap();
-    assert_eq!(audit(&db).unwrap().documents, 1_000);
+    assert_eq!(audit(&db).unwrap().documents, 4_000);
     drop_named(&db, "tickets");
     assert!(db.index_step(INDEX_BATCH).unwrap());
     assert!(!keys(&db, 0).is_empty());
@@ -242,15 +243,15 @@ fn drop_removes_every_key_in_batches_and_the_job_survives_restart() {
 #[test]
 fn the_build_resumes_after_restart() {
     let (dir, resources, db) = setup();
-    tickets(&db, 600);
+    tickets(&db, 2_400);
     create(&db, "tickets", &["title"]);
     assert!(db.index_step(INDEX_BATCH).unwrap());
     drop(db);
     let db = open_at(dir.path(), &resources);
-    assert_eq!(documents(&db, 0), 256);
+    assert_eq!(documents(&db, 0), 1_024);
     db.build_pending_indexes().unwrap();
     assert_eq!(declared(&db).state, FulltextState::Ready);
-    assert_eq!(audit(&db).unwrap().documents, 600);
+    assert_eq!(audit(&db).unwrap().documents, 2_400);
 }
 
 #[test]
@@ -353,12 +354,12 @@ fn a_writer_on_another_label_ignores_unrelated_catalog_changes() {
 #[test]
 fn population_percent_never_goes_down() {
     let (_dir, _res, db) = setup();
-    tickets(&db, 600);
+    tickets(&db, 2_400);
     create(&db, "tickets", &["title"]);
     assert!(db.index_step(INDEX_BATCH).unwrap());
     let first = percent(&db);
     // More reserved ids raise the denominator; the reported value holds.
-    tickets_from(&db, 600, 2_000);
+    tickets_from(&db, 2_400, 8_000);
     assert_eq!(percent(&db), first);
     assert!(db.index_step(INDEX_BATCH).unwrap());
     assert!(percent(&db) >= first);

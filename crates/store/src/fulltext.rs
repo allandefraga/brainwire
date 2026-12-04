@@ -398,43 +398,61 @@ pub struct Document {
 /// `truncated`. `None` when no token is kept.
 pub fn analyze_document(index: &FulltextIndex, ty: &NodeType, row: &Row) -> Option<Document> {
     let mut entry = DocEntry::default();
-    let mut postings: BTreeMap<String, Vec<FieldHit>> = BTreeMap::new();
-    let mut distinct = 0usize;
+    // Term -> slot; per slot its hits so far and (field + 1, tf) in the field
+    // being read, so one hash lookup per token does all the counting.
+    let mut slots: std::collections::HashMap<String, usize> = Default::default();
+    let mut hits: Vec<Vec<FieldHit>> = Vec::new();
+    let mut current: Vec<(usize, u32)> = Vec::new();
+    let mut touched: Vec<usize> = Vec::new();
     for (position, name) in index.fields.iter().enumerate() {
         let Some(Value::Str(text)) = crate::graph::property_value(row, ty, name) else {
             continue;
         };
         let field = position as u8;
         let mut len = 0u32;
-        let mut tf: BTreeMap<String, u32> = BTreeMap::new();
+        touched.clear();
         for token in tokens(index.analyzer, text) {
             if len as usize == MAX_FIELD_TOKENS {
                 entry.truncated = true;
                 break;
             }
             len += 1;
-            if let Some(count) = tf.get_mut(&token) {
-                *count += 1;
-            } else if postings.contains_key(&token) {
-                tf.insert(token, 1);
-            } else if distinct < MAX_DOC_TERMS {
-                distinct += 1;
-                tf.insert(token, 1);
-            } else {
-                entry.truncated = true;
+            let slot = match slots.get(token.as_str()) {
+                Some(&slot) => slot,
+                None if slots.len() < MAX_DOC_TERMS => {
+                    slots.insert(token, hits.len());
+                    hits.push(Vec::new());
+                    current.push((0, 0));
+                    hits.len() - 1
+                }
+                None => {
+                    entry.truncated = true;
+                    continue;
+                }
+            };
+            let state = &mut current[slot];
+            if state.0 != position + 1 {
+                *state = (position + 1, 0);
+                touched.push(slot);
             }
+            state.1 += 1;
         }
         if len == 0 {
             continue;
         }
         entry.lengths.push((field, len));
-        for (term, tf) in tf {
-            postings
-                .entry(term)
-                .or_default()
-                .push(FieldHit { field, tf, len });
+        for &slot in &touched {
+            hits[slot].push(FieldHit {
+                field,
+                tf: current[slot].1,
+                len,
+            });
         }
     }
+    let postings = slots
+        .into_iter()
+        .map(|(term, slot)| (term, std::mem::take(&mut hits[slot])))
+        .collect();
     (!entry.lengths.is_empty()).then_some(Document { entry, postings })
 }
 
@@ -525,8 +543,10 @@ fn check_declarations(txn: &mut Txn, ty: &NodeType) -> Result<(), GraphError> {
 
 /// Nodes one build batch reads at most, and the posting keys after which
 /// it stops (§8).
-const BUILD_NODES: usize = 256;
-const BUILD_POSTINGS: usize = 65_536;
+const BUILD_NODES: usize = 1024;
+const BUILD_POSTINGS: usize = 262_144;
+/// Threads one build batch analyzes its documents on.
+const BUILD_THREADS: usize = 8;
 
 /// A build job value: the last node handled (8 bytes) and the highest
 /// population percent reported so far (1 byte). Empty before the first batch.
@@ -596,31 +616,40 @@ pub fn build_batch(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
             |key, _| visit(key),
         )
     })?;
-    let mut postings = 0;
-    let mut last = None;
-    for key in &keys {
-        last = Some(key);
+    // Read every node and its document key for update, in key order, then
+    // analyze in parallel (the analysis is pure and most of a batch's CPU),
+    // then stage in key order up to the posting budget.
+    let mut pending = Vec::new();
+    for (position, key) in keys.iter().enumerate() {
         let node = node_id_value(key)?;
         let Some(bytes) = txn.get_for_update(Cf::Node, key)? else {
             continue;
         };
-        let entry_key = doc_key(id, node);
-        if txn.get_for_update(Cf::Idx, &entry_key)?.is_some() {
+        if txn.get_for_update(Cf::Idx, &doc_key(id, node))?.is_some() {
             continue;
         }
-        let (_, row) = decode_node(&bytes)?;
-        let Some(doc) = analyze_document(&index, &ty, &row) else {
+        pending.push((position, node, decode_node(&bytes)?.1));
+    }
+    let (entries, ranges) = analyze_parallel(&index, &ty, &pending);
+    let mut postings = 0;
+    let mut last = keys.last();
+    let mut cut = None;
+    for ((position, node, _), entry) in pending.iter().zip(entries) {
+        let Some((entry, count)) = entry else {
             continue;
         };
-        for (term, hits) in &doc.postings {
-            txn.put(Cf::Idx, posting_key(id, term, node), encode_posting(hits));
-        }
-        postings += doc.postings.len();
-        stage_doc_change(txn, id, None, Some(&doc.entry));
-        txn.put(Cf::Idx, entry_key, encode_doc(&doc.entry));
+        postings += count;
+        stage_doc_change(txn, id, None, Some(&entry));
+        txn.put(Cf::Idx, doc_key(id, *node), encode_doc(&entry));
         if postings >= BUILD_POSTINGS {
+            last = Some(&keys[*position]);
+            cut = Some(*node);
             break;
         }
+    }
+    // Already in key order, so the commit's sort only confirms it.
+    for (key, value) in sort_ranges(ranges, cut).into_iter().flatten() {
+        txn.put_posting(key, value);
     }
     match last {
         Some(last) if keys.len() == BUILD_NODES || postings >= BUILD_POSTINGS => {
@@ -644,6 +673,99 @@ pub fn build_batch(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
         }
     }
     Ok(())
+}
+
+/// Encoded postings: (key, value), the node id in the key's last 8 bytes.
+type Postings = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Run `work` once on each of `threads` threads, this one included; results
+/// in order.
+fn on_threads<T: Send>(threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    std::thread::scope(|scope| {
+        let work = &work;
+        let spawned: Vec<_> = (1..threads).map(|n| scope.spawn(move || work(n))).collect();
+        let mut out = vec![work(0)];
+        out.extend(spawned.into_iter().map(|w| w.join().expect("no panic")));
+        out
+    })
+}
+
+/// The parallel half of a build batch. Analyzes and encodes `rows` on up to
+/// `BUILD_THREADS` threads pulling small chunks, each posting dropped into
+/// one of as many key ranges (split at quantiles of a sample of the batch).
+/// Returns each row's entry and posting count, in order, and the postings
+/// by key range, so `sort_ranges` can sort the ranges in parallel too.
+#[allow(clippy::type_complexity)]
+fn analyze_parallel(
+    index: &FulltextIndex,
+    ty: &NodeType,
+    rows: &[(usize, NodeId, Row)],
+) -> (Vec<Option<(DocEntry, usize)>>, Vec<Vec<Postings>>) {
+    const CHUNK: usize = 8;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(BUILD_THREADS));
+    let mut sample: Vec<Vec<u8>> = rows
+        .iter()
+        .take(16)
+        .filter_map(|(_, node, row)| Some((node, analyze_document(index, ty, row)?)))
+        .flat_map(|(node, doc)| {
+            doc.postings
+                .into_keys()
+                .map(move |term| posting_key(index.id, &term, *node))
+        })
+        .collect();
+    sample.sort_unstable();
+    let splitters: Vec<Vec<u8>> = (1..threads)
+        .filter_map(|n| sample.get(n * sample.len() / threads).cloned())
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts = on_threads(threads, |_| {
+        let mut entries = Vec::new();
+        let mut ranges: Vec<Postings> = vec![Vec::new(); splitters.len() + 1];
+        loop {
+            let start = next.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+            if start >= rows.len() {
+                break;
+            }
+            for (offset, (_, node, row)) in rows[start..].iter().take(CHUNK).enumerate() {
+                let entry = analyze_document(index, ty, row).map(|doc| {
+                    for (term, hits) in &doc.postings {
+                        let key = posting_key(index.id, term, *node);
+                        let range = splitters.partition_point(|split| *split <= key);
+                        ranges[range].push((key, encode_posting(hits)));
+                    }
+                    (doc.entry, doc.postings.len())
+                });
+                entries.push((start + offset, entry));
+            }
+        }
+        (entries, ranges)
+    });
+    let mut entries: Vec<Option<(DocEntry, usize)>> = vec![None; rows.len()];
+    let mut ranges: Vec<Vec<Postings>> = vec![Vec::new(); splitters.len() + 1];
+    for (part, part_ranges) in parts {
+        for (position, entry) in part {
+            entries[position] = entry;
+        }
+        for (range, postings) in ranges.iter_mut().zip(part_ranges) {
+            range.push(postings);
+        }
+    }
+    (entries, ranges)
+}
+
+/// Each key range's postings of nodes up to `cut` (all for `None`), sorted
+/// in parallel: concatenated in range order they are one sorted run.
+fn sort_ranges(ranges: Vec<Vec<Postings>>, cut: Option<NodeId>) -> Vec<Postings> {
+    let ranges: Vec<_> = ranges.into_iter().map(std::sync::Mutex::new).collect();
+    on_threads(ranges.len(), |n| {
+        let parts = std::mem::take(&mut *ranges[n].lock().expect("no panic"));
+        let mut range: Postings = parts.into_iter().flatten().collect();
+        if let Some(cut) = cut {
+            range.retain(|(key, _)| key_node(key).is_ok_and(|node| node <= cut));
+        }
+        range.sort_unstable();
+        range
+    })
 }
 
 /// One batch of a `fulltext-drop/<id>` job: delete up to `batch` keys of the
@@ -1371,6 +1493,20 @@ mod tests {
             .get_cf(db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn blind_postings_stay_out_of_replicated_and_identified_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = open_pages(dir.path());
+        let posting = || posting_key(0, "a", NodeId(1));
+        let mut txn = db.begin().with_replicated_ids();
+        txn.put_posting(posting(), vec![0, 1, 1]);
+        assert!(txn.prepare_replication(Default::default()).is_err());
+        let mut txn = db.begin();
+        txn.put_posting(posting(), vec![0, 1, 1]);
+        txn.commit().unwrap();
+        assert!(db.begin().get(Cf::Idx, &posting()).unwrap().is_some());
     }
 
     #[test]

@@ -79,6 +79,14 @@ fn fold_char(c: char, out: &mut String) {
 /// Lowercase, decompose (NFD), drop every combining mark, recompose (NFC so
 /// Hangul stays whole), then map the non-decomposable Latin letters.
 fn fold(word: &str) -> String {
+    // ASCII has no marks to strip and nothing for `fold_char` to map.
+    if word.is_ascii() {
+        return word.to_ascii_lowercase();
+    }
+    fold_unicode(word)
+}
+
+fn fold_unicode(word: &str) -> String {
     let lower: String = word.chars().flat_map(char::to_lowercase).collect();
     let stripped: String = lower
         .nfd()
@@ -214,4 +222,16 @@ pub fn parse_query(analyzer: Analyzer, text: &str) -> Result<FulltextQuery, Quer
     Ok(FulltextQuery {
         terms: terms.into_iter().collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ascii_fast_path_folds_like_the_unicode_path() {
+        let all: String = (0u8..128).map(char::from).collect();
+        assert_eq!(fold(&all), fold_unicode(&all));
+        assert_eq!(fold("DeployRollBack42"), fold_unicode("DeployRollBack42"));
+    }
 }
