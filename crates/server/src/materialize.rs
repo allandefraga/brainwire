@@ -161,6 +161,10 @@ struct SourceRecord {
     #[serde(default)]
     lake_tables: BTreeMap<String, String>,
     files: BTreeMap<String, Option<String>>,
+    /// The Brainwire and DuckDB versions: another one may convert or hash a row differently,
+    /// so a kept state is hashed once after an upgrade.
+    #[serde(default)]
+    engine: String,
 }
 
 /// `(schema, table)` of a mapped DuckLake table name.
@@ -877,6 +881,11 @@ fn plan(
     if previous.mapping != now.mapping {
         return Ok(hash("the mapping changed".into()));
     }
+    if previous.engine != now.engine {
+        return Ok(hash(
+            "the Brainwire or DuckDB version changed since the state".into(),
+        ));
+    }
     match &mapping.source {
         SourceSpec::DuckLake { .. } => {
             match lake_plan(stxn, &all, state, &previous, now) {
@@ -1353,7 +1362,20 @@ fn run_once(
     // One pinned source transaction for the whole run.
     let mut stxn = source.begin(None).map_err(src_err)?;
     let (snapshot_mark, lake_tables) = lake_identity(&mut stxn, &mapping)?;
+    let duckdb = stxn
+        .query(
+            "SELECT library_version FROM pragma_version()",
+            &[],
+            &mut |_| Ok(()),
+        )
+        .map_err(src_err)?;
+    let engine = format!(
+        "brainwire {} duckdb {}",
+        env!("CARGO_PKG_VERSION"),
+        duckdb.first().map(|r| text_at(r, 0)).unwrap_or_default()
+    );
     let record = SourceRecord {
+        engine,
         mapping: serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
         snapshot: stxn.snapshot(),
         snapshot_mark,
@@ -3048,6 +3070,19 @@ mod tests {
         assert_eq!(
             r.tables["Customer"].reason.as_deref(),
             Some("the mapping changed")
+        );
+        // Another Brainwire or DuckDB version converts and hashes differently: hash once.
+        let record = state.join(SOURCE_FILE);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        json["engine"] = "brainwire 0.0.0 duckdb v0.0.0".into();
+        std::fs::write(&record, json.to_string()).unwrap();
+        let r = run(&fx);
+        assert!(reason(&r, "Customer").contains("version"), "{r:?}");
+        let r = run(&fx);
+        assert_eq!(
+            detect(&r, "Customer"),
+            ("file_fingerprint", Some("file unchanged"))
         );
     }
 
