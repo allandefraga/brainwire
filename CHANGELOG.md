@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `examples/virtual_graph/`: a runnable virtual graph over a small synthetic DuckDB file, and a short virtual graph section in the Python client guide.
 - A virtual graph mapping error is reported as `Neo.ClientError.Statement.ArgumentError` instead of a transient code, so drivers stop retrying it; a source that cannot be reached stays transient.
 - Virtual graphs: `trim` removes the same characters as on a stored graph (Unicode whitespace, not only the space character), and `ltrim`, `rtrim` and `replace` are translated with the stored engine's results, including an empty search string.
 - `vgraph list` (name, source kind, governed, cache, counts; no source is opened) and `vgraph show <name>` (the stored mapping and the source status).

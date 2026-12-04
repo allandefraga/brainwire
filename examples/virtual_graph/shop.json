@@ -1,0 +1,17 @@
+{
+  "version": "1",
+  "source": {"kind": "duckdb", "path": "shop.duckdb"},
+  "governed": false,
+  "nodes": [
+    {"label": "Customer", "table": "customers", "key": ["id"],
+     "properties": {"name": "name", "region": "region"}},
+    {"label": "Product", "table": "products", "key": ["sku"],
+     "properties": {"title": "title"}}
+  ],
+  "edges": [
+    {"type": "ORDERED", "table": "orders", "key": ["order_id"],
+     "source": {"label": "Customer", "columns": ["customer_id"]},
+     "target": {"label": "Product", "columns": ["sku"]},
+     "properties": {"qty": "qty"}}
+  ]
+}
