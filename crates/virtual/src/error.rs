@@ -59,7 +59,10 @@ impl VirtualError {
             Self::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
             Self::TypeMismatch(_) => "Neo.ClientError.Statement.TypeError",
             Self::Arithmetic(_) => "Neo.ClientError.Statement.ArithmeticError",
-            Self::Mapping(_) | Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
+            // A bad mapping or missing extension fails the same way every time: drivers retry
+            // transient codes, so this one must be a client error.
+            Self::Mapping(_) => "Neo.ClientError.Statement.ArgumentError",
+            Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
             Self::Procedure(e) => match e {
                 ExecError::Syntax(_) | ExecError::Unsupported(_) => {
                     "Neo.ClientError.Statement.SyntaxError"
@@ -75,5 +78,22 @@ impl VirtualError {
             // Same code as `brainwire_bolt::session::MEMORY_REFUSED`.
             Self::Memory(_) | Self::SourceMemory(_) => "Neo.TransientError.General.MemoryPressure",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mapping_error_is_a_client_error_and_a_source_error_stays_transient() {
+        assert_eq!(
+            VirtualError::Mapping("bad".into()).code(),
+            "Neo.ClientError.Statement.ArgumentError"
+        );
+        assert_eq!(
+            VirtualError::Source("down".into()).code(),
+            "Neo.TransientError.General.DatabaseUnavailable"
+        );
     }
 }
