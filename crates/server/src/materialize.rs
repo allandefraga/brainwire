@@ -30,7 +30,7 @@ use brainwire_store::db::Database;
 use brainwire_store::graph::{self as store, NodeRecord};
 use brainwire_store::txn::{Cf, Txn};
 use brainwire_virtual::duck::{DuckSource, SourceTxn};
-use brainwire_virtual::export::{self, FullRow, Table};
+use brainwire_virtual::export::{self, FullRow, Order, Table};
 use brainwire_virtual::mapping::{SourceSpec, VirtualMapping};
 use serde::Serialize;
 
@@ -641,6 +641,15 @@ fn pipeline(
         worker.join().expect("bulk loader thread")?;
         scanned.map(|()| rows)
     })
+}
+
+/// Source order when keys repeat, so the last row of a key is the one kept; any order otherwise.
+fn scan_order(repeated: &HashSet<String>) -> Order<'static> {
+    if repeated.is_empty() {
+        Order::Any
+    } else {
+        Order::Scan
+    }
 }
 
 /// Keys that occur in more than one row of a keys file: the bulk loader merges their rows.
@@ -1572,15 +1581,20 @@ fn changed_rows(
 ) -> Result<(), String> {
     let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
     if !ordered {
+        // Source order only where it decides something: a key that repeats keeps its last row.
+        let repeats = count(
+            stxn,
+            &format!("SELECT count(key) - count(DISTINCT key) FROM {diff}"),
+        )? > 0;
+        let order = if repeats { Order::Scan } else { Order::Any };
         let only = (!all_changed || relation.is_some()).then_some(only.as_str());
-        return export::full_rows_from(stxn, t, relation, only, None, f);
+        return export::full_rows_from(stxn, t, relation, only, order, f);
     }
-    // The changed rows once, numbered in source order, then read twice: a key that repeats
-    // keeps its last row, as a first load does.
+    // The changed rows once, numbered in source order at the scan, then read twice: a key that
+    // repeats keeps its last row, as a first load does.
     let rows = export::rows_sql(stxn, t, relation, &only).map_err(src_err)?;
     stxn.execute(&format!(
-        "CREATE OR REPLACE TEMP TABLE bw_changed AS \
-         SELECT *, row_number() OVER () AS bw_ord FROM ({rows})"
+        "CREATE OR REPLACE TEMP TABLE bw_changed AS {rows}"
     ))
     .map_err(src_err)?;
     let part = |c: String| format!("(SELECT key FROM {diff} WHERE key IS NOT NULL AND {c})");
@@ -1593,7 +1607,7 @@ fn changed_rows(
             t,
             Some("bw_changed"),
             Some(&keys),
-            Some(("bw_ord", sorted)),
+            Order::Column("bw_ord", sorted),
             f,
         )?;
     }
@@ -1751,9 +1765,12 @@ impl Run<'_> {
                 // The transactional branch's scan, so rows (and ids) come in the same order.
                 let only = (changed < current).then_some(only.as_str());
                 let repeated = repeated_keys(self.stxn, &self.current_of(&table))?;
+                let order = scan_order(&repeated);
                 report.upserted = pipeline(
                     load,
-                    |push| export::full_rows(self.stxn, Table::Vertex(v), only, push),
+                    |push| {
+                        export::full_rows_from(self.stxn, Table::Vertex(v), None, only, order, push)
+                    },
                     |load, row| {
                         let props = with_nulls(names, row.props);
                         let acl = row.acl.as_ref().filter(|_| governed);
@@ -1903,7 +1920,8 @@ impl Run<'_> {
                         self.stxn
                             .execute(&format!(
                                 "CREATE OR REPLACE TEMP TABLE bw_back_{i} AS \
-                                 SELECT * FROM bw_rows_{i} UNION ALL {source}"
+                                 SELECT * FROM bw_rows_{i} \
+                                 UNION ALL SELECT * EXCLUDE (bw_ord) FROM ({source})"
                             ))
                             .map_err(src_err)?;
                         Some(format!("bw_back_{i}"))
@@ -1917,9 +1935,19 @@ impl Run<'_> {
             let ordered = self.ordered;
             if let (true, Some(load)) = (changed > 0, w.bulk.as_mut()) {
                 let repeated = repeated_keys(self.stxn, &self.current_of(&table))?;
+                let order = scan_order(&repeated);
                 report.upserted = pipeline(
                     load,
-                    |push| export::full_rows(self.stxn, Table::Edge(e), Some(&only), push),
+                    |push| {
+                        export::full_rows_from(
+                            self.stxn,
+                            Table::Edge(e),
+                            None,
+                            Some(&only),
+                            order,
+                            push,
+                        )
+                    },
                     |load, row| {
                         let again = repeated.contains(&row.key);
                         let mut props = with_nulls(names, row.props);
@@ -2979,20 +3007,23 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_new_key_keeps_its_last_row_as_a_first_load_does() {
+    fn a_repeated_key_keeps_its_last_row_in_every_kind_of_run() {
         let fx = fixture();
         let mut config = fx.config.clone();
         config.server.virtual_duckdb_threads = 4;
-        let go = |target: &str| materialize(&config, "shop", target, &opts(false, 2000)).unwrap();
-        go("mat");
-        // Each new key in two rows, `early` then `late` in source order.
+        let go = |target: &str, full: bool, bulk: bool| {
+            let mut options = opts(full, 2000);
+            options.bulk = bulk;
+            materialize(&config, "shop", target, &options).unwrap();
+        };
+        go("mat", false, true);
+        // Each new key in ten rows, the last one `late` in source order, over more than two
+        // row groups so DuckDB scans them in parallel.
         exec(
             &fx.source,
-            "INSERT INTO customers SELECT 'k' || (i % 60000), CASE WHEN i < 60000 THEN 'early'
-             ELSE 'late' END, NULL, NULL FROM range(120000) AS r(i) ORDER BY i",
+            "INSERT INTO customers SELECT 'k' || (i % 26000), CASE WHEN i < 234000 THEN 'early'
+             ELSE 'late' END, NULL, NULL FROM range(260000) AS r(i) ORDER BY i",
         );
-        go("mat");
-        go("ref");
         let late = |target: &str| {
             graph(&fx, target)
                 .nodes
@@ -3000,8 +3031,14 @@ mod tests {
                 .filter(|(p, _)| p.get("name") == Some(&s("late")))
                 .count()
         };
-        assert_eq!(late("ref"), 60_000, "a first load keeps the last row");
-        assert_eq!(late("mat"), 60_000, "so does a later run");
+        go("mat", false, true);
+        assert_eq!(late("mat"), 26_000, "a later run keeps the last row");
+        go("bulk", false, true);
+        assert_eq!(late("bulk"), 26_000, "so does a first load");
+        go("txn", false, false);
+        assert_eq!(late("txn"), 26_000, "and one through transactions");
+        go("mat", true, true);
+        assert_eq!(late("mat"), 26_000, "and --full");
     }
 
     #[test]
