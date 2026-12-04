@@ -321,6 +321,13 @@ impl VirtualMapping {
                         "table \"{name}\": https paths must name one Parquet file"
                     ));
                 }
+                if https && self.cache {
+                    return err(format!(
+                        "table \"{name}\": \"cache\": true needs each file's size and \
+                         modification time to notice a change, and an https server need not \
+                         send them; turn the cache off or read the file from object storage"
+                    ));
+                }
                 if t.format == FileFormat::Delta || t.path.ends_with('/') {
                     check_prefix(name, &t.path)?;
                 }

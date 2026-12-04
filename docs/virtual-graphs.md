@@ -620,7 +620,7 @@ the transaction reads:
 | --- | --- |
 | `duckdb` (file or directory) | fixed until restart (files added later are seen after a restart), one build at start |
 | `ducklake` | the transaction's pinned snapshot id |
-| `files` | the transaction's pinned Delta versions and Parquet file lists, compared exactly |
+| `files` | the transaction's pinned Delta versions, and each pinned Parquet file's path, size and modification time (read from the listing or a stat at `begin`, never the file's contents): a file overwritten under the same name is a new key |
 
 ```mermaid
 sequenceDiagram
@@ -662,3 +662,6 @@ every cache file and builds again: the cache is derived data.
   source's DuckDB memory can be used twice while it runs.
 - `vgraph materialize` and `vgraph create` read the source; only the serving
   process builds and reads the cache.
+- A graph whose `files` tables include an `https://` path cannot set
+  `"cache": true`: an https server need not send `Last-Modified`, so a file
+  replaced under the same URL could not be told apart. The mapping is refused.

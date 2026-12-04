@@ -430,11 +430,32 @@ fn glob(conn: &Connection, pattern: &str) -> Result<Vec<String>, VirtualError> {
     Ok(files)
 }
 
+/// Paths matching `pattern` with their size and modification time (microseconds), sorted by path.
+/// `read_blob` with `content` left out reads file metadata only (the listing, or a stat), never
+/// the bytes.
+fn stat_glob(conn: &Connection, pattern: &str) -> Result<Vec<(String, i64, i64)>, VirtualError> {
+    let mut stmt = conn
+        .prepare("SELECT filename, size, epoch_us(last_modified) FROM read_blob(?) ORDER BY 1")
+        .map_err(classify)?;
+    stmt.query_map([pattern], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(classify)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(classify)
+}
+
 /// `CREATE TEMP VIEW` pinning one table to what exists now: a Delta version, or the Parquet
 /// files a listing matched. One listing per table per transaction (one LIST call when remote).
-fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, VirtualError> {
+/// The second value names what the view reads for the cache token: each local or object-store
+/// Parquet file's size and modification time, so a file overwritten under the same name is a
+/// different token (a Delta version is immutable and the view names it already).
+fn pin_view(
+    conn: &Connection,
+    name: &str,
+    t: &FileTable,
+) -> Result<(String, String), VirtualError> {
     let view = name.replace('"', "\"\"");
     let base = t.path.trim_end_matches('/');
+    let mut stamp = String::new();
     let body = match t.format {
         FileFormat::Delta => {
             check_prefix(name, &t.path).map_err(|e| VirtualError::Mapping(e.0))?;
@@ -455,7 +476,8 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, Virt
             let dir = t.path.ends_with('/')
                 || (url_scheme(&t.path).is_none() && Path::new(&t.path).is_dir());
             let files = if url_scheme(&t.path) == Some("https") {
-                // Not listable: the one file the mapping names.
+                // Not listable: the one file the mapping names. A server need not send
+                // `Last-Modified`, so a graph reading https files is never cached (mapping).
                 vec![t.path.clone()]
             } else {
                 let pattern = if dir {
@@ -464,7 +486,12 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, Virt
                 } else {
                     t.path.clone()
                 };
-                glob(conn, &pattern)?
+                let stats = stat_glob(conn, &pattern)?;
+                stamp = stats
+                    .iter()
+                    .map(|(_, size, mtime)| format!("{size}@{mtime};"))
+                    .collect();
+                stats.into_iter().map(|(f, ..)| f).collect()
             };
             if files.is_empty() {
                 return Err(src(format!(
@@ -479,7 +506,10 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, Virt
             )
         }
     };
-    Ok(format!("CREATE OR REPLACE TEMP VIEW \"{view}\" AS {body};"))
+    Ok((
+        format!("CREATE OR REPLACE TEMP VIEW \"{view}\" AS {body};"),
+        stamp,
+    ))
 }
 
 /// A source's DuckDB instance before any query: what serving (`DuckSource::open`) and a cache
@@ -682,6 +712,7 @@ impl DuckSource {
             registry: self.registry.clone(),
             snapshot: self.snapshot,
             pins: vec![],
+            stamps: String::new(),
         };
         let body = visibility.and_then(visible_sql).unwrap_or_else(|| {
             format!(
@@ -694,7 +725,9 @@ impl DuckSource {
         // Pinned before the transaction opens: a view holds its version or file list, and a
         // `ROLLBACK` in `restart` leaves it in place.
         for (name, t) in &self.files {
-            txn.pins.push(pin_view(&txn.conn, name, t)?);
+            let (view, stamp) = pin_view(&txn.conn, name, t)?;
+            txn.pins.push(view);
+            txn.stamps += &stamp;
         }
         sql += &txn.pins.concat();
         if self.lake {
@@ -726,6 +759,8 @@ pub struct SourceTxn {
     /// A `files` source: the `CREATE TEMP VIEW` of each table, pinned to the Delta version or
     /// Parquet file list this transaction reads (a cache build replays them).
     pins: Vec<String>,
+    /// Size and modification time of every Parquet file the pins name, in pin order.
+    stamps: String,
 }
 
 impl Drop for SourceTxn {
@@ -858,12 +893,13 @@ impl SourceTxn {
     }
 
     /// What this transaction reads, as a cache built from it is keyed: a `files` source names
-    /// its pinned versions and file lists exactly, DuckLake names its snapshot, and a DuckDB file or
-    /// directory is fixed for the life of the process (`static`).
+    /// its pinned Delta versions and Parquet file lists with each file's size and modification
+    /// time, DuckLake names its snapshot, and a DuckDB file or directory is fixed for the life of
+    /// the process (`static`).
     pub fn cache_token(&self) -> String {
         // The pinned text itself, not a hash of it: two snapshots never share a token.
         if !self.pins.is_empty() {
-            return format!("files:{}", self.pins.concat());
+            return format!("files:{}|{}", self.pins.concat(), self.stamps);
         }
         match self.snapshot {
             Some(s) => format!("snapshot:{s}"),

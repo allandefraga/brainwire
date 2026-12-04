@@ -312,6 +312,66 @@ fn held_generation_survives_a_swap() {
     assert_eq!(cache_files(&root), 1);
 }
 
+/// A Parquet file overwritten under the same name (`UNLOAD … ALLOWOVERWRITE`) is a new snapshot:
+/// the token carries each file's size and modification time, not just its name.
+#[test]
+fn overwritten_parquet_file_is_a_new_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("people.parquet");
+    let w = duckdb::Connection::open_in_memory().unwrap();
+    let write = |rows: i64, name: &str| {
+        w.execute_batch(&format!(
+            "COPY (SELECT range AS id, '{name}' || range AS name FROM range({rows})) TO '{}' (FORMAT parquet);",
+            file.display()
+        ))
+        .unwrap();
+    };
+    write(3, "old");
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"files","tables":{{"people":{{"format":"parquet","path":"{}"}}}}}},
+        "cache":true,"nodes":[{{"label":"Person","table":"people","key":["id"],"properties":{{"name":"name"}}}}]}}"#,
+        file.display()
+    );
+    let g = VirtualGraph::open_with_cache(
+        "people",
+        VirtualMapping::from_json(&json).unwrap(),
+        &options(),
+        Some(&d.path().join("cache")),
+    )
+    .unwrap();
+    wait_cached(&g);
+    assert_eq!(
+        count(&mut g.begin(None).unwrap()),
+        Out::Value(Value::Int(3))
+    );
+    write(4, "new");
+    let (on, _) = explain(&g, "MATCH (p:Person) RETURN p");
+    assert!(!on, "the cache of the old file served the new one");
+    let names = |g: &VirtualGraph| {
+        norm(run(
+            &mut g.begin(None).unwrap(),
+            "MATCH (p:Person {id: 0}) RETURN p.name",
+        ))
+    };
+    assert_eq!(names(&g), ["Value(Str(\"new0\"))"]);
+    wait_cached(&g);
+    assert_eq!(
+        count(&mut g.begin(None).unwrap()),
+        Out::Value(Value::Int(4))
+    );
+    assert_eq!(names(&g), ["Value(Str(\"new0\"))"]);
+}
+
+/// An https server need not send `Last-Modified`, so a cached graph cannot read https files.
+#[test]
+fn cache_refuses_https_files() {
+    let json = r#"{"version":"1","source":{"kind":"files","tables":{"people":{"format":"parquet","path":"https://example.com/p.parquet"}}},
+        "cache":true,"nodes":[{"label":"Person","table":"people","key":["id"],"properties":{}}]}"#;
+    let e = VirtualMapping::from_json(json).unwrap_err().to_string();
+    assert!(e.contains("\"cache\": true") && e.contains("https"), "{e}");
+    VirtualMapping::from_json(&json.replace(r#""cache":true,"#, "")).unwrap();
+}
+
 /// DuckLake: a cache built at snapshot S serves only transactions pinned at S.
 #[test]
 fn ducklake_cache_follows_the_snapshot() {
