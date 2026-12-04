@@ -142,6 +142,9 @@ jobs:
       - name: Verify edge write memory admission and recovery
         run: python crates/server/tests/edge_write_memory.py --binary target/debug/brainwire
 
+      - name: Verify full-text index over Bolt
+        run: python crates/server/tests/fulltext_bolt.py --binary target/debug/brainwire
+
       - name: Verify native TLS Compose configuration
         run: python crates/server/tests/native_tls_compose_config.py
 

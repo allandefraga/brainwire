@@ -28,8 +28,20 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
             "sourceTable",
             "sources",
         ]),
-        "db.indexes" => Ok(&["label", "property", "state", "name", "entityType"]),
-        "db.showIndexes" => Ok(&["name", "state", "entityType", "labelsOrTypes", "properties"]),
+        "db.indexes" => Ok(&["label", "property", "state", "name", "entityType", "type"]),
+        "db.showIndexes" => Ok(&[
+            "name",
+            "state",
+            "entityType",
+            "labelsOrTypes",
+            "properties",
+            "type",
+            "populationPercent",
+            "options",
+            "documents",
+            "truncatedDocuments",
+        ]),
+        "db.index.fulltext.listAvailableAnalyzers" => Ok(&["analyzer", "description", "stopwords"]),
         "db.labels" => Ok(&["label"]),
         "db.relationshipTypes" => Ok(&["relationshipType"]),
         "db.propertyKeys" => Ok(&["propertyKey"]),
@@ -275,6 +287,7 @@ pub(super) fn validate(
         name,
         "db.indexes"
             | "db.showIndexes"
+            | "db.index.fulltext.listAvailableAnalyzers"
             | "db.memory"
             | "db.schema"
             | "db.commitState"
@@ -731,23 +744,78 @@ pub(super) fn run(
         };
         return Ok(vec![bind(values)?]);
     }
-    if matches!(name, "db.indexes" | "db.showIndexes") {
-        let bind_index = |label: &str, property: &str, state: &str, index: &str, entity: &str| {
-            if name == "db.showIndexes" {
+    if name == "db.index.fulltext.listAvailableAnalyzers" {
+        return Analyzer::ALL
+            .iter()
+            .map(|a| {
                 bind(vec![
-                    value(Value::Str(index.into())),
-                    value(Value::Str(state.into())),
-                    value(Value::Str(entity.to_ascii_uppercase())),
-                    value(Value::List(vec![Value::Str(label.into())])),
-                    value(Value::List(vec![Value::Str(property.into())])),
+                    value(Value::Str(a.name().into())),
+                    value(Value::Str(a.description().into())),
+                    value(Value::List(vec![])),
+                ])
+            })
+            .collect();
+    }
+    if matches!(name, "db.indexes" | "db.showIndexes") {
+        /// One inventory row; `percent` and `counters` are `None` where they are null.
+        struct Index<'a> {
+            label: &'a str,
+            property: &'a str,
+            state: &'a str,
+            name: &'a str,
+            entity: &'a str,
+            kind: &'a str,
+            percent: Option<f64>,
+            fulltext: Option<(
+                &'a brainwire_core::schema::FulltextIndex,
+                Option<(u64, u64)>,
+            )>,
+        }
+        let bind_index = |i: Index| {
+            if name == "db.showIndexes" {
+                let (properties, options, documents, truncated) = match i.fulltext {
+                    Some((ft, counters)) => (
+                        ft.fields.iter().map(|f| Value::Str(f.clone())).collect(),
+                        Value::Map(BTreeMap::from([
+                            ("analyzer".into(), Value::Str(ft.analyzer.name().into())),
+                            ("k1".into(), Value::Float(brainwire_core::fulltext::K1)),
+                            ("b".into(), Value::Float(brainwire_core::fulltext::B)),
+                        ])),
+                        counters.map(|c| c.0),
+                        counters.map(|c| c.1),
+                    ),
+                    None => (
+                        vec![Value::Str(i.property.into())],
+                        Value::Map(BTreeMap::new()),
+                        None,
+                        None,
+                    ),
+                };
+                let count = |n: Option<u64>| match n.map(i64::try_from) {
+                    Some(Ok(n)) => Ok(Value::Int(n)),
+                    Some(Err(_)) => Err(semantic("index counter exceeds Cypher integer capacity")),
+                    None => Ok(Value::Null),
+                };
+                bind(vec![
+                    value(Value::Str(i.name.into())),
+                    value(Value::Str(i.state.into())),
+                    value(Value::Str(i.entity.to_ascii_uppercase())),
+                    value(Value::List(vec![Value::Str(i.label.into())])),
+                    value(Value::List(properties)),
+                    value(Value::Str(i.kind.into())),
+                    value(i.percent.map_or(Value::Null, Value::Float)),
+                    value(options),
+                    value(count(documents)?),
+                    value(count(truncated)?),
                 ])
             } else {
                 bind(vec![
-                    value(Value::Str(label.into())),
-                    value(Value::Str(property.into())),
-                    value(Value::Str(state.into())),
-                    value(Value::Str(index.into())),
-                    value(Value::Str(entity.into())),
+                    value(Value::Str(i.label.into())),
+                    value(Value::Str(i.property.into())),
+                    value(Value::Str(i.state.into())),
+                    value(Value::Str(i.name.into())),
+                    value(Value::Str(i.entity.into())),
+                    value(Value::Str(i.kind.into())),
                 ])
             }
         };
@@ -761,35 +829,76 @@ pub(super) fn run(
                 "declared_only"
             }
         };
+        let percent = |state: &str| (state != "populating").then_some(100.0);
         let mut rows = Vec::new();
         for ty in &ctx.catalog.node_types {
             for field in &ty.indexed {
-                rows.push(bind_index(
-                    &ty.label,
-                    field,
-                    state(ty, field),
-                    &ty.index_name(field),
-                    "node",
-                )?);
+                let st = state(ty, field);
+                rows.push(bind_index(Index {
+                    label: &ty.label,
+                    property: field,
+                    state: st,
+                    name: &ty.index_name(field),
+                    entity: "node",
+                    kind: "RANGE",
+                    percent: percent(st),
+                    fulltext: None,
+                })?);
             }
         }
         for ty in &ctx.catalog.edge_types {
             for index in &ty.property_indexes {
-                rows.push(bind_index(
-                    &ty.name,
-                    &index.property,
-                    match index.state {
-                        brainwire_core::schema::RelationshipIndexState::Populating => "populating",
-                        brainwire_core::schema::RelationshipIndexState::Ready => {
-                            "scalar_range_ready"
-                        }
-                        brainwire_core::schema::RelationshipIndexState::Failed => {
-                            "failed_value_too_large"
-                        }
-                    },
-                    &index.name,
-                    "relationship",
+                let st = match index.state {
+                    brainwire_core::schema::RelationshipIndexState::Populating => "populating",
+                    brainwire_core::schema::RelationshipIndexState::Ready => "scalar_range_ready",
+                    brainwire_core::schema::RelationshipIndexState::Failed => {
+                        "failed_value_too_large"
+                    }
+                };
+                rows.push(bind_index(Index {
+                    label: &ty.name,
+                    property: &index.property,
+                    state: st,
+                    name: &index.name,
+                    entity: "relationship",
+                    kind: "RANGE",
+                    percent: percent(st).filter(|_| st != "failed_value_too_large"),
+                    fulltext: None,
+                })?);
+            }
+        }
+        for ty in &ctx.catalog.node_types {
+            for ft in &ty.fulltext {
+                let st = match ft.state {
+                    brainwire_core::schema::FulltextState::Populating => "populating",
+                    brainwire_core::schema::FulltextState::Ready => "fulltext_ready",
+                };
+                // Corpus statistics span hidden documents, so a reader gets null.
+                let counters = ctx.visibility.is_none().then(|| {
+                    let stats = ctx.txn.fulltext_stats(ft.id);
+                    (stats.documents, stats.truncated)
+                });
+                let percent = f64::from(brainwire_store::fulltext::population_percent(
+                    ctx.txn, ty, ft,
                 )?);
+                // `db.indexes` lists one row per covered field.
+                let fields: Vec<&str> = if name == "db.showIndexes" {
+                    vec![""]
+                } else {
+                    ft.fields.iter().map(String::as_str).collect()
+                };
+                for field in fields {
+                    rows.push(bind_index(Index {
+                        label: &ty.label,
+                        property: field,
+                        state: st,
+                        name: &ft.name,
+                        entity: "node",
+                        kind: "FULLTEXT",
+                        percent: Some(percent),
+                        fulltext: Some((ft, counters)),
+                    })?);
+                }
             }
         }
         return Ok(rows);

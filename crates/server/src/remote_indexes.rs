@@ -5,7 +5,8 @@ use brainwire_tui::{IndexSummary, IndexesSnapshot};
 
 const QUERY: &str = "CALL db.indexes()";
 const LEGACY_FIELDS: [&str; 4] = ["label", "property", "state", "name"];
-const FIELDS: [&str; 5] = ["label", "property", "state", "name", "entityType"];
+const ENTITY_FIELDS: [&str; 5] = ["label", "property", "state", "name", "entityType"];
+const FIELDS: [&str; 6] = ["label", "property", "state", "name", "entityType", "type"];
 const MAX_WIRE: usize = 128 * 1024;
 const MAX_ROWS: usize = 200;
 
@@ -37,13 +38,16 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
                 .collect(),
         )
     };
-    let has_entity_type = if metadata.get("fields") == Some(&fields(&FIELDS)) {
-        true
-    } else if metadata.get("fields") == Some(&fields(&LEGACY_FIELDS)) {
-        false
-    } else {
-        return Err("indexes RUN returned unexpected fields".into());
-    };
+    // Columns the server sends: 4 (legacy), 5 (+ entityType), 6 (+ type).
+    let columns = [
+        (&LEGACY_FIELDS[..], 4),
+        (&ENTITY_FIELDS[..], 5),
+        (&FIELDS[..], 6),
+    ]
+    .into_iter()
+    .find(|(names, _)| metadata.get("fields") == Some(&fields(names)))
+    .map(|(_, n)| n)
+    .ok_or("indexes RUN returned unexpected fields")?;
     client.send(
         0x3f,
         vec![PackValue::Map(vec![("n".into(), PackValue::Int(-1))])],
@@ -55,9 +59,10 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
             if snapshot.indexes.len() >= MAX_ROWS {
                 return Err("index snapshot exceeds 200 rows".into());
             }
-            let index = decode_record(response, has_entity_type)?;
+            let index = decode_record(response, columns)?;
             if snapshot.indexes.iter().any(|old| {
                 old.entity_type == index.entity_type
+                    && old.kind == index.kind
                     && old.label == index.label
                     && old.property == index.property
             }) {
@@ -77,33 +82,34 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
     Ok(snapshot)
 }
 
-fn decode_record(value: PackValue, has_entity_type: bool) -> Result<IndexSummary, String> {
+fn decode_record(value: PackValue, columns: usize) -> Result<IndexSummary, String> {
     let PackValue::Struct { tag: 0x71, fields } = value else {
         return Err("expected index RECORD".into());
     };
     let [PackValue::List(row)] = fields.as_slice() else {
         return Err("expected one index row list".into());
     };
-    let (label, property, state, entity_type) = match row.as_slice() {
-        [PackValue::String(label), PackValue::String(property), PackValue::String(state), PackValue::String(_)]
-            if !has_entity_type =>
-        {
-            (label, property, state, "node")
-        }
-        [PackValue::String(label), PackValue::String(property), PackValue::String(state), PackValue::String(_), PackValue::String(entity_type)]
-            if has_entity_type =>
-        {
-            (label, property, state, entity_type.as_str())
-        }
-        _ => return Err("unexpected index row layout".into()),
-    };
-    let valid = match entity_type {
-        "node" => matches!(
-            state.as_str(),
+    let strings: Option<Vec<&str>> = row
+        .iter()
+        .map(|v| match v {
+            PackValue::String(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let strings = strings
+        .filter(|s| s.len() == columns)
+        .ok_or("unexpected index row layout")?;
+    let (label, property, state) = (strings[0], strings[1], strings[2]);
+    let entity_type = strings.get(4).copied().unwrap_or("node");
+    let kind = strings.get(5).copied().unwrap_or("RANGE");
+    let valid = match (entity_type, kind) {
+        ("node", "RANGE") => matches!(
+            state,
             "scalar_equality_ready" | "declared_only" | "populating"
         ),
-        "relationship" => matches!(
-            state.as_str(),
+        ("node", "FULLTEXT") => matches!(state, "fulltext_ready" | "populating"),
+        ("relationship", "RANGE") => matches!(
+            state,
             "scalar_range_ready" | "populating" | "failed_value_too_large"
         ),
         _ => false,
@@ -113,9 +119,10 @@ fn decode_record(value: PackValue, has_entity_type: bool) -> Result<IndexSummary
     }
     Ok(IndexSummary {
         entity_type: entity_type.into(),
-        label: label.clone(),
-        property: property.clone(),
-        state: state.clone(),
+        kind: kind.into(),
+        label: label.into(),
+        property: property.into(),
+        state: state.into(),
     })
 }
 
@@ -249,10 +256,10 @@ mod tests {
     }
     #[test]
     fn strict_row_shape_and_states_preserve_catalog_strings() {
-        let decoded = decode_record(record(row("\x1b[31m", "declared_only")), false).unwrap();
+        let decoded = decode_record(record(row("\x1b[31m", "declared_only")), 4).unwrap();
         assert_eq!(decoded.label, "\x1b[31m");
         assert_eq!(
-            decode_record(record(row("", "scalar_equality_ready")), false)
+            decode_record(record(row("", "scalar_equality_ready")), 4)
                 .unwrap()
                 .label,
             ""
@@ -263,14 +270,14 @@ mod tests {
             PackValue::List(vec![PackValue::Null; 3]),
             PackValue::String("A".into()),
         ] {
-            assert!(decode_record(record(bad), false).is_err());
+            assert!(decode_record(record(bad), 4).is_err());
         }
         assert!(decode_record(
             PackValue::Struct {
                 tag: 0x71,
                 fields: vec![row("A", "declared_only"), PackValue::Null]
             },
-            false
+            4
         )
         .is_err());
     }
@@ -290,7 +297,7 @@ mod tests {
         ));
         bytes.extend(success_bytes(vec![]));
         let fields = PackValue::List(
-            FIELDS
+            ENTITY_FIELDS
                 .iter()
                 .map(|name| PackValue::String((*name).into()))
                 .collect(),
@@ -301,9 +308,44 @@ mod tests {
         assert_eq!(snapshot.indexes[0].entity_type, "node");
         assert_eq!(snapshot.indexes[1].entity_type, "relationship");
         server.join().unwrap();
-        assert!(
-            decode_record(record(modern("scalar_range_ready", "unknown".into())), true).is_err()
+        assert!(decode_record(record(modern("scalar_range_ready", "unknown".into())), 5).is_err());
+    }
+
+    #[test]
+    fn a_scalar_and_a_fulltext_index_on_one_property_decode_into_two_summaries() {
+        let six = |state: &str, kind: &str| {
+            PackValue::List(
+                ["Item", "name", state, "idx", "node", kind]
+                    .map(|v| PackValue::String(v.into()))
+                    .to_vec(),
+            )
+        };
+        let mut bytes = message(0x71, six("scalar_equality_ready", "RANGE"));
+        bytes.extend(message(0x71, six("fulltext_ready", "FULLTEXT")));
+        bytes.extend(success_bytes(vec![]));
+        let fields = PackValue::List(
+            FIELDS
+                .iter()
+                .map(|name| PackValue::String((*name).into()))
+                .collect(),
         );
+        let (address, server) = fake(bytes, fields);
+        let snapshot = indexes(&address, "selected", 1000).unwrap();
+        assert_eq!(
+            snapshot
+                .indexes
+                .iter()
+                .map(|i| (i.kind.as_str(), i.state.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("RANGE", "scalar_equality_ready"),
+                ("FULLTEXT", "fulltext_ready")
+            ]
+        );
+        server.join().unwrap();
+        // The full-text state is valid for FULLTEXT only.
+        assert!(decode_record(record(six("fulltext_ready", "RANGE")), 6).is_err());
+        assert!(decode_record(record(six("scalar_equality_ready", "FULLTEXT")), 6).is_err());
     }
 
     #[test]

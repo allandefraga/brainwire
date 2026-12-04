@@ -11,6 +11,8 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexSummary {
     pub entity_type: String,
+    /// `RANGE` or `FULLTEXT`; a scalar and a full-text index may share a property.
+    pub kind: String,
     pub label: String,
     pub property: String,
     pub state: String,
@@ -44,6 +46,7 @@ impl State {
                     .and_then(|old| {
                         snapshot.indexes.iter().position(|new| {
                             new.entity_type == old.entity_type
+                                && new.kind == old.kind
                                 && new.label == old.label
                                 && new.property == old.property
                         })
@@ -136,7 +139,7 @@ pub(crate) fn render_at(
         .map(|(offset, index)| {
             let selected = start + offset == state.selected;
             let status = match index.state.as_str() {
-                "scalar_equality_ready" => lang.choose("PRONTO", "READY"),
+                "scalar_equality_ready" | "fulltext_ready" => lang.choose("PRONTO", "READY"),
                 "populating" => lang.choose("POPULANDO", "POPULATING"),
                 "scalar_range_ready" => lang.choose("FAIXA PRONTA", "RANGE READY"),
                 "failed_value_too_large" => lang.choose("VALOR GRANDE", "VALUE TOO LARGE"),
@@ -287,6 +290,7 @@ mod tests {
             indexes: (0..count)
                 .map(|i| IndexSummary {
                     entity_type: "node".into(),
+                    kind: "RANGE".into(),
                     label: format!("Type{i}"),
                     property: "name".into(),
                     state: if i % 2 == 0 {
@@ -316,6 +320,24 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+    #[test]
+    fn selection_tells_a_scalar_from_a_fulltext_index_on_the_same_property() {
+        let scalar = sample(1).indexes.remove(0);
+        let fulltext = IndexSummary {
+            kind: "FULLTEXT".into(),
+            state: "fulltext_ready".into(),
+            ..scalar.clone()
+        };
+        let mut state = State::new(IndexesSnapshot {
+            indexes: vec![scalar.clone(), fulltext.clone()],
+        });
+        state.selected = 1;
+        state.refresh(Ok(IndexesSnapshot {
+            indexes: vec![fulltext, scalar],
+        }));
+        assert_eq!(state.selected, 0);
+        assert!(text(&mut state, Language::En, 120, 30).contains("READY"));
     }
     #[test]
     fn relationship_selection_survives_refresh_and_explains_each_state() {

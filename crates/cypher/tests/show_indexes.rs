@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{
     execute, execute_with_limits, parse, ExecError, ExecutionLimits, Out, QueryAccess,
@@ -153,7 +154,7 @@ fn show_indexes_returns_exact_existing_columns_rows_and_population_states() {
         assert_eq!(actual, expected);
         assert_eq!(
             actual.fields,
-            ["label", "property", "state", "name", "entityType"]
+            ["label", "property", "state", "name", "entityType", "type"]
         );
         for (name, entity, state) in [
             (
@@ -256,4 +257,184 @@ fn projected_inventory_accounts_for_lists_and_releases_pool_after_refusal() {
         run(),
         Err(ExecError::MemoryLimit { limit: 8192, .. })
     ));
+}
+
+fn s(v: &str) -> Out {
+    Out::Value(Value::Str(v.into()))
+}
+
+fn v(v: Value) -> Out {
+    Out::Value(v)
+}
+
+const SHOW: &str = "SHOW INDEXES YIELD name, state, type, entityType, labelsOrTypes, properties, \
+    populationPercent, options, documents, truncatedDocuments WHERE name = 'item_text' \
+    RETURN state, type, entityType, labelsOrTypes, properties, populationPercent, options, \
+    documents, truncatedDocuments";
+
+fn full_text_db() -> (tempfile::TempDir, Database) {
+    let (dir, db) = setup();
+    execute(
+        &db,
+        "CREATE FULLTEXT INDEX item_text FOR (n:Item) ON EACH [n.name, n.body]",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    (dir, db)
+}
+
+fn options() -> Value {
+    Value::Map(BTreeMap::from([
+        ("analyzer".into(), Value::Str("standard-folding".into())),
+        ("k1".into(), Value::Float(1.2)),
+        ("b".into(), Value::Float(0.75)),
+    ]))
+}
+
+fn strs(items: &[&str]) -> Value {
+    Value::List(items.iter().map(|i| Value::Str((*i).into())).collect())
+}
+
+#[test]
+fn show_indexes_lists_fulltext_with_counters() {
+    let (_dir, db) = full_text_db();
+    let populating = execute(&db, SHOW, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        populating.rows,
+        vec![vec![
+            s("populating"),
+            s("FULLTEXT"),
+            s("NODE"),
+            v(strs(&["Item"])),
+            v(strs(&["name", "body"])),
+            v(Value::Float(0.0)),
+            v(options()),
+            v(Value::Int(0)),
+            v(Value::Int(0)),
+        ]]
+    );
+    // Three documents, one over the distinct-term limit (flagged truncated).
+    let big = (0..4097)
+        .map(|n| format!("w{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params = BTreeMap::from([("big".into(), Value::Str(big))]);
+    execute(
+        &db,
+        "UNWIND [['a','alpha'],['b','beta'],['c',$big]] AS r CREATE (:Item {entity_id: r[0], name: r[1]})",
+        &params,
+    )
+    .unwrap();
+    db.build_pending_indexes().unwrap();
+    let expected = vec![vec![
+        s("fulltext_ready"),
+        s("FULLTEXT"),
+        s("NODE"),
+        v(strs(&["Item"])),
+        v(strs(&["name", "body"])),
+        v(Value::Float(100.0)),
+        v(options()),
+        v(Value::Int(3)),
+        v(Value::Int(1)),
+    ]];
+    assert_eq!(execute(&db, SHOW, &BTreeMap::new()).unwrap().rows, expected);
+
+    // Corpus statistics are global: a reader under visibility sees null.
+    let mut tx = QueryTransaction::begin(&db)
+        .unwrap()
+        .with_read_visibility(ReadVisibility {
+            principals: vec!["reader".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut row = tx.run(SHOW, &BTreeMap::new()).unwrap().rows.remove(0);
+    assert_eq!(row.split_off(7), vec![v(Value::Null), v(Value::Null)]);
+    assert_eq!(row[0], s("fulltext_ready"));
+
+    // `db.indexes` has one row per field, typed.
+    let rows = execute(
+        &db,
+        "CALL db.indexes() YIELD label, property, state, name, entityType, type RETURN label, property, state, name, entityType, type",
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .rows;
+    let full_text: Vec<_> = rows.iter().filter(|r| r[5] == s("FULLTEXT")).collect();
+    assert_eq!(full_text.len(), 2);
+    for (row, field) in full_text.iter().zip(["name", "body"]) {
+        assert_eq!(
+            **row,
+            vec![
+                s("Item"),
+                s(field),
+                s("fulltext_ready"),
+                s("item_text"),
+                s("node"),
+                s("FULLTEXT")
+            ]
+        );
+    }
+    assert!(rows
+        .iter()
+        .filter(|r| r[5] != s("FULLTEXT"))
+        .all(|r| r[5] == s("RANGE")));
+}
+
+#[test]
+fn existing_rows_carry_range_type_and_empty_options() {
+    let (_dir, db) = setup();
+    db.build_pending_indexes().unwrap();
+    let rows = execute(
+        &db,
+        "SHOW INDEXES YIELD name, type, populationPercent, options, documents, truncatedDocuments \
+         RETURN name, type, populationPercent, options, documents, truncatedDocuments",
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .rows;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row[1], s("RANGE"));
+        assert_eq!(row[2], v(Value::Float(100.0)));
+        assert_eq!(row[3], v(Value::Map(BTreeMap::new())));
+        assert_eq!(row[4..], [v(Value::Null), v(Value::Null)]);
+    }
+    let (_dir, db) = setup(); // not built yet: populating has no percent
+    let rows = execute(
+        &db,
+        "SHOW INDEXES YIELD populationPercent RETURN populationPercent",
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .rows;
+    assert!(rows.iter().all(|r| r[0] == v(Value::Null)));
+}
+
+#[test]
+fn list_available_analyzers() {
+    let (_dir, db) = setup();
+    let rows = execute(
+        &db,
+        "CALL db.index.fulltext.listAvailableAnalyzers() YIELD analyzer, description, stopwords RETURN analyzer, description, stopwords",
+        &BTreeMap::new(),
+    )
+    .unwrap()
+    .rows;
+    let names: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(names, [s("standard-folding"), s("standard-no-stop-words")]);
+    for row in &rows {
+        assert!(matches!(&row[1], Out::Value(Value::Str(d)) if !d.is_empty()));
+        assert_eq!(row[2], v(Value::List(vec![])));
+    }
+    // A plain reader may list them.
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    tx.run_with_access(
+        "CALL db.index.fulltext.listAvailableAnalyzers() YIELD analyzer RETURN analyzer",
+        &BTreeMap::new(),
+        QueryAccess {
+            write: false,
+            instance_admin: false,
+        },
+    )
+    .unwrap();
 }
