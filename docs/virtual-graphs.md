@@ -664,7 +664,8 @@ graph TD
   another `table_uuid` (dropped and created again, or renamed and replaced); a
   snapshot in the range did more than insert and delete rows (a table created,
   altered or dropped, a compaction, inlined data flushed to files); the mapping or
-  the Brainwire or DuckDB version changed; or a mapped column is named
+  the Brainwire or DuckDB version changed (by version number: two builds of the
+  same version count as one); or a mapped column is named
   `snapshot_id`, `rowid` or `change_type`. A table whose touched keys repeat in the
   source is hashed alone. Files added with `ducklake_add_data_files` are fed like
   inserts; DuckLake does not see a later change to such a file made outside it,
@@ -683,8 +684,10 @@ graph TD
   path such as `FROM 'orders.parquet'`, a table function, a table macro, the
   catalog schemas, another database), a `CURRENT_*` value, or a function DuckDB
   does not declare `CONSISTENT` (`now`, `random`, a macro). A view over the file's
-  own tables with ordinary functions does not stop the skip. Not on Windows: there
-  every run hashes.
+  own tables with ordinary functions does not stop the skip. A view whose rows are
+  not fixed by its tables (`USING SAMPLE` without `REPEATABLE`, `LIMIT` without
+  `ORDER BY`) is not detected: a skipped run keeps the rows the last hashing run
+  read. Not on Windows: there every run hashes.
 - `hash`: the key and hash of every source row, compared inside DuckDB (below).
   `--no-feed` forces it for every table. The tests compare the stored graph of both
   ways, every column family, after inserts, updates, deletes, key changes, moved

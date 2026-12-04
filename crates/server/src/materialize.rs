@@ -951,6 +951,9 @@ fn lake_plan(
             "snapshots between {prev} and {cur} were expired"
         )));
     }
+    if now.lake_tables.is_empty() {
+        return Ok(Err("the DuckLake table ids could not be read".into()));
+    }
     if let Some((name, _)) = now
         .lake_tables
         .iter()
@@ -1107,7 +1110,9 @@ fn open_views(stxn: &mut SourceTxn) -> Result<HashSet<String>, String> {
             if !(catalog.is_empty() || catalog == db_l) {
                 return false;
             }
-            if catalog.is_empty() && from.is_empty() && ctes.contains(&table) {
+            // CTE names are not tracked by scope: one that looks like a path is not trusted.
+            let path_like = table.contains(['.', '/', '\\', ':', '*']);
+            if catalog.is_empty() && from.is_empty() && ctes.contains(&table) && !path_like {
                 return true;
             }
             let schemas = if from.is_empty() {
@@ -1206,7 +1211,8 @@ fn walk_view(
         J::Object(map) => {
             let field = |k: &str| map.get(k).and_then(J::as_str).unwrap_or_default();
             match field("type") {
-                "TABLE_FUNCTION" => return false,
+                // `SHOW_REF`: `FROM (SHOW …)` reads the catalog, which other files change.
+                "TABLE_FUNCTION" | "SHOW_REF" => return false,
                 "BASE_TABLE"
                     if !own(
                         field("catalog_name"),
@@ -2979,6 +2985,12 @@ mod tests {
             "SELECT * FROM information_schema.tables",
             "SELECT * FROM nodes.main.customers",
             "SELECT plus_one(qty) AS q FROM bought",
+            &format!(
+                "SELECT * FROM '{p}' UNION ALL SELECT * FROM \
+                 (WITH \"{p}\" AS (SELECT 1 AS a) SELECT * FROM \"{p}\") WHERE false",
+                p = parquet.display()
+            ),
+            "SELECT * FROM (SHOW ALL TABLES)",
         ] {
             // Both files attached, so a view can name the other one.
             duckdb::Connection::open_in_memory()
