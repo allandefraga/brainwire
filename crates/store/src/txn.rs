@@ -176,6 +176,7 @@ impl Committer {
 fn copy_error(error: &StoreError) -> StoreError {
     match error {
         StoreError::Rocks(error) => StoreError::Rocks(error.clone()),
+        StoreError::UncertainWrite(message) => StoreError::UncertainWrite(message.clone()),
         other => StoreError::Corrupt(other.to_string()),
     }
 }
@@ -231,6 +232,12 @@ struct CommitState {
     /// Last sequence of a write after which RocksDB counted a WAL sync.
     #[cfg(test)]
     synced_through: u64,
+    /// Panics the next group's leader after its write, outside the lock.
+    #[cfg(test)]
+    panic_after_group_write: bool,
+    /// Panics the next group commit while it joins the queue.
+    #[cfg(test)]
+    panic_on_enqueue: bool,
     // RAM commit state cannot be trusted after an ambiguous RocksDB error.
     unknown_write: bool,
     #[cfg(any(test, feature = "test-fault-injection"))]
@@ -1046,11 +1053,18 @@ impl<'db> Txn<'db> {
             .checked_add(1)
             .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?;
         put_marker(db, &mut batch, seq)?;
-        st.assigned = seq;
         // Recorded now, before the write: a later committer must see this
         // one's keys to lose to it. If the write fails, the store is
         // quarantined until reopen and this history no longer matters.
+        // Recorded before the sequence is taken: a panic in here leaves no
+        // gap, only history for a sequence the next commit reuses, which can
+        // add a conflict but never hide one.
+        #[cfg(test)]
+        if std::mem::take(&mut st.panic_on_enqueue) {
+            panic!("injected panic while recording the commit's history");
+        }
         st.record_history(seq, &self.writes);
+        st.assigned = seq;
         st.queue.push((seq, batch));
         st.release(self.registered, self.writer);
         self.done = true;
@@ -1182,6 +1196,33 @@ impl Database {
     }
 }
 
+/// Fails the group if its leader unwinds before publishing it, so no member,
+/// later commit, checkpoint or drain waits for a publication that never comes.
+struct LeaderUnwind<'a> {
+    committer: &'a Committer,
+    last: u64,
+}
+
+impl Drop for LeaderUnwind<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut st = self.committer.lock();
+        st.writing = false;
+        if st.seq < self.last && !st.unknown_write {
+            // The write may or may not have happened.
+            st.unknown_write = true;
+            st.queue.clear();
+            st.failed = Some((
+                self.last,
+                StoreError::UncertainWrite("the commit group's writer panicked".into()),
+            ));
+        }
+        self.committer.changed.notify_all();
+    }
+}
+
 impl Committer {
     /// Lead one group: write the whole queue as one synced batch outside the
     /// lock, then publish it. The caller's own commit is in the queue.
@@ -1194,15 +1235,20 @@ impl Committer {
         let last = group.last().expect("the leader's commit is queued").0;
         st.writing = true;
         #[cfg(test)]
-        let (gate, fail, syncs) = {
+        let (gate, fail, syncs, panic_after_write) = {
             st.largest_group = st.largest_group.max(group.len());
             (
                 st.after_write.take(),
                 st.fail_group_write.take(),
                 db.wal_syncs(),
+                std::mem::take(&mut st.panic_after_group_write),
             )
         };
         drop(st);
+        let _unwind = LeaderUnwind {
+            committer: self,
+            last,
+        };
         let written =
             concat(group.into_iter().map(|(_, batch)| batch).collect()).and_then(|batch| {
                 #[cfg(test)]
@@ -1216,6 +1262,10 @@ impl Committer {
         #[cfg(test)]
         if let Some(gate) = gate {
             let _ = gate.recv();
+        }
+        #[cfg(test)]
+        if panic_after_write {
+            panic!("injected panic after the group write");
         }
         let mut st = self.lock();
         st.writing = false;
@@ -2400,6 +2450,97 @@ mod group_commit_tests {
         assert_eq!(txn.get(Cf::Note, b"leader").unwrap(), Some(vec![1]));
         assert_eq!(txn.get(Cf::Note, b"first").unwrap(), None);
         assert_eq!(txn.get(Cf::Note, b"other").unwrap(), None);
+    }
+
+    /// Waits at most ten seconds for a commit running on another thread.
+    /// A blocked commit would also block the test's thread scope forever, so
+    /// a timeout aborts the test binary instead of hanging it.
+    fn result_within<T>(receiver: &std::sync::mpsc::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| {
+                eprintln!("a commit blocked instead of failing");
+                std::process::abort()
+            })
+    }
+
+    #[test]
+    fn a_leader_that_panics_after_its_write_fails_its_group_without_blocking_anyone() {
+        let (dir, res, db) = open();
+        let (release, gate) = std::sync::mpsc::channel();
+        db.committer.lock().after_write = Some(gate);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let mut zero = db.begin();
+            zero.put(Cf::Note, b"zero".to_vec(), vec![0]);
+            let zero = scope.spawn(move || zero.commit());
+            until(db, |st| st.writing);
+            // The next group (two members) has a leader that panics after writing.
+            db.committer.lock().panic_after_group_write = true;
+            let (sender, results) = std::sync::mpsc::channel();
+            let members: Vec<_> = [b"first", b"other"]
+                .into_iter()
+                .enumerate()
+                .map(|(queued, key)| {
+                    let mut txn = db.begin();
+                    txn.put(Cf::Note, key.to_vec(), vec![1]);
+                    let sender = sender.clone();
+                    let member = scope.spawn(move || {
+                        let result = txn.commit();
+                        let _ = sender.send(result.map_err(|error| error.to_string()));
+                    });
+                    until(db, |st| st.queue.len() == queued + 1);
+                    member
+                })
+                .collect();
+            release.send(()).unwrap();
+            assert_eq!(zero.join().unwrap().unwrap(), 1);
+            // One member led and panicked; the other learns its outcome is unknown.
+            let outcome = result_within(&results);
+            assert!(outcome.unwrap_err().contains("outcome unknown"));
+            let panicked = members
+                .into_iter()
+                .map(|member| member.join().is_err())
+                .filter(|panicked| *panicked)
+                .count();
+            assert_eq!(panicked, 1);
+            // Later work fails cleanly instead of waiting for the lost leader.
+            let (sender, later) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let mut txn = db.begin();
+                txn.put(Cf::Note, b"later".to_vec(), vec![2]);
+                let _ = sender.send(txn.commit().is_err());
+            });
+            assert!(result_within(&later));
+            let checkpoint = dir.path().join("checkpoint");
+            assert!(db.checkpoint(&checkpoint).is_err());
+        });
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        // The group was written: no gap, and the next commit continues after it.
+        assert_eq!(db.commit_sequence(), Some(3));
+        let mut next = db.begin();
+        next.put(Cf::Note, b"next".to_vec(), vec![3]);
+        assert_eq!(next.commit().unwrap(), 4);
+    }
+
+    #[test]
+    fn a_panic_while_joining_the_queue_leaves_no_sequence_gap() {
+        let (dir, res, db) = open();
+        db.committer.lock().panic_on_enqueue = true;
+        std::thread::scope(|scope| {
+            let db = &db;
+            let mut lost = db.begin();
+            lost.put(Cf::Note, b"lost".to_vec(), vec![0]);
+            assert!(scope.spawn(move || lost.commit()).join().is_err());
+        });
+        let mut next = db.begin();
+        next.put(Cf::Note, b"next".to_vec(), vec![1]);
+        assert_eq!(next.commit().unwrap(), 1);
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert_eq!(db.commit_sequence(), Some(1));
+        assert_eq!(db.begin().get(Cf::Note, b"lost").unwrap(), None);
     }
 
     #[test]

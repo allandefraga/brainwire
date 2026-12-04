@@ -15,6 +15,13 @@
   rows/s, and `MERGE (a)-[e]->(b) SET e += map` on existing relationships from
   125K to 201K rows/s; commit is 2–5% of such a transaction, so most of that is
   the read reductions. `benchmarks/merge_load.py` replays these shapes.
+  If a group's writer fails or panics, every commit in that group reports
+  `CommitOutcomeUnknown` and later commits fail until the store is reopened,
+  instead of waiting forever. Two error kinds changed: `SET` on a node whose
+  label is absent from the catalog (an inconsistent catalog) is now a
+  `Neo.DatabaseError.General.UnknownError` instead of a semantic client error,
+  and updating a relationship that must exist reports "relationship no longer
+  exists" before a missing endpoint's node-not-found error.
 
 ## 0.29.0-beta.1 — experimental candidate
 

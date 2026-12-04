@@ -137,6 +137,9 @@ pub enum StoreError {
     Checkpoint(String),
     #[error("corrupt data: {0}")]
     Corrupt(String),
+    /// A commit write that may or may not have reached disk.
+    #[error("storage write outcome unknown: {0}")]
+    UncertainWrite(String),
 }
 
 pub struct Database {

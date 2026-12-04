@@ -1394,8 +1394,10 @@ fn commit_error(error: ExecError) -> EngineError {
     let unknown = matches!(
         &error,
         ExecError::Graph(
-            GraphError::Store(StoreError::Rocks(_))
-                | GraphError::Txn(TxnError::Store(StoreError::Rocks(_)))
+            GraphError::Store(StoreError::Rocks(_) | StoreError::UncertainWrite(_))
+                | GraphError::Txn(TxnError::Store(
+                    StoreError::Rocks(_) | StoreError::UncertainWrite(_)
+                ))
         )
     );
     let mut failure = execution_error(error);
