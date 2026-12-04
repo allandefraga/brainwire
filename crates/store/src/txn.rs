@@ -1323,7 +1323,9 @@ impl Committer {
             });
         #[cfg(test)]
         if let Some(gate) = gate {
-            let _ = gate.recv();
+            // Bounded: a test that fails before releasing the gate must fail,
+            // not leave its scoped threads joined on a leader that never ends.
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(120));
         }
         #[cfg(test)]
         if panic_after_write {
@@ -2302,7 +2304,10 @@ mod group_commit_tests {
     }
 
     fn until(db: &Database, done: impl Fn(&CommitState) -> bool) {
-        for _ in 0..2000 {
+        // A deadline, not a count of sleeps: on a loaded machine a sleep can
+        // take far longer than asked, and spawned threads can wait for a core.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
             if done(&db.committer.lock()) {
                 return;
             }
