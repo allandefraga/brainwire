@@ -307,8 +307,11 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
     let row = format!(
         "(coalesce(list_has_any(a, {p}), false) AND NOT coalesce(list_has_any(b, {p}), false))"
     );
+    // A NULL `allow`, or exactly `['']` once NULL elements drop, is a row without ACL: the
+    // connector branch below never applies to it, as `bw_visible_with` and the recheck read it.
+    let has_acl = "(a IS NOT NULL AND list_filter(a, lambda x: x IS NOT NULL) <> ['']::VARCHAR[])";
     let Some(allowed) = &v.allowed_connectors else {
-        return Some(row);
+        return Some(format!("({has_acl} AND {row})"));
     };
     let ids = "coalesce(list_filter(c, lambda x: x IS NOT NULL), []::VARCHAR[])";
     let empty = if v.entry_strict { "false" } else { &row };
@@ -321,7 +324,7 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
         )
     };
     Some(format!(
-        "(CASE WHEN len({ids}) = 0 THEN {empty} \
+        "({has_acl} AND CASE WHEN len({ids}) = 0 THEN {empty} \
          WHEN NOT coalesce(list_has_any(c, {}), false) THEN false \
          {open}ELSE {row} END)",
         lit(allowed)

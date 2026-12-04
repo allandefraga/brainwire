@@ -242,13 +242,6 @@ pub fn keys_sql(txn: &SourceTxn, table: Table<'_>) -> Result<String, VirtualErro
     Ok(sql_of(keyed_select(txn, table, &r, items)))
 }
 
-fn strings(v: &Value) -> Vec<String> {
-    match v {
-        Value::List(l) => l.iter().filter_map(text).collect(),
-        _ => vec![],
-    }
-}
-
 /// Streams the full rows of `table` to `f`, one source scan. `only`, when given, is a relation
 /// with a `key` column (a table name or `read_parquet(…)`): just the rows whose canonical key it
 /// holds.
@@ -293,17 +286,7 @@ pub fn full_rows<E: From<VirtualError>>(
     let acl_at = 1 + props.len();
     let end_at = acl_at + if acl.is_some() { 5 } else { 0 };
     txn.for_each(&sql, &[], &mut |row: Vec<Value>| {
-        let node_acl = acl.and_then(|_| {
-            let a = &row[acl_at..acl_at + 5];
-            // A NULL `allow` is a row without ACL metadata.
-            (!matches!(a[0], Value::Null)).then(|| NodeAcl {
-                allow: strings(&a[0]),
-                deny: strings(&a[1]),
-                connector_ids: strings(&a[2]),
-                source_table: text(&a[3]).filter(|s| !s.is_empty()),
-                sources: strings(&a[4]),
-            })
-        });
+        let node_acl = acl.and_then(|_| crate::graph::acl_of(&row[acl_at..acl_at + 5]));
         f(FullRow {
             key: text(&row[0]).unwrap_or_default(),
             props: props

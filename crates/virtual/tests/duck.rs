@@ -126,33 +126,60 @@ fn s(v: &[&str]) -> Vec<String> {
     v.iter().map(|x| x.to_string()).collect()
 }
 
-fn check_visible(visibility: &ReadVisibility, acl: Option<&NodeAcl>, doc: bool) -> bool {
+/// One ACL row as the source stores it: every list and text column may be NULL, and a list may
+/// hold NULL elements.
+type RawList = Option<Vec<Option<String>>>;
+#[derive(Debug, Clone)]
+struct RawAcl {
+    allow: RawList,
+    deny: RawList,
+    connector_ids: RawList,
+    source_table: Option<String>,
+    sources: RawList,
+}
+
+impl RawAcl {
+    /// The row as the Rust rule reads it: a NULL `allow`, or one that is exactly `['']` once
+    /// NULL elements are dropped, is a row without ACL; NULL lists are empty, NULL elements are
+    /// absent and an empty `source_table` is none.
+    fn node_acl(&self) -> Option<NodeAcl> {
+        let list = |l: &RawList| -> Vec<String> { l.iter().flatten().flatten().cloned().collect() };
+        self.allow.as_ref()?;
+        let allow = list(&self.allow);
+        if allow == [""] {
+            return None;
+        }
+        Some(NodeAcl {
+            allow,
+            deny: list(&self.deny),
+            connector_ids: list(&self.connector_ids),
+            source_table: self.source_table.clone().filter(|t| !t.is_empty()),
+            sources: list(&self.sources),
+        })
+    }
+}
+
+fn check_visible(visibility: &ReadVisibility, acl: &RawAcl, doc: bool) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let spec = make_db(dir.path(), "CREATE TABLE t(a INTEGER);");
     let src = DuckSource::open(&spec, &options()).unwrap();
     let mut txn = src.begin(Some(visibility)).unwrap();
-    let lit = |v: &[String]| {
-        format!(
+    let text = |x: &Option<String>| x.as_ref().map_or("NULL".into(), |x| format!("'{x}'"));
+    let lit = |v: &RawList| match v {
+        None => "NULL::VARCHAR[]".to_string(),
+        Some(v) => format!(
             "[{}]::VARCHAR[]",
-            v.iter()
-                .map(|x| format!("'{x}'"))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    };
-    let args = match acl {
-        None => "NULL, NULL, NULL, NULL, NULL".to_string(),
-        Some(a) => format!(
-            "{}, {}, {}, {}, {}",
-            lit(&a.allow),
-            lit(&a.deny),
-            lit(&a.connector_ids),
-            a.source_table
-                .as_ref()
-                .map_or("NULL".into(), |t| format!("'{t}'")),
-            lit(&a.sources)
+            v.iter().map(text).collect::<Vec<_>>().join(",")
         ),
     };
+    let args = format!(
+        "{}, {}, {}, {}::VARCHAR, {}",
+        lit(&acl.allow),
+        lit(&acl.deny),
+        lit(&acl.connector_ids),
+        text(&acl.source_table),
+        lit(&acl.sources)
+    );
     let rows = txn
         .query(
             &format!("SELECT bw_visible({args}, {doc})"),
@@ -172,6 +199,7 @@ fn item() -> impl Strategy<Value = String> {
         Just("user:b".to_string()),
         Just("c1".to_string()),
         Just("c2".to_string()),
+        Just(String::new()),
         Just(format!("knowledge-doc:{}", "a".repeat(64))),
         Just("doc_props__x".to_string()),
     ]
@@ -179,18 +207,30 @@ fn item() -> impl Strategy<Value = String> {
 fn items() -> impl Strategy<Value = Vec<String>> {
     prop::collection::vec(item(), 0..4)
 }
-fn acl() -> impl Strategy<Value = Option<NodeAcl>> {
-    prop::option::of(
-        (items(), items(), items(), prop::option::of(item()), items()).prop_map(
-            |(allow, deny, connector_ids, source_table, sources)| NodeAcl {
+fn raw_list() -> impl Strategy<Value = RawList> {
+    prop::option::of(prop::collection::vec(prop::option::of(item()), 0..4))
+}
+fn acl() -> impl Strategy<Value = RawAcl> {
+    let allow = prop_oneof![
+        3 => raw_list(),
+        1 => Just(Some(vec![Some(String::new())])),
+    ];
+    (
+        allow,
+        raw_list(),
+        raw_list(),
+        prop::option::of(item()),
+        raw_list(),
+    )
+        .prop_map(
+            |(allow, deny, connector_ids, source_table, sources)| RawAcl {
                 allow,
                 deny,
                 connector_ids,
                 source_table,
                 sources,
             },
-        ),
-    )
+        )
 }
 fn visibility() -> impl Strategy<Value = ReadVisibility> {
     (
@@ -229,7 +269,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
     #[test]
     fn visibility_function_matches_rust_rule(v in visibility(), a in acl(), doc in any::<bool>()) {
-        prop_assert_eq!(check_visible(&v, a.as_ref(), doc), v.is_visible(a.as_ref(), doc));
+        prop_assert_eq!(check_visible(&v, &a, doc), v.is_visible(a.node_acl().as_ref(), doc));
     }
 
     /// Readers without document grants take the compiled SQL rule, not the Rust function.
@@ -238,7 +278,30 @@ proptest! {
         v.allow_all = false;
         v.deny_all = false;
         v.knowledge_grants = None;
-        prop_assert_eq!(check_visible(&v, a.as_ref(), doc), v.is_visible(a.as_ref(), doc));
+        prop_assert_eq!(check_visible(&v, &a, doc), v.is_visible(a.node_acl().as_ref(), doc));
+    }
+}
+
+/// A row without ACL (NULL or `['']` allow) whose connector ids are all open stays hidden from
+/// a restricted reader: the connector branch applies only to rows that carry an ACL.
+#[test]
+fn row_without_acl_ignores_its_connector_ids() {
+    let v = ReadVisibility {
+        principals: s(&["user:x"]),
+        allowed_connectors: Some(s(&["jira"])),
+        open_connectors: s(&["jira"]),
+        ..Default::default()
+    };
+    for allow in [None, Some(vec![Some(String::new())])] {
+        let a = RawAcl {
+            allow,
+            deny: None,
+            connector_ids: Some(vec![Some("jira".into())]),
+            source_table: None,
+            sources: None,
+        };
+        assert!(!v.is_visible(a.node_acl().as_ref(), false));
+        assert!(!check_visible(&v, &a, false), "{a:?}");
     }
 }
 

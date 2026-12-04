@@ -222,26 +222,32 @@ fn strings(v: &Value) -> Vec<String> {
     }
 }
 
-/// Same NULL rules as `bw_visible`: a NULL `allow` means the row carries no ACL.
-fn node_acl(a: &[Value]) -> (Option<NodeAcl>, bool) {
-    let doc = !matches!(a[5], Value::Null);
+/// The five ACL columns (`allow`, `deny`, `connector_ids`, `source_table`, `sources`) as
+/// `bw_visible` reads them: a NULL `allow`, or one that is exactly `['']` once NULL elements
+/// drop, is a row without ACL; NULL lists are empty and an empty `source_table` is none.
+pub(crate) fn acl_of(a: &[Value]) -> Option<NodeAcl> {
     if matches!(a[0], Value::Null) {
-        return (None, doc);
+        return None;
+    }
+    let allow = strings(&a[0]);
+    if allow == [""] {
+        return None;
     }
     let source_table = match &a[3] {
         Value::Str(s) if !s.is_empty() => Some(s.clone()),
         _ => None,
     };
-    (
-        Some(NodeAcl {
-            allow: strings(&a[0]),
-            deny: strings(&a[1]),
-            connector_ids: strings(&a[2]),
-            source_table,
-            sources: strings(&a[4]),
-        }),
-        doc,
-    )
+    Some(NodeAcl {
+        allow,
+        deny: strings(&a[1]),
+        connector_ids: strings(&a[2]),
+        source_table,
+        sources: strings(&a[4]),
+    })
+}
+
+fn node_acl(a: &[Value]) -> (Option<NodeAcl>, bool) {
+    (acl_of(a), !matches!(a[5], Value::Null))
 }
 
 /// Per-RUN identity: the same node (or relationship) returned twice is one id. It keeps one entry
@@ -952,5 +958,21 @@ impl Drop for Streaming {
         if self.producer.is_some() {
             let _ = self.end(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_reads_null_and_empty_marker_allow_as_no_acl() {
+        let jira = Value::List(vec![Value::Str("jira".into())]);
+        let row = |allow: Value| [allow, Value::Null, jira.clone(), Value::Null, Value::Null];
+        assert_eq!(acl_of(&row(Value::Null)), None);
+        let marker = Value::List(vec![Value::Null, Value::Str(String::new())]);
+        assert_eq!(acl_of(&row(marker)), None);
+        let empty = acl_of(&row(Value::List(vec![]))).unwrap();
+        assert_eq!(empty.connector_ids, ["jira"]);
     }
 }
