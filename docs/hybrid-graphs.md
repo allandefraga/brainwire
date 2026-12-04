@@ -58,8 +58,9 @@ your backups (`hgraph status` prints it). Detach before downgrading to a version
 without hybrid graphs, which ignores the file.
 
 Readers need read access to the stored graph to begin, and to the attached
-graph's name to read its labels; without the second grant a query that reads a
-virtual label is refused and stored-only queries still run.
+graph's name to read its labels; without the second grant a query that names a
+virtual label or link is refused with `Forbidden` (before any message names the
+attached graph) and stored-only queries still run. Grants are read at BEGIN.
 
 ## Query
 
@@ -119,13 +120,20 @@ never key values.
   before their keys go to SQL; virtual nodes are filtered in SQL and rechecked
   in Rust. A link is visible only when both ends are. Counts and aggregates are
   computed after filtering.
-- **Lake down.** If the attached graph fails to load, the stored graph still
-  serves stored-only queries; queries reading virtual labels fail with
-  `Neo.TransientError.General.DatabaseUnavailable` naming the graph.
-- **Deadlines.** The query and transaction deadlines interrupt a running
-  fragment; the source restarts on the same snapshot.
-- A stored-only query on a hybrid graph runs exactly as on a stored graph and
-  never pins the source.
+- **Lake down.** If the attached graph fails to load (its source does not open,
+  its definition is missing or invalid, or the `.hybrid` file does not parse),
+  the stored graph still serves stored-only queries; queries naming virtual
+  labels or links fail with `Neo.TransientError.General.DatabaseUnavailable`
+  and the server log says why. When the attachment's names are unknown (the
+  definitions did not load), every label or type the stored catalog lacks fails
+  that way.
+- **Deadlines and cancellation.** The query and transaction deadlines, and the
+  server's cancellation flag, interrupt a running fragment; the source restarts
+  on the same snapshot. A Bolt RESET is read only after the RUN in progress
+  returns (the session waits for it), and hybrid results are materialized per
+  RUN, so RESET does not interrupt a running fragment.
+- A labeled, typed stored-only query on a hybrid graph runs as on a stored
+  graph and never pins the source.
 
 ## Limits (M1)
 
@@ -137,7 +145,10 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 - more than one link in a `MATCH`, links without direction, variable-length
   relationships or path variables through the virtual part;
 - unlabeled nodes or untyped relationships whose backing is ambiguous, including
-  `MATCH (n)` on a hybrid graph;
+  `MATCH (n)` and `MATCH (c:Customer)-[r]->(x)` on a hybrid graph;
+- `EXISTS` and pattern predicates (`WHERE (c)<-[:PLACED_BY]-()`) whose pattern
+  names a virtual label or link, has an untyped relationship, or starts from a
+  virtual variable;
 - a virtual variable bound by an earlier clause used again in a pattern;
 - `OPTIONAL MATCH` that binds new stored and virtual variables together;
 - non-constant property maps on virtual nodes.
@@ -146,8 +157,9 @@ Also not in M1: several attached graphs, partial aggregation pushed to SQL,
 lazy paging of results (each RUN's result is materialized within the query
 memory budget), `PROFILE`, row-count estimates for choosing the start side, the
 local cache for link tables (they are read from the source, and so is a vertex
-table that is also a link table), RESET interrupting a running fragment (the
-deadline does), refusing an online catalog change that adds a stored label with
+table that is also a link table), `EXPLAIN` of a query run whole on the attached
+graph (it shows the hybrid plan, not the single SQL statement that runs),
+refusing an online catalog change that adds a stored label with
 an attached name, and `db.labels()` / `db.schema()` listing the virtual labels.
 
 ## Benchmark

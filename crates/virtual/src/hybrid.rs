@@ -351,7 +351,14 @@ mod runtime {
                             l.rel_type, l.table
                         ))
                     })?;
+                    // A DATE or TIMESTAMP column would fail a batch on a key that is not one.
                     let integer = match kind.1.scalar_kind() {
+                        _ if kind.1 == crate::duck::ColumnType::Temporal => {
+                            return Err(MappingError(format!(
+                                "link {}: column '{stored_col}' is a date or time; use a string or an integer",
+                                l.rel_type
+                            )))
+                        }
                         Some(ScalarKind::Integer) => true,
                         Some(ScalarKind::String) => false,
                         _ => {
