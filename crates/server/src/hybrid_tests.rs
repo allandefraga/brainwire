@@ -29,7 +29,15 @@ const CUSTOMERS: &[(&str, &str, &str, Option<&[&str]>)] = &[
     ("c5", "Ed", "retail", None),
 ];
 // (order, customer, status, amount, acl)
-const ORDERS: &[(&str, Option<&str>, &str, Option<i64>, Option<&[&str]>)] = &[
+type OrderRow = (
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    Option<i64>,
+    Acl,
+);
+type Acl = Option<&'static [&'static str]>;
+const ORDERS: &[OrderRow] = &[
     ("o1", Some("c1"), "late", Some(10), Some(&["alice"])),
     ("o2", Some("c1"), "ok", Some(20), Some(&["alice"])),
     ("o3", Some("c2"), "late", Some(30), Some(&["bob"])),

@@ -2455,6 +2455,7 @@ mod merge_budget_tests {
             vars: &plan.vars,
             cache: NodeCache::default(),
             param_vals: &param_vals,
+            hybrid: None,
         };
         let result = execute_rows(&mut txn, &env, &plan).map(|(_, rows, _)| rows.len());
         (result, budget.high_water())
@@ -2569,6 +2570,7 @@ mod merge_budget_tests {
                 vars: &plan.vars,
                 cache,
                 param_vals: &param_vals,
+                hybrid: None,
             };
             let mut context = env.ctx(&txn);
             context.cache = enabled.then_some(&env.cache);

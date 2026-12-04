@@ -718,6 +718,9 @@ enum Back {
     Virtual,
 }
 
+/// Per pattern: each node's backing and each hop's, `None` until inferred.
+type Classified = (Vec<Option<Back>>, Vec<Option<Hop>>);
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Hop {
     Stored,
@@ -908,7 +911,7 @@ impl Planner<'_, '_, '_> {
         };
         // Classify nodes and hops.
         let mut any_virtual = false;
-        let mut classified: Vec<(Vec<Option<Back>>, Vec<Option<Hop>>)> = vec![];
+        let mut classified: Vec<Classified> = vec![];
         for p in patterns {
             let mut nodes: Vec<Option<Back>> = node_pats(p)
                 .map(|n| self.backing_of_label(run, n, scope))

@@ -1347,6 +1347,35 @@ fn execute_clauses_with<T: FromOutput>(
     finish(txn, &env, &plan)
 }
 
+/// What a RUN answers when it is complete before the stored executor runs (EXPLAIN, a query
+/// run whole on the attached graph).
+pub(crate) trait FromOutput {
+    fn from_output(output: QueryOutput) -> Self;
+}
+impl FromOutput for QueryOutput {
+    fn from_output(output: QueryOutput) -> Self {
+        output
+    }
+}
+impl FromOutput for RunOutput {
+    fn from_output(output: QueryOutput) -> Self {
+        RunOutput::Ready(output)
+    }
+}
+impl FromOutput for LazyRun {
+    fn from_output(output: QueryOutput) -> Self {
+        LazyRun::Output(RunOutput::Ready(output))
+    }
+}
+
+/// `EXPLAIN` (any case) and the rest of the statement.
+fn explain_prefix(q: &str) -> Option<&str> {
+    let q = q.trim_start();
+    let head = q.get(..7)?;
+    let rest = &q[7..];
+    (head.eq_ignore_ascii_case("explain") && rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
 #[cfg(test)]
 mod embedded_output_tests {
     use super::*;
@@ -1480,33 +1509,4 @@ mod embedded_output_tests {
         assert_eq!(output.rows[0][5], Out::Value(Value::Null));
         assert_eq!(output.rows[0][6], Out::Value(Value::Null));
     }
-}
-
-/// What a RUN answers when it is complete before the stored executor runs (EXPLAIN, a query
-/// run whole on the attached graph).
-pub(crate) trait FromOutput {
-    fn from_output(output: QueryOutput) -> Self;
-}
-impl FromOutput for QueryOutput {
-    fn from_output(output: QueryOutput) -> Self {
-        output
-    }
-}
-impl FromOutput for RunOutput {
-    fn from_output(output: QueryOutput) -> Self {
-        RunOutput::Ready(output)
-    }
-}
-impl FromOutput for LazyRun {
-    fn from_output(output: QueryOutput) -> Self {
-        LazyRun::Output(RunOutput::Ready(output))
-    }
-}
-
-/// `EXPLAIN` (any case) and the rest of the statement.
-fn explain_prefix(q: &str) -> Option<&str> {
-    let q = q.trim_start();
-    let head = q.get(..7)?;
-    let rest = &q[7..];
-    (head.eq_ignore_ascii_case("explain") && rest.starts_with(char::is_whitespace)).then_some(rest)
 }
