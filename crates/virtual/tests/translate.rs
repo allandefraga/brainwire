@@ -300,7 +300,7 @@ fn skip_limit_order_distinct() {
 #[test]
 fn functions_translate() {
     let t = ok(
-        "MATCH (c:Customer) RETURN toLower(c.name), toUpper(c.name), trim(c.name), size(c.name), \
+        "MATCH (c:Customer) RETURN toLower(c.name), toUpper(c.name), trim(c.name), ltrim(c.name), rtrim(c.name), replace(c.name, 'a', 'b'), size(c.name), \
          coalesce(c.segment, 'none'), abs(c.customer_id), toString(c.customer_id), \
          toInteger(c.segment), toFloat(c.customer_id), elementId(c)",
         &[],
