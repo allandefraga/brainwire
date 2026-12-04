@@ -2031,6 +2031,15 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// The stored engine refuses a non-string argument of a string function with a semantic
+    /// error; DuckDB would cast it or fail with a source error, so check what is known here.
+    fn want_string(name: &str, t: &Tx) -> Res<()> {
+        match t.ty {
+            Ty::Known(ScalarKind::String) | Ty::Null | Ty::Unknown => Ok(()),
+            Ty::Known(_) => semantic(format!("{name} does not accept a non-string argument")),
+        }
+    }
+
     fn function(&mut self, name: &str, args: &[Expr]) -> Res<Tx> {
         if AGGREGATES.contains(&name) {
             return unsup("aggregate function");
@@ -2040,6 +2049,7 @@ impl<'a> Cx<'a> {
         match name {
             "tolower" | "toupper" => {
                 let a = self.arg(args, 0)?;
+                Self::want_string(name, &a)?;
                 let f = if name == "tolower" { "lower" } else { "upper" };
                 let n = a.nullable;
                 let e = self.sx(a.e);
@@ -2049,6 +2059,7 @@ impl<'a> Cx<'a> {
             // only the space character, so name the characters.
             "trim" | "ltrim" | "rtrim" => {
                 let a = self.arg(args, 0)?;
+                Self::want_string(name, &a)?;
                 let n = a.nullable;
                 let e = self.sx(a.e);
                 let chars = self.bind(Value::Str(unicode_whitespace()));
@@ -2059,6 +2070,9 @@ impl<'a> Cx<'a> {
                     return semantic("replace() takes three arguments".into());
                 }
                 let (a, from, to) = (self.arg(args, 0)?, self.arg(args, 1)?, self.arg(args, 2)?);
+                for t in [&a, &from, &to] {
+                    Self::want_string(name, t)?;
+                }
                 let n = a.nullable || from.nullable || to.nullable;
                 let (a, from, to) = (self.sx(a.e), self.sx(from.e), self.sx(to.e));
                 // An empty search string matches between every character in the stored engine

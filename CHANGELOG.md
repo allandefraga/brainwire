@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Virtual graphs: `toLower`, `toUpper`, `trim`, `ltrim`, `rtrim` and `replace` refuse a non-string argument with a semantic (client) error, as on a stored graph.
 - `examples/virtual_graph/`: a runnable virtual graph over a small synthetic DuckDB file, and a short virtual graph section in the Python client guide.
 - A virtual graph mapping error is reported as `Neo.ClientError.Statement.ArgumentError` instead of a transient code, so drivers stop retrying it; a source that cannot be reached stays transient.
 - Virtual graphs: `trim` removes the same characters as on a stored graph (Unicode whitespace, not only the space character), and `ltrim`, `rtrim` and `replace` are translated with the stored engine's results, including an empty search string.
