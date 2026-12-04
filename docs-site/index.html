@@ -200,7 +200,9 @@ brainwire vgraph status shop
 brainwire serve   # Cypher over Bolt, database "shop"
 brainwire vgraph materialize shop --into shop_copy   # optional stored copy</code></pre></div>
       <p>Permissions apply to every row: the reader's visibility becomes part of the SQL predicate. Virtual graphs are read-only and support a documented Cypher subset; <code>EXPLAIN</code> shows the generated SQL and whether the cache served it.</p>
-      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Virtual graph guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#13-local-cache">Local cache →</a></p>
+      <p><strong>Hybrid graphs (experimental).</strong> Attach a virtual graph to a stored graph and query both in one Cypher statement: a stored node can link by key to a row in DuckDB or DuckLake. Each transaction reads one RocksDB snapshot and one pinned lake snapshot, and every row passes the reader's visibility. Attached labels are read-only.</p>
+      <p><strong>Incremental copies.</strong> A <code>vgraph materialize</code> run with no source change no longer rereads the source: DuckLake sources read the change feed and unchanged DuckDB files are skipped (about 3 s down to 0.1 s on 8 million rows, measured before the final review fixes).</p>
+      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Virtual graph guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/hybrid-graphs.md">Hybrid graphs →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#13-local-cache">Local cache →</a></p>
     </section>
 
     <section id="terminal" class="doc-section">

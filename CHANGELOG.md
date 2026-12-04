@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.31.0-beta.1 — experimental candidate
+
 - `vgraph materialize` no longer hashes every source row on a run that can tell
   what changed. A DuckLake source reads `ducklake_table_changes` between the
   state's snapshot and the run's; a DuckDB file or directory skips the tables of
