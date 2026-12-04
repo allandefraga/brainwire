@@ -222,6 +222,12 @@ struct CommitState {
     after_write: Option<std::sync::mpsc::Receiver<()>>,
     #[cfg(test)]
     groups: usize,
+    /// Members of the largest group written so far.
+    #[cfg(test)]
+    largest_group: usize,
+    /// Fails the next group without writing it.
+    #[cfg(test)]
+    fail_group_write: Option<StoreError>,
     /// Last sequence of a write after which RocksDB counted a WAL sync.
     #[cfg(test)]
     synced_through: u64,
@@ -1188,10 +1194,21 @@ impl Committer {
         let last = group.last().expect("the leader's commit is queued").0;
         st.writing = true;
         #[cfg(test)]
-        let (gate, syncs) = (st.after_write.take(), db.wal_syncs());
+        let (gate, fail, syncs) = {
+            st.largest_group = st.largest_group.max(group.len());
+            (
+                st.after_write.take(),
+                st.fail_group_write.take(),
+                db.wal_syncs(),
+            )
+        };
         drop(st);
         let written =
             concat(group.into_iter().map(|(_, batch)| batch).collect()).and_then(|batch| {
+                #[cfg(test)]
+                if let Some(error) = fail {
+                    return Err(error);
+                }
                 let mut opts = rocksdb::WriteOptions::default();
                 opts.set_sync(true);
                 db.db.write_opt(batch, &opts).map_err(StoreError::from)
@@ -2185,7 +2202,18 @@ mod group_commit_tests {
     #[test]
     fn concurrent_commits_are_durable_and_their_sequences_gap_free() {
         let (dir, res, db) = open();
+        // Hold the first group after its write until every other thread's
+        // commit is waiting, so at least one group holds several commits.
+        let (release, gate) = std::sync::mpsc::channel();
+        db.committer.lock().after_write = Some(gate);
         let mut sequences: Vec<u64> = std::thread::scope(|scope| {
+            let db_ref = &db;
+            scope.spawn(move || {
+                until(db_ref, |st| {
+                    st.writing && st.queue.len() + st.largest_group == 8
+                });
+                release.send(()).unwrap();
+            });
             let workers: Vec<_> = (0..8u8)
                 .map(|thread| {
                     let db = &db;
@@ -2212,7 +2240,12 @@ mod group_commit_tests {
         sequences.sort_unstable();
         assert_eq!(sequences, (1..=200).collect::<Vec<_>>());
         assert_eq!(db.commit_sequence(), Some(200));
-        assert_eq!(db.committer.lock().synced_through, 200);
+        {
+            let st = db.committer.lock();
+            assert!(st.largest_group >= 4, "largest group {}", st.largest_group);
+            assert!(st.groups < 200);
+            assert_eq!(st.synced_through, 200);
+        }
         drop(db);
         let db = Database::open(dir.path(), &res).unwrap();
         assert_eq!(db.commit_sequence(), Some(200));
@@ -2318,6 +2351,55 @@ mod group_commit_tests {
         let db = Database::open(dir.path(), &res).unwrap();
         assert_eq!(db.commit_sequence(), Some(1));
         assert_eq!(db.begin().get(Cf::Note, b"queued").unwrap(), None);
+    }
+
+    #[test]
+    fn every_member_of_a_failed_group_gets_the_error_and_none_is_written() {
+        let (dir, res, db) = open();
+        let (release, gate) = std::sync::mpsc::channel();
+        db.committer.lock().after_write = Some(gate);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let mut leader = db.begin();
+            leader.put(Cf::Note, b"leader".to_vec(), vec![1]);
+            let leader = scope.spawn(move || leader.commit());
+            until(db, |st| st.writing);
+            {
+                let invalid = dir.path().join("not-a-database");
+                std::fs::write(&invalid, b"file").unwrap();
+                let native = rocksdb::DB::open_default(&invalid).err().unwrap();
+                db.committer.lock().fail_group_write = Some(StoreError::Rocks(native));
+            }
+            let members: Vec<_> = [b"first", b"other"]
+                .into_iter()
+                .enumerate()
+                .map(|(queued, key)| {
+                    let mut txn = db.begin();
+                    txn.put(Cf::Note, key.to_vec(), vec![2]);
+                    let member = scope.spawn(move || txn.commit());
+                    until(db, |st| st.queue.len() == queued + 1);
+                    member
+                })
+                .collect();
+            release.send(()).unwrap();
+            assert_eq!(leader.join().unwrap().unwrap(), 1);
+            for member in members {
+                assert!(matches!(
+                    member.join().unwrap(),
+                    Err(TxnError::Store(StoreError::Rocks(_)))
+                ));
+            }
+            let st = db.committer.lock();
+            assert_eq!((st.groups, st.largest_group), (2, 2));
+        });
+        assert_eq!(db.commit_sequence(), None);
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert_eq!(db.commit_sequence(), Some(1));
+        let txn = db.begin();
+        assert_eq!(txn.get(Cf::Note, b"leader").unwrap(), Some(vec![1]));
+        assert_eq!(txn.get(Cf::Note, b"first").unwrap(), None);
+        assert_eq!(txn.get(Cf::Note, b"other").unwrap(), None);
     }
 
     #[test]
