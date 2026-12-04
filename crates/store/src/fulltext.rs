@@ -1056,6 +1056,13 @@ pub(crate) struct Delta {
     checked: BTreeMap<TypeId, Vec<u8>>,
 }
 
+impl Delta {
+    /// No statistics to persist or apply.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.changes.is_empty() && self.dropped.is_empty()
+    }
+}
+
 /// Committed statistics of every declared index. Written only under the
 /// committer lock. A delta for an index absent here (dropped, or written by
 /// a transaction holding an outdated catalog) is ignored, so a dropped id
@@ -1121,7 +1128,7 @@ impl StatsTable {
 
     /// Caller holds the committer lock and has made the transaction durable.
     pub(crate) fn apply(&self, delta: &Delta) {
-        if delta.created.is_empty() && delta.changes.is_empty() && delta.dropped.is_empty() {
+        if delta.is_empty() {
             return;
         }
         let mut table = self.write();

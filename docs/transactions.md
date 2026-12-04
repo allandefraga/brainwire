@@ -45,8 +45,23 @@ ID allocation intentionally reserves durable blocks independently of graph write
 If the storage write returns an uncertain outcome, Brainwire blocks further
 write commits and checkpoints for that open store until it is reopened. The
 original commit may have persisted: reconcile its outcome before retrying.
+Concurrent commits share one storage write (group commit), so when that write
+fails every commit in it reports an unknown outcome; commits still waiting for
+the next write report that they were rolled back.
 Reopening healthy storage clears this in-memory quarantine, but does not tell
 the client whether an unidentified request committed or repair damaged storage.
+
+### What "durable" means
+
+A write commit returns only after RocksDB synced the write-ahead log that holds
+it (`sync = true`); test builds assert this for every acknowledged commit
+against RocksDB's own WAL-sync counter. Killing the process cannot lose such a
+commit. Losing power is a property of the platform's sync call: on Linux it is
+`fdatasync`, which flushes the device. On macOS the bundled RocksDB build also
+calls `fdatasync`, not `F_FULLFSYNC`, so the drive may still hold an
+acknowledged commit only in its volatile cache; a macOS laptop that loses power
+can lose recent commits. This predates group commit and needs a RocksDB build
+flag (`HAVE_FULLFSYNC`), not a store option. Run production stores on Linux.
 
 The public context borrows its database. An owning worker can hold the database
 and create the context inside its own scope; the context must end before the

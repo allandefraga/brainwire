@@ -62,7 +62,7 @@ pub(super) fn ledger_error(failure: LedgerError) -> EngineError {
             "Neo.ClientError.Request.Invalid",
             "invalid or disabled standalone request identity [brainwire.commit outcome=rolled_back]",
         ),
-        LedgerError::Store(StoreError::Rocks(_)) => error(
+        LedgerError::Store(StoreError::Rocks(_) | StoreError::UncertainWrite(_)) => error(
             "Neo.ClientError.Transaction.CommitOutcomeUnknown",
             "storage write result is unknown; close/reopen and reconcile the request in the same retained history [brainwire.commit outcome=unknown]",
         ),

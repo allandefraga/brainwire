@@ -757,7 +757,7 @@ pub fn merge_node(
         .node_type(label)
         .ok_or_else(|| GraphError::UnknownLabel(label.to_string()))?;
     let pk = pk_key(entity_id, ty.id);
-    let (id, mut row) = match txn.get_for_update(Cf::Pk, &pk)? {
+    let (id, old) = match txn.get_for_update(Cf::Pk, &pk)? {
         Some(bytes) => {
             let id = node_id_value(&bytes)?;
             let (_, row) = read_node(txn, id)?.ok_or(GraphError::NodeNotFound(id))?;
@@ -765,14 +765,7 @@ pub fn merge_node(
         }
         None => (None, Row::default()),
     };
-    let old = row.clone();
-    row.schema_version = catalog.version;
-    // Values of dropped properties are purged whenever their node is written.
-    row.columns.retain(|id, _| !ty.retired_columns.contains(id));
-    apply_props(&mut row, &ty.columns, props);
-    if txn.has_typed_property_format() {
-        check_property_types(&row, &ty.columns, label)?;
-    }
+    let row = patch_node_row(txn, catalog, ty, &old, props)?;
     let id = match id {
         Some(id) => id,
         None => {
@@ -784,6 +777,45 @@ pub fn merge_node(
     update_node_indexes(txn, ty, id, &old, &row)?;
     txn.put(Cf::Node, node_key(id), encode_node(entity_id, &row));
     Ok(id)
+}
+
+/// Patch the stored node `id` as `merge_node` patches a node it found by key,
+/// without looking the key up again: for `SET` on a node a query already holds.
+pub fn update_node(
+    txn: &mut Txn,
+    catalog: &Catalog,
+    id: NodeId,
+    props: &BTreeMap<String, Value>,
+) -> Result<(), GraphError> {
+    check_props(props)?;
+    let ty = catalog
+        .node_types
+        .iter()
+        .find(|ty| ty.id == id.type_id())
+        .ok_or_else(|| GraphError::Catalog("node type absent from catalog".into()))?;
+    let (entity_id, old) = read_node(txn, id)?.ok_or(GraphError::NodeNotFound(id))?;
+    let row = patch_node_row(txn, catalog, ty, &old, props)?;
+    update_node_indexes(txn, ty, id, &old, &row)?;
+    txn.put(Cf::Node, node_key(id), encode_node(&entity_id, &row));
+    Ok(())
+}
+
+fn patch_node_row(
+    txn: &Txn,
+    catalog: &Catalog,
+    ty: &NodeType,
+    old: &Row,
+    props: &BTreeMap<String, Value>,
+) -> Result<Row, GraphError> {
+    let mut row = old.clone();
+    row.schema_version = catalog.version;
+    // Values of dropped properties are purged whenever their node is written.
+    row.columns.retain(|id, _| !ty.retired_columns.contains(id));
+    apply_props(&mut row, &ty.columns, props);
+    if txn.has_typed_property_format() {
+        check_property_types(&row, &ty.columns, &ty.label)?;
+    }
+    Ok(row)
 }
 
 pub fn get_node(txn: &Txn, id: NodeId) -> Result<Option<NodeRecord>, GraphError> {
@@ -953,20 +985,18 @@ pub fn set_node_acl(txn: &mut Txn, id: NodeId, acl: &NodeAcl) -> Result<(), Grap
     let mut encoded = Vec::with_capacity(json.len() + 1);
     encoded.push(1);
     encoded.extend_from_slice(&json);
+    // Node and ACL keys are exactly the 8-byte id, so point dependencies
+    // cover what a prefix scan of the id would, without an iterator each.
     let key = id.0.to_be_bytes();
-    let mut found = false;
-    txn.visit_prefix_for_update::<GraphError>(Cf::Node, &key, |node_key, bytes| {
-        if node_key == key {
-            // Validate the borrowed encoded row; stamping must not decode its properties.
-            estimate_node_allocation(bytes)?;
-            found = true;
-        }
-        Ok(())
+    txn.depend(Cf::Node, &key);
+    let found = txn.with_get(Cf::Node, &key, |bytes| {
+        // Validate the borrowed encoded row; stamping must not decode its properties.
+        bytes.map(estimate_node_allocation).transpose()
     })?;
-    if !found {
+    if found.is_none() {
         return Err(GraphError::NodeNotFound(id));
     }
-    txn.visit_prefix_for_update::<GraphError>(Cf::Acl, &key, |_, _| Ok(()))?;
+    txn.depend(Cf::Acl, &key);
     txn.put(Cf::Acl, node_key(id), encoded);
     Ok(())
 }
@@ -1770,17 +1800,6 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
     if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
         return Err(GraphError::BadSignature(et.name.clone()).into());
     }
-    // Track both endpoint dependencies to conflict with concurrent deletion.
-    // Validate the pinned bytes without decoding unused properties.
-    for endpoint in [src, dst].into_iter().take(if src == dst { 1 } else { 2 }) {
-        let key = endpoint.0.to_be_bytes();
-        txn.depend(Cf::Node, &key);
-        txn.with_get(Cf::Node, &key, |bytes| {
-            let bytes = bytes.ok_or(GraphError::NodeNotFound(endpoint))?;
-            estimate_node_allocation(bytes)?;
-            Ok::<_, E>(())
-        })?;
-    }
     let out = edge_key(src, et.id, dst, id);
     txn.depend(Cf::Out, &out);
     let previous = txn.with_get(Cf::Out, &out, |bytes| {
@@ -1807,6 +1826,21 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
         Ok::<_, E>(Some(decode_row(bytes).map_err(StoreError::from)?))
     })?;
     let existed = previous.is_some();
+    // Track both endpoint dependencies to conflict with concurrent deletion.
+    // A stored relationship implies both endpoints exist in this view (a node
+    // keeps its relationships until they are deleted), so only a new one
+    // reads them. Validate the pinned bytes without decoding unused properties.
+    for endpoint in [src, dst].into_iter().take(if src == dst { 1 } else { 2 }) {
+        let key = endpoint.0.to_be_bytes();
+        txn.depend(Cf::Node, &key);
+        if !existed {
+            txn.with_get(Cf::Node, &key, |bytes| {
+                let bytes = bytes.ok_or(GraphError::NodeNotFound(endpoint))?;
+                estimate_node_allocation(bytes)?;
+                Ok::<_, E>(())
+            })?;
+        }
+    }
     let mut row = previous.unwrap_or_default();
     for field in &et.merge_key_fields {
         let current = row_property(&row, et, field);

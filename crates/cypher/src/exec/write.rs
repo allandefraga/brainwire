@@ -455,23 +455,7 @@ fn set_items(
     let wrote = !changes.is_empty();
     for (target, values) in changes {
         match target {
-            Target::Node(id) => {
-                let (label, entity_id) =
-                    {
-                        let ctx = env_ctx(env, txn);
-                        let label = graph::label_of(&ctx, id)?.to_string();
-                        let Some(Value::Str(entity_id)) = store::node_field_with_control::<
-                            ExecError,
-                        >(
-                            txn, id, None, "entity_id", |_| Ok(())
-                        )?
-                        else {
-                            return Err(GraphError::NodeNotFound(id).into());
-                        };
-                        (label, entity_id)
-                    };
-                store::merge_node(txn, env.catalog, &label, &entity_id, &values)?;
-            }
+            Target::Node(id) => store::update_node(txn, env.catalog, id, &values)?,
             Target::Rel(rel) => {
                 let keyed = env
                     .catalog

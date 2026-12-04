@@ -23,6 +23,26 @@
 - `vgraph status` exits with status 1 when any source failed (the report is still printed) and says `no virtual graphs defined` when there are none.
 - At start, a virtual graph that fails to open is logged with a pointer to `vgraph status`, and one that opens is logged as loaded.
 - `vgraph create` and `vgraph drop` say to restart the server when one is running on the data directory.
+- Concurrent write transactions share one synced WAL write (group commit). A
+  commit is still checked against every earlier committer, gets its sequence in
+  commit order and returns only once its writes are durable; `begin` no longer
+  waits for another transaction's fsync. Full-text jobs, full-text statistics
+  and identified requests still write alone. At the store level, 4 threads
+  committing one key each went from 26.3K to 49.2K commits/s (measured by the
+  reviewer, debug build). `SET` on a matched node, updates of an existing
+  relationship and `db.setNodeAcl(s)` read less. Together, on a store with
+  4,000,000 nodes and relationships, 4 Bolt sessions updating existing nodes
+  (read + MERGE/SET + ACL per 1,000-row transaction) went from 38.6K to 46.2K
+  rows/s, and `MERGE (a)-[e]->(b) SET e += map` on existing relationships from
+  125K to 201K rows/s; commit is 2–5% of such a transaction, so most of that is
+  the read reductions. `benchmarks/merge_load.py` replays these shapes.
+  If a group's writer fails or panics, every commit in that group reports
+  `CommitOutcomeUnknown` and later commits fail until the store is reopened,
+  instead of waiting forever. Two error kinds changed: `SET` on a node whose
+  label is absent from the catalog (an inconsistent catalog) is now a
+  `Neo.DatabaseError.General.UnknownError` instead of a semantic client error,
+  and updating a relationship that must exist reports "relationship no longer
+  exists" before a missing endpoint's node-not-found error.
 
 ## 0.29.0-beta.1 — experimental candidate
 

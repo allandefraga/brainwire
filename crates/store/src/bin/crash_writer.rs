@@ -17,6 +17,9 @@ fn main() {
         .parse()
         .expect("a number");
     let sequence_ack = std::env::args().nth(3).as_deref() == Some("--sequence-ack");
+    let threads: Option<u64> = (std::env::args().nth(3).as_deref() == Some("--threads"))
+        .then(|| std::env::args().nth(4)?.parse().ok())
+        .flatten();
     let res = Resources::new(StoreConfig::for_tests());
     let db = Database::open(Path::new(&path), &res).expect("open");
     let mapping: GraphMapping = serde_json::from_str(include_str!(
@@ -24,6 +27,9 @@ fn main() {
     ))
     .expect("fixture");
     let catalog = db.apply_ontology(&mapping).expect("ontology");
+    if let Some(threads) = threads {
+        concurrent(&db, &catalog, start, threads);
+    }
     let mut out = std::io::stdout();
 
     let mut i = start;
@@ -65,4 +71,36 @@ fn main() {
         out.flush().expect("flush");
         i = i.checked_add(1).expect("commit number exhausted");
     }
+}
+
+/// `threads` writers on disjoint customers, so their commits share groups.
+/// Each prints `number sequence` once its commit returned.
+fn concurrent(
+    db: &Database,
+    catalog: &brainwire_core::schema::Catalog,
+    start: u64,
+    threads: u64,
+) -> ! {
+    let out = std::sync::Mutex::new(std::io::stdout());
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let out = &out;
+            scope.spawn(move || {
+                let mut i = start + thread;
+                loop {
+                    let mut txn = db.begin();
+                    let mut props = BTreeMap::new();
+                    props.insert("name".to_string(), Value::Str(format!("customer {i}")));
+                    merge_node(&mut txn, catalog, "Customer", &format!("c:{i}"), &props)
+                        .expect("customer");
+                    let sequence = txn.commit().expect("commit");
+                    let mut out = out.lock().expect("stdout");
+                    writeln!(out, "{i} {sequence}").expect("stdout");
+                    out.flush().expect("flush");
+                    i += threads;
+                }
+            });
+        }
+    });
+    unreachable!("writers never stop")
 }
