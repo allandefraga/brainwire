@@ -233,6 +233,11 @@ fn redshift_decimal_with_a_scale_is_refused_not_misread() {
     )
     .unwrap_err();
     assert!(e.contains("unsupported source value"), "{e}");
+    // The error names the type, never a cell: no row data in errors or logs.
+    assert!(
+        e.contains("Decimal") && !e.contains("0.25") && !e.contains("1.50"),
+        "{e}"
+    );
     // A DECIMAL column that is not mapped does not matter.
     let g = l.graph("rs", &redshift_json(&l, false, ORDER_PROPS), None);
     assert_eq!(count(&mut g.begin(None).unwrap(), "Order"), 6);

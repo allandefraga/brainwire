@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Virtual graphs against an S3-compatible store and a Postgres DuckLake catalog.
 #
-# Starts MinIO (bw-lake-minio) and Postgres (bw-lake-pg), seeds them with synthetic data,
+# Starts MinIO (bw-lake-minio-<pid>) and Postgres (bw-lake-pg-<pid>), seeds them with synthetic data,
 # runs the lake tests, and removes the containers. Needs Docker, Python with pyarrow,
 # deltalake and duckdb==1.5.5, and DuckDB 1.5.5 extensions (delta httpfs aws ducklake
 # postgres_scanner) in ~/.duckdb/extensions (or BRAINWIRE_TEST_FILES_EXTENSION_DIR).
@@ -14,34 +14,37 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MINIO_IMAGE=${MINIO_IMAGE:-bitnamilegacy/minio:2025.7.23}
-PG_IMAGE=${PG_IMAGE:-postgres:16}
+PG_IMAGE=${PG_IMAGE:-postgres:16.6}
 PY=${LAKE_PY:-python3}
 export AWS_ACCESS_KEY_ID=bwlakeuser AWS_SECRET_ACCESS_KEY=bwlakesecret AWS_REGION=us-east-1
 export PGUSER=postgres PGPASSWORD=bwlakepg PGHOST=127.0.0.1
 
-cleanup() { docker rm -f bw-lake-minio bw-lake-pg >/dev/null 2>&1 || true; }
+# Per-run names, so a run beside another one (or CI on a shared host) never removes its containers.
+MINIO=bw-lake-minio-$$
+PG=bw-lake-pg-$$
+cleanup() { docker rm -f "$MINIO" "$PG" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 cleanup
 
-docker run -d --name bw-lake-minio -m 512m -p 127.0.0.1::9000 \
+docker run -d --name "$MINIO" -m 512m -p 127.0.0.1::9000 \
   -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
   "$MINIO_IMAGE" >/dev/null
-docker run -d --name bw-lake-pg -m 512m -p 127.0.0.1::5432 \
+docker run -d --name "$PG" -m 512m -p 127.0.0.1::5432 \
   -e POSTGRES_PASSWORD="$PGPASSWORD" -e POSTGRES_DB=lake_meta "$PG_IMAGE" >/dev/null
 
 port() { docker port "$1" "$2/tcp" | head -n1 | sed 's/.*://'; }
-export LAKE_S3_ENDPOINT=127.0.0.1:$(port bw-lake-minio 9000)
-export PGPORT=$(port bw-lake-pg 5432)
+export LAKE_S3_ENDPOINT=127.0.0.1:$(port "$MINIO" 9000)
+export PGPORT=$(port "$PG" 5432)
 
 for i in $(seq 1 60); do
   curl -fs "http://$LAKE_S3_ENDPOINT/minio/health/live" >/dev/null 2>&1 &&
-    docker exec bw-lake-pg pg_isready -U postgres -d lake_meta >/dev/null 2>&1 && break
+    docker exec "$PG" pg_isready -U postgres -d lake_meta >/dev/null 2>&1 && break
   sleep 1
   [ "$i" = 60 ] && { echo "containers did not become ready" >&2; exit 1; }
 done
 # pg_isready answers during the init restart; wait until a real query works.
 for i in $(seq 1 30); do
-  docker exec bw-lake-pg psql -U postgres -d lake_meta -c 'select 1' >/dev/null 2>&1 && break
+  docker exec "$PG" psql -U postgres -d lake_meta -c 'select 1' >/dev/null 2>&1 && break
   sleep 1
 done
 
@@ -50,7 +53,11 @@ done
 export BRAINWIRE_LAKE_IT=required LAKE_PY="$PY"
 export BRAINWIRE_TEST_FILES_EXTENSION_DIR=${BRAINWIRE_TEST_FILES_EXTENSION_DIR:-$HOME/.duckdb/extensions}
 export BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$BRAINWIRE_TEST_FILES_EXTENSION_DIR
-cargo test -p brainwire-virtual --features duckdb --locked --test lake -- --test-threads=1 --nocapture
+LOG=$(mktemp)
+# A skipped test passes silently in cargo's summary: fail the run if any test skipped.
+cargo test -p brainwire-virtual --features duckdb --locked --test lake -- --test-threads=1 --nocapture 2>&1 | tee "$LOG"
+! grep -q '^skipped:' "$LOG" || { echo "a lake test skipped" >&2; exit 1; }
+rm -f "$LOG"
 
 if [ -n "${BRAINWIRE_BINARY:-}" ]; then
   "$PY" crates/server/tests/virtual_lake.py --binary "$BRAINWIRE_BINARY"
