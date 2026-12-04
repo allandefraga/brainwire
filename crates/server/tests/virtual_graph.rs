@@ -1133,3 +1133,71 @@ fn show_redacts_secrets_and_exits_nonzero_for_a_failed_source() {
         "{text}"
     );
 }
+
+/// A definition stored by an older version that today's rules refuse (a DuckLake catalog with a
+/// password) next to a valid graph.
+fn with_invalid_definition(root: &Path) {
+    create_graph(root, "shop", false);
+    std::fs::write(
+        root.join("data").join(".vgraphs").join("legacy.json"),
+        r#"{"version":"1","source":{"kind":"ducklake","catalog":"postgres:host=h password=s3cret",
+ "snapshot":"latest"},"governed":false,
+ "nodes":[{"label":"A","table":"a","key":["id"],"properties":{}}],"edges":[]}"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_invalid_definition_does_not_break_the_valid_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    with_invalid_definition(root);
+    // status: the invalid one is failed (exit 1), the valid one is ok.
+    let out = run(root, &["vgraph", "status", "--json"]);
+    assert!(!out.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let state = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(state("shop")["status"], "ok");
+    assert_eq!(state("legacy")["status"], "failed");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("s3cret"));
+    // list: both appear, nothing is opened, exit 0.
+    let list = ok(run(root, &["vgraph", "list"]));
+    assert!(list.contains("shop source=duckdb"), "{list}");
+    assert!(list.contains("legacy failed:"), "{list}");
+    // show: the other graph still works.
+    ok(run(root, &["vgraph", "show", "shop"]));
+    // materialize of the valid graph works; the invalid one is a clear error.
+    ok(run(
+        root,
+        &["vgraph", "materialize", "shop", "--into", "stored"],
+    ));
+    let out = run(
+        root,
+        &["vgraph", "materialize", "legacy", "--into", "stored2"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("legacy"),
+        "{out:?}"
+    );
+    // The server skips the invalid definition and serves the valid one.
+    let (_server, address) = serve(root, &[]);
+    let mut bolt = Bolt::connect(&address, None);
+    assert_eq!(
+        names(
+            bolt.read("shop", "MATCH (c:Customer) RETURN c.name ORDER BY c.name")
+                .unwrap()
+        )
+        .len(),
+        3
+    );
+    let failure = bolt.read("legacy", "MATCH (n) RETURN n").unwrap_err();
+    assert_eq!(code(&failure), "Neo.ClientError.Database.DatabaseNotFound");
+}

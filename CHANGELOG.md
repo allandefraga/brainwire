@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- One virtual graph definition that no longer loads (for example a mapping stored by an older version that today's rules refuse) no longer breaks the others: the server skips it with a log line, `vgraph status` and `list` report it as failed with the reason, `vgraph show` prints it as stored (secrets redacted), and `materialize` of another graph is unaffected.
 - Virtual graphs read S3-compatible object storage: a `files` or `ducklake` source
   takes an `s3` block (`endpoint`, `url_style`, `use_ssl`, `region`), so MinIO, R2
   and Ceph work with credentials from the environment. DuckLake works with a

@@ -311,9 +311,14 @@ impl Databases {
         brainwire_virtual::discovery::configure(
             brainwire_virtual::catalog::definitions_dir(&self.data_dir).join(".catalog-host"),
         );
-        let definitions = brainwire_virtual::catalog::load_all(&self.data_dir)
+        let loaded = brainwire_virtual::catalog::load_catalog(&self.data_dir)
             .map_err(|error| format!("cannot load virtual graph definitions: {error}"))?;
-        for (name, mapping) in definitions {
+        for (name, error) in loaded.invalid {
+            eprintln!(
+                "virtual graph {name}: skipped, {error}; run `brainwire vgraph show {name}` for details"
+            );
+        }
+        for (name, mapping) in loaded.ok {
             if self.get(&name).is_some() {
                 return Err(format!(
                     "virtual graph {name:?} has the same name as a stored graph"

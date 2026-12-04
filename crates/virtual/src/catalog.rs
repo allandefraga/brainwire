@@ -67,14 +67,24 @@ pub fn save(data_dir: &Path, name: &str, mapping: &VirtualMapping) -> Result<(),
     fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(io)
 }
 
-pub fn load_all(data_dir: &Path) -> Result<Vec<(String, VirtualMapping)>, MappingError> {
+/// The stored definitions: the valid ones, and the names of those that no longer load (for
+/// example a mapping stored by an older version that today's rules refuse) with the reason.
+#[derive(Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub ok: Vec<(String, VirtualMapping)>,
+    pub invalid: Vec<(String, String)>,
+}
+
+/// Reads every definition. One bad file never hides the others; only a failure to read the
+/// directory itself is an error.
+pub fn load_catalog(data_dir: &Path) -> Result<Loaded, MappingError> {
     let dir = definitions_dir(data_dir);
     let entries = match fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Loaded::default()),
         Err(e) => return Err(io(e)),
     };
-    let mut out = Vec::new();
+    let mut loaded = Loaded::default();
     for entry in entries {
         let path = entry.map_err(io)?.path();
         let Some(name) = path
@@ -87,13 +97,35 @@ pub fn load_all(data_dir: &Path) -> Result<Vec<(String, VirtualMapping)>, Mappin
         if !valid_name(name) {
             continue;
         }
-        let text = fs::read_to_string(&path).map_err(io)?;
-        let mapping = VirtualMapping::from_json(&text)
-            .map_err(|e| MappingError(format!("{}: {e}", path.display())))?;
-        out.push((name.to_string(), mapping));
+        let parsed = fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| VirtualMapping::from_json(&text).map_err(|e| e.to_string()));
+        match parsed {
+            Ok(mapping) => loaded.ok.push((name.to_string(), mapping)),
+            Err(e) => loaded.invalid.push((name.to_string(), e)),
+        }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    loaded.ok.sort_by(|a, b| a.0.cmp(&b.0));
+    loaded.invalid.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(loaded)
+}
+
+/// One definition by name; an invalid one is an error naming the reason, whatever the others are.
+pub fn load_one(data_dir: &Path, name: &str) -> Result<VirtualMapping, MappingError> {
+    let text = read_raw(data_dir, name)?;
+    VirtualMapping::from_json(&text)
+        .map_err(|e| MappingError(format!("virtual graph \"{name}\" is invalid: {e}")))
+}
+
+/// The stored JSON text of one definition, unparsed.
+pub fn read_raw(data_dir: &Path, name: &str) -> Result<String, MappingError> {
+    let path = path_of(data_dir, name)?;
+    fs::read_to_string(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            MappingError(format!("virtual graph \"{name}\" does not exist"))
+        }
+        _ => io(e),
+    })
 }
 
 pub fn remove(data_dir: &Path, name: &str) -> Result<(), MappingError> {

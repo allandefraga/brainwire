@@ -746,9 +746,10 @@ fn source_status(
 pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::mapping::SourceSpec;
     let config = load_config(config)?;
-    let definitions =
-        brainwire_virtual::catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
-    let rows: Vec<_> = definitions
+    let loaded = brainwire_virtual::catalog::load_catalog(&config.server.data_dir)
+        .map_err(|e| e.to_string())?;
+    let mut rows: Vec<_> = loaded
+        .ok
         .iter()
         .map(|(name, mapping)| {
             let kind = match mapping.source {
@@ -762,6 +763,12 @@ pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
             })
         })
         .collect();
+    // A definition that no longer loads is listed with its error (the exit status stays 0:
+    // `list` opens nothing; `status` is the check).
+    rows.extend(loaded.invalid.iter().map(|(name, error)| {
+        serde_json::json!({"name": name, "status": "failed", "error": redact_secrets(error)})
+    }));
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     if json {
         println!("{}", serde_json::Value::Array(rows));
         return Ok(());
@@ -770,6 +777,14 @@ pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
         println!("no virtual graphs defined");
     }
     for row in rows {
+        if row["status"] == "failed" {
+            println!(
+                "{} failed: {}",
+                row["name"].as_str().unwrap_or(""),
+                row["error"].as_str().unwrap_or("")
+            );
+            continue;
+        }
         println!(
             "{} source={} governed={} cache={} nodes={} edges={}",
             row["name"].as_str().unwrap_or(""),
@@ -787,19 +802,24 @@ pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_show(name: &str, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
-    let mapping = brainwire_virtual::catalog::load_all(&config.server.data_dir)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|(defined, _)| defined == name)
-        .ok_or_else(|| format!("virtual graph {name:?} does not exist"))?
-        .1;
-    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
-    let status = source_status(name, &mapping, &options);
+    let data_dir = &config.server.data_dir;
+    let raw = brainwire_virtual::catalog::read_raw(data_dir, name).map_err(|e| e.to_string())?;
+    // A definition that no longer loads is shown as stored, with the reason as its status.
+    let (mapping, status) = match brainwire_virtual::catalog::load_one(data_dir, name) {
+        Ok(mapping) => {
+            let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+            (
+                serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
+                source_status(name, &mapping, &options),
+            )
+        }
+        Err(error) => (
+            serde_json::from_str(&raw).unwrap_or(serde_json::Value::String(raw)),
+            serde_json::json!({"name": name, "status": "failed", "error": error.to_string()}),
+        ),
+    };
     let failed = status["status"] == "failed";
-    let mut document = serde_json::json!({
-        "mapping": serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
-        "status": status,
-    });
+    let mut document = serde_json::json!({"mapping": mapping, "status": status});
     redact_json(&mut document);
     println!(
         "{}",
@@ -880,17 +900,23 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
     use brainwire_virtual::catalog;
     let config = load_config(config)?;
     let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
-    let mut definitions = catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
+    let mut loaded = catalog::load_catalog(&config.server.data_dir).map_err(|e| e.to_string())?;
     if let Some(name) = name {
-        definitions.retain(|(defined, _)| defined == name);
-        if definitions.is_empty() {
+        loaded.ok.retain(|(defined, _)| defined == name);
+        loaded.invalid.retain(|(defined, _)| defined == name);
+        if loaded.ok.is_empty() && loaded.invalid.is_empty() {
             return Err(format!("virtual graph {name:?} does not exist"));
         }
     }
-    let rows: Vec<_> = definitions
+    let mut rows: Vec<_> = loaded
+        .ok
         .iter()
         .map(|(name, mapping)| source_status(name, mapping, &options))
         .collect();
+    rows.extend(loaded.invalid.iter().map(|(name, error)| {
+        serde_json::json!({"name": name, "status": "failed", "error": redact_secrets(error)})
+    }));
+    rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let failed = rows.iter().filter(|row| row["status"] == "failed").count();
     if json {
         println!("{}", serde_json::Value::Array(rows));

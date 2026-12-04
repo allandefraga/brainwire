@@ -550,12 +550,8 @@ pub fn materialize(
     if brainwire_virtual::catalog::exists(data_dir, target) {
         return Err(format!("{target:?} is a virtual graph, not a stored graph"));
     }
-    let mapping = brainwire_virtual::catalog::load_all(data_dir)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|(name, _)| name == virtual_name)
-        .map(|(_, m)| m)
-        .ok_or_else(|| format!("virtual graph {virtual_name:?} does not exist"))?;
+    let mapping =
+        brainwire_virtual::catalog::load_one(data_dir, virtual_name).map_err(|e| e.to_string())?;
     let source = DuckSource::open(
         &mapping.source,
         &crate::databases::duck_options(config, crate::databases::CLI_SPILL),
@@ -1459,12 +1455,7 @@ mod tests {
         let fx = fixture();
         run(&fx);
         let data_dir = &fx.config.server.data_dir;
-        let full = brainwire_virtual::catalog::load_all(data_dir)
-            .unwrap()
-            .into_iter()
-            .find(|(n, _)| n == "shop")
-            .unwrap()
-            .1;
+        let full = brainwire_virtual::catalog::load_one(data_dir, "shop").unwrap();
         let mut customers = full.clone();
         customers.nodes.retain(|n| n.label == "Customer");
         customers.edges.clear();
