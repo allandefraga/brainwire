@@ -152,7 +152,98 @@ const SOURCE_FILE: &str = "source.json";
 struct SourceRecord {
     mapping: serde_json::Value,
     snapshot: Option<u64>,
+    /// The DuckLake snapshot's time and schema version: a catalog rebuilt or restored reuses
+    /// snapshot ids, not these.
+    #[serde(default)]
+    snapshot_mark: Option<String>,
+    /// Each mapped DuckLake table's `table_uuid` at that snapshot: a table dropped and created
+    /// again, or renamed and replaced, has another.
+    #[serde(default)]
+    lake_tables: BTreeMap<String, String>,
     files: BTreeMap<String, Option<String>>,
+}
+
+/// `(schema, table)` of a mapped DuckLake table name.
+fn lake_parts(name: &str) -> Option<(&str, &str)> {
+    match name.split('.').collect::<Vec<_>>().as_slice() {
+        [t] => Some(("main", t)),
+        [s, t] | ["lake", s, t] => Some((s, t)),
+        _ => None,
+    }
+}
+
+/// The time and schema version of `snapshot`, if the catalog has it.
+fn snapshot_mark(stxn: &mut SourceTxn, snapshot: u64) -> Result<Option<String>, String> {
+    let mut mark = None;
+    stxn.for_each(
+        &format!(
+            "SELECT snapshot_time::VARCHAR || ' ' || schema_version FROM lake.snapshots() \
+             WHERE snapshot_id = {snapshot}"
+        ),
+        &[],
+        &mut |row: Vec<Value>| {
+            mark = Some(text_at(&row, 0));
+            Ok::<_, String>(())
+        },
+    )?;
+    Ok(mark)
+}
+
+/// The run's snapshot mark and each mapped table's `table_uuid` (empty when not found), from
+/// the DuckLake metadata catalog; nothing for another source, or when it cannot be read (the
+/// next run then hashes).
+fn lake_identity(
+    stxn: &mut SourceTxn,
+    mapping: &VirtualMapping,
+) -> Result<(Option<String>, BTreeMap<String, String>), String> {
+    let (SourceSpec::DuckLake { .. }, Some(cur)) = (&mapping.source, stxn.snapshot()) else {
+        return Ok((None, BTreeMap::new()));
+    };
+    let read = |stxn: &mut SourceTxn| -> Result<_, String> {
+        let mark = snapshot_mark(stxn, cur)?;
+        let live = |a: &str| {
+            format!("{a}.begin_snapshot <= {cur} AND ({a}.end_snapshot IS NULL OR {a}.end_snapshot > {cur})")
+        };
+        let mut uuids = HashMap::new();
+        stxn.for_each(
+            &format!(
+                "SELECT s.schema_name, t.table_name, t.table_uuid::VARCHAR \
+                 FROM __ducklake_metadata_lake.ducklake_table AS t \
+                 JOIN __ducklake_metadata_lake.ducklake_schema AS s ON s.schema_id = t.schema_id \
+                 WHERE {} AND {}",
+                live("t"),
+                live("s")
+            ),
+            &[],
+            &mut |row: Vec<Value>| {
+                let key = (
+                    text_at(&row, 0).to_lowercase(),
+                    text_at(&row, 1).to_lowercase(),
+                );
+                uuids.insert(key, text_at(&row, 2));
+                Ok::<_, String>(())
+            },
+        )?;
+        let tables = tables(mapping)
+            .into_iter()
+            .map(|(_, t)| {
+                let name = source_name(t);
+                let uuid = lake_parts(name)
+                    .and_then(|(s, b)| uuids.get(&(s.to_lowercase(), b.to_lowercase())))
+                    .cloned()
+                    .unwrap_or_default();
+                (name.to_string(), uuid)
+            })
+            .collect();
+        Ok((mark, tables))
+    };
+    match read(stxn) {
+        Ok(identity) => Ok(identity),
+        Err(_) => {
+            stxn.restart().map_err(src_err)?;
+            Ok((None, BTreeMap::new()))
+        }
+    }
 }
 
 /// How a table's current keys are found this run.
@@ -788,7 +879,7 @@ fn plan(
     }
     match &mapping.source {
         SourceSpec::DuckLake { .. } => {
-            match lake_plan(stxn, &all, state, previous.snapshot, now.snapshot) {
+            match lake_plan(stxn, &all, state, &previous, now) {
                 Ok(Ok(plans)) => Ok(plans),
                 Ok(Err(why)) => Ok(hash(why)),
                 Err(e) => {
@@ -811,10 +902,10 @@ fn lake_plan(
     stxn: &mut SourceTxn,
     all: &[(String, Table<'_>)],
     state: &Path,
-    previous: Option<u64>,
-    current: Option<u64>,
+    previous: &SourceRecord,
+    now: &SourceRecord,
 ) -> Result<Result<BTreeMap<String, Plan>, String>, String> {
-    let (Some(prev), Some(cur)) = (previous, current) else {
+    let (Some(prev), Some(cur)) = (previous.snapshot, now.snapshot) else {
         return Ok(Err("the state records no snapshot".into()));
     };
     if prev > cur {
@@ -822,9 +913,34 @@ fn lake_plan(
             "snapshot {cur} is older than the state's {prev}"
         )));
     }
-    let kept = format!("SELECT count(*) FROM lake.snapshots() WHERE snapshot_id = {prev}");
-    if count(stxn, &kept)? == 0 {
-        return Ok(Err(format!("snapshot {prev} is no longer in the catalog")));
+    // The same snapshot, not one with the same id in a catalog rebuilt or restored since.
+    match snapshot_mark(stxn, prev)? {
+        None => return Ok(Err(format!("snapshot {prev} is no longer in the catalog"))),
+        Some(mark) if previous.snapshot_mark.as_ref() != Some(&mark) => {
+            return Ok(Err(format!(
+                "snapshot {prev} is not the one the state was built from (the catalog was \
+                 rebuilt or restored)"
+            )))
+        }
+        Some(_) => {}
+    }
+    // Every snapshot of the range: an expired one could hide a table dropped and created again.
+    let range = format!(
+        "SELECT count(*) FROM lake.snapshots() WHERE snapshot_id > {prev} AND snapshot_id <= {cur}"
+    );
+    if count(stxn, &range)? != cur - prev {
+        return Ok(Err(format!(
+            "snapshots between {prev} and {cur} were expired"
+        )));
+    }
+    if let Some((name, _)) = now
+        .lake_tables
+        .iter()
+        .find(|(n, uuid)| uuid.is_empty() || previous.lake_tables.get(*n) != Some(uuid))
+    {
+        return Ok(Err(format!(
+            "table {name} was dropped, created again or renamed since the state"
+        )));
     }
     let data = FEED_CHANGES.map(|k| format!("'{k}'")).join(", ");
     let catalog = format!(
@@ -852,11 +968,8 @@ fn lake_plan(
                 "table {name} has a column {c}, a name the change feed uses"
             )));
         }
-        let parts: Vec<&str> = name.split('.').collect();
-        let (schema, base) = match parts.as_slice() {
-            [t] => ("main", *t),
-            [s, t] | ["lake", s, t] => (*s, *t),
-            _ => return Ok(Err(format!("table {name} is not in the lake"))),
+        let Some((schema, base)) = lake_parts(name) else {
+            return Ok(Err(format!("table {name} is not in the lake")));
         };
         let delta = |feed| Plan::Delta { detect: FEED, feed };
         if prev == cur {
@@ -1239,9 +1352,12 @@ fn run_once(
     .map_err(src_err)?;
     // One pinned source transaction for the whole run.
     let mut stxn = source.begin(None).map_err(src_err)?;
+    let (snapshot_mark, lake_tables) = lake_identity(&mut stxn, &mapping)?;
     let record = SourceRecord {
         mapping: serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
         snapshot: stxn.snapshot(),
+        snapshot_mark,
+        lake_tables,
         files,
     };
     let ontology = export::ontology(
@@ -2974,6 +3090,74 @@ mod tests {
                 t.reason
             );
         }
+    }
+
+    fn reason(r: &Report, table: &str) -> String {
+        r.tables[table].reason.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_rebuilt_or_rewritten_lake_is_hashed() {
+        let Some(lake) = lake_fixture() else { return };
+        let fx = &lake.fx;
+        run(fx);
+        no_feed(fx, "hash");
+        // The lake is rebuilt from scratch: its snapshot ids start again and pass the state's.
+        std::fs::remove_file(&lake.meta).unwrap();
+        std::fs::remove_dir_all(&lake.data).unwrap();
+        std::fs::create_dir_all(&lake.data).unwrap();
+        lake.exec(SETUP);
+        lake.exec(
+            "DELETE FROM customers WHERE id = 'c1';
+             INSERT INTO customers VALUES ('x1', 'Xu', 'Lima', ['user:x']);
+             INSERT INTO customers VALUES ('x2', 'Yo', 'Rio', NULL);",
+        );
+        let r = step(fx);
+        assert_eq!(detect(&r, "Customer"), ("hash", None));
+        assert!(reason(&r, "Customer").contains("not the one"), "{r:?}");
+        // A table dropped and created again in a snapshot that is then expired.
+        lake.exec("INSERT INTO products VALUES ('p3', 'Cog', NULL)");
+        lake.exec(
+            "BEGIN; DROP TABLE products; CREATE TABLE products(sku VARCHAR, title VARCHAR, acl VARCHAR[]);
+             INSERT INTO products VALUES ('e1', 'Eel', NULL); COMMIT;",
+        );
+        let gone = {
+            let c = duckdb::Connection::open_in_memory().unwrap();
+            c.execute_batch(&format!(
+                "SET extension_directory='{}'; LOAD ducklake; ATTACH 'ducklake:{}' AS lk (DATA_PATH '{}');",
+                lake.ext,
+                lake.meta.display(),
+                lake.data.display()
+            ))
+            .unwrap();
+            c.query_row("SELECT max(snapshot_id) FROM lk.snapshots()", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        lake.exec(&format!(
+            "INSERT INTO products VALUES ('e2', 'Elk', NULL);
+             CALL ducklake_expire_snapshots('lk', versions => [{gone}]);"
+        ));
+        let r = step(fx);
+        assert_eq!(detect(&r, "Product"), ("hash", None));
+        assert!(reason(&r, "Product").contains("expired"), "{r:?}");
+        // Dropped and created again, nothing expired; then renamed away and recreated.
+        lake.exec(
+            "DROP TABLE products; CREATE TABLE products(sku VARCHAR, title VARCHAR, acl VARCHAR[]);
+             INSERT INTO products VALUES ('f1', 'Fig', NULL);",
+        );
+        let r = step(fx);
+        assert_eq!(detect(&r, "Product"), ("hash", None));
+        lake.exec(
+            "ALTER TABLE products RENAME TO old_products;
+             CREATE TABLE products AS SELECT * FROM old_products WHERE sku <> 'f1';",
+        );
+        let r = step(fx);
+        assert_eq!(detect(&r, "Product"), ("hash", None));
+        lake.exec("INSERT INTO products VALUES ('g1', 'Gum', NULL)");
+        let r = step(fx);
+        assert_eq!(detect(&r, "Product"), ("ducklake_feed", None));
     }
 
     #[test]
