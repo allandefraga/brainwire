@@ -399,6 +399,33 @@ source memory). "Restricted" is a reader whose rows all go through the ACL rule.
 | 1,000,000 whole nodes (`MATCH (n:<Label>) RETURN n`), read to the end | 19.3 s | |
 | 1,000,000 ids (`RETURN n.entity_id`), read to the end | 6.2 s | |
 
+**After the 0.29 work** (2026-12-04, same tables, the Python driver with its
+Rust extension `neo4j-rust-ext`, median of three interleaved rounds per
+build on the same laptop under some background load; milliseconds):
+
+| Operation | 0.27 | Default now | With `"cache": true` |
+| --- | --- | --- | --- |
+| Point lookup by key | 7.9 | 4.6 | 0.9 |
+| Point lookup, restricted | 8.2 | 5.2 | 1.4 |
+| Keyset page of 500 ids | 13.3 | 9.1 | 3.8 |
+| Keyset page of 500 ids, restricted | 56.7 | 16.7 | 4.8 |
+| Two-hop neighbourhood of one node | 185.6 | 104.1 | 16.8 |
+| Two-hop neighbourhood, restricted | 205.6 | 120.8 | 26.0 |
+| `count(n)` of a label, restricted | 91.7 | 17.2 | 34.2 |
+| `MATCH (n)-[r:T]->(m) RETURN n, m LIMIT 100`, restricted | 482.4 | 135.2 | 111.8 |
+| `MATCH (n)-[r]->(m) RETURN n, m LIMIT 100`, restricted | 845.1 | 339.2 | 383.2 |
+| `MATCH ()-[r]->() RETURN type(r), count(r)`, restricted | 1,091.3 | 322.9 | 446.3 |
+| 100,000 whole nodes | 890.5 | 900.0 | 852.5 |
+
+The restricted gains come from the SQL ACL predicate, the others from more
+DuckDB threads (5 here) with spilling; the cache wins on anything anchored on
+a key and loses on restricted scans over whole tables, which read its smaller
+row groups. Reading 1,000,000 rows to the end is bound by the client: the
+server used 1.6 to 2.7 s of CPU for 1,000,000 ids while the Python driver used
+3.4 s, and 1,000,000 whole nodes took 9.7 s with the driver's Rust extension
+against 25 s without it. Install `neo4j-rust-ext` (same version as `neo4j`)
+for large reads.
+
 A query that returns whole nodes with a `LIMIT` joins only keys and fetches
 properties for the rows it returns. Results stream to the client in pages of
 1,000 rows, so up to two pages are in memory at a time, and the time spent
@@ -674,6 +701,12 @@ every cache file and builds again: the cache is derived data.
   `virtual_duckdb_memory_mib` and twice `virtual_duckdb_spill_mib`.
 - `vgraph materialize` and `vgraph create` read the source; only the serving
   process builds and reads the cache.
+- The cache wins on queries anchored on a key (lookups, pages, traversals) and
+  can be slower than the source on restricted scans over whole tables (a label
+  count 34 ms against 17 ms on 1,000,000 rows), because it uses small row groups.
+- A Parquet file rewritten under the same name while a build reads it can
+  leave new rows under the old key; a Parquet source pinned by file name reads
+  the new rows too, so reads stay consistent with the source.
 - A graph whose `files` tables include an `https://` path cannot set
   `"cache": true`: an https server need not send `Last-Modified`, so a file
   replaced under the same URL could not be told apart. The mapping is refused.
