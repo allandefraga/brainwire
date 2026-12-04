@@ -453,6 +453,11 @@ writers to use smaller batches, and an over-limit batch is refused as today.
 | **V2 Query** | Phrases (positions in posting values, new format version), prefixes over term ranges, field boosts, MaxScore, `brazilian` / `english` stemmers, `LIMIT` pushdown into K, `db.awaitIndex`, relationship indexes | Oracle extended with each construct |
 | **V3 Hybrid** | Item #14: vector (#13) and BM25 fused by RRF with per-stage explain; ACL bitmap pushdown (#12); optional `statistics: 'visible'` | Hybrid recall fixtures in Portuguese and English |
 
+Follow-up outside the phases: record the analyzer's Unicode versions
+(segmentation, normalization, lowercase) in each declaration and rebuild the
+index when an opened store's build differs. Until then the crates are pinned
+exactly in `crates/core/Cargo.toml` and a bump needs a manual rebuild.
+
 ## Test strategy
 
 - **Analyzer fixtures** in Portuguese and English: NFC equals NFD, `ç`/`ã`/`õ`,

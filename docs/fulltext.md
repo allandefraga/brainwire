@@ -163,6 +163,15 @@ CALL db.index.fulltext.listAvailableAnalyzers() YIELD analyzer, description, sto
 Splitting follows UAX #29: *e-mail* becomes `e`, `mail`; `3.14` and `don't` stay
 whole. CJK text splits into single ideographs and is not tuned.
 
+The analyzers depend on the Unicode tables of the build (segmentation, NFD/NFC
+and lowercase). The crates that carry them are pinned to exact versions, and
+the toolchain is pinned, because an update that changes them changes how stored
+text analyzes: a write would then remove postings the old analysis never wrote
+and leave stale ones behind. An upgrade that bumps them says so in the
+changelog and needs every full-text index dropped and created again. Recording
+the Unicode version in each declaration and rebuilding on a mismatch is a
+follow-up.
+
 ## Write path
 
 ```mermaid

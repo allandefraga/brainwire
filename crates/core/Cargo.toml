@@ -9,8 +9,13 @@ publish.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-unicode-normalization = "0.1"
-unicode-segmentation = "1.13"
+# Exact pins: the full-text analyzer is built on these tables, and its
+# postings are maintained by re-analyzing the old text at every write. A bump
+# that changes segmentation or normalization is an analyzer change: every
+# full-text index must be rebuilt (drop and create). Same for the Rust
+# toolchain, whose `char::to_lowercase` the analyzer uses.
+unicode-normalization = "=0.1.26"
+unicode-segmentation = "=1.13.3"
 
 [dev-dependencies]
 proptest.workspace = true
