@@ -11,7 +11,7 @@
 //! anything, instead of silently skipping a check it can no longer make.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
@@ -64,8 +64,16 @@ type Key = (Cf, Vec<u8>);
 // Conservative retention accounting per database, separate from overlay memory.
 const MAX_CONFLICT_HISTORY_BYTES: usize = 64 << 20;
 
+/// Group commit. A committing transaction checks conflicts, takes the next
+/// sequence and joins a queue under the lock. When no group is being written,
+/// it becomes the leader: it takes the whole queue, writes it as one synced
+/// RocksDB batch outside the lock, then publishes the group's last sequence
+/// and wakes the others. Each caller returns only after the batch holding its
+/// writes is durable, in sequence order, exactly as with one write per commit.
 pub(crate) struct Committer {
     state: Mutex<CommitState>,
+    /// Notified when a group is published or failed and when a drain ends.
+    changed: Condvar,
 }
 
 impl Committer {
@@ -75,9 +83,11 @@ impl Committer {
                 cap: conflict_history_keys,
                 byte_cap: MAX_CONFLICT_HISTORY_BYTES,
                 seq: sequence.unwrap_or(0),
+                assigned: sequence.unwrap_or(0),
                 tracked: sequence.is_some(),
                 ..CommitState::default()
             }),
+            changed: Condvar::new(),
         }
     }
 
@@ -86,7 +96,7 @@ impl Committer {
         db: &rocksdb::DB,
         destination: &std::path::Path,
     ) -> Result<Option<u64>, StoreError> {
-        let st = self.lock();
+        let st = self.lock_quiet();
         if st.unknown_write {
             return Err(StoreError::Corrupt(
                 "uncertain storage write requires reopen".into(),
@@ -100,7 +110,7 @@ impl Committer {
         &self,
         read: impl FnOnce() -> Result<T, crate::db::request_ledger::LedgerError>,
     ) -> Result<T, crate::db::request_ledger::LedgerError> {
-        let state = self.lock();
+        let state = self.lock_quiet();
         if state.unknown_write {
             return Err(
                 StoreError::Corrupt("uncertain storage write requires reopen".into()).into(),
@@ -111,8 +121,34 @@ impl Committer {
 
     /// Run `f` while holding the committer lock: no commit lands meanwhile.
     pub(crate) fn exclusive<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _state = self.lock();
+        let _state = self.lock_quiet();
         f()
+    }
+
+    /// The lock once no group is queued or being written. New group commits
+    /// wait while a caller drains, so a steady stream of them cannot starve it.
+    fn lock_quiet(&self) -> MutexGuard<'_, CommitState> {
+        let mut st = self.lock();
+        st.draining += 1;
+        while st.writing || !st.queue.is_empty() {
+            st = self.wait(st);
+        }
+        st.draining -= 1;
+        // Commits held back by the drain retry once this guard is released.
+        self.changed.notify_all();
+        st
+    }
+
+    fn wait<'a>(&'a self, st: MutexGuard<'a, CommitState>) -> MutexGuard<'a, CommitState> {
+        self.changed
+            .wait(st)
+            .unwrap_or_else(|poisoned| self.recover(poisoned.into_inner()))
+    }
+
+    fn recover<'a>(&self, mut st: MutexGuard<'a, CommitState>) -> MutexGuard<'a, CommitState> {
+        st.pruned_through = st.pruned_through.max(st.assigned);
+        self.state.clear_poison();
+        st
     }
 
     /// The one place that locks the committer. A poisoned lock means an
@@ -130,18 +166,62 @@ impl Committer {
     /// once, eventually raising `pruned_through` past transactions that
     /// never had anything to do with the original panic.
     fn lock(&self) -> MutexGuard<'_, CommitState> {
-        self.state.lock().unwrap_or_else(|poisoned| {
-            let mut st = poisoned.into_inner();
-            st.pruned_through = st.pruned_through.max(st.seq);
-            self.state.clear_poison();
-            st
-        })
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| self.recover(poisoned.into_inner()))
     }
+}
+
+/// The RocksDB error a group's write returned, for every commit in that group.
+fn copy_error(error: &StoreError) -> StoreError {
+    match error {
+        StoreError::Rocks(error) => StoreError::Rocks(error.clone()),
+        other => StoreError::Corrupt(other.to_string()),
+    }
+}
+
+/// One batch holding `batches` in order. A serialized RocksDB batch is a
+/// 12-byte header (sequence, then record count, little endian) followed by
+/// its records, which is also the WAL record format; appending records and
+/// adding the counts is what RocksDB's own `WriteBatchInternal::Append` does.
+fn concat(batches: Vec<rocksdb::WriteBatch>) -> Result<rocksdb::WriteBatch, StoreError> {
+    const HEADER: usize = 12;
+    let mut batches = batches.into_iter();
+    let first = batches.next().expect("a group has a commit");
+    let mut batches = batches.peekable();
+    if batches.peek().is_none() {
+        return Ok(first);
+    }
+    let mut data = first.data().to_vec();
+    let mut count = first.len();
+    for batch in batches {
+        data.extend_from_slice(&batch.data()[HEADER..]);
+        count += batch.len();
+    }
+    let count = u32::try_from(count)
+        .map_err(|_| StoreError::Corrupt("commit group exceeds the batch record limit".into()))?;
+    data[8..HEADER].copy_from_slice(&count.to_le_bytes());
+    Ok(rocksdb::WriteBatch::from_data(&data))
 }
 
 #[derive(Default)]
 struct CommitState {
+    /// Last published sequence: its group is durable and visible.
     seq: u64,
+    /// Last sequence handed to a commit; above `seq` while a group is pending.
+    assigned: u64,
+    /// Validated commits waiting for the next group, in sequence order.
+    queue: Vec<(u64, rocksdb::WriteBatch)>,
+    /// A leader is writing a group outside the lock.
+    writing: bool,
+    /// Callers waiting for the queue to empty (`Committer::lock_quiet`).
+    draining: usize,
+    /// The last sequence of a group whose write failed, and its error.
+    failed: Option<(u64, StoreError)>,
+    #[cfg(test)]
+    after_write: Option<std::sync::mpsc::Receiver<()>>,
+    #[cfg(test)]
+    groups: usize,
     // RAM commit state cannot be trusted after an ambiguous RocksDB error.
     unknown_write: bool,
     #[cfg(any(test, feature = "test-fault-injection"))]
@@ -308,7 +388,11 @@ impl CommitState {
 pub struct Txn<'db> {
     db: &'db Database,
     snapshot: rocksdb::Snapshot<'db>,
+    /// Sequence the snapshot reflects: every commit up to it and none after.
     start_seq: u64,
+    /// Key of this transaction in the committer's `active`/`writers` maps;
+    /// at most `start_seq`, so it protects all history the checks need.
+    registered: u64,
     snapshot_commit_sequence: Option<u64>,
     writes: BTreeMap<Key, Option<Vec<u8>>>,
     /// Full-text posting puts of the online build (`put_posting`): written
@@ -353,17 +437,38 @@ impl Database {
 
     pub fn begin(&self) -> Txn<'_> {
         let mut st = self.committer.lock();
-        let start_seq = st.seq;
-        let snapshot_commit_sequence = (st.tracked && !st.unknown_write).then_some(start_seq);
-        *st.active.entry(start_seq).or_insert(0) += 1;
-        // Taken under the lock, so no commit lands between the sequence and the snapshot.
+        let registered = st.seq;
+        let healthy = !st.unknown_write;
+        let mut tracked = st.tracked;
+        *st.active.entry(registered).or_insert(0) += 1;
+        // Taken under the lock, so no group starts or publishes meanwhile. A
+        // group being written may already be visible: its own sequence marker
+        // then says which commits the snapshot holds.
         let snapshot = self.db.snapshot();
+        let in_flight = st.writing;
         drop(st);
+        let mut start_seq = registered;
+        if in_flight {
+            match self
+                .cf("meta")
+                .and_then(|meta| Ok(snapshot.get_pinned_cf(meta, COMMIT_SEQUENCE_KEY)?))
+            {
+                Ok(Some(marker)) if marker.len() == 9 && marker[0] == 1 => {
+                    let visible = u64::from_be_bytes(marker[1..].try_into().expect("length"));
+                    start_seq = start_seq.max(visible);
+                    tracked = true;
+                }
+                Ok(None) => {}
+                // Unreadable: claim nothing; conflict checks stay conservative.
+                _ => tracked = false,
+            }
+        }
         Txn {
             db: self,
             snapshot,
             start_seq,
-            snapshot_commit_sequence,
+            registered,
+            snapshot_commit_sequence: (tracked && healthy).then_some(start_seq),
             writes: BTreeMap::new(),
             postings: Vec::new(),
             range_deletes: Vec::new(),
@@ -450,7 +555,7 @@ impl<'db> Txn<'db> {
                 .committer
                 .lock()
                 .writers
-                .entry(self.start_seq)
+                .entry(self.registered)
                 .or_insert(0) += 1;
         }
     }
@@ -802,7 +907,7 @@ impl<'db> Txn<'db> {
         };
         // Validate bounds/reserved metadata without persisting anything.
         batch.validate(limits)?;
-        st.release(self.start_seq, self.writer);
+        st.release(self.registered, self.writer);
         self.done = true;
         Ok(Some(batch))
     }
@@ -900,14 +1005,84 @@ impl<'db> Txn<'db> {
         for (key, value) in &self.postings {
             batch.put_cf(idx, key, value);
         }
+        let writes = !self.writes.is_empty() || fulltext_job;
+        // Full-text jobs and statistics persist totals computed from the
+        // published table, and identified requests read the ledger for
+        // duplicates: both need every earlier commit published first, so
+        // they write alone, holding the lock, as every commit used to.
+        if !writes || fulltext_job || request.is_some() || !self.fulltext.is_empty() {
+            let st = if writes || request.is_some() {
+                db.committer.lock_quiet()
+            } else {
+                db.committer.lock()
+            };
+            return self.commit_alone(st, batch, request);
+        }
         let mut st = db.committer.lock();
+        while st.draining > 0 && !st.unknown_write {
+            st = db.committer.wait(st);
+        }
         if st.unknown_write {
             return Err(
                 StoreError::Corrupt("uncertain storage write requires reopen".into()).into(),
             );
         }
-        let start = self.start_seq;
-        let writes = !self.writes.is_empty() || fulltext_job;
+        if self.has_conflict(&st) {
+            st.release(self.registered, self.writer);
+            self.done = true;
+            return Err(TxnError::Conflict.into());
+        }
+        let seq = st
+            .assigned
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?;
+        put_marker(db, &mut batch, seq)?;
+        st.assigned = seq;
+        // Recorded now, before the write: a later committer must see this
+        // one's keys to lose to it. If the write fails, the store is
+        // quarantined until reopen and this history no longer matters.
+        st.record_history(seq, &self.writes);
+        st.queue.push((seq, batch));
+        st.release(self.registered, self.writer);
+        self.done = true;
+        loop {
+            if st.seq >= seq {
+                return Ok(seq);
+            }
+            if st.unknown_write {
+                return Err(match &st.failed {
+                    // Part of the group whose write failed: outcome unknown.
+                    Some((last, error)) if seq <= *last => copy_error(error).into(),
+                    // Never written.
+                    _ => {
+                        StoreError::Corrupt("uncertain storage write requires reopen".into()).into()
+                    }
+                });
+            }
+            if !st.writing {
+                st = db.committer.write_group(db, st);
+                continue;
+            }
+            st = db.committer.wait(st);
+        }
+    }
+
+    /// The commit path for work that cannot join a group: `st` is held with
+    /// no group queued or in flight, so this batch is written under the lock.
+    fn commit_alone(
+        &mut self,
+        mut st: MutexGuard<'_, CommitState>,
+        mut batch: rocksdb::WriteBatch,
+        request: Option<crate::db::request_ledger::PreparedRequest>,
+    ) -> Result<u64, crate::db::request_ledger::LedgerError> {
+        let db = self.db;
+        if st.unknown_write {
+            return Err(
+                StoreError::Corrupt("uncertain storage write requires reopen".into()).into(),
+            );
+        }
+        let writes =
+            !self.writes.is_empty() || !self.postings.is_empty() || !self.range_deletes.is_empty();
         let next_sequence = if writes || request.is_some() {
             st.seq
                 .checked_add(1)
@@ -920,18 +1095,13 @@ impl<'db> Txn<'db> {
         }
         let conflict = self.has_conflict(&st);
         if conflict {
-            st.release(start, self.writer);
+            st.release(self.registered, self.writer);
             self.done = true;
             return Err(TxnError::Conflict.into());
         }
         if writes || request.is_some() {
             let seq = next_sequence;
-            // Keep this internal write outside self.writes: ordinary disjoint
-            // writers must not implicitly depend on the shared marker.
-            let mut marker = [0; 9];
-            marker[0] = 1;
-            marker[1..].copy_from_slice(&seq.to_be_bytes());
-            batch.put_cf(db.cf("meta")?, COMMIT_SEQUENCE_KEY, marker);
+            put_marker(db, &mut batch, seq)?;
             db.fulltext
                 .persist(&self.fulltext, &mut batch, db.cf("meta")?);
             let mut opts = rocksdb::WriteOptions::default();
@@ -948,15 +1118,79 @@ impl<'db> Txn<'db> {
                 return Err(error.into());
             }
             st.seq = seq;
+            st.assigned = seq;
             st.tracked = true;
             db.fulltext.apply(&self.fulltext);
             // Explicit point/prefix dependencies include the sequence marker.
             st.record_history(seq, &self.writes);
         }
         let seq = st.seq;
-        st.release(start, self.writer);
+        st.release(self.registered, self.writer);
         self.done = true;
         Ok(seq)
+    }
+}
+
+/// Keep this internal write outside `Txn::writes`: ordinary disjoint writers
+/// must not implicitly depend on the shared marker. In a group the last
+/// commit's marker wins, so the durable marker is the group's last sequence.
+fn put_marker(db: &Database, batch: &mut rocksdb::WriteBatch, seq: u64) -> Result<(), StoreError> {
+    let mut marker = [0; 9];
+    marker[0] = 1;
+    marker[1..].copy_from_slice(&seq.to_be_bytes());
+    batch.put_cf(db.cf("meta")?, COMMIT_SEQUENCE_KEY, marker);
+    Ok(())
+}
+
+impl Committer {
+    /// Lead one group: write the whole queue as one synced batch outside the
+    /// lock, then publish it. The caller's own commit is in the queue.
+    fn write_group<'a>(
+        &'a self,
+        db: &Database,
+        mut st: MutexGuard<'a, CommitState>,
+    ) -> MutexGuard<'a, CommitState> {
+        let group = std::mem::take(&mut st.queue);
+        let last = group.last().expect("the leader's commit is queued").0;
+        st.writing = true;
+        #[cfg(test)]
+        let gate = st.after_write.take();
+        drop(st);
+        let written =
+            concat(group.into_iter().map(|(_, batch)| batch).collect()).and_then(|batch| {
+                let mut opts = rocksdb::WriteOptions::default();
+                opts.set_sync(true);
+                db.db.write_opt(batch, &opts).map_err(StoreError::from)
+            });
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            let _ = gate.recv();
+        }
+        let mut st = self.lock();
+        st.writing = false;
+        #[cfg(test)]
+        {
+            st.groups += 1;
+        }
+        #[cfg(any(test, feature = "test-fault-injection"))]
+        let written = written.and_then(|()| match st.fail_after_write.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        });
+        match written {
+            Ok(()) => {
+                st.seq = last;
+                st.tracked = true;
+            }
+            Err(error) => {
+                // A failed native write may have reached disk; reopen before trusting RAM.
+                st.unknown_write = true;
+                st.queue.clear();
+                st.failed = Some((last, error));
+            }
+        }
+        self.changed.notify_all();
+        st
     }
 }
 
@@ -978,7 +1212,7 @@ impl Drop for Txn<'_> {
             self.db
                 .committer
                 .lock()
-                .release(self.start_seq, self.writer);
+                .release(self.registered, self.writer);
         }
     }
 }
@@ -1885,5 +2119,188 @@ mod tests {
         writer.commit().unwrap();
         reader.put(Cf::Node, b"unrelated".to_vec(), b"1".to_vec());
         reader.commit().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod group_commit_tests {
+    use super::*;
+    use crate::db::{Database, Resources, StoreConfig};
+    use std::time::Duration;
+
+    fn open() -> (tempfile::TempDir, Resources, Database) {
+        let dir = tempfile::tempdir().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let db = Database::open(dir.path(), &res).unwrap();
+        (dir, res, db)
+    }
+
+    fn until(db: &Database, done: impl Fn(&CommitState) -> bool) {
+        for _ in 0..2000 {
+            if done(&db.committer.lock()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("committer never reached the expected state");
+    }
+
+    #[test]
+    fn concurrent_commits_are_durable_and_their_sequences_gap_free() {
+        let (dir, res, db) = open();
+        let mut sequences: Vec<u64> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8u8)
+                .map(|thread| {
+                    let db = &db;
+                    scope.spawn(move || {
+                        (0..25u8)
+                            .map(|i| {
+                                let mut txn = db.begin();
+                                txn.put(Cf::Note, vec![thread, i], vec![i]);
+                                txn.commit().unwrap()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| {
+                    let own = worker.join().unwrap();
+                    assert!(own.windows(2).all(|pair| pair[0] < pair[1]));
+                    own
+                })
+                .collect()
+        });
+        sequences.sort_unstable();
+        assert_eq!(sequences, (1..=200).collect::<Vec<_>>());
+        assert_eq!(db.commit_sequence(), Some(200));
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert_eq!(db.commit_sequence(), Some(200));
+        let txn = db.begin();
+        for thread in 0..8u8 {
+            for i in 0..25u8 {
+                assert_eq!(txn.get(Cf::Note, &[thread, i]).unwrap(), Some(vec![i]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflicting_commit_fails_while_the_rest_of_its_group_commits() {
+        let (dir, res, db) = open();
+        let (release, gate) = std::sync::mpsc::channel();
+        db.committer.lock().after_write = Some(gate);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let mut zero = db.begin();
+            zero.put(Cf::Note, b"zero".to_vec(), b"0".to_vec());
+            let zero = scope.spawn(move || zero.commit());
+            // The leader has written its group and holds it before publishing.
+            until(db, |st| st.writing);
+            let during = db.begin();
+            assert_eq!(during.snapshot_commit_sequence(), Some(1));
+            assert_eq!(during.get(Cf::Note, b"zero").unwrap(), Some(b"0".to_vec()));
+            assert_eq!(db.commit_sequence(), None);
+
+            let mut first = db.begin();
+            let mut loser = db.begin();
+            let mut third = db.begin();
+            first.put(Cf::Note, b"shared".to_vec(), b"first".to_vec());
+            loser.put(Cf::Note, b"shared".to_vec(), b"loser".to_vec());
+            third.put(Cf::Note, b"third".to_vec(), b"3".to_vec());
+            // Seeing a written but unpublished group is not a conflict.
+            let mut after = db.begin();
+            after.put(Cf::Note, b"zero".to_vec(), b"after".to_vec());
+            let first = scope.spawn(move || first.commit());
+            until(db, |st| st.queue.len() == 1);
+            assert!(matches!(loser.commit(), Err(TxnError::Conflict)));
+            let third = scope.spawn(move || third.commit());
+            let after = scope.spawn(move || after.commit());
+            until(db, |st| st.queue.len() == 3);
+            release.send(()).unwrap();
+            assert_eq!(zero.join().unwrap().unwrap(), 1);
+            assert_eq!(first.join().unwrap().unwrap(), 2);
+            let mut rest = [
+                third.join().unwrap().unwrap(),
+                after.join().unwrap().unwrap(),
+            ];
+            rest.sort_unstable();
+            assert_eq!(rest, [3, 4]);
+            assert_eq!(db.committer.lock().groups, 2);
+        });
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert_eq!(db.commit_sequence(), Some(4));
+        let txn = db.begin();
+        assert_eq!(
+            txn.get(Cf::Note, b"shared").unwrap(),
+            Some(b"first".to_vec())
+        );
+        assert_eq!(txn.get(Cf::Note, b"third").unwrap(), Some(b"3".to_vec()));
+        assert_eq!(txn.get(Cf::Note, b"zero").unwrap(), Some(b"after".to_vec()));
+    }
+
+    #[test]
+    fn a_failed_group_write_fails_every_commit_queued_behind_it() {
+        let (dir, res, db) = open();
+        let (release, gate) = std::sync::mpsc::channel();
+        {
+            let mut st = db.committer.lock();
+            st.after_write = Some(gate);
+            let invalid = dir.path().join("not-a-database");
+            std::fs::write(&invalid, b"file").unwrap();
+            let native = rocksdb::DB::open_default(&invalid).err().unwrap();
+            st.fail_after_write = Some(StoreError::Rocks(native));
+        }
+        std::thread::scope(|scope| {
+            let db = &db;
+            let mut leader = db.begin();
+            leader.put(Cf::Note, b"leader".to_vec(), vec![1]);
+            let leader = scope.spawn(move || leader.commit());
+            until(db, |st| st.writing);
+            let mut queued = db.begin();
+            queued.put(Cf::Note, b"queued".to_vec(), vec![2]);
+            let queued = scope.spawn(move || queued.commit());
+            until(db, |st| st.queue.len() == 1);
+            release.send(()).unwrap();
+            // Written, then reported failed: the outcome is unknown.
+            assert!(matches!(
+                leader.join().unwrap(),
+                Err(TxnError::Store(StoreError::Rocks(_)))
+            ));
+            // Never written: rolled back.
+            assert!(matches!(
+                queued.join().unwrap(),
+                Err(TxnError::Store(StoreError::Corrupt(_)))
+            ));
+        });
+        assert_eq!(db.commit_sequence(), None);
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert_eq!(db.commit_sequence(), Some(1));
+        assert_eq!(db.begin().get(Cf::Note, b"queued").unwrap(), None);
+    }
+
+    #[test]
+    fn concatenated_batches_keep_every_record_in_order() {
+        let (_dir, _res, db) = open();
+        let note = db.cf("note").unwrap();
+        let batches: Vec<_> = (0..3u8)
+            .map(|i| {
+                let mut batch = rocksdb::WriteBatch::default();
+                batch.put_cf(note, [i], [i]);
+                batch.put_cf(note, b"last", [i]);
+                batch
+            })
+            .collect();
+        let batch = concat(batches).unwrap();
+        assert_eq!(batch.len(), 6);
+        db.db.write(batch).unwrap();
+        let txn = db.begin();
+        for i in 0..3u8 {
+            assert_eq!(txn.get(Cf::Note, &[i]).unwrap(), Some(vec![i]));
+        }
+        assert_eq!(txn.get(Cf::Note, b"last").unwrap(), Some(vec![2]));
     }
 }
