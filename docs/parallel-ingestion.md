@@ -131,8 +131,43 @@ To reduce contention:
   with one session in use needs one connection.
 
 Ten Python processes is a reasonable starting point. Measure before going
-higher: commits are serialized at the WAL, so past a point more writers only
-add contention.
+higher. Concurrent commits share one synced WAL write (group commit): each
+transaction is checked for conflicts and given its sequence in commit order,
+and is acknowledged once the batch holding its writes is durable. Query
+execution, not the WAL, is what limits throughput on a fast local disk.
+
+### Measured: concurrent batched merges
+
+`benchmarks/merge_load.py` replays an ingestion client over Bolt: per 1,000-row
+batch, one transaction reads the batch's nodes (22 properties), MERGEs them
+with 16 `SET` items and stamps their ACLs with `db.setNodeAcls`; edge batches
+read the existing pairs, then `MATCH` both endpoints and `MERGE` the
+relationship. It writes into a release-build store already holding 4,000,000
+nodes and 4,000,000 relationships, 4 sessions with disjoint keys. Rows/s, median
+of three interleaved rounds per build on one Apple Silicon laptop shared with
+other work (v0.29.0-beta.1 against this change):
+
+| Phase | Before | After |
+| --- | --- | --- |
+| Upsert, new nodes (read + MERGE/SET + ACL) | 92,083 | 96,601 |
+| Upsert, existing nodes | 38,612 | 46,182 |
+| Edges, new (read + MATCH/MERGE/SET) | 119,225 | 149,475 |
+| Edges, existing | 74,373 | 82,537 |
+| `MERGE ... SET n += map`, existing nodes | 202,678 | 234,590 |
+| `MATCH ... MERGE (a)-[e]->(b) SET e += map`, existing | 125,307 | 200,688 |
+
+The sessions spent over 95% of their time waiting on the server and a median
+commit took 2–3 ms against 30–90 ms of execution, so the client and the fsync
+were not the limit there. Most server time on existing rows goes to point
+reads: the read statement fetches the stored node once per returned property.
+
+```sh
+python benchmarks/merge_load.py setup --uri bolt://127.0.0.1:7687 --database g --user writer
+for phase in upsert upsert edges edges merge merge_edges; do
+  python benchmarks/merge_load.py $phase --rows 200000 --sessions 4 --batch 1000 \
+    --uri bolt://127.0.0.1:7687 --database g --user writer
+done
+```
 
 ## DuckLake: full load, then incremental
 

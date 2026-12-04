@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Concurrent write transactions share one synced WAL write (group commit). A
+  commit is still checked against every earlier committer, gets its sequence in
+  commit order and returns only once its writes are durable; `begin` no longer
+  waits for another transaction's fsync. Full-text jobs, full-text statistics
+  and identified requests still write alone. `SET` on a matched node, updates of
+  an existing relationship and `db.setNodeAcl(s)` read less: on a store with
+  4,000,000 nodes and relationships, 4 Bolt sessions updating existing nodes
+  (read + MERGE/SET + ACL per 1,000-row transaction) went from 38.6K to 46.2K
+  rows/s, and `MERGE (a)-[e]->(b) SET e += map` on existing relationships from
+  125K to 201K rows/s. `benchmarks/merge_load.py` replays these shapes.
+
 ## 0.29.0-beta.1 — experimental candidate
 
 - Virtual graphs can keep a local sorted cache (`"cache": true` in the mapping):
