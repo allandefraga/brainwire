@@ -6,14 +6,14 @@ into one DuckDB SQL statement, runs it against the source and returns the rows
 over Bolt. Nothing is copied into a stored graph, so there is no sync to run
 and no second copy to keep current.
 
-This is experimental (0.26 and later betas). It is **read-only**, runs **pushdown
+This is experimental (beta). It is **read-only**, runs **pushdown
 queries only** (no local topology index yet), and exists only in a build with
 the `virtual-duckdb` feature: the default build and the plain published image have no
 virtual graphs ([use the `-virtual` image or build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
 do not. Create or drop a graph, then **restart the server**; definitions load at
 start. Results stream from DuckDB and are materialised per query within the
-query budget. Brainwire never downloads DuckDB extensions at run time. Performance targets in the
-[design](design/2026-12-02-virtual-graphs.md) are not measured.
+query budget. Brainwire never downloads DuckDB extensions at run time. Measured numbers are in section 10; not every target in the
+[design](design/2026-12-02-virtual-graphs.md) is measured.
 
 ```mermaid
 graph LR
@@ -34,7 +34,7 @@ cargo build --release -p brainwire-server --features virtual-duckdb --bins
 ```
 
 Or use the published `-virtual` image, `ghcr.io/<owner>/brainwire:<tag>-virtual`
-(the `<tag>` is a release tag, for example one starting with `v0.27`). It is the release built with this
+(the `<tag>` is a release tag, for example one starting with `v0.29`). It is the release built with this
 feature: virtual graphs and `vgraph materialize` on top of the plain image, with
 DuckDB 1.5.5 bundled. It bundles no DuckDB extensions, so a DuckLake source
 still needs an extension directory mounted and set (below). The plain `<tag>`
@@ -328,6 +328,8 @@ ungoverned graph must declare none (see [permissions](#6-permissions)).
 brainwire vgraph create shop --mapping shop.json
 # or, from DDL plus its companion JSON:
 brainwire vgraph create shop --ddl shop.sql --mapping shop-companion.json
+brainwire vgraph list
+brainwire vgraph show shop
 brainwire vgraph status shop --json
 brainwire vgraph drop shop
 ```
@@ -339,6 +341,16 @@ DuckLake catalog file and a local data path) are resolved against the directory
 `data_dir/.vgraphs/`; a virtual graph and a stored graph cannot share a name
 (`db create` and `vgraph create` both refuse). Restart the server after
 `create` or `drop`.
+
+`list` prints each graph's source kind, `governed` and `cache` flags and
+counts without opening any source; `show` prints one JSON document, `{"mapping": ..., "status": ...}`: the stored
+mapping (with absolute source paths) and the status of its source. It exits with
+status 1 when the source failed, like `status`. `password=` values and the
+password in a `scheme://user:password@host` URL are shown as `***`.
+
+`status` opens every source and prints its counts. It exits with status 1 when
+any source failed to open or check (the JSON array is still printed), and prints
+`no virtual graphs defined` when there are none.
 
 ## 4. Query over Bolt
 
@@ -397,7 +409,7 @@ See [node ACL](node-acl.md).
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
 | `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | Other aggregates (for example `stdev`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
 | `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
-| `toLower`, `toUpper`, `trim`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`, `substring`, `replace`) |
+| `toLower`, `toUpper`, `trim`, `ltrim`, `rtrim`, `replace`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`, `substring`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 

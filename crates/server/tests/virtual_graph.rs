@@ -566,8 +566,10 @@ fn missing_source_does_not_block_other_graphs() {
     let lost = create_graph(root, "lost", false);
     create_graph(root, "shop", false);
     std::fs::remove_file(&lost).unwrap();
-    let status: serde_json::Value =
-        serde_json::from_str(&ok(run(root, &["vgraph", "status", "--json"]))).unwrap();
+    // A failed source makes `status` exit 1 but still print the report.
+    let out = run(root, &["vgraph", "status", "--json"]);
+    assert!(!out.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let state = |name: &str| {
         status
             .as_array()
@@ -1023,5 +1025,111 @@ fn materialize_refuses_a_virtual_target_name() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("virtual graph"),
         "{out:?}"
+    );
+}
+
+/// Holds a POSIX write lock on the default database's LOCK file, like a running server does.
+#[cfg(unix)]
+fn hold_server_lock(root: &Path) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let dir = root.join("data").join("default");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::File::create(dir.join("LOCK")).unwrap();
+    unsafe {
+        let mut lock: libc::flock = std::mem::zeroed();
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        assert_eq!(libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock), 0);
+    }
+    file
+}
+
+#[cfg(unix)]
+#[test]
+fn create_and_drop_say_to_restart_only_when_a_server_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = root.join("shop.duckdb");
+    source(&db, CUSTOMERS);
+    std::fs::write(root.join("shop.json"), mapping(&db, false)).unwrap();
+    let create = |name: &str| run(root, &["vgraph", "create", name, "--mapping", "shop.json"]);
+    assert!(!ok(create("quiet")).contains("restart"));
+    assert!(!ok(run(root, &["vgraph", "drop", "quiet"])).contains("restart"));
+    let _lock = hold_server_lock(root);
+    assert!(ok(create("live")).contains("restart it to load"));
+    assert!(ok(run(root, &["vgraph", "drop", "live"])).contains("restart it to unload"));
+}
+
+#[test]
+fn status_exits_nonzero_when_a_source_fails_and_says_when_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(ok(run(root, &["vgraph", "status"])).contains("no virtual graphs defined"));
+    let db = create_graph(root, "shop", false);
+    ok(run(root, &["vgraph", "status"]));
+    std::fs::remove_file(&db).unwrap();
+    let out = run(root, &["vgraph", "status", "--json"]);
+    assert!(!out.status.success(), "{out:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["status"], "failed");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 virtual graph(s) failed"));
+}
+
+#[test]
+fn list_and_show_read_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(ok(run(root, &["vgraph", "list"])).contains("no virtual graphs defined"));
+    create_graph(root, "shop", false);
+    let text = ok(run(root, &["vgraph", "list"]));
+    assert!(
+        text.contains("shop source=duckdb governed=true cache=false nodes=1 edges=0"),
+        "{text}"
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["vgraph", "list", "--json"]))).unwrap();
+    assert_eq!(rows[0]["name"], "shop");
+    assert_eq!(rows[0]["source"], "duckdb");
+    // `show` prints one JSON document: the stored mapping (absolute source path) and the status.
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["vgraph", "show", "shop"]))).unwrap();
+    assert_eq!(shown["mapping"]["nodes"][0]["label"], "Customer");
+    assert!(shown["mapping"]["source"]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("shop.duckdb"));
+    assert_eq!(shown["status"]["status"], "ok");
+    assert!(!run(root, &["vgraph", "show", "nope"]).status.success());
+}
+
+#[test]
+fn show_redacts_secrets_and_exits_nonzero_for_a_failed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let definitions = root.join("data").join(".vgraphs");
+    std::fs::create_dir_all(&definitions).unwrap();
+    std::fs::write(
+        definitions.join("lake.json"),
+        r#"{"version":"1","source":{"kind":"ducklake","catalog":"postgres:host=h PASSWORD = s3cret user=u",
+ "data_path":"s3://key:topsecret@bucket/data","snapshot":"latest"},"governed":false,
+ "nodes":[{"label":"A","table":"a","key":["id"],"properties":{}}],"edges":[]}"#,
+    )
+    .unwrap();
+    let out = run(root, &["vgraph", "show", "lake"]);
+    assert!(!out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let shown: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["status"]["status"], "failed");
+    assert_eq!(
+        shown["mapping"]["source"]["catalog"],
+        "postgres:host=h PASSWORD = *** user=u"
+    );
+    assert_eq!(
+        shown["mapping"]["source"]["data_path"],
+        "s3://key:***@bucket/data"
+    );
+    assert!(
+        !text.contains("s3cret") && !text.contains("topsecret"),
+        "{text}"
     );
 }

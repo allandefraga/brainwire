@@ -540,10 +540,24 @@ pub(super) fn serve(
 #[cfg(test)]
 mod tests {
     use super::super::DbEngine;
+    use super::virtual_error;
     use crate::databases::Databases;
     use brainwire_bolt::packstream::PackValue;
     use brainwire_bolt::session::QueryEngine;
+    use brainwire_virtual::error::VirtualError;
     use std::sync::Arc;
+
+    /// Bolt failure codes: drivers retry `TransientError`, so a mapping error must not be one.
+    #[test]
+    fn a_mapping_error_reaches_bolt_as_a_client_error() {
+        let mapping = virtual_error(VirtualError::Mapping("bad mapping".into()));
+        assert_eq!(mapping.code, "Neo.ClientError.Statement.ArgumentError");
+        let source = virtual_error(VirtualError::Source("unreachable".into()));
+        assert_eq!(
+            source.code,
+            "Neo.TransientError.General.DatabaseUnavailable"
+        );
+    }
 
     /// A `shop` virtual graph of `rows` customers with 64-byte names, under a query pool of
     /// `pool_kib` KiB.

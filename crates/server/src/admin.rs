@@ -614,6 +614,48 @@ fn no_virtual_support<T>() -> Result<T, String> {
     Err("built without virtual graph support (rebuild with --features virtual-duckdb)".into())
 }
 
+/// True when another process holds the default database's RocksDB lock, i.e. a server is
+/// running on this data dir. Best effort: any error answers false.
+#[cfg(all(feature = "virtual-duckdb", unix))]
+fn server_running(config: &crate::config::Config) -> bool {
+    use std::os::fd::AsRawFd;
+    let lock = config
+        .server
+        .data_dir
+        .join(&config.server.default_database)
+        .join("LOCK");
+    let Ok(file) = std::fs::File::open(lock) else {
+        return false;
+    };
+    // SAFETY: a zeroed `flock` is a valid argument; F_GETLK only reads the descriptor.
+    unsafe {
+        let mut probe: libc::flock = std::mem::zeroed();
+        probe.l_type = libc::F_WRLCK as _;
+        probe.l_whence = libc::SEEK_SET as _;
+        libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut probe) == 0
+            && probe.l_type != libc::F_UNLCK as libc::c_short
+    }
+}
+
+#[cfg(all(feature = "virtual-duckdb", not(unix)))]
+fn server_running(_: &crate::config::Config) -> bool {
+    false
+}
+
+/// The restart reminder printed after `vgraph create` and `vgraph drop`.
+#[cfg(feature = "virtual-duckdb")]
+fn restart_hint(config: &crate::config::Config, effect: &str) -> &'static str {
+    if server_running(config) {
+        // Definitions are read when the server starts.
+        match effect {
+            "load" => "; a server is running on this data directory: restart it to load the graph",
+            _ => "; a server is running on this data directory: restart it to unload the graph",
+        }
+    } else {
+        ""
+    }
+}
+
 /// `brainwire vgraph create`: validates the mapping against its source, then stores it.
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_create(
@@ -662,7 +704,10 @@ pub fn vgraph_create(
     .map_err(|e| e.to_string())?;
     let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
     catalog::save(data_dir, name, &parsed).map_err(|e| e.to_string())?;
-    println!("virtual graph {name} ready");
+    println!(
+        "virtual graph {name} ready{}",
+        restart_hint(&config, "load")
+    );
     println!("{}", report_json(&report));
     Ok(())
 }
@@ -676,10 +721,163 @@ fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::V
     })
 }
 
+/// Opens one source and reports its counts, or why it failed.
+#[cfg(feature = "virtual-duckdb")]
+fn source_status(
+    name: &str,
+    mapping: &brainwire_virtual::mapping::VirtualMapping,
+    options: &brainwire_virtual::duck::DuckOptions,
+) -> serde_json::Value {
+    use brainwire_virtual::{check, duck::DuckSource};
+    match DuckSource::open(&mapping.source, options)
+        .and_then(|source| check::check_source(mapping, &source))
+    {
+        Ok(report) => {
+            serde_json::json!({"name": name, "status": "ok", "report": report_json(&report)})
+        }
+        Err(error) => {
+            serde_json::json!({"name": name, "status": "failed", "error": error.to_string()})
+        }
+    }
+}
+
+/// `brainwire vgraph list`: the defined virtual graphs, without opening any source.
+#[cfg(feature = "virtual-duckdb")]
+pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
+    use brainwire_virtual::mapping::SourceSpec;
+    let config = load_config(config)?;
+    let definitions =
+        brainwire_virtual::catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
+    let rows: Vec<_> = definitions
+        .iter()
+        .map(|(name, mapping)| {
+            let kind = match mapping.source {
+                SourceSpec::DuckDb { .. } => "duckdb",
+                SourceSpec::DuckLake { .. } => "ducklake",
+                SourceSpec::Files { .. } => "files",
+            };
+            serde_json::json!({
+                "name": name, "source": kind, "governed": mapping.governed, "cache": mapping.cache,
+                "nodes": mapping.nodes.len(), "edges": mapping.edges.len(),
+            })
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::Value::Array(rows));
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("no virtual graphs defined");
+    }
+    for row in rows {
+        println!(
+            "{} source={} governed={} cache={} nodes={} edges={}",
+            row["name"].as_str().unwrap_or(""),
+            row["source"].as_str().unwrap_or(""),
+            row["governed"],
+            row["cache"],
+            row["nodes"],
+            row["edges"]
+        );
+    }
+    Ok(())
+}
+
+/// `brainwire vgraph show`: the stored mapping as pretty JSON, then the source status.
+#[cfg(feature = "virtual-duckdb")]
+pub fn vgraph_show(name: &str, config: Option<&Path>) -> Result<(), String> {
+    let config = load_config(config)?;
+    let mapping = brainwire_virtual::catalog::load_all(&config.server.data_dir)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|(defined, _)| defined == name)
+        .ok_or_else(|| format!("virtual graph {name:?} does not exist"))?
+        .1;
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let status = source_status(name, &mapping, &options);
+    let failed = status["status"] == "failed";
+    let mut document = serde_json::json!({
+        "mapping": serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
+        "status": status,
+    });
+    redact_json(&mut document);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?
+    );
+    if failed {
+        return Err(format!("virtual graph {name:?} failed"));
+    }
+    Ok(())
+}
+
+/// Replaces `password=...` values and URI userinfo passwords in every string with `***`.
+#[cfg(feature = "virtual-duckdb")]
+fn redact_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => *s = redact_secrets(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_json),
+        serde_json::Value::Object(map) => map.values_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "virtual-duckdb")]
+fn redact_secrets(text: &str) -> String {
+    // ASCII lowercasing keeps byte offsets, so positions in `lower` index `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(found) = lower[at..].find("password") {
+        let key_end = at + found + "password".len();
+        let rest = &text[key_end..];
+        let after_key = rest.trim_start();
+        let Some(after_eq) = after_key.strip_prefix('=') else {
+            out.push_str(&text[at..key_end]);
+            at = key_end;
+            continue;
+        };
+        let value = after_eq.trim_start();
+        let value_start = text.len() - value.len();
+        let value_len = match value.chars().next() {
+            Some(q @ ('\'' | '"')) => value[1..].find(q).map_or(value.len(), |i| i + 2),
+            _ => value
+                .find(|c: char| c.is_whitespace() || c == ';')
+                .unwrap_or(value.len()),
+        };
+        out.push_str(&text[at..value_start]);
+        out.push_str("***");
+        at = value_start + value_len;
+    }
+    out.push_str(&text[at..]);
+    // `scheme://user:secret@host/...`
+    let mut result = String::new();
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        result.push_str(head);
+        let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at_sign) => match authority[..at_sign].split_once(':') {
+                Some((user, _)) => {
+                    result.push_str(&format!("{user}:***{}", &authority[at_sign..]));
+                }
+                None => result.push_str(authority),
+            },
+            None => result.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    result.push_str(rest);
+    result
+}
+
 /// `brainwire vgraph status`: opens each source and reports its counts, or why it failed.
+/// Exits nonzero when any source failed.
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> Result<(), String> {
-    use brainwire_virtual::{catalog, check, duck::DuckSource};
+    use brainwire_virtual::catalog;
     let config = load_config(config)?;
     let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
     let mut definitions = catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
@@ -689,22 +887,17 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
             return Err(format!("virtual graph {name:?} does not exist"));
         }
     }
-    let mut rows = Vec::new();
-    for (name, mapping) in definitions {
-        let outcome = DuckSource::open(&mapping.source, &options)
-            .and_then(|source| check::check_source(&mapping, &source));
-        rows.push(match outcome {
-            Ok(report) => {
-                serde_json::json!({"name": name, "status": "ok", "report": report_json(&report)})
-            }
-            Err(error) => {
-                serde_json::json!({"name": name, "status": "failed", "error": error.to_string()})
-            }
-        });
-    }
+    let rows: Vec<_> = definitions
+        .iter()
+        .map(|(name, mapping)| source_status(name, mapping, &options))
+        .collect();
+    let failed = rows.iter().filter(|row| row["status"] == "failed").count();
     if json {
         println!("{}", serde_json::Value::Array(rows));
     } else {
+        if rows.is_empty() {
+            println!("no virtual graphs defined");
+        }
         for row in rows {
             match row["status"].as_str() {
                 Some("ok") => println!(
@@ -720,6 +913,9 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
             }
         }
     }
+    if failed > 0 {
+        return Err(format!("{failed} virtual graph(s) failed"));
+    }
     Ok(())
 }
 
@@ -728,7 +924,10 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
 pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     brainwire_virtual::catalog::remove(&config.server.data_dir, name).map_err(|e| e.to_string())?;
-    println!("virtual graph {name} dropped");
+    println!(
+        "virtual graph {name} dropped{}",
+        restart_hint(&config, "unload")
+    );
     Ok(())
 }
 
@@ -771,6 +970,14 @@ pub fn vgraph_status(_: Option<&str>, _: bool, _: Option<&Path>) -> Result<(), S
     no_virtual_support()
 }
 #[cfg(not(feature = "virtual-duckdb"))]
+pub fn vgraph_list(_: bool, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb"))]
+pub fn vgraph_show(_: &str, _: Option<&Path>) -> Result<(), String> {
+    no_virtual_support()
+}
+#[cfg(not(feature = "virtual-duckdb"))]
 pub fn vgraph_drop(_: &str, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
@@ -778,6 +985,33 @@ pub fn vgraph_drop(_: &str, _: Option<&Path>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "virtual-duckdb")]
+    #[test]
+    fn secrets_in_connection_strings_are_redacted() {
+        for (input, want) in [
+            (
+                "postgres:dbname=x host=h password=s3cret user=u",
+                "postgres:dbname=x host=h password=*** user=u",
+            ),
+            ("PASSWORD = 's p;'; user=u", "PASSWORD = ***; user=u"),
+            ("a Password =x", "a Password =***"),
+            (
+                "postgresql://u:pw%40@host:5432/db?sslmode=require",
+                "postgresql://u:***@host:5432/db?sslmode=require",
+            ),
+            ("s3://bucket/key", "s3://bucket/key"),
+            ("https://user@host/p", "https://user@host/p"),
+            (
+                "https://a:b@host/x://c:d@e",
+                "https://a:***@host/x://c:***@e",
+            ),
+            ("no secret here", "no secret here"),
+            ("password", "password"),
+        ] {
+            assert_eq!(redact_secrets(input), want, "{input}");
+        }
+    }
 
     #[test]
     fn ontology_preserves_every_signature_and_rejects_dangling_types() {

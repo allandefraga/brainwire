@@ -242,6 +242,15 @@ fn bin(op: BinOp, l: SqlExpr, r: SqlExpr) -> SqlExpr {
     SqlExpr::Bin(op, bx(l), bx(r))
 }
 
+/// The characters Rust's `str::trim` removes (Unicode `White_Space`), as one string.
+fn unicode_whitespace() -> String {
+    ('\u{9}'..='\u{d}')
+        .chain(['\u{20}', '\u{85}', '\u{a0}', '\u{1680}'])
+        .chain('\u{2000}'..='\u{200a}')
+        .chain(['\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}'])
+        .collect()
+}
+
 pub(crate) fn call(name: &str, args: Vec<SqlExpr>) -> SqlExpr {
     SqlExpr::Func {
         name: name.into(),
@@ -2029,6 +2038,15 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// The stored engine refuses a non-string argument of a string function with a semantic
+    /// error; DuckDB would cast it or fail with a source error, so check what is known here.
+    fn want_string(name: &str, t: &Tx) -> Res<()> {
+        match t.ty {
+            Ty::Known(ScalarKind::String) | Ty::Null | Ty::Unknown => Ok(()),
+            Ty::Known(_) => semantic(format!("{name} does not accept a non-string argument")),
+        }
+    }
+
     fn function(&mut self, name: &str, args: &[Expr]) -> Res<Tx> {
         if AGGREGATES.contains(&name) {
             return unsup("aggregate function");
@@ -2036,16 +2054,54 @@ impl<'a> Cx<'a> {
         use ScalarKind::{Float, Integer, String as Str, StringList};
         let k = |s| Ty::Known(s);
         match name {
-            "tolower" | "toupper" | "trim" => {
+            "tolower" | "toupper" => {
                 let a = self.arg(args, 0)?;
-                let f = match name {
-                    "tolower" => "lower",
-                    "toupper" => "upper",
-                    _ => "trim",
-                };
+                Self::want_string(name, &a)?;
+                let f = if name == "tolower" { "lower" } else { "upper" };
                 let n = a.nullable;
                 let e = self.sx(a.e);
                 Ok(Tx::sql(call(f, vec![e]), k(Str), n))
+            }
+            // The stored engine trims Unicode White_Space; DuckDB's one-argument trim strips
+            // only the space character, so name the characters.
+            "trim" | "ltrim" | "rtrim" => {
+                let a = self.arg(args, 0)?;
+                Self::want_string(name, &a)?;
+                let n = a.nullable;
+                let e = self.sx(a.e);
+                let chars = self.bind(Value::Str(unicode_whitespace()));
+                Ok(Tx::sql(call(name, vec![e, chars]), k(Str), n))
+            }
+            "replace" => {
+                if args.len() != 3 {
+                    return semantic("replace() takes three arguments".into());
+                }
+                let (a, from, to) = (self.arg(args, 0)?, self.arg(args, 1)?, self.arg(args, 2)?);
+                for t in [&a, &from, &to] {
+                    Self::want_string(name, t)?;
+                }
+                let n = a.nullable || from.nullable || to.nullable;
+                let (a, from, to) = (self.sx(a.e), self.sx(from.e), self.sx(to.e));
+                // An empty search string matches between every character in the stored engine
+                // (`str::replace`); DuckDB's replace leaves the text alone. An empty regex
+                // matches at the same positions, with `\` doubled in the replacement.
+                let empty = self.bind(Value::Str(String::new()));
+                let (bs, bs2) = (
+                    self.bind(Value::Str("\\".into())),
+                    self.bind(Value::Str("\\\\".into())),
+                );
+                let escaped = call("replace", vec![to.clone(), bs, bs2]);
+                let flags = self.bind(Value::Str("g".into()));
+                let between = call(
+                    "regexp_replace",
+                    vec![a.clone(), empty.clone(), escaped, flags],
+                );
+                let e = SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(bin(BinOp::Eq, from.clone(), empty), between)],
+                    else_: Some(bx(call("replace", vec![a, from, to]))),
+                };
+                Ok(Tx::sql(e, k(Str), n))
             }
             "size" => {
                 if let Some((_, first)) = args

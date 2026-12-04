@@ -38,6 +38,18 @@ The result describes allowed types, properties, relationship signatures and
 index readiness. It does not count stored records or determine which individual
 records a user can see. Existing server authorization and schema limits apply.
 
+## Read a virtual graph
+
+A [virtual graph](virtual-graphs.md) is read-only. Connect to it by name and use
+`run_cypher`, `stream_cypher` and `schema`; every write helper fails with the
+driver's `Neo.ClientError.Statement.NotSupported` error. Runnable example:
+[`examples/virtual_graph`](../examples/virtual_graph/README.md).
+
+```python
+with connect("bolt://127.0.0.1:7687", "shop", auth=None) as graph:
+    print(graph.run_cypher("MATCH (c:Customer) RETURN count(c) AS n"))
+```
+
 ## Single records and property patches
 
 This example assumes an ontology declaring `Ticket`, `TicketComment` and

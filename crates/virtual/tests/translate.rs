@@ -300,12 +300,43 @@ fn skip_limit_order_distinct() {
 #[test]
 fn functions_translate() {
     let t = ok(
-        "MATCH (c:Customer) RETURN toLower(c.name), toUpper(c.name), trim(c.name), size(c.name), \
+        "MATCH (c:Customer) RETURN toLower(c.name), toUpper(c.name), trim(c.name), ltrim(c.name), rtrim(c.name), replace(c.name, 'a', 'b'), size(c.name), \
          coalesce(c.segment, 'none'), abs(c.customer_id), toString(c.customer_id), \
          toInteger(c.segment), toFloat(c.customer_id), elementId(c)",
         &[],
     );
     drop(t);
+}
+
+#[test]
+fn string_functions_refuse_a_non_string_argument_like_the_stored_engine() {
+    // The stored engine raises a semantic (client) error: "trim does not accept Integer".
+    for q in [
+        "MATCH (c:Customer) RETURN trim(c.customer_id)",
+        "MATCH (c:Customer) RETURN ltrim(5)",
+        "MATCH (c:Customer) RETURN rtrim(true)",
+        "MATCH (c:Customer) RETURN toLower(c.customer_id)",
+        "MATCH (c:Customer) RETURN toUpper(1.5)",
+        "MATCH (c:Customer) RETURN replace(c.name, 1, 'x')",
+        "MATCH (c:Customer) RETURN replace(c.name, 'a', c.customer_id)",
+        "MATCH (c:Customer) RETURN replace(7, 'a', 'b')",
+    ] {
+        match run(q, &[]) {
+            Err(TranslateError::Semantic(m)) => assert!(m.contains("does not accept"), "{q}: {m}"),
+            other => panic!("{q}: {:?}", other.map(|t| t.sql)),
+        }
+    }
+    match run(
+        "MATCH (c:Customer) RETURN trim($x)",
+        &[("x", Value::Int(3))],
+    ) {
+        Err(TranslateError::Semantic(_)) => {}
+        other => panic!("{:?}", other.map(|t| t.sql)),
+    }
+    ok(
+        "MATCH (c:Customer) RETURN trim(c.name), replace(c.name, 'a', 'b'), trim(null)",
+        &[],
+    );
 }
 
 #[test]
