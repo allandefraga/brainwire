@@ -1,0 +1,85 @@
+{
+  "docs": 1000000,
+  "seed": 7,
+  "machine": {
+    "cpu": "Apple M5",
+    "cores": "10",
+    "ram_bytes": "34359738368",
+    "os": "Darwin 27.2.0 arm64"
+  },
+  "binary": "brainwire",
+  "load_s": 114.129653417,
+  "raw_text_bytes": 1572955122,
+  "bands": {
+    "rare_terms": 58006,
+    "common_terms": 40
+  },
+  "store_bytes_without_index": 2496812894,
+  "open_s_without_index": 1.3175557499999968,
+  "build_s": 156.71638475000003,
+  "build_docs_per_s": 6380.953731131804,
+  "indexed_documents": 1000000,
+  "truncated_documents": 0,
+  "store_bytes_with_index": 6276814630,
+  "fulltext_bytes_over_raw_text": 2.4031211591045,
+  "open_s_with_index": 7.016242375000047,
+  "open_s_difference": 5.69868662500005,
+  "commit_latency": {
+    "with_index": {
+      "n": 1000,
+      "p50_ms": 0.48779150000655136,
+      "p95_ms": 0.8806249999793181
+    },
+    "without_index": {
+      "n": 1000,
+      "p50_ms": 0.296957999978531,
+      "p95_ms": 0.585166999997
+    }
+  },
+  "queries_unrestricted": {
+    "rare_mixed": {
+      "n": 200,
+      "p50_ms": 0.8330204999822399,
+      "p95_ms": 2.2417499999960455,
+      "mean_hits": 10.0
+    },
+    "common": {
+      "n": 100,
+      "p50_ms": 75.64412450003033,
+      "p95_ms": 91.46854099998336,
+      "mean_hits": 10.0
+    },
+    "common_plus_rare": {
+      "n": 100,
+      "p50_ms": 82.24604150001369,
+      "p95_ms": 96.05224999995698,
+      "mean_hits": 10.0
+    }
+  },
+  "queries_restricted": {
+    "rare_mixed": {
+      "n": 200,
+      "p50_ms": 2.248062500029846,
+      "p95_ms": 4.584167000018624,
+      "mean_hits": 10.0
+    },
+    "common": {
+      "n": 100,
+      "p50_ms": 76.65849999997931,
+      "p95_ms": 95.89295800003583,
+      "mean_hits": 10.0
+    },
+    "common_plus_rare": {
+      "n": 100,
+      "p50_ms": 86.55406250002784,
+      "p95_ms": 95.09737499996618,
+      "mean_hits": 10.0
+    }
+  },
+  "restricted_over_unrestricted_p95": {
+    "rare_mixed": 2.0449055425568017,
+    "common": 1.0483709147613196,
+    "common_plus_rare": 0.9900587961240759
+  },
+  "server_rss_peak_bytes": 979959808
+}

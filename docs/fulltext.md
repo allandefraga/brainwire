@@ -1,0 +1,317 @@
+# Full-text search with BM25
+
+A full-text index answers "the 10 most relevant tickets for *falha no deploy*"
+inside the database, with the same snapshot and the same per-node ACL as every
+other read. The surface is Neo4j's: `CREATE FULLTEXT INDEX` and
+`CALL db.index.fulltext.queryNodes`. The design, with the owner decisions, is in
+[the design note](design/2026-12-04-fulltext-bm25-design.md).
+
+V1 supports ranked term queries over node properties. It does not support
+phrases, prefixes, fuzzy matching, field boosts, stemming, relationship
+indexes, vector search or fusion.
+
+## Create an index
+
+```cypher
+CREATE FULLTEXT INDEX ticket_text IF NOT EXISTS
+FOR (n:Ticket) ON EACH [n.title, n.body]
+```
+
+Optional settings use the Neo4j `OPTIONS` form:
+
+```cypher
+CREATE FULLTEXT INDEX ticket_text FOR (n:Ticket) ON EACH [n.title, n.body]
+OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words'}}
+```
+
+Creation needs graph write access and instance admin, on a standalone server,
+like `CREATE INDEX` ([online catalog changes](online-catalog.md)). Drop it with
+`DROP INDEX ticket_text`. Index names share one namespace with scalar and
+relationship indexes. A new index covers existing nodes through an online build
+that resumes after a restart; writers keep it current from the moment it exists.
+
+### From the ontology
+
+```json
+{"version": "1", "nodes": [
+  {"label": "Ticket", "properties": ["title", "body"], "fulltext_fields": ["title", "body"]}
+], "edges": []}
+```
+
+`fulltext_fields` declares one index per label, named `fulltext_<Label>`, with
+the default analyzer. Re-applying the ontology may change it. On data that
+already exists the index is always built by the online job, never by the atomic
+backfill.
+
+### Limits
+
+| Limit | Value | When exceeded |
+| --- | --- | --- |
+| Properties per index | 16 | DDL refused |
+| Full-text indexes per graph | 32 | DDL refused |
+| Tokens analyzed per field | 32,768 | The rest is ignored and the document is flagged `truncated` |
+| Distinct terms per document and index | 4,096 | Same flag |
+| Token length | 128 bytes, measured after lowercasing and folding | Token dropped |
+| Query text | 4,096 bytes | Query refused |
+| Distinct query terms | 32 | Query refused |
+| `skip + limit` | 10,000 | Query refused |
+
+Oversized text never refuses a write. The flag is counted in
+`truncatedDocuments` of `SHOW INDEXES`, and the ignored tokens cannot be found.
+
+## Query
+
+```cypher
+CALL db.index.fulltext.queryNodes('ticket_text', 'falha +deploy -rollback', {limit: 10})
+YIELD node, score
+RETURN node.entity_id AS id, score
+```
+
+Results are ordered by `score` descending, then by node id ascending. Page with
+`skip` and `limit`:
+
+```cypher
+CALL db.index.fulltext.queryNodes('ticket_text', 'deploy', {skip: 10, limit: 10})
+YIELD node, score RETURN node, score
+```
+
+`limit` defaults to **1,000**. The maximum is 10,000, and `skip + limit` must not
+exceed 10,000. Neo4j returns every hit by default, which cannot be done within a
+bounded top-K budget.
+
+| Syntax | Meaning |
+| --- | --- |
+| `falha deploy` | Terms, combined with OR |
+| `+deploy` | The term is required |
+| `-rollback` | The term excludes a document |
+| `\+`, `\"`, `\\` | A Lucene escape: the character is text |
+
+The query text goes through the index's analyzer, so `Ação` and `acao` are the
+same term under the default analyzer. A term repeated in the query counts
+**once** (Lucene counts it twice). A query needs at least one term that is not
+excluded.
+
+### Scoring
+
+BM25 over all fields of the index (BM25F with unit field weights and a
+per-field length normalization), `k1 = 1.2`, `b = 0.75`, and the always-positive
+IDF `ln(1 + (N - df + 0.5) / (df + 0.5))`. A term has one IDF across the fields
+of an index, and the saturations of the fields add up. Scores are not equal to
+Neo4j's; the rank order is comparable.
+
+```mermaid
+flowchart TD
+  A[analyze query; refuse unsupported] --> B[df per term: key-only count over its posting range]
+  B --> C[one cursor per term: must, should, must-not]
+  C --> D{next node id: minimum over cursors}
+  D --> E[skip if a must is missing or a must-not matches]
+  E --> F[score from the posting values]
+  F --> G{heap holds K and score does not beat the minimum?}
+  G -- yes --> D
+  G -- no --> H[visible to this reader? node and ACL point read]
+  H -- hidden --> D
+  H -- visible --> I[push; evict the minimum above K]
+  I --> D
+  D -- exhausted --> J[sort, apply skip, YIELD node, score]
+```
+
+Evaluation is exact and exhaustive, document at a time, with a bounded heap
+(memory is O(query terms + K); time is O(sum of document frequencies)). A
+timeout or memory refusal returns an error and **no partial ranking**.
+
+### Governed results
+
+The ACL is checked inside the loop, only for candidates that would enter the
+heap. A restricted reader therefore gets K *visible* results whenever K exist;
+a hidden document never takes a result slot. A reader with no visible match gets
+an empty result.
+
+**Statistics are global, so a restricted reader's scores depend on documents it
+cannot see.** IDF and the average field length are computed over all documents
+in the index, visible or not. A restricted reader can therefore infer
+approximate counts of a term in documents it cannot see (keep one visible
+document that contains a word, watch its score, and the score reveals how many
+hidden documents contain it), never their content or identity. Elasticsearch
+document-level security has the same property. Mitigations: creating an index
+needs instance admin, and `SHOW INDEXES` reports `documents` and
+`truncatedDocuments` as `null` to a reader under node visibility. A
+`statistics: 'visible'` mode is deferred.
+
+## Analyzers
+
+| Name | Pipeline |
+| --- | --- |
+| `standard-folding` (default) | Split words with Unicode UAX #29, lowercase, decompose (NFD), drop combining marks, recompose (NFC), then map letters that do not decompose (`ø`, `æ`, `œ`, `ß`, `ł`, `đ`, `ŧ`, `þ`, ...) to ASCII. `São` in NFC or NFD becomes `sao`; `acao` finds `ação`. |
+| `standard-no-stop-words` | The same split and lowercase, no folding. NFC and NFD spellings are different terms. |
+
+Neither removes stop words or stems. The default differs from Neo4j's, which is
+`standard-no-stop-words`; Brainwire folds because Portuguese users type *acao*
+as often as *ação*. An analyzer is frozen in the declaration. A different
+pipeline is a new name and a recreated index. List them with:
+
+```cypher
+CALL db.index.fulltext.listAvailableAnalyzers() YIELD analyzer, description, stopwords
+```
+
+Splitting follows UAX #29: *e-mail* becomes `e`, `mail`; `3.14` and `don't` stay
+whole. CJK text splits into single ideographs and is not tuned.
+
+## Write path
+
+```mermaid
+sequenceDiagram
+  participant Q as Cypher write
+  participant G as graph write
+  participant T as Txn overlay
+  participant K as Committer
+  participant R as RocksDB
+  Q->>G: create, SET or delete a node
+  G->>G: update_node_indexes(old row, new row)
+  alt a covered property changed
+    G->>T: delete old postings, put new postings and the document entry
+    G->>T: stage the statistics delta
+  end
+  Q->>K: COMMIT
+  K->>K: conflict check on node and document keys
+  K->>R: one synchronous batch: rows, scalar keys, full-text keys
+  K->>K: apply the statistics delta under the commit lock
+```
+
+Postings are removed immediately, not tombstoned, in the writing transaction.
+A change to a document rewrites all of its postings, so an update of a long
+text costs more than one of a short text. An ACL change writes no postings,
+because visibility is checked when the query runs.
+
+## States and `SHOW INDEXES`
+
+```cypher
+SHOW INDEXES YIELD name, type, state, populationPercent, options, documents, truncatedDocuments
+```
+
+| Column | Meaning |
+| --- | --- |
+| `name`, `state` | `populating` or `fulltext_ready` for a full-text index |
+| `entityType`, `labelsOrTypes`, `properties` | `node`, the label and the covered properties |
+| `type` | `FULLTEXT`; scalar and relationship indexes report `RANGE` |
+| `populationPercent` | Progress of the online build |
+| `options` | `{analyzer, k1, b}` |
+| `documents`, `truncatedDocuments` | Indexed documents and flagged ones; `null` for a reader under node visibility |
+
+`db.indexes()` also lists full-text indexes, one row per covered property, with
+the columns `label, property, state, name, entityType, type`. `db check NAME`
+audits every full-text index by rebuilding it from the rows and comparing keys
+and statistics, and prints `fulltext_indexes` and `fulltext_documents`.
+
+A query against a populating index is refused, because a scan would score
+against partial statistics.
+
+### Clients older than this change
+
+`db.indexes()` now returns six columns, where the previous release returned
+five. A connected TUI built before this change accepts only four or five
+columns, so its Indexes pane reports `indexes RUN returned unexpected fields`
+and lists nothing until it is upgraded. Upgrade the client together with the
+server. The current client keys each index by name as well as by label and
+property, so two full-text indexes on the same property are listed separately.
+
+## Refusals
+
+Every message below is the exact text the server returns.
+
+| Where | Message |
+| --- | --- |
+| Query syntax | `fulltext query syntax not supported: <construct> at offset <n>; supported: terms, +term, -term` where `<construct>` is `phrase`, `prefix/wildcard`, `fuzzy`, `boost`, `field`, `group`, `range` or `boolean keyword` |
+| Query | `fulltext query exceeds 4096 bytes` |
+| Query | `fulltext query has more than 32 distinct terms` |
+| Query | `fulltext query has no positive term` |
+| Query | `no full-text index named <name>` |
+| Query | `index <name> is populating (<n>%)` |
+| Options | `unknown option <key> for db.index.fulltext.queryNodes; supported: skip, limit` |
+| Options | `limit must be between 1 and 10000; page with skip and limit` |
+| Options | `skip + limit must not exceed 10000; page with skip and limit` |
+| Options | `skip must be a non-negative integer` |
+| DDL | `full-text indexes on several labels are not supported` |
+| DDL | `full-text indexes on relationships are not supported` |
+| DDL | `unknown full-text analyzer <name>; available: standard-folding, standard-no-stop-words` |
+| DDL | `fulltext.eventually_consistent is not supported; full-text indexes are consistent at commit` |
+| DDL | `a full-text index covers at most 16 properties` |
+| DDL | `a graph has at most 32 full-text indexes` |
+| DDL | `entity_id cannot be in a full-text index` |
+| DDL | `property <name> is reserved` (for an `acl_*` property) |
+| DDL | `an index named <name> already exists` |
+| Neo4j 4 procedure | `db.index.fulltext.createNodeIndex is not supported; use CREATE FULLTEXT INDEX <name> FOR (n:Label) ON EACH [n.property]` |
+| Dropping a property | `drop index <name> before dropping <Label>.<property>` |
+
+## Not available in V1
+
+- **Cluster (Raft) graphs.** The DDL answers `full-text indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server`, and an ontology with `fulltext_fields` is refused with `full-text indexes are not supported on cluster graphs yet`.
+- **Virtual graphs.** `full-text indexes are not available on virtual graphs`. A materialized virtual graph is a stored graph and will support it.
+- **Relationship indexes and several labels.** See the refusals above.
+
+**No downgrade.** An older binary ignores the unknown catalog field and stops
+maintaining postings, so the index would silently go stale. This matches the
+scalar index v2 rule. Do not open a store that has a full-text index with an
+older binary; `db check` detects the result.
+
+Checkpoints and backups need nothing new: the keys are ordinary `idx` entries,
+and statistics are rebuilt when a store or checkpoint opens.
+
+## Compatibility with Neo4j
+
+| Behaviour | Neo4j 5 | Brainwire V1 |
+| --- | --- | --- |
+| DDL, `DROP INDEX`, shared index names | yes | same |
+| `queryNodes(...) YIELD node, score` | yes | same |
+| Default analyzer | `standard-no-stop-words` | `standard-folding` |
+| Default result count | all hits | `limit` of 1,000, maximum 10,000 |
+| Query syntax | full Lucene | terms, `+`, `-`, escapes; the rest refused |
+| Repeated query term | counted twice | counted once |
+| Score values | Lucene BM25 | BM25F with unit weights: rank is comparable, values are not |
+| `queryRelationships`, multiple labels | yes | refused |
+| Eventually consistent mode | optional | always consistent at commit |
+
+## Measured against the targets
+
+The targets come from the design. The **measured** column comes from
+`scripts/bench_fulltext.py` at the commit named below, on a release build, as
+`BENCHMARKS.md` requires. A target that was missed stays visible.
+
+Run: 1,000,000 documents, seed 7, one run, release build of the source at
+`3847717` plus the benchmark script. Machine: Apple M5, 10 cores, 32 GiB RAM,
+Darwin 27.2.0 arm64, on AC power with low power mode off, local SSD. The server
+ran with a 1 GiB block cache, 256 MiB memtables and a 512 MiB query pool; its
+sampled RSS peaked at about 0.98 GB. The host was not otherwise idle (load
+average 8.3 over 15 minutes at the end, which includes the run), and each
+number is one run with its own samples, not several rounds. The raw report is
+[2026-12-04-fulltext-bm25-1m.json](benchmarks/2026-12-04-fulltext-bm25-1m.json).
+The corpus has 1,572,955,122 bytes of raw title and body text.
+
+| Measure | Target (not a measurement) | Measured | Result |
+| --- | --- | --- | --- |
+| Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 6,381 docs/s (156.7 s) | **Missed**, 3.1x slower |
+| Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.88 ms with, 0.59 ms without: 1.50x (p50 0.49 vs 0.30 ms) | Met |
+| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 2.40x: the store grew from 2.50 GB to 6.28 GB (+3.78 GB) for 1.57 GB of text | **Missed**. RocksDB was not force-compacted (no such command exists); the size was read after the server stopped, 60 s after the build |
+| Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.24 ms (p50 0.83 ms) | Met |
+| Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 91.5 ms (p50 75.6 ms); one common plus one rare term: 96.1 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
+| Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 2.04x (4.58 vs 2.24 ms); common 1.05x (95.9 vs 91.5 ms); common plus rare 0.99x | **Missed** by 2% on rare and mixed, at a few milliseconds in absolute terms |
+| Statistics rebuild on open, 1M documents | <= 0.5 s | Opening took 7.02 s with the index and 1.32 s without: 5.7 s more | **Missed**. This is an upper bound: the difference also includes opening the larger store |
+| Rank agreement with Neo4j on the fixtures | overlap@10 >= 0.9, reported, not a gate | Not run | No Neo4j instance was available without credentials |
+
+All latencies include the Bolt round trip on the loopback interface and are
+measured by the client. The "without index" commit is a second label with no
+index on the same server, written in alternation. Query samples are 40 rare and
+mixed queries and 20 of each common class, five timed rounds after one warm
+round. Each query returned 10 hits. Loading the 1M documents with their ACLs took 114 s.
+
+## Run the benchmark
+
+```sh
+cargo build --release --locked -p brainwire-server
+python3 -m venv .venv && .venv/bin/pip install 'neo4j>=5.28,<7'
+.venv/bin/python scripts/bench_fulltext.py --docs 1000000 > fulltext-bench.json
+```
+
+The script creates a temporary store, loads the seeded corpus (Portuguese and
+English, Zipf vocabulary, a title of 8 tokens, a body of about 200 tokens), sets
+node ACLs so that the `reader` principal sees 10% of the documents, and prints
+one JSON report. Do not run anything else heavy while it runs.

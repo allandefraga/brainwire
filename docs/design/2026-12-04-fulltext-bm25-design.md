@@ -1,8 +1,10 @@
 # Native full-text search with BM25
 
-Status: **approved**, 2026-12-04 (owner decisions below). Roadmap item [#14](../../ROADMAP-v2.md#3-graph-for-ai)
-(hybrid retrieval) depends on it. Nothing here is implemented. Every number is a
-**target, not a measurement**, unless it is quoted from existing code.
+Status: **V1 implemented**, 2026-12-04 (owner decisions below); the user guide is
+[docs/fulltext.md](../fulltext.md), which also records the measured benchmark.
+Roadmap item [#14](../../ROADMAP-v2.md#3-graph-for-ai) (hybrid retrieval)
+depends on it. The numbers in this note are the **targets**; the measurements
+are in the guide.
 
 ## Why
 

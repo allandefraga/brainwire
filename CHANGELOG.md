@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Native full-text search: `CREATE FULLTEXT INDEX`, the ontology
+  `fulltext_fields` declaration and `db.index.fulltext.queryNodes` rank nodes
+  with BM25 under the reader's ACL, with an online build and incremental
+  maintenance. V1 supports terms, `+term` and `-term`. Not available on cluster
+  or virtual graphs, and a store with a full-text index must not be opened by an
+  older binary. See the [guide](docs/fulltext.md).
 - `SHOW INDEXES` and `db.indexes` list full-text indexes and gain a `type`
   column. A TUI built before this change cannot read the new index columns;
   upgrade the client together with the server.
