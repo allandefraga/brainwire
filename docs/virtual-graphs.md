@@ -590,6 +590,7 @@ graph TD
 brainwire vgraph materialize shop --into shop_copy
 brainwire vgraph materialize shop --into shop_copy --full --batch-size 5000
 brainwire vgraph materialize shop --into shop_copy --no-bulk --bulk-memory 1GiB
+brainwire vgraph materialize shop --into shop_copy --no-feed
 ```
 
 The server must be stopped: the command opens the target store exclusively, like
@@ -601,7 +602,7 @@ store transaction (1 to 100000, default 2000). The report is pretty JSON on
 stdout:
 
 ```json
-{"mode": "transactional", "tables": {"Customer": {"upserted": 2, "deleted": 1, "unchanged": 1, "dangling": 0}}, "seconds": 0.4}
+{"mode": "transactional", "tables": {"Customer": {"upserted": 2, "deleted": 1, "unchanged": 1, "dangling": 0, "change_detection": "ducklake_feed"}}, "seconds": 0.4}
 ```
 
 `mode` is `bulk` for a first load through the bulk loader and `transactional`
@@ -634,13 +635,67 @@ the publish, the process stops writing to the store until it is reopened. The
 store is then as before the run, and the materialize marker makes the next run
 reconcile.
 
+**Finding the changes.** A first load, `--full` and a reconciling run read every
+row. A later run finds the changed keys one of three ways, named per table in the
+report as `change_detection`:
+
+```mermaid
+graph TD
+  R[Run with a state of its own] --> K{Source}
+  K -->|DuckLake| F["ducklake_feed: change rows between the state's snapshot and the run's"]
+  K -->|DuckDB file or directory| P{"File fingerprint as recorded?"}
+  P -->|yes| U["file_fingerprint: the state is kept, nothing is read"]
+  P -->|no| H["hash: key and hash of every row"]
+  K -->|Parquet, Delta| H
+  F -->|"catalog change, expired snapshot, mapping changed, repeated key"| H
+```
+
+- `ducklake_feed`: the state records the DuckLake snapshot it was built from. The
+  run reads `ducklake_table_changes` from the next snapshot to its pinned one, per
+  table, and applies it to the state: a touched key's row now is the inserted or
+  updated row of the last snapshot that touched it, or none (deleted, or its key
+  changed). Only the touched rows are hashed and read in full. A table with no
+  change rows keeps its state (`"skipped": "no changes"`). The run hashes instead,
+  with the reason in each table's `reason`, when the state has no snapshot, the
+  snapshot is no longer in the catalog (expired), a snapshot in the range did more
+  than insert and delete rows (a table created, altered or dropped, a compaction),
+  the mapping changed, or a mapped column is named `snapshot_id`, `rowid` or
+  `change_type`. A table whose touched keys repeat in the source is hashed alone.
+- `file_fingerprint`: the state records each DuckDB file's device, inode, size,
+  modification and status-change times and a SHA-256 of its first 12 KiB (the
+  main header and both database headers, whose checkpoint counter changes at
+  every checkpoint). A table whose file has the same fingerprint keeps its state
+  (`"skipped": "file unchanged"`); in a directory only the tables of a changed
+  file are hashed. DuckDB writes a commit to the write-ahead log first, so a file
+  with a `.wal` next to it is always hashed. A file rewritten with the same bytes
+  is hashed (its status-change time differs) and writes nothing; a file whose
+  modification time was set back is hashed as well, since the status-change time
+  cannot be set back. A file is always hashed when one of its views may read more
+  than the file: a table function (`read_parquet`, a table macro), a table of
+  another database, a `CURRENT_*` value, or a function DuckDB does not declare
+  `CONSISTENT` (`now`, `random`, a macro). A view over the file's own tables with
+  ordinary functions does not stop the skip. Not on Windows: there every run
+  hashes.
+- `hash`: the key and hash of every source row, compared inside DuckDB (below).
+  `--no-feed` forces it for every table; the stored graph is the same either way
+  (tested after every kind of change). A Parquet or Delta source is always hashed.
+
+An edge table whose own rows did not change is still recomputed when a node label
+at one of its ends gained or lost keys: rows that become dangling are deleted,
+and rows that stop dangling are read back from the source. Outside a first load,
+the rows that take a new id (new keys, moved relationships) reach the store first,
+in key order, so both ways allocate the same ids; updates follow in source order.
+
 Per label and relationship type: `upserted` rows written, `deleted` removed,
 `unchanged` skipped by hash, `dangling` edge rows whose source or target is not a
 current row (not written, and removed if an earlier run wrote them).
 
 **State.** Hashes are kept in `data_dir/.vgraphs/materialized/<virtual>@<target>/`,
 one Parquet file per mapped table, named in hex (`key, hash, source, target`; directory 0700,
-files 0600). The comparison runs inside the source's DuckDB, in the run's pinned
+files 0600), a second file per edge table with its dangling rows, and `source.json`
+(the mapping, the DuckLake snapshot and the DuckDB file fingerprints the state was
+built from). A state written by an older version has no `source.json`: its next run
+hashes every table once. The comparison runs inside the source's DuckDB, in the run's pinned
 transaction: the current keys and hashes of each table are written to a new
 Parquet file, joined with the previous one, and only new, changed and gone keys
 reach the process; full rows are read in one streaming scan per table, never per
@@ -676,6 +731,21 @@ ACL lists on every node; one run each, machine under some load):
 | No change | 17.9 s | 4.2 s | 1.3 GB * |
 | 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB * |
 | `--full` over the loaded graph, 8M rows | not measured | 145.7 s | 2.2 GB |
+
+With change detection (§ "Finding the changes"; medians of three interleaved
+rounds against the hashing build, same data and change cycle, each round from a
+fresh data directory; the machine was shared and loaded, so the change runs vary
+by up to 2x between rounds):
+
+| Run | Directory of DuckDB files, hashing | `file_fingerprint` | DuckLake copy, hashing | `ducklake_feed` |
+| --- | --- | --- | --- | --- |
+| No change, 8 tables | 3.13 s, 1.47 GB | 0.10 s, 0.05 GB | 2.73 s, 1.14 GB | 0.14 s, 0.07 GB |
+| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 5.90 s, 2.22 GB | 5.82 s, 2.05 GB | 7.53 s, 2.15 GB | 5.99 s, 2.38 GB |
+
+A change run is now mostly the store writes (about 4 s of it, traced) plus
+rewriting the state of the tables it touched. The DuckDB files of the change
+cycle are hashed whole because they changed; the two edge tables whose rows did
+not change are recomputed from the state.
 
 \* Measured before the store budget was capped, with the server's 10 GiB
 RocksDB cache; a cap can only lower them. Without the cap the first load peaked
@@ -716,9 +786,13 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   has; `--full`, recovery from the marker and a token mismatch reconcile the
   mapped labels and types against the source, deleting any stored node or
   `edge_key` relationship of them that the source lacks.
-- Every run hashes every row of the source inside DuckDB, so its time grows
-  with the source, not with the change (4.2 s for 8M unchanged rows above).
-  There is no change feed yet.
+- A table the change feed touched, or whose DuckDB file changed, still rewrites
+  its whole state file and joins it with the last one, so that part of a run
+  grows with the table, not with the change. A DuckDB file changed by one row is
+  hashed whole. A Parquet or Delta source, and a DuckLake range with a schema
+  change or a compaction, hash every row.
+- The change feed assumes keys are unique, like the hash comparison: a run that
+  sees a touched key repeat hashes that table instead.
 
 ## 12. Limits
 

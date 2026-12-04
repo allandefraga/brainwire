@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `vgraph materialize` no longer hashes every source row on a run that can tell
+  what changed. A DuckLake source reads `ducklake_table_changes` between the
+  state's snapshot and the run's; a DuckDB file or directory skips the tables of
+  files whose fingerprint (inode, size, both times, header digest, no write-ahead
+  log) is as recorded. The report names `change_detection` per table
+  (`ducklake_feed`, `file_fingerprint`, `hash`) and the reason when it hashed;
+  `--no-feed` forces hashing. On 4 labels and 4 relationship types of 1M rows
+  each (3 interleaved rounds, shared machine): a run with no change 3.13 ->
+  0.10 s (DuckDB directory) and 2.73 -> 0.14 s (DuckLake), peak RSS 1.5 GB ->
+  0.05 GB; the 140,000-row change cycle 7.53 -> 5.99 s on DuckLake and unchanged
+  (5.9 s) on DuckDB files, whose changed files are hashed whole. The first run
+  after the upgrade hashes once (the state gains `source.json` and the edges'
+  dangling rows). Rows that take a new id are written in key order.
+
 ## 0.30.0-beta.1 — experimental candidate
 
 - **Behaviour change (virtual graphs):** a DuckLake definition whose Postgres
