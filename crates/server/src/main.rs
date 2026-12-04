@@ -355,14 +355,6 @@ enum DbCommands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Rewrite every SST with a full compaction, so files written by an older
-    /// build get the current filters and index layout (offline; needs free
-    /// disk for a second copy of the store while it runs).
-    Compact {
-        name: String,
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
     /// Show per-column-family RocksDB estimates (offline administration).
     Metrics {
         name: String,
@@ -585,7 +577,6 @@ fn main() {
                 limit,
                 config,
             } => admin::files(&name, json, limit, config.as_deref()),
-            DbCommands::Compact { name, config } => admin::compact(&name, config.as_deref()),
             DbCommands::Metrics { name, json, config } => {
                 admin::metrics(&name, json, config.as_deref())
             }

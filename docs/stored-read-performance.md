@@ -39,18 +39,11 @@ fixed memory budget in front, the rest of the graph on disk.
   copied or retained, so the query budget is unchanged. Expansion targets and
   `RETURN n` still read each row with a point read.
 
-These table options apply to SST files written from now on. A store written
-by an older build opens and reads identically (the test
+These table options apply to SST files RocksDB writes from now on, as it
+flushes and compacts; there is no separate rewrite step. A store written by an
+older build opens and reads identically (the test
 `a_store_written_with_the_previous_table_options_reads_identically` checks it
-file by file). To give its existing files filters and the partitioned index,
-stop the server and run:
-
-```sh
-brainwire db compact <graph>
-```
-
-It rewrites every SST once and needs free disk for a second copy while it runs.
-Older binaries can still open the compacted store.
+file by file).
 
 ## Recipe: 8 GiB of cache, the rest on disk
 

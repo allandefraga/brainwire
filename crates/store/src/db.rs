@@ -8,8 +8,8 @@ use brainwire_core::codec::CodecError;
 use brainwire_core::keys::KeyError;
 use brainwire_core::schema::GraphMapping;
 use rocksdb::{
-    BlockBasedIndexType, BlockBasedOptions, BottommostLevelCompaction, Cache,
-    ColumnFamilyDescriptor, CompactOptions, DBCompressionType, Options, WriteBufferManager, DB,
+    BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    Options, WriteBufferManager, DB,
 };
 
 #[path = "request_ledger.rs"]
@@ -159,8 +159,10 @@ fn family_options(res: &Resources) -> Options {
     // are partitioned: a read caches only the partitions it touches. The
     // small top-level partitions and L0's blocks stay pinned, and index and
     // filter blocks enter the cache with high priority, so a large scan
-    // evicts data blocks before them. Old SSTs (no filter, one index block)
-    // keep working; these options apply to files written from now on.
+    // tends to evict data blocks first (HyperClockCache: priority only
+    // raises the initial clock count; there is no reserved pool). Old SSTs
+    // (no filter, one index block) keep working; these options apply to
+    // files RocksDB writes from now on, as it flushes and compacts.
     block.set_cache_index_and_filter_blocks(true);
     block.set_cache_index_and_filter_blocks_with_high_priority(true);
     block.set_pin_l0_filter_and_index_blocks_in_cache(true);
@@ -391,26 +393,6 @@ impl Database {
 
     pub fn has_relationship_index_format(&self) -> bool {
         self.db.cf_handle(RELATIONSHIP_INDEX_FAMILY).is_some()
-    }
-
-    /// Rewrite every SST of every column family through a full compaction, so
-    /// files written by an older build pick up the current table options
-    /// (filters, partitioned index). Offline maintenance: it reads and writes
-    /// the whole store and needs free disk for one extra copy while it runs.
-    pub fn compact_all(&self) {
-        let mut options = CompactOptions::default();
-        options.set_bottommost_level_compaction(BottommostLevelCompaction::Force);
-        let optional = [
-            request_ledger::FAMILY,
-            RELATIONSHIP_INDEX_FAMILY,
-            TYPED_PROPERTY_FAMILY,
-        ];
-        for name in COLUMN_FAMILIES.into_iter().chain(optional) {
-            if let Some(cf) = self.db.cf_handle(name) {
-                self.db
-                    .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &options);
-            }
-        }
     }
 
     /// Native consistent checkpoint of committed data. Never overwrites a path.
@@ -802,11 +784,19 @@ mod tests {
         let current = Database::open(&path, &resources).unwrap();
         assert_eq!(dump(&current), rows);
         assert_eq!(probe(&current), results);
-        current.compact_all();
+        // RocksDB rewrites old files as it compacts; force it here.
+        let mut compact = rocksdb::CompactOptions::default();
+        compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        for name in COLUMN_FAMILIES {
+            let cf = current.cf(name).unwrap();
+            current
+                .db
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+        }
         assert_eq!(dump(&current), rows);
         assert_eq!(probe(&current), results);
-        // The compaction rewrote the last level, which has no filters; a new
-        // upper-level file has one, and lookups through it stay exact.
+        // The rewritten files are on the last level, which has no filters; a
+        // new upper-level file has one, and lookups through it stay exact.
         let mut tx = current.begin();
         merge_node(&mut tx, &catalog, "Item", "late", &BTreeMap::new()).unwrap();
         tx.commit().unwrap();

@@ -484,20 +484,6 @@ pub fn schema(name: &str, json: bool, config: Option<&Path>) -> Result<(), Strin
     Ok(())
 }
 
-pub fn compact(name: &str, config: Option<&Path>) -> Result<(), String> {
-    let registry = open_registry(config)?;
-    let db = registry
-        .get(name)
-        .ok_or_else(|| format!("database {name:?} does not exist"))?;
-    let started = std::time::Instant::now();
-    db.compact_all();
-    println!(
-        "database={name} compacted in {:.1}s",
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
-}
-
 pub fn metrics(name: &str, json: bool, config: Option<&Path>) -> Result<(), String> {
     let registry = open_registry(config)?;
     let db = registry
