@@ -202,6 +202,10 @@ class Discovery(unittest.TestCase):
 class Arguments(unittest.TestCase):
     def test_bolt_loader_is_the_default_oracle(self):
         self.assertEqual(vd.parse_args(["--binary", "b"]).oracle, "bolt")
+        self.assertFalse(vd.parse_args(["--binary", "b"]).cache)
+        self.assertTrue(vd.parse_args(["--binary", "b", "--cache"]).cache)
+        self.assertTrue(vd.mapping_json("/x.duckdb", cache=True)["cache"])
+        self.assertNotIn("cache", vd.mapping_json("/x.duckdb"))
         self.assertEqual(vd.parse_args(["--binary", "b", "--oracle", "materialize"]).oracle, "materialize")
         with self.assertRaises(SystemExit):
             vd.parse_args(["--binary", "b", "--oracle", "nope"])

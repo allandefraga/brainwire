@@ -17,6 +17,9 @@ same mappings instead; the source files are then changed (updates, a delete that
 edge rows, an insert, an edge moved to another endpoint), materialized again, and the whole corpus
 is compared again.
 
+With `--cache` every virtual graph is created with `"cache": true` and the comparison starts only
+once EXPLAIN reports `cache: true` on each, so the corpus runs on the local sorted cache.
+
 Needs `duckdb==1.5.5` (the version the binary embeds) and the neo4j driver. Exit 1 on any
 difference.
 """
@@ -176,7 +179,7 @@ def acl_columns(spec):
     return spec.get("acl_columns", ("acl_allow", "acl_deny"))
 
 
-def mapping_json(path, governed=True, fx=None):
+def mapping_json(path, governed=True, fx=None, cache=False):
     """The governed mapping reads the ACL columns; the ungoverned one declares none."""
     fx = fx or SHOP
     table = getattr(fx, "qualify", lambda t: t)  # a directory source names `file.graph.view`
@@ -184,6 +187,7 @@ def mapping_json(path, governed=True, fx=None):
               **({"acl": dict(zip(("allow", "deny"), acl_columns(n)))} if n["acl"] and governed else {})}
              for n in fx.nodes]
     return {"version": "1", "source": {"kind": "duckdb", "path": str(path)}, "governed": governed,
+            **({"cache": True} if cache else {}),
             "nodes": nodes, "edges": [dict(e, table=table(e["table"])) for e in fx.edges]}
 
 
@@ -966,7 +970,7 @@ def cli_json(binary, env, *args):
     return json.loads(subprocess.check_output([str(binary), *args], env=env))
 
 
-def prepare(binary, root, datasets, materialize=False):
+def prepare(binary, root, datasets, materialize=False, cache=False):
     """Write the sources, the mappings and the policy, create every virtual graph and the stored oracles.
 
     In materialize mode the stored oracles are not created here: `vgraph materialize` creates each one
@@ -993,8 +997,9 @@ def prepare(binary, root, datasets, materialize=False):
             source, types = root / f"{fx.name}_files", source_types(source, fx)
         else:
             types = source_types(source, fx)
-        (root / f"{fx.name}.json").write_text(json.dumps(mapping_json(source, fx=fx)))
-        (root / f"{fx.name}_open.json").write_text(json.dumps(mapping_json(source, governed=False, fx=fx)))
+        (root / f"{fx.name}.json").write_text(json.dumps(mapping_json(source, fx=fx, cache=cache)))
+        (root / f"{fx.name}_open.json").write_text(
+            json.dumps(mapping_json(source, governed=False, fx=fx, cache=cache)))
         (root / f"{fx.name}_ontology.json").write_text(json.dumps(oracle_ontology(fx, types)))
         for kind, suffix in (("governed", ""), ("ungoverned", "_open")):
             virtual, stored = fx.graphs[kind]
@@ -1020,6 +1025,18 @@ def serve(binary, root, env):
             time.sleep(0.025)
     process.kill()
     raise RuntimeError("server did not start")
+
+
+def wait_cached(drivers, timeout=120):
+    """Block until EXPLAIN reports `cache: true` on every virtual graph (the build runs in the background)."""
+    deadline = time.monotonic() + timeout
+    for fx in FIXTURES:
+        for virtual, _ in fx.graphs.values():
+            with drivers["admin"].session(database=virtual) as session:
+                while not session.run("EXPLAIN MATCH (n) RETURN n").single()["cache"]:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"cache of {virtual} never became ready")
+                    time.sleep(0.05)
 
 
 def apply_changes(root, fx):
@@ -1160,6 +1177,8 @@ def parse_args(argv=None):
     parser.add_argument("--oracle", choices=("bolt", "materialize"), default="bolt",
                         help="how the stored oracle is built: loaded over Bolt (default), or by `vgraph materialize`, "
                              "then changed at the source, materialized again and compared again")
+    parser.add_argument("--cache", action="store_true",
+                        help='create the virtual graphs with "cache": true and compare once each cache is ready')
     return parser.parse_args(argv)
 
 
@@ -1206,11 +1225,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="brainwire-virtual-differential-") as temporary:
         root, binary = Path(temporary), args.binary.resolve()
         report, failures, problems = {}, [], []
-        env, tokens, first = prepare(binary, root, datasets, materialize)
+        env, tokens, first = prepare(binary, root, datasets, materialize, args.cache)
         process, uri = serve(binary, root, env)
         try:
             drivers = connect(uri, tokens)
             try:
+                if args.cache:
+                    wait_cached(drivers)
                 for fx, data in zip(FIXTURES, datasets):
                     acl = None
                     if not materialize:
@@ -1241,6 +1262,8 @@ def main():
             try:
                 drivers = connect(uri, tokens)
                 try:
+                    if args.cache:
+                        wait_cached(drivers)
                     for fx in FIXTURES:
                         pairs, pair_failures, pair_problems = check_pairs(drivers, fx, source_rows(root, fx), None)
                         report[fx.name]["after_change"] = pairs
