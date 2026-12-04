@@ -1167,3 +1167,29 @@ fn a_definition_attaching_nothing_is_failed_not_dropped() {
         std::fs::write(dir.join("crm.json"), br#"{"version":"1","attach":[]}"#).unwrap();
     });
 }
+
+/// The offline `brainwire cypher` runs on the bare store: on a graph with an attachment it
+/// refuses queries naming a label or type the stored catalog lacks, instead of answering 0.
+#[test]
+fn offline_cypher_refuses_attached_names() {
+    let mut fx = fixture(Kind::File).unwrap();
+    fx.dbs = None;
+    let crm = fx.config.server.data_dir.join("crm");
+    for q in [
+        "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+        "MATCH (o:Order) RETURN count(o) AS n",
+        "MATCH (c:Customer) WHERE (c)<-[:PLACED_BY]-() RETURN count(c) AS n",
+    ] {
+        let e = crate::cypher::run(&crm, q, None, None, None, None).unwrap_err();
+        assert!(e.contains("attach") && e.contains("server"), "{q}: {e}");
+    }
+    crate::cypher::run(
+        &crm,
+        "MATCH (c:Customer)-[:KNOWS]->(d:Customer) RETURN count(d) AS n",
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+}

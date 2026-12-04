@@ -57,6 +57,9 @@ server reads it at start. A checkpoint does not carry this file: keep it with
 your backups (`hgraph status` prints it). Detach before downgrading to a version
 without hybrid graphs, which ignores the file.
 
+The offline `brainwire cypher` command reads the stored graph only: on a hybrid
+graph it refuses a query naming a label or type the stored catalog lacks.
+
 Readers need read access to the stored graph to begin, and to the attached
 graph's name to read its labels; without the second grant a query that names a
 virtual label or link is refused with `Forbidden` (before any message names the

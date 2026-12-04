@@ -82,6 +82,7 @@ pub fn run(
         db.apply_ontology(&mapping)
             .map_err(|e| format!("ontology: {e}"))?;
     }
+    refuse_attached_names(database, &db, query)?;
     let output = brainwire_cypher::execute_with_limits(
         &db,
         query,
@@ -104,6 +105,44 @@ pub fn run(
         .map_err(|e| format!("output: {e}"))?;
     writeln!(std::io::stdout().lock(), "{text}").map_err(|e| format!("output: {e}"))
 }
+/// This command reads the stored graph only. On a graph with a hybrid attachment, a query
+/// naming a label or type the stored catalog lacks would match nothing instead of reading the
+/// attached graph: refuse it.
+fn refuse_attached_names(database: &Path, db: &Database, query: &str) -> Result<(), String> {
+    let (Some(data_dir), Some(name)) = (database.parent(), database.file_name()) else {
+        return Ok(());
+    };
+    let file = brainwire_virtual::hybrid::definitions_dir(data_dir)
+        .join(format!("{}.json", name.to_string_lossy()));
+    if !file.is_file() {
+        return Ok(());
+    }
+    // A syntax error is reported by the execution below.
+    let Ok(parsed) = brainwire_cypher::parse(query) else {
+        return Ok(());
+    };
+    let catalog = db.catalog().map_err(|e| format!("storage: {e}"))?;
+    let (labels, types) = brainwire_cypher::exec::hybrid::names(&parsed);
+    let missing: Vec<String> = labels
+        .into_iter()
+        .filter(|l| catalog.as_ref().and_then(|c| c.node_type(l)).is_none())
+        .chain(
+            types
+                .into_iter()
+                .filter(|t| catalog.as_ref().and_then(|c| c.edge_type(t)).is_none()),
+        )
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "unsupported: graph {} has a hybrid attachment and {} is not a stored name; this \
+         command reads the stored graph only, so run the query through the server",
+        name.to_string_lossy(),
+        missing.join(", ")
+    ))
+}
+
 fn category(e: &ExecError) -> &'static str {
     match e {
         ExecError::Syntax(_) => "syntax",

@@ -953,6 +953,32 @@ impl Planner<'_, '_, '_> {
     }
 }
 
+/// Every node label and relationship type a query names, in its patterns and pattern
+/// predicates.
+pub fn names(query: &Query) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut patterns: Vec<&Pattern> = query_predicates(query);
+    for c in query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+    {
+        match c {
+            Clause::Match { patterns: p, .. } | Clause::Create(p) => patterns.extend(p),
+            Clause::Merge { pattern, .. } => patterns.push(pattern),
+            _ => {}
+        }
+    }
+    let labels = patterns
+        .iter()
+        .flat_map(|p| node_pats(p).flat_map(|n| n.labels.iter().cloned()))
+        .collect();
+    let types = patterns
+        .iter()
+        .flat_map(|p| p.hops.iter().flat_map(|(r, _)| r.types.iter().cloned()))
+        .collect();
+    (labels, types)
+}
+
 /// Whether the query names any attached label or relationship type, in a pattern or a
 /// pattern predicate.
 pub(super) fn touches(run: &Run, catalog: &Catalog, query: &Query) -> bool {
