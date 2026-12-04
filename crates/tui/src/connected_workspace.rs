@@ -781,6 +781,7 @@ mod tests {
                     .map(|i| IndexSummary {
                         entity_type: "node".into(),
                         kind: "RANGE".into(),
+                        name: format!("idx{i}"),
                         label: format!("Type{i}"),
                         property: "name".into(),
                         state: "scalar_equality_ready".into(),

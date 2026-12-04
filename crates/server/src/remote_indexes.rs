@@ -63,6 +63,7 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
             if snapshot.indexes.iter().any(|old| {
                 old.entity_type == index.entity_type
                     && old.kind == index.kind
+                    && old.name == index.name
                     && old.label == index.label
                     && old.property == index.property
             }) {
@@ -120,6 +121,7 @@ fn decode_record(value: PackValue, columns: usize) -> Result<IndexSummary, Strin
     Ok(IndexSummary {
         entity_type: entity_type.into(),
         kind: kind.into(),
+        name: strings[3].into(),
         label: label.into(),
         property: property.into(),
         state: state.into(),
@@ -346,6 +348,31 @@ mod tests {
         // The full-text state is valid for FULLTEXT only.
         assert!(decode_record(record(six("fulltext_ready", "RANGE")), 6).is_err());
         assert!(decode_record(record(six("scalar_equality_ready", "FULLTEXT")), 6).is_err());
+    }
+
+    #[test]
+    fn two_overlapping_fulltext_indexes_on_one_field_are_not_duplicates() {
+        let row = |name: &str| {
+            PackValue::List(
+                ["Doc", "body", "fulltext_ready", name, "node", "FULLTEXT"]
+                    .map(|v| PackValue::String(v.into()))
+                    .to_vec(),
+            )
+        };
+        let mut bytes = message(0x71, row("doc_text"));
+        bytes.extend(message(0x71, row("doc_body")));
+        bytes.extend(success_bytes(vec![]));
+        let fields = PackValue::List(
+            FIELDS
+                .iter()
+                .map(|name| PackValue::String((*name).into()))
+                .collect(),
+        );
+        let (address, server) = fake(bytes, fields);
+        let snapshot = indexes(&address, "selected", 1000).unwrap();
+        assert_eq!(snapshot.indexes.len(), 2);
+        assert_eq!(snapshot.indexes[1].name, "doc_body");
+        server.join().unwrap();
     }
 
     #[test]

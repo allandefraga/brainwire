@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `SHOW INDEXES` and `db.indexes` list full-text indexes and gain a `type`
+  column. A TUI built before this change cannot read the new index columns;
+  upgrade the client together with the server.
+
 ## 0.27.0-beta.3 — experimental candidate
 
 - Report a virtual-graph query that ran out of time as "query execution

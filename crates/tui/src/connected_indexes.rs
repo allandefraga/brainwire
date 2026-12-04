@@ -13,6 +13,8 @@ pub struct IndexSummary {
     pub entity_type: String,
     /// `RANGE` or `FULLTEXT`; a scalar and a full-text index may share a property.
     pub kind: String,
+    /// Index name; only names are unique (full-text indexes may overlap on a field).
+    pub name: String,
     pub label: String,
     pub property: String,
     pub state: String,
@@ -47,6 +49,7 @@ impl State {
                         snapshot.indexes.iter().position(|new| {
                             new.entity_type == old.entity_type
                                 && new.kind == old.kind
+                                && new.name == old.name
                                 && new.label == old.label
                                 && new.property == old.property
                         })
@@ -291,6 +294,7 @@ mod tests {
                 .map(|i| IndexSummary {
                     entity_type: "node".into(),
                     kind: "RANGE".into(),
+                    name: format!("idx{i}"),
                     label: format!("Type{i}"),
                     property: "name".into(),
                     state: if i % 2 == 0 {
@@ -338,6 +342,26 @@ mod tests {
         }));
         assert_eq!(state.selected, 0);
         assert!(text(&mut state, Language::En, 120, 30).contains("READY"));
+    }
+    #[test]
+    fn selection_tells_two_overlapping_fulltext_indexes_apart() {
+        let first = IndexSummary {
+            kind: "FULLTEXT".into(),
+            state: "fulltext_ready".into(),
+            ..sample(1).indexes.remove(0)
+        };
+        let second = IndexSummary {
+            name: "other".into(),
+            ..first.clone()
+        };
+        let mut state = State::new(IndexesSnapshot {
+            indexes: vec![first.clone(), second.clone()],
+        });
+        state.selected = 1;
+        state.refresh(Ok(IndexesSnapshot {
+            indexes: vec![second, first],
+        }));
+        assert_eq!(state.selected, 0);
     }
     #[test]
     fn relationship_selection_survives_refresh_and_explains_each_state() {
