@@ -1457,8 +1457,26 @@ impl Planner<'_, '_, '_> {
             None => false,
             Some(_) if bound_before => true,
             Some(_) => {
+                // The trial sees the WHERE conjuncts on stored variables, so an anchor written
+                // as `WHERE c.entity_id = $k` counts like `{entity_id: $k}`.
+                let stored_names: BTreeSet<&String> =
+                    full.keys().filter(|k| !island_set.contains(*k)).collect();
+                let stored_only: Vec<Expr> = local
+                    .iter()
+                    .filter(|c| {
+                        let mut free = BTreeSet::new();
+                        free_vars(c, &mut free);
+                        free.iter().all(|v| stored_names.contains(v))
+                    })
+                    .cloned()
+                    .collect();
                 let mut trial = before.clone();
-                let plan = self.match_clause(false, &stored_patterns, None, &mut trial)?;
+                let plan = self.match_clause(
+                    false,
+                    &stored_patterns,
+                    and_all(stored_only).as_ref(),
+                    &mut trial,
+                )?;
                 let anchored = plan.steps.first().is_some_and(
                     |s| matches!(&s.kind, StepKind::Anchor(n) if n.access.score() <= 4),
                 );

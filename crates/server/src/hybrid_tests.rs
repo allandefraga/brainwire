@@ -763,3 +763,22 @@ fn an_unreadable_hybrid_definition_keeps_the_attachment_failed() {
         std::fs::write(dir.join("crm.json"), b"{ not json").unwrap();
     });
 }
+
+#[test]
+fn an_entity_id_anchor_in_where_plans_a_bind_join() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::from([("k".to_string(), Value::Str("c1".into()))]);
+    for q in [
+        "EXPLAIN MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE c.entity_id = $k AND o.status = 'late' RETURN o",
+        "EXPLAIN MATCH (c:Customer {entity_id: $k})<-[:PLACED_BY]-(o:Order) WHERE o.status = 'late' RETURN o",
+    ] {
+        let text = run(&fx, "crm", q, &p, None).unwrap().join("\n");
+        assert!(text.contains("EntityEq") && text.contains("BindJoin"), "{q}\n{text}");
+        assert!(!text.contains("VirtualAnchor"), "{q}\n{text}");
+    }
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE c.entity_id = $k AND o.status = 'late' RETURN o.entity_id AS o";
+    for (reader, v) in readers() {
+        let want = run(&fx, "oracle", q, &p, v.clone()).unwrap();
+        assert_eq!(run(&fx, "crm", q, &p, v).unwrap(), want, "{reader}");
+    }
+}
