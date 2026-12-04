@@ -433,6 +433,8 @@ pub struct QueryTransaction<'db> {
     checkpoint_dir: Option<std::path::PathBuf>,
     /// The attached virtual graph of a hybrid graph; `None` for every other graph.
     attachments: Option<Box<dyn hybrid::Attachments>>,
+    /// The session's cancellation flag during a lazy RUN: it interrupts hybrid fragments.
+    cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -476,6 +478,7 @@ impl<'db> QueryTransaction<'db> {
             identified_write: false,
             checkpoint_dir: None,
             attachments: None,
+            cancellation: None,
         })
     }
 
@@ -705,6 +708,21 @@ impl<'db> QueryTransaction<'db> {
         cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
         rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
     ) -> Result<LazyRun, ExecError> {
+        self.cancellation = Some(std::sync::Arc::clone(&cancellation));
+        let result = self.run_lazy_leased_inner(query, params, access, fields, cancellation, rows);
+        self.cancellation = None;
+        result
+    }
+
+    fn run_lazy_leased_inner(
+        &mut self,
+        query: &str,
+        params: &BTreeMap<String, Value>,
+        access: QueryAccess,
+        fields: &mut dyn FnMut(&[String]) -> bool,
+        cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
+    ) -> Result<LazyRun, ExecError> {
         self.run_authorized(query, params, access, |txn, env, plan| {
             let Some(part) = run::lazy_part(plan) else {
                 return finish_streaming(txn, env, plan)
@@ -907,8 +925,15 @@ impl<'db> QueryTransaction<'db> {
         let result = match &run {
             _ if checked.is_err() => Err(checked.expect_err("checked above")),
             Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
-                hybrid::run_whole(r, query, params, limits, self.reservation.as_ref())
-                    .map(|output| (T::from_output(output), false))
+                hybrid::run_whole(
+                    r,
+                    query,
+                    params,
+                    limits,
+                    self.reservation.as_ref(),
+                    self.cancellation.clone(),
+                )
+                .map(|output| (T::from_output(output), false))
             }
             _ => run
                 .as_ref()
@@ -924,7 +949,7 @@ impl<'db> QueryTransaction<'db> {
                         self.reservation.as_ref(),
                         self.visibility.as_ref(),
                         self.checkpoint_dir.as_deref(),
-                        (run.as_ref(), explain),
+                        (run.as_ref(), explain, self.cancellation.clone()),
                         finish,
                     )
                 }),
@@ -1255,7 +1280,11 @@ fn execute_clauses_with<T: FromOutput>(
     reservation: Option<&budget::Reservation>,
     visibility: Option<&ReadVisibility>,
     checkpoint_dir: Option<&std::path::Path>,
-    (hybrid, explain): (Option<&hybrid::Run>, bool),
+    (hybrid, explain, cancellation): (
+        Option<&hybrid::Run>,
+        bool,
+        Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ),
     finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
 ) -> Result<(T, bool), ExecError> {
     let clauses = query
@@ -1335,6 +1364,10 @@ fn execute_clauses_with<T: FromOutput>(
     let hybrid = hybrid.filter(|_| remotes);
     if let Some(run) = hybrid {
         run.check()?;
+        // Fragments watch the session's flag; a stored-only plan keeps today's path.
+        if let Some(flag) = cancellation {
+            budget.set_cancellation(flag);
+        }
     }
     let param_vals = params
         .iter()

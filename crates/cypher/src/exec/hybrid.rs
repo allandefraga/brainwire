@@ -1921,8 +1921,12 @@ pub(super) fn run_whole(
     params: &BTreeMap<String, Value>,
     limits: ExecutionLimits,
     reservation: Option<&budget::Reservation>,
+    cancellation: Option<Arc<AtomicBool>>,
 ) -> Result<QueryOutput, ExecError> {
     let budget = Budget::new(limits, reservation);
+    if let Some(flag) = cancellation {
+        budget.set_cancellation(flag);
+    }
     let charge = |bytes: usize| budget.retain(bytes);
     let control = FragmentControl {
         deadline: budget.deadline(),

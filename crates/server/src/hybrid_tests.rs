@@ -782,3 +782,42 @@ fn an_entity_id_anchor_in_where_plans_a_bind_join() {
         assert_eq!(run(&fx, "crm", q, &p, v).unwrap(), want, "{reader}");
     }
 }
+
+/// The session's cancellation flag (set by the server when it gives up on a RUN) interrupts a
+/// running fragment, and a query run whole on the attached graph (rule 5).
+#[test]
+fn a_cancellation_interrupts_a_running_fragment_and_a_whole_query() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fx = fixture(Kind::File).unwrap();
+    let db = fx.dbs().get("crm").unwrap();
+    let many = (0..12)
+        .map(|i| format!("(x{i}:Order)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for q in [
+        // A virtual anchor (pushed filter), then the stored probe.
+        format!("MATCH (c:Customer)<-[:PLACED_BY]-(o:Order), {many} WHERE x0.status = 'late' RETURN count(*)"),
+        // Rule 5: the whole query on the attached graph.
+        format!("MATCH {many} RETURN count(*)"),
+    ] {
+        let mut t = hybrid_txn(&fx, &db, None, ExecutionLimits::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let result = t.run_lazy_leased_with_access(
+            &q,
+            &BTreeMap::new(),
+            brainwire_cypher::QueryAccess::UNRESTRICTED,
+            &mut |_| true,
+            cancel,
+            &mut |_, _, _| true,
+        );
+        setter.join().unwrap();
+        assert!(matches!(result, Err(ExecError::TimedOut)), "{q}: {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{q}: {:?}", started.elapsed());
+    }
+}
