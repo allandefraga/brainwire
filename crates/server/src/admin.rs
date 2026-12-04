@@ -810,7 +810,7 @@ pub fn vgraph_show(name: &str, config: Option<&Path>) -> Result<(), String> {
 /// Exits nonzero when any source failed.
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> Result<(), String> {
-    use brainwire_virtual::{catalog, check, duck::DuckSource};
+    use brainwire_virtual::catalog;
     let config = load_config(config)?;
     let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
     let mut definitions = catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
