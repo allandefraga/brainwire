@@ -480,7 +480,7 @@ stdout:
 ```
 
 `mode` is `bulk` for a first load through the bulk loader and `transactional`
-otherwise. `--no-bulk` forces transactions. `--bulk-memory` (default `2GiB`) is
+otherwise. `--no-bulk` forces transactions. `--bulk-memory` (default `1GiB`) is
 the loader's budget for its sort buffers and its map from source keys to node ids;
 past it, buffers are written to disk as sorted runs. The loader declines, and the
 run starts over through transactions with the reason in `bulk_fallback`, when the
@@ -541,8 +541,9 @@ ACL lists on every node; one run each, machine under some load):
 
 | Run | Before (first version) | Now | Peak RSS now |
 | --- | --- | --- | --- |
-| First load, 8M rows (bulk loader) | 307 s, failed at 1 GiB (needed 12 GiB) | 15.0 s † | 3.0 GB † |
-| First load, 8M rows, `--bulk-memory 512MiB` | | 15.8 s ‡ | 2.1 GB ‡ |
+| First load, 8M rows (bulk loader, `--bulk-memory 2GiB`) | 307 s, failed at 1 GiB (needed 12 GiB) | 15.0 s † | 3.0 GB † |
+| First load, 8M rows, `--bulk-memory 1GiB` (default) | | 16.9 s ‡ | 2.2 GB ‡ |
+| First load, 8M rows, `--bulk-memory 512MiB` | | 16.2 s ‡ | 2.0 GB ‡ |
 | First load, 8M rows, `--no-bulk` | | 115.3 s † | 2.2 GB † |
 | No change | 17.9 s | 4.2 s | 1.3 GB * |
 | 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB * |
@@ -555,9 +556,11 @@ at 2.8 GB and `--full` at 5.9 GB.
 † Medians of three interleaved rounds against the previous release (v0.29.0-beta.1,
 113.0 s and 2.3 GB for the same first load), each into a fresh data directory,
 measured with `/usr/bin/time -l brainwire vgraph materialize <virtual> --into <target>`
-on a shared laptop. ‡ One run. The loader's default budget (2 GiB) costs about
-0.9 GB of peak RSS over the transactional path; 512 MiB spills more sorted runs
-and took about the same time here. The bulk store passes `brainwire db check`.
+on a shared laptop. ‡ Medians of three interleaved rounds of the three budgets
+(2 GiB: 15.2 s, 3.05 GB in that series). A smaller budget spills more sorted runs
+at about the same time; its limit is the key maps (about 84 bytes per node with
+36-byte keys), so 1 GiB fits about 11 million such nodes. The bulk store passes
+`brainwire db check`.
 
 For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and
 5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets:

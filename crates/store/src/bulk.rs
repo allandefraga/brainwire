@@ -41,7 +41,7 @@ const CHUNK: usize = 16 << 20;
 /// trigger is 40 files), so the load is refused instead.
 const MAX_RUNS: usize = 32;
 /// Default memory budget of one load.
-pub const DEFAULT_BUDGET: usize = 2 << 30;
+pub const DEFAULT_BUDGET: usize = 1 << 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BulkError {
@@ -217,9 +217,12 @@ impl Database {
     /// Refuses (`BulkError::Refused`, nothing written) unless the store is a
     /// standalone store with neither request ledger nor relationship-index
     /// format, no loaded label declares a full-text index, and no node of a
-    /// loaded label and no relationship of a loaded type exists. The caller
-    /// must be the only writer; `finish` re-checks under the commit lock.
-    /// `budget` bounds the loader's own buffers and key maps, in bytes.
+    /// loaded label and no relationship of a loaded type exists (for a
+    /// relationship type whose source label is outside the load, that walks
+    /// the source label's nodes). `publish_bulk` checks again, catalog
+    /// included. `budget` bounds the loader's own buffers and key maps, in
+    /// bytes. Rows must carry every property (NULL to remove), as a repeated
+    /// key merges like consecutive transactional writes.
     pub fn bulk_loader(
         &self,
         catalog: &Catalog,
@@ -297,7 +300,11 @@ impl Database {
         }
         let scratch = self.directory().join(SCRATCH_DIR);
         remove_scratch(&scratch).map_err(StoreError::Corrupt)?;
-        std::fs::create_dir(&scratch)
+        let mut private = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private
+            .create(&scratch)
             .map_err(|e| StoreError::Corrupt(format!("bulk scratch: {e}")))?;
         let first_edge = counter(self, EDGE_COUNTER_KEY, 1)?;
         let chunk = (budget / 32).clamp(1, CHUNK);
@@ -418,6 +425,7 @@ fn parse_ranges(bytes: &[u8]) -> Result<Vec<(u16, u64, u64)>, StoreError> {
 /// A load whose rows are all in sorted runs, ready for `Database::publish_bulk`.
 /// Dropping it removes its scratch files.
 pub struct PreparedLoad {
+    catalog: Catalog,
     /// (type, first seq, next seq) per loaded label.
     labels: Vec<(TypeId, u64, u64)>,
     first_edge: u64,
@@ -449,6 +457,10 @@ impl Database {
     /// failure after that leaves the store uncertain: drop this handle; the
     /// next open undoes the partial ingest.
     pub fn publish_bulk(&mut self, mut load: PreparedLoad) -> Result<u64, BulkError> {
+        // An index declared meanwhile would miss the loaded nodes.
+        if self.catalog()?.as_ref() != Some(&load.catalog) {
+            return Err(refused("the catalog changed during the load"));
+        }
         for &(ty, first, _) in &load.labels {
             if counter(self, &crate::alloc::node_counter_key(ty), 0)? != first
                 || !range_is_empty(self, "node", &type_range(ty)?)
@@ -492,8 +504,11 @@ impl Database {
                 }
             }
             let meta = db.cf("meta")?;
-            for &(ty, _, next) in &load.labels {
-                batch.put_cf(meta, crate::alloc::node_counter_key(ty), next.to_be_bytes());
+            // As transactions: no counter for a label that got no node.
+            for &(ty, first, next) in &load.labels {
+                if next != first {
+                    batch.put_cf(meta, crate::alloc::node_counter_key(ty), next.to_be_bytes());
+                }
             }
             if load.next_edge != load.first_edge {
                 batch.put_cf(meta, EDGE_COUNTER_KEY, load.next_edge.to_be_bytes());
@@ -729,6 +744,7 @@ impl BulkLoader {
         })?;
         self.finished = true;
         Ok(PreparedLoad {
+            catalog: self.catalog.clone(),
             labels: self
                 .labels
                 .values()
@@ -1142,6 +1158,23 @@ mod tests {
             matches!(refusal, Some(BulkError::Refused(_))),
             "{refusal:?}"
         );
+        // An index declared between the load and its publish: refused, nothing written.
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+        feed(&mut load);
+        let prepared = load.finish().unwrap();
+        let mut mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
+        mapping.nodes[1].indexed_fields.push("title".into());
+        db.apply_ontology(&mapping).unwrap();
+        let before = content(&db);
+        let refusal = db.publish_bulk(prepared).err();
+        assert!(
+            matches!(refusal, Some(BulkError::Refused(_))),
+            "{refusal:?}"
+        );
+        assert_eq!(content(&db), before);
+        db.begin().commit().unwrap();
         // Indexes the loader does not build: full-text, relationship property indexes.
         let dir = tempfile::tempdir().unwrap();
         let res = Resources::new(StoreConfig::for_tests());

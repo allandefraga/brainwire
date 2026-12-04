@@ -264,8 +264,8 @@ enum VgraphCommands {
         /// Load a first run through store transactions instead of the bulk loader.
         #[arg(long)]
         no_bulk: bool,
-        /// Memory budget of the bulk loader's buffers and key maps (for example 2GiB).
-        #[arg(long, default_value = "2GiB")]
+        /// Memory budget of the bulk loader's buffers and key maps (for example 512MiB).
+        #[arg(long, default_value = "1GiB")]
         bulk_memory: crate::size::ByteSize,
         #[arg(long)]
         config: Option<PathBuf>,
