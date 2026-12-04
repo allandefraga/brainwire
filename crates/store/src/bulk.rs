@@ -4,10 +4,13 @@
 //! `merge_keyed_edge`) would commit, sorted in bounded memory into SST files
 //! in a private scratch directory, ingested, and published as one commit.
 //!
-//! Atomicity: RocksDB ingests one column family per call, so a pending
-//! record is written first and removed by the publishing batch. An open that
-//! finds it (the process died mid-ingest) deletes the loaded ranges, which
-//! the precondition guarantees held nothing before.
+//! Atomicity: RocksDB ingests one column family per call, so before the
+//! first ingest the publish creates the column family `bulk_load_pending_v1`
+//! holding the load's id ranges, and drops it after the publishing commit.
+//! An older binary refuses to open a store with a family it does not know. An
+//! open that finds it with the id counters not yet advanced (the process died
+//! mid-ingest) deletes exactly the keys of those id ranges, which the
+//! precondition guarantees held nothing before.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +30,9 @@ use crate::graph::{
 
 /// The loader's scratch directory inside the store; removed at every open.
 pub const SCRATCH_DIR: &str = "bulk-load.tmp";
-const PENDING_KEY: &[u8] = b"bulk-load/pending";
+/// Exists only while a publish is in flight; see the module documentation.
+pub(crate) const PENDING_FAMILY: &str = "bulk_load_pending_v1";
+const PENDING_KEY: &[u8] = b"load";
 const EDGE_COUNTER_KEY: &[u8] = b"seq/edge";
 /// Largest arena chunk of a sorter: growth never copies what is already
 /// buffered. A load uses `budget / 32`, at most this.
@@ -158,8 +163,7 @@ struct Label {
 type RepeatedNode = (Box<str>, Row, Option<Vec<u8>>);
 type EdgeIdentity = (NodeId, EdgeTypeId, NodeId, Vec<String>);
 
-pub struct BulkLoader<'db> {
-    db: &'db Database,
+pub struct BulkLoader {
     catalog: Catalog,
     typed: bool,
     scratch: PathBuf,
@@ -222,7 +226,7 @@ impl Database {
         labels: &[&str],
         rels: &[&str],
         budget: usize,
-    ) -> Result<BulkLoader<'_>, BulkError> {
+    ) -> Result<BulkLoader, BulkError> {
         if self.request_ledger.is_some() {
             return Err(refused("the store keeps a request ledger"));
         }
@@ -298,7 +302,6 @@ impl Database {
         let first_edge = counter(self, EDGE_COUNTER_KEY, 1)?;
         let chunk = (budget / 32).clamp(1, CHUNK);
         Ok(BulkLoader {
-            db: self,
             catalog: catalog.clone(),
             typed: self.has_typed_property_format(),
             scratch,
@@ -331,65 +334,183 @@ fn remove_scratch(dir: &Path) -> Result<(), String> {
 }
 
 /// At open: remove a stopped load's scratch files and undo a publish that
-/// did not finish (the loaded ranges held nothing before it).
-pub(crate) fn recover(db: &rocksdb::DB, path: &Path) -> Result<(), StoreError> {
+/// did not finish, within the id ranges its pending record holds.
+pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreError> {
     remove_scratch(&path.join(SCRATCH_DIR)).map_err(StoreError::Corrupt)?;
-    let cf = |name: &'static str| {
-        db.cf_handle(name)
-            .ok_or(StoreError::MissingColumnFamily(name))
-    };
-    let Some(bytes) = db.get_cf(cf("meta")?, PENDING_KEY)? else {
+    let Some(pending) = db.cf_handle(PENDING_FAMILY) else {
         return Ok(());
     };
-    // {"types": [u16], "indexes": [[u16, field]]}: what the load wrote.
-    let bad = || StoreError::Corrupt("bulk-load record".into());
-    let pending: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| bad())?;
-    let list = |name| pending[name].as_array().cloned().ok_or_else(bad);
-    let types = list("types")?
-        .iter()
-        .map(|t| t.as_u64().map(|t| t as u16).ok_or_else(bad))
-        .collect::<Result<HashSet<u16>, _>>()?;
-    let mut batch = rocksdb::WriteBatch::default();
-    for &ty in &types {
-        let (lo, hi) = type_range(TypeId(ty)).map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        for family in ["node", "acl", "out", "in"] {
-            batch.delete_range_cf(cf(family)?, &lo, &hi);
-        }
-    }
-    for index in list("indexes")? {
-        let (Some(ty), Some(field)) = (index[0].as_u64(), index[1].as_str()) else {
-            return Err(bad());
+    if let Some(bytes) = db.get_cf(pending, PENDING_KEY)? {
+        let ranges = parse_ranges(&bytes)?;
+        let cf = |name: &'static str| {
+            db.cf_handle(name)
+                .ok_or(StoreError::MissingColumnFamily(name))
         };
-        let prefix = index_field_prefix(TypeId(ty as u16), field);
-        if let Some(end) = crate::txn::prefix_end(&prefix) {
-            batch.delete_range_cf(cf("idx")?, &prefix, &end);
+        let meta = cf("meta")?;
+        // The counters move in the publishing commit: advanced means published.
+        let mut published = true;
+        for &(ty, first, next) in &ranges {
+            let stored = match db.get_cf(meta, crate::alloc::node_counter_key(TypeId(ty)))? {
+                Some(v) => v.as_slice().try_into().map(u64::from_be_bytes).ok(),
+                None => None,
+            };
+            published &= next == first || stored == Some(next);
+        }
+        if !published {
+            let mut batch = rocksdb::WriteBatch::default();
+            let ids: Vec<(u64, u64)> = ranges
+                .iter()
+                .map(|&(ty, first, next)| {
+                    let lo = NodeId::new(0, TypeId(ty), first)
+                        .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                    Ok((lo.0, lo.0 + (next - first)))
+                })
+                .collect::<Result<_, StoreError>>()?;
+            let ours = |id: u64| ids.iter().any(|&(lo, hi)| lo <= id && id < hi);
+            // Node rows, ACLs and adjacency start with the node id.
+            for &(lo, hi) in &ids {
+                for family in ["node", "acl", "out", "in"] {
+                    batch.delete_range_cf(cf(family)?, lo.to_be_bytes(), hi.to_be_bytes());
+                }
+            }
+            // Index keys end with the node id, pk values are the node id.
+            for (family, id_in_value) in [("idx", false), ("pk", true)] {
+                let handle = cf(family)?;
+                for item in db.iterator_cf(handle, rocksdb::IteratorMode::Start) {
+                    let (key, value) = item?;
+                    let id = if id_in_value { &value } else { &key };
+                    let tail = id.get(id.len().saturating_sub(8)..).unwrap_or_default();
+                    if let Ok(raw) = <[u8; 8]>::try_from(tail) {
+                        if ours(u64::from_be_bytes(raw)) {
+                            batch.delete_cf(handle, &key);
+                        }
+                    }
+                }
+            }
+            let mut opts = rocksdb::WriteOptions::default();
+            opts.set_sync(true);
+            db.write_opt(batch, &opts)?;
         }
     }
-    // A pk key ends with its type id.
-    let pk = cf("pk")?;
-    for item in db.iterator_cf(pk, rocksdb::IteratorMode::Start) {
-        let (key, _) = item?;
-        if key.len() >= 2
-            && types.contains(&u16::from_be_bytes([
-                key[key.len() - 2],
-                key[key.len() - 1],
-            ]))
-        {
-            batch.delete_cf(pk, &key);
-        }
-    }
-    batch.delete_cf(cf("meta")?, PENDING_KEY);
-    let mut opts = rocksdb::WriteOptions::default();
-    opts.set_sync(true);
-    db.write_opt(batch, &opts)?;
+    db.drop_cf(PENDING_FAMILY)?;
     Ok(())
 }
 
-impl BulkLoader<'_> {
-    fn node_type(&self, label: &str) -> &NodeType {
-        self.catalog.node_type(label).expect("loaded label")
-    }
+/// `[[type, first seq, next seq], ...]`: the node id ranges of a load.
+fn parse_ranges(bytes: &[u8]) -> Result<Vec<(u16, u64, u64)>, StoreError> {
+    let bad = || StoreError::Corrupt("bulk-load pending record".into());
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
+    value
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|r| {
+            let n = |i: usize| r.get(i).and_then(serde_json::Value::as_u64).ok_or_else(bad);
+            let (ty, first, next) = (n(0)?, n(1)?, n(2)?);
+            if ty > u64::from(TypeId::MAX) || next < first {
+                return Err(bad());
+            }
+            Ok((ty as u16, first, next))
+        })
+        .collect()
+}
 
+/// A load whose rows are all in sorted runs, ready for `Database::publish_bulk`.
+/// Dropping it removes its scratch files.
+pub struct PreparedLoad {
+    /// (type, first seq, next seq) per loaded label.
+    labels: Vec<(TypeId, u64, u64)>,
+    first_edge: u64,
+    next_edge: u64,
+    runs: [Vec<PathBuf>; 6],
+    scratch: PathBuf,
+    published: bool,
+}
+
+impl Drop for PreparedLoad {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = remove_scratch(&self.scratch);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: fail the publish after this many families were ingested.
+    static STOP_AFTER_INGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Database {
+    /// Ingest a prepared load and publish it as one commit; returns its commit
+    /// sequence. Exclusive (`&mut self`): no transaction or snapshot of this
+    /// handle is open meanwhile. The checks of `bulk_loader` are repeated
+    /// first and refuse (`BulkError::Refused`) before anything is written. A
+    /// failure after that leaves the store uncertain: drop this handle; the
+    /// next open undoes the partial ingest.
+    pub fn publish_bulk(&mut self, mut load: PreparedLoad) -> Result<u64, BulkError> {
+        for &(ty, first, _) in &load.labels {
+            if counter(self, &crate::alloc::node_counter_key(ty), 0)? != first
+                || !range_is_empty(self, "node", &type_range(ty)?)
+            {
+                return Err(refused("a loaded label changed during the load"));
+            }
+        }
+        if counter(self, EDGE_COUNTER_KEY, 1)? != load.first_edge {
+            return Err(refused("relationships were written during the load"));
+        }
+        let record = serde_json::Value::from(
+            load.labels
+                .iter()
+                .map(|&(ty, first, next)| serde_json::json!([ty.0, first, next]))
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        self.db.create_cf(PENDING_FAMILY, &Options::default())?;
+        let mut sync = rocksdb::WriteOptions::default();
+        sync.set_sync(true);
+        self.db
+            .put_cf_opt(self.cf(PENDING_FAMILY)?, PENDING_KEY, record, &sync)?;
+        let db = &*self;
+        let seq = db.committer.publish_external(&db.db, |batch| {
+            let mut ingest = IngestExternalFileOptions::default();
+            ingest.set_move_files(true);
+            #[cfg(test)]
+            let mut ingested = 0;
+            for (family, runs) in FAMILIES.iter().zip(&load.runs) {
+                if !runs.is_empty() {
+                    db.db
+                        .ingest_external_file_cf_opts(db.cf(family)?, &ingest, runs.clone())?;
+                    #[cfg(test)]
+                    {
+                        ingested += 1;
+                        if STOP_AFTER_INGESTS.with(|s| s.get()) == ingested {
+                            STOP_AFTER_INGESTS.with(|s| s.set(0));
+                            return Err(StoreError::Corrupt("stopped by the test hook".into()));
+                        }
+                    }
+                }
+            }
+            let meta = db.cf("meta")?;
+            for &(ty, _, next) in &load.labels {
+                batch.put_cf(meta, crate::alloc::node_counter_key(ty), next.to_be_bytes());
+            }
+            if load.next_edge != load.first_edge {
+                batch.put_cf(meta, EDGE_COUNTER_KEY, load.next_edge.to_be_bytes());
+            }
+            Ok(())
+        })?;
+        // Published: a family left behind by a failed drop is dropped at the
+        // next open, which finds the counters advanced.
+        let _ = self.db.drop_cf(PENDING_FAMILY);
+        self.clear_id_cache_after_apply();
+        load.published = true;
+        let _ = remove_scratch(&load.scratch);
+        Ok(seq)
+    }
+}
+
+impl BulkLoader {
     /// Add one node row, as `merge_node` then (`acl`) `set_node_acl` would.
     /// A key seen before must have been declared `repeated` at its first row:
     /// such rows merge in memory (last write wins) and are written at finish.
@@ -574,9 +695,9 @@ impl BulkLoader<'_> {
         }
     }
 
-    /// Write the remaining rows, ingest every file and publish the load as one
-    /// commit; returns its commit sequence.
-    pub fn finish(mut self) -> Result<u64, BulkError> {
+    /// Write the remaining rows as sorted runs. Publish the result with
+    /// `Database::publish_bulk`.
+    pub fn finish(mut self) -> Result<PreparedLoad, BulkError> {
         for (id, (key, row, acl)) in std::mem::take(&mut self.repeated_nodes) {
             let ty = self
                 .catalog
@@ -606,66 +727,19 @@ impl BulkLoader<'_> {
             jobs.into_iter()
                 .try_for_each(|j| j.join().expect("spill thread"))
         })?;
-        let pending = serde_json::json!({
-            "types": self.labels.values().map(|l| l.ty.0).collect::<Vec<_>>(),
-            "indexes": self
-                .labels
-                .keys()
-                .flat_map(|label| {
-                    let ty = self.node_type(label);
-                    ty.indexed.iter().map(|f| (ty.id.0, f.clone()))
-                })
-                .collect::<Vec<_>>(),
-        });
-        let db = self.db;
-        let seq = db.committer.publish_external(&db.db, |batch| {
-            let meta = db.cf("meta")?;
-            // Re-checked under the commit lock: nothing else wrote meanwhile.
-            for l in self.labels.values() {
-                let key = crate::alloc::node_counter_key(l.ty);
-                if counter(db, &key, 0)? != l.first
-                    || !range_is_empty(db, "node", &type_range(l.ty).map_err(store_err)?)
-                {
-                    return Err(StoreError::Catalog(
-                        "bulk load: a loaded label changed during the load".into(),
-                    ));
-                }
-                batch.put_cf(meta, key, l.next.to_be_bytes());
-            }
-            if counter(db, EDGE_COUNTER_KEY, 1)? != self.first_edge {
-                return Err(StoreError::Catalog(
-                    "bulk load: relationships were written during the load".into(),
-                ));
-            }
-            if self.next_edge != self.first_edge {
-                batch.put_cf(meta, EDGE_COUNTER_KEY, self.next_edge.to_be_bytes());
-            }
-            let mut sync = rocksdb::WriteOptions::default();
-            sync.set_sync(true);
-            let record = pending.to_string();
-            db.db.put_cf_opt(meta, PENDING_KEY, record, &sync)?;
-            let mut ingest = IngestExternalFileOptions::default();
-            ingest.set_move_files(true);
-            for (family, sorter) in FAMILIES.iter().zip(&self.sorters) {
-                if !sorter.runs.is_empty() {
-                    db.db.ingest_external_file_cf_opts(
-                        db.cf(family)?,
-                        &ingest,
-                        sorter.runs.clone(),
-                    )?;
-                    #[cfg(test)]
-                    if STOP_AFTER_FIRST_INGEST.with(|s| s.replace(false)) {
-                        return Err(StoreError::Corrupt("stopped by the test hook".into()));
-                    }
-                }
-            }
-            batch.delete_cf(meta, PENDING_KEY);
-            Ok(())
-        })?;
-        db.clear_id_cache_after_apply();
         self.finished = true;
-        remove_scratch(&self.scratch).map_err(StoreError::Corrupt)?;
-        Ok(seq)
+        Ok(PreparedLoad {
+            labels: self
+                .labels
+                .values()
+                .map(|l| (l.ty, l.first, l.next))
+                .collect(),
+            first_edge: self.first_edge,
+            next_edge: self.next_edge,
+            runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
+            scratch: self.scratch.clone(),
+            published: false,
+        })
     }
 }
 
@@ -700,17 +774,7 @@ fn emit_edge(
     sorters[IN].put(&edge_key(dst, et.id, src, id), &[]);
 }
 
-fn store_err(e: BulkError) -> StoreError {
-    StoreError::Corrupt(e.to_string())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test hook: fail the publish right after the first family's ingest.
-    static STOP_AFTER_FIRST_INGEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-impl Drop for BulkLoader<'_> {
+impl Drop for BulkLoader {
     fn drop(&mut self) {
         if !self.finished {
             let _ = remove_scratch(&self.scratch);
@@ -726,17 +790,32 @@ mod tests {
         check_invariants, clear_node_acl, detach_delete, find_typed_entity_id, merge_keyed_edge,
         merge_node, set_node_acl,
     };
-    use crate::txn::{Cf, TxnError};
+    use crate::txn::Cf;
     use brainwire_core::schema::GraphMapping;
 
     const MAPPING: &str = r#"{"version":"1",
       "nodes":[{"label":"Person","properties":["name","age","score","active","tags"],
                 "indexed_fields":["name","age"]},
-               {"label":"City","properties":["title"]}],
+               {"label":"City","properties":["title"]},
+               {"label":"Tag","properties":["name"],"indexed_fields":["name"]}],
       "edges":[{"type":"LIVES_IN","from":{"label":"Person"},"to":{"label":"City"},
                 "properties":["edge_key","since"],"merge_key_fields":["edge_key"]}]}"#;
 
     type Props = BTreeMap<String, Value>;
+
+    const ALL_CF: [Cf; 11] = [
+        Cf::Meta,
+        Cf::Node,
+        Cf::Pk,
+        Cf::Out,
+        Cf::In,
+        Cf::Lbl,
+        Cf::Idx,
+        Cf::Ident,
+        Cf::Event,
+        Cf::Acl,
+        Cf::Note,
+    ];
 
     fn props(pairs: &[(&str, Value)]) -> Props {
         pairs
@@ -863,7 +942,7 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    fn bulk_loader<'a>(db: &'a Database, catalog: &Catalog, budget: usize) -> BulkLoader<'a> {
+    fn bulk_loader(db: &Database, catalog: &Catalog, budget: usize) -> BulkLoader {
         db.bulk_loader(catalog, &["Person", "City"], &["LIVES_IN"], budget)
             .unwrap()
     }
@@ -898,22 +977,7 @@ mod tests {
         COLUMN_FAMILIES
             .iter()
             .map(|&name| {
-                let cf = [
-                    Cf::Meta,
-                    Cf::Node,
-                    Cf::Pk,
-                    Cf::Out,
-                    Cf::In,
-                    Cf::Lbl,
-                    Cf::Idx,
-                    Cf::Ident,
-                    Cf::Event,
-                    Cf::Acl,
-                    Cf::Note,
-                ]
-                .into_iter()
-                .find(|c| c.name() == name)
-                .unwrap();
+                let cf = ALL_CF.into_iter().find(|c| c.name() == name).unwrap();
                 let mut rows = txn.scan_prefix(cf, &[]).unwrap();
                 if cf == Cf::Meta {
                     for (k, v) in &mut rows {
@@ -933,12 +997,13 @@ mod tests {
             let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
             let (_ra, txn_db, catalog) = open(a.path());
             load_by_transactions(&txn_db, &catalog);
-            let (_rb, bulk_db, catalog) = open(b.path());
+            let (_rb, mut bulk_db, catalog) = open(b.path());
             let before = bulk_db.commit_sequence().unwrap();
-            // A tiny budget spills a run per row: overlapping runs in one ingest.
+            // A tiny budget spills runs of a few rows: overlapping runs in one ingest.
             let mut load = bulk_loader(&bulk_db, &catalog, budget.max(4096));
             feed(&mut load);
-            assert_eq!(load.finish().unwrap(), before + 1);
+            let prepared = load.finish().unwrap();
+            assert_eq!(bulk_db.publish_bulk(prepared).unwrap(), before + 1);
             assert_eq!(bulk_db.commit_sequence(), Some(before + 1));
             let (expected, actual) = (content(&txn_db), content(&bulk_db));
             for name in COLUMN_FAMILIES {
@@ -956,18 +1021,12 @@ mod tests {
     #[test]
     fn later_transactions_work_on_a_bulk_store_and_never_reuse_ids() {
         let dir = tempfile::tempdir().unwrap();
-        let (_res, db, catalog) = open(dir.path());
-        let reader = db.begin();
-        let mut stale_writer = db.begin();
-        stale_writer.put(Cf::Note, b"x".to_vec(), b"y".to_vec());
+        let (_res, mut db, catalog) = open(dir.path());
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
         feed(&mut load);
-        load.finish().unwrap();
-        // Snapshot isolation: the earlier reader sees nothing of the load.
-        assert!(reader.scan_prefix(Cf::Node, &[]).unwrap().is_empty());
-        drop(reader);
-        // An earlier writer cannot be checked against the load: it fails closed.
-        assert!(matches!(stale_writer.commit(), Err(TxnError::Conflict)));
+        // A reader or writer begun before cannot outlive this: publish takes `&mut`.
+        let prepared = load.finish().unwrap();
+        db.publish_bulk(prepared).unwrap();
         let person = catalog.node_type("Person").unwrap().id;
         let existing: HashSet<Vec<u8>> = db
             .begin()
@@ -1031,7 +1090,7 @@ mod tests {
     #[test]
     fn a_budget_the_key_maps_nearly_fill_refuses_early_and_a_moderate_one_loads() {
         let dir = tempfile::tempdir().unwrap();
-        let (_res, db, catalog) = open(dir.path());
+        let (_res, mut db, catalog) = open(dir.path());
         let started = std::time::Instant::now();
         let mut load = db.bulk_loader(&catalog, &["City"], &[], 1_800_000).unwrap();
         let refusal = many_cities(&mut load).unwrap_err();
@@ -1044,7 +1103,8 @@ mod tests {
         let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
         many_cities(&mut load).unwrap();
         assert!(load.sorters.iter().all(|s| s.runs.len() < MAX_RUNS));
-        load.finish().unwrap();
+        let prepared = load.finish().unwrap();
+        db.publish_bulk(prepared).unwrap();
         assert_eq!(db.stats().unwrap().nodes, 20_000);
         check_invariants(&db).unwrap();
     }
@@ -1102,37 +1162,105 @@ mod tests {
         }
     }
 
+    /// Every key and value of every family, nothing blanked.
+    fn raw(db: &Database) -> Content {
+        let txn = db.begin();
+        COLUMN_FAMILIES
+            .iter()
+            .map(|&name| {
+                let cf = ALL_CF.into_iter().find(|c| c.name() == name).unwrap();
+                (name, txn.scan_prefix(cf, &[]).unwrap())
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_load_stopped_before_or_during_ingest_leaves_the_store_unchanged() {
+    fn a_load_stopped_before_ingest_leaves_the_store_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let (_res, db, catalog) = open(dir.path());
-        let empty = content(&db);
-        let sequence = db.commit_sequence();
-        // Dies before ingest: the scratch files stay until the next open.
+        let (res, db, catalog) = open(dir.path());
+        let before = raw(&db);
         let mut load = bulk_loader(&db, &catalog, 4096);
         feed(&mut load);
         std::mem::forget(load);
         assert!(dir.path().join(SCRATCH_DIR).exists());
         drop(db);
-        let res = Resources::new(StoreConfig::for_tests());
         let db = Database::open(dir.path(), &res).unwrap();
         assert!(!dir.path().join(SCRATCH_DIR).exists());
-        assert_eq!(content(&db), empty);
-        // Dies after the first family's ingest: the next open undoes it.
-        let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
-        STOP_AFTER_FIRST_INGEST.with(|s| s.set(true));
-        assert!(load.finish().is_err());
-        assert!(!db.begin().scan_prefix(Cf::Node, &[]).unwrap().is_empty());
-        drop(db);
-        let db = Database::open(dir.path(), &res).unwrap();
-        assert_eq!(content(&db), empty);
-        assert!(db.commit_sequence() >= sequence);
-        check_invariants(&db).unwrap();
-        // And a load then succeeds.
-        let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
-        load.finish().unwrap();
-        check_invariants(&db).unwrap();
+        assert_eq!(raw(&db), before);
+    }
+
+    #[test]
+    fn a_publish_stopped_mid_ingest_locks_out_older_binaries_and_is_undone_exactly() {
+        for stop_after in [1, FAMILIES.len()] {
+            let dir = tempfile::tempdir().unwrap();
+            let (res, mut db, catalog) = open(dir.path());
+            // Data of others: a node of a label outside the load, a note.
+            let mut txn = db.begin();
+            merge_node(
+                &mut txn,
+                &catalog,
+                "Tag",
+                "p1",
+                &props(&[("name", s("Ann"))]),
+            )
+            .unwrap();
+            txn.put(Cf::Note, b"other".to_vec(), b"kept".to_vec());
+            txn.commit().unwrap();
+            let before = raw(&db);
+            let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+            feed(&mut load);
+            let prepared = load.finish().unwrap();
+            STOP_AFTER_INGESTS.with(|s| s.set(stop_after));
+            assert!(db.publish_bulk(prepared).is_err());
+            drop(db);
+            // An older binary opens the families it knows: RocksDB refuses.
+            let mut opts = Options::default();
+            opts.create_if_missing(false);
+            let old = rocksdb::DB::open_cf(&opts, dir.path(), COLUMN_FAMILIES);
+            let Err(error) = old else {
+                panic!("an older binary must refuse the store")
+            };
+            assert!(error.to_string().contains(PENDING_FAMILY), "{error}");
+            // A key written in a loaded label outside the load's id range is not ours.
+            let foreign = {
+                let names = rocksdb::DB::list_cf(&opts, dir.path()).unwrap();
+                let raw_db = rocksdb::DB::open_cf(&opts, dir.path(), &names).unwrap();
+                let city = catalog.node_type("City").unwrap().id;
+                let id = NodeId::new(0, city, 1 << 30).unwrap();
+                raw_db
+                    .put_cf(
+                        raw_db.cf_handle("pk").unwrap(),
+                        pk_key("zz", city),
+                        id.0.to_be_bytes(),
+                    )
+                    .unwrap();
+                id
+            };
+            let db = Database::open(dir.path(), &res).unwrap();
+            assert!(!rocksdb::DB::list_cf(&opts, dir.path())
+                .unwrap()
+                .iter()
+                .any(|f| f == PENDING_FAMILY));
+            let mut after = raw(&db);
+            let pk = after.get_mut("pk").unwrap();
+            let at = pk
+                .iter()
+                .position(|(_, v)| v == &foreign.0.to_be_bytes())
+                .unwrap();
+            pk.remove(at);
+            assert_eq!(after, before, "stopped after {stop_after} families");
+            drop(db);
+            // Without the foreign key the store is consistent and loads again.
+            let mut db = Database::open(dir.path(), &res).unwrap();
+            let mut txn = db.begin();
+            txn.delete(Cf::Pk, pk_key("zz", catalog.node_type("City").unwrap().id));
+            txn.commit().unwrap();
+            check_invariants(&db).unwrap();
+            let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+            feed(&mut load);
+            let prepared = load.finish().unwrap();
+            db.publish_bulk(prepared).unwrap();
+            check_invariants(&db).unwrap();
+        }
     }
 }

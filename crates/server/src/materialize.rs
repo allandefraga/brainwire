@@ -221,7 +221,7 @@ struct Writer<'a> {
     marker: &'a Path,
     marker_created: bool,
     /// A first load: rows go to the bulk loader, published at the end of the run.
-    bulk: Option<BulkLoader<'a>>,
+    bulk: Option<BulkLoader>,
 }
 
 impl Writer<'_> {
@@ -695,7 +695,7 @@ fn run_once(
         &mapping,
         &export::property_types(&stxn, &mapping).map_err(src_err)?,
     );
-    let db = open_target(config, target, &ontology)?;
+    let mut db = open_target(config, target, &ontology)?;
     let catalog = db
         .catalog()
         .map_err(|e| e.to_string())?
@@ -805,14 +805,25 @@ fn run_once(
     // The run's last transaction; its marker also covers the swap below, which is not atomic.
     let token = uuid::Uuid::new_v4().to_string().into_bytes();
     std::fs::write(next.join(TOKEN_FILE), &token).map_err(|e| format!("materialize state: {e}"))?;
-    let mode = match writer.bulk.take() {
+    let Writer {
+        marker_created,
+        bulk,
+        ..
+    } = writer;
+    let mode = match bulk {
         Some(load) => {
+            let prepared = load.finish().map_err(bulk_err)?;
             create_marker(&marker)?;
-            writer.marker_created = true;
-            load.finish().map_err(bulk_err)?;
+            db.publish_bulk(prepared).map_err(bulk_err)?;
             "bulk"
         }
         None => "transactional",
+    };
+    let mut writer = Writer {
+        db: &db,
+        marker: &marker,
+        marker_created: marker_created || mode == "bulk",
+        bulk: None,
     };
     writer.commit(|txn| {
         txn.put(Cf::Meta, key, token);

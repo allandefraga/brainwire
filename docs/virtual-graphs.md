@@ -495,13 +495,16 @@ for the same rows in the same order, and the id counters move past them in the
 publishing commit, so later writes never reuse an id. A key that repeats in the
 source merges row by row in memory, as consecutive transactions would (last write
 wins). Sort buffers spill as SST files into `bulk-load.tmp/` inside the store;
-RocksDB ingests one file per sorted run (runs may overlap; a later run wins) and
-the commit sequence advances once. Readers that started before see nothing of the
-load and writers that started before fail with a conflict. A load that stops
-before the ingest leaves the store unchanged; its scratch files are removed at the
-next open. One that stops during the ingest leaves a record that the next open
-uses to delete what was ingested. The store is then as before the run, and the
-materialize marker makes the next run reconcile.
+RocksDB ingests every run of a family in one call (the runs' key ranges may
+overlap; no key is written twice) and the commit sequence advances once. The
+publish needs the store to itself, so no reader or writer of the same process is
+open across it. A load that stops before the ingest leaves the store unchanged;
+its scratch files are removed at the next open. During the ingest the store
+holds a `bulk_load_pending_v1` column family with the load's node id ranges:
+older binaries refuse to open the store while it exists, and the next open of
+this version deletes exactly the keys of those ranges, then the family. The
+store is then as before the run, and the materialize marker makes the next run
+reconcile.
 
 Per label and relationship type: `upserted` rows written, `deleted` removed,
 `unchanged` skipped by hash, `dangling` edge rows whose source or target is not a
