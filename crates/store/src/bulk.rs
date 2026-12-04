@@ -999,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn a_label_with_nodes_or_a_replicated_store_is_refused() {
+    fn a_label_with_nodes_a_replicated_store_or_an_unbuilt_index_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let (_res, db, catalog) = open(dir.path());
         let mut txn = db.begin();
@@ -1031,6 +1031,24 @@ mod tests {
             matches!(refusal, Some(BulkError::Refused(_))),
             "{refusal:?}"
         );
+        // Indexes the loader does not build: full-text, relationship property indexes.
+        let dir = tempfile::tempdir().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let mut db = Database::open(dir.path(), &res).unwrap();
+        let mapping: GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"City","properties":["title"],
+                "fulltext_fields":["title"]}]}"#,
+        )
+        .unwrap();
+        let catalog = db.apply_ontology(&mapping).unwrap();
+        for labels in [&["City"][..], &[]] {
+            let refusal = db.bulk_loader(&catalog, labels, &[], DEFAULT_BUDGET).err();
+            assert!(
+                matches!(refusal, Some(BulkError::Refused(_))),
+                "{refusal:?}"
+            );
+            db.enable_relationship_index_format(&res).unwrap();
+        }
     }
 
     #[test]
