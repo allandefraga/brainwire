@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Virtual graphs evaluate a restricted reader's ACL as a SQL predicate
+  (`list_has_any` / `list_has_all`) instead of a Rust function per row, so
+  DuckDB filters inside the scan. On 1,000,000-row tables, restricted reads got
+  2 to 4 times faster (a label count 93 ms to 15 ms, a 500-id page 60 ms to
+  15 ms, `count(r)` by type 1.1 s to 0.39 s with the new thread default).
+  Readers with document grants keep the Rust function.
+- Virtual graphs spill large joins, sorts and aggregates to
+  `data_dir/.vgraphs/.spill/` up to `server.virtual_duckdb_spill_mib` (default
+  4096; 0 turns it off) instead of failing at the DuckDB memory limit, and
+  `server.virtual_duckdb_threads` now defaults to 0, half the cores, at most 8
+  (was 2). A two-hop pattern from one node went from 196 ms to 96 ms.
+
+## 0.28.0-beta.1 — experimental candidate
+
 - Native full-text search: `CREATE FULLTEXT INDEX`, the ontology
   `fulltext_fields` declaration and `db.index.fulltext.queryNodes` rank nodes
   with BM25 under the reader's ACL, with an online build and incremental

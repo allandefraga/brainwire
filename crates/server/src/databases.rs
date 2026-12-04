@@ -68,10 +68,18 @@ fn resources(config: &Config) -> Result<Resources, String> {
 
 #[cfg(feature = "virtual-duckdb")]
 pub(crate) fn duck_options(config: &Config) -> brainwire_virtual::duck::DuckOptions {
+    let threads = match config.server.virtual_duckdb_threads {
+        0 => std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8) as u16),
+        n => n,
+    };
     brainwire_virtual::duck::DuckOptions {
         memory_limit_mib: config.server.virtual_duckdb_memory_mib,
-        threads: config.server.virtual_duckdb_threads,
+        threads,
         extension_dir: config.server.virtual_duckdb_extension_dir.clone(),
+        spill: Some((
+            brainwire_virtual::catalog::definitions_dir(&config.server.data_dir).join(".spill"),
+            config.server.virtual_duckdb_spill_mib,
+        )),
     }
 }
 
@@ -280,6 +288,10 @@ impl Databases {
     #[cfg(feature = "virtual-duckdb")]
     fn load_virtuals(&mut self, config: &Config) -> Result<(), String> {
         let options = duck_options(config);
+        // Spill files of a previous process that did not close cleanly.
+        let _ = fs::remove_dir_all(
+            brainwire_virtual::catalog::definitions_dir(&self.data_dir).join(".spill"),
+        );
         // The catalog-inspection store: private, in the dot-prefixed definitions directory that no
         // graph scan reads (it is wiped and recreated when the first inspection opens it).
         brainwire_virtual::discovery::configure(

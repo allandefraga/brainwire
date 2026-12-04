@@ -50,7 +50,8 @@ Optional settings, in the `[server]` table of the config file or as
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `virtual_duckdb_memory_mib` | 1024 | DuckDB memory limit of each virtual graph, on top of the `[memory]` budget |
-| `virtual_duckdb_threads` | 2 | DuckDB threads |
+| `virtual_duckdb_spill_mib` | 4096 | Disk each graph's DuckDB may spill to when an operation needs more than its memory; 0 turns spilling off |
+| `virtual_duckdb_threads` | 0 | DuckDB threads per graph; 0 is half the cores, at most 8 |
 | `virtual_duckdb_extension_dir` | unset | Directory holding extension files |
 
 A DuckLake source needs the `ducklake` extension file (and `sqlite` for a
@@ -59,12 +60,16 @@ installed or autoloaded.
 
 Each virtual graph opens its own DuckDB instance with these limits, so N graphs
 can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
-DuckDB never spills to disk: a join, sort or aggregate that needs more memory
-fails with the memory error (`Neo.TransientError.General.MemoryPressure`,
-message `virtual graph source out of memory (server.virtual_duckdb_memory_mib)`).
-A hash join builds over a whole table: on tables of 1,000,000 rows with UUID
-keys a two-hop pattern needed more than 512 MiB and ran in 1 GiB. Raise the
-limit for larger tables; lower it on small machines.
+A join, sort or aggregate that needs more than the memory limit spills to a
+private directory, `data_dir/.vgraphs/.spill/`, up to `virtual_duckdb_spill_mib`
+per graph; the directory is removed when the graph closes and cleared at
+startup. Past that cap, or with spilling off, the query fails with the memory
+error (`Neo.TransientError.General.MemoryPressure`, message `virtual graph
+source out of memory (server.virtual_duckdb_memory_mib)`). A hash join builds
+over a whole table, and every thread builds its own part: on tables of
+1,000,000 rows with UUID keys, 8 threads without spilling needed more than
+4 GiB for a pattern over four relationship types, and ran within 1 GiB with
+spilling on.
 
 ## 2. Describe the graph
 
@@ -200,8 +205,12 @@ returns one row with the columns `tier`, `source`, `snapshot` and `sql`, for exa
 
 An unrestricted reader sees every row. For a restricted reader (a static
 `node_visibility` policy or delegated `brainwire_visibility` claims) every node
-goes through the stored graph's `NodeAcl` rule: SQL calls a function that runs
-the Rust rule, and returned nodes are checked again in Rust. Counts and
+goes through the stored graph's `NodeAcl` rule, compiled into a SQL predicate
+over the ACL list columns (`list_has_any`, `list_has_all`), so DuckDB filters
+rows vectorized inside the scan; returned nodes are checked again in Rust.
+Readers with document grants use a function that runs the Rust rule. A
+property test compares the predicate with the Rust rule on random ACLs and
+readers. Counts and
 aggregates are computed after the filter, and a relationship is visible only
 when both endpoints are.
 
@@ -465,7 +474,7 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   size is read with up to two pages in memory; the time waiting for the client
   is not counted toward the query timeout, but time the server spends computing
   the next page while the client is idle is. DuckDB's own memory is per graph
-  and never spills to disk (see section 1).
+  and spills to disk up to a cap (see section 1).
 - Each distinct node or relationship a result returns keeps an identity entry
   (about 64 bytes plus its key) until the result ends, and these count toward
   the per-query memory limit: a result returning more distinct entities than the

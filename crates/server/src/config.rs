@@ -48,10 +48,13 @@ pub struct ServerSection {
     pub request_ledger: bool,
     pub relationship_indexes: bool,
     /// DuckDB memory limit of each virtual graph, in MiB. It is not carved out of `[memory]`:
-    /// N graphs can use N times this on top of it. DuckDB never spills to disk; an operation
-    /// that needs more fails with the memory error.
+    /// N graphs can use N times this on top of it. A join, sort or aggregate that needs more
+    /// spills to disk up to `virtual_duckdb_spill_mib`, then fails with the memory error.
     pub virtual_duckdb_memory_mib: u64,
-    /// DuckDB threads per virtual graph.
+    /// Disk a virtual graph's DuckDB may spill to, in MiB, under `data_dir/.vgraphs/.spill`;
+    /// 0 turns spilling off.
+    pub virtual_duckdb_spill_mib: u64,
+    /// DuckDB threads per virtual graph; 0 picks half the cores, at most 8.
     pub virtual_duckdb_threads: u16,
     /// Threads an online full-text build batch analyzes on; 0 picks half the
     /// cores, at most 4.
@@ -79,7 +82,8 @@ impl Default for ServerSection {
             request_ledger: false,
             relationship_indexes: false,
             virtual_duckdb_memory_mib: 1024,
-            virtual_duckdb_threads: 2,
+            virtual_duckdb_spill_mib: 4096,
+            virtual_duckdb_threads: 0,
             fulltext_build_threads: 0,
             virtual_duckdb_extension_dir: None,
         }
@@ -147,7 +151,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 23] = [
+pub(crate) const KEYS: [&str; 24] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -163,6 +167,7 @@ pub(crate) const KEYS: [&str; 23] = [
     "server.request_ledger",
     "server.relationship_indexes",
     "server.virtual_duckdb_memory_mib",
+    "server.virtual_duckdb_spill_mib",
     "server.virtual_duckdb_threads",
     "server.virtual_duckdb_extension_dir",
     "server.fulltext_build_threads",
@@ -231,6 +236,8 @@ struct FileServerSection {
     relationship_indexes: Option<bool>,
     #[serde(default)]
     virtual_duckdb_memory_mib: Option<u64>,
+    #[serde(default)]
+    virtual_duckdb_spill_mib: Option<u64>,
     #[serde(default)]
     virtual_duckdb_threads: Option<u16>,
     #[serde(default)]
@@ -381,6 +388,13 @@ fn apply_file(
         config.server.virtual_duckdb_memory_mib = v;
         sources.insert(
             "server.virtual_duckdb_memory_mib",
+            Source::File(path.to_path_buf()),
+        );
+    }
+    if let Some(v) = file.server.virtual_duckdb_spill_mib {
+        config.server.virtual_duckdb_spill_mib = v;
+        sources.insert(
+            "server.virtual_duckdb_spill_mib",
             Source::File(path.to_path_buf()),
         );
     }
@@ -543,6 +557,17 @@ fn apply_env(
                 })?;
         sources.insert("server.virtual_duckdb_memory_mib", Source::Env(var));
     }
+    let var = env_var_name("server.virtual_duckdb_spill_mib");
+    if let Some(value) = env.get(&var) {
+        config.server.virtual_duckdb_spill_mib =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.virtual_duckdb_spill_mib".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.virtual_duckdb_spill_mib", Source::Env(var));
+    }
     let var = env_var_name("server.virtual_duckdb_threads");
     if let Some(value) = env.get(&var) {
         config.server.virtual_duckdb_threads =
@@ -690,9 +715,9 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.virtual_duckdb_memory_mib must be positive".into(),
         ));
     }
-    if config.server.virtual_duckdb_threads == 0 {
+    if config.server.virtual_duckdb_threads > 256 {
         return Err(ConfigError::Invalid(
-            "server.virtual_duckdb_threads must be positive".into(),
+            "server.virtual_duckdb_threads must be at most 256 (0 picks a default)".into(),
         ));
     }
     if usize::from(config.server.fulltext_build_threads) > MAX_FULLTEXT_BUILD_THREADS {
@@ -792,11 +817,13 @@ pub fn default_file() -> String {
          # request_ledger = false\n\
          # relationship_indexes = false\n\
          \n\
-         # Virtual graphs (builds with the virtual-duckdb feature): DuckDB memory in MiB and\n\
-         # threads per graph, and the directory the DuckLake extension loads from. The\n\
+         # Virtual graphs (builds with the virtual-duckdb feature): DuckDB memory in MiB,\n\
+         # disk it may spill to in MiB (0 is off), threads per graph (0 is half the cores,\n\
+         # at most 8), and the directory the DuckLake extension loads from. The\n\
          # extension is never downloaded at runtime.\n\
          # virtual_duckdb_memory_mib = 1024\n\
-         # virtual_duckdb_threads = 2\n\
+         # virtual_duckdb_spill_mib = 4096\n\
+         # virtual_duckdb_threads = 0\n\
          # virtual_duckdb_extension_dir = \"/opt/duckdb-extensions\"\n\
          \n\
          # Threads an online full-text index build analyzes on; 0 is half the\n\
@@ -973,6 +1000,7 @@ fn value_text(config: &Config, key: &str) -> String {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "<unset>".into()),
         "server.virtual_duckdb_memory_mib" => config.server.virtual_duckdb_memory_mib.to_string(),
+        "server.virtual_duckdb_spill_mib" => config.server.virtual_duckdb_spill_mib.to_string(),
         "server.virtual_duckdb_threads" => config.server.virtual_duckdb_threads.to_string(),
         "server.fulltext_build_threads" => config.server.fulltext_build_threads.to_string(),
         "server.virtual_duckdb_extension_dir" => config
@@ -1391,25 +1419,29 @@ mod tests {
     fn virtual_duckdb_keys_default_parse_and_validate() {
         let loaded = load(None, &env(&[])).unwrap();
         assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 1024);
-        assert_eq!(loaded.config.server.virtual_duckdb_threads, 2);
+        assert_eq!(loaded.config.server.virtual_duckdb_threads, 0);
+        assert_eq!(loaded.config.server.virtual_duckdb_spill_mib, 4096);
         assert_eq!(loaded.config.server.virtual_duckdb_extension_dir, None);
         let loaded = load(
             None,
             &env(&[
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "512"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "4"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_SPILL_MIB", "0"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
             ]),
         )
         .unwrap();
         assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 512);
         assert_eq!(loaded.config.server.virtual_duckdb_threads, 4);
+        assert_eq!(loaded.config.server.virtual_duckdb_spill_mib, 0);
         assert!(describe(&loaded).iter().any(|(key, value, _)| *key
             == "server.virtual_duckdb_extension_dir"
             && value == "/ext"));
         for (key, value) in [
             ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "0"),
-            ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "0"),
+            ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "257"),
+            ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_SPILL_MIB", "-1"),
             ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", " "),
         ] {
             assert!(load(None, &env(&[(key, value)])).is_err(), "{key}");
@@ -1798,6 +1830,7 @@ mod tests {
                 ("BRAINWIRE_SERVER_RELATIONSHIP_INDEXES", "true"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "512"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "4"),
+                ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_SPILL_MIB", "128"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
                 ("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "3"),
                 ("BRAINWIRE_MEMORY_CACHE", "1GiB"),

@@ -60,6 +60,7 @@ fn options() -> DuckOptions {
         memory_limit_mib: 512,
         threads: 2,
         extension_dir: None,
+        spill: None,
     }
 }
 
@@ -1579,6 +1580,7 @@ CREATE TABLE r AS SELECT i AS rid, i AS src, (i * 7) % 50000 AS dst FROM range(5
         memory_limit_mib: 16,
         threads: 2,
         extension_dir: None,
+        spill: None,
     };
     // The fixture is big enough: the plain join of every column runs out of memory.
     let c = duckdb::Connection::open(&path).unwrap();

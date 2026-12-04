@@ -97,6 +97,7 @@ fn options() -> DuckOptions {
         memory_limit_mib: 512,
         threads: 2,
         extension_dir: None,
+        spill: None,
     }
 }
 

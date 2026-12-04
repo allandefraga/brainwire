@@ -15,6 +15,7 @@ fn open(dir: &Path, setup: &str, mapping: &str) -> (VirtualMapping, DuckSource) 
         memory_limit_mib: 256,
         threads: 1,
         extension_dir: None,
+        spill: None,
     };
     let s = DuckSource::open(&m.source, &o).unwrap();
     (m, s)
