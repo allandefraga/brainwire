@@ -29,8 +29,12 @@ use crate::graph::{
 pub const SCRATCH_DIR: &str = "bulk-load.tmp";
 const PENDING_KEY: &[u8] = b"bulk-load/pending";
 const EDGE_COUNTER_KEY: &[u8] = b"seq/edge";
-/// Arena chunk of a sorter: growth never copies what is already buffered.
+/// Largest arena chunk of a sorter: growth never copies what is already
+/// buffered. A load uses `budget / 32`, at most this.
 const CHUNK: usize = 16 << 20;
+/// Sorted runs one family may hold; more would pile up in L0 (its slowdown
+/// trigger is 40 files), so the load is refused instead.
+const MAX_RUNS: usize = 32;
 /// Default memory budget of one load.
 pub const DEFAULT_BUDGET: usize = 2 << 30;
 
@@ -70,6 +74,7 @@ const IN: usize = 5;
 /// as one sorted SST file (a run) when the load's budget is reached.
 #[derive(Default)]
 struct Sorter {
+    chunk: usize,
     chunks: Vec<Vec<u8>>,
     /// (chunk, offset, key length, value length).
     entries: Vec<(u32, u32, u32, u32)>,
@@ -84,7 +89,7 @@ impl Sorter {
             .last()
             .is_none_or(|c| c.capacity() - c.len() < len)
         {
-            self.chunks.push(Vec::with_capacity(CHUNK.max(len)));
+            self.chunks.push(Vec::with_capacity(self.chunk.max(len)));
         }
         let chunk = self.chunks.last_mut().expect("pushed");
         let at = chunk.len();
@@ -159,6 +164,8 @@ pub struct BulkLoader<'db> {
     typed: bool,
     scratch: PathBuf,
     budget: usize,
+    /// Room the buffers need above the key maps: six chunks.
+    floor: usize,
     labels: HashMap<String, Label>,
     rels: HashSet<String>,
     first_edge: u64,
@@ -289,18 +296,23 @@ impl Database {
         std::fs::create_dir(&scratch)
             .map_err(|e| StoreError::Corrupt(format!("bulk scratch: {e}")))?;
         let first_edge = counter(self, EDGE_COUNTER_KEY, 1)?;
+        let chunk = (budget / 32).clamp(1, CHUNK);
         Ok(BulkLoader {
             db: self,
             catalog: catalog.clone(),
             typed: self.has_typed_property_format(),
             scratch,
             budget,
+            floor: 6 * chunk,
             labels: loaded,
             rels: rels.iter().map(|r| r.to_string()).collect(),
             first_edge,
             next_edge: first_edge,
             held: 0,
-            sorters: Default::default(),
+            sorters: std::array::from_fn(|_| Sorter {
+                chunk,
+                ..Sorter::default()
+            }),
             repeated_nodes: BTreeMap::new(),
             repeated_edges: HashMap::new(),
             files: 0,
@@ -529,7 +541,15 @@ impl BulkLoader<'_> {
     }
 
     /// Spill the largest buffers until the load fits its budget again.
+    /// Refuses once the key maps leave the buffers less than six chunks (runs
+    /// would shrink towards one row each) or a family reaches `MAX_RUNS`.
     fn within_budget(&mut self) -> Result<(), BulkError> {
+        if self.held + self.floor > self.budget {
+            return Err(refused(format!(
+                "the key maps leave less than {} of the {}-byte bulk memory budget",
+                self.floor, self.budget
+            )));
+        }
         loop {
             let buffered: usize = self.sorters.iter().map(Sorter::bytes).sum();
             if self.held + buffered <= self.budget {
@@ -542,10 +562,11 @@ impl BulkLoader<'_> {
                 .enumerate()
                 .max_by_key(|(_, b)| *b)
                 .expect("six sorters");
-            if bytes == 0 {
+            // One run is left for `finish`.
+            if self.sorters[largest].runs.len() + 1 >= MAX_RUNS || bytes == 0 {
                 return Err(refused(format!(
-                    "the key maps alone exceed the bulk memory budget of {} bytes",
-                    self.budget
+                    "{} would need more than {MAX_RUNS} sorted runs in a {}-byte budget",
+                    FAMILIES[largest], self.budget
                 )));
             }
             let path = self.run_path(largest);
@@ -996,6 +1017,36 @@ mod tests {
         let again = merge_node(&mut txn, &catalog, "Person", "p10", &Props::new()).unwrap();
         assert!(again.seq() > new.seq());
         txn.commit().unwrap();
+    }
+
+    /// 20,000 City rows with 36-byte keys: about 1.7 MB of key maps.
+    fn many_cities(load: &mut BulkLoader) -> Result<(), BulkError> {
+        for i in 0..20_000 {
+            let key = format!("{i:036}");
+            load.node("City", &key, &props(&[("title", s("x"))]), None, false)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_budget_the_key_maps_nearly_fill_refuses_early_and_a_moderate_one_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, db, catalog) = open(dir.path());
+        let started = std::time::Instant::now();
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], 1_800_000).unwrap();
+        let refusal = many_cities(&mut load).unwrap_err();
+        assert!(matches!(refusal, BulkError::Refused(_)), "{refusal:?}");
+        assert!(load.files <= 2 * MAX_RUNS, "{} scratch files", load.files);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        drop(load);
+        assert!(!dir.path().join(SCRATCH_DIR).exists());
+        assert!(db.begin().scan_prefix(Cf::Node, &[]).unwrap().is_empty());
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
+        many_cities(&mut load).unwrap();
+        assert!(load.sorters.iter().all(|s| s.runs.len() < MAX_RUNS));
+        load.finish().unwrap();
+        assert_eq!(db.stats().unwrap().nodes, 20_000);
+        check_invariants(&db).unwrap();
     }
 
     #[test]
