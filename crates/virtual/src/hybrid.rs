@@ -184,6 +184,26 @@ impl HybridDefinition {
         Ok(())
     }
 
+    /// Names both the stored catalog and the attachment use (a stored label or type added
+    /// after attach): neither side may win silently.
+    pub fn clashes(
+        &self,
+        mapping: &VirtualMapping,
+        stored_labels: &BTreeSet<String>,
+        stored_types: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let stored = |n: &String| stored_labels.contains(n) || stored_types.contains(n);
+        mapping
+            .nodes
+            .iter()
+            .map(|n| &n.label)
+            .chain(mapping.edges.iter().map(|e| &e.rel_type))
+            .chain(self.links.iter().map(|l| &l.rel_type))
+            .filter(|n| stored(n))
+            .cloned()
+            .collect()
+    }
+
     /// The attached mapping plus each link as an edge and each stored endpoint label as a
     /// pseudo vertex ([`STORED_TABLE`]): what a fragment translates against.
     pub fn fragment_mapping(&self, mapping: &VirtualMapping) -> VirtualMapping {
@@ -311,6 +331,8 @@ mod runtime {
         /// load): every label and type the stored catalog lacks counts as attached, so queries
         /// naming them fail instead of matching nothing.
         unknown: bool,
+        /// Names the stored catalog took after attach: they count as attached (and fail).
+        clashes: BTreeSet<String>,
     }
 
     impl Attached {
@@ -381,6 +403,7 @@ mod runtime {
                 extra,
                 integer_keys,
                 unknown: false,
+                clashes: BTreeSet::new(),
             })
         }
 
@@ -405,7 +428,14 @@ mod runtime {
                 extra: FragmentExtra::default(),
                 integer_keys: BTreeMap::new(),
                 unknown: true,
+                clashes: BTreeSet::new(),
             }
+        }
+
+        /// Marks names the stored catalog also holds; queries naming them fail.
+        pub fn with_clashes(mut self, clashes: BTreeSet<String>) -> Self {
+            self.clashes = clashes;
+            self
         }
 
         /// Whether the attached graph opened; the failure otherwise.
@@ -473,15 +503,17 @@ mod runtime {
     impl HybridTxn {
         fn txn(&mut self) -> Result<&mut VirtualTxn, ExecError> {
             let a = &self.attached;
+            // The grant first: a reader without it learns nothing about the attachment's state.
+            // An unreadable definition has no graph name to grant.
+            if !self.allowed && !a.unknown {
+                return Err(ExecError::Forbidden(
+                    "no read access to the attached virtual graph",
+                ));
+            }
             if a.unknown {
                 return Err(unavailable(
                     &a.name,
                     a.graph.as_ref().err().map_or("", |e| e),
-                ));
-            }
-            if !self.allowed {
-                return Err(ExecError::Forbidden(
-                    "no read access to the attached virtual graph",
                 ));
             }
             if self.txn.is_none() {
@@ -511,6 +543,9 @@ mod runtime {
         }
         fn check(&mut self) -> Result<(), ExecError> {
             self.txn().map(|_| ())
+        }
+        fn clashes(&self, name: &str) -> bool {
+            self.attached.clashes.contains(name)
         }
         fn fragment(
             &mut self,

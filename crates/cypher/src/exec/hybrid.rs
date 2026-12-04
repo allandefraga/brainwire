@@ -92,6 +92,11 @@ pub trait Attachments: Send {
     /// plan with remote operators runs, so a query reading the attached graph fails even when
     /// no fragment would run (a bind join without keys).
     fn check(&mut self) -> Result<(), ExecError>;
+    /// A name the stored catalog took after attach: it counts as attached (so a query naming
+    /// it fails) instead of letting the stored side win.
+    fn clashes(&self, _name: &str) -> bool {
+        false
+    }
     /// The SQL of a fragment, without running it.
     fn explain(
         &mut self,
@@ -167,6 +172,9 @@ impl Run {
     }
     pub(super) fn rel_type(&self, rel_type: &str) -> Option<AttachedType> {
         self.attach.borrow().rel_type(rel_type)
+    }
+    pub(super) fn clashes(&self, name: &str) -> bool {
+        self.attach.borrow().clashes(name)
     }
     pub(super) fn check(&self) -> Result<(), ExecError> {
         self.attach.borrow_mut().check()
@@ -744,14 +752,14 @@ enum Hop {
 /// A label of the attached graph that the stored catalog does not hold (one name, one
 /// backing: a stored label wins).
 fn virtual_label(run: &Run, catalog: &Catalog, label: &str) -> bool {
-    catalog.node_type(label).is_none() && run.has_label(label)
+    run.has_label(label) && (catalog.node_type(label).is_none() || run.clashes(label))
 }
 
 /// What backs `rel_type` when the attached graph has it and the stored catalog does not.
 fn attached_type(run: &Run, catalog: &Catalog, rel_type: &str) -> Option<AttachedType> {
     match catalog.edge_type(rel_type) {
-        Some(_) => None,
-        None => run.rel_type(rel_type),
+        Some(_) if !run.clashes(rel_type) => None,
+        _ => run.rel_type(rel_type),
     }
 }
 
@@ -1665,6 +1673,38 @@ pub(super) fn tune(plan: &mut Plan) {
             }
         }
     }
+}
+
+/// Refuses an online catalog change (`db.createLabel`, `db.createRelationshipType`) that
+/// would give the stored graph a name of the attached graph.
+pub(super) fn check_catalog_change(
+    run: &Run,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+) -> Result<(), ExecError> {
+    for c in &query.clauses {
+        let Clause::Call { name, args, .. } = c else {
+            continue;
+        };
+        if name != "db.createLabel" && name != "db.createRelationshipType" {
+            continue;
+        }
+        let new = match args.first() {
+            Some(Expr::Literal(Value::Str(s))) => s.clone(),
+            Some(Expr::Param(p)) => match params.get(p) {
+                Some(Value::Str(s)) => s.clone(),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if run.has_label(&new) || run.rel_type(&new).is_some() {
+            return Err(unsupported(format!(
+                "{new} is a name of the attached graph {}",
+                run.graph()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses writes in a statement that reads an attached label, naming the virtual label a

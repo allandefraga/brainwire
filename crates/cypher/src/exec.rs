@@ -923,6 +923,7 @@ impl<'db> QueryTransaction<'db> {
         // the grant learns nothing about it, and a query naming it never matches nothing.
         let checked = run.as_ref().map_or(Ok(()), |r| {
             hybrid::check_predicates(r, &self.catalog, query)?;
+            hybrid::check_catalog_change(r, query, params)?;
             if hybrid::touches(r, &self.catalog, query) {
                 r.check()?;
             }

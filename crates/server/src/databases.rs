@@ -370,43 +370,76 @@ impl Databases {
             .cloned()
             .collect();
         for name in names {
+            // Clients get no paths or parser details; the log has them.
+            let fail = |this: &mut Self, attached: &str, why: String| {
+                eprintln!("hybrid graph {name}: {why}; stored-only queries run");
+                this.hybrids
+                    .insert(name.clone(), Arc::new(Attached::unavailable(attached, why)));
+            };
             let def = match hybrid::load(&self.data_dir, &name) {
                 Ok(Some(def)) => def,
                 Ok(None) => continue,
                 Err(error) => {
                     // Kept, failed: queries naming a label or type the stored catalog lacks
                     // fail with DatabaseUnavailable instead of matching nothing.
-                    let why = format!("the hybrid definition does not load: {error}");
-                    eprintln!("hybrid graph {name}: {why}; stored-only queries run");
-                    self.hybrids
-                        .insert(name, Arc::new(Attached::unavailable("(unreadable)", why)));
+                    eprintln!("hybrid graph {name}: {error}");
+                    let why = "the hybrid definition does not load (see the server log)";
+                    fail(self, "(unreadable)", why.into());
                     continue;
                 }
             };
             let Some(attached_name) = def.attach.first().cloned() else {
+                fail(
+                    self,
+                    "(none)",
+                    "the hybrid definition attaches no virtual graph".into(),
+                );
                 continue;
             };
             let Some(mapping) = mappings.get(&attached_name) else {
                 let why = match invalid.get(&attached_name) {
-                    Some(error) => format!("virtual graph {attached_name} does not load: {error}"),
+                    Some(error) => {
+                        eprintln!("hybrid graph {name}: virtual graph {attached_name}: {error}");
+                        format!("virtual graph {attached_name} has an invalid definition (see the server log)")
+                    }
                     None => format!("virtual graph {attached_name} is not defined"),
                 };
-                eprintln!("hybrid graph {name}: {why}; stored-only queries run");
-                self.hybrids
-                    .insert(name, Arc::new(Attached::unavailable(&attached_name, why)));
+                fail(self, &attached_name, why);
                 continue;
             };
-            let graph = self
-                .virtuals
-                .get(&attached_name)
-                .map(|g| (**g).clone())
-                .ok_or_else(|| format!("virtual graph {attached_name} failed to load"));
+            // The definition against today's stored catalog: a label or type added after attach
+            // (ontology apply, materialize --into) must not let either side win silently.
+            let catalog = self.get(&name).and_then(|db| db.catalog().ok().flatten());
+            let labels: std::collections::BTreeSet<String> = catalog
+                .iter()
+                .flat_map(|c| c.node_types.iter().map(|t| t.label.clone()))
+                .collect();
+            let types: std::collections::BTreeSet<String> = catalog
+                .iter()
+                .flat_map(|c| c.edge_types.iter().map(|t| t.name.clone()))
+                .collect();
+            let clashes = def.clashes(mapping, &labels, &types);
+            let graph = if !clashes.is_empty() {
+                Err(format!(
+                    "{} named both in the stored graph and in {attached_name}; remove the name from one side",
+                    clashes.iter().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            } else if let Err(error) = def.validate(mapping, &labels, &types) {
+                Err(format!("the hybrid definition is invalid: {error}"))
+            } else {
+                self.virtuals
+                    .get(&attached_name)
+                    .map(|g| (**g).clone())
+                    .ok_or_else(|| format!("virtual graph {attached_name} failed to load"))
+            };
             let attached = Attached::new(&def, mapping, graph)
                 .or_else(|error| {
                     eprintln!("hybrid graph {name}: {error}");
-                    Attached::new(&def, mapping, Err(error.to_string()))
+                    let why = "a link table cannot be described (see the server log)";
+                    Attached::new(&def, mapping, Err(why.into()))
                 })
-                .unwrap_or_else(|error| Attached::unavailable(&attached_name, error.to_string()));
+                .unwrap_or_else(|error| Attached::unavailable(&attached_name, error.to_string()))
+                .with_clashes(clashes);
             match attached.status() {
                 Ok(()) => eprintln!("hybrid graph {name}: attached {attached_name}"),
                 Err(e) => eprintln!(

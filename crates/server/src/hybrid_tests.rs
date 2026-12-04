@@ -1105,3 +1105,65 @@ mod bolt {
         }
     }
 }
+
+/// A stored label or type added after attach with an attached name: the attachment loads
+/// failed and names the clash, never letting either side win silently.
+#[test]
+fn a_name_added_to_the_stored_catalog_after_attach_fails_the_attachment() {
+    let mut fx = fixture(Kind::File).unwrap();
+    let crm = fx.dbs().get("crm").unwrap();
+    let added: brainwire_core::schema::GraphMapping = serde_json::from_str(
+        r#"{"version":"1","nodes":[{"label":"Item","properties":[]}],
+            "edges":[{"type":"CONTAINS","from":{"label":"Customer"},"to":{"label":"Customer"}}]}"#,
+    )
+    .unwrap();
+    crm.apply_ontology(&added).unwrap();
+    drop(crm);
+    fx.dbs = None;
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    let p = BTreeMap::new();
+    run(
+        &fx,
+        "crm",
+        "MATCH (c:Customer) RETURN count(c) AS n",
+        &p,
+        None,
+    )
+    .unwrap();
+    for q in [
+        "MATCH (o:Order)-[:CONTAINS]->(i:Item) RETURN count(*) AS n",
+        "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order)-[:CONTAINS]->(i) RETURN count(*) AS n",
+        "MATCH (i:Item) RETURN count(i) AS n",
+    ] {
+        match run(&fx, "crm", q, &p, None) {
+            Err(ExecError::External { code, message }) => {
+                assert_eq!(code, "Neo.TransientError.General.DatabaseUnavailable", "{q}");
+                assert!(message.contains("Item") || message.contains("CONTAINS"), "{message}");
+                assert!(!message.contains(&fx.config.server.data_dir.display().to_string()), "{message}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_online_catalog_change_cannot_take_an_attached_name() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::new();
+    for q in [
+        "CALL db.createLabel('Order')",
+        "CALL db.createRelationshipType('CONTAINS', 'Customer', 'Customer')",
+        "CALL db.createRelationshipType('PLACED_BY', 'Customer', 'Customer')",
+    ] {
+        not_supported(run(&fx, "crm", q, &p, None), "attached");
+    }
+    run(&fx, "crm", "CALL db.createLabel('Region')", &p, None).unwrap();
+}
+
+#[test]
+fn a_definition_attaching_nothing_is_failed_not_dropped() {
+    reopen_failed(|data| {
+        let dir = brainwire_virtual::hybrid::definitions_dir(data);
+        std::fs::write(dir.join("crm.json"), br#"{"version":"1","attach":[]}"#).unwrap();
+    });
+}

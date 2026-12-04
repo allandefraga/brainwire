@@ -126,7 +126,10 @@ never key values.
   labels or links fail with `Neo.TransientError.General.DatabaseUnavailable`
   and the server log says why. When the attachment's names are unknown (the
   definitions did not load), every label or type the stored catalog lacks fails
-  that way.
+  that way. At start the definition is checked against the stored catalog: a
+  stored label or type added after attach with an attached name (an ontology
+  apply, `vgraph materialize --into`) keeps the attachment failed, and queries
+  naming that name fail too, instead of one side winning.
 - **Deadlines and cancellation.** The query and transaction deadlines, and the
   server's cancellation flag, interrupt a running fragment; the source restarts
   on the same snapshot. A Bolt RESET is read only after the RUN in progress
@@ -159,8 +162,10 @@ memory budget), `PROFILE`, row-count estimates for choosing the start side, the
 local cache for link tables (they are read from the source, and so is a vertex
 table that is also a link table), `EXPLAIN` of a query run whole on the attached
 graph (it shows the hybrid plan, not the single SQL statement that runs),
-refusing an online catalog change that adds a stored label with
-an attached name, and `db.labels()` / `db.schema()` listing the virtual labels.
+refusing an offline ontology apply or materialize that adds an attached name
+(the next start reports the clash instead; online, `db.createLabel` and
+`db.createRelationshipType` refuse attached names), and `db.labels()` /
+`db.schema()` listing the virtual labels.
 
 ## Benchmark
 
