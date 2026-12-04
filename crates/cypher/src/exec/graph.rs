@@ -28,6 +28,16 @@ thread_local! {
     static SCANNED: std::cell::Cell<ScannedNode> = const { std::cell::Cell::new(None) };
 }
 
+// The scanned value stays valid only because nothing can mutate it while the
+// scan callback holds `&Txn`: `Txn` has no interior mutability and every write
+// takes `&mut Txn`. A `Cell` or `RefCell` field would make `Txn` `!Sync` and
+// stop this from compiling; a `Mutex`-guarded overlay would not, so keep
+// `Txn`'s write overlay behind `&mut self` (see `scanned_node`).
+const _: () = {
+    const fn require_sync<T: Sync>() {}
+    require_sync::<Txn<'static>>();
+};
+
 /// Run `f` (the rest of the pipeline for one scanned node) with that node's
 /// stored value visible to property and visibility reads on this thread, so
 /// they decode the bytes the scan already holds instead of reading the row
@@ -39,10 +49,17 @@ pub(super) fn with_scanned_node<R>(
     value: &[u8],
     f: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(ScannedNode);
+    struct Restore {
+        previous: ScannedNode,
+        value: *const u8,
+    }
     impl Drop for Restore {
         fn drop(&mut self) {
-            SCANNED.with(|cell| cell.set(self.0));
+            SCANNED.with(|cell| {
+                // Entries nest like the calls that set them.
+                debug_assert!(cell.get().is_some_and(|entry| entry.value == self.value));
+                cell.set(self.previous)
+            });
         }
     }
     let current = Some(Scanned {
@@ -52,7 +69,10 @@ pub(super) fn with_scanned_node<R>(
         len: value.len(),
         visible: None,
     });
-    let _restore = Restore(SCANNED.with(|cell| cell.replace(current)));
+    let _restore = Restore {
+        previous: SCANNED.with(|cell| cell.replace(current)),
+        value: value.as_ptr(),
+    };
     f()
 }
 
@@ -69,9 +89,16 @@ fn scanned_node<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) -
     let Scanned { value, len, .. } = scanned_entry(ctx, id)?;
     // SAFETY: `with_scanned_node` set this entry from a `&[u8]` borrowed for
     // the whole call it wraps and restores the previous entry when that call
-    // ends, so a set entry always points at a live, unmodified value. The
-    // transaction check keeps a different snapshot on this thread from using
-    // it, and the slice does not escape `read`.
+    // ends (also on unwind), so a set entry points at a live value. The value
+    // is unmodified because it is the RocksDB iterator's current value (not
+    // advanced inside the callback) or a borrow of `Txn`'s write overlay, and
+    // the callback only holds `&Txn`: `Txn` must stay free of interior
+    // mutability (compile-time check above), every write taking `&mut Txn`.
+    // The pointer never crosses threads: it lives in a thread-local, and a
+    // raw pointer makes `Scanned` neither `Send` nor `Sync`; parallel workers
+    // start with their own empty entry. The transaction check keeps another
+    // transaction on this thread from using it, and the slice does not escape
+    // `read`.
     Some(read(unsafe { std::slice::from_raw_parts(value, len) }))
 }
 
@@ -105,12 +132,10 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
                 )
             })
             .expect("entry checked above")?;
-            SCANNED.with(|cell| {
-                if let Some(mut entry) = cell.get().filter(|entry| entry.id == id) {
-                    entry.visible = Some((key, visible));
-                    cell.set(Some(entry));
-                }
-            });
+            if let Some(mut entry) = scanned_entry(ctx, id) {
+                entry.visible = Some((key, visible));
+                SCANNED.with(|cell| cell.set(Some(entry)));
+            }
             Ok(visible)
         }
     }
