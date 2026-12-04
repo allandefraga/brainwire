@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.29.0-beta.1 — experimental candidate
+
 - Virtual graphs can keep a local sorted cache (`"cache": true` in the mapping):
   the mapped columns of every table in a DuckDB file under
   `data_dir/.vgraphs/.cache/`, node tables sorted by key and edge tables twice

@@ -399,7 +399,7 @@ source memory). "Restricted" is a reader whose rows all go through the ACL rule.
 | 1,000,000 whole nodes (`MATCH (n:<Label>) RETURN n`), read to the end | 19.3 s | |
 | 1,000,000 ids (`RETURN n.entity_id`), read to the end | 6.2 s | |
 
-**After the 0.29 work** (2026-12-04, same tables, the Python driver with its
+**In 0.29.0-beta.1** (2026-12-04, same tables, the Python driver with its
 Rust extension `neo4j-rust-ext`, median of three interleaved rounds per
 build on the same laptop under some background load; milliseconds):
 
