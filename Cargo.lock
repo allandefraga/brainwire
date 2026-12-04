@@ -417,6 +417,7 @@ version = "0.27.0-beta.3"
 dependencies = [
  "brainwire-core",
  "brainwire-store",
+ "proptest",
  "regex-automata",
  "regex-syntax",
  "serde_json",
