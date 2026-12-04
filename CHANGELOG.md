@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `vgraph materialize` loads a first run through a bulk loader: the rows become
+  the same keys and values store transactions would write, sorted in bounded
+  memory (`--bulk-memory`, default 2 GiB) into RocksDB SST files, ingested and
+  published as one commit. The report says `"mode": "bulk"` or
+  `"transactional"`; `--no-bulk` keeps the old path, and an ineligible store or
+  input falls back to it with the reason in `bulk_fallback`. The first load of 4M
+  nodes and 4M relationships (1,000,000-row tables) took 15.0 s instead of
+  113.0 s (median of three interleaved rounds), at 3.0 GB peak RSS instead of
+  2.3 GB; `--bulk-memory 512MiB` took 15.8 s at 2.1 GB.
+
 ## 0.29.0-beta.1 — experimental candidate
 
 - Virtual graphs can keep a local sorted cache (`"cache": true` in the mapping):
