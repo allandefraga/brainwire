@@ -1477,7 +1477,7 @@ fn run_once(
         next: &next,
         scratch: &scratch,
         plans: &plans,
-        ordered: !first_load,
+        ordered: !reconcile,
         moved: HashSet::new(),
         reports: BTreeMap::new(),
     };
@@ -1534,11 +1534,12 @@ const MOVED: &str = "old_key IS NULL OR source IS DISTINCT FROM old_source \
                      OR target IS DISTINCT FROM old_target";
 
 /// Streams the changed rows of `t` (the keys of `diff`) from `relation` (the mapped table when
-/// `None`) to `f`. Outside a first load the rows that take a new id (`fresh`, a condition on
-/// the diff) come first, in key order, so two runs that write the same rows give them the same
-/// ids; the others follow in the order the source holds them, which keeps the store's writes
-/// close together (key order measured about 2 s slower on 110,000 updates). A first load reads
-/// in source order, with no join when every key changed.
+/// `None`) to `f`. In a run that does not reconcile, the rows that take a new id (`fresh`, a
+/// condition on the diff) come first, in key order and then source order, so a feed run and a
+/// hashing run of the same changes give them the same ids; the others follow in source order,
+/// which keeps the store's writes close together (key order measured about 2 s slower on
+/// 110,000 updates). A first load or a reconciling run streams in source order, with no join
+/// when every key changed. Either way a key that repeats keeps its last row.
 fn changed_rows(
     stxn: &mut SourceTxn,
     t: Table<'_>,
@@ -1550,12 +1551,14 @@ fn changed_rows(
     let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
     if !ordered {
         let only = (!all_changed || relation.is_some()).then_some(only.as_str());
-        return export::full_rows_from(stxn, t, relation, only, false, f);
+        return export::full_rows_from(stxn, t, relation, only, None, f);
     }
-    // The changed rows once, then read twice.
+    // The changed rows once, numbered in source order, then read twice: a key that repeats
+    // keeps its last row, as a first load does.
     let rows = export::rows_sql(stxn, t, relation, &only).map_err(src_err)?;
     stxn.execute(&format!(
-        "CREATE OR REPLACE TEMP TABLE bw_changed AS {rows}"
+        "CREATE OR REPLACE TEMP TABLE bw_changed AS \
+         SELECT *, row_number() OVER () AS bw_ord FROM ({rows})"
     ))
     .map_err(src_err)?;
     let part = |c: String| format!("(SELECT key FROM {diff} WHERE key IS NOT NULL AND {c})");
@@ -1563,7 +1566,14 @@ fn changed_rows(
         (part(format!("({fresh})")), true),
         (part(format!("NOT coalesce(({fresh}), false)")), false),
     ] {
-        export::full_rows_from(stxn, t, Some("bw_changed"), Some(&keys), sorted, f)?;
+        export::full_rows_from(
+            stxn,
+            t,
+            Some("bw_changed"),
+            Some(&keys),
+            Some(("bw_ord", sorted)),
+            f,
+        )?;
     }
     stxn.execute("DROP TABLE bw_changed").map_err(src_err)
 }
@@ -1581,8 +1591,8 @@ struct Run<'a> {
     scratch: &'a Path,
     /// By table (`node:Label`, `edge:TYPE`).
     plans: &'a BTreeMap<String, Plan>,
-    /// Rows that take a new id go to the store first, in key order: every run but a first load
-    /// (see `changed_rows`).
+    /// Rows that take a new id go to the store first, in key order: every run that does not
+    /// reconcile (see `changed_rows`).
     ordered: bool,
     /// Labels that gained or lost keys in this run.
     moved: HashSet<String>,
@@ -2930,6 +2940,32 @@ mod tests {
                 ("file_fingerprint", Some("file unchanged"))
             );
         }
+    }
+
+    #[test]
+    fn a_repeated_new_key_keeps_its_last_row_as_a_first_load_does() {
+        let fx = fixture();
+        let mut config = fx.config.clone();
+        config.server.virtual_duckdb_threads = 4;
+        let go = |target: &str| materialize(&config, "shop", target, &opts(false, 2000)).unwrap();
+        go("mat");
+        // Each new key in two rows, `early` then `late` in source order.
+        exec(
+            &fx.source,
+            "INSERT INTO customers SELECT 'k' || (i % 60000), CASE WHEN i < 60000 THEN 'early'
+             ELSE 'late' END, NULL, NULL FROM range(120000) AS r(i) ORDER BY i",
+        );
+        go("mat");
+        go("ref");
+        let late = |target: &str| {
+            graph(&fx, target)
+                .nodes
+                .values()
+                .filter(|(p, _)| p.get("name") == Some(&s("late")))
+                .count()
+        };
+        assert_eq!(late("ref"), 60_000, "a first load keeps the last row");
+        assert_eq!(late("mat"), 60_000, "so does a later run");
     }
 
     #[test]

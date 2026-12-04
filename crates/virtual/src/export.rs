@@ -287,17 +287,18 @@ pub fn full_rows<E: From<VirtualError>>(
     only: Option<&str>,
     f: &mut dyn FnMut(FullRow) -> Result<(), E>,
 ) -> Result<(), E> {
-    full_rows_from(txn, table, None, only, false, f)
+    full_rows_from(txn, table, None, only, None, f)
 }
 
-/// `full_rows` read from `relation` (a temporary table with the table's columns) when given,
-/// in key order when `ordered`, so two runs that write the same rows write them alike.
+/// `full_rows` read from `relation` (a temporary table with the table's columns) when given.
+/// `order`: `(column, by_key)` sorts by that column of the relation (a source position), after
+/// the key when `by_key`, so two runs that write the same rows write them alike.
 pub fn full_rows_from<E: From<VirtualError>>(
     txn: &mut SourceTxn,
     table: Table<'_>,
     relation: Option<&str>,
     only: Option<&str>,
-    ordered: bool,
+    order: Option<(&str, bool)>,
     f: &mut dyn FnMut(FullRow) -> Result<(), E>,
 ) -> Result<(), E> {
     let r = Reader::of(txn, table.name())?;
@@ -314,7 +315,7 @@ pub fn full_rows_from<E: From<VirtualError>>(
     }
     exprs.extend(endpoints(table, &r));
     // Named so the semi-join below can wrap the scan.
-    let items = exprs
+    let mut items: Vec<SelectItem> = exprs
         .into_iter()
         .enumerate()
         .map(|(i, e)| {
@@ -328,12 +329,16 @@ pub fn full_rows_from<E: From<VirtualError>>(
             )
         })
         .collect();
+    if let Some((column, _)) = order {
+        items.push(named(col("t", column), "bw_ord"));
+    }
     let mut sql = sql_of(keyed_select(txn, table, relation, &r, items));
     if let Some(only) = only {
         sql = format!("SELECT s.* FROM ({sql}) AS s WHERE s.key IN (SELECT key FROM {only})");
     }
-    if ordered {
-        sql = format!("SELECT * FROM ({sql}) ORDER BY key");
+    if let Some((_, by_key)) = order {
+        let key = if by_key { "key, " } else { "" };
+        sql = format!("SELECT * EXCLUDE (bw_ord) FROM ({sql}) ORDER BY {key}bw_ord");
     }
     let acl_at = 1 + props.len();
     let end_at = acl_at + if acl.is_some() { 5 } else { 0 };
