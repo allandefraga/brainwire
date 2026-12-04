@@ -18,7 +18,6 @@ use brainwire_core::value::Value;
 use brainwire_cypher::{execute, Out, QueryAccess, QueryTransaction};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use brainwire_store::fulltext::{audit, recount};
-use brainwire_store::replicated_apply::{apply, ApplyLimits, Batch};
 use brainwire_store::txn::Cf;
 use proptest::prelude::*;
 
@@ -317,33 +316,10 @@ fn readers() -> Vec<Option<ReadVisibility>> {
 
 // ------------------------------------------------------------------ writing
 
-/// Where statements go: straight to one store, or prepared on a leader and
-/// applied to leader and follower as replicated batches.
-enum Env<'a> {
-    Direct(&'a Database),
-    Replicated(&'a Database, &'a Database),
-}
-
-impl Env<'_> {
-    fn run(&self, q: &str, params: &BTreeMap<String, Value>) {
-        match self {
-            Env::Direct(db) => {
-                execute(db, q, params).unwrap_or_else(|e| panic!("{q}: {e}"));
-            }
-            Env::Replicated(leader, follower) => {
-                let limits = ApplyLimits::default();
-                let mut tx = QueryTransaction::begin(leader)
-                    .unwrap()
-                    .with_replicated_ids();
-                tx.run(q, params).unwrap_or_else(|e| panic!("{q}: {e}"));
-                if let Some(p) = tx.prepare_replication().unwrap() {
-                    let batch = Batch::from_canonical_bytes(&p.batch, limits).unwrap();
-                    apply(follower, &batch, limits).unwrap();
-                    apply(leader, &batch, limits).unwrap();
-                }
-            }
-        }
-    }
+/// Runs one statement on `db`. Replication refuses full-text (cluster graphs
+/// do), so there is no replicated leg.
+fn run(db: &Database, q: &str, params: &BTreeMap<String, Value>) {
+    execute(db, q, params).unwrap_or_else(|e| panic!("{q}: {e}"));
 }
 
 fn value(v: &Pv) -> Option<Value> {
@@ -384,7 +360,7 @@ fn create_index(db: &Database, analyzer: Analyzer, build_now: bool) {
 
 /// Plays a write sequence. `ddl` is the database that owns the index DDL ops
 /// (`None` ignores them).
-fn play(env: &Env, ddl: Option<(&Database, Analyzer)>, ops: &[Op]) {
+fn play(db: &Database, ddl: Option<(&Database, Analyzer)>, ops: &[Op]) {
     let mut live: Vec<String> = Vec::new();
     let mut next = 0u32;
     let mut index_declared = false;
@@ -401,12 +377,13 @@ fn play(env: &Env, ddl: Option<(&Database, Analyzer)>, ops: &[Op]) {
                         props.push(format!("{}: $p{i}", FIELDS[i]));
                     }
                 }
-                env.run(
+                run(
+                    db,
                     &format!("CREATE (:Ticket {{{}}})", props.join(", ")),
                     &params,
                 );
                 if let Some(acl) = acl {
-                    env.run(SET_ACL, &acl_params(&eid, acl));
+                    run(db, SET_ACL, &acl_params(&eid, acl));
                 }
                 live.push(eid);
             }
@@ -417,12 +394,14 @@ fn play(env: &Env, ddl: Option<(&Database, Analyzer)>, ops: &[Op]) {
                 match value(v) {
                     Some(v) => {
                         params.insert("v".into(), v);
-                        env.run(
+                        run(
+                            db,
                             &format!("MATCH (t:Ticket {{entity_id: $e}}) SET t.{f} = $v"),
                             &params,
                         );
                     }
-                    None => env.run(
+                    None => run(
+                        db,
                         &format!("MATCH (t:Ticket {{entity_id: $e}}) REMOVE t.{f}"),
                         &params,
                     ),
@@ -430,14 +409,15 @@ fn play(env: &Env, ddl: Option<(&Database, Analyzer)>, ops: &[Op]) {
             }
             Op::Delete { pick } if !live.is_empty() => {
                 let eid = live.remove(pick % live.len());
-                env.run(
+                run(
+                    db,
                     "MATCH (t:Ticket {entity_id: $e}) DETACH DELETE t",
                     &BTreeMap::from([("e".into(), Value::Str(eid))]),
                 );
             }
             Op::Acl { pick, acl } if !live.is_empty() => {
                 let eid = live[pick % live.len()].clone();
-                env.run(SET_ACL, &acl_params(&eid, acl));
+                run(db, SET_ACL, &acl_params(&eid, acl));
             }
             Op::Index { build_now } => {
                 if let Some((db, analyzer)) = ddl {
@@ -807,7 +787,7 @@ proptest! {
         ops in ops(), qs in queries(), analyzer in analyzer(),
     ) {
         let (dir, res, db) = fresh(None);
-        play(&Env::Direct(&db), Some((&db, analyzer)), &ops);
+        play(&db, Some((&db, analyzer)), &ops);
         check("after writes", &db, analyzer, &qs);
         drop(db);
         let db = open_at(dir.path(), &res);
@@ -815,32 +795,26 @@ proptest! {
     }
 
     #[test]
-    fn the_oracle_holds_after_reopen_checkpoint_and_replicated_apply(
+    fn the_oracle_holds_after_reopen_and_checkpoint(
         ops in ops(), qs in queries(), analyzer in analyzer(),
     ) {
         // Folding goes through the ontology declaration, no-stop-words
-        // through DDL applied to both stores before the replicated writes.
-        let (ldir, lres, leader) = fresh((analyzer == Analyzer::StandardFolding).then_some(ONTOLOGY));
-        let (fdir, fres, follower) = fresh((analyzer == Analyzer::StandardFolding).then_some(ONTOLOGY));
+        // through DDL.
+        let (dir, res, db) = fresh((analyzer == Analyzer::StandardFolding).then_some(ONTOLOGY));
         if analyzer != Analyzer::StandardFolding {
-            create_index(&leader, analyzer, true);
-            create_index(&follower, analyzer, true);
+            create_index(&db, analyzer, true);
         }
-        play(&Env::Replicated(&leader, &follower), None, &ops);
-        check("leader", &leader, analyzer, &qs);
-        check("replicated follower", &follower, analyzer, &qs);
-        // A checkpoint of the leader, opened as its own store.
-        let cp = ldir.path().with_extension("checkpoint");
-        leader.checkpoint_with_sequence(&cp).unwrap();
-        let copy = open_at(&cp, &lres);
+        play(&db, None, &ops);
+        check("written", &db, analyzer, &qs);
+        // A checkpoint, opened as its own store.
+        let cp = dir.path().with_extension("checkpoint");
+        db.checkpoint_with_sequence(&cp).unwrap();
+        let copy = open_at(&cp, &res);
         check("checkpoint", &copy, analyzer, &qs);
         drop(copy);
         std::fs::remove_dir_all(&cp).unwrap();
-        // Both reopened.
-        drop(leader);
-        drop(follower);
-        check("leader reopened", &open_at(ldir.path(), &lres), analyzer, &qs);
-        check("follower reopened", &open_at(fdir.path(), &fres), analyzer, &qs);
+        drop(db);
+        check("reopened", &open_at(dir.path(), &res), analyzer, &qs);
     }
 
     #[test]
@@ -851,8 +825,8 @@ proptest! {
         let (_da, _ra, a) = fresh(None);
         let (_db, _rb, b) = fresh(None);
         create_index(&a, analyzer, true);
-        play(&Env::Direct(&a), None, &ops);
-        play(&Env::Direct(&b), None, &ops);
+        play(&a, None, &ops);
+        play(&b, None, &ops);
         create_index(&b, analyzer, true);
         let keys = |db: &Database| db.begin().scan_prefix(Cf::Idx, &[0xFF, b'f']).unwrap();
         prop_assert_eq!(keys(&a), keys(&b));

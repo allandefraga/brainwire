@@ -63,7 +63,6 @@ flowchart LR
   P --> C[commit: one RocksDB batch + WAL]
   D --> C
   C --> M[in-memory stats<br/>updated under committer lock]
-  R[replicated apply] --> M
   C --> K[fulltext-stats keys<br/>same batch, no conflict]
   O[open / recovery] -->|one key per index| M
 ```
@@ -151,9 +150,8 @@ the total length (for avgdl), plus df per term.
   and its write-write check guarantees the old value is the committed one. The
   committer adds the delta after a successful write while it holds its lock. A
   conflict or rollback discards the delta.
-- **Replicated apply** computes the same delta by point-reading the document
-  keys a batch touches before it applies them. Apply is serialized, and reads
-  are bounded by batch entries.
+- **Replicated apply** refuses full-text keys, as cluster graphs refuse
+  full-text, so it stages no delta.
 - **Persisted by the committer.** In the same RocksDB batch as each commit
   that changes them, the committer writes the new totals of each touched index
   to `fulltext-stats/<id>` in `meta`, while it holds its lock. These keys are
@@ -161,7 +159,7 @@ the total length (for avgdl), plus df per term.
   writers of different nodes never conflict on them; a user transaction cannot
   write them, and a replicated batch that carries one is refused. Since they
   land atomically with the keys they count, they are current after a crash, an
-  ambiguous write (`unknown_write`), a checkpoint or a replicated apply.
+  ambiguous write (`unknown_write`) or a checkpoint.
   Rejected: a RocksDB merge operator (a custom operator, and still a recount
   to validate it) and a periodic snapshot tagged with its sequence (a replay
   log on mismatch).
@@ -399,9 +397,8 @@ compares.
 | Query text / distinct query terms | 4 KiB / 32 | Query refused |
 | `skip + limit` | 10,000 | Query refused |
 
-Quorum: a replicated batch is capped at 100,000 entries (`ApplyLimits`).
-Full-text writes multiply entries per document, so the guide tells cluster
-writers to use smaller batches, and an over-limit batch is refused as today.
+Quorum: cluster graphs refuse full-text, and replicated apply refuses
+full-text keys, so `ApplyLimits` never meets a posting.
 
 ### 10. Virtual graphs, replication, checkpoints
 
@@ -476,8 +473,8 @@ exactly in `crates/core/Cargo.toml` and a bump needs a manual rebuild.
   limit. Proptest generates graphs, ACLs (allow, deny, connectors, knowledge
   grants) and interleaved create, update, delete, ACL and drop or recreate
   operations, then queries. Node ids must match exactly and scores within 1e-9
-  relative. The comparison also runs after reopen, after opening a checkpoint
-  and after a replicated apply.
+  relative. The comparison also runs after reopen and after opening a
+  checkpoint.
 - **Build equals incremental:** the key set after an online build matches the
   key set kept current by writes over the same history, byte for byte.
 - **Concurrency:** N threads write disjoint nodes with no full-text conflicts,
