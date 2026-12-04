@@ -47,6 +47,7 @@ fn decl_value(indexes: &[FulltextIndex]) -> Vec<u8> {
 }
 
 fn store_decl(txn: &mut Txn, ty: &NodeType) {
+    txn.fulltext.checked.remove(&ty.id);
     match decl_value(&ty.fulltext) {
         value if value.is_empty() => txn.delete(Cf::Meta, decl_key(ty.id)),
         value => txn.put(Cf::Meta, decl_key(ty.id), value),
@@ -529,16 +530,24 @@ pub(crate) fn maintain(
 /// know. Reading the label's declaration key for update also makes a change
 /// to them that commits after this transaction began conflict at commit.
 /// State is not encoded: populating and ready indexes are maintained alike.
+///
+/// The first check of a label reads the key (and records the dependency);
+/// later ones compare against the value memoized in the transaction, which
+/// `store_decl` invalidates, so a plain bulk load pays one read per label.
 fn check_declarations(txn: &mut Txn, ty: &NodeType) -> Result<(), GraphError> {
+    let expected = decl_value(&ty.fulltext);
+    let stale = || GraphError::Catalog("catalog changed; reload catalog".into());
+    if let Some(current) = txn.fulltext.checked.get(&ty.id) {
+        return (*current == expected).then_some(()).ok_or_else(stale);
+    }
     let current = txn
         .get_for_update(Cf::Meta, &decl_key(ty.id))?
         .unwrap_or_default();
-    match current == decl_value(&ty.fulltext) {
-        true => Ok(()),
-        false => Err(GraphError::Catalog(
-            "catalog changed; reload catalog".into(),
-        )),
+    if current != expected {
+        return Err(stale());
     }
+    txn.fulltext.checked.insert(ty.id, current);
+    Ok(())
 }
 
 /// Nodes one build batch reads at most, and the posting keys after which
@@ -1033,6 +1042,9 @@ pub(crate) struct Delta {
     created: BTreeMap<u32, usize>,
     changes: BTreeMap<u32, Change>,
     dropped: BTreeSet<u32>,
+    /// Labels whose declaration key this transaction already read, with the
+    /// value read (see `check_declarations`). Not statistics: never applied.
+    checked: BTreeMap<TypeId, Vec<u8>>,
 }
 
 /// Committed statistics of every declared index. Written only under the

@@ -12,8 +12,15 @@
   20,000), and meets the disk, query, restricted-reader and open-time targets.
   `server.fulltext_build_threads` sets the build's analysis threads; the
   default is half the cores, at most 4.
+- A node write reads its label's full-text declarations once per transaction,
+  not once per write. A 500,000-node load without full-text indexes runs at
+  main's speed (about 398,000 nodes/s against 395,000; without the memo it
+  was 16% slower).
 - The total write-ahead log is capped at twice the memtable budget. Before, a
   store kept every log file until the rarely flushed `meta` family flushed.
+  The cap costs no load speed: 15M nodes without full-text load at 337,000
+  nodes/s with it and 331,000 without, and the store is 539 MB instead of
+  2.7 GB.
 - `SHOW INDEXES YIELD` and `db.showIndexes` list full-text indexes and gain
   the columns `type`, `populationPercent`, `options`, `documents` and
   `truncatedDocuments`. `db.indexes` and a bare `SHOW INDEXES` keep their

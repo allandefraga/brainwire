@@ -380,3 +380,30 @@ fn tickets_from(db: &Database, from: usize, to: usize) {
     }
     txn.commit().unwrap();
 }
+
+#[test]
+fn a_declaration_change_in_the_same_transaction_invalidates_the_checked_label() {
+    let (_dir, _res, db) = setup();
+    let stale = catalog(&db);
+    let mut txn = db.begin();
+    // Checks and memoizes Ticket's (absent) declarations.
+    graph::merge_node(&mut txn, &stale, "Ticket", "t1", &props("one")).unwrap();
+    graph::merge_node(&mut txn, &stale, "Ticket", "t2", &props("two")).unwrap();
+    let fields = vec!["title".to_string()];
+    create_fulltext_index(
+        &mut txn,
+        "Ticket",
+        "tickets",
+        &fields,
+        Analyzer::StandardFolding,
+        false,
+    )
+    .unwrap();
+    // The memo is gone: the old catalog no longer matches the key.
+    let error = graph::merge_node(&mut txn, &stale, "Ticket", "t3", &props("x")).unwrap_err();
+    assert!(matches!(error, GraphError::Catalog(_)), "{error}");
+    // A failed write leaves the transaction to be dropped.
+    drop(txn);
+    assert!(catalog(&db).node_type("Ticket").unwrap().fulltext.is_empty());
+    audit(&db).unwrap();
+}
