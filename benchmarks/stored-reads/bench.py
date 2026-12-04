@@ -48,6 +48,8 @@ def parse():
     p.add_argument("--num-prop", required=True, help="numeric property of label B")
     p.add_argument("--rank-prop", required=True, help="numeric property of label A")
     p.add_argument("--rank-cut", type=int, default=100000)
+    p.add_argument("--row-props", help="comma-separated properties of label A for the "
+                   "1,000-id many-column read (absent names are fine: they read as null)")
     p.add_argument("--reps", type=int, default=5)
     p.add_argument("--only", help="comma-separated query names")
     return p.parse_args()
@@ -72,7 +74,11 @@ def queries(a):
         ("avg/min/max", f"MATCH (n:{B}) RETURN avg(n.{N}), min(n.{N}), max(n.{N})", None, 2),
         ("ORDER BY DESC LIMIT 20", f"MATCH (n:{B}) RETURN n.entity_id, n.{N} ORDER BY n.{N} DESC, n.entity_id LIMIT 20", None, 2),
         ("keyset page 500", f"MATCH (n:{A}) WHERE n.entity_id > $id RETURN n.entity_id, n.{R} ORDER BY n.entity_id LIMIT 500", "seed", 10),
-    ]
+    ] + ([
+        # An ingestion client's read-before-upsert: 1,000 ids, many columns each.
+        ("1000 ids many columns", f"UNWIND $ids AS id MATCH (n:{A} {{entity_id: id}}) RETURN n.entity_id, "
+         + ", ".join(f"n.{p}" for p in a.row_props.split(",")), "seeds", 10),
+    ] if a.row_props else [])
 
 
 def main():

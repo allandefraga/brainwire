@@ -131,3 +131,66 @@ fn scanned_values_answer_like_point_reads() {
         assert!(by_scan[0].len() >= (NODES / 4) as usize, "{visibility:?}");
     }
 }
+
+/// Nodes bound by an entity-id lookup or an expansion read their row once per
+/// binding after the first bindings show repeated reads. Each query here is
+/// answered by the streaming pipeline (the binding path) and by the same
+/// match whose properties are read after an `ORDER BY` barrier, where no
+/// binding is current (the per-property point reads of before).
+#[test]
+fn bound_node_reads_answer_like_point_reads() {
+    let (_dir, db) = setup();
+    let alice = ReadVisibility {
+        principals: vec!["alice".into()],
+        ..Default::default()
+    };
+    let ids = "UNWIND [i IN range(0, 3000) | 'item' + toString(i % 2900)] + ['missing'] AS id \
+               MATCH (n:Item {entity_id: id})";
+    let hop = "MATCH (b:Bin {entity_id: 'bin3'})<-[:IN]-(n)";
+    let projection = "n.entity_id, n.n, n.tag, n.w, n.acl_allow, n";
+    let mut queries = vec![];
+    for anchor in [ids, hop] {
+        queries.push(format!("{anchor} RETURN {projection}"));
+        queries.push(format!(
+            "{anchor} WITH n ORDER BY id(n) RETURN {projection}"
+        ));
+        queries.push(format!("{anchor} WHERE n.tag = 't3' RETURN n.n, n.w"));
+        queries.push(format!(
+            "{anchor} WITH n ORDER BY id(n) WITH n WHERE n.tag = 't3' RETURN n.n, n.w"
+        ));
+    }
+    let staged = "MATCH (n:Item) WHERE n.n < 2000 AND n.n % 7 = 0 SET n.tag = 't3', n.w = null";
+    for (visibility, write) in [(None, None), (None, Some(staged)), (Some(alice), None)] {
+        let answers = answers(&db, visibility.clone(), write, &queries);
+        for pair in answers.chunks(2).zip(queries.chunks(2)) {
+            let (answer, query) = pair;
+            assert_eq!(answer[0], answer[1], "{query:?} {visibility:?} {write:?}");
+            // Bins carry no ACL, so a restricted reader cannot anchor on one.
+            let hidden_anchor = visibility.is_some() && query[0].starts_with("MATCH (b:Bin");
+            assert_eq!(
+                answer[0].is_empty(),
+                hidden_anchor,
+                "{query:?} {visibility:?}"
+            );
+        }
+    }
+    // A SET in the same statement is read back after it.
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    let access = QueryAccess {
+        write: true,
+        instance_admin: false,
+    };
+    let rows = tx
+        .run_with_access(
+            &format!("{ids} SET n.w = 7.5 RETURN n.entity_id, n.w, n.n"),
+            &BTreeMap::new(),
+            access,
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 3001);
+    assert!(rows
+        .iter()
+        .all(|row| row[1] == Out::Value(Value::Float(7.5))));
+    tx.rollback();
+}

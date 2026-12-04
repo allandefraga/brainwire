@@ -810,6 +810,19 @@ pub fn get_node_with_control<E: From<GraphError> + From<StoreError>>(
     })
 }
 
+/// [`get_node_with_control`] for a stored node value the caller already holds
+/// from this transaction's view: same charges and decoding, no point read.
+pub fn node_from_bytes_with_control<E: From<GraphError> + From<StoreError>>(
+    id: NodeId,
+    bytes: &[u8],
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<NodeRecord, E> {
+    control(0)?;
+    control(estimate_node_allocation(bytes)?)?;
+    let (entity_id, row) = decode_node(bytes)?;
+    Ok(NodeRecord { id, entity_id, row })
+}
+
 fn get_node_and_acl_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     id: NodeId,
@@ -820,6 +833,18 @@ fn get_node_and_acl_with_control<E: From<GraphError> + From<StoreError>>(
         let Some(node_bytes) = node_bytes else {
             return Ok(None);
         };
+        node_and_acl_from_bytes(txn, id, node_bytes, control).map(Some)
+    })
+}
+
+fn node_and_acl_from_bytes<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    id: NodeId,
+    node_bytes: &[u8],
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(NodeRecord, Option<NodeAcl>, usize), E> {
+    let key = id.0.to_be_bytes();
+    {
         let node_charge = estimate_node_allocation(node_bytes)?;
         txn.with_get(Cf::Acl, &key, |acl_bytes| {
             let acl_charge = acl_bytes
@@ -835,9 +860,9 @@ fn get_node_and_acl_with_control<E: From<GraphError> + From<StoreError>>(
             }
             let (entity_id, row) = decode_node(node_bytes)?;
             let acl = acl_bytes.map(decode_node_acl).transpose()?;
-            Ok(Some((NodeRecord { id, entity_id, row }, acl, node_charge)))
+            Ok((NodeRecord { id, entity_id, row }, acl, node_charge))
         })
-    })
+    }
 }
 
 /// Fetch a node and its private ACL through point reads, decode the row once,
@@ -863,6 +888,26 @@ pub fn get_node_with_visibility_and_control<E: From<GraphError> + From<StoreErro
             (record, visible, node_charge)
         }),
     )
+}
+
+/// [`get_node_with_visibility_and_control`] for a stored node value the
+/// caller already holds from this transaction's view: the ACL is still read.
+pub fn node_with_visibility_from_bytes_and_control<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    catalog: &Catalog,
+    id: NodeId,
+    node_bytes: &[u8],
+    policy: &ReadVisibility,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(NodeRecord, bool, usize), E> {
+    policy.validate().map_err(GraphError::from)?;
+    control(0)?;
+    let (record, acl, node_charge) = node_and_acl_from_bytes(txn, id, node_bytes, &mut control)?;
+    let visible = policy.is_visible(
+        acl.as_ref(),
+        has_document_id(Some(catalog), id, &record.row),
+    );
+    Ok((record, visible, node_charge))
 }
 
 fn estimate_acl_allocation(bytes: &[u8]) -> Result<usize, StoreError> {

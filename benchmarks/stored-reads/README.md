@@ -49,6 +49,23 @@ entry-strict policy.
 | 1-hop from 1,000 seeds / restricted | 145 | 141 | 33 | 41 |
 | keyset page of 500 / restricted | 19 | 21 | 12 | 12 |
 
+Read-before-upsert shape (`--row-props`): `UNWIND $ids AS id MATCH (n:A
+{entity_id: id}) RETURN n.entity_id` plus 21 properties (9 present, 12 absent),
+1,000 ids per statement, 20 executions per round, three interleaved rounds,
+median ms per statement:
+
+| Cache / reader | old | new |
+| --- | ---: | ---: |
+| 1 GiB / all | 26.6 | 14.7 |
+| 1 GiB / restricted | 61.5 | 17.1 |
+| 64 MiB / all | 27.8 | 16.9 |
+| 64 MiB / restricted | 62.4 | 17.7 |
+
+`RETURN n` for the same 1,000 ids did not change (12.6 → 13.5 ms and
+15.7 → 16.3 ms at 1 GiB, within the spread). Expansion-heavy queries (1- to
+3-hop, the join count) measured the same before and after this read-once
+binding, within the spread.
+
 The same new binary on a store whose files were rewritten with the new table
 options measured within the round spread of these numbers: the table options
 bound memory, they did not change latency here.

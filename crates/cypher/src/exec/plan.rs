@@ -137,6 +137,22 @@ pub(super) struct NodeStep {
     pub labels: Vec<String>,
     pub props: Vec<(String, Expr)>,
     pub access: Access,
+    /// Set while this step's recent bindings read their node's row more than
+    /// once: a binding then reads the row once up front and decodes from it.
+    pub prefetch: RowHint,
+}
+
+/// A per-step hint shared by parallel workers; it only changes speed.
+#[derive(Default)]
+pub(super) struct RowHint(std::sync::atomic::AtomicBool);
+
+impl RowHint {
+    pub fn get(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set(&self, value: bool) {
+        self.0.store(value, std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1341,6 +1357,7 @@ impl Planner<'_, '_, '_> {
                 labels: chain[anchor].labels.clone(),
                 props: chain[anchor].props.clone(),
                 access,
+                prefetch: RowHint::default(),
             }),
             filters: vec![],
         });
@@ -1387,6 +1404,7 @@ impl Planner<'_, '_, '_> {
                         labels: node.labels.clone(),
                         props: node.props.clone(),
                         access: Access::Bound,
+                        prefetch: RowHint::default(),
                     },
                     rel_props: rel.props.clone(),
                     length: rel.length,

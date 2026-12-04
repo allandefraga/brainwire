@@ -41,6 +41,14 @@ memory budget in front, the rest of the graph on disk.
   reader's visibility is decided once per scanned node. Nothing is copied or
   retained, so the query budget is unchanged. This is where the measured gain
   comes from.
+- **A node bound by a lookup or an expansion reads its row once.** For a node
+  found by entity id, an index or an expansion, a binding that reads the row
+  more than once (`UNWIND $ids AS id MATCH (n:L {entity_id: id}) RETURN n.a,
+  n.b, …`, a restricted reader's ACL check plus properties) makes the step
+  read the row once per binding from then on, pinned, and decode every read
+  from it; a step whose bindings stop reading the row stops. Reads after a
+  `SET`, `ORDER BY` or aggregation in the same statement run after the
+  binding and read the row again, so they see the statement's writes.
 
 These table options apply to SST files RocksDB writes from now on, as it
 flushes and compacts; there is no separate rewrite step. A store written by an
@@ -91,7 +99,9 @@ from the formats, not from a run at that scale.
 
 Label scans that read properties got 2.3–5 times faster for unrestricted and
 ACL-restricted readers, at 64 MiB and at 1 GiB of cache; the gain comes from
-the scan-bytes change, not from the table options. Label counts, batched
+the scan-bytes change, not from the table options. A 1,000-id read of 22
+columns by entity id got 1.6–1.8 times faster unrestricted and 3.5 times
+faster for a restricted reader. Label counts, batched
 1-hop lookups and keyset pages did not change measurably. Every query returned
 identical rows. Table and script: [stored-read benchmark](../benchmarks/stored-reads/README.md).
 
