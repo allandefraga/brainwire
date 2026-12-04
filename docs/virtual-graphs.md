@@ -640,7 +640,8 @@ sequenceDiagram
 When the key differs, or no cache is ready, the transaction reads the source as
 before and a rebuild for its key starts in the background. One build runs per
 graph at a time; a request during a build is remembered (the latest key only)
-and runs after it. A failed build (an error or a panic) is logged with the graph
+and runs after it. Across graphs, builds take turns: one runs at a time in the
+whole server. A failed build (an error or a panic) is logged with the graph
 name and reads stay on the source; the same key is built again only 30 seconds
 later, on a new request, while a different key builds at once. A build runs in its own in-memory
 DuckDB with the source's memory, thread, spill and extension settings, reads the
@@ -658,8 +659,12 @@ every cache file and builds again: the cache is derived data.
   source. A source that changes often (a DuckLake catalog written every few
   seconds, a Parquet directory with steady appends) rebuilds as often and may
   rarely be served from the cache.
-- The build runs beside the serving queries with the same memory limit, so the
-  source's DuckDB memory can be used twice while it runs.
+- Cache builds run one at a time across the server: graphs that need a build
+  at once (every cached graph at start) wait their turn, and each reads the
+  source until its own build is done.
+- A running build uses its own DuckDB with the graph's memory and spill caps,
+  beside the serving instance, so while it runs that graph can use twice
+  `virtual_duckdb_memory_mib` and twice `virtual_duckdb_spill_mib`.
 - `vgraph materialize` and `vgraph create` read the source; only the serving
   process builds and reads the cache.
 - A graph whose `files` tables include an `https://` path cannot set

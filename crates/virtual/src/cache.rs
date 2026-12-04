@@ -5,7 +5,7 @@
 //! A transaction reads a generation only when it was built from exactly the snapshot the
 //! transaction reads (its `cache_token`); otherwise it reads the source and a rebuild for its
 //! token is requested. One build runs per graph at a time; a request during a build is kept
-//! (the latest only) and runs after it.
+//! (the latest only) and runs after it. Across graphs, builds take turns through one gate.
 use crate::duck::{open_build, quote, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::VirtualMapping;
@@ -21,6 +21,11 @@ use std::time::{Duration, Instant};
 
 /// After a failed build, how long the same token waits before it is built again.
 const BACKOFF: Duration = Duration::from_secs(30);
+
+/// One cache build at a time across the process: a build opens its own DuckDB with the graph's
+/// memory, threads and spill, so concurrent builds of many graphs would multiply that.
+// ponytail: one global gate; a semaphore of N if builds queue for too long.
+static BUILD_GATE: Mutex<()> = Mutex::new(());
 
 /// The serving instance's side of the cache: the connection that attaches and detaches
 /// generations, and the generations whose `DETACH` failed (retried on each swap and when the
@@ -140,6 +145,11 @@ struct Shared {
     /// A test holds it to keep a build from starting.
     #[cfg(test)]
     hold: Mutex<()>,
+    /// Each build's start and end, taken inside the gate.
+    #[cfg(test)]
+    spans: Mutex<Vec<(Instant, Instant)>>,
+    #[cfg(test)]
+    slow_build: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) struct Cache(Arc<Shared>);
@@ -188,6 +198,10 @@ impl Cache {
             builds: Default::default(),
             #[cfg(test)]
             hold: Mutex::default(),
+            #[cfg(test)]
+            spans: Mutex::default(),
+            #[cfg(test)]
+            slow_build: Default::default(),
         })))
     }
 
@@ -232,8 +246,17 @@ fn run(shared: &Shared, mut request: Request) {
             }
             Err(_) => return,
         };
-        let built = std::panic::catch_unwind(AssertUnwindSafe(|| build(shared, &request, id)))
-            .unwrap_or_else(|_| Err(VirtualError::Source("the build panicked".into())));
+        let built = {
+            // Taken outside `catch_unwind`, so a panicking build never poisons it.
+            let _gate = BUILD_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            let start = Instant::now();
+            let built = std::panic::catch_unwind(AssertUnwindSafe(|| build(shared, &request, id)))
+                .unwrap_or_else(|_| Err(VirtualError::Source("the build panicked".into())));
+            #[cfg(test)]
+            shared.spans.lock().unwrap().push((start, Instant::now()));
+            built
+        };
         // A poisoned lock still holds consistent state: every update under it is one assignment.
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = match built {
@@ -342,6 +365,9 @@ fn build(shared: &Shared, request: &Request, id: u64) -> Result<Generation, Virt
     {
         drop(shared.hold.lock());
         shared.builds.fetch_add(1, Ordering::SeqCst);
+        if shared.slow_build.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         if shared.panic_build.swap(false, Ordering::SeqCst) {
             panic!("test: build panics");
         }
@@ -568,6 +594,24 @@ mod tests {
         drop(hold);
         f.idle();
         assert!(f.cache.lookup(&b).is_some());
+    }
+
+    /// Two cached graphs asking at once: their builds take turns through the gate.
+    #[test]
+    fn builds_of_two_graphs_never_overlap() {
+        let (a, b) = (Fixture::new(Duration::ZERO), Fixture::new(Duration::ZERO));
+        for f in [&a, &b] {
+            f.shared().slow_build.store(true, Ordering::SeqCst);
+        }
+        let (ta, tb) = (a.txn(), b.txn());
+        assert!(a.cache.lookup(&ta).is_none());
+        assert!(b.cache.lookup(&tb).is_none());
+        a.idle();
+        b.idle();
+        let span = |f: &Fixture| f.shared().spans.lock().unwrap()[0];
+        let (sa, sb) = (span(&a), span(&b));
+        assert!(sa.1 <= sb.0 || sb.1 <= sa.0, "{sa:?} overlaps {sb:?}");
+        assert!(a.cache.lookup(&ta).is_some() && b.cache.lookup(&tb).is_some());
     }
 
     #[test]
