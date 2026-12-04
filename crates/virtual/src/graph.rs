@@ -161,6 +161,12 @@ fn is_write(c: &Clause) -> bool {
     )
 }
 
+/// Full-text indexes exist only on stored graphs (design §10).
+fn is_fulltext(c: &Clause) -> bool {
+    matches!(c, Clause::Call { name, .. }
+        if name == "db.createFulltextIndex" || name.starts_with("db.index.fulltext."))
+}
+
 /// `EXPLAIN` (any case) and the rest of the statement.
 fn explain_prefix(q: &str) -> Option<&str> {
     let q = q.trim_start();
@@ -439,11 +445,16 @@ impl VirtualTxn {
         };
         let parsed =
             brainwire_cypher::parse(text).map_err(|e| VirtualError::Syntax(e.to_string()))?;
-        let writes = parsed
-            .clauses
-            .iter()
-            .chain(parsed.unions.iter().flat_map(|(_, c)| c))
-            .any(is_write);
+        let clauses = || {
+            parsed
+                .clauses
+                .iter()
+                .chain(parsed.unions.iter().flat_map(|(_, c)| c))
+        };
+        if clauses().any(is_fulltext) {
+            return Err(VirtualError::FulltextUnavailable);
+        }
+        let writes = clauses().any(is_write);
         if writes {
             return Err(VirtualError::ReadOnly);
         }

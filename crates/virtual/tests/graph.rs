@@ -1936,3 +1936,22 @@ fn an_interrupt_from_outside_leaves_the_transaction_usable() {
         [[int(4000)]]
     );
 }
+
+#[test]
+fn fulltext_is_refused_on_virtual_graphs() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    for q in [
+        "CALL db.index.fulltext.queryNodes('x','a') YIELD node RETURN node",
+        "CREATE FULLTEXT INDEX x FOR (n:L) ON EACH [n.p]",
+        "EXPLAIN CALL db.index.fulltext.queryNodes('x','a') YIELD node RETURN node",
+    ] {
+        let e = go(&mut g.begin(None).unwrap(), q, &[]).unwrap_err();
+        assert!(matches!(e, VirtualError::FulltextUnavailable), "{q}: {e:?}");
+        assert_eq!(e.code(), "Neo.ClientError.Statement.NotSupported");
+        assert_eq!(
+            e.to_string(),
+            "full-text indexes are not available on virtual graphs"
+        );
+    }
+}

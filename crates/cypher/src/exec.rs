@@ -339,6 +339,7 @@ impl QueryAccess {
                     | "graph.project" | "graph.degree" | "graph.reachable"
                     | "graph.shortestPath" | "graph.pagerank" | "graph.wcc" | "graph.scc"
                     | "knowledge.rank" => {}
+                    "db.index.fulltext.queryNodes" => {}
                     // Refused with a hint by `procedures::fields`.
                     "db.index.fulltext.createNodeIndex"
                     | "db.index.fulltext.createRelationshipIndex"

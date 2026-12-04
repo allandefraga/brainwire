@@ -4,6 +4,7 @@ use brainwire_core::fulltext::Analyzer;
 use brainwire_store::graph::{
     sparse_projection_with_visibility_and_control, ProjectionError, ProjectionOptions,
 };
+mod fulltext;
 mod knowledge;
 mod schema;
 
@@ -54,6 +55,7 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "graph.reachable" | "graph.shortestPath" => Ok(&["node", "depth"]),
         "graph.pagerank" => Ok(&["node", "score", "iterations", "converged", "residual"]),
         "knowledge.rank" => Ok(&["node", "score", "contributions"]),
+        fulltext::NAME => Ok(&["node", "score"]),
         "db.index.fulltext.createNodeIndex" => Err(ExecError::Unsupported(
             "db.index.fulltext.createNodeIndex is not supported; use CREATE FULLTEXT INDEX <name> FOR (n:Label) ON EACH [n.property]".into(),
         )),
@@ -286,6 +288,8 @@ pub(super) fn validate(
         }
     } else if name == "knowledge.rank" {
         knowledge::options(args, ctx)?;
+    } else if name == fulltext::NAME {
+        fulltext::prepare(args, ctx)?;
     } else {
         options(name, args, ctx)?;
     }
@@ -792,6 +796,9 @@ pub(super) fn run(
     }
     if name == "knowledge.rank" {
         return knowledge::run(args, ctx, bind);
+    }
+    if name == fulltext::NAME {
+        return fulltext::run(args, ctx, bind);
     }
     let opts = options(name, args, ctx)?;
     // Preserve the exact execution/pool error across the store callback boundary.

@@ -19,6 +19,8 @@ pub enum VirtualError {
     Mapping(String),
     #[error("virtual graphs are read-only")]
     ReadOnly,
+    #[error("full-text indexes are not available on virtual graphs")]
+    FulltextUnavailable,
     #[error("source error: {0}")]
     Source(String),
     #[error(transparent)]
@@ -50,7 +52,9 @@ impl From<VirtualError> for String {
 impl VirtualError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Unsupported { .. } | Self::ReadOnly => "Neo.ClientError.Statement.NotSupported",
+            Self::Unsupported { .. } | Self::ReadOnly | Self::FulltextUnavailable => {
+                "Neo.ClientError.Statement.NotSupported"
+            }
             Self::Syntax(_) => "Neo.ClientError.Statement.SyntaxError",
             Self::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
             Self::TypeMismatch(_) => "Neo.ClientError.Statement.TypeError",
