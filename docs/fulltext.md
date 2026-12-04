@@ -306,6 +306,7 @@ they were persisted is recounted once on open.
 | Score values | Lucene BM25 | BM25F with unit weights: rank is comparable, values are not |
 | `queryRelationships`, multiple labels | yes | refused |
 | Eventually consistent mode | optional | always consistent at commit |
+| Bare `SHOW INDEXES` | lists every index, full-text included | lists scalar and relationship indexes only (kept for older clients); use `SHOW INDEXES YIELD ...` or `db.showIndexes()` |
 
 ## Measured against the targets
 
