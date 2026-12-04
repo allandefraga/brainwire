@@ -31,6 +31,10 @@ changes require graph write and instance administrator access` otherwise. Drop i
 `DROP INDEX ticket_text`. Index names share one namespace with scalar and
 relationship indexes. A new index covers existing nodes through an online build
 that resumes after a restart; writers keep it current from the moment it exists.
+The build analyzes documents on `server.fulltext_build_threads` threads
+(`BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS`). The default, `0`, uses half the
+cores and at most 4, so a build leaves most of the host to queries; raise it to
+build faster on an otherwise idle host.
 
 ### From the ontology
 
@@ -281,27 +285,28 @@ The targets come from the design. The **measured** column comes from
 `scripts/bench_fulltext.py` at the commit named below, on a release build, as
 `BENCHMARKS.md` requires. A target that was missed stays visible.
 
-Run: 1,000,000 documents, seed 7, release build of the source at `7e6f482`.
-Machine: Apple M5, 10 cores, 32 GiB RAM, Darwin 27.2.0 arm64, on AC power with
-low power mode off, local SSD. The server ran with a 1 GiB block cache, 256 MiB
-memtables and a 512 MiB query pool; its sampled RSS peaked at about 0.77 GB. The
-host was not otherwise idle (a local VM used about one core; load average 4 to
-7 during the runs). Both size readings follow the same 60 s settle and a server
-stop. The table shows the first of two runs; the second one, in the same
-conditions, built at 17,921 docs/s and matched every other row within a few
-percent. The raw report of the first run is
+Run: 1,000,000 documents, seed 7, release build of the source at `ca9bf9f`,
+with the default `server.fulltext_build_threads` (4 on this host). Machine:
+Apple M5, 10 cores, 32 GiB RAM, Darwin 27.2.0 arm64, on AC power with low power
+mode off, local SSD. The server ran with a 1 GiB block cache, 256 MiB memtables
+and a 512 MiB query pool; its sampled RSS peaked at about 0.76 GB. The host was
+not otherwise idle (a local VM used about one core; load average 3 to 7 during
+the runs). Both size readings follow the same 60 s settle and a server stop.
+Two earlier runs at `7e6f482`, which analyzed on 8 threads, built at 18,246
+and 17,921 docs/s and matched every other row within a few percent. The raw
+report is
 [2026-12-04-fulltext-bm25-1m.json](benchmarks/2026-12-04-fulltext-bm25-1m.json).
 The corpus has 1,572,955,122 bytes of raw title and body text.
 
 | Measure | Target (not a measurement) | Measured | Result |
 | --- | --- | --- | --- |
-| Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 18,246 docs/s (54.8 s); second run 17,921 docs/s | **Missed** by 9%. The build analyzes on up to 8 threads; inserting about 150 posting keys per document into the memtable is single-threaded and is the largest remaining cost |
-| Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.54 ms with, 0.36 ms without: 1.51x (p50 0.43 vs 0.27 ms) | Met |
-| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 0.68x: the store grew from 0.89 GB to 1.96 GB (+1.07 GB) for 1.57 GB of text | Met. Read after the server stopped, without a forced compaction (no such command exists); a forced full compaction at 200,000 documents gave 0.64x |
-| Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.21 ms (p50 0.79 ms) | Met |
-| Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 87.6 ms (p50 74.8 ms); one common plus one rare term: 91.7 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
-| Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 1.43x (3.16 vs 2.21 ms); common 1.03x (90.7 vs 87.6 ms); common plus rare 1.00x | Met |
-| Statistics rebuild on open, 1M documents | <= 0.5 s | Opening took 0.53 s with the index and 0.23 s without: 0.30 s more | Met. An upper bound: the difference also includes opening the larger store. The statistics are persisted, so opening reads one key per index |
+| Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 15,340 docs/s (65.2 s) with the default 4 threads; about 18,000 docs/s with 8 | **Missed**, by 23% at the default and 9% with 8 threads. Inserting about 150 posting keys per document into the memtable is single-threaded and is the largest remaining cost |
+| Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.57 ms with, 0.34 ms without: 1.68x (p50 0.43 vs 0.26 ms) | Met |
+| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 0.71x: the store grew from 0.89 GB to 2.01 GB (+1.12 GB) for 1.57 GB of text | Met. Read after the server stopped, without a forced compaction (no such command exists); a forced full compaction at 200,000 documents gave 0.64x |
+| Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.37 ms (p50 0.79 ms) | Met |
+| Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 93.0 ms (p50 77.4 ms); one common plus one rare term: 95.3 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
+| Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 1.37x (3.26 vs 2.37 ms); common 0.97x (90.7 vs 93.0 ms); common plus rare 1.06x | Met |
+| Statistics rebuild on open, 1M documents | <= 0.5 s | Opening took 0.54 s with the index and 0.23 s without: 0.30 s more | Met. An upper bound: the difference also includes opening the larger store. The statistics are persisted, so opening reads one key per index |
 | Rank agreement with Neo4j on the fixtures | overlap@10 >= 0.9, reported, not a gate | Not run | No Neo4j instance was available without credentials |
 
 All latencies include the Bolt round trip on the loopback interface and are

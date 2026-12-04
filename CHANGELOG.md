@@ -8,8 +8,10 @@
   maintenance. V1 supports terms, `+term` and `-term`. Not available on cluster
   or virtual graphs, and a store with a full-text index must not be opened by an
   older binary. See the [guide](docs/fulltext.md). On 1M documents it builds
-  at about 18,000 docs/s (target 20,000) and meets the disk, query,
-  restricted-reader and open-time targets.
+  at about 15,000 docs/s with the default threads and 18,000 with 8 (target
+  20,000), and meets the disk, query, restricted-reader and open-time targets.
+  `server.fulltext_build_threads` sets the build's analysis threads; the
+  default is half the cores, at most 4.
 - The total write-ahead log is capped at twice the memtable budget. Before, a
   store kept every log file until the rarely flushed `meta` family flushed.
 - `SHOW INDEXES` and `db.indexes` list full-text indexes and gain a `type`

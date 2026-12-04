@@ -170,7 +170,10 @@ the total length (for avgdl), plus df per term.
   recounted from the document entries and persisted. A replicated batch that
   changes the catalog recounts every index, since declarations and drops are
   not staged by the batch. `db check` compares the in-memory and the persisted
-  stats with a recount.
+  stats with a recount, for populating indexes too. A store written by a
+  binary from before the stats were persisted, after a newer one has
+  persisted them, keeps stale values until `db check` reports them; this is
+  acceptable only because the full-text format is unreleased.
 - **Rejected: a persisted counter key** (it serializes every indexed writer),
   **sharded counters** (batch writers touch every shard and conflict anyway),
   and **a RocksDB merge operator** (the `Txn` overlay, conflict checker,
@@ -366,8 +369,11 @@ compares.
   existing four. Each batch reads nodes of the label by id range with
   `get_for_update`, like `build_batch`. It stops at 1,024 nodes or 262,144
   posting keys, whichever comes first, and writes postings, document entries
-  and the stats delta. It analyzes on up to 8 threads and hands the commit its
-  postings already in key order, outside the ordered overlay. The last batch moves the index to `Ready`. The job
+  and the stats delta. It reads and analyzes in waves of 16 rows per thread,
+  so it reads at most one wave past the posting budget, on
+  `server.fulltext_build_threads` threads (default half the cores, at most 4),
+  and hands the commit its postings already in key order, outside the ordered
+  overlay. The last batch moves the index to `Ready`. The job
   resumes after a restart. Writers maintain populating indexes, so the index is
   complete at the moment it becomes ready.
 - Drop removes the declaration and the in-memory stats on commit. The job
