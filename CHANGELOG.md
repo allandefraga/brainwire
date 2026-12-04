@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.30.0-beta.1 — experimental candidate
+
 - **Behaviour change (virtual graphs):** a DuckLake definition whose Postgres
   catalog string holds a password worked in 0.29 and is now refused. At start
   the server skips that one graph (clients get `DatabaseNotFound` for it) and
