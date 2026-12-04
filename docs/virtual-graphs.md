@@ -130,7 +130,24 @@ graph LR
 - **DuckLake:**
   `{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
   (`snapshot` is `"latest"` or a number; it is resolved once per Bolt
-  transaction).
+  transaction). The catalog may be a SQLite or DuckDB file or a Postgres
+  database, and the data may be on object storage:
+
+  ```json
+  {"kind": "ducklake", "snapshot": "latest",
+   "catalog": "ducklake:postgres:dbname=lake_meta host=db.internal port=5432 user=reader",
+   "data_path": "s3://bucket/lake/",
+   "s3": {"endpoint": "minio.internal:9000", "url_style": "path", "use_ssl": false}}
+  ```
+
+  A Postgres catalog string is a libpq connection string and must not contain a
+  password (`password=…` or `user:password@` is refused when the mapping is
+  created): set `PGPASSWORD` in the server's environment or use a `.pgpass`
+  file. An `s3://` `data_path` is read with the same S3 reader and secret as a
+  `files` source (next bullet), so credentials and the optional `s3` block work
+  the same way. The snapshot is pinned per transaction and keys the cache as with
+  a SQLite catalog; two transactions on different snapshots read different
+  rows at the same time.
 - **Parquet and Delta files:** a `files` source maps table names to files, read
   in place through DuckDB's own readers, locally or in object storage.
 
@@ -159,6 +176,24 @@ graph LR
   open, so a host without credentials still opens the graph and the error
   appears when a query reads the table. `https://` needs none.
 
+  **S3-compatible stores.** To read from MinIO, Cloudflare R2, Ceph or any other
+  S3 API, add an `s3` block to the `files` (or `ducklake`) source:
+
+  ```json
+  {"kind": "files", "s3": {"endpoint": "minio.internal:9000", "url_style": "path", "use_ssl": false},
+   "tables": {"orders": {"format": "parquet", "path": "s3://bucket/orders/"}}}
+  ```
+
+  `endpoint` is `host` or `host:port` only (no scheme, path or user info; a
+  value with any of them is refused). `url_style` is `path` (`host/bucket/key`,
+  what MinIO and Ceph use by default) or `vhost` (`bucket.host/key`, the AWS
+  default). `use_ssl` is `true` by default. `region` may also go in the block. All four fields are optional and
+  default to AWS. Credentials stay out of the mapping: the standard AWS
+  variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+  `AWS_REGION`), profile files and instance roles of the server's host decide
+  access, MinIO included. An `s3` block on a source with no `s3://` path is
+  refused.
+
   Each Bolt transaction reads one snapshot of every table, pinned when it
   begins: a Delta table at its latest version (the highest `_delta_log/*.json`
   file), a Parquet table at the files its listing matched. Files added later are
@@ -172,11 +207,89 @@ graph LR
   `UNLOAD ('SELECT …') TO 's3://bucket/customers/' IAM_ROLE '…' FORMAT PARQUET`,
   then map those prefixes as `parquet` tables (the path ends with `/`).
   Consistency is that of the export: the graph reads what the last `UNLOAD`
-  wrote.
+  wrote. What UNLOAD writes, and how it is read:
+
+  | UNLOAD writes | Mapped as |
+  | --- | --- |
+  | `<prefix><slice>_part_<part>.parquet`, such as `0000_part_00.parquet`, `0001_part_00.parquet` (`TO 's3://b/orders/'`) | a folder path ending with `/`: every `*.parquet` under it |
+  | `s3://b/orders_0000_part_00.parquet` (`TO 's3://b/orders_'`) | a glob path: `s3://b/orders_*.parquet` |
+  | `<prefix>manifest` (`MANIFEST`) | ignored (not `*.parquet`) |
+  | `region=eu/0000_part_00.parquet` (`PARTITION BY (region)`) | the folder path; `region` becomes a column; the null partition `region=__HIVE_DEFAULT_PARTITION__` reads as NULL |
+
+  | Redshift type | Parquet column read | Result in a property |
+  | --- | --- | --- |
+  | SMALLINT, INTEGER, BIGINT | integers | integer |
+  | BOOLEAN | boolean | boolean |
+  | VARCHAR, CHAR | UTF-8 string | string |
+  | TIMESTAMP, TIMESTAMPTZ | timestamp, microseconds | ISO-8601 text (`2024-03-03T12:00:00.5`); UNLOAD writes no zone for TIMESTAMPTZ, so it is read as written |
+  | DATE | date | ISO-8601 text |
+  | REAL, DOUBLE PRECISION | float | float |
+  | DECIMAL(p, s) with s > 0 | decimal | **refused** with `unsupported source value` when the column is mapped; cast it in the UNLOAD query (`amount::float8`, or `amount::varchar`) |
+  | DECIMAL(p, 0) | decimal | integer (usable as a key) |
+  | SUPER | JSON text (string) | string |
+
+  Do not start a prefix with `_` or `.`: Redshift Spectrum and DuckDB treat such
+  files as hidden. `UNLOAD` files from the same prefix written by a later run are
+  seen by the next transaction, not mid-transaction.
 
   **Databricks.** A Delta table is read directly from its storage location with
   `delta_scan`, with no SQL warehouse compute. Storage credentials come from the
-  host's credential chain.
+  host's credential chain. Point `path` at the table's storage root (the folder
+  that holds `_delta_log/`), not at a Unity Catalog name.
+
+  | Delta feature | Status |
+  | --- | --- |
+  | Partitioned table (partition columns are columns) | verified |
+  | Many commits and a checkpoint | verified |
+  | Schema evolution (a column added by a later commit; NULL for older rows) | verified |
+  | `DELETE` that rewrites files | verified |
+  | Deletion vectors (inline) | verified: the deleted row is not returned |
+  | Column mapping mode `name` | verified |
+  | Version pinning per transaction | verified: a commit written mid-transaction is not seen |
+  | Column mapping mode `id`, row tracking, type widening, liquid clustering, path-based deletion vector files | not verified |
+  | Unity Catalog managed tables with a vended credential | not supported: use the storage path and the host's credentials |
+  | Reader features the bundled `delta` extension does not handle | the read fails with the extension's error, never with partial rows (not tested per feature) |
+
+  **Verified against.** Every row of the tables above marked verified, the
+  Parquet and Delta reads, the DuckLake catalog on Postgres, snapshot pinning,
+  the cache and `vgraph materialize` were run on every CI build against a MinIO
+  container (path-style S3, plain HTTP) and a PostgreSQL 16 container
+  (`scripts/lake_it.sh`), with synthetic data. They were **not** run against
+  AWS S3, a Redshift cluster or a Databricks workspace, so the following come
+  from vendor documentation and the S3 protocol, not from a run: the exact
+  Parquet types a Redshift cluster writes (the UNLOAD documentation names the
+  files and the partition layout but lists no type mapping, so the type table
+  above is what DuckDB does with those Parquet logical types), IAM roles and
+  instance profiles, AWS virtual-hosted URLs and regional endpoints, SSE-KMS
+  encrypted objects, and Delta tables written by Databricks (the deletion vector
+  fixture is a commit written by hand to the Delta protocol, because the Python
+  Delta writer does not produce them).
+
+  **Extensions.** `files` with Delta or remote paths and `ducklake` load DuckDB
+  extensions from one directory and never download them at run time. Install the
+  ones the source needs with DuckDB 1.5.5 (the version the server embeds) into
+  a directory and point the server at it:
+
+  ```sh
+  python -m pip install duckdb==1.5.5
+  python - <<'PY'
+  import duckdb
+  c = duckdb.connect()
+  c.execute("SET extension_directory='/opt/brainwire/duckdb-extensions'")
+  # delta + httpfs + aws: files sources; ducklake + sqlite_scanner / postgres_scanner: ducklake
+  c.execute("INSTALL delta; INSTALL httpfs; INSTALL aws; INSTALL ducklake;"
+            " INSTALL sqlite_scanner; INSTALL postgres_scanner")
+  PY
+  export BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR=/opt/brainwire/duckdb-extensions
+  ```
+
+  The same key is `server.virtual_duckdb_extension_dir` in the config file. The
+  files end up in `<dir>/v1.5.5/<platform>/<name>.duckdb_extension`. A source
+  with no directory configured is refused with an error naming the key and the
+  files it needs: `files` needs `httpfs` (and `aws`, `azure` for those schemes)
+  for remote paths and `delta` for Delta tables; `ducklake` needs `ducklake`, the
+  catalog's own extension (`sqlite_scanner` or `postgres_scanner`) and, for an
+  `s3://` data path, `httpfs` and `aws`. The CI job `virtual` does exactly this.
 
 **SQL/PGQ DDL** (`shop.sql`) describes the same structure. A companion JSON
 (`shop-companion.json`, passed as `--mapping`) holds what DDL cannot express:

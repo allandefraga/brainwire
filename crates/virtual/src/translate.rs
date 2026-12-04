@@ -57,6 +57,7 @@ pub struct TranslateOptions {
     /// table reference, so it is the ISO-8601 text a stored graph holds (`ScalarKind::String`
     /// in `column_types`) for every comparison, function, key and entity id.
     pub temporal: BTreeMap<String, BTreeSet<String>>,
+    // (keyed by the cache table instead of the source table when `cache` is set)
     /// The attached cache database this transaction reads (`bwcache_<generation>`), built from
     /// exactly its snapshot; `None` reads the source. Cache references carry no `AT (VERSION)`.
     pub cache: Option<String>,
@@ -1245,10 +1246,16 @@ impl<'a> Cx<'a> {
         alias: &str,
         filter: Option<SqlExpr>,
     ) -> TableRef {
+        // With a cache the map is keyed by the cache table (each copy holds its own columns).
+        let key = if self.opts.cache.is_some() {
+            &cached
+        } else {
+            table
+        };
         let replace: Vec<(SqlExpr, String)> = self
             .opts
             .temporal
-            .get(table)
+            .get(key)
             .into_iter()
             .flatten()
             .map(|c| {

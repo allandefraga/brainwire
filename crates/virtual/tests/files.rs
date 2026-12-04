@@ -210,6 +210,7 @@ fn files_parquet_transaction_is_pinned() {
         )]
         .into(),
         region: None,
+        s3: None,
     };
     let src = DuckSource::open(&spec, &options(None)).unwrap();
     let mut txn = src.begin(None).unwrap();

@@ -589,6 +589,7 @@ fn ducklake_snapshot_is_pinned() {
         catalog: meta.clone(),
         data_path: Some(data.display().to_string()),
         snapshot: SnapshotSpec::Latest,
+        s3: None,
     };
     let opts = DuckOptions {
         extension_dir: Some(ext.into()),
@@ -643,4 +644,44 @@ fn null_allow_means_no_acl_even_with_other_fields() {
             .unwrap();
         assert_eq!(rows[0][0], Value::Bool(v.is_visible(None, false)));
     }
+}
+
+#[test]
+fn missing_extension_dir_names_the_key_and_the_files() {
+    let open = |source: &str| {
+        let m = brainwire_virtual::mapping::VirtualMapping::from_json(&format!(
+            r#"{{"version":"1","source":{source},
+              "nodes":[{{"label":"A","table":"t","key":["id"]}}]}}"#
+        ))
+        .unwrap();
+        DuckSource::open(&m.source, &options())
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    let e = open(r#"{"kind":"files","tables":{"t":{"format":"delta","path":"s3://b/t"}}}"#);
+    for want in [
+        "server.virtual_duckdb_extension_dir",
+        "BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR",
+        "delta.duckdb_extension",
+        "httpfs.duckdb_extension",
+        "aws.duckdb_extension",
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    let e = open(
+        r#"{"kind":"ducklake","catalog":"postgres:dbname=x","data_path":"s3://b/d/","snapshot":"latest"}"#,
+    );
+    for want in [
+        "ducklake.duckdb_extension",
+        "postgres_scanner.duckdb_extension",
+        "aws.duckdb_extension",
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    let e = open(r#"{"kind":"ducklake","catalog":"/x/m.sqlite","snapshot":"latest"}"#);
+    assert!(
+        !e.contains("httpfs") && e.contains("ducklake.duckdb_extension"),
+        "{e}"
+    );
 }

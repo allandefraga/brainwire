@@ -1,6 +1,9 @@
 //! DuckDB and DuckLake source: read-only, snapshot-pinned, ACL by the Rust visibility rule.
 use crate::error::VirtualError;
-use crate::mapping::{check_prefix, url_scheme, FileFormat, FileTable, SnapshotSpec, SourceSpec};
+use crate::mapping::{
+    check_prefix, is_s3, url_scheme, FileFormat, FileTable, S3Spec, SnapshotSpec, SourceSpec,
+    UrlStyle,
+};
 use crate::translate::ScalarKind;
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::value::Value;
@@ -361,11 +364,61 @@ fn attach_dir(dir: &Path) -> Result<String, VirtualError> {
     Ok(files.iter().map(|f| attach_file(f)).collect())
 }
 
+/// The refusal for a source that needs DuckDB extensions when no directory is configured.
+/// `names` are the `LOAD` names; `sqlite` and `postgres` are the files `sqlite_scanner` and
+/// `postgres_scanner`.
+fn need_extension_dir(what: &str, names: &[&str]) -> VirtualError {
+    let files: Vec<String> = names
+        .iter()
+        .map(|n| match *n {
+            "sqlite" => "sqlite_scanner.duckdb_extension".to_string(),
+            "postgres" => "postgres_scanner.duckdb_extension".to_string(),
+            n => format!("{n}.duckdb_extension"),
+        })
+        .collect();
+    // SAFETY: returns a static NUL-terminated string.
+    let version = unsafe { std::ffi::CStr::from_ptr(duckdb::ffi::duckdb_library_version()) }
+        .to_string_lossy();
+    VirtualError::Mapping(format!(
+        "{what} needs DuckDB extensions, and no directory is configured: set \
+         server.virtual_duckdb_extension_dir (environment variable \
+         BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR) to a directory holding {} for DuckDB \
+         {version} (see docs/virtual-graphs.md, Extensions)",
+        files.join(", ")
+    ))
+}
+
+/// The S3 credential-chain secret, pointed at an S3-compatible endpoint when one is given.
+fn s3_secret(region: Option<&str>, s3: Option<&S3Spec>) -> String {
+    let mut sql = String::from(
+        "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none",
+    );
+    if let Some(r) = s3.and_then(|s| s.region.as_deref()).or(region) {
+        sql += &format!(", REGION {}", quote(r));
+    }
+    if let Some(s3) = s3 {
+        if let Some(e) = &s3.endpoint {
+            sql += &format!(", ENDPOINT {}", quote(e));
+        }
+        if let Some(u) = s3.url_style {
+            sql += &format!(
+                ", URL_STYLE '{}'",
+                if u == UrlStyle::Path { "path" } else { "vhost" }
+            );
+        }
+        if let Some(ssl) = s3.use_ssl {
+            sql += &format!(", USE_SSL {ssl}");
+        }
+    }
+    sql + ");"
+}
+
 /// Extensions and credential-chain secrets a `files` source needs, loaded from the configured
 /// directory only: nothing is downloaded or autoloaded.
 fn files_setup(
     tables: &BTreeMap<String, FileTable>,
     region: Option<&str>,
+    s3: Option<&S3Spec>,
     options: &DuckOptions,
 ) -> Result<String, VirtualError> {
     let schemes: Vec<&str> = tables
@@ -383,13 +436,7 @@ fn files_setup(
     }
     if any(&["s3", "s3a"]) {
         ext.push("aws");
-        secrets.push(match region {
-            Some(r) => format!(
-                "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none, REGION {});",
-                quote(r)
-            ),
-            None => "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none);".into(),
-        });
+        secrets.push(s3_secret(region, s3));
     }
     if any(&["gs", "gcs"]) {
         secrets.push(
@@ -407,9 +454,10 @@ fn files_setup(
     if ext.is_empty() {
         return Ok(String::new());
     }
-    let dir = options.extension_dir.as_ref().ok_or_else(|| {
-        VirtualError::Mapping("files source needs server.virtual_duckdb_extension_dir".into())
-    })?;
+    let dir = options
+        .extension_dir
+        .as_ref()
+        .ok_or_else(|| need_extension_dir("files source", &ext))?;
     let loads: String = ext.iter().map(|e| format!(" LOAD {e};")).collect();
     Ok(format!(
         "SET extension_directory={};{loads} {}",
@@ -585,10 +633,22 @@ fn prepare(
         catalog,
         data_path,
         snapshot: spec_pin,
+        s3,
     } = spec
     {
+        let remote = data_path.as_deref().is_some_and(is_s3);
         let dir = options.extension_dir.as_ref().ok_or_else(|| {
-            VirtualError::Mapping("DuckLake needs server.virtual_duckdb_extension_dir".into())
+            let catalog = catalog.strip_prefix("ducklake:").unwrap_or(catalog);
+            let mut need = vec!["ducklake"];
+            match catalog.split_once(':') {
+                Some(("sqlite", _)) => need.push("sqlite"),
+                Some(("postgres", _)) => need.push("postgres"),
+                _ => {}
+            }
+            if remote {
+                need.extend(["httpfs", "aws"]);
+            }
+            need_extension_dir("DuckLake source", &need)
         })?;
         let mut attach = String::from("READ_ONLY");
         if let Some(d) = data_path {
@@ -616,8 +676,14 @@ fn prepare(
             .into_iter()
             .find(|b| backend.starts_with(&format!("{b}:")))
             .map_or(String::new(), |b| format!(" LOAD {b};"));
+        // Object-storage data files: the same S3 reader and secret a `files` source uses.
+        let remote = if remote {
+            format!(" LOAD httpfs; LOAD aws; {}", s3_secret(None, s3.as_ref()))
+        } else {
+            String::new()
+        };
         setup += &format!(
-            "SET extension_directory={}; LOAD ducklake;{backend} ATTACH {} AS {LAKE} ({attach});",
+            "SET extension_directory={}; LOAD ducklake;{backend}{remote} ATTACH {} AS {LAKE} ({attach});",
             quote(&dir.to_string_lossy()),
             quote(&target)
         );
@@ -626,8 +692,8 @@ fn prepare(
         }
     }
     let mut files = BTreeMap::new();
-    if let SourceSpec::Files { tables, region } = spec {
-        setup += &files_setup(tables, region.as_deref(), options)?;
+    if let SourceSpec::Files { tables, region, s3 } = spec {
+        setup += &files_setup(tables, region.as_deref(), s3.as_ref(), options)?;
         files = tables.clone();
     }
     Ok(Prepared {
@@ -866,7 +932,11 @@ fn convert(v: DValue, utc: bool) -> Result<Value, VirtualError> {
                 .map(|v| convert(v, false))
                 .collect::<Result<_, _>>()?,
         ),
-        other => return Err(src(format!("unsupported source value {other:?}"))),
+        // The type only: a cell's value does not belong in an error.
+        other => {
+            let t = format!("{:?}", other.data_type());
+            return Err(src(format!("unsupported source value of type {t}")));
+        }
     })
 }
 
@@ -983,5 +1053,29 @@ impl SourceTxn {
             .map_err(classify)?;
         rows.map(|r| r.map(|(n, t)| (n, ColumnType::parse(&t))).map_err(classify))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod s3_tests {
+    use super::*;
+
+    #[test]
+    fn secret_points_at_an_s3_compatible_endpoint() {
+        assert_eq!(
+            s3_secret(None, None),
+            "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
+        );
+        let s3 = S3Spec {
+            endpoint: Some("minio:9000".into()),
+            url_style: Some(UrlStyle::Path),
+            use_ssl: Some(false),
+            region: None,
+        };
+        assert_eq!(
+            s3_secret(Some("eu-west-1"), Some(&s3)),
+            "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none, \
+             REGION 'eu-west-1', ENDPOINT 'minio:9000', URL_STYLE 'path', USE_SSL false);"
+        );
     }
 }

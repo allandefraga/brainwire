@@ -450,3 +450,37 @@ fn ducklake_cache_follows_the_snapshot() {
         ["Value(Str(\"a\"))", "Value(Str(\"b\"))"]
     );
 }
+
+#[test]
+fn cache_copies_only_replace_the_temporal_columns_they_hold() {
+    // One table is a node and an edge, and has a timestamp column no mapping uses: neither
+    // copy holds it, so the ISO conversion must not name it.
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("shop.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE t(id BIGINT, a BIGINT, b BIGINT, seen TIMESTAMP, unused TIMESTAMP);
+             INSERT INTO t VALUES (1,1,2,'2024-01-01 10:00:00','2020-01-01 00:00:00'),
+                                  (2,2,1,'2024-01-02 11:00:00.5','2020-01-02 00:00:00');",
+        )
+        .unwrap();
+    let json = |p: &Path| {
+        format!(
+            r#"{{"version":"1","source":{{"kind":"duckdb","path":{:?}}},"cache":true,
+ "nodes":[{{"label":"N","table":"t","key":["id"],"properties":{{"seen":"seen"}}}}],
+ "edges":[{{"type":"E","table":"t","key":["id"],
+   "source":{{"label":"N","columns":["a"]}},"target":{{"label":"N","columns":["b"]}}}}]}}"#,
+            p.to_string_lossy()
+        )
+    };
+    let (plain, cached) = pair_json(d.path(), json);
+    for q in [
+        "MATCH (n:N)-[r:E]->(m:N) RETURN n.seen, m.seen, r.entity_id",
+        "MATCH (n:N {id: 1})-[r1]-(m)-[r2]-(x) RETURN m.seen, x.seen",
+    ] {
+        let a = norm(run(&mut plain.begin(None).unwrap(), q));
+        assert!(!a.is_empty(), "{q}");
+        assert_eq!(a, norm(run(&mut cached.begin(None).unwrap(), q)), "{q}");
+    }
+}

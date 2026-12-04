@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Virtual graphs read S3-compatible object storage: a `files` or `ducklake` source
+  takes an `s3` block (`endpoint`, `url_style`, `use_ssl`, `region`), so MinIO, R2
+  and Ceph work with credentials from the environment. DuckLake works with a
+  Postgres catalog and an `s3://` data path (a catalog string with a password is
+  refused; use `PGPASSWORD` or `.pgpass`). The Redshift UNLOAD layout, Delta tables
+  with checkpoints, schema evolution, deletes, deletion vectors and column mapping,
+  and DuckLake snapshots are now tested against MinIO and Postgres containers on
+  every CI run (`scripts/lake_it.sh`); the docs say what was and was not verified.
+- A source that needs DuckDB extensions and has no directory configured now names
+  the config key, the environment variable and the extension files to install.
+- Fixed: with `"cache": true`, a table with a timestamp column the mapping does not
+  use, or one mapped as both a node and an edge table, failed with a binder error
+  when read from the cache.
+
 ## 0.29.0-beta.1 — experimental candidate
 
 - Virtual graphs can keep a local sorted cache (`"cache": true` in the mapping):
