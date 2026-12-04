@@ -234,6 +234,19 @@ enum VgraphCommands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// List the defined virtual graphs (source kind, governed, cache) without opening any source.
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Print a virtual graph's stored mapping and the status of its source.
+    Show {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Open each source and print its row counts, or the reason it cannot be opened.
     Status {
         name: Option<String>,
@@ -535,6 +548,8 @@ fn main() {
                 ddl,
                 config,
             } => admin::vgraph_create(&name, &mapping, ddl.as_deref(), config.as_deref()),
+            VgraphCommands::List { json, config } => admin::vgraph_list(json, config.as_deref()),
+            VgraphCommands::Show { name, config } => admin::vgraph_show(&name, config.as_deref()),
             VgraphCommands::Status { name, json, config } => {
                 admin::vgraph_status(name.as_deref(), json, config.as_deref())
             }

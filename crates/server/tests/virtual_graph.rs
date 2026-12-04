@@ -1074,3 +1074,32 @@ fn status_exits_nonzero_when_a_source_fails_and_says_when_empty() {
     assert_eq!(rows[0]["status"], "failed");
     assert!(String::from_utf8_lossy(&out.stderr).contains("1 virtual graph(s) failed"));
 }
+
+#[test]
+fn list_and_show_read_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(ok(run(root, &["vgraph", "list"])).contains("no virtual graphs defined"));
+    create_graph(root, "shop", false);
+    let text = ok(run(root, &["vgraph", "list"]));
+    assert!(
+        text.contains("shop source=duckdb governed=true cache=false nodes=1 edges=0"),
+        "{text}"
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["vgraph", "list", "--json"]))).unwrap();
+    assert_eq!(rows[0]["name"], "shop");
+    assert_eq!(rows[0]["source"], "duckdb");
+    // `show` prints the stored mapping (absolute source path), then the source status.
+    let shown = ok(run(root, &["vgraph", "show", "shop"]));
+    let end = shown.find("\n}\n").unwrap() + 2;
+    let stored: serde_json::Value = serde_json::from_str(&shown[..end]).unwrap();
+    assert_eq!(stored["nodes"][0]["label"], "Customer");
+    assert!(stored["source"]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("shop.duckdb"));
+    let status: serde_json::Value = serde_json::from_str(&shown[end..]).unwrap();
+    assert_eq!(status["status"], "ok");
+    assert!(!run(root, &["vgraph", "show", "nope"]).status.success());
+}

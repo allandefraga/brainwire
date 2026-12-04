@@ -215,6 +215,8 @@ ungoverned graph must declare none (see [permissions](#6-permissions)).
 brainwire vgraph create shop --mapping shop.json
 # or, from DDL plus its companion JSON:
 brainwire vgraph create shop --ddl shop.sql --mapping shop-companion.json
+brainwire vgraph list
+brainwire vgraph show shop
 brainwire vgraph status shop --json
 brainwire vgraph drop shop
 ```
@@ -226,6 +228,10 @@ DuckLake catalog file and a local data path) are resolved against the directory
 `data_dir/.vgraphs/`; a virtual graph and a stored graph cannot share a name
 (`db create` and `vgraph create` both refuse). Restart the server after
 `create` or `drop`.
+
+`list` prints each graph's source kind, `governed` and `cache` flags and
+counts without opening any source; `show` prints the stored mapping (with
+absolute source paths) and the status of its source.
 
 `status` opens every source and prints its counts. It exits with status 1 when
 any source failed to open or check (the JSON array is still printed), and prints
