@@ -1,3 +1,5 @@
+#[cfg(feature = "duckdb")]
+mod cache;
 pub mod catalog;
 #[cfg(feature = "duckdb")]
 pub mod check;

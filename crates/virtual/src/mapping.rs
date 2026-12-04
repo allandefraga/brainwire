@@ -17,6 +17,9 @@ pub struct VirtualMapping {
     pub source: SourceSpec,
     #[serde(default)]
     pub governed: bool,
+    /// Keep a local sorted copy of the mapped tables for traversals (docs §13).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cache: bool,
     pub nodes: Vec<VertexTable>,
     #[serde(default)]
     pub edges: Vec<EdgeTable>,
@@ -232,6 +235,10 @@ impl SourceSpec {
             }
         })
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 fn err<T>(msg: String) -> Result<T, MappingError> {

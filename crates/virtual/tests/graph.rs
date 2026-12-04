@@ -272,7 +272,7 @@ fn explain_returns_sql_without_running() {
         &[("id", Value::Int(1))],
     )
     .unwrap();
-    assert_eq!(out.fields, ["tier", "source", "snapshot", "sql"]);
+    assert_eq!(out.fields, ["tier", "source", "snapshot", "sql", "cache"]);
     assert_eq!(out.rows.len(), 1);
     assert_eq!(out.rows[0][0], st("pushdown"));
     assert_eq!(out.rows[0][1], st("duckdb"));

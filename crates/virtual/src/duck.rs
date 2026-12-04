@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 const LAKE: &str = "lake";
 
+#[derive(Clone)]
 pub struct DuckOptions {
     pub memory_limit_mib: u64,
     pub threads: u16,
@@ -275,7 +276,7 @@ fn classify(e: duckdb::Error) -> VirtualError {
     }
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -476,97 +477,161 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, Virt
     Ok(format!("CREATE OR REPLACE TEMP VIEW \"{view}\" AS {body};"))
 }
 
-impl DuckSource {
-    pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
-        let (conn, lake, snapshot) = match spec {
-            SourceSpec::DuckDb { path } if path.is_dir() => {
-                (Connection::open_in_memory().map_err(src)?, false, None)
-            }
-            SourceSpec::DuckDb { path } => {
-                let config = Config::default()
-                    .access_mode(AccessMode::ReadOnly)
-                    .map_err(src)?;
-                (
-                    Connection::open_with_flags(path, config).map_err(src)?,
-                    false,
-                    None,
-                )
-            }
-            SourceSpec::DuckLake { .. } => (Connection::open_in_memory().map_err(src)?, true, None),
-            SourceSpec::Files { .. } => (Connection::open_in_memory().map_err(src)?, false, None),
-        };
-        // An empty temp_directory turns spilling off: an operation that would offload to disk
-        // fails with the memory error. Otherwise it spills, capped, in a private directory.
-        let spill = match &options.spill {
-            Some((base, mib)) if *mib > 0 => {
-                std::fs::create_dir_all(base).map_err(src)?;
-                let dir = tempfile::Builder::new()
-                    .prefix("spill-")
-                    .tempdir_in(base)
-                    .map_err(src)?;
-                Some((dir, *mib))
-            }
-            _ => None,
-        };
-        let temp = match &spill {
-            Some((dir, mib)) => format!(
-                "SET temp_directory={}; SET max_temp_directory_size='{mib}MiB';",
-                quote(&dir.path().to_string_lossy())
-            ),
-            None => "SET temp_directory='';".into(),
-        };
-        let mut setup = format!(
-            "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={}; {temp}",
-            options.memory_limit_mib.max(1),
-            options.threads.max(1)
-        );
-        if let SourceSpec::DuckDb { path } = spec {
-            if path.is_dir() {
-                setup += &attach_dir(path)?;
-            }
+/// A source's DuckDB instance before any query: what serving (`DuckSource::open`) and a cache
+/// build share. `setup` sets limits and spill and attaches the source read-only.
+struct Prepared {
+    conn: Connection,
+    setup: String,
+    lake: bool,
+    snapshot: Option<u64>,
+    files: BTreeMap<String, FileTable>,
+    spill: Option<tempfile::TempDir>,
+}
+
+/// Alias of a single DuckDB file in a cache build's in-memory instance.
+const BUILD_SOURCE: &str = "bwsrc";
+
+/// `build` prepares a cache build: always in memory (a single DuckDB file is attached read-only
+/// and used as the default catalog), and a DuckLake source attached at `pin` when given.
+fn prepare(
+    spec: &SourceSpec,
+    options: &DuckOptions,
+    build: bool,
+    pin: Option<u64>,
+) -> Result<Prepared, VirtualError> {
+    let (conn, lake) = match spec {
+        SourceSpec::DuckDb { path } if !build && !path.is_dir() => {
+            let config = Config::default()
+                .access_mode(AccessMode::ReadOnly)
+                .map_err(src)?;
+            (
+                Connection::open_with_flags(path, config).map_err(src)?,
+                false,
+            )
         }
-        let mut snapshot = snapshot;
-        if let SourceSpec::DuckLake {
-            catalog,
-            data_path,
-            snapshot: pin,
-        } = spec
-        {
-            let dir = options.extension_dir.as_ref().ok_or_else(|| {
-                VirtualError::Mapping("DuckLake needs server.virtual_duckdb_extension_dir".into())
-            })?;
-            let mut attach = String::from("READ_ONLY");
-            if let Some(d) = data_path {
-                attach += &format!(", DATA_PATH {}", quote(d));
-            }
-            if let SnapshotSpec::Version(v) = pin {
-                attach += &format!(", SNAPSHOT_VERSION {v}");
-                snapshot = Some(*v);
-            }
-            let target = if catalog.starts_with("ducklake:") {
-                catalog.clone()
-            } else {
-                format!("ducklake:{catalog}")
-            };
-            // The metadata catalog's own extension (`sqlite:`, `postgres:`) is loaded too; nothing
-            // is ever downloaded or autoloaded.
-            let backend = target.strip_prefix("ducklake:").unwrap_or(&target);
-            let backend = ["sqlite", "postgres"]
-                .into_iter()
-                .find(|b| backend.starts_with(&format!("{b}:")))
-                .map_or(String::new(), |b| format!(" LOAD {b};"));
+        SourceSpec::DuckLake { .. } => (Connection::open_in_memory().map_err(src)?, true),
+        _ => (Connection::open_in_memory().map_err(src)?, false),
+    };
+    // An empty temp_directory turns spilling off: an operation that would offload to disk
+    // fails with the memory error. Otherwise it spills, capped, in a private directory.
+    let spill = match &options.spill {
+        Some((base, mib)) if *mib > 0 => {
+            std::fs::create_dir_all(base).map_err(src)?;
+            let dir = tempfile::Builder::new()
+                .prefix("spill-")
+                .tempdir_in(base)
+                .map_err(src)?;
+            Some((dir, *mib))
+        }
+        _ => None,
+    };
+    let temp = match &spill {
+        Some((dir, mib)) => format!(
+            "SET temp_directory={}; SET max_temp_directory_size='{mib}MiB';",
+            quote(&dir.path().to_string_lossy())
+        ),
+        None => "SET temp_directory='';".into(),
+    };
+    let mut setup = format!(
+        "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={}; {temp}",
+        options.memory_limit_mib.max(1),
+        options.threads.max(1)
+    );
+    if let SourceSpec::DuckDb { path } = spec {
+        if path.is_dir() {
+            setup += &attach_dir(path)?;
+        } else if build {
             setup += &format!(
-                "SET extension_directory={}; LOAD ducklake;{backend} ATTACH {} AS {LAKE} ({attach});",
-                quote(&dir.to_string_lossy()),
-                quote(&target)
+                " ATTACH {} AS {BUILD_SOURCE} (READ_ONLY); USE {BUILD_SOURCE};",
+                quote(&path.to_string_lossy())
             );
         }
-        let mut files = BTreeMap::new();
-        if let SourceSpec::Files { tables, region } = spec {
-            setup += &files_setup(tables, region.as_deref(), options)?;
-            files = tables.clone();
+    }
+    let mut snapshot = None;
+    if let SourceSpec::DuckLake {
+        catalog,
+        data_path,
+        snapshot: spec_pin,
+    } = spec
+    {
+        let dir = options.extension_dir.as_ref().ok_or_else(|| {
+            VirtualError::Mapping("DuckLake needs server.virtual_duckdb_extension_dir".into())
+        })?;
+        let mut attach = String::from("READ_ONLY");
+        if let Some(d) = data_path {
+            attach += &format!(", DATA_PATH {}", quote(d));
         }
-        // Locked last: a query can no longer change limits, extensions or paths.
+        let version = match spec_pin {
+            SnapshotSpec::Version(v) => Some(*v),
+            SnapshotSpec::Latest => pin,
+        };
+        if let Some(v) = version {
+            attach += &format!(", SNAPSHOT_VERSION {v}");
+        }
+        if let SnapshotSpec::Version(v) = spec_pin {
+            snapshot = Some(*v);
+        }
+        let target = if catalog.starts_with("ducklake:") {
+            catalog.clone()
+        } else {
+            format!("ducklake:{catalog}")
+        };
+        // The metadata catalog's own extension (`sqlite:`, `postgres:`) is loaded too; nothing
+        // is ever downloaded or autoloaded.
+        let backend = target.strip_prefix("ducklake:").unwrap_or(&target);
+        let backend = ["sqlite", "postgres"]
+            .into_iter()
+            .find(|b| backend.starts_with(&format!("{b}:")))
+            .map_or(String::new(), |b| format!(" LOAD {b};"));
+        setup += &format!(
+            "SET extension_directory={}; LOAD ducklake;{backend} ATTACH {} AS {LAKE} ({attach});",
+            quote(&dir.to_string_lossy()),
+            quote(&target)
+        );
+        if build {
+            setup += &format!(" USE {LAKE};");
+        }
+    }
+    let mut files = BTreeMap::new();
+    if let SourceSpec::Files { tables, region } = spec {
+        setup += &files_setup(tables, region.as_deref(), options)?;
+        files = tables.clone();
+    }
+    Ok(Prepared {
+        conn,
+        setup,
+        lake,
+        snapshot,
+        files,
+        spill: spill.map(|(dir, _)| dir),
+    })
+}
+
+/// A cache build's instance: in memory, the source's limits, spill and extensions, the source
+/// attached read-only (a DuckLake source at `snapshot`) and used as the default catalog. The
+/// returned directory holds its spill files; drop it after the connection.
+pub(crate) fn open_build(
+    spec: &SourceSpec,
+    options: &DuckOptions,
+    snapshot: Option<u64>,
+) -> Result<(Connection, Option<tempfile::TempDir>), VirtualError> {
+    let p = prepare(spec, options, true, snapshot)?;
+    p.conn.execute_batch(&p.setup).map_err(classify)?;
+    Ok((p.conn, p.spill))
+}
+
+impl DuckSource {
+    pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
+        let Prepared {
+            conn,
+            mut setup,
+            lake,
+            snapshot,
+            files,
+            spill,
+        } = prepare(spec, options, false, None)?;
+        // Locked last: a query can no longer change limits, extensions or paths. Attaching a
+        // cache file (`ATTACH … (READ_ONLY)`) still works.
         setup += "SET lock_configuration=true;";
         let registry = Registry::default();
         conn.execute_batch(&setup).map_err(src)?;
@@ -581,8 +646,17 @@ impl DuckSource {
             lake,
             snapshot,
             files,
-            _spill: spill.map(|(dir, _)| dir),
+            _spill: spill,
         })
+    }
+
+    /// Another connection to the serving instance (a cache attaches and detaches through it).
+    pub(crate) fn connection(&self) -> Result<Connection, VirtualError> {
+        self.base
+            .lock()
+            .map_err(|_| src("source connection poisoned"))?
+            .try_clone()
+            .map_err(src)
     }
 
     /// A fresh connection in its own transaction; `bw_visible` carries this transaction's rule.
@@ -604,6 +678,7 @@ impl DuckSource {
             id,
             registry: self.registry.clone(),
             snapshot: self.snapshot,
+            pins: vec![],
         };
         let body = visibility.and_then(visible_sql).unwrap_or_else(|| {
             format!(
@@ -616,8 +691,9 @@ impl DuckSource {
         // Pinned before the transaction opens: a view holds its version or file list, and a
         // `ROLLBACK` in `restart` leaves it in place.
         for (name, t) in &self.files {
-            sql += &pin_view(&txn.conn, name, t)?;
+            txn.pins.push(pin_view(&txn.conn, name, t)?);
         }
+        sql += &txn.pins.concat();
         if self.lake {
             sql += &format!("USE {LAKE};");
         }
@@ -644,6 +720,9 @@ pub struct SourceTxn {
     id: u64,
     registry: Registry,
     snapshot: Option<u64>,
+    /// A `files` source: the `CREATE TEMP VIEW` of each table, pinned to the Delta version or
+    /// Parquet file list this transaction reads (a cache build replays them).
+    pins: Vec<String>,
 }
 
 impl Drop for SourceTxn {
@@ -769,6 +848,26 @@ pub(crate) fn row_bytes(values: &[Value]) -> usize {
 impl SourceTxn {
     pub fn snapshot(&self) -> Option<u64> {
         self.snapshot
+    }
+
+    pub(crate) fn pins(&self) -> &[String] {
+        &self.pins
+    }
+
+    /// What this transaction reads, as a cache built from it is keyed: a `files` source hashes
+    /// its pinned versions and file lists, DuckLake names its snapshot, and a DuckDB file or
+    /// directory is fixed for the life of the process (`static`).
+    pub fn cache_token(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        if !self.pins.is_empty() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            self.pins.hash(&mut h);
+            return format!("files:{:016x}", h.finish());
+        }
+        match self.snapshot {
+            Some(s) => format!("snapshot:{s}"),
+            None => "static".into(),
+        }
     }
 
     pub fn interrupt_handle(&self) -> Arc<InterruptHandle> {

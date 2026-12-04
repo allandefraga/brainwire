@@ -1,4 +1,5 @@
 //! Runs a Cypher query on a virtual graph: translate, execute on the source, rebuild `Out`s.
+use crate::cache::{Cache, Generation};
 use crate::discovery;
 use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
@@ -28,6 +29,9 @@ const PARTITION: u16 = 511;
 struct Inner {
     name: String,
     mapping: VirtualMapping,
+    /// `"cache": true` and a cache directory given. Before `source`: its connection to the
+    /// serving instance closes first.
+    cache: Option<Cache>,
     source: DuckSource,
     column_types: ColumnTypes,
     temporal: BTreeMap<String, BTreeSet<String>>,
@@ -41,10 +45,22 @@ pub struct VirtualGraph {
 
 impl VirtualGraph {
     /// Opens the source and describes every mapped table once, for Cypher comparison semantics.
+    /// No local cache, whatever the mapping says.
     pub fn open(
         name: &str,
         mapping: VirtualMapping,
         options: &DuckOptions,
+    ) -> Result<Self, VirtualError> {
+        Self::open_with_cache(name, mapping, options, None)
+    }
+
+    /// As [`VirtualGraph::open`]; a mapping with `"cache": true` keeps its local cache under
+    /// `cache_root/<name>` (emptied now) and starts building it in the background.
+    pub fn open_with_cache(
+        name: &str,
+        mapping: VirtualMapping,
+        options: &DuckOptions,
+        cache_root: Option<&std::path::Path>,
     ) -> Result<Self, VirtualError> {
         mapping
             .validate()
@@ -53,6 +69,7 @@ impl VirtualGraph {
         let mut column_types = ColumnTypes::new();
         let mut temporal = BTreeMap::new();
         let mut property_types = discovery::PropertyTypes::new();
+        let mut cache = None;
         {
             let txn = source.begin(None)?;
             let tables = mapping
@@ -83,6 +100,12 @@ impl VirtualGraph {
                         .collect(),
                 );
             }
+            if let (true, Some(root)) = (mapping.cache, cache_root) {
+                let c = Cache::new(name, root, &mapping, options, &source)?;
+                // The first build, at the snapshot read now.
+                c.lookup(&txn);
+                cache = Some(c);
+            }
         }
         Ok(Self {
             inner: Arc::new(Inner {
@@ -92,6 +115,7 @@ impl VirtualGraph {
                 column_types,
                 temporal,
                 property_types,
+                cache,
             }),
         })
     }
@@ -101,9 +125,12 @@ impl VirtualGraph {
     }
 
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<VirtualTxn, VirtualError> {
+        let txn = self.inner.source.begin(visibility)?;
+        let cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));
         Ok(VirtualTxn {
             graph: self.inner.clone(),
-            txn: self.inner.source.begin(visibility)?,
+            txn,
+            cache,
             visibility: visibility.cloned(),
             access: QueryAccess {
                 write: false,
@@ -116,6 +143,9 @@ impl VirtualGraph {
 pub struct VirtualTxn {
     graph: Arc<Inner>,
     txn: SourceTxn,
+    /// The cache generation built from this transaction's snapshot, held until it ends (after
+    /// `txn`, by field order); `None` reads the source.
+    cache: Option<Arc<Generation>>,
     visibility: Option<ReadVisibility>,
     /// What the caller may run among the catalog procedures (`db.memory` is for administrators).
     access: QueryAccess,
@@ -489,6 +519,7 @@ impl VirtualTxn {
             snapshot: self.txn.snapshot(),
             column_types: g.column_types.clone(),
             temporal: g.temporal.clone(),
+            cache: self.cache.as_ref().map(|c| c.alias.clone()),
         };
         let t = translate(&parsed, &g.mapping, params, &options).map_err(|e| match e {
             TranslateError::Unsupported { construct } => VirtualError::Unsupported {
@@ -509,7 +540,7 @@ impl VirtualTxn {
             .snapshot()
             .map_or(Value::Null, |s| Value::Int(s as i64));
         Ok(Plan::Done(QueryOutput {
-            fields: ["tier", "source", "snapshot", "sql"]
+            fields: ["tier", "source", "snapshot", "sql", "cache"]
                 .map(String::from)
                 .to_vec(),
             rows: vec![vec![
@@ -517,6 +548,7 @@ impl VirtualTxn {
                 Out::Value(Value::Str(kind.into())),
                 Out::Value(snapshot),
                 Out::Value(Value::Str(t.sql)),
+                Out::Value(Value::Bool(self.cache.is_some())),
             ]],
         }))
     }

@@ -288,10 +288,12 @@ impl Databases {
     #[cfg(feature = "virtual-duckdb")]
     fn load_virtuals(&mut self, config: &Config) -> Result<(), String> {
         let options = duck_options(config);
-        // Spill files of a previous process that did not close cleanly.
-        let _ = fs::remove_dir_all(
-            brainwire_virtual::catalog::definitions_dir(&self.data_dir).join(".spill"),
-        );
+        // Spill files of a previous process that did not close cleanly, and every local cache
+        // (derived data, rebuilt below for each graph that asks for one).
+        let vgraphs = brainwire_virtual::catalog::definitions_dir(&self.data_dir);
+        let _ = fs::remove_dir_all(vgraphs.join(".spill"));
+        let cache_root = vgraphs.join(".cache");
+        let _ = fs::remove_dir_all(&cache_root);
         // The catalog-inspection store: private, in the dot-prefixed definitions directory that no
         // graph scan reads (it is wiped and recreated when the first inspection opens it).
         brainwire_virtual::discovery::configure(
@@ -305,7 +307,12 @@ impl Databases {
                     "virtual graph {name:?} has the same name as a stored graph"
                 ));
             }
-            match brainwire_virtual::graph::VirtualGraph::open(&name, mapping, &options) {
+            match brainwire_virtual::graph::VirtualGraph::open_with_cache(
+                &name,
+                mapping,
+                &options,
+                Some(&cache_root),
+            ) {
                 Ok(graph) => {
                     self.virtuals.insert(name, Arc::new(graph));
                 }

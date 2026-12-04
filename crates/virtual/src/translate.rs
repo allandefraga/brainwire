@@ -57,6 +57,21 @@ pub struct TranslateOptions {
     /// table reference, so it is the ISO-8601 text a stored graph holds (`ScalarKind::String`
     /// in `column_types`) for every comparison, function, key and entity id.
     pub temporal: BTreeMap<String, BTreeSet<String>>,
+    /// The attached cache database this transaction reads (`bwcache_<generation>`), built from
+    /// exactly its snapshot; `None` reads the source. Cache references carry no `AT (VERSION)`.
+    pub cache: Option<String>,
+}
+
+/// The cache table holding a vertex table's mapped columns sorted by key. The mapped name may
+/// be `file.schema.table`; `/` (never in a mapped name) replaces the dots, so it stays one part.
+pub fn cache_node_table(table: &str) -> String {
+    format!("n:{}", table.replace('.', "/"))
+}
+
+/// The copy of an edge table sorted by its source columns, or by its target columns.
+pub fn cache_edge_table(e: &EdgeTable, by_target: bool) -> String {
+    let side = if by_target { "t" } else { "s" };
+    format!("{side}:{}:{}", e.rel_type, e.table.replace('.', "/"))
 }
 
 /// Ordered SQL result columns per output field. A node is `key..., props..., [acl x6]` (the ACL
@@ -959,7 +974,9 @@ impl<'a> Cx<'a> {
                     vec![SelectItem::Star(vec![])],
                     Some(match t {
                         Tbl::V(v) => self.vertex_ref(v, &x),
-                        Tbl::E(e) => self.source_ref(&e.table, &x, None),
+                        Tbl::E(e) => {
+                            self.source_ref(&e.table, cache_edge_table(e, false), &x, None)
+                        }
                     }),
                 )
             };
@@ -1196,11 +1213,19 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn table_ref(&self, table: &str, alias: &str) -> TableRef {
-        TableRef {
-            name: table.into(),
-            alias: alias.into(),
-            at_version: self.opts.snapshot,
+    /// The source table, or its `cached` copy when the transaction reads a cache.
+    fn table_ref(&self, table: &str, cached: &str, alias: &str) -> TableRef {
+        match &self.opts.cache {
+            Some(db) => TableRef {
+                name: format!("{db}.main.{cached}"),
+                alias: alias.into(),
+                at_version: None,
+            },
+            None => TableRef {
+                name: table.into(),
+                alias: alias.into(),
+                at_version: self.opts.snapshot,
+            },
         }
     }
 
@@ -1212,7 +1237,14 @@ impl<'a> Cx<'a> {
 
     /// A table reference. Temporal columns read as their ISO-8601 text (`bw_iso`) and `filter`
     /// keeps only some rows; either makes it a CTE over the table, else it is the table itself.
-    fn source_ref(&mut self, table: &str, alias: &str, filter: Option<SqlExpr>) -> TableRef {
+    /// `cached` names the cache table read instead when the transaction has a cache.
+    fn source_ref(
+        &mut self,
+        table: &str,
+        cached: String,
+        alias: &str,
+        filter: Option<SqlExpr>,
+    ) -> TableRef {
         let replace: Vec<(SqlExpr, String)> = self
             .opts
             .temporal
@@ -1227,10 +1259,10 @@ impl<'a> Cx<'a> {
             })
             .collect();
         if replace.is_empty() && filter.is_none() {
-            return self.table_ref(table, alias);
+            return self.table_ref(table, &cached, alias);
         }
         let name = self.cte(if filter.is_some() { "v" } else { "t" });
-        let from = Some(self.table_ref(table, ""));
+        let from = Some(self.table_ref(table, &cached, ""));
         let select = Select {
             where_: filter,
             ..select_of(vec![SelectItem::Star(replace)], from)
@@ -1248,7 +1280,7 @@ impl<'a> Cx<'a> {
     /// when both endpoints are visible.
     fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
         if !self.acl_on() {
-            return self.source_ref(&v.table, alias, None);
+            return self.source_ref(&v.table, cache_node_table(&v.table), alias, None);
         }
         let c = |n: &Option<String>| {
             n.as_ref()
@@ -1273,7 +1305,8 @@ impl<'a> Cx<'a> {
                 args
             }
         };
-        self.source_ref(&v.table, alias, Some(call("bw_visible", args)))
+        let cached = cache_node_table(&v.table);
+        self.source_ref(&v.table, cached, alias, Some(call("bw_visible", args)))
     }
 
     fn column_ty(&self, table: &str, column: &str) -> Ty {
@@ -1658,7 +1691,7 @@ impl<'a> Cx<'a> {
     /// stored; no mapped column can take these names (a `:` is not an identifier character). A self-loop is one row, like the stored graph returns it. The two orientations
     /// are the rows of the table paired with 0 and 1 (`UNNEST`), then filtered.
     fn symmetric_edge(&mut self, e: &'a EdgeTable) -> String {
-        let table = self.source_ref(&e.table, "", None);
+        let table = self.source_ref(&e.table, cache_edge_table(e, false), "", None);
         let ints = [0, 1].map(|i| SqlExpr::Cast(bx(self.bind(Value::Int(i))), "BIGINT".into()));
         let both = self.cte("x");
         let items = vec![
@@ -1724,7 +1757,9 @@ impl<'a> Cx<'a> {
                 };
                 (name("s"), name("t"), t)
             } else {
-                let t = self.source_ref(&e.table, &ralias, None);
+                // The copy sorted by the endpoint the join reads: its row groups prune.
+                let cached = cache_edge_table(e, std::ptr::eq(n, &e.target));
+                let t = self.source_ref(&e.table, cached, &ralias, None);
                 (n.columns.clone(), f.columns.clone(), t)
             };
             let on = fold(

@@ -83,6 +83,7 @@ fn run(q: &str, params: &[(&str, Value)]) -> Result<Translation, TranslateError>
         snapshot: None,
         column_types: types(),
         temporal: BTreeMap::new(),
+        cache: None,
     };
     translate(
         &brainwire_cypher::parse(q).unwrap(),
@@ -661,6 +662,7 @@ fn gov(q: &str, filter: bool) -> Translation {
         snapshot: None,
         column_types: BTreeMap::new(),
         temporal: BTreeMap::new(),
+        cache: None,
     };
     translate(
         &brainwire_cypher::parse(q).unwrap(),
@@ -730,6 +732,7 @@ fn ungoverned_graph_filters_every_vertex_for_a_restricted_reader() {
         snapshot: None,
         column_types: types(),
         temporal: BTreeMap::new(),
+        cache: None,
     };
     let t = translate(
         &brainwire_cypher::parse("MATCH (c:Customer)-[:BOUGHT]->(p:Product) RETURN c, p.name")
@@ -1175,6 +1178,7 @@ fn a_property_read_across_labels_with_different_types_is_refused() {
         snapshot: None,
         column_types: types,
         temporal: BTreeMap::new(),
+        cache: None,
     };
     let r = translate(
         &brainwire_cypher::parse("MATCH (n) WITH n RETURN n.name AS x").unwrap(),
@@ -1386,6 +1390,7 @@ fn late_fetch_reads_the_pinned_snapshot_and_acl_columns() {
         snapshot: Some(4),
         column_types: BTreeMap::new(),
         temporal: BTreeMap::new(),
+        cache: None,
     };
     let t = translate(
         &brainwire_cypher::parse("MATCH (c:Customer) RETURN c LIMIT 2").unwrap(),

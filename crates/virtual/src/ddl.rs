@@ -16,6 +16,8 @@ struct Companion {
     #[serde(default)]
     governed: bool,
     #[serde(default)]
+    cache: bool,
+    #[serde(default)]
     acl: BTreeMap<String, AclColumns>,
 }
 
@@ -36,6 +38,7 @@ pub fn from_ddl(ddl: &str, companion_json: &str) -> Result<(String, VirtualMappi
         version: companion.version,
         source: companion.source,
         governed: companion.governed,
+        cache: companion.cache,
         nodes,
         edges,
     };
