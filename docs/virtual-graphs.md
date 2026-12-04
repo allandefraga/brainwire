@@ -500,9 +500,12 @@ overlap; no key is written twice) and the commit sequence advances once. The
 publish needs the store to itself, so no reader or writer of the same process is
 open across it. A load that stops before the ingest leaves the store unchanged;
 its scratch files are removed at the next open. During the ingest the store
-holds a `bulk_load_pending_v1` column family with the load's node id ranges:
-older binaries refuse to open the store while it exists, and the next open of
-this version deletes exactly the keys of those ranges, then the family. The
+holds a `bulk_load_pending_v1` column family with the load's node id ranges;
+the publishing commit deletes that record. Older binaries refuse to open the
+store while the family exists. The next open of this version drops it: when the
+record is still there, it first deletes exactly the keys of those ranges, and
+when it is gone (the commit landed) it touches no data. After any failure in
+the publish, the process stops writing to the store until it is reopened. The
 store is then as before the run, and the materialize marker makes the next run
 reconcile.
 

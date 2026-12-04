@@ -115,6 +115,11 @@ impl Committer {
         f()
     }
 
+    /// Stop every later commit until reopen, as after an ambiguous write.
+    pub(crate) fn mark_uncertain(&self) {
+        self.lock().unknown_write = true;
+    }
+
     /// Publish data written outside the transaction overlay as one commit
     /// (the bulk loader's ingest). `publish` runs under the committer lock, so
     /// no transaction begins or commits meanwhile, and fills a batch that is

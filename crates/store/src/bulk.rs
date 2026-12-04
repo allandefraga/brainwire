@@ -341,7 +341,9 @@ fn remove_scratch(dir: &Path) -> Result<(), String> {
 }
 
 /// At open: remove a stopped load's scratch files and undo a publish that
-/// did not finish, within the id ranges its pending record holds.
+/// did not finish, within the id ranges its pending record holds. A family
+/// without a record (the commit landed, or the record was never written) is
+/// dropped without touching data.
 pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreError> {
     remove_scratch(&path.join(SCRATCH_DIR)).map_err(StoreError::Corrupt)?;
     let Some(pending) = db.cf_handle(PENDING_FAMILY) else {
@@ -353,51 +355,41 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
             db.cf_handle(name)
                 .ok_or(StoreError::MissingColumnFamily(name))
         };
-        let meta = cf("meta")?;
-        // The counters move in the publishing commit: advanced means published.
-        let mut published = true;
-        for &(ty, first, next) in &ranges {
-            let stored = match db.get_cf(meta, crate::alloc::node_counter_key(TypeId(ty)))? {
-                Some(v) => v.as_slice().try_into().map(u64::from_be_bytes).ok(),
-                None => None,
-            };
-            published &= next == first || stored == Some(next);
-        }
-        if !published {
-            let mut batch = rocksdb::WriteBatch::default();
-            let ids: Vec<(u64, u64)> = ranges
-                .iter()
-                .map(|&(ty, first, next)| {
-                    let lo = NodeId::new(0, TypeId(ty), first)
-                        .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-                    Ok((lo.0, lo.0 + (next - first)))
-                })
-                .collect::<Result<_, StoreError>>()?;
-            let ours = |id: u64| ids.iter().any(|&(lo, hi)| lo <= id && id < hi);
-            // Node rows, ACLs and adjacency start with the node id.
-            for &(lo, hi) in &ids {
-                for family in ["node", "acl", "out", "in"] {
-                    batch.delete_range_cf(cf(family)?, lo.to_be_bytes(), hi.to_be_bytes());
-                }
+        // The publishing commit deletes the record: present means not published.
+        let mut batch = rocksdb::WriteBatch::default();
+        let ids: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(ty, first, next)| {
+                let lo = NodeId::new(0, TypeId(ty), first)
+                    .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+                Ok((lo.0, lo.0 + (next - first)))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        let ours = |id: u64| ids.iter().any(|&(lo, hi)| lo <= id && id < hi);
+        // Node rows, ACLs and adjacency start with the node id.
+        for &(lo, hi) in &ids {
+            for family in ["node", "acl", "out", "in"] {
+                batch.delete_range_cf(cf(family)?, lo.to_be_bytes(), hi.to_be_bytes());
             }
-            // Index keys end with the node id, pk values are the node id.
-            for (family, id_in_value) in [("idx", false), ("pk", true)] {
-                let handle = cf(family)?;
-                for item in db.iterator_cf(handle, rocksdb::IteratorMode::Start) {
-                    let (key, value) = item?;
-                    let id = if id_in_value { &value } else { &key };
-                    let tail = id.get(id.len().saturating_sub(8)..).unwrap_or_default();
-                    if let Ok(raw) = <[u8; 8]>::try_from(tail) {
-                        if ours(u64::from_be_bytes(raw)) {
-                            batch.delete_cf(handle, &key);
-                        }
+        }
+        // Index keys end with the node id, pk values are the node id.
+        for (family, id_in_value) in [("idx", false), ("pk", true)] {
+            let handle = cf(family)?;
+            for item in db.iterator_cf(handle, rocksdb::IteratorMode::Start) {
+                let (key, value) = item?;
+                let id = if id_in_value { &value } else { &key };
+                let tail = id.get(id.len().saturating_sub(8)..).unwrap_or_default();
+                if let Ok(raw) = <[u8; 8]>::try_from(tail) {
+                    if ours(u64::from_be_bytes(raw)) {
+                        batch.delete_cf(handle, &key);
                     }
                 }
             }
-            let mut opts = rocksdb::WriteOptions::default();
-            opts.set_sync(true);
-            db.write_opt(batch, &opts)?;
         }
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        batch.delete_cf(pending, PENDING_KEY);
+        db.write_opt(batch, &opts)?;
     }
     db.drop_cf(PENDING_FAMILY)?;
     Ok(())
@@ -447,6 +439,17 @@ impl Drop for PreparedLoad {
 thread_local! {
     /// Test hook: fail the publish after this many families were ingested.
     static STOP_AFTER_INGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test hook: fail at this point of `publish_bulk` (1 the record, 2 the drop).
+    static FAIL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn injected(_point: u8) -> Result<(), StoreError> {
+    #[cfg(test)]
+    if FAIL_AT.with(|f| f.get()) == _point {
+        FAIL_AT.with(|f| f.set(0));
+        return Err(StoreError::Corrupt("injected by the test hook".into()));
+    }
+    Ok(())
 }
 
 impl Database {
@@ -478,11 +481,24 @@ impl Database {
                 .collect::<Vec<_>>(),
         )
         .to_string();
-        self.db.create_cf(PENDING_FAMILY, &Options::default())?;
-        let mut sync = rocksdb::WriteOptions::default();
-        sync.set_sync(true);
-        self.db
-            .put_cf_opt(self.cf(PENDING_FAMILY)?, PENDING_KEY, record, &sync)?;
+        // From here a failure leaves the store uncertain: the handle stops
+        // writing until a reopen runs `recover`.
+        let created = self
+            .db
+            .create_cf(PENDING_FAMILY, &Options::default())
+            .map_err(StoreError::from)
+            .and_then(|()| injected(1))
+            .and_then(|()| {
+                let mut sync = rocksdb::WriteOptions::default();
+                sync.set_sync(true);
+                Ok(self
+                    .db
+                    .put_cf_opt(self.cf(PENDING_FAMILY)?, PENDING_KEY, record, &sync)?)
+            });
+        if let Err(error) = created {
+            self.committer.mark_uncertain();
+            return Err(error.into());
+        }
         let db = &*self;
         let seq = db.committer.publish_external(&db.db, |batch| {
             let mut ingest = IngestExternalFileOptions::default();
@@ -513,11 +529,17 @@ impl Database {
             if load.next_edge != load.first_edge {
                 batch.put_cf(meta, EDGE_COUNTER_KEY, load.next_edge.to_be_bytes());
             }
+            batch.delete_cf(db.cf(PENDING_FAMILY)?, PENDING_KEY);
             Ok(())
         })?;
-        // Published: a family left behind by a failed drop is dropped at the
-        // next open, which finds the counters advanced.
-        let _ = self.db.drop_cf(PENDING_FAMILY);
+        // Published. If the empty family cannot be dropped, the load stays
+        // committed; the handle stops writing and the next open drops it.
+        if injected(2)
+            .and_then(|()| Ok(self.db.drop_cf(PENDING_FAMILY)?))
+            .is_err()
+        {
+            self.committer.mark_uncertain();
+        }
         self.clear_id_cache_after_apply();
         load.published = true;
         let _ = remove_scratch(&load.scratch);
@@ -1220,6 +1242,69 @@ mod tests {
         let db = Database::open(dir.path(), &res).unwrap();
         assert!(!dir.path().join(SCRATCH_DIR).exists());
         assert_eq!(raw(&db), before);
+    }
+
+    fn has_pending_family(dir: &Path) -> bool {
+        rocksdb::DB::list_cf(&Options::default(), dir)
+            .unwrap()
+            .iter()
+            .any(|f| f == PENDING_FAMILY)
+    }
+
+    #[test]
+    fn a_publish_that_landed_keeps_its_data_when_the_family_was_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (res, mut db, catalog) = open(dir.path());
+        let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+        feed(&mut load);
+        let prepared = load.finish().unwrap();
+        db.publish_bulk(prepared).unwrap();
+        let published = raw(&db);
+        drop(db);
+        // The process died after the publishing commit, before the drop: the
+        // family exists and, its record deleted by that commit, is empty.
+        {
+            let mut opts = Options::default();
+            opts.create_if_missing(false);
+            let names = rocksdb::DB::list_cf(&opts, dir.path()).unwrap();
+            let mut raw_db = rocksdb::DB::open_cf(&opts, dir.path(), &names).unwrap();
+            raw_db.create_cf(PENDING_FAMILY, &opts).unwrap();
+        }
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert!(!has_pending_family(dir.path()));
+        assert_eq!(raw(&db), published);
+        check_invariants(&db).unwrap();
+    }
+
+    #[test]
+    fn a_failure_after_the_pending_family_exists_locks_the_handle() {
+        // 1: the record write fails; 2: the drop after a landed commit fails.
+        for point in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (res, mut db, catalog) = open(dir.path());
+            let before = raw(&db);
+            let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+            feed(&mut load);
+            let prepared = load.finish().unwrap();
+            FAIL_AT.with(|f| f.set(point));
+            let published = db.publish_bulk(prepared);
+            assert_eq!(published.is_ok(), point == 2, "point {point}");
+            // No write may move a counter before the reopen.
+            let mut txn = db.begin();
+            let wrote = merge_node(&mut txn, &catalog, "Tag", "t1", &Props::new())
+                .map(drop)
+                .map_err(drop)
+                .and_then(|()| txn.commit().map(drop).map_err(drop));
+            assert!(wrote.is_err(), "point {point}");
+            let after = raw(&db);
+            drop(db);
+            assert!(has_pending_family(dir.path()));
+            let db = Database::open(dir.path(), &res).unwrap();
+            assert!(!has_pending_family(dir.path()));
+            let expected = if point == 1 { before } else { after };
+            assert_eq!(raw(&db), expected, "point {point}");
+            check_invariants(&db).unwrap();
+        }
     }
 
     #[test]
