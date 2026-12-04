@@ -106,15 +106,49 @@ pub fn is_s3(path: &str) -> bool {
     matches!(url_scheme(path), Some("s3" | "s3a"))
 }
 
+/// `%XX` escapes decoded (invalid ones kept), so `%70assword` reads as `password`.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).and_then(|c| hex(*c)),
+            b.get(i + 2).and_then(|c| hex(*c)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A DuckLake catalog string must not carry a password: the mapping is stored and shown.
+/// Refused: a `password` keyword at a token boundary followed by `=` (spaces or tabs around
+/// it allowed, any case, also percent-encoded), and `user:password@` in a URI's user info.
 fn check_catalog(catalog: &str) -> Result<(), MappingError> {
-    let lower = catalog.to_ascii_lowercase();
-    let uri_password = lower.split_once("://").is_some_and(|(_, rest)| {
-        rest.split('/')
-            .next()
-            .is_some_and(|a| a.contains('@') && a.contains(':'))
+    let text = percent_decode(catalog).to_ascii_lowercase();
+    let boundary = |c: char| c.is_whitespace() || matches!(c, '?' | '&' | ';' | ':' | '\'' | '"');
+    let keyword = text.match_indices("password").any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + "password".len()..].trim_start();
+        before.is_none_or(boundary) && after.starts_with('=')
     });
-    if lower.contains("password=") || uri_password {
+    let userinfo = text.split_once("://").is_some_and(|(_, rest)| {
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        authority
+            .rsplit_once('@')
+            .is_some_and(|(u, _)| u.contains(':'))
+    });
+    if keyword || userinfo {
         return err(
             "ducklake catalog must not contain a password; set PGPASSWORD or use a .pgpass file"
                 .into(),
@@ -697,6 +731,17 @@ mod tests {
             "ducklake:postgres:dbname=l host=h password=s3cret",
             "postgres:dbname=l PASSWORD=x",
             "postgresql://u:pw@h/l",
+            "postgres:dbname=l password = x",
+            "postgres:dbname=l password\t=\tx",
+            "postgres:dbname=l\tPassWord =x",
+            "postgres:dbname=l password='x y'",
+            "postgres:password=x dbname=l",
+            "postgresql://u@h/l?password=x",
+            "postgresql://h/l?sslmode=require&password=x",
+            "postgresql://h/l?%70assword=x",
+            "postgresql://u%3Apw@h/l",
+            "postgresql://u:@h/l",
+            "postgresql://u:pw@[::1]/l",
         ] {
             let e = lake(bad, none.clone()).unwrap_err().to_string();
             assert!(
@@ -705,7 +750,15 @@ mod tests {
             );
         }
         assert!(lake("ducklake:postgres:dbname=l host=h user=u", none.clone()).is_ok());
-        assert!(lake("postgresql://u@h/l", none).is_ok());
+        assert!(lake("postgresql://u@h/l", none.clone()).is_ok());
+        for fine in [
+            "postgresql://u@[::1]/db",
+            "postgresql://[::1]:5432/db",
+            "ducklake:postgres:dbname=l host=h passfile=/x/.pgpass",
+            "postgres:dbname=password_db host=h",
+        ] {
+            assert!(lake(fine, none.clone()).is_ok(), "{fine}");
+        }
         // `s3` settings go with an s3:// data path.
         let e = VirtualMapping::from_json(
             r#"{"version":"1","source":{"kind":"ducklake","catalog":"x.db","data_path":"/d",
