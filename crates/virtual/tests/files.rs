@@ -287,3 +287,82 @@ fn files_mapping_errors() {
     let e = err(r#"{"u":{"format":"parquet","path":"/x"}}"#);
     assert!(e.contains("not declared"), "{e}");
 }
+
+#[test]
+fn files_path_rules() {
+    let err = |table: &str| {
+        VirtualMapping::from_json(&format!(
+            r#"{{"version":"1","source":{{"kind":"files","tables":{{"x":{table}}}}},
+              "nodes":[{{"label":"A","table":"x","key":["id"]}}]}}"#
+        ))
+        .unwrap_err()
+        .to_string()
+    };
+    for t in [
+        r#"{"format":"delta","path":"https://h/t"}"#,
+        r#"{"format":"parquet","path":"https://h/dir/"}"#,
+        r#"{"format":"parquet","path":"https://h/*.parquet"}"#,
+    ] {
+        let e = err(t);
+        assert!(
+            e.contains(r#"table "x""#) && e.contains("one Parquet file"),
+            "{e}"
+        );
+    }
+    for t in [
+        r#"{"format":"delta","path":"/d/a[1]/t"}"#,
+        r#"{"format":"parquet","path":"s3://b/a*/"}"#,
+    ] {
+        let e = err(t);
+        assert!(
+            e.contains(r#"table "x""#) && e.contains("cannot contain"),
+            "{e}"
+        );
+    }
+    // A glob path keeps working; one https file is accepted.
+    err_free(r#"{"format":"parquet","path":"/d/a*.parquet"}"#);
+    err_free(r#"{"format":"parquet","path":"https://h/f.parquet"}"#);
+}
+
+fn err_free(table: &str) {
+    VirtualMapping::from_json(&format!(
+        r#"{{"version":"1","source":{{"kind":"files","tables":{{"x":{table}}}}},
+          "nodes":[{{"label":"A","table":"x","key":["id"]}}]}}"#
+    ))
+    .unwrap();
+}
+
+#[test]
+fn files_s3_opens_without_credentials() {
+    let Some(ext) = ext_dir() else { return };
+    if !ext.join("v1.5.5/osx_arm64/aws.duckdb_extension").exists() {
+        eprintln!("skipped: no aws extension");
+        return;
+    }
+    // Run in a child with AWS_* removed: the test process env is shared.
+    if std::env::var_os("BW_CHILD").is_none() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "files_s3_opens_without_credentials",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("BW_CHILD", "1");
+        for (k, _) in std::env::vars() {
+            if k.starts_with("AWS_") {
+                cmd.env_remove(k);
+            }
+        }
+        assert!(cmd.status().unwrap().success());
+        return;
+    }
+    let spec = VirtualMapping::from_json(
+        r#"{"version":"1","source":{"kind":"files","region":"us-east-1",
+          "tables":{"x":{"format":"parquet","path":"s3://bucket/x/"}}},
+          "nodes":[{"label":"A","table":"x","key":["id"]}]}"#,
+    )
+    .unwrap();
+    let src = DuckSource::open(&spec.source, &options(Some(ext))).unwrap();
+    // Missing credentials surface when the table is read.
+    assert!(src.begin(None).is_err());
+}

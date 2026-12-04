@@ -144,19 +144,26 @@ graph LR
   or ends with `/` (remote) reads every `*.parquet` under it with Hive
   partitioning (`region=eu/` becomes a `region` column); a path with `*`, `?` or
   `[` is a glob used as given; any other path is one file. `region` is optional
-  and goes to the S3 secret.
+  and goes to the S3 secret. A Delta path and a Parquet directory path cannot
+  contain `*`, `?`, `[` or `]` (they are listed with a glob). An `https://` path
+  cannot be listed: it must name one Parquet file, with no trailing `/` and no
+  glob.
 
   Credentials are never in the mapping. A remote path makes the source create a
   `credential_chain` secret at open (S3, GCS or Azure by scheme): the
   environment, profile files and instance roles of the server's host decide
-  access. `https://` needs none.
+  access. The secret refreshes itself (`REFRESH auto`) and is not validated at
+  open, so a host without credentials still opens the graph and the error
+  appears when a query reads the table. `https://` needs none.
 
   Each Bolt transaction reads one snapshot of every table, pinned when it
   begins: a Delta table at its latest version (the highest `_delta_log/*.json`
   file), a Parquet table at the files its listing matched. Files added later are
   seen by the next transaction, not mid-transaction. Pinning costs one listing
   per table per transaction; on a remote path that is one object-store LIST
-  call per table per transaction.
+  call per table per transaction. A Parquet table's file list is inlined into
+  each transaction's pinned view, so a table with many thousands of files makes
+  every transaction list them and send a long statement; compact small files.
 
   **Redshift.** Export each mapped table with
   `UNLOAD ('SELECT …') TO 's3://bucket/customers/' IAM_ROLE '…' FORMAT PARQUET`,

@@ -69,6 +69,17 @@ fn has_glob(path: &str) -> bool {
     path.contains(['*', '?', '['])
 }
 
+/// A path read as a prefix (a Delta table, a Parquet directory) is listed with a glob, so a
+/// glob character in it would silently match nothing.
+pub fn check_prefix(name: &str, path: &str) -> Result<(), MappingError> {
+    if path.contains(['*', '?', '[', ']']) {
+        return err(format!(
+            "table \"{name}\": a Delta table or Parquet directory path cannot contain * ? [ ]"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotSpec {
     Latest,
@@ -292,6 +303,19 @@ impl VirtualMapping {
                             FILE_SCHEMES.join(", ")
                         ));
                     }
+                }
+                let https = url_scheme(&t.path) == Some("https");
+                if https
+                    && (t.format != FileFormat::Parquet
+                        || t.path.ends_with('/')
+                        || has_glob(&t.path))
+                {
+                    return err(format!(
+                        "table \"{name}\": https paths must name one Parquet file"
+                    ));
+                }
+                if t.format == FileFormat::Delta || t.path.ends_with('/') {
+                    check_prefix(name, &t.path)?;
                 }
             }
             let used = self

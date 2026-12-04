@@ -1,6 +1,6 @@
 //! DuckDB and DuckLake source: read-only, snapshot-pinned, ACL by the Rust visibility rule.
 use crate::error::VirtualError;
-use crate::mapping::{url_scheme, FileFormat, FileTable, SnapshotSpec, SourceSpec};
+use crate::mapping::{check_prefix, url_scheme, FileFormat, FileTable, SnapshotSpec, SourceSpec};
 use crate::translate::ScalarKind;
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::value::Value;
@@ -379,18 +379,24 @@ fn files_setup(
         ext.push("aws");
         secrets.push(match region {
             Some(r) => format!(
-                "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION {});",
+                "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none, REGION {});",
                 quote(r)
             ),
-            None => "CREATE SECRET (TYPE s3, PROVIDER credential_chain);".into(),
+            None => "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none);".into(),
         });
     }
     if any(&["gs", "gcs"]) {
-        secrets.push("CREATE SECRET (TYPE gcs, PROVIDER credential_chain);".into());
+        secrets.push(
+            "CREATE SECRET (TYPE gcs, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
+                .into(),
+        );
     }
     if any(&["az", "azure", "abfss"]) {
         ext.push("azure");
-        secrets.push("CREATE SECRET (TYPE azure, PROVIDER credential_chain);".into());
+        secrets.push(
+            "CREATE SECRET (TYPE azure, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
+                .into(),
+        );
     }
     if ext.is_empty() {
         return Ok(String::new());
@@ -425,6 +431,7 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, Virt
     let base = t.path.trim_end_matches('/');
     let body = match t.format {
         FileFormat::Delta => {
+            check_prefix(name, &t.path).map_err(|e| VirtualError::Mapping(e.0))?;
             let version = glob(conn, &format!("{base}/_delta_log/*.json"))?
                 .iter()
                 .filter_map(|f| {
@@ -441,12 +448,18 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, Virt
         FileFormat::Parquet => {
             let dir = t.path.ends_with('/')
                 || (url_scheme(&t.path).is_none() && Path::new(&t.path).is_dir());
-            let pattern = if dir {
-                format!("{base}/**/*.parquet")
+            let files = if url_scheme(&t.path) == Some("https") {
+                // Not listable: the one file the mapping names.
+                vec![t.path.clone()]
             } else {
-                t.path.clone()
+                let pattern = if dir {
+                    check_prefix(name, &t.path).map_err(|e| VirtualError::Mapping(e.0))?;
+                    format!("{base}/**/*.parquet")
+                } else {
+                    t.path.clone()
+                };
+                glob(conn, &pattern)?
             };
-            let files = glob(conn, &pattern)?;
             if files.is_empty() {
                 return Err(src(format!(
                     "table \"{name}\": no Parquet files at {}",
