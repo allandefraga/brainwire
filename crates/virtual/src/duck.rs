@@ -932,7 +932,11 @@ fn convert(v: DValue, utc: bool) -> Result<Value, VirtualError> {
                 .map(|v| convert(v, false))
                 .collect::<Result<_, _>>()?,
         ),
-        other => return Err(src(format!("unsupported source value {other:?}"))),
+        // The type only: a cell's value does not belong in an error.
+        other => {
+            let t = format!("{:?}", other.data_type());
+            return Err(src(format!("unsupported source value of type {t}")));
+        }
     })
 }
 
