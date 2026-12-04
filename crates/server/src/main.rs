@@ -261,6 +261,12 @@ enum VgraphCommands {
         /// Rows per store transaction (1 to 100000).
         #[arg(long, default_value_t = 2000)]
         batch_size: usize,
+        /// Load a first run through store transactions instead of the bulk loader.
+        #[arg(long)]
+        no_bulk: bool,
+        /// Memory budget of the bulk loader's buffers and key maps (for example 2GiB).
+        #[arg(long, default_value = "2GiB")]
+        bulk_memory: crate::size::ByteSize,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -544,8 +550,16 @@ fn main() {
                 into,
                 full,
                 batch_size,
+                no_bulk,
+                bulk_memory,
                 config,
-            } => admin::vgraph_materialize(&name, &into, full, batch_size, config.as_deref()),
+            } => admin::vgraph_materialize(
+                &name,
+                &into,
+                (full, batch_size),
+                (!no_bulk, bulk_memory.0),
+                config.as_deref(),
+            ),
         },
         Commands::Db { command } => match command {
             DbCommands::List { config } => admin::list(config.as_deref()),

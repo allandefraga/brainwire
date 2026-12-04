@@ -737,12 +737,17 @@ pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
 pub fn vgraph_materialize(
     name: &str,
     into: &str,
-    full: bool,
-    batch_size: usize,
+    (full, batch_size): (bool, usize),
+    (bulk, bulk_memory): (bool, u64),
     config: Option<&Path>,
 ) -> Result<(), String> {
     let config = crate::materialize::offline_budget(&load_with_sources(config)?);
-    let options = crate::materialize::MaterializeOptions { full, batch_size };
+    let options = crate::materialize::MaterializeOptions {
+        full,
+        batch_size,
+        bulk,
+        bulk_memory: usize::try_from(bulk_memory).unwrap_or(usize::MAX),
+    };
     let report = crate::materialize::materialize(&config, name, into, &options)?;
     println!(
         "{}",
@@ -755,8 +760,8 @@ pub fn vgraph_materialize(
 pub fn vgraph_materialize(
     _: &str,
     _: &str,
-    _: bool,
-    _: usize,
+    _: (bool, usize),
+    _: (bool, u64),
     _: Option<&Path>,
 ) -> Result<(), String> {
     no_virtual_support()

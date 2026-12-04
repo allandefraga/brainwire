@@ -679,10 +679,11 @@ pub(crate) fn decode_node(bytes: &[u8]) -> Result<(String, Row), StoreError> {
 }
 
 pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
-    match props
-        .keys()
-        .find(|k| k.to_ascii_lowercase().starts_with("acl_"))
-    {
+    match props.keys().find(|k| {
+        k.as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"acl_"))
+    }) {
         Some(k) => Err(GraphError::ReservedProperty(k.clone())),
         None => Ok(()),
     }

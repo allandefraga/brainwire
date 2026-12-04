@@ -103,6 +103,10 @@ impl Sorter {
     }
 
     /// Sort the buffer and write it as one run; frees the buffer.
+    // ponytail: no merge phase. Runs of one family may overlap and then land in
+    // L0, which RocksDB compacts after the load; past ~64 overlapping runs per
+    // family (data far above the budget) later writes stall until it catches
+    // up. A k-way merge of the runs is the upgrade if that matters.
     fn spill(&mut self, path: PathBuf) -> Result<(), StoreError> {
         if self.entries.is_empty() {
             return Ok(());
