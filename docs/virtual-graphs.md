@@ -530,6 +530,10 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   is not counted toward the query timeout, but time the server spends computing
   the next page while the client is idle is. DuckDB's own memory is per graph
   and spills to disk up to a cap (see section 1).
+- A restricted reader's principals are written into the SQL as a literal list
+  in every vertex reference (up to four times each), so a reader with
+  thousands of principals makes every query's SQL, and its planning, larger
+  and slower.
 - Each distinct node or relationship a result returns keeps an identity entry
   (about 64 bytes plus its key) until the result ends, and these count toward
   the per-query memory limit: a result returning more distinct entities than the

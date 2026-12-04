@@ -9,7 +9,10 @@
   over 1,000,000-row tables went from 102 ms to 17 ms over Bolt (126 ms to
   26 ms for a restricted reader). A transaction reads
   the cache only when it was built from its own snapshot; otherwise it reads the
-  source and a rebuild starts in the background. EXPLAIN gains a `cache` column.
+  source and a rebuild starts in the background (one build at a time across the
+  server). A `files` snapshot includes each Parquet file's size and modification
+  time, so a file overwritten under the same name is rebuilt; a graph reading
+  `https://` files cannot set `"cache": true`. EXPLAIN gains a `cache` column.
 - Virtual graphs have a `files` source: Parquet (a file, a glob or a
   Hive-partitioned directory) and Delta tables, local or in S3, GCS or Azure
   storage, read in place through DuckDB. Each Bolt transaction pins a Delta
@@ -22,10 +25,16 @@
   15 ms, `count(r)` by type 1.1 s to 0.39 s with the new thread default).
   Readers with document grants keep the Rust function.
 - Virtual graphs spill large joins, sorts and aggregates to
-  `data_dir/.vgraphs/.spill/` up to `server.virtual_duckdb_spill_mib` (default
-  4096; 0 turns it off) instead of failing at the DuckDB memory limit, and
-  `server.virtual_duckdb_threads` now defaults to 0, half the cores, at most 8
-  (was 2). A two-hop pattern from one node went from 196 ms to 96 ms.
+  `data_dir/.vgraphs/.spill/` (`serve/` for the server, `cli/` for `vgraph`
+  commands) up to `server.virtual_duckdb_spill_mib` (default 4096; 0 turns it
+  off) instead of failing at the DuckDB memory limit. A two-hop pattern from one
+  node went from 196 ms to 96 ms.
+- **Behaviour change:** `server.virtual_duckdb_threads` now defaults to 0, half
+  the cores, at most 8 (was 2); set `server.virtual_duckdb_threads = 2` to keep
+  the old behaviour. Values above 256 are now refused at startup. With spilling
+  turned off (`virtual_duckdb_spill_mib = 0`), more threads share the same
+  memory limit, so a query that fit before can fail with the memory error; set
+  the threads to `2` if memory errors appear.
 
 ## 0.28.0-beta.1 — experimental candidate
 
