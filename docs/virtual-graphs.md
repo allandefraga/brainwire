@@ -227,6 +227,10 @@ DuckLake catalog file and a local data path) are resolved against the directory
 (`db create` and `vgraph create` both refuse). Restart the server after
 `create` or `drop`.
 
+`status` opens every source and prints its counts. It exits with status 1 when
+any source failed to open or check (the JSON array is still printed), and prints
+`no virtual graphs defined` when there are none.
+
 ## 4. Query over Bolt
 
 Select the graph by name like any other graph; grants are per graph name, as for

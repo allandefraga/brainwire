@@ -566,8 +566,10 @@ fn missing_source_does_not_block_other_graphs() {
     let lost = create_graph(root, "lost", false);
     create_graph(root, "shop", false);
     std::fs::remove_file(&lost).unwrap();
-    let status: serde_json::Value =
-        serde_json::from_str(&ok(run(root, &["vgraph", "status", "--json"]))).unwrap();
+    // A failed source makes `status` exit 1 but still print the report.
+    let out = run(root, &["vgraph", "status", "--json"]);
+    assert!(!out.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let state = |name: &str| {
         status
             .as_array()
@@ -1056,4 +1058,19 @@ fn create_and_drop_say_to_restart_only_when_a_server_runs() {
     let _lock = hold_server_lock(root);
     assert!(ok(create("live")).contains("restart it to load"));
     assert!(ok(run(root, &["vgraph", "drop", "live"])).contains("restart it to unload"));
+}
+
+#[test]
+fn status_exits_nonzero_when_a_source_fails_and_says_when_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(ok(run(root, &["vgraph", "status"])).contains("no virtual graphs defined"));
+    let db = create_graph(root, "shop", false);
+    ok(run(root, &["vgraph", "status"]));
+    std::fs::remove_file(&db).unwrap();
+    let out = run(root, &["vgraph", "status", "--json"]);
+    assert!(!out.status.success(), "{out:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["status"], "failed");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 virtual graph(s) failed"));
 }

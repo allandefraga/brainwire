@@ -719,6 +719,7 @@ fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::V
 }
 
 /// `brainwire vgraph status`: opens each source and reports its counts, or why it failed.
+/// Exits nonzero when any source failed.
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::{catalog, check, duck::DuckSource};
@@ -744,9 +745,13 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
             }
         });
     }
+    let failed = rows.iter().filter(|row| row["status"] == "failed").count();
     if json {
         println!("{}", serde_json::Value::Array(rows));
     } else {
+        if rows.is_empty() {
+            println!("no virtual graphs defined");
+        }
         for row in rows {
             match row["status"].as_str() {
                 Some("ok") => println!(
@@ -761,6 +766,9 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
                 ),
             }
         }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} virtual graph(s) failed"));
     }
     Ok(())
 }
