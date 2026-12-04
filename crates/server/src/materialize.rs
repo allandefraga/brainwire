@@ -2849,6 +2849,20 @@ mod tests {
             detect(&r, "BOUGHT"),
             ("file_fingerprint", Some("file unchanged"))
         );
+        // A file no table names comes and goes: nothing is hashed.
+        let other = fx.source.join("other.duckdb");
+        exec(&other, "CREATE TABLE t(a INTEGER)");
+        let r = step(&fx);
+        assert_eq!(
+            detect(&r, "Customer"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
+        std::fs::remove_file(&other).unwrap();
+        let r = step(&fx);
+        assert_eq!(
+            detect(&r, "BOUGHT"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
         // A purchase moves: only the sales file is hashed.
         exec(&sales, "UPDATE bought SET sku = 'p2' WHERE line = 1");
         let r = step(&fx);
@@ -3026,6 +3040,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_commit_left_in_the_write_ahead_log_is_hashed_and_read() {
+        let fx = fixture();
+        run(&fx);
+        no_feed(&fx, "hash");
+        exec(
+            &fx.source,
+            "PRAGMA disable_checkpoint_on_shutdown; SET wal_autocheckpoint = '1GB';
+             UPDATE customers SET name = 'Annie' WHERE id = 'c1';",
+        );
+        let mut wal = fx.source.as_os_str().to_owned();
+        wal.push(".wal");
+        assert!(Path::new(&wal).exists(), "the commit is only in the log");
+        for upserted in [1, 0] {
+            let r = step(&fx);
+            assert_eq!(detect(&r, "Customer"), ("hash", None));
+            assert!(reason(&r, "Customer").contains("write-ahead log"), "{r:?}");
+            assert_eq!(counts(&r, "Customer").0, upserted);
+        }
+        assert_eq!(
+            node(&graph(&fx, "mat"), "Customer", "c1").0["name"],
+            s("Annie")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_with_a_write_ahead_log_has_no_fingerprint() {
@@ -3092,6 +3131,8 @@ mod tests {
         ext: String,
         meta: PathBuf,
         data: PathBuf,
+        /// Small writes stay in the catalog (DuckLake's default) instead of Parquet files.
+        inline: bool,
     }
 
     impl Lake {
@@ -3100,16 +3141,25 @@ mod tests {
                 .unwrap()
                 .execute_batch(&format!(
                     "SET extension_directory='{}'; LOAD ducklake;
-                     ATTACH 'ducklake:{}' AS lk (DATA_PATH '{}'); USE lk; {sql}",
+                     ATTACH 'ducklake:{}' AS lk (DATA_PATH '{}'{}); USE lk; {sql}",
                     self.ext,
                     self.meta.display(),
-                    self.data.display()
+                    self.data.display(),
+                    if self.inline {
+                        ""
+                    } else {
+                        ", DATA_INLINING_ROW_LIMIT 0"
+                    }
                 ))
                 .unwrap();
         }
     }
 
     fn lake_fixture() -> Option<Lake> {
+        lake_fixture_of(true)
+    }
+
+    fn lake_fixture_of(inline: bool) -> Option<Lake> {
         let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
             // CI must never turn a missing extension directory into a silent pass.
             assert!(
@@ -3148,6 +3198,7 @@ mod tests {
             ext,
             meta,
             data,
+            inline,
         };
         lake.exec(SETUP);
         Some(lake)
@@ -3233,7 +3284,18 @@ mod tests {
 
     #[test]
     fn the_ducklake_feed_stores_what_hashing_stores() {
-        let Some(lake) = lake_fixture() else { return };
+        lake_oracle(true);
+    }
+
+    #[test]
+    fn the_ducklake_feed_over_parquet_files_stores_what_hashing_stores() {
+        lake_oracle(false);
+    }
+
+    fn lake_oracle(inline: bool) {
+        let Some(lake) = lake_fixture_of(inline) else {
+            return;
+        };
         let fx = &lake.fx;
         run(fx);
         no_feed(fx, "hash");
@@ -3325,6 +3387,53 @@ mod tests {
             .contains("repeats"));
         lake.exec("DELETE FROM products WHERE title = 'Twin'");
         step(fx);
+        // Two updates of one key; a row inserted then deleted; an unmapped column updated.
+        lake.exec(
+            "UPDATE customers SET city = 'Belem' WHERE id = 'c3';
+             UPDATE customers SET city = 'Bage' WHERE id = 'c3';
+             INSERT INTO customers VALUES ('t1', 'Tim', NULL, NULL, NULL);
+             DELETE FROM customers WHERE id = 't1';
+             UPDATE customers SET note = 'n' WHERE id = 'c2';",
+        );
+        let r = step(fx);
+        feed_everywhere(&r);
+        assert_eq!(counts(&r, "Customer"), (1, 0, 2, 0));
+        // Files added to the lake as they are: fed like an insert.
+        let extra = lake.data.join("..").join("extra.parquet");
+        exec(
+            &lake.data.join("..").join("scratch.duckdb"),
+            &format!(
+                "COPY (SELECT 'h1' AS sku, 'Hook' AS title, ['user:h'] AS acl) TO '{}'",
+                extra.display()
+            ),
+        );
+        lake.exec(&format!(
+            "CALL ducklake_add_data_files('lk', 'products', '{}')",
+            extra.display()
+        ));
+        let r = step(fx);
+        assert_eq!(detect(&r, "Product"), ("ducklake_feed", None));
+        assert_eq!(counts(&r, "Product").0, 1);
+        // Moving data between files or out of the catalog is more than row changes: hashed.
+        lake.exec("DELETE FROM products WHERE sku = 'h1'; INSERT INTO products VALUES ('h2', 'Hat', NULL);");
+        step(fx);
+        let mut hashed = 0;
+        for call in [
+            "ducklake_flush_inlined_data('lk')",
+            "ducklake_merge_adjacent_files('lk')",
+            "ducklake_rewrite_data_files('lk', delete_threshold => 0)",
+        ] {
+            lake.exec(&format!("CALL {call}"));
+            let r = step(fx);
+            for t in r.tables.values().filter(|t| t.change_detection == "hash") {
+                assert!(
+                    t.reason.as_deref().unwrap().contains("not only row"),
+                    "{call}"
+                );
+                hashed += 1;
+            }
+        }
+        assert!(hashed > 0, "a compaction or flush made a run hash");
         // The state's snapshot expired: the run hashes.
         lake.exec("UPDATE products SET title = 'Anvil 3' WHERE sku = 'p1'");
         lake.exec("CALL ducklake_expire_snapshots('lk', older_than => now())");
@@ -3338,6 +3447,6 @@ mod tests {
             "{:?}",
             r.tables["Product"].reason
         );
-        assert_eq!(counts(&r, "Product"), (1, 0, 1, 0));
+        assert_eq!(counts(&r, "Product"), (1, 0, 2, 0));
     }
 }
