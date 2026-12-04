@@ -31,7 +31,7 @@ use brainwire_store::graph::{self as store, NodeRecord};
 use brainwire_store::txn::{Cf, Txn};
 use brainwire_virtual::duck::{DuckSource, SourceTxn};
 use brainwire_virtual::export::{self, FullRow, Table};
-use brainwire_virtual::mapping::VirtualMapping;
+use brainwire_virtual::mapping::{SourceSpec, VirtualMapping};
 use serde::Serialize;
 
 use crate::config::Config;
@@ -44,6 +44,9 @@ pub struct MaterializeOptions {
     pub bulk: bool,
     /// Memory budget of the bulk loader's buffers and key maps, in bytes.
     pub bulk_memory: usize,
+    /// Read a DuckLake source's change feed and skip unchanged DuckDB files (`--no-feed` turns
+    /// it off: every row is hashed).
+    pub feed: bool,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -52,6 +55,14 @@ pub struct TableReport {
     pub deleted: u64,
     pub unchanged: u64,
     pub dangling: u64,
+    /// How the changed keys were found: `hash`, `ducklake_feed` or `file_fingerprint`.
+    pub change_detection: &'static str,
+    /// Why the table's keys were not read at all (`file unchanged`, `no changes`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<&'static str>,
+    /// Why a table that had a state was hashed instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +135,95 @@ fn marker_path(state: &Path) -> PathBuf {
 fn file_of(table: &str) -> String {
     let hex: String = table.bytes().map(|b| format!("{b:02x}")).collect();
     format!("{hex}.parquet")
+}
+
+/// An edge table's rows whose endpoints are not current nodes, kept so a later run can bring
+/// them back without reading the source.
+fn dangling_of(table: &str) -> String {
+    file_of(table).replace(".parquet", ".dangling.parquet")
+}
+
+/// What the state was built from: the mapping, the DuckLake snapshot, and each DuckDB file's
+/// fingerprint (`None`: it could not be proven unchanged later). A state without it, written
+/// by an older version, is hashed once.
+const SOURCE_FILE: &str = "source.json";
+
+#[derive(Serialize, serde::Deserialize, PartialEq)]
+struct SourceRecord {
+    mapping: serde_json::Value,
+    snapshot: Option<u64>,
+    files: BTreeMap<String, Option<String>>,
+}
+
+/// How a table's current keys are found this run.
+enum Plan {
+    /// Every source row hashed; why, when the state could have been used.
+    Hash(Option<String>),
+    /// The previous state with the DuckLake feed's touched keys applied (`Some(i)`: its
+    /// temporary tables `bw_keys_i`, `bw_cur_i` and `bw_rows_i`), or as it was (`None`).
+    Delta {
+        detect: &'static str,
+        feed: Option<usize>,
+    },
+}
+
+/// A DuckDB file's fingerprint: device, inode, size, modification and status-change times, and
+/// a digest of its first 12 KiB, the main header and both database headers, whose checkpoint
+/// counter changes at every checkpoint. A commit DuckDB has not checkpointed sits in the
+/// write-ahead log, so a file with a `.wal` next to it has none. The status-change time cannot
+/// be set back, so a file rewritten with its old modification time differs too.
+#[cfg(unix)]
+fn fingerprint(path: &Path) -> Option<String> {
+    use sha2::Digest;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let mut wal = path.as_os_str().to_owned();
+    wal.push(".wal");
+    if Path::new(&wal).exists() {
+        return None;
+    }
+    let mut head = Vec::with_capacity(12 << 10);
+    let file = std::fs::File::open(path).ok()?;
+    let m = file.metadata().ok()?;
+    file.take(12 << 10).read_to_end(&mut head).ok()?;
+    Some(format!(
+        "{}:{}:{}:{}.{}:{}.{}:{:x}",
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        sha2::Sha256::digest(&head)
+    ))
+}
+
+#[cfg(not(unix))]
+fn fingerprint(_: &Path) -> Option<String> {
+    None
+}
+
+/// Fingerprints of the DuckDB files a source reads, by path; taken before the source is opened,
+/// so a write after it shows up in the next run.
+fn fingerprints(source: &SourceSpec) -> BTreeMap<String, Option<String>> {
+    let SourceSpec::DuckDb { path } = source else {
+        return BTreeMap::new();
+    };
+    let files: Vec<PathBuf> = if path.is_dir() {
+        std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "duckdb"))
+            .collect()
+    } else {
+        vec![path.clone()]
+    };
+    files
+        .iter()
+        .map(|f| (f.display().to_string(), fingerprint(f)))
+        .collect()
 }
 
 /// The run's token, in the state and in the target store (its last transaction): a mismatch
@@ -607,6 +707,270 @@ fn graph_state(
     Ok(())
 }
 
+const FEED: &str = "ducklake_feed";
+const FILE: &str = "file_fingerprint";
+
+/// Snapshot changes that only add or remove rows; anything else in the range (a table created,
+/// altered or dropped, a compaction) makes the run hash.
+const FEED_CHANGES: [&str; 4] = [
+    "tables_inserted_into",
+    "tables_deleted_from",
+    "inlined_insert",
+    "inlined_delete",
+];
+
+/// Columns `ducklake_table_changes` puts before the table's own.
+const FEED_COLUMNS: [&str; 3] = ["snapshot_id", "rowid", "change_type"];
+
+fn source_name<'a>(t: Table<'a>) -> &'a str {
+    match t {
+        Table::Vertex(v) => &v.table,
+        Table::Edge(e) => &e.table,
+    }
+}
+
+/// Every mapped table: its state name and its mapping.
+fn tables(mapping: &VirtualMapping) -> Vec<(String, Table<'_>)> {
+    mapping
+        .nodes
+        .iter()
+        .map(|n| (node_table(&n.label), Table::Vertex(n)))
+        .chain(
+            mapping
+                .edges
+                .iter()
+                .map(|e| (edge_table(&e.rel_type), Table::Edge(e))),
+        )
+        .collect()
+}
+
+/// The state files of a table: its keys, and an edge table's dangling rows.
+fn state_files(table: &str) -> Vec<String> {
+    let mut files = vec![file_of(table)];
+    if table.starts_with("edge:") {
+        files.push(dangling_of(table));
+    }
+    files
+}
+
+fn scan_all(dir: &Path, files: &[String]) -> String {
+    let list: Vec<String> = files.iter().map(|f| lit(&dir.join(f))).collect();
+    format!("read_parquet([{}])", list.join(", "))
+}
+
+/// How each table's keys are found, for a run that starts from a complete state of its own.
+fn plan(
+    stxn: &mut SourceTxn,
+    mapping: &VirtualMapping,
+    state: &Path,
+    now: &SourceRecord,
+) -> Result<BTreeMap<String, Plan>, String> {
+    let all = tables(mapping);
+    let hash = |why: String| -> BTreeMap<String, Plan> {
+        all.iter()
+            .map(|(t, _)| (t.clone(), Plan::Hash(Some(why.clone()))))
+            .collect()
+    };
+    let previous: Option<SourceRecord> = std::fs::read(state.join(SOURCE_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let dangling_kept = mapping
+        .edges
+        .iter()
+        .all(|e| state.join(dangling_of(&edge_table(&e.rel_type))).is_file());
+    let Some(previous) = previous.filter(|_| dangling_kept) else {
+        return Ok(hash(
+            "the state has no source record (an older version wrote it)".into(),
+        ));
+    };
+    if previous.mapping != now.mapping {
+        return Ok(hash("the mapping changed".into()));
+    }
+    match &mapping.source {
+        SourceSpec::DuckLake { .. } => {
+            match lake_plan(stxn, &all, state, previous.snapshot, now.snapshot) {
+                Ok(Ok(plans)) => Ok(plans),
+                Ok(Err(why)) => Ok(hash(why)),
+                Err(e) => {
+                    // An error aborts the source transaction; the pinned snapshot stays.
+                    stxn.restart().map_err(src_err)?;
+                    Ok(hash(format!("the change feed failed: {e}")))
+                }
+            }
+        }
+        SourceSpec::DuckDb { path } => file_plan(stxn, &all, path, &previous.files, &now.files),
+        SourceSpec::Files { .. } => Ok(hash("Parquet and Delta tables are always hashed".into())),
+    }
+}
+
+/// The DuckLake change feed between the state's snapshot and this run's, per table, in
+/// temporary tables: `bw_feed_i` (the change rows), `bw_keys_i` (their keys and hashes),
+/// `bw_cur_i` (each touched key's row at this run's snapshot, if it has one) and `bw_rows_i`
+/// (those rows' columns). `Ok(Err(why))`: the run hashes instead.
+fn lake_plan(
+    stxn: &mut SourceTxn,
+    all: &[(String, Table<'_>)],
+    state: &Path,
+    previous: Option<u64>,
+    current: Option<u64>,
+) -> Result<Result<BTreeMap<String, Plan>, String>, String> {
+    let (Some(prev), Some(cur)) = (previous, current) else {
+        return Ok(Err("the state records no snapshot".into()));
+    };
+    if prev > cur {
+        return Ok(Err(format!(
+            "snapshot {cur} is older than the state's {prev}"
+        )));
+    }
+    let kept = format!("SELECT count(*) FROM lake.snapshots() WHERE snapshot_id = {prev}");
+    if count(stxn, &kept)? == 0 {
+        return Ok(Err(format!("snapshot {prev} is no longer in the catalog")));
+    }
+    let data = FEED_CHANGES.map(|k| format!("'{k}'")).join(", ");
+    let catalog = format!(
+        "SELECT snapshot_id, k FROM (SELECT snapshot_id, unnest(map_keys(changes)) AS k \
+         FROM lake.snapshots() WHERE snapshot_id > {prev} AND snapshot_id <= {cur}) \
+         WHERE k NOT IN ({data}) ORDER BY snapshot_id LIMIT 1"
+    );
+    let mut ddl = None;
+    stxn.for_each(&catalog, &[], &mut |row: Vec<Value>| {
+        ddl = Some(format!("snapshot {:?} has {}", row[0], text_at(&row, 1)));
+        Ok::<_, String>(())
+    })?;
+    if let Some(what) = ddl {
+        return Ok(Err(format!("{what}, not only row changes")));
+    }
+    let mut plans = BTreeMap::new();
+    for (i, (table, t)) in all.iter().enumerate() {
+        let name = source_name(*t);
+        let columns = stxn.columns(name).map_err(src_err)?;
+        if let Some((c, _)) = columns
+            .iter()
+            .find(|(c, _)| FEED_COLUMNS.contains(&c.as_str()))
+        {
+            return Ok(Err(format!(
+                "table {name} has a column {c}, a name the change feed uses"
+            )));
+        }
+        let parts: Vec<&str> = name.split('.').collect();
+        let (schema, base) = match parts.as_slice() {
+            [t] => ("main", *t),
+            [s, t] | ["lake", s, t] => (*s, *t),
+            _ => return Ok(Err(format!("table {name} is not in the lake"))),
+        };
+        let delta = |feed| Plan::Delta { detect: FEED, feed };
+        if prev == cur {
+            plans.insert(table.clone(), delta(None));
+            continue;
+        }
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        stxn.execute(&format!(
+            "CREATE OR REPLACE TEMP TABLE bw_feed_{i} AS SELECT * FROM \
+             ducklake_table_changes('lake', {}, {}, {}, {cur})",
+            q(schema),
+            q(base),
+            prev + 1
+        ))
+        .map_err(src_err)?;
+        if count(stxn, &format!("SELECT count(*) FROM bw_feed_{i}"))? == 0 {
+            plans.insert(table.clone(), delta(None));
+            continue;
+        }
+        let keys = export::keys_sql_from(stxn, *t, Some(&format!("bw_feed_{i}")), &FEED_COLUMNS)
+            .map_err(src_err)?;
+        // A key's row now: an inserted or updated row of the last snapshot that touched the key.
+        stxn.execute(&format!(
+            "CREATE OR REPLACE TEMP TABLE bw_keys_{i} AS {keys};
+             CREATE OR REPLACE TEMP TABLE bw_cur_{i} AS SELECT * EXCLUDE (bw_last) FROM \
+               (SELECT *, max(snapshot_id) OVER (PARTITION BY key) AS bw_last FROM bw_keys_{i}) \
+               WHERE snapshot_id = bw_last AND change_type IN ('insert', 'update_postimage');
+             CREATE OR REPLACE TEMP TABLE bw_rows_{i} AS \
+               SELECT f.* EXCLUDE (snapshot_id, rowid, change_type) FROM bw_feed_{i} AS f \
+               SEMI JOIN bw_cur_{i} AS c ON f.snapshot_id = c.snapshot_id \
+               AND f.rowid = c.rowid AND f.change_type = c.change_type;"
+        ))
+        .map_err(src_err)?;
+        // Rows per touched key before (the state) and after (before, plus inserted, minus
+        // deleted rows): a repeated key, or a count that disagrees with the row found, means
+        // keys do not identify rows, and only hashing every row is exact.
+        let before = scan_all(state, &state_files(table));
+        let repeated = count(
+            stxn,
+            &format!(
+                "SELECT count(*) FROM (SELECT coalesce(p.n, 0) AS before, \
+                 coalesce(p.n, 0) + f.net AS after, f.key IN (SELECT key FROM bw_cur_{i}) AS now \
+                 FROM (SELECT key, sum(CASE WHEN change_type IN ('insert', 'update_postimage') \
+                 THEN 1 ELSE -1 END) AS net FROM bw_keys_{i} GROUP BY key) AS f \
+                 LEFT JOIN (SELECT key, count(*) AS n FROM {before} \
+                 WHERE key IN (SELECT key FROM bw_keys_{i}) GROUP BY key) AS p USING (key)) \
+                 WHERE before > 1 OR after <> now::INTEGER"
+            ),
+        )?;
+        let plan = if repeated > 0 {
+            Plan::Hash(Some(
+                "a key changed by the feed repeats in the source".into(),
+            ))
+        } else {
+            delta(Some(i))
+        };
+        plans.insert(table.clone(), plan);
+    }
+    Ok(Ok(plans))
+}
+
+/// A DuckDB source: tables whose file has the fingerprint the state recorded keep their state.
+/// A table names its file by its first part in a directory (`file.schema.table`); a file that
+/// defines views is always hashed, since a view can read anything.
+fn file_plan(
+    stxn: &mut SourceTxn,
+    all: &[(String, Table<'_>)],
+    path: &Path,
+    previous: &BTreeMap<String, Option<String>>,
+    now: &BTreeMap<String, Option<String>>,
+) -> Result<BTreeMap<String, Plan>, String> {
+    let mut views = HashSet::new();
+    stxn.for_each(
+        "SELECT DISTINCT database_name FROM duckdb_views() WHERE NOT internal",
+        &[],
+        &mut |row: Vec<Value>| {
+            views.insert(text_at(&row, 0));
+            Ok::<_, String>(())
+        },
+    )?;
+    let hash = |why: &str| Plan::Hash(Some(why.into()));
+    Ok(all
+        .iter()
+        .map(|(table, t)| {
+            let name = source_name(*t);
+            let file = if path.is_dir() {
+                let parts: Vec<&str> = name.split('.').collect();
+                (parts.len() >= 2).then(|| path.join(format!("{}.duckdb", parts[0])))
+            } else {
+                Some(path.to_path_buf())
+            };
+            let plan = match file {
+                None => hash("the table names no file of the directory"),
+                Some(f) => {
+                    let stem = f.file_stem().unwrap_or_default().to_string_lossy();
+                    let key = f.display().to_string();
+                    match (previous.get(&key), now.get(&key)) {
+                        _ if views.contains(stem.as_ref()) => hash("its file defines views"),
+                        (_, Some(None)) => {
+                            hash("its file has a write-ahead log or cannot be fingerprinted")
+                        }
+                        (Some(Some(a)), Some(Some(b))) if a == b => Plan::Delta {
+                            detect: FILE,
+                            feed: None,
+                        },
+                        _ => hash("its file changed"),
+                    }
+                }
+            };
+            (table.clone(), plan)
+        })
+        .collect())
+}
+
 /// Materialize is an offline batch job: unless the operator set them (config file or
 /// environment), the target store's block cache is capped at 1 GiB and its memtables at
 /// 256 MiB instead of the server's sizes. Memtables set at or above the cap keep the cache as
@@ -680,6 +1044,7 @@ fn run_once(
     }
     let mapping =
         brainwire_virtual::catalog::load_one(data_dir, virtual_name).map_err(|e| e.to_string())?;
+    let files = fingerprints(&mapping.source);
     let source = DuckSource::open(
         &mapping.source,
         &crate::databases::duck_options(config, crate::databases::CLI_SPILL),
@@ -687,6 +1052,11 @@ fn run_once(
     .map_err(src_err)?;
     // One pinned source transaction for the whole run.
     let mut stxn = source.begin(None).map_err(src_err)?;
+    let record = SourceRecord {
+        mapping: serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
+        snapshot: stxn.snapshot(),
+        files,
+    };
     let ontology = export::ontology(
         &mapping,
         &export::property_types(&stxn, &mapping).map_err(src_err)?,
@@ -774,6 +1144,19 @@ fn run_once(
     } else {
         state.clone()
     };
+    let plans = if reconcile {
+        tables(&mapping)
+            .into_iter()
+            .map(|(t, _)| (t, Plan::Hash(None)))
+            .collect()
+    } else if !options.feed {
+        tables(&mapping)
+            .into_iter()
+            .map(|(t, _)| (t, Plan::Hash(Some("--no-feed".into()))))
+            .collect()
+    } else {
+        plan(&mut stxn, &mapping, &state, &record)?
+    };
     let names = ontology_props(&ontology);
     let mut writer = Writer {
         db: &db,
@@ -790,6 +1173,9 @@ fn run_once(
         previous: &previous,
         next: &next,
         scratch: &scratch,
+        plans: &plans,
+        ordered: !first_load,
+        moved: HashSet::new(),
         reports: BTreeMap::new(),
     };
     run.nodes(&mut writer)?;
@@ -801,6 +1187,9 @@ fn run_once(
     // The run's last transaction; its marker also covers the swap below, which is not atomic.
     let token = uuid::Uuid::new_v4().to_string().into_bytes();
     std::fs::write(next.join(TOKEN_FILE), &token).map_err(|e| format!("materialize state: {e}"))?;
+    let record = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    std::fs::write(next.join(SOURCE_FILE), record)
+        .map_err(|e| format!("materialize state: {e}"))?;
     let Writer {
         marker_created,
         bulk,
@@ -848,6 +1237,13 @@ struct Run<'a> {
     /// This run's state directory.
     next: &'a Path,
     scratch: &'a Path,
+    /// By table (`node:Label`, `edge:TYPE`).
+    plans: &'a BTreeMap<String, Plan>,
+    /// Rows go to the store in key order: every run but a first load, so two runs that write
+    /// the same rows give them the same ids.
+    ordered: bool,
+    /// Labels that gained or lost keys in this run.
+    moved: HashSet<String>,
     /// By label or relationship type.
     reports: BTreeMap<String, TableReport>,
 }
@@ -855,6 +1251,10 @@ struct Run<'a> {
 impl Run<'_> {
     fn current_of(&self, table: &str) -> PathBuf {
         self.next.join(file_of(table))
+    }
+
+    fn diff_of(&self, table: &str) -> PathBuf {
+        self.scratch.join(format!("diff-{}", file_of(table)))
     }
 
     /// Joins this run's keys of `table` with the last run's and writes every key that is new,
@@ -871,7 +1271,7 @@ impl Run<'_> {
              WHERE p.key IS NULL OR c.key IS NULL OR p.hash IS DISTINCT FROM c.hash",
             scan(&self.current_of(table))
         );
-        let file = self.scratch.join(format!("diff-{}", file_of(table)));
+        let file = self.diff_of(table);
         copy(self.stxn, &query, &file)?;
         let diff = scan(&file);
         let changed = count(
@@ -881,20 +1281,98 @@ impl Run<'_> {
         Ok((changed, diff))
     }
 
+    /// A table whose keys did not change: the last run's state files, linked into this run's,
+    /// and an empty diff. Returns the kept keys and the dangling rows.
+    fn carry(&mut self, table: &str) -> Result<(u64, u64), String> {
+        for f in state_files(table) {
+            let (from, to) = (self.previous.join(&f), self.next.join(&f));
+            if std::fs::hard_link(&from, &to).is_err() {
+                std::fs::copy(&from, &to).map_err(|e| format!("materialize state: {e}"))?;
+            }
+        }
+        let none = "NULL::VARCHAR";
+        copy(
+            self.stxn,
+            &format!(
+                "SELECT {none} AS old_key, {none} AS old_source, {none} AS old_target, \
+                 {none} AS key, {none} AS source, {none} AS target WHERE false"
+            ),
+            &self.diff_of(table),
+        )?;
+        let rows = |f: String| format!("SELECT count(*) FROM {}", scan(&self.next.join(f)));
+        let kept = count(self.stxn, &rows(file_of(table)))?;
+        let dangling = if table.starts_with("edge:") {
+            count(self.stxn, &rows(dangling_of(table)))?
+        } else {
+            0
+        };
+        Ok((kept, dangling))
+    }
+
+    /// The report's detection fields for a table.
+    fn report_of(&self, table: &str, carried: bool) -> TableReport {
+        let (change_detection, reason) = match &self.plans[table] {
+            Plan::Hash(why) => ("hash", why.clone()),
+            Plan::Delta { detect, .. } => (*detect, None),
+        };
+        let skipped = carried.then_some(if change_detection == FILE {
+            "file unchanged"
+        } else {
+            "no changes"
+        });
+        TableReport {
+            change_detection,
+            skipped,
+            reason,
+            ..TableReport::default()
+        }
+    }
+
+    /// The SQL of this run's keys of a table that has a feed: the last run's (`files` of the
+    /// state) without the touched keys, and the touched keys' rows now.
+    fn delta_keys(&self, table: &str, i: usize) -> String {
+        format!(
+            "SELECT key, hash, source, target FROM {} WHERE key NOT IN (SELECT key FROM bw_keys_{i}) \
+             UNION ALL SELECT key, hash, source, target FROM bw_cur_{i}",
+            scan_all(self.previous, &state_files(table))
+        )
+    }
+
     /// Upserts new and changed nodes and writes each label's current keys.
     fn nodes(&mut self, w: &mut Writer) -> Result<(), RunError> {
         for v in &self.mapping.nodes {
             let table = node_table(&v.label);
-            let keys = export::keys_sql(self.stxn, Table::Vertex(v)).map_err(src_err)?;
+            let feed = match &self.plans[&table] {
+                Plan::Delta { feed: None, .. } => {
+                    let (kept, _) = self.carry(&table)?;
+                    let mut report = self.report_of(&table, true);
+                    report.unchanged = kept;
+                    self.reports.insert(v.label.clone(), report);
+                    continue;
+                }
+                Plan::Delta { feed: Some(i), .. } => Some(*i),
+                Plan::Hash(_) => None,
+            };
+            let keys = match feed {
+                Some(i) => self.delta_keys(&table, i),
+                None => export::keys_sql(self.stxn, Table::Vertex(v)).map_err(src_err)?,
+            };
             let current = copy(self.stxn, &keys, &self.current_of(&table))?;
             let (changed, diff) = self.diff(&table)?;
+            let presence =
+                format!("SELECT count(*) FROM {diff} WHERE old_key IS NULL OR key IS NULL");
+            if count(self.stxn, &presence)? > 0 {
+                self.moved.insert(v.label.clone());
+            }
             let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
             let mut report = TableReport {
                 unchanged: current.saturating_sub(changed),
-                ..TableReport::default()
+                ..self.report_of(&table, false)
             };
             let governed = self.mapping.governed && v.acl.is_some();
             let names = &self.names[&table];
+            let rows = feed.map(|i| format!("bw_rows_{i}"));
+            let ordered = self.ordered;
             if let (true, Some(load)) = (changed > 0, w.bulk.as_mut()) {
                 // The transactional branch's scan, so rows (and ids) come in the same order.
                 let only = (changed < current).then_some(only.as_str());
@@ -911,10 +1389,19 @@ impl Run<'_> {
                 )?;
             } else if changed > 0 {
                 // Every key changed (a first load): one plain scan, no join.
-                let only = (changed < current).then_some(only.as_str());
+                let only = (changed < current || rows.is_some()).then_some(only.as_str());
                 in_batches(
                     self.batch,
-                    |push| export::full_rows(self.stxn, Table::Vertex(v), only, push),
+                    |push| {
+                        export::full_rows_from(
+                            self.stxn,
+                            Table::Vertex(v),
+                            rows.as_deref(),
+                            only,
+                            ordered,
+                            push,
+                        )
+                    },
                     |full| {
                         #[cfg(test)]
                         FULL_ROWS.with(|c| c.set(c.get() + full.len() as u64));
@@ -954,18 +1441,48 @@ impl Run<'_> {
         for e in &self.mapping.edges {
             let table = edge_table(&e.rel_type);
             let (sl, tl) = (e.source.label.as_str(), e.target.label.as_str());
-            let mut report = TableReport::default();
-            // Every keyed row, then those whose endpoints are both current nodes.
-            let keys = export::keys_sql(self.stxn, Table::Edge(e)).map_err(src_err)?;
-            let all = count(self.stxn, &format!("SELECT count(*) FROM ({keys})"))?;
-            let query = format!(
-                "SELECT * FROM ({keys}) AS k WHERE k.source IN (SELECT key FROM {}) \
-                 AND k.target IN (SELECT key FROM {})",
+            // Every keyed row, as the source has them or as the state and the feed give them.
+            let (keys, feed) = match &self.plans[&table] {
+                Plan::Hash(_) => (
+                    export::keys_sql(self.stxn, Table::Edge(e)).map_err(src_err)?,
+                    None,
+                ),
+                Plan::Delta { feed: Some(i), .. } => (self.delta_keys(&table, *i), Some(*i)),
+                // Untouched, and so are its endpoints' key sets: nothing to read.
+                Plan::Delta { feed: None, .. }
+                    if !self.moved.contains(sl) && !self.moved.contains(tl) =>
+                {
+                    let (kept, dangling) = self.carry(&table)?;
+                    let mut report = self.report_of(&table, true);
+                    (report.unchanged, report.dangling) = (kept, dangling);
+                    self.reports.insert(e.rel_type.clone(), report);
+                    continue;
+                }
+                Plan::Delta { feed: None, .. } => (
+                    format!(
+                        "SELECT key, hash, source, target FROM {}",
+                        scan_all(self.previous, &state_files(&table))
+                    ),
+                    None,
+                ),
+            };
+            let mut report = self.report_of(&table, false);
+            // Those whose endpoints are both current nodes are kept; the others are dangling.
+            let both = format!(
+                "k.source IN (SELECT key FROM {}) AND k.target IN (SELECT key FROM {})",
                 scan(&self.current_of(&node_table(sl))),
                 scan(&self.current_of(&node_table(tl)))
             );
-            let kept = copy(self.stxn, &query, &self.current_of(&table))?;
-            report.dangling = all - kept;
+            let kept = copy(
+                self.stxn,
+                &format!("SELECT * FROM ({keys}) AS k WHERE {both}"),
+                &self.current_of(&table),
+            )?;
+            report.dangling = copy(
+                self.stxn,
+                &format!("SELECT * FROM ({keys}) AS k WHERE NOT coalesce({both}, false)"),
+                &self.next.join(dangling_of(&table)),
+            )?;
             let (changed, diff) = self.diff(&table)?;
             // Written before, and now gone, dangling or moved: (source, target, key, gone).
             let stale = format!(
@@ -1000,7 +1517,32 @@ impl Run<'_> {
             )?;
             let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
             report.unchanged = kept.saturating_sub(changed);
+            // A feed's changed rows are in `bw_rows_i`, except rows it did not touch that are
+            // no longer dangling: those are read from the source with them.
+            let rows = match feed {
+                Some(i) if changed > 0 => {
+                    let back = format!(
+                        "(SELECT key FROM {diff} WHERE key IS NOT NULL \
+                         AND key NOT IN (SELECT key FROM bw_keys_{i}))"
+                    );
+                    if count(self.stxn, &format!("SELECT count(*) FROM {back}"))? > 0 {
+                        let source =
+                            export::rows_sql(self.stxn, Table::Edge(e), &back).map_err(src_err)?;
+                        self.stxn
+                            .execute(&format!(
+                                "CREATE OR REPLACE TEMP TABLE bw_back_{i} AS \
+                                 SELECT * FROM bw_rows_{i} UNION ALL {source}"
+                            ))
+                            .map_err(src_err)?;
+                        Some(format!("bw_back_{i}"))
+                    } else {
+                        Some(format!("bw_rows_{i}"))
+                    }
+                }
+                _ => None,
+            };
             let names = &self.names[&table];
+            let ordered = self.ordered;
             if let (true, Some(load)) = (changed > 0, w.bulk.as_mut()) {
                 let repeated = repeated_keys(self.stxn, &self.current_of(&table))?;
                 report.upserted = pipeline(
@@ -1020,7 +1562,16 @@ impl Run<'_> {
             } else if changed > 0 {
                 in_batches(
                     self.batch,
-                    |push| export::full_rows(self.stxn, Table::Edge(e), Some(&only), push),
+                    |push| {
+                        export::full_rows_from(
+                            self.stxn,
+                            Table::Edge(e),
+                            rows.as_deref(),
+                            Some(&only),
+                            ordered,
+                            push,
+                        )
+                    },
                     |full| {
                         #[cfg(test)]
                         FULL_ROWS.with(|c| c.set(c.get() + full.len() as u64));
@@ -1170,6 +1721,7 @@ mod tests {
             batch_size,
             bulk: true,
             bulk_memory: brainwire_store::bulk::DEFAULT_BUDGET,
+            feed: true,
         }
     }
 
@@ -1450,7 +2002,11 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
-        assert_eq!(files.len(), 4, "one file per mapped table, and the token");
+        assert_eq!(
+            files.len(),
+            6,
+            "one file per mapped table, the dangling rows, the token and the source record"
+        );
         for f in files {
             assert_eq!(mode(&f), 0o600, "{}", f.display());
         }
@@ -1816,5 +2372,418 @@ mod tests {
         assert!(r.bulk_fallback.unwrap().contains("budget"));
         assert_eq!(graph(&fx, "small"), graph(&fx, "plain"));
         assert_eq!(content(&fx, "small"), content(&fx, "plain"));
+    }
+
+    fn no_feed(fx: &Fx, target: &str) -> Report {
+        let mut options = opts(false, 2000);
+        options.feed = false;
+        materialize(&fx.config, "shop", target, &options).unwrap()
+    }
+
+    /// `(change_detection, skipped)` of a table.
+    fn detect(r: &Report, table: &str) -> (&'static str, Option<&'static str>) {
+        (r.tables[table].change_detection, r.tables[table].skipped)
+    }
+
+    /// The oracle: a run that used the feed or skipped files left the same stored graph, every
+    /// column family, and reported the same counts, as a run that hashed every row.
+    fn same(fx: &Fx, fast: &Report, hashed: &Report) {
+        assert_eq!(content(fx, "mat"), content(fx, "hash"));
+        assert_eq!(graph(fx, "mat"), graph(fx, "hash"));
+        for table in hashed.tables.keys() {
+            assert_eq!(counts(fast, table), counts(hashed, table), "{table}");
+        }
+    }
+
+    /// Runs `mat` (feed and fingerprints on) and `hash` (`--no-feed`) and compares them.
+    fn step(fx: &Fx) -> Report {
+        let fast = run(fx);
+        let hashed = no_feed(fx, "hash");
+        for t in hashed.tables.values() {
+            assert_eq!(t.change_detection, "hash");
+        }
+        same(fx, &fast, &hashed);
+        fast
+    }
+
+    /// The same shop as a directory: nodes in `nodes.duckdb`, purchases in `sales.duckdb`.
+    fn dir_fixture() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let (setup, sales) = SETUP.split_once("CREATE TABLE bought").unwrap();
+        exec(&src.join("nodes.duckdb"), setup);
+        exec(
+            &src.join("sales.duckdb"),
+            &format!("CREATE TABLE bought{sales}"),
+        );
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().join("data");
+        config.memory.cache = crate::size::ByteSize(64 << 20);
+        config.memory.memtables = crate::size::ByteSize(16 << 20);
+        let json = MAPPING
+            .replace("PATH", &src.display().to_string())
+            .replace("\"customers\"", "\"nodes.main.customers\"")
+            .replace("\"products\"", "\"nodes.main.products\"")
+            .replace("\"bought\"", "\"sales.main.bought\"");
+        brainwire_virtual::catalog::save(
+            &config.server.data_dir,
+            "shop",
+            &VirtualMapping::from_json(&json).unwrap(),
+        )
+        .unwrap();
+        Fx {
+            config,
+            source: src,
+            _dir: dir,
+        }
+    }
+
+    #[test]
+    fn a_run_over_an_unchanged_file_reads_no_keys() {
+        let fx = fixture();
+        run(&fx);
+        no_feed(&fx, "hash");
+        FULL_ROWS.with(|c| c.set(0));
+        let r = step(&fx);
+        assert_eq!(FULL_ROWS.with(|c| c.get()), 0);
+        for t in ["Customer", "Product", "BOUGHT"] {
+            assert_eq!(detect(&r, t), ("file_fingerprint", Some("file unchanged")));
+        }
+        assert_eq!(counts(&r, "BOUGHT"), (0, 0, 3, 1));
+        // One file: any change hashes every table of it.
+        exec(
+            &fx.source,
+            "UPDATE customers SET name = 'Annie' WHERE id = 'c1'",
+        );
+        let r = step(&fx);
+        assert_eq!(detect(&r, "Product"), ("hash", None));
+        assert_eq!(
+            r.tables["Product"].reason.as_deref(),
+            Some("its file changed")
+        );
+        assert_eq!(counts(&r, "Customer"), (1, 0, 2, 0));
+    }
+
+    #[test]
+    fn a_directory_rehashes_only_the_tables_of_a_changed_file() {
+        let fx = dir_fixture();
+        let nodes = fx.source.join("nodes.duckdb");
+        let sales = fx.source.join("sales.duckdb");
+        run(&fx);
+        no_feed(&fx, "hash");
+        let r = step(&fx);
+        assert_eq!(
+            detect(&r, "BOUGHT"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
+        // A purchase moves: only the sales file is hashed.
+        exec(&sales, "UPDATE bought SET sku = 'p2' WHERE line = 1");
+        let r = step(&fx);
+        assert_eq!(
+            detect(&r, "Customer"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
+        assert_eq!(detect(&r, "BOUGHT"), ("hash", None));
+        assert_eq!(counts(&r, "BOUGHT"), (1, 0, 2, 1));
+        // A product goes: its purchases dangle although their file did not change.
+        exec(&nodes, "DELETE FROM products WHERE sku = 'p2'");
+        let r = step(&fx);
+        assert_eq!(detect(&r, "Product"), ("hash", None));
+        assert_eq!(detect(&r, "BOUGHT"), ("file_fingerprint", None));
+        assert_eq!(counts(&r, "BOUGHT"), (0, 2, 1, 3));
+        // It comes back: the purchases are read again from the unchanged file.
+        exec(
+            &nodes,
+            "INSERT INTO products VALUES ('p2', 'Bolt', ['user:b'])",
+        );
+        let r = step(&fx);
+        assert_eq!(detect(&r, "BOUGHT"), ("file_fingerprint", None));
+        assert_eq!(counts(&r, "BOUGHT"), (2, 0, 1, 1));
+        assert_eq!(
+            ends(&graph(&fx, "mat")),
+            set(&[("1", "c1", "p2"), ("2", "c2", "p1"), ("3", "c2", "p2")])
+        );
+        // A file rewritten with the same bytes is hashed (and writes nothing).
+        let copy = fx._dir.path().join("copy.duckdb");
+        std::fs::copy(&nodes, &copy).unwrap();
+        std::fs::remove_file(&nodes).unwrap();
+        std::fs::copy(&copy, &nodes).unwrap();
+        let r = step(&fx);
+        assert_eq!(detect(&r, "Customer"), ("hash", None));
+        assert_eq!(counts(&r, "Customer"), (0, 0, 3, 0));
+        assert_eq!(
+            detect(&r, "BOUGHT"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
+        // A change whose modification time is set back is still seen.
+        let modified = std::fs::metadata(&nodes).unwrap().modified().unwrap();
+        exec(
+            &nodes,
+            "UPDATE customers SET city = 'Recife' WHERE id = 'c2'",
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(&nodes)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&nodes).unwrap().modified().unwrap(),
+            modified
+        );
+        let r = step(&fx);
+        assert_eq!(counts(&r, "Customer"), (1, 0, 2, 0));
+        assert_eq!(
+            node(&graph(&fx, "mat"), "Customer", "c2").0["city"],
+            s("Recife")
+        );
+        // A file with a view is always hashed: a view can read anything.
+        exec(&sales, "CREATE VIEW recent AS SELECT * FROM bought");
+        step(&fx);
+        let r = step(&fx);
+        assert_eq!(detect(&r, "BOUGHT"), ("hash", None));
+        assert_eq!(
+            r.tables["BOUGHT"].reason.as_deref(),
+            Some("its file defines views")
+        );
+        assert_eq!(
+            detect(&r, "Product"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_write_ahead_log_has_no_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.duckdb");
+        std::fs::write(&file, b"data").unwrap();
+        let first = fingerprint(&file).unwrap();
+        assert_eq!(fingerprint(&file), Some(first.clone()));
+        std::fs::write(dir.path().join("a.duckdb.wal"), b"").unwrap();
+        assert_eq!(fingerprint(&file), None);
+        std::fs::remove_file(dir.path().join("a.duckdb.wal")).unwrap();
+        // Same size, same bytes but the first: the header digest differs.
+        std::fs::write(&file, b"Data").unwrap();
+        assert_ne!(fingerprint(&file), Some(first));
+    }
+
+    #[test]
+    fn a_state_from_an_older_version_is_hashed_once() {
+        let fx = fixture();
+        run(&fx);
+        let state = state_path(&fx.config.server.data_dir, "shop", "mat");
+        std::fs::remove_file(state.join(SOURCE_FILE)).unwrap();
+        let r = run(&fx);
+        assert_eq!(detect(&r, "Customer"), ("hash", None));
+        assert!(r.tables["Customer"]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("older version"));
+        let r = run(&fx);
+        assert_eq!(
+            detect(&r, "Customer"),
+            ("file_fingerprint", Some("file unchanged"))
+        );
+        // A changed mapping is hashed too.
+        let data_dir = &fx.config.server.data_dir;
+        let mut mapping = brainwire_virtual::catalog::load_one(data_dir, "shop").unwrap();
+        mapping.nodes[0].properties.remove("city");
+        brainwire_virtual::catalog::remove(data_dir, "shop").unwrap();
+        brainwire_virtual::catalog::save(data_dir, "shop", &mapping).unwrap();
+        let r = run(&fx);
+        assert_eq!(
+            r.tables["Customer"].reason.as_deref(),
+            Some("the mapping changed")
+        );
+    }
+
+    /// The shop in a DuckLake catalog; `exec` commits each statement as its own snapshot.
+    struct Lake {
+        fx: Fx,
+        ext: String,
+        meta: PathBuf,
+        data: PathBuf,
+    }
+
+    impl Lake {
+        fn exec(&self, sql: &str) {
+            duckdb::Connection::open_in_memory()
+                .unwrap()
+                .execute_batch(&format!(
+                    "SET extension_directory='{}'; LOAD ducklake;
+                     ATTACH 'ducklake:{}' AS lk (DATA_PATH '{}'); USE lk; {sql}",
+                    self.ext,
+                    self.meta.display(),
+                    self.data.display()
+                ))
+                .unwrap();
+        }
+    }
+
+    fn lake_fixture() -> Option<Lake> {
+        let Ok(ext) = std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR") else {
+            // CI must never turn a missing extension directory into a silent pass.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR must be set in CI"
+            );
+            eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (meta, data) = (dir.path().join("meta.ducklake"), dir.path().join("lake"));
+        std::fs::create_dir_all(&data).unwrap();
+        let mut config = Config::default();
+        config.server.data_dir = dir.path().join("data");
+        config.server.virtual_duckdb_extension_dir = Some(ext.clone().into());
+        config.memory.cache = crate::size::ByteSize(64 << 20);
+        config.memory.memtables = crate::size::ByteSize(16 << 20);
+        let source = format!(
+            r#"{{"kind":"ducklake","catalog":"ducklake:{}","data_path":"{}","snapshot":"latest"}}"#,
+            meta.display(),
+            data.display()
+        );
+        let json = MAPPING.replace(r#"{"kind":"duckdb","path":"PATH"}"#, &source);
+        brainwire_virtual::catalog::save(
+            &config.server.data_dir,
+            "shop",
+            &VirtualMapping::from_json(&json).unwrap(),
+        )
+        .unwrap();
+        let lake = Lake {
+            fx: Fx {
+                config,
+                source: meta.clone(),
+                _dir: dir,
+            },
+            ext,
+            meta,
+            data,
+        };
+        lake.exec(SETUP);
+        Some(lake)
+    }
+
+    fn feed_everywhere(r: &Report) {
+        for (table, t) in &r.tables {
+            assert_eq!(
+                t.change_detection, "ducklake_feed",
+                "{table}: {:?}",
+                t.reason
+            );
+        }
+    }
+
+    #[test]
+    fn the_ducklake_feed_stores_what_hashing_stores() {
+        let Some(lake) = lake_fixture() else { return };
+        let fx = &lake.fx;
+        run(fx);
+        no_feed(fx, "hash");
+        // No new snapshot.
+        let r = step(fx);
+        feed_everywhere(&r);
+        assert_eq!(detect(&r, "BOUGHT"), ("ducklake_feed", Some("no changes")));
+        // Inserts, and updates to a property, an ACL and a NULL.
+        lake.exec(
+            "INSERT INTO customers VALUES ('c4', 'Di', 'Oslo', ['user:d']);
+             INSERT INTO bought VALUES (5, 'c4', 'p2', 3);
+             UPDATE customers SET name = 'Annie', acl = ['user:a', 'user:z'] WHERE id = 'c1';
+             UPDATE bought SET qty = NULL WHERE line = 1;",
+        );
+        let r = step(fx);
+        assert_eq!(detect(&r, "Product"), ("ducklake_feed", Some("no changes")));
+        assert_eq!(detect(&r, "Customer"), ("ducklake_feed", None));
+        assert_eq!(counts(&r, "Customer"), (2, 0, 2, 0));
+        assert_eq!(counts(&r, "BOUGHT"), (2, 0, 2, 1));
+        // A delete: the product's purchases dangle.
+        lake.exec("DELETE FROM products WHERE sku = 'p2'");
+        let r = step(fx);
+        feed_everywhere(&r);
+        assert_eq!(
+            detect(&r, "Customer"),
+            ("ducklake_feed", Some("no changes"))
+        );
+        assert_eq!(detect(&r, "BOUGHT"), ("ducklake_feed", None));
+        assert_eq!(counts(&r, "BOUGHT"), (0, 2, 2, 3));
+        // A key changes; an edge moves to a node that is gone, and one back to a live node.
+        lake.exec(
+            "UPDATE customers SET id = 'c10' WHERE id = 'c1';
+             UPDATE bought SET customer = 'c10' WHERE line = 1;
+             UPDATE bought SET sku = 'p1' WHERE line = 3;",
+        );
+        step(fx);
+        // The product comes back: purchases the feed did not touch are read from the lake.
+        lake.exec(
+            "INSERT INTO products VALUES ('p2', 'Bolt', ['user:b']);
+             UPDATE bought SET qty = 7 WHERE line = 2;",
+        );
+        let r = step(fx);
+        assert_eq!(counts(&r, "BOUGHT"), (2, 0, 2, 1));
+        assert_eq!(detect(&r, "BOUGHT"), ("ducklake_feed", None));
+        assert!(graph(fx, "mat")
+            .edges
+            .iter()
+            .any(|(k, _, t, _)| k == "5" && t == "p2"));
+        // A delete and an insert of the same key in one commit; an update that changes nothing;
+        // two commits between runs.
+        lake.exec(
+            "BEGIN; DELETE FROM customers WHERE id = 'c2';
+             INSERT INTO customers VALUES ('c2', 'Bob', 'Lima', ['user:b']); COMMIT;
+             UPDATE customers SET name = name WHERE id = 'c3';
+             UPDATE products SET title = 'Anvil 2' WHERE sku = 'p1';",
+        );
+        let r = step(fx);
+        assert_eq!(counts(&r, "Customer"), (0, 0, 4, 0));
+        assert_eq!(counts(&r, "Product"), (1, 0, 1, 0));
+        // A key deleted and the edge deleted with it in the same run.
+        lake.exec("DELETE FROM customers WHERE id = 'c4'; DELETE FROM bought WHERE line = 5;");
+        step(fx);
+        // A schema change: the run hashes, and the next one reads the feed again.
+        lake.exec("ALTER TABLE customers ADD COLUMN note VARCHAR");
+        let r = step(fx);
+        assert_eq!(detect(&r, "Customer"), ("hash", None));
+        assert!(
+            r.tables["Customer"]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("tables_altered"),
+            "{:?}",
+            r.tables["Customer"].reason
+        );
+        lake.exec("UPDATE customers SET city = 'Natal' WHERE id = 'c3'");
+        let r = step(fx);
+        feed_everywhere(&r);
+        assert_eq!(counts(&r, "Customer"), (1, 0, 2, 0));
+        // A key repeated by an insert: the table is hashed.
+        lake.exec("INSERT INTO products VALUES ('p1', 'Twin', NULL)");
+        let r = run(fx);
+        no_feed(fx, "hash");
+        assert_eq!(detect(&r, "Product"), ("hash", None));
+        assert!(r.tables["Product"]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("repeats"));
+        lake.exec("DELETE FROM products WHERE title = 'Twin'");
+        step(fx);
+        // The state's snapshot expired: the run hashes.
+        lake.exec("UPDATE products SET title = 'Anvil 3' WHERE sku = 'p1'");
+        lake.exec("CALL ducklake_expire_snapshots('lk', older_than => now())");
+        let r = step(fx);
+        assert!(
+            r.tables["Product"]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("no longer"),
+            "{:?}",
+            r.tables["Product"].reason
+        );
+        assert_eq!(counts(&r, "Product"), (1, 0, 1, 0));
     }
 }
