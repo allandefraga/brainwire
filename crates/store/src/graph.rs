@@ -520,7 +520,7 @@ impl Database {
     }
 }
 
-fn node_key(id: NodeId) -> Vec<u8> {
+pub(crate) fn node_key(id: NodeId) -> Vec<u8> {
     id.0.to_be_bytes().to_vec()
 }
 
@@ -607,7 +607,7 @@ fn pk_prefix(entity_id: &str) -> Vec<u8> {
     key
 }
 
-fn pk_key(entity_id: &str, ty: TypeId) -> Vec<u8> {
+pub(crate) fn pk_key(entity_id: &str, ty: TypeId) -> Vec<u8> {
     let mut key = pk_prefix(entity_id);
     put_u16(&mut key, ty.0);
     key
@@ -640,7 +640,7 @@ pub(crate) fn node_id_value(bytes: &[u8]) -> Result<NodeId, StoreError> {
     Ok(NodeId(u64::from_be_bytes(raw)))
 }
 
-fn encode_node(entity_id: &str, row: &Row) -> Vec<u8> {
+pub(crate) fn encode_node(entity_id: &str, row: &Row) -> Vec<u8> {
     let mut out = (entity_id.len() as u32).to_be_bytes().to_vec();
     out.extend_from_slice(entity_id.as_bytes());
     out.extend_from_slice(&encode_row(row));
@@ -678,7 +678,7 @@ pub(crate) fn decode_node(bytes: &[u8]) -> Result<(String, Row), StoreError> {
     Ok((entity_id, decode_row(&rest[n..])?))
 }
 
-fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
+pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
     match props
         .keys()
         .find(|k| k.to_ascii_lowercase().starts_with("acl_"))
@@ -688,7 +688,7 @@ fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
     }
 }
 
-fn apply_props(row: &mut Row, columns: &[Column], props: &BTreeMap<String, Value>) {
+pub(crate) fn apply_props(row: &mut Row, columns: &[Column], props: &BTreeMap<String, Value>) {
     for (name, value) in props {
         match columns.iter().find(|c| &c.name == name).map(|c| c.id) {
             Some(id) if *value == Value::Null => {
@@ -713,7 +713,11 @@ fn apply_props(row: &mut Row, columns: &[Column], props: &BTreeMap<String, Value
     }
 }
 
-fn check_property_types(row: &Row, columns: &[Column], owner: &str) -> Result<(), GraphError> {
+pub(crate) fn check_property_types(
+    row: &Row,
+    columns: &[Column],
+    owner: &str,
+) -> Result<(), GraphError> {
     for column in columns {
         if let Some(kind) = column.property_type {
             let mut values = row
@@ -903,11 +907,7 @@ pub fn get_node_acl(txn: &Txn, id: NodeId) -> Result<Option<NodeAcl>, GraphError
 /// Trusted metadata API. Authorization belongs to the service entry point,
 /// never to a public node property or a caller-provided visibility parameter.
 pub fn set_node_acl(txn: &mut Txn, id: NodeId, acl: &NodeAcl) -> Result<(), GraphError> {
-    acl.validate()?;
-    let json = serde_json::to_vec(acl).map_err(catalog_error)?;
-    let mut encoded = Vec::with_capacity(json.len() + 1);
-    encoded.push(1);
-    encoded.extend_from_slice(&json);
+    let encoded = encode_node_acl(acl)?;
     let key = id.0.to_be_bytes();
     let mut found = false;
     txn.visit_prefix_for_update::<GraphError>(Cf::Node, &key, |node_key, bytes| {
@@ -924,6 +924,16 @@ pub fn set_node_acl(txn: &mut Txn, id: NodeId, acl: &NodeAcl) -> Result<(), Grap
     txn.visit_prefix_for_update::<GraphError>(Cf::Acl, &key, |_, _| Ok(()))?;
     txn.put(Cf::Acl, node_key(id), encoded);
     Ok(())
+}
+
+/// The stored form of a node's private ACL: version byte 1, then JSON.
+pub(crate) fn encode_node_acl(acl: &NodeAcl) -> Result<Vec<u8>, GraphError> {
+    acl.validate()?;
+    let json = serde_json::to_vec(acl).map_err(catalog_error)?;
+    let mut encoded = Vec::with_capacity(json.len() + 1);
+    encoded.push(1);
+    encoded.extend_from_slice(&json);
+    Ok(encoded)
 }
 
 /// Remove a node's private ACL metadata, leaving it as a node that was never stamped.
@@ -1519,7 +1529,7 @@ pub(crate) fn row_property<'a>(row: &'a Row, ty: &EdgeType, name: &str) -> Optio
     })
 }
 
-fn key_error(name: &str) -> GraphError {
+pub(crate) fn key_error(name: &str) -> GraphError {
     GraphError::Catalog(format!(
         "relationship merge key {name} requires a nonempty immutable string"
     ))

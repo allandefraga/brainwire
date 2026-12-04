@@ -245,6 +245,7 @@ impl Database {
             .chain(typed.then_some(TYPED_PROPERTY_FAMILY))
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res)));
         let db = DB::open_cf_descriptors(&opts, path, families)?;
+        crate::bulk::recover(&db, path)?;
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
             db,

@@ -115,6 +115,50 @@ impl Committer {
         f()
     }
 
+    /// Publish data written outside the transaction overlay as one commit
+    /// (the bulk loader's ingest). `publish` runs under the committer lock, so
+    /// no transaction begins or commits meanwhile, and fills a batch that is
+    /// written synchronously with the next sequence marker. Writers that began
+    /// before fail closed: their conflicts with the published keys cannot be
+    /// checked. A failure leaves the store uncertain until reopen.
+    pub(crate) fn publish_external(
+        &self,
+        db: &rocksdb::DB,
+        publish: impl FnOnce(&mut rocksdb::WriteBatch) -> Result<(), StoreError>,
+    ) -> Result<u64, StoreError> {
+        let mut st = self.lock();
+        if st.unknown_write {
+            return Err(StoreError::Corrupt(
+                "uncertain storage write requires reopen".into(),
+            ));
+        }
+        let seq = st
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?;
+        let mut batch = rocksdb::WriteBatch::default();
+        let written = publish(&mut batch).and_then(|()| {
+            let meta = db
+                .cf_handle("meta")
+                .ok_or(StoreError::MissingColumnFamily("meta"))?;
+            let mut marker = [0; 9];
+            marker[0] = 1;
+            marker[1..].copy_from_slice(&seq.to_be_bytes());
+            batch.put_cf(meta, COMMIT_SEQUENCE_KEY, marker);
+            let mut opts = rocksdb::WriteOptions::default();
+            opts.set_sync(true);
+            Ok(db.write_opt(batch, &opts)?)
+        });
+        if let Err(error) = written {
+            st.unknown_write = true;
+            return Err(error);
+        }
+        st.seq = seq;
+        st.tracked = true;
+        st.discard_history(seq);
+        Ok(seq)
+    }
+
     /// The one place that locks the committer. A poisoned lock means an
     /// earlier holder panicked partway through updating `last_write` /
     /// `history` for a commit, so that update can no longer be trusted for
