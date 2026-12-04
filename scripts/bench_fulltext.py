@@ -5,6 +5,10 @@ Starts a temporary release server, loads --docs documents (Portuguese and
 English, Zipf vocabulary, a 10%-visible restricted reader), builds the index
 online, then prints one JSON report. Pass --binary for the release build. Run
 nothing else heavy meanwhile; see BENCHMARKS.md for the conditions.
+
+`open_s_difference_upper_bound` is the difference of two server opens, with and
+without the index. It includes opening the larger store, so it bounds the
+statistics rebuild from above. The commit-latency documents carry no ACL.
 """
 import argparse
 import bisect
@@ -303,6 +307,7 @@ def run(args):
             report["raw_text_bytes"] = raw
             sets, bands = query_sets(df, args.docs, args.seed)
             report["bands"] = bands
+        time.sleep(60)  # same settle before both size readings
         server.stop()
         report["store_bytes_without_index"] = tree_bytes(root / "data")
         report["open_s_without_index"] = server.start()
@@ -325,7 +330,7 @@ def run(args):
         grown = report["store_bytes_with_index"] - report["store_bytes_without_index"]
         report["fulltext_bytes_over_raw_text"] = grown / raw
         report["open_s_with_index"] = server.start()
-        report["open_s_difference"] = report["open_s_with_index"] - report["open_s_without_index"]
+        report["open_s_difference_upper_bound"] = report["open_s_with_index"] - report["open_s_without_index"]
         with server.driver("writer") as writer, writer.session(database=GRAPH) as session:
             report["commit_latency"] = commit_latency(session, args)
         with server.driver("writer") as writer, server.driver("reader") as reader:

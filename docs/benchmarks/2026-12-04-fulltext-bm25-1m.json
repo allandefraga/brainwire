@@ -23,7 +23,7 @@
   "store_bytes_with_index": 6276814630,
   "fulltext_bytes_over_raw_text": 2.4031211591045,
   "open_s_with_index": 7.016242375000047,
-  "open_s_difference": 5.69868662500005,
+  "open_s_difference_upper_bound": 5.69868662500005,
   "commit_latency": {
     "with_index": {
       "n": 1000,

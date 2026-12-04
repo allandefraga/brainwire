@@ -24,8 +24,10 @@ CREATE FULLTEXT INDEX ticket_text FOR (n:Ticket) ON EACH [n.title, n.body]
 OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words'}}
 ```
 
-Creation needs graph write access and instance admin, on a standalone server,
-like `CREATE INDEX` ([online catalog changes](online-catalog.md)). Drop it with
+`CREATE FULLTEXT INDEX` and `DROP INDEX` need graph write access and instance
+administrator access, on a standalone server, like `CREATE INDEX`
+([online catalog changes](online-catalog.md)); the server answers `catalog
+changes require graph write and instance administrator access` otherwise. Drop it with
 `DROP INDEX ticket_text`. Index names share one namespace with scalar and
 relationship indexes. A new index covers existing nodes through an online build
 that resumes after a restart; writers keep it current from the moment it exists.
@@ -38,7 +40,9 @@ that resumes after a restart; writers keep it current from the moment it exists.
 ], "edges": []}
 ```
 
-`fulltext_fields` declares one index per label, named `fulltext_<Label>`, with
+`fulltext_fields` is part of the ontology an operator applies (`db create` or
+`db apply-ontology`), not a Bolt query, so no Bolt role check applies to it. It
+declares one index per label, named `fulltext_<Label>`, with
 the default analyzer. Re-applying the ontology may change it. On data that
 already exists the index is always built by the online job, never by the atomic
 backfill.
@@ -101,7 +105,7 @@ Neo4j's; the rank order is comparable.
 
 ```mermaid
 flowchart TD
-  A[analyze query; refuse unsupported] --> B[df per term: key-only count over its posting range]
+  A[analyze query, refuse unsupported] --> B[df per term: key-only count over its posting range]
   B --> C[one cursor per term: must, should, must-not]
   C --> D{next node id: minimum over cursors}
   D --> E[skip if a must is missing or a must-not matches]
@@ -110,7 +114,7 @@ flowchart TD
   G -- yes --> D
   G -- no --> H[visible to this reader? node and ACL point read]
   H -- hidden --> D
-  H -- visible --> I[push; evict the minimum above K]
+  H -- visible --> I[push, evict the minimum above K]
   I --> D
   D -- exhausted --> J[sort, apply skip, YIELD node, score]
 ```
@@ -131,9 +135,8 @@ cannot see.** IDF and the average field length are computed over all documents
 in the index, visible or not. A restricted reader can therefore infer
 approximate counts of a term in documents it cannot see (keep one visible
 document that contains a word, watch its score, and the score reveals how many
-hidden documents contain it), never their content or identity. Elasticsearch
-document-level security has the same property. Mitigations: creating an index
-needs instance admin, and `SHOW INDEXES` reports `documents` and
+hidden documents contain it), never their content or identity. Mitigations:
+`CREATE FULLTEXT INDEX` needs instance admin, and `SHOW INDEXES` reports `documents` and
 `truncatedDocuments` as `null` to a reader under node visibility. A
 `statistics: 'visible'` mode is deferred.
 
@@ -290,7 +293,7 @@ The corpus has 1,572,955,122 bytes of raw title and body text.
 | --- | --- | --- | --- |
 | Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 6,381 docs/s (156.7 s) | **Missed**, 3.1x slower |
 | Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.88 ms with, 0.59 ms without: 1.50x (p50 0.49 vs 0.30 ms) | Met |
-| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 2.40x: the store grew from 2.50 GB to 6.28 GB (+3.78 GB) for 1.57 GB of text | **Missed**. RocksDB was not force-compacted (no such command exists); the size was read after the server stopped, 60 s after the build |
+| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 2.40x: the store grew from 2.50 GB to 6.28 GB (+3.78 GB) for 1.57 GB of text. *Measured before symmetric settling; to be remeasured.* | **Missed** (to be remeasured). RocksDB was not force-compacted (no such command exists); the size was read after the server stopped, 60 s after the build |
 | Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.24 ms (p50 0.83 ms) | Met |
 | Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 91.5 ms (p50 75.6 ms); one common plus one rare term: 96.1 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
 | Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 2.04x (4.58 vs 2.24 ms); common 1.05x (95.9 vs 91.5 ms); common plus rare 0.99x | **Missed** by 2% on rare and mixed, at a few milliseconds in absolute terms |
