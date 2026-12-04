@@ -13,20 +13,24 @@
 //! its previous state is read from the graph itself, keys without hashes, so it rewrites every
 //! row and deletes what the source no longer has. A first run into a graph that already holds
 //! nodes of a mapped label, or a run whose state lacks a label that already holds nodes, refuses
-//! unless `--full`.
+//! unless `--full`. The first load (no state, no marker, not `--full`, no node of a mapped label)
+//! goes through the store's bulk loader instead of transactions unless `--no-bulk`: the same keys
+//! and values, written to SST files and published as one commit. If the store or the input does
+//! not qualify (see `Database::bulk_loader`), the run starts over through transactions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use brainwire_core::ids::NodeId;
 use brainwire_core::schema::{Catalog, GraphMapping};
 use brainwire_core::value::Value;
+use brainwire_store::bulk::{BulkError, BulkLoader};
 use brainwire_store::db::Database;
 use brainwire_store::graph::{self as store, NodeRecord};
 use brainwire_store::txn::{Cf, Txn};
 use brainwire_virtual::duck::{DuckSource, SourceTxn};
-use brainwire_virtual::export::{self, Table};
+use brainwire_virtual::export::{self, FullRow, Table};
 use brainwire_virtual::mapping::VirtualMapping;
 use serde::Serialize;
 
@@ -36,6 +40,10 @@ use crate::databases::Databases;
 pub struct MaterializeOptions {
     pub full: bool,
     pub batch_size: usize,
+    /// Use the bulk loader for a first load (`--no-bulk` turns it off).
+    pub bulk: bool,
+    /// Memory budget of the bulk loader's buffers and key maps, in bytes.
+    pub bulk_memory: usize,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
@@ -48,8 +56,41 @@ pub struct TableReport {
 
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// `bulk` (a first load published as one commit) or `transactional`.
+    pub mode: &'static str,
+    /// Why a first load eligible for the bulk loader went through transactions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulk_fallback: Option<String>,
     pub tables: BTreeMap<String, TableReport>,
     pub seconds: f64,
+}
+
+/// A run's failure; `Refused` means the bulk loader declined before writing anything.
+enum RunError {
+    Refused(String),
+    Failed(String),
+}
+
+impl From<String> for RunError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<brainwire_virtual::error::VirtualError> for RunError {
+    fn from(e: brainwire_virtual::error::VirtualError) -> Self {
+        Self::Failed(e.to_string())
+    }
+}
+
+fn bulk_err(e: BulkError) -> RunError {
+    match e {
+        BulkError::Refused(reason) => RunError::Refused(reason),
+        BulkError::MissingEndpoint { label, key } => RunError::Failed(format!(
+            "node {label} {key:?} is missing from the graph; rerun with --full"
+        )),
+        other => RunError::Failed(other.to_string()),
+    }
 }
 
 fn node_table(label: &str) -> String {
@@ -179,10 +220,15 @@ struct Writer<'a> {
     db: &'a Database,
     marker: &'a Path,
     marker_created: bool,
+    /// A first load: rows go to the bulk loader, published at the end of the run.
+    bulk: Option<BulkLoader>,
 }
 
 impl Writer<'_> {
     fn commit(&mut self, write: impl FnOnce(&mut Txn) -> Result<(), String>) -> Result<(), String> {
+        if self.bulk.is_some() {
+            return Err("a bulk first load has nothing to delete".into());
+        }
         let mut txn = self.db.begin();
         write(&mut txn)?;
         if !self.marker_created {
@@ -357,6 +403,63 @@ fn label_with_nodes<'a>(
         }
     }
     Ok(None)
+}
+
+/// Rows of one bulk-loaded table: the source scan runs on this thread and hands batches to a
+/// loader thread, so reading DuckDB and encoding overlap. Returns the rows handed over.
+fn pipeline(
+    load: &mut BulkLoader,
+    scan: impl FnOnce(&mut dyn FnMut(FullRow) -> Result<(), RunError>) -> Result<(), RunError>,
+    each: impl Fn(&mut BulkLoader, FullRow) -> Result<(), BulkError> + Sync,
+) -> Result<u64, RunError> {
+    const BATCH: usize = 4096;
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<FullRow>>(4);
+        let each = &each;
+        let worker = scope.spawn(move || {
+            for batch in rx {
+                for row in batch {
+                    each(load, row).map_err(bulk_err)?;
+                }
+            }
+            Ok::<_, RunError>(())
+        });
+        let mut rows = 0;
+        let mut buf = Vec::with_capacity(BATCH);
+        let send = |buf: Vec<FullRow>| {
+            tx.send(buf)
+                .map_err(|_| RunError::Failed("the bulk loader stopped".into()))
+        };
+        let scanned = scan(&mut |row| {
+            #[cfg(test)]
+            FULL_ROWS.with(|c| c.set(c.get() + 1));
+            rows += 1;
+            buf.push(row);
+            if buf.len() == BATCH {
+                send(std::mem::replace(&mut buf, Vec::with_capacity(BATCH)))?;
+            }
+            Ok(())
+        })
+        .and_then(|()| send(buf));
+        drop(tx);
+        // The loader's own error explains a scan stopped by a closed channel.
+        worker.join().expect("bulk loader thread")?;
+        scanned.map(|()| rows)
+    })
+}
+
+/// Keys that occur in more than one row of a keys file: the bulk loader merges their rows.
+fn repeated_keys(stxn: &mut SourceTxn, file: &Path) -> Result<HashSet<String>, String> {
+    let sql = format!(
+        "SELECT key FROM {} GROUP BY key HAVING count(*) > 1",
+        scan(file)
+    );
+    let mut keys = HashSet::new();
+    stxn.for_each(&sql, &[], &mut |row: Vec<Value>| {
+        keys.insert(text_at(&row, 0));
+        Ok::<_, String>(())
+    })?;
+    Ok(keys)
 }
 
 /// The one integer `sql` returns (a count, or the rows a `COPY` wrote).
@@ -537,6 +640,30 @@ pub fn materialize(
     if !(1..=100_000).contains(&options.batch_size) {
         return Err("batch size must be between 1 and 100000".into());
     }
+    let run = |bulk| run_once(config, virtual_name, target, options, bulk);
+    match run(options.bulk) {
+        Ok(report) => Ok(report),
+        Err(RunError::Failed(e)) => Err(e),
+        // Nothing was written: the same run through transactions.
+        Err(RunError::Refused(reason)) => match run(false) {
+            Ok(report) => Ok(Report {
+                bulk_fallback: Some(reason),
+                seconds: started.elapsed().as_secs_f64(),
+                ..report
+            }),
+            Err(RunError::Failed(e) | RunError::Refused(e)) => Err(e),
+        },
+    }
+}
+
+fn run_once(
+    config: &Config,
+    virtual_name: &str,
+    target: &str,
+    options: &MaterializeOptions,
+    bulk: bool,
+) -> Result<Report, RunError> {
+    let started = Instant::now();
     let data_dir = &config.server.data_dir;
     let state = state_path(data_dir, virtual_name, target);
     // `read_parquet` expands these as a glob pattern, and DuckDB has no way to escape them.
@@ -545,10 +672,11 @@ pub fn materialize(
             "materialize keeps its state in {}, whose path has *, ? or [ (a glob pattern \
              to DuckDB); use a data directory without them",
             state.display()
-        ));
+        )
+        .into());
     }
     if brainwire_virtual::catalog::exists(data_dir, target) {
-        return Err(format!("{target:?} is a virtual graph, not a stored graph"));
+        return Err(format!("{target:?} is a virtual graph, not a stored graph").into());
     }
     let mapping =
         brainwire_virtual::catalog::load_one(data_dir, virtual_name).map_err(|e| e.to_string())?;
@@ -563,7 +691,7 @@ pub fn materialize(
         &mapping,
         &export::property_types(&stxn, &mapping).map_err(src_err)?,
     );
-    let db = open_target(config, target, &ontology)?;
+    let mut db = open_target(config, target, &ontology)?;
     let catalog = db
         .catalog()
         .map_err(|e| e.to_string())?
@@ -609,9 +737,22 @@ pub fn materialize(
             return Err(format!(
                 "graph {target:?} already holds {label} nodes that materialize did not write; \
                  rerun with --full to take them over"
-            ));
+            )
+            .into());
         }
     }
+    // A first load into labels that hold nothing: the bulk loader, unless it declines.
+    let first_load = !options.full && !marker.exists() && !state.is_dir();
+    let bulk = if bulk && first_load {
+        let labels: Vec<&str> = mapping.nodes.iter().map(|n| n.label.as_str()).collect();
+        let rels: Vec<&str> = mapping.edges.iter().map(|e| e.rel_type.as_str()).collect();
+        Some(
+            db.bulk_loader(&catalog, &labels, &rels, options.bulk_memory)
+                .map_err(bulk_err)?,
+        )
+    } else {
+        None
+    };
     // This run's state, and its working files; a stopped run's leftovers are discarded.
     let (next, scratch) = (sibling(&state, "next"), sibling(&state, "scratch"));
     for dir in [&next, &scratch] {
@@ -638,6 +779,7 @@ pub fn materialize(
         db: &db,
         marker: &marker,
         marker_created: false,
+        bulk,
     };
     let mut run = Run {
         stxn: &mut stxn,
@@ -659,6 +801,26 @@ pub fn materialize(
     // The run's last transaction; its marker also covers the swap below, which is not atomic.
     let token = uuid::Uuid::new_v4().to_string().into_bytes();
     std::fs::write(next.join(TOKEN_FILE), &token).map_err(|e| format!("materialize state: {e}"))?;
+    let Writer {
+        marker_created,
+        bulk,
+        ..
+    } = writer;
+    let mode = match bulk {
+        Some(load) => {
+            let prepared = load.finish().map_err(bulk_err)?;
+            create_marker(&marker)?;
+            db.publish_bulk(prepared).map_err(bulk_err)?;
+            "bulk"
+        }
+        None => "transactional",
+    };
+    let mut writer = Writer {
+        db: &db,
+        marker: &marker,
+        marker_created: marker_created || mode == "bulk",
+        bulk: None,
+    };
     writer.commit(|txn| {
         txn.put(Cf::Meta, key, token);
         Ok(())
@@ -668,6 +830,8 @@ pub fn materialize(
     std::fs::rename(&next, &state).map_err(|e| format!("materialize state: {e}"))?;
     remove_marker(&marker)?;
     Ok(Report {
+        mode,
+        bulk_fallback: None,
         tables: reports,
         seconds: started.elapsed().as_secs_f64(),
     })
@@ -718,7 +882,7 @@ impl Run<'_> {
     }
 
     /// Upserts new and changed nodes and writes each label's current keys.
-    fn nodes(&mut self, w: &mut Writer) -> Result<(), String> {
+    fn nodes(&mut self, w: &mut Writer) -> Result<(), RunError> {
         for v in &self.mapping.nodes {
             let table = node_table(&v.label);
             let keys = export::keys_sql(self.stxn, Table::Vertex(v)).map_err(src_err)?;
@@ -731,7 +895,21 @@ impl Run<'_> {
             };
             let governed = self.mapping.governed && v.acl.is_some();
             let names = &self.names[&table];
-            if changed > 0 {
+            if let (true, Some(load)) = (changed > 0, w.bulk.as_mut()) {
+                // The transactional branch's scan, so rows (and ids) come in the same order.
+                let only = (changed < current).then_some(only.as_str());
+                let repeated = repeated_keys(self.stxn, &self.current_of(&table))?;
+                report.upserted = pipeline(
+                    load,
+                    |push| export::full_rows(self.stxn, Table::Vertex(v), only, push),
+                    |load, row| {
+                        let props = with_nulls(names, row.props);
+                        let acl = row.acl.as_ref().filter(|_| governed);
+                        let again = repeated.contains(&row.key);
+                        load.node(&v.label, &row.key, &props, acl, again)
+                    },
+                )?;
+            } else if changed > 0 {
                 // Every key changed (a first load): one plain scan, no join.
                 let only = (changed < current).then_some(only.as_str());
                 in_batches(
@@ -772,7 +950,7 @@ impl Run<'_> {
 
     /// Deletes removed and moved relationships, then upserts new and changed ones. A row whose
     /// endpoint is NULL or not a current node is dangling: skipped, and deleted if written before.
-    fn edges(&mut self, w: &mut Writer) -> Result<(), String> {
+    fn edges(&mut self, w: &mut Writer) -> Result<(), RunError> {
         for e in &self.mapping.edges {
             let table = edge_table(&e.rel_type);
             let (sl, tl) = (e.source.label.as_str(), e.target.label.as_str());
@@ -823,7 +1001,23 @@ impl Run<'_> {
             let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
             report.unchanged = kept.saturating_sub(changed);
             let names = &self.names[&table];
-            if changed > 0 {
+            if let (true, Some(load)) = (changed > 0, w.bulk.as_mut()) {
+                let repeated = repeated_keys(self.stxn, &self.current_of(&table))?;
+                report.upserted = pipeline(
+                    load,
+                    |push| export::full_rows(self.stxn, Table::Edge(e), Some(&only), push),
+                    |load, row| {
+                        let again = repeated.contains(&row.key);
+                        let mut props = with_nulls(names, row.props);
+                        props.insert("edge_key".into(), Value::Str(row.key));
+                        let (s, t) = (
+                            row.source.unwrap_or_default(),
+                            row.target.unwrap_or_default(),
+                        );
+                        load.edge(&e.rel_type, (sl, &s), (tl, &t), &props, again)
+                    },
+                )?;
+            } else if changed > 0 {
                 in_batches(
                     self.batch,
                     |push| export::full_rows(self.stxn, Table::Edge(e), Some(&only), push),
@@ -970,13 +1164,17 @@ mod tests {
             .unwrap();
     }
 
+    fn opts(full: bool, batch_size: usize) -> MaterializeOptions {
+        MaterializeOptions {
+            full,
+            batch_size,
+            bulk: true,
+            bulk_memory: brainwire_store::bulk::DEFAULT_BUDGET,
+        }
+    }
+
     fn run_into(fx: &Fx, target: &str, full: bool, batch_size: usize) -> Result<Report, String> {
-        materialize(
-            &fx.config,
-            "shop",
-            target,
-            &MaterializeOptions { full, batch_size },
-        )
+        materialize(&fx.config, "shop", target, &opts(full, batch_size))
     }
 
     fn run(fx: &Fx) -> Report {
@@ -1298,16 +1496,7 @@ mod tests {
         config.server.virtual_duckdb_memory_mib = 64;
         let go = || {
             FULL_ROWS.with(|c| c.set(0));
-            let r = materialize(
-                &config,
-                "shop",
-                "mat",
-                &MaterializeOptions {
-                    full: false,
-                    batch_size: 2000,
-                },
-            )
-            .unwrap();
+            let r = materialize(&config, "shop", "mat", &opts(false, 2000)).unwrap();
             (r, FULL_ROWS.with(|c| c.get()))
         };
         let (r, read) = go();
@@ -1333,16 +1522,7 @@ mod tests {
         for name in ["da[ta", "da*ta", "da?ta"] {
             let mut config = fx.config.clone();
             config.server.data_dir = fx._dir.path().join(name);
-            let err = materialize(
-                &config,
-                "shop",
-                "mat",
-                &MaterializeOptions {
-                    full: false,
-                    batch_size: 2000,
-                },
-            )
-            .unwrap_err();
+            let err = materialize(&config, "shop", "mat", &opts(false, 2000)).unwrap_err();
             assert!(err.contains("glob"), "{err}");
         }
     }
@@ -1459,17 +1639,7 @@ mod tests {
         let mut customers = full.clone();
         customers.nodes.retain(|n| n.label == "Customer");
         customers.edges.clear();
-        let go = |full: bool| {
-            materialize(
-                &fx.config,
-                "shop2",
-                "mat",
-                &MaterializeOptions {
-                    full,
-                    batch_size: 2000,
-                },
-            )
-        };
+        let go = |full: bool| materialize(&fx.config, "shop2", "mat", &opts(full, 2000));
         brainwire_virtual::catalog::save(data_dir, "shop2", &customers).unwrap();
         go(true).unwrap();
         // The mapping grows a label whose nodes another virtual graph wrote.
@@ -1513,5 +1683,138 @@ mod tests {
         let (cache, memtables) = budget(&[("BRAINWIRE_MEMORY_MEMTABLES", "2GiB")]);
         assert_eq!(memtables, 2 << 30, "explicit memtables win");
         assert!(cache > memtables, "the cache still holds them: {cache}");
+    }
+
+    /// Every family of a stored graph, without the values that must differ between a bulk and a
+    /// transactional load: id counters (transactions reserve blocks), the commit sequence and
+    /// the run's random token.
+    type Family = (Cf, Vec<(Vec<u8>, Vec<u8>)>);
+
+    fn content(fx: &Fx, target: &str) -> Vec<Family> {
+        let db = Databases::open_existing(&fx.config, target).unwrap();
+        brainwire_store::graph::check_invariants(&db).unwrap();
+        let txn = db.begin();
+        [
+            Cf::Meta,
+            Cf::Node,
+            Cf::Pk,
+            Cf::Out,
+            Cf::In,
+            Cf::Lbl,
+            Cf::Idx,
+            Cf::Ident,
+            Cf::Event,
+            Cf::Acl,
+            Cf::Note,
+        ]
+        .into_iter()
+        .map(|cf| {
+            let mut rows = txn.scan_prefix(cf, &[]).unwrap();
+            for (k, v) in &mut rows {
+                if cf == Cf::Meta
+                    && (k.starts_with(b"seq/")
+                        || k == b"commit/sequence"
+                        || k.starts_with(b"materialized/"))
+                {
+                    v.clear();
+                }
+            }
+            (cf, rows)
+        })
+        .collect()
+    }
+
+    fn cypher(fx: &Fx, target: &str, query: &str) -> String {
+        let db = Databases::open_existing(&fx.config, target).unwrap();
+        let out = brainwire_cypher::execute(&db, query, &BTreeMap::new()).unwrap();
+        format!("{:?}", out.rows)
+    }
+
+    #[test]
+    fn a_bulk_first_load_stores_what_transactions_store() {
+        // Repeated node and edge keys (last row wins, a repeated edge key on another pair is a
+        // second relationship), a dangling edge, NULLs and ACL lists.
+        let fx = fixture_of(
+            &format!(
+                "{SETUP}
+                INSERT INTO customers VALUES ('c2','Bobby',NULL,['user:z']), ('c4','Di','Oslo',NULL);
+                INSERT INTO bought VALUES (3,'c2','p2',7), (5,'c1','p2',1), (5,'c4','p1',2);"
+            ),
+            MAPPING,
+        );
+        let bulk = run_into(&fx, "bulk", false, 2).unwrap();
+        let mut options = opts(false, 2);
+        options.bulk = false;
+        let txn = materialize(&fx.config, "shop", "txn", &options).unwrap();
+        assert_eq!((bulk.mode, txn.mode), ("bulk", "transactional"));
+        assert_eq!(bulk.tables, txn.tables);
+        assert_eq!(counts(&bulk, "BOUGHT").3, 1, "one dangling edge");
+        assert_eq!(content(&fx, "bulk"), content(&fx, "txn"));
+        assert_eq!(graph(&fx, "bulk"), graph(&fx, "txn"));
+        assert_eq!(
+            node(&graph(&fx, "bulk"), "Customer", "c2").0,
+            BTreeMap::from([("id".into(), s("c2")), ("name".into(), s("Bobby"))])
+        );
+        for query in [
+            "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN c.name, b.edge_key, b.qty, p.title \
+             ORDER BY b.edge_key, c.name",
+            "MATCH (c:Customer) RETURN c.name, c.city ORDER BY c.name",
+            "MATCH (n) RETURN count(n)",
+        ] {
+            assert_eq!(
+                cypher(&fx, "bulk", query),
+                cypher(&fx, "txn", query),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_bulk_first_load_runs_are_incremental() {
+        let fx = fixture();
+        assert_eq!(run(&fx).mode, "bulk");
+        exec(
+            &fx.source,
+            "UPDATE customers SET name = 'Annie' WHERE id = 'c1'; DELETE FROM bought WHERE line = 1;
+             INSERT INTO customers VALUES ('c9','Neo','Lima',NULL);",
+        );
+        let r = run(&fx);
+        assert_eq!(r.mode, "transactional");
+        assert_eq!(counts(&r, "Customer"), (2, 0, 2, 0));
+        assert_eq!(counts(&r, "BOUGHT"), (0, 1, 2, 1));
+        let g = graph(&fx, "mat");
+        assert_eq!(node(&g, "Customer", "c1").0["name"], s("Annie"));
+        assert!(g.nodes.contains_key(&("Customer".into(), "c9".into())));
+        // Later transactions never reuse an id the bulk load used.
+        let db = Databases::open_existing(&fx.config, "mat").unwrap();
+        let ids: std::collections::HashSet<_> = db
+            .begin()
+            .scan_prefix(Cf::Node, &[])
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(ids.len(), g.nodes.len());
+        brainwire_store::graph::check_invariants(&db).unwrap();
+    }
+
+    #[test]
+    fn no_bulk_and_a_refused_bulk_load_go_through_transactions() {
+        let fx = fixture();
+        let mut options = opts(false, 2000);
+        options.bulk = false;
+        let r = materialize(&fx.config, "shop", "plain", &options).unwrap();
+        assert_eq!(
+            (r.mode, r.bulk_fallback.as_deref()),
+            ("transactional", None)
+        );
+        // A budget the key maps cannot fit: refused before writing, then transactions.
+        options.bulk = true;
+        options.bulk_memory = 1;
+        let r = materialize(&fx.config, "shop", "small", &options).unwrap();
+        assert_eq!(r.mode, "transactional");
+        assert!(r.bulk_fallback.unwrap().contains("budget"));
+        assert_eq!(graph(&fx, "small"), graph(&fx, "plain"));
+        assert_eq!(content(&fx, "small"), content(&fx, "plain"));
     }
 }

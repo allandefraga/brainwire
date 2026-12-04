@@ -151,6 +151,68 @@ impl Committer {
         st
     }
 
+    /// Stop every later commit until reopen, as after an ambiguous write.
+    /// Commits still queued are never written and fail as rolled back; a
+    /// group already being written publishes normally.
+    pub(crate) fn mark_uncertain(&self) {
+        let mut st = self.lock();
+        st.unknown_write = true;
+        st.queue.clear();
+        self.changed.notify_all();
+    }
+
+    /// Publish data written outside the transaction overlay as one commit
+    /// (the bulk loader's ingest). `publish` runs under the committer lock
+    /// once no group is queued or being written, so no transaction begins or
+    /// commits meanwhile, and fills a batch that is written synchronously
+    /// with the next sequence marker. Writers that began before fail closed:
+    /// their conflicts with the published keys cannot be checked. A failure
+    /// leaves the store uncertain until reopen.
+    pub(crate) fn publish_external(
+        &self,
+        db: &Database,
+        publish: impl FnOnce(&mut rocksdb::WriteBatch) -> Result<(), StoreError>,
+    ) -> Result<u64, StoreError> {
+        let mut st = self.lock_quiet();
+        if st.unknown_write {
+            return Err(StoreError::Corrupt(
+                "uncertain storage write requires reopen".into(),
+            ));
+        }
+        // Quiet: every assigned sequence is published.
+        debug_assert_eq!(st.seq, st.assigned);
+        let seq = st
+            .assigned
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?;
+        #[cfg(test)]
+        let syncs = db.wal_syncs();
+        let mut batch = rocksdb::WriteBatch::default();
+        let written = publish(&mut batch).and_then(|()| {
+            put_marker(db, &mut batch, seq)?;
+            let mut opts = rocksdb::WriteOptions::default();
+            opts.set_sync(true);
+            Ok(db.db.write_opt(batch, &opts)?)
+        });
+        if let Err(error) = written {
+            st.unknown_write = true;
+            self.changed.notify_all();
+            return Err(error);
+        }
+        #[cfg(test)]
+        if db.wal_syncs() > syncs {
+            st.synced_through = seq;
+        }
+        st.seq = seq;
+        st.assigned = seq;
+        st.tracked = true;
+        // Raises `pruned_through` to `seq`: a writer that began before fails closed.
+        st.discard_history(seq);
+        #[cfg(test)]
+        assert_synced(db, &st, seq);
+        Ok(seq)
+    }
+
     /// The one place that locks the committer. A poisoned lock means an
     /// earlier holder panicked partway through updating `last_write` /
     /// `history` for a commit, so that update can no longer be trusted for
@@ -2564,6 +2626,42 @@ mod group_commit_tests {
         let st = db.committer.lock();
         assert_eq!(st.synced_through, 80);
         assert!(syncs >= st.groups as u64);
+    }
+
+    #[test]
+    fn an_external_publish_waits_for_the_group_in_flight_and_fails_older_writers_closed() {
+        let (dir, res, db) = open();
+        let (release, gate) = std::sync::mpsc::channel();
+        db.committer.lock().after_write = Some(gate);
+        std::thread::scope(|scope| {
+            let db = &db;
+            let mut older = db.begin();
+            older.put(Cf::Note, b"older".to_vec(), vec![1]);
+            let mut zero = db.begin();
+            zero.put(Cf::Note, b"zero".to_vec(), vec![0]);
+            let zero = scope.spawn(move || zero.commit());
+            until(db, |st| st.writing);
+            let publish = scope.spawn(move || {
+                db.committer.publish_external(db, |batch| {
+                    batch.put_cf(db.cf("note")?, b"external", [9]);
+                    Ok(())
+                })
+            });
+            until(db, |st| st.draining == 1);
+            release.send(()).unwrap();
+            assert_eq!(zero.join().unwrap().unwrap(), 1);
+            assert_eq!(publish.join().unwrap().unwrap(), 2);
+            assert!(matches!(older.commit(), Err(TxnError::Conflict)));
+        });
+        let mut fresh = db.begin();
+        fresh.put(Cf::Note, b"fresh".to_vec(), vec![3]);
+        assert_eq!(fresh.commit().unwrap(), 3);
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert_eq!(db.commit_sequence(), Some(3));
+        let txn = db.begin();
+        assert_eq!(txn.get(Cf::Note, b"external").unwrap(), Some(vec![9]));
+        assert_eq!(txn.get(Cf::Note, b"older").unwrap(), None);
     }
 
     #[test]

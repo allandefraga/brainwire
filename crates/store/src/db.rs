@@ -279,8 +279,15 @@ impl Database {
             .chain(ledger.then_some(request_ledger::FAMILY))
             .chain(relationship_indexes.then_some(RELATIONSHIP_INDEX_FAMILY))
             .chain(typed.then_some(TYPED_PROPERTY_FAMILY))
+            .chain(
+                existing_families
+                    .iter()
+                    .any(|name| name == crate::bulk::PENDING_FAMILY)
+                    .then_some(crate::bulk::PENDING_FAMILY),
+            )
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res)));
-        let db = DB::open_cf_descriptors(&opts, path, families)?;
+        let mut db = DB::open_cf_descriptors(&opts, path, families)?;
+        crate::bulk::recover(&mut db, path)?;
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
             db,

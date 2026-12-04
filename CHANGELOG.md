@@ -44,6 +44,17 @@
   `Neo.DatabaseError.General.UnknownError` instead of a semantic client error,
   and updating a relationship that must exist reports "relationship no longer
   exists" before a missing endpoint's node-not-found error.
+- `vgraph materialize` loads a first run through a bulk loader: the rows become
+  the same keys and values store transactions would write, sorted in bounded
+  memory (`--bulk-memory`, default 1 GiB) into RocksDB SST files, ingested and
+  published as one commit. The report says `"mode": "bulk"` or
+  `"transactional"`; `--no-bulk` keeps the old path, and an ineligible store or
+  input falls back to it with the reason in `bulk_fallback`. The first load of 4M
+  nodes and 4M relationships (1,000,000-row tables) took 15.0 s instead of
+  113.0 s (median of three interleaved rounds, 2 GiB budget, 3.0 GB peak RSS
+  instead of 2.3 GB); with the 1 GiB default, 16.9 s at 2.2 GB. A publish that
+  stops part way leaves a `bulk_load_pending_v1` column family, so older
+  binaries refuse the store until this version reopens it and undoes the load.
 
 ## 0.29.0-beta.1 — experimental candidate
 

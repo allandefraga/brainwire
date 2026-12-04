@@ -566,6 +566,13 @@ When a stored copy is wanted (topology index, writes, stored-graph features), th
 same mapping can fill one. The first run writes every row; each later run writes
 only the keys whose content changed.
 
+The first load into a graph that holds no node of a mapped label goes through the
+store's **bulk loader** instead of transactions: the rows are encoded into the same
+keys and values a transaction would write (records, adjacency in both directions,
+primary keys, ACLs, scalar index entries), sorted in bounded memory into RocksDB SST
+files, ingested, and published as one commit. Later runs, `--full` and recovery
+after a stopped run use transactions.
+
 ```mermaid
 graph TD
   S[Source tables, one pinned snapshot] -->|key + content hash per row, COPY| C[Current Parquet per table]
@@ -573,7 +580,8 @@ graph TD
   C --> J
   J -->|unchanged| U[Counted, never leaves DuckDB]
   J -->|new or changed keys| F[One streaming scan of those rows]
-  F -->|batches of one transaction| G[Stored graph]
+  F -->|first load: sorted SST files, one commit| G[Stored graph]
+  F -->|later runs: batches of one transaction| G
   J -->|key gone or edge moved| D[Delete node or relationship]
   G --> W[Current replaces previous, remove the marker]
 ```
@@ -581,6 +589,7 @@ graph TD
 ```sh
 brainwire vgraph materialize shop --into shop_copy
 brainwire vgraph materialize shop --into shop_copy --full --batch-size 5000
+brainwire vgraph materialize shop --into shop_copy --no-bulk --bulk-memory 1GiB
 ```
 
 The server must be stopped: the command opens the target store exclusively, like
@@ -592,8 +601,38 @@ store transaction (1 to 100000, default 2000). The report is pretty JSON on
 stdout:
 
 ```json
-{"tables": {"Customer": {"upserted": 2, "deleted": 1, "unchanged": 1, "dangling": 0}}, "seconds": 0.4}
+{"mode": "transactional", "tables": {"Customer": {"upserted": 2, "deleted": 1, "unchanged": 1, "dangling": 0}}, "seconds": 0.4}
 ```
+
+`mode` is `bulk` for a first load through the bulk loader and `transactional`
+otherwise. `--no-bulk` forces transactions. `--bulk-memory` (default `1GiB`) is
+the loader's budget for its sort buffers and its map from source keys to node ids;
+past it, buffers are written to disk as sorted runs. The loader declines, and the
+run starts over through transactions with the reason in `bulk_fallback`, when the
+key maps (about 84 bytes per node with 36-byte keys) leave the buffers less than
+6/32 of the budget, when one family would need more than 32 sorted runs, when a mapped label declares a full-text
+index, when the store keeps relationship indexes, a request ledger or is a quorum
+store, or when a mapped label already holds nodes. Nothing is written before it
+declines.
+
+**Bulk load details.** Node ids are the ones the store's allocator would hand out
+for the same rows in the same order, and the id counters move past them in the
+publishing commit, so later writes never reuse an id. A key that repeats in the
+source merges row by row in memory, as consecutive transactions would (last write
+wins). Sort buffers spill as SST files into `bulk-load.tmp/` inside the store;
+RocksDB ingests every run of a family in one call (the runs' key ranges may
+overlap; no key is written twice) and the commit sequence advances once. The
+publish needs the store to itself, so no reader or writer of the same process is
+open across it. A load that stops before the ingest leaves the store unchanged;
+its scratch files are removed at the next open. During the ingest the store
+holds a `bulk_load_pending_v1` column family with the load's node id ranges;
+the publishing commit deletes that record. Older binaries refuse to open the
+store while the family exists. The next open of this version drops it: when the
+record is still there, it first deletes exactly the keys of those ranges, and
+when it is gone (the commit landed) it touches no data. After any failure in
+the publish, the process stops writing to the store until it is reopened. The
+store is then as before the run, and the materialize marker makes the next run
+reconcile.
 
 Per label and relationship type: `upserted` rows written, `deleted` removed,
 `unchanged` skipped by hash, `dangling` edge rows whose source or target is not a
@@ -630,7 +669,10 @@ ACL lists on every node; one run each, machine under some load):
 
 | Run | Before (first version) | Now | Peak RSS now |
 | --- | --- | --- | --- |
-| First load, 8M rows | 307 s, failed at 1 GiB (needed 12 GiB) | 102.2 s | 2.1 GB |
+| First load, 8M rows (bulk loader, `--bulk-memory 2GiB`) | 307 s, failed at 1 GiB (needed 12 GiB) | 15.0 s † | 3.0 GB † |
+| First load, 8M rows, `--bulk-memory 1GiB` (default) | | 16.9 s ‡ | 2.2 GB ‡ |
+| First load, 8M rows, `--bulk-memory 512MiB` | | 16.2 s ‡ | 2.0 GB ‡ |
+| First load, 8M rows, `--no-bulk` | | 115.3 s † | 2.2 GB † |
 | No change | 17.9 s | 4.2 s | 1.3 GB * |
 | 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB * |
 | `--full` over the loaded graph, 8M rows | not measured | 145.7 s | 2.2 GB |
@@ -638,6 +680,15 @@ ACL lists on every node; one run each, machine under some load):
 \* Measured before the store budget was capped, with the server's 10 GiB
 RocksDB cache; a cap can only lower them. Without the cap the first load peaked
 at 2.8 GB and `--full` at 5.9 GB.
+
+† Medians of three interleaved rounds against the previous release (v0.29.0-beta.1,
+113.0 s and 2.3 GB for the same first load), each into a fresh data directory,
+measured with `/usr/bin/time -l brainwire vgraph materialize <virtual> --into <target>`
+on a shared laptop. ‡ Medians of three interleaved rounds of the three budgets
+(2 GiB: 15.2 s, 3.05 GB in that series). A smaller budget spills more sorted runs
+at about the same time; its limit is the key maps (about 84 bytes per node with
+36-byte keys), so 1 GiB fits about 11 million such nodes. The bulk store passes
+`brainwire db check`.
 
 For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and
 5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets:
