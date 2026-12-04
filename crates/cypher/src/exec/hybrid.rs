@@ -88,6 +88,10 @@ pub trait Attachments: Send {
         params: &BTreeMap<String, Value>,
         control: &FragmentControl<'_>,
     ) -> Result<QueryOutput, ExecError>;
+    /// Pins the source (when not pinned yet) or says why it cannot be read: called before a
+    /// plan with remote operators runs, so a query reading the attached graph fails even when
+    /// no fragment would run (a bind join without keys).
+    fn check(&mut self) -> Result<(), ExecError>;
     /// The SQL of a fragment, without running it.
     fn explain(
         &mut self,
@@ -163,6 +167,9 @@ impl Run {
     }
     pub(super) fn rel_type(&self, rel_type: &str) -> Option<AttachedType> {
         self.attach.borrow().rel_type(rel_type)
+    }
+    pub(super) fn check(&self) -> Result<(), ExecError> {
+        self.attach.borrow_mut().check()
     }
     pub(super) fn graph(&self) -> String {
         self.attach.borrow().graph().to_string()

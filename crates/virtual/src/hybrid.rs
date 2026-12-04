@@ -307,6 +307,10 @@ mod runtime {
         extra: FragmentExtra,
         /// Per link type: whether its stored-key column is an integer.
         integer_keys: BTreeMap<String, bool>,
+        /// The attached names are unknown (the definition or the virtual graph's mapping did not
+        /// load): every label and type the stored catalog lacks counts as attached, so queries
+        /// naming them fail instead of matching nothing.
+        unknown: bool,
     }
 
     impl Attached {
@@ -369,7 +373,32 @@ mod runtime {
                 fragment: def.fragment_mapping(mapping),
                 extra,
                 integer_keys,
+                unknown: false,
             })
+        }
+
+        /// An attachment whose names are unknown because its definition (`def` is `None`) or
+        /// the attached graph's mapping did not load; `why` says what failed.
+        pub fn unavailable(name: &str, why: String) -> Self {
+            Self {
+                name: name.to_string(),
+                graph: Err(why),
+                labels: BTreeSet::new(),
+                types: BTreeMap::new(),
+                fragment: VirtualMapping {
+                    version: "1".into(),
+                    source: crate::mapping::SourceSpec::DuckDb {
+                        path: PathBuf::new(),
+                    },
+                    governed: false,
+                    cache: false,
+                    nodes: vec![],
+                    edges: vec![],
+                },
+                extra: FragmentExtra::default(),
+                integer_keys: BTreeMap::new(),
+                unknown: true,
+            }
         }
 
         /// Whether the attached graph opened; the failure otherwise.
@@ -436,6 +465,13 @@ mod runtime {
 
     impl HybridTxn {
         fn txn(&mut self) -> Result<&mut VirtualTxn, ExecError> {
+            let a = &self.attached;
+            if a.unknown {
+                return Err(unavailable(
+                    &a.name,
+                    a.graph.as_ref().err().map_or("", |e| e),
+                ));
+            }
             if !self.allowed {
                 return Err(ExecError::Forbidden(
                     "no read access to the attached virtual graph",
@@ -458,10 +494,16 @@ mod runtime {
             &self.attached.name
         }
         fn has_label(&self, label: &str) -> bool {
-            self.attached.labels.contains(label)
+            self.attached.unknown || self.attached.labels.contains(label)
         }
         fn rel_type(&self, rel_type: &str) -> Option<AttachedType> {
-            self.attached.types.get(rel_type).cloned()
+            match self.attached.types.get(rel_type) {
+                Some(t) => Some(t.clone()),
+                None => self.attached.unknown.then_some(AttachedType::Virtual),
+            }
+        }
+        fn check(&mut self) -> Result<(), ExecError> {
+            self.txn().map(|_| ())
         }
         fn fragment(
             &mut self,

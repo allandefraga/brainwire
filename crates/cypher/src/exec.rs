@@ -1333,6 +1333,9 @@ fn execute_clauses_with<T: FromOutput>(
     }
     // A plan without remote operators runs exactly as on a graph without attachments.
     let hybrid = hybrid.filter(|_| remotes);
+    if let Some(run) = hybrid {
+        run.check()?;
+    }
     let param_vals = params
         .iter()
         .map(|(k, v)| (k.clone(), val::Val::from(v)))

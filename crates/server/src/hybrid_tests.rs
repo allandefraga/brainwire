@@ -703,3 +703,63 @@ fn pattern_predicates_with_a_virtual_part_are_refused_and_delete_nothing() {
         }
     }
 }
+
+/// Reopens the fixture's server state after `damage` changed the data directory, and checks
+/// that the attachment is kept in a failed state: stored-only queries run, queries reading
+/// the attached graph fail with DatabaseUnavailable (never match nothing).
+fn reopen_failed(damage: impl FnOnce(&Path)) {
+    let mut fx = fixture(Kind::File).unwrap();
+    fx.dbs = None;
+    damage(&fx.config.server.data_dir);
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    assert!(
+        fx.dbs().hybrid("crm").is_some(),
+        "the attachment disappeared"
+    );
+    let p = BTreeMap::new();
+    for q in [
+        "MATCH (c:Customer) RETURN count(c) AS n",
+        "MATCH (c:Customer)-[:KNOWS]->(d:Customer) RETURN count(d) AS n",
+    ] {
+        run(&fx, "crm", q, &p, None).unwrap();
+    }
+    for q in [
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+        // A bind join with no keys still names the attached graph.
+        "MATCH (c:Customer {entity_id:'missing'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+        "MATCH (o:Order) RETURN count(o) AS n",
+    ] {
+        match run(&fx, "crm", q, &p, None) {
+            Err(ExecError::External { code, .. }) => {
+                assert_eq!(
+                    code, "Neo.TransientError.General.DatabaseUnavailable",
+                    "{q}"
+                )
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_invalid_virtual_definition_keeps_the_attachment_failed() {
+    reopen_failed(|data| {
+        let dir = brainwire_virtual::catalog::definitions_dir(data);
+        std::fs::write(dir.join("lake.json"), b"{ not json").unwrap();
+    });
+}
+
+#[test]
+fn a_removed_virtual_definition_keeps_the_attachment_failed() {
+    reopen_failed(|data| {
+        brainwire_virtual::catalog::remove(data, "lake").unwrap();
+    });
+}
+
+#[test]
+fn an_unreadable_hybrid_definition_keeps_the_attachment_failed() {
+    reopen_failed(|data| {
+        let dir = brainwire_virtual::hybrid::definitions_dir(data);
+        std::fs::write(dir.join("crm.json"), b"{ not json").unwrap();
+    });
+}

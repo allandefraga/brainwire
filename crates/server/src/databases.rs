@@ -318,13 +318,14 @@ impl Databases {
         );
         let loaded = brainwire_virtual::catalog::load_catalog(&self.data_dir)
             .map_err(|error| format!("cannot load virtual graph definitions: {error}"))?;
-        for (name, error) in loaded.invalid {
+        for (name, error) in &loaded.invalid {
             eprintln!(
                 "virtual graph {name}: skipped, {error}; run `brainwire vgraph show {name}` for details"
             );
         }
         let mappings: BTreeMap<String, brainwire_virtual::mapping::VirtualMapping> =
             loaded.ok.iter().cloned().collect();
+        let invalid: BTreeMap<String, String> = loaded.invalid.iter().cloned().collect();
         for (name, mapping) in loaded.ok {
             if self.get(&name).is_some() {
                 return Err(format!(
@@ -347,7 +348,7 @@ impl Databases {
                 ),
             }
         }
-        self.load_hybrids(&mappings);
+        self.load_hybrids(&mappings, &invalid);
         Ok(())
     }
 
@@ -358,6 +359,7 @@ impl Databases {
     fn load_hybrids(
         &mut self,
         mappings: &BTreeMap<String, brainwire_virtual::mapping::VirtualMapping>,
+        invalid: &BTreeMap<String, String>,
     ) {
         use brainwire_virtual::hybrid::{self, Attached};
         let names: Vec<String> = self
@@ -372,38 +374,46 @@ impl Databases {
                 Ok(Some(def)) => def,
                 Ok(None) => continue,
                 Err(error) => {
-                    eprintln!("hybrid graph {name}: attachment skipped, {error}");
+                    // Kept, failed: queries naming a label or type the stored catalog lacks
+                    // fail with DatabaseUnavailable instead of matching nothing.
+                    let why = format!("the hybrid definition does not load: {error}");
+                    eprintln!("hybrid graph {name}: {why}; stored-only queries run");
+                    self.hybrids
+                        .insert(name, Arc::new(Attached::unavailable("(unreadable)", why)));
                     continue;
                 }
             };
-            let Some(attached_name) = def.attach.first() else {
+            let Some(attached_name) = def.attach.first().cloned() else {
                 continue;
             };
-            let Some(mapping) = mappings.get(attached_name) else {
-                eprintln!("hybrid graph {name}: virtual graph {attached_name} is not defined");
+            let Some(mapping) = mappings.get(&attached_name) else {
+                let why = match invalid.get(&attached_name) {
+                    Some(error) => format!("virtual graph {attached_name} does not load: {error}"),
+                    None => format!("virtual graph {attached_name} is not defined"),
+                };
+                eprintln!("hybrid graph {name}: {why}; stored-only queries run");
+                self.hybrids
+                    .insert(name, Arc::new(Attached::unavailable(&attached_name, why)));
                 continue;
             };
             let graph = self
                 .virtuals
-                .get(attached_name)
+                .get(&attached_name)
                 .map(|g| (**g).clone())
                 .ok_or_else(|| format!("virtual graph {attached_name} failed to load"));
-            let attached = Attached::new(&def, mapping, graph).or_else(|error| {
-                eprintln!("hybrid graph {name}: {error}");
-                Attached::new(&def, mapping, Err(error.to_string()))
-            });
-            match attached {
-                Ok(a) => {
-                    match a.status() {
-                        Ok(()) => eprintln!("hybrid graph {name}: attached {attached_name}"),
-                        Err(e) => eprintln!(
-                            "hybrid graph {name}: {attached_name} unavailable ({e}); stored-only queries run"
-                        ),
-                    }
-                    self.hybrids.insert(name, Arc::new(a));
-                }
-                Err(error) => eprintln!("hybrid graph {name}: attachment skipped, {error}"),
+            let attached = Attached::new(&def, mapping, graph)
+                .or_else(|error| {
+                    eprintln!("hybrid graph {name}: {error}");
+                    Attached::new(&def, mapping, Err(error.to_string()))
+                })
+                .unwrap_or_else(|error| Attached::unavailable(&attached_name, error.to_string()));
+            match attached.status() {
+                Ok(()) => eprintln!("hybrid graph {name}: attached {attached_name}"),
+                Err(e) => eprintln!(
+                    "hybrid graph {name}: {attached_name} unavailable ({e}); stored-only queries run"
+                ),
             }
+            self.hybrids.insert(name, Arc::new(attached));
         }
     }
 
