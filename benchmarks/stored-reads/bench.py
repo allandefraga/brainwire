@@ -2,8 +2,9 @@
 
 Runs a fixed suite (point lookups, 1/2/3-hop expansions, a join, label
 counts, grouping, aggregates, top-k and a keyset page) once per reader and
-records the first execution (cold-ish: right after server start, the OS page
-cache is NOT purged) and the median of the warm repetitions. Each query also
+records the first execution of each query (after server start, but on a block
+cache warmed by the queries before it; the OS page cache is NOT purged) and
+the median of the warm repetitions. Each query also
 records a digest of its sorted result rows so two builds can be compared for
 identical results.
 
