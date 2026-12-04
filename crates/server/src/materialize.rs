@@ -918,9 +918,150 @@ fn lake_plan(
     Ok(Ok(plans))
 }
 
+/// Databases (files) with a view whose result may not be fixed by the file alone: one that
+/// reads a table function (`read_parquet`, a table macro), a table of another database, a
+/// function whose result can change between calls (`now`, `random`, a macro), or a
+/// `CURRENT_*` value. Read from each view's parsed SQL, not its text.
+fn open_views(stxn: &mut SourceTxn) -> Result<HashSet<String>, String> {
+    let mut databases = Vec::new();
+    stxn.for_each(
+        "SELECT database_name FROM duckdb_databases()",
+        &[],
+        &mut |row: Vec<Value>| {
+            databases.push(text_at(&row, 0));
+            Ok::<_, String>(())
+        },
+    )?;
+    let mut views = Vec::new();
+    stxn.for_each(
+        "SELECT database_name, sql FROM duckdb_views() WHERE NOT internal",
+        &[],
+        &mut |row: Vec<Value>| {
+            views.push((text_at(&row, 0), text_at(&row, 1)));
+            Ok::<_, String>(())
+        },
+    )?;
+    // `sql` is the `CREATE VIEW name AS query;` DuckDB writes; only the query parses to JSON.
+    for (_, sql) in &mut views {
+        let query = view_query(sql).unwrap_or_default();
+        // The function wants a constant, not a bound parameter.
+        let literal = format!("'{}'", query.replace('\'', "''"));
+        let parsed = stxn
+            .query(
+                &format!("SELECT json_serialize_sql({literal})"),
+                &[],
+                &mut |_| Ok(()),
+            )
+            .map_err(src_err)?;
+        *sql = parsed.first().map(|r| text_at(r, 0)).unwrap_or_default();
+    }
+    let mut open = HashSet::new();
+    let mut functions = BTreeMap::<String, Vec<String>>::new();
+    for (db, sql) in views {
+        let ast: serde_json::Value = serde_json::from_str(&sql).unwrap_or_default();
+        let mut names = Vec::new();
+        let other = |c: &str| !c.is_empty() && c != db && databases.iter().any(|d| d == c);
+        let closed = ast["error"] == false
+            && walk_view(&ast, &mut names, &|catalog, schema| {
+                (catalog.is_empty() || catalog == db) && !(catalog.is_empty() && other(schema))
+            });
+        if closed {
+            functions.insert(db, names);
+        } else {
+            open.insert(db);
+        }
+    }
+    // A function is fixed when every overload of it is (`CONSISTENT`); a macro has none.
+    let mut fixed = HashSet::new();
+    stxn.for_each(
+        "SELECT function_name FROM duckdb_functions() GROUP BY function_name \
+         HAVING bool_and(coalesce(stability = 'CONSISTENT', false))",
+        &[],
+        &mut |row: Vec<Value>| {
+            fixed.insert(text_at(&row, 0));
+            Ok::<_, String>(())
+        },
+    )?;
+    for (db, names) in functions {
+        if names.iter().any(|n| !fixed.contains(n)) {
+            open.insert(db);
+        }
+    }
+    Ok(open)
+}
+
+/// The query of a `CREATE VIEW name [(columns)] AS query;` statement: after the first ` AS `
+/// outside double quotes.
+fn view_query(sql: &str) -> Option<&str> {
+    let mut quoted = false;
+    for (i, c) in sql.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ' ' if !quoted && sql[i..].starts_with(" AS ") => {
+                return Some(sql[i + 4..].trim_end().trim_end_matches(';'));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Walks a parsed view: false at a table function, a table `own` refuses (by catalog and
+/// schema) or a `CURRENT_*` keyword; collects the functions it calls.
+fn walk_view(
+    node: &serde_json::Value,
+    functions: &mut Vec<String>,
+    own: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    use serde_json::Value as J;
+    const KEYWORDS: [&str; 11] = [
+        "current_timestamp",
+        "current_date",
+        "current_time",
+        "localtime",
+        "localtimestamp",
+        "current_user",
+        "session_user",
+        "user",
+        "current_role",
+        "current_catalog",
+        "current_schema",
+    ];
+    match node {
+        J::Object(map) => {
+            let field = |k: &str| map.get(k).and_then(J::as_str).unwrap_or_default();
+            match field("type") {
+                "TABLE_FUNCTION" => return false,
+                "BASE_TABLE" if !own(field("catalog_name"), field("schema_name")) => return false,
+                "COLUMN_REF" => {
+                    if let Some([J::String(name)]) = map
+                        .get("column_names")
+                        .and_then(J::as_array)
+                        .map(Vec::as_slice)
+                    {
+                        if KEYWORDS.contains(&name.to_ascii_lowercase().as_str()) {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if field("class") == "FUNCTION" {
+                if !field("catalog").is_empty() || !field("schema").is_empty() {
+                    return false;
+                }
+                functions.push(field("function_name").to_ascii_lowercase());
+            }
+            map.values().all(|v| walk_view(v, functions, own))
+        }
+        J::Array(items) => items.iter().all(|v| walk_view(v, functions, own)),
+        _ => true,
+    }
+}
+
 /// A DuckDB source: tables whose file has the fingerprint the state recorded keep their state.
-/// A table names its file by its first part in a directory (`file.schema.table`); a file that
-/// defines views is always hashed, since a view can read anything.
+/// A table names its file by its first part in a directory (`file.schema.table`); a file with a
+/// view that can read more than the file (see `open_views`) is always hashed.
 fn file_plan(
     stxn: &mut SourceTxn,
     all: &[(String, Table<'_>)],
@@ -928,15 +1069,7 @@ fn file_plan(
     previous: &BTreeMap<String, Option<String>>,
     now: &BTreeMap<String, Option<String>>,
 ) -> Result<BTreeMap<String, Plan>, String> {
-    let mut views = HashSet::new();
-    stxn.for_each(
-        "SELECT DISTINCT database_name FROM duckdb_views() WHERE NOT internal",
-        &[],
-        &mut |row: Vec<Value>| {
-            views.insert(text_at(&row, 0));
-            Ok::<_, String>(())
-        },
-    )?;
+    let views = open_views(stxn)?;
     let hash = |why: &str| Plan::Hash(Some(why.into()));
     Ok(all
         .iter()
@@ -954,7 +1087,9 @@ fn file_plan(
                     let stem = f.file_stem().unwrap_or_default().to_string_lossy();
                     let key = f.display().to_string();
                     match (previous.get(&key), now.get(&key)) {
-                        _ if views.contains(stem.as_ref()) => hash("its file defines views"),
+                        _ if views.contains(stem.as_ref()) => {
+                            hash("a view of its file reads more than the file's tables")
+                        }
                         (_, Some(None)) => {
                             hash("its file has a write-ahead log or cannot be fingerprinted")
                         }
@@ -2538,19 +2673,47 @@ mod tests {
             node(&graph(&fx, "mat"), "Customer", "c2").0["city"],
             s("Recife")
         );
-        // A file with a view is always hashed: a view can read anything.
-        exec(&sales, "CREATE VIEW recent AS SELECT * FROM bought");
+        // A view over the file's own tables keeps the file skippable.
+        exec(
+            &sales,
+            "CREATE VIEW recent AS SELECT line, upper(sku) AS sku FROM main.bought WHERE qty > 1",
+        );
         step(&fx);
         let r = step(&fx);
-        assert_eq!(detect(&r, "BOUGHT"), ("hash", None));
         assert_eq!(
-            r.tables["BOUGHT"].reason.as_deref(),
-            Some("its file defines views")
-        );
-        assert_eq!(
-            detect(&r, "Product"),
+            detect(&r, "BOUGHT"),
             ("file_fingerprint", Some("file unchanged"))
         );
+        // One that reads the clock, a table function or another file is always hashed.
+        for view in [
+            "SELECT * FROM bought WHERE qty < extract(year FROM now())",
+            "SELECT current_date AS d",
+            "SELECT * FROM range(3)",
+            "SELECT * FROM nodes.main.customers",
+        ] {
+            // Both files attached, so a view can name the other one.
+            duckdb::Connection::open_in_memory()
+                .unwrap()
+                .execute_batch(&format!(
+                    "ATTACH '{}' AS sales; ATTACH '{}' AS nodes; USE sales;
+                     CREATE OR REPLACE VIEW later AS {view};",
+                    sales.display(),
+                    nodes.display()
+                ))
+                .unwrap();
+            step(&fx);
+            let r = step(&fx);
+            assert_eq!(detect(&r, "BOUGHT"), ("hash", None), "{view}");
+            assert!(r.tables["BOUGHT"]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("view"));
+            assert_eq!(
+                detect(&r, "Product"),
+                ("file_fingerprint", Some("file unchanged"))
+            );
+        }
     }
 
     #[cfg(unix)]
