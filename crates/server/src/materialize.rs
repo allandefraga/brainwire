@@ -919,30 +919,33 @@ fn lake_plan(
 }
 
 /// Databases (files) with a view whose result may not be fixed by the file alone: one that
-/// reads a table function (`read_parquet`, a table macro), a table of another database, a
-/// function whose result can change between calls (`now`, `random`, a macro), or a
-/// `CURRENT_*` value. Read from each view's parsed SQL, not its text.
+/// reads anything but a table or view of its own database or a CTE (a table function, a file
+/// by its path, the catalog, another database), a function whose result can change between
+/// calls (`now`, `random`, a macro), or a `CURRENT_*` value. Read from each view's parsed SQL.
 fn open_views(stxn: &mut SourceTxn) -> Result<HashSet<String>, String> {
-    let mut databases = Vec::new();
+    // Every table and view by (database, schema, name), lower case as DuckDB resolves them.
+    let mut objects = HashSet::new();
     stxn.for_each(
-        "SELECT database_name FROM duckdb_databases()",
+        "SELECT database_name, schema_name, table_name FROM duckdb_tables() \
+         UNION ALL SELECT database_name, schema_name, view_name FROM duckdb_views()",
         &[],
         &mut |row: Vec<Value>| {
-            databases.push(text_at(&row, 0));
+            let part = |i| text_at(&row, i).to_lowercase();
+            objects.insert((part(0), part(1), part(2)));
             Ok::<_, String>(())
         },
     )?;
     let mut views = Vec::new();
     stxn.for_each(
-        "SELECT database_name, sql FROM duckdb_views() WHERE NOT internal",
+        "SELECT database_name, schema_name, sql FROM duckdb_views() WHERE NOT internal",
         &[],
         &mut |row: Vec<Value>| {
-            views.push((text_at(&row, 0), text_at(&row, 1)));
+            views.push((text_at(&row, 0), text_at(&row, 1), text_at(&row, 2)));
             Ok::<_, String>(())
         },
     )?;
     // `sql` is the `CREATE VIEW name AS query;` DuckDB writes; only the query parses to JSON.
-    for (_, sql) in &mut views {
+    for (_, _, sql) in &mut views {
         let query = view_query(sql).unwrap_or_default();
         // The function wants a constant, not a bound parameter.
         let literal = format!("'{}'", query.replace('\'', "''"));
@@ -957,16 +960,38 @@ fn open_views(stxn: &mut SourceTxn) -> Result<HashSet<String>, String> {
     }
     let mut open = HashSet::new();
     let mut functions = BTreeMap::<String, Vec<String>>::new();
-    for (db, sql) in views {
+    for (db, schema, sql) in views {
         let ast: serde_json::Value = serde_json::from_str(&sql).unwrap_or_default();
+        let mut ctes = HashSet::new();
+        cte_names(&ast, &mut ctes);
+        let (db_l, schema_l) = (db.to_lowercase(), schema.to_lowercase());
+        // A table of this database, or a CTE of the query; a path, the catalog or another
+        // database is not.
+        let own = |catalog: &str, from: &str, table: &str| {
+            let (catalog, from, table) = (
+                catalog.to_lowercase(),
+                from.to_lowercase(),
+                table.to_lowercase(),
+            );
+            if !(catalog.is_empty() || catalog == db_l) {
+                return false;
+            }
+            if catalog.is_empty() && from.is_empty() && ctes.contains(&table) {
+                return true;
+            }
+            let schemas = if from.is_empty() {
+                vec![schema_l.clone(), "main".into()]
+            } else {
+                vec![from]
+            };
+            schemas
+                .into_iter()
+                .any(|s| objects.contains(&(db_l.clone(), s, table.clone())))
+        };
         let mut names = Vec::new();
-        let other = |c: &str| !c.is_empty() && c != db && databases.iter().any(|d| d == c);
-        let closed = ast["error"] == false
-            && walk_view(&ast, &mut names, &|catalog, schema| {
-                (catalog.is_empty() || catalog == db) && !(catalog.is_empty() && other(schema))
-            });
+        let closed = ast["error"] == false && walk_view(&ast, &mut names, &own);
         if closed {
-            functions.insert(db, names);
+            functions.entry(db).or_default().extend(names);
         } else {
             open.insert(db);
         }
@@ -990,6 +1015,25 @@ fn open_views(stxn: &mut SourceTxn) -> Result<HashSet<String>, String> {
     Ok(open)
 }
 
+/// The names of every CTE of a parsed query, lower case.
+fn cte_names(node: &serde_json::Value, out: &mut HashSet<String>) {
+    use serde_json::Value as J;
+    match node {
+        J::Object(map) => {
+            if let Some(J::Array(ctes)) = map.get("cte_map").and_then(|m| m.get("map")) {
+                for c in ctes {
+                    if let Some(name) = c.get("key").and_then(J::as_str) {
+                        out.insert(name.to_lowercase());
+                    }
+                }
+            }
+            map.values().for_each(|v| cte_names(v, out));
+        }
+        J::Array(items) => items.iter().for_each(|v| cte_names(v, out)),
+        _ => {}
+    }
+}
+
 /// The query of a `CREATE VIEW name [(columns)] AS query;` statement: after the first ` AS `
 /// outside double quotes.
 fn view_query(sql: &str) -> Option<&str> {
@@ -1006,12 +1050,12 @@ fn view_query(sql: &str) -> Option<&str> {
     None
 }
 
-/// Walks a parsed view: false at a table function, a table `own` refuses (by catalog and
-/// schema) or a `CURRENT_*` keyword; collects the functions it calls.
+/// Walks a parsed view: false at a table function, a table `own` refuses (by catalog, schema
+/// and name) or a `CURRENT_*` keyword; collects the functions it calls.
 fn walk_view(
     node: &serde_json::Value,
     functions: &mut Vec<String>,
-    own: &dyn Fn(&str, &str) -> bool,
+    own: &dyn Fn(&str, &str, &str) -> bool,
 ) -> bool {
     use serde_json::Value as J;
     const KEYWORDS: [&str; 11] = [
@@ -1032,7 +1076,15 @@ fn walk_view(
             let field = |k: &str| map.get(k).and_then(J::as_str).unwrap_or_default();
             match field("type") {
                 "TABLE_FUNCTION" => return false,
-                "BASE_TABLE" if !own(field("catalog_name"), field("schema_name")) => return false,
+                "BASE_TABLE"
+                    if !own(
+                        field("catalog_name"),
+                        field("schema_name"),
+                        field("table_name"),
+                    ) =>
+                {
+                    return false
+                }
                 "COLUMN_REF" => {
                     if let Some([J::String(name)]) = map
                         .get("column_names")
@@ -2710,10 +2762,11 @@ mod tests {
             node(&graph(&fx, "mat"), "Customer", "c2").0["city"],
             s("Recife")
         );
-        // A view over the file's own tables keeps the file skippable.
+        // A view over the file's own tables (or a CTE of them) keeps the file skippable.
         exec(
             &sales,
-            "CREATE VIEW recent AS SELECT line, upper(sku) AS sku FROM main.bought WHERE qty > 1",
+            "CREATE VIEW recent AS SELECT line, upper(sku) AS sku FROM main.bought WHERE qty > 1;
+             CREATE VIEW lines AS WITH x AS (SELECT line FROM bought) SELECT * FROM x, recent;",
         );
         step(&fx);
         let r = step(&fx);
@@ -2721,18 +2774,28 @@ mod tests {
             detect(&r, "BOUGHT"),
             ("file_fingerprint", Some("file unchanged"))
         );
-        // One that reads the clock, a table function or another file is always hashed.
+        // One that reads the clock, a table function, a file by its path, the catalog, another
+        // file or a macro is always hashed.
+        let parquet = fx._dir.path().join("extra.parquet");
+        exec(
+            &fx._dir.path().join("scratch.duckdb"),
+            &format!("COPY (SELECT 1 AS a) TO '{}'", parquet.display()),
+        );
         for view in [
             "SELECT * FROM bought WHERE qty < extract(year FROM now())",
             "SELECT current_date AS d",
             "SELECT * FROM range(3)",
+            &format!("SELECT * FROM '{}'", parquet.display()),
+            "SELECT * FROM information_schema.tables",
             "SELECT * FROM nodes.main.customers",
+            "SELECT plus_one(qty) AS q FROM bought",
         ] {
             // Both files attached, so a view can name the other one.
             duckdb::Connection::open_in_memory()
                 .unwrap()
                 .execute_batch(&format!(
                     "ATTACH '{}' AS sales; ATTACH '{}' AS nodes; USE sales;
+                     CREATE OR REPLACE MACRO plus_one(a) AS a + 1;
                      CREATE OR REPLACE VIEW later AS {view};",
                     sales.display(),
                     nodes.display()
@@ -2751,6 +2814,42 @@ mod tests {
                 ("file_fingerprint", Some("file unchanged"))
             );
         }
+    }
+
+    #[test]
+    fn a_view_over_a_parquet_file_is_hashed_every_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let parquet = dir.path().join("customers.parquet");
+        let write = |rows: &str| {
+            exec(
+                &dir.path().join("scratch.duckdb"),
+                &format!(
+                    "COPY (SELECT * FROM (VALUES {rows}) t(id, name)) TO '{}'",
+                    parquet.display()
+                ),
+            )
+        };
+        write("('c1', 'Ann')");
+        let fx = fixture_of(
+            &format!(
+                "CREATE VIEW customers AS SELECT * FROM '{}';
+                 CREATE TABLE products(sku VARCHAR); CREATE TABLE bought(line BIGINT);",
+                parquet.display()
+            ),
+            r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},
+             "nodes":[{"label":"Customer","table":"customers","key":["id"],
+               "properties":{"name":"name"}}]}"#,
+        );
+        run(&fx);
+        no_feed(&fx, "hash");
+        write("('c1', 'Annie'), ('c2', 'Bob')");
+        let r = step(&fx);
+        assert_eq!(detect(&r, "Customer"), ("hash", None));
+        assert_eq!(counts(&r, "Customer"), (2, 0, 0, 0));
+        assert_eq!(
+            node(&graph(&fx, "mat"), "Customer", "c1").0["name"],
+            s("Annie")
+        );
     }
 
     #[cfg(unix)]
