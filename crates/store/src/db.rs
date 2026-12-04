@@ -231,7 +231,7 @@ impl Database {
                 "typed properties catalog and storage format disagree".into(),
             ));
         }
-        crate::fulltext::rebuild(&database)?;
+        crate::fulltext::rebuild(&database, false)?;
         Ok(database)
     }
 
@@ -437,7 +437,7 @@ impl Database {
             request_ledger: None,
             fulltext: Default::default(),
         };
-        crate::fulltext::rebuild(&database).expect("readable test database");
+        crate::fulltext::rebuild(&database, false).expect("readable test database");
         database
     }
 }

@@ -723,6 +723,17 @@ pub fn audit(db: &Database) -> Result<AuditReport, String> {
         {
             let stats = audit_index(&txn, ty, index)
                 .map_err(|e| format!("full-text index {}: {e}", index.name))?;
+            let persisted = txn
+                .get(Cf::Meta, &stats_key(index.id))
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                .and_then(decode_stats);
+            if persisted.as_ref() != Some(&stats) {
+                return Err(format!(
+                    "full-text index {}: statistics persisted {persisted:?}, recomputed {stats:?}",
+                    index.name
+                ));
+            }
             if table.get(&index.id) != Some(&stats) {
                 return Err(format!(
                     "full-text index {}: statistics in memory {:?}, recomputed {stats:?}",
@@ -875,6 +886,48 @@ impl StatsTable {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Stage into the commit's write batch the statistics this delta leaves
+    /// behind, so they become durable atomically with the keys they count.
+    /// Caller holds the committer lock (the table cannot move until `apply`).
+    ///
+    /// Why this design: the committer is the only place that already
+    /// serializes every write and knows the committed totals, so the stats
+    /// keys cost no read and are kept out of `Txn::writes`, hence out of the
+    /// conflict history: writers of different nodes never conflict on them.
+    /// A merge operator would need a custom RocksDB operator and still a
+    /// recount to validate it; a periodic snapshot would need a replay log.
+    pub(crate) fn persist(
+        &self,
+        delta: &Delta,
+        batch: &mut rocksdb::WriteBatch,
+        meta: &impl rocksdb::AsColumnFamilyRef,
+    ) {
+        let ids: BTreeSet<u32> = delta
+            .created
+            .keys()
+            .chain(delta.changes.keys())
+            .chain(&delta.dropped)
+            .copied()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut touched: BTreeMap<u32, IndexStats> = {
+            let table = self.read();
+            ids.iter()
+                .filter_map(|id| table.get(id).map(|stats| (*id, stats.clone())))
+                .collect()
+        };
+        apply_delta(&mut touched, delta);
+        for id in ids {
+            match touched.get(&id) {
+                Some(stats) => batch.put_cf(meta, stats_key(id), encode_stats(stats)),
+                None if delta.dropped.contains(&id) => batch.delete_cf(meta, stats_key(id)),
+                None => {}
+            }
+        }
+    }
+
     /// Caller holds the committer lock and has made the transaction durable.
     pub(crate) fn apply(&self, delta: &Delta) {
         if delta.created.is_empty() && delta.changes.is_empty() && delta.dropped.is_empty() {
@@ -964,43 +1017,139 @@ pub fn recount(txn: &Txn, index: &FulltextIndex) -> Result<IndexStats, StoreErro
     Ok(stats)
 }
 
-/// Replace the table with a count of every declared index's document
-/// entries, from a snapshot taken under the committer lock (held throughout,
-/// so no commit's delta is lost between the snapshot and the swap).
-pub(crate) fn rebuild(db: &Database) -> Result<(), StoreError> {
+/// Per index: its persisted statistics, written by the committer in the
+/// batch of every commit that changes them (`StatsTable::persist`).
+pub(crate) const STATS_KEY: &[u8] = b"fulltext-stats/";
+const STATS_VERSION: u8 = 1;
+
+pub(crate) fn stats_key(index: u32) -> Vec<u8> {
+    [STATS_KEY, &index.to_be_bytes()].concat()
+}
+
+/// True for the persisted statistics, which only the committer writes.
+pub(crate) fn is_stats_key(cf: Cf, key: &[u8]) -> bool {
+    cf == Cf::Meta && key.starts_with(STATS_KEY)
+}
+
+fn encode_stats(stats: &IndexStats) -> Vec<u8> {
+    let mut out = vec![STATS_VERSION];
+    put_varint(&mut out, stats.documents);
+    put_varint(&mut out, stats.truncated);
+    put_varint(&mut out, stats.fields.len() as u64);
+    for field in &stats.fields {
+        put_varint(&mut out, field.documents);
+        put_varint(&mut out, field.length);
+    }
+    out
+}
+
+/// `None` for anything but a complete current-version encoding.
+fn decode_stats(bytes: &[u8]) -> Option<IndexStats> {
+    let (&STATS_VERSION, mut rest) = bytes.split_first()? else {
+        return None;
+    };
+    let mut next = || get_varint(&mut rest).ok();
+    let documents = next()?;
+    let truncated = next()?;
+    let fields = (0..next()?)
+        .map(|_| {
+            Some(FieldStats {
+                documents: next()?,
+                length: next()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    rest.is_empty().then_some(IndexStats {
+        documents,
+        truncated,
+        fields,
+    })
+}
+
+/// Load the table from the persisted statistics, O(indexes). An index whose
+/// statistics are missing or unreadable (a store written before they were
+/// persisted) is recounted from its document entries, and so is every index
+/// when `recount_all` (a replicated batch changed the catalog, whose
+/// declarations and drops it does not stage). Recounted values are persisted.
+/// Runs under the committer lock throughout, so no commit lands in between.
+pub(crate) fn rebuild(db: &Database, recount_all: bool) -> Result<(), StoreError> {
     db.committer.exclusive(|| {
         let snapshot = db.db.snapshot();
-        let Some(bytes) = snapshot.get_cf(db.cf(Cf::Meta.name())?, crate::graph::CATALOG_KEY)?
-        else {
-            *db.fulltext.write() = BTreeMap::new();
-            return Ok(());
-        };
-        let catalog: Catalog = serde_json::from_slice(&bytes)
+        let meta = db.cf(Cf::Meta.name())?;
+        let catalog: Option<Catalog> = snapshot
+            .get_cf(meta, crate::graph::CATALOG_KEY)?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()
             .map_err(|error| StoreError::Corrupt(format!("catalog: {error}")))?;
         let mut table = BTreeMap::new();
-        for index in catalog.node_types.iter().flat_map(|ty| &ty.fulltext) {
-            let mut stats = IndexStats::sized(index.fields.len());
-            let mut prefix = index_prefix(index.id);
-            prefix.push(b'd');
-            let mut options = rocksdb::ReadOptions::default();
-            if let Some(end) = crate::txn::prefix_end(&prefix) {
-                options.set_iterate_upper_bound(end);
-            }
-            let mut iter = snapshot.raw_iterator_cf_opt(db.cf(Cf::Idx.name())?, options);
-            iter.seek(&prefix);
-            while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
-                if !key.starts_with(&prefix) {
-                    break;
+        let mut batch = rocksdb::WriteBatch::default();
+        for index in catalog
+            .iter()
+            .flat_map(|c| &c.node_types)
+            .flat_map(|ty| &ty.fulltext)
+        {
+            let persisted = match recount_all {
+                true => None,
+                false => snapshot
+                    .get_cf(meta, stats_key(index.id))?
+                    .and_then(|bytes| decode_stats(&bytes))
+                    .filter(|stats| stats.fields.len() == index.fields.len()),
+            };
+            let stats = match persisted {
+                Some(stats) => stats,
+                None => {
+                    let stats = count_snapshot(db, &snapshot, index)?;
+                    batch.put_cf(meta, stats_key(index.id), encode_stats(&stats));
+                    stats
                 }
-                count_entry(&mut stats, value)?;
-                iter.next();
-            }
-            iter.status()?;
+            };
             table.insert(index.id, stats);
+        }
+        // Statistics of ids no longer declared (left by a replicated drop).
+        let mut iter = snapshot.raw_iterator_cf(meta);
+        iter.seek(STATS_KEY);
+        while let Some(key) = iter.key().filter(|key| key.starts_with(STATS_KEY)) {
+            let declared = <[u8; 4]>::try_from(&key[STATS_KEY.len()..])
+                .is_ok_and(|id| table.contains_key(&u32::from_be_bytes(id)));
+            if !declared {
+                batch.delete_cf(meta, key);
+            }
+            iter.next();
+        }
+        iter.status()?;
+        if !batch.is_empty() {
+            let mut options = rocksdb::WriteOptions::default();
+            options.set_sync(true);
+            db.db.write_opt(batch, &options)?;
         }
         *db.fulltext.write() = table;
         Ok(())
     })
+}
+
+fn count_snapshot(
+    db: &Database,
+    snapshot: &rocksdb::Snapshot<'_>,
+    index: &FulltextIndex,
+) -> Result<IndexStats, StoreError> {
+    let mut stats = IndexStats::sized(index.fields.len());
+    let mut prefix = index_prefix(index.id);
+    prefix.push(b'd');
+    let mut options = rocksdb::ReadOptions::default();
+    if let Some(end) = crate::txn::prefix_end(&prefix) {
+        options.set_iterate_upper_bound(end);
+    }
+    let mut iter = snapshot.raw_iterator_cf_opt(db.cf(Cf::Idx.name())?, options);
+    iter.seek(&prefix);
+    while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        count_entry(&mut stats, value)?;
+        iter.next();
+    }
+    iter.status()?;
+    Ok(stats)
 }
 
 impl Database {
@@ -1098,6 +1247,152 @@ mod tests {
             db.fulltext_stats(index.id),
             recount(&db.begin(), &index).unwrap()
         );
+    }
+
+    const PAGES: &str = r#"{"version":"1","nodes":[{"label":"Page","properties":["title"],"fulltext_fields":["title"]}]}"#;
+
+    fn open_pages(dir: &std::path::Path) -> (Database, Catalog) {
+        use crate::db::{Resources, StoreConfig};
+        let resources = Box::leak(Box::new(Resources::new(StoreConfig::for_tests())));
+        let db = Database::open(dir, resources).unwrap();
+        let catalog = db
+            .apply_ontology(&serde_json::from_str(PAGES).unwrap())
+            .unwrap();
+        (db, catalog)
+    }
+
+    fn assert_stats_current(db: &Database, catalog: &Catalog, what: &str) {
+        for index in catalog.node_types.iter().flat_map(|ty| &ty.fulltext) {
+            assert_eq!(
+                db.fulltext_stats(index.id),
+                recount(&db.begin(), index).unwrap(),
+                "{what}"
+            );
+        }
+        audit(db).unwrap_or_else(|error| panic!("{what}: {error}"));
+    }
+
+    /// Child half of the kill test: commit a round of writes, then abort
+    /// the process without closing the store.
+    fn kill_child(dir: &str, round: u32) -> ! {
+        let (db, catalog) = open_pages(std::path::Path::new(dir));
+        let mut ids = Vec::new();
+        for n in 0..20 {
+            let mut txn = db.begin();
+            let title = format!("round {round} page {n} {}", "word ".repeat(n as usize));
+            let props = BTreeMap::from([("title".to_string(), Value::Str(title))]);
+            let id = format!("p{}", (round * 7 + n) % 50);
+            ids.push(crate::graph::merge_node(&mut txn, &catalog, "Page", &id, &props).unwrap());
+            txn.commit().unwrap();
+            if n % 6 == 5 {
+                let mut txn = db.begin();
+                crate::graph::detach_delete(&mut txn, ids[n as usize / 2]).unwrap();
+                let _ = txn.commit();
+            }
+        }
+        // The build runs in the first round, so later rounds audit a ready index.
+        if round == 0 {
+            db.build_pending_indexes().unwrap();
+        }
+        std::process::abort();
+    }
+
+    #[test]
+    fn statistics_survive_a_killed_process_between_commits() {
+        if let (Ok(dir), Ok(round)) = (
+            std::env::var("BW_FULLTEXT_KILL_DIR"),
+            std::env::var("BW_FULLTEXT_KILL_ROUND"),
+        ) {
+            kill_child(&dir, round.parse().unwrap());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..4 {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fulltext::tests::statistics_survive_a_killed_process_between_commits",
+                    "--nocapture",
+                ])
+                .env("BW_FULLTEXT_KILL_DIR", dir.path())
+                .env("BW_FULLTEXT_KILL_ROUND", round.to_string())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "the child aborts");
+            let (db, catalog) = open_pages(dir.path());
+            assert!(
+                db.fulltext_stats(catalog.node_types[0].fulltext[0].id)
+                    .documents
+                    > 0
+            );
+            assert_stats_current(&db, &catalog, &format!("after kill {round}"));
+        }
+    }
+
+    #[test]
+    fn open_trusts_persisted_statistics_and_recounts_missing_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, catalog) = open_pages(dir.path());
+        let index = catalog.node_types[0].fulltext[0].clone();
+        for id in ["a", "b", "c"] {
+            let mut txn = db.begin();
+            let props = BTreeMap::from([("title".to_string(), Value::Str("x y".into()))]);
+            crate::graph::merge_node(&mut txn, &catalog, "Page", id, &props).unwrap();
+            txn.commit().unwrap();
+        }
+        db.build_pending_indexes().unwrap();
+        assert_stats_current(&db, &catalog, "written");
+        // A user transaction cannot write the statistics.
+        let mut txn = db.begin();
+        txn.put(Cf::Meta, stats_key(index.id), vec![1]);
+        assert!(txn.commit().is_err());
+        // Tamper below the committer: open reads the value, no scan, and
+        // audit catches it against the recount.
+        let meta = db.cf(Cf::Meta.name()).unwrap();
+        let bogus = IndexStats {
+            documents: 99,
+            ..IndexStats::sized(1)
+        };
+        db.db
+            .put_cf(meta, stats_key(index.id), encode_stats(&bogus))
+            .unwrap();
+        drop(db);
+        let (db, _) = open_pages(dir.path());
+        assert_eq!(db.fulltext_stats(index.id), bogus);
+        assert!(audit(&db).is_err());
+        // Missing statistics fall back to a recount, which is persisted.
+        db.db
+            .delete_cf(db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
+            .unwrap();
+        drop(db);
+        let (db, _) = open_pages(dir.path());
+        assert_stats_current(&db, &catalog, "recounted");
+        assert!(db
+            .db
+            .get_cf(db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn stats_encoding_round_trips_and_rejects_damage() {
+        let stats = IndexStats {
+            documents: 3,
+            truncated: 1,
+            fields: vec![
+                FieldStats {
+                    documents: 2,
+                    length: u64::MAX,
+                },
+                FieldStats::default(),
+            ],
+        };
+        let bytes = encode_stats(&stats);
+        assert_eq!(decode_stats(&bytes), Some(stats));
+        for end in 0..bytes.len() {
+            assert_eq!(decode_stats(&bytes[..end]), None, "cut at {end}");
+        }
+        assert_eq!(decode_stats(&[bytes.as_slice(), &[0]].concat()), None);
+        assert_eq!(decode_stats(&[[2].as_slice(), &bytes[1..]].concat()), None);
     }
 
     #[test]

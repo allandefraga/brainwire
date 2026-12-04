@@ -829,6 +829,14 @@ impl<'db> Txn<'db> {
         {
             return Err(StoreError::Corrupt("commit sequence metadata is reserved".into()).into());
         }
+        if self
+            .writes
+            .range((Cf::Meta, crate::fulltext::STATS_KEY.to_vec())..)
+            .next()
+            .is_some_and(|((cf, key), _)| crate::fulltext::is_stats_key(*cf, key))
+        {
+            return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
+        }
         let mut batch = rocksdb::WriteBatch::default();
         let next_sequence = if !self.writes.is_empty() || request.is_some() {
             st.seq
@@ -861,6 +869,8 @@ impl<'db> Txn<'db> {
             marker[0] = 1;
             marker[1..].copy_from_slice(&seq.to_be_bytes());
             batch.put_cf(db.cf("meta")?, COMMIT_SEQUENCE_KEY, marker);
+            db.fulltext
+                .persist(&self.fulltext, &mut batch, db.cf("meta")?);
             let mut opts = rocksdb::WriteOptions::default();
             opts.set_sync(true);
             let written = db.db.write_opt(batch, &opts).map_err(StoreError::from);

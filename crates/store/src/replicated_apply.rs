@@ -157,7 +157,9 @@ impl Batch {
                 return Err(ApplyError::Bounds("max_value_bytes"));
             }
             if cf == Cf::Meta
-                && (mutation.key.starts_with(LEDGER_PREFIX) || mutation.key == COMMIT_SEQUENCE_KEY)
+                && (mutation.key.starts_with(LEDGER_PREFIX)
+                    || mutation.key == COMMIT_SEQUENCE_KEY
+                    || crate::fulltext::is_stats_key(cf, &mutation.key))
             {
                 return Err(ApplyError::ReservedMetadata);
             }
@@ -441,7 +443,7 @@ pub fn apply(
     database.clear_id_cache_after_apply();
     if catalog_changed {
         // Declarations and drops are not staged by the batch; recount.
-        crate::fulltext::rebuild(database)?;
+        crate::fulltext::rebuild(database, true)?;
     }
     Ok(ApplyReceipt {
         state,
