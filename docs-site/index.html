@@ -28,6 +28,7 @@
       <a href="#architecture">Architecture</a>
       <a href="#features">Capabilities</a>
       <a href="#ingestion">Bring your data</a>
+      <a href="#virtual">Virtual graphs</a>
       <a href="#terminal">Terminal workspace</a>
       <a href="#use-cases">Use cases</a>
       <a href="#agent-memory">Agent context example</a>
@@ -171,6 +172,9 @@ with connect("bolt://127.0.0.1:7687", "demo", auth=None) as graph:
         <article><span class="feature-symbol" aria-hidden="true">∑</span><h3>Named metrics</h3><p>Define count, sum and average questions for one node type. The Python example uses the caller's permissions and rejects excess groups.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/semantic-metrics.md">Metric example →</a></article>
         <article><span class="feature-symbol" aria-hidden="true">⇄</span><h3>Incremental writes</h3><p>Apply updates to a graph in bounded batches. The standalone ingestion examples include checkpoint and recovery workflows.</p><a href="#ingestion">DuckDB and DuckLake →</a></article>
         <article><span class="feature-symbol" aria-hidden="true">▤</span><h3>Visible operations</h3><p>Inspect indexes, query-memory counters, persistent files and recovery. Keep a tested checkpoint outside the running volume.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backup and restore →</a></article>
+        <article><span class="feature-symbol" aria-hidden="true">⌕</span><h3>Full-text search</h3><p>BM25 indexes over node properties with Neo4j's syntax. Results use the transaction's snapshot and each reader's node visibility.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md">Full-text guide →</a></article>
+        <article><span class="feature-symbol" aria-hidden="true">◎</span><h3>Virtual graphs</h3><p>Query tables in DuckDB, DuckLake, Parquet or Delta with Cypher, without copying them. Each transaction reads one pinned snapshot.</p><a href="#virtual">Lakehouse sources →</a></article>
+        <article><span class="feature-symbol" aria-hidden="true">⤓</span><h3>Materialize</h3><p>Copy a virtual graph into a stored graph. Later runs write only the rows whose content changed and delete rows the source dropped.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#11-materialize-into-a-stored-graph">Materialize guide →</a></article>
       </div>
     </section>
 
@@ -181,6 +185,22 @@ with connect("bolt://127.0.0.1:7687", "demo", auth=None) as graph:
         <article><h3>DuckLake</h3><p>Read a mapped table at pinned snapshots and apply changes in batches. Each batch checks the source lease before writing.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/parallel-ingestion.md#ducklake-full-load-then-incremental">Sync a DuckLake table →</a></article>
       </div>
       <p>For Obsidian, preview a small Markdown vault and import its notes and wikilinks once into a dedicated empty graph. Choose graph permissions before copying notes. <a href="https://github.com/allandefraga/brainwire/blob/main/examples/obsidian/README.md">Obsidian example →</a></p>
+    </section>
+
+    <section id="virtual" class="doc-section">
+      <div class="section-head"><p class="eyebrow">VIRTUAL GRAPHS</p><h2>Query lakehouse tables as a graph</h2><p>A virtual graph maps tables to node labels and relationship types. Each Cypher statement becomes one DuckDB SQL query over the source, so no data is copied. Build with the <code>-virtual</code> image or the <code>virtual-duckdb</code> feature.</p></div>
+      <div class="two-column">
+        <article><h3>DuckDB and DuckLake</h3><p>Read a DuckDB file, a directory of DuckDB files or a DuckLake catalog. A DuckLake transaction reads one pinned snapshot.</p></article>
+        <article><h3>Parquet and Delta</h3><p>Read local files or object storage through the host's credential chain. Delta tables written by Databricks are read directly from storage, without SQL warehouse compute.</p></article>
+        <article><h3>Redshift</h3><p>Export each mapped table with <code>UNLOAD … FORMAT PARQUET</code> to object storage, then map the exported prefixes. The graph is as consistent as the export.</p></article>
+        <article><h3>Local cache</h3><p>With <code>"cache": true</code>, sorted local copies serve a source snapshot they exactly match. A two-hop traversal over 1M rows per table took 17 ms instead of 104 ms.</p></article>
+      </div>
+      <div class="code-block"><div class="code-header"><span>Terminal</span><button type="button" data-copy="virtual-code" aria-label="Copy virtual graph commands">Copy</button></div><pre><code id="virtual-code">brainwire vgraph create shop --mapping shop.json
+brainwire vgraph status shop
+brainwire serve   # Cypher over Bolt, database "shop"
+brainwire vgraph materialize shop --into shop_copy   # optional stored copy</code></pre></div>
+      <p>Permissions apply to every row: the reader's visibility becomes part of the SQL predicate. Virtual graphs are read-only and support a documented Cypher subset; <code>EXPLAIN</code> shows the generated SQL and whether the cache served it.</p>
+      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Virtual graph guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md#13-local-cache">Local cache →</a></p>
     </section>
 
     <section id="terminal" class="doc-section">
@@ -249,7 +269,7 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml down</code></pre></
 
     <section id="limits" class="doc-section">
       <div class="section-head"><p class="eyebrow">BETA BOUNDARIES</p><h2>Evaluate the workload you will run.</h2><p>Start with rebuildable data and a tested backup. The beta has useful capabilities, with important deployment boundaries.</p></div>
-      <div class="boundary-list"><article><h3>Memory</h3><p>Budgets and pressure admission reject some work under load. A process-wide RSS ceiling and sustained representative capacity remain unqualified.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory guide →</a></article><article><h3>Queries and search</h3><p>Cypher support is a documented subset. Nodes have one fixed label; ANN and BM25 indexes are not native features. Relationship property indexes are experimental and standalone-only.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Language support →</a></article><article><h3>History and security</h3><p>Events are application-managed; native <code>AS OF</code> reads and automatic retention are unavailable. Shared deployments need authentication and verified encryption. Optional native Bolt TLS uses a server certificate and requires a restart to rotate it.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-transport.md">Protected transport →</a></article><article><h3>Distribution and evidence</h3><p>Three-voter quorum is experimental. Standard deployment templates run one instance. Local synthetic tests do not qualify multi-machine failover or production performance.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/quorum-replication.md">Replication guide →</a></article></div>
+      <div class="boundary-list"><article><h3>Memory</h3><p>Budgets and pressure admission reject some work under load. A process-wide RSS ceiling and sustained representative capacity remain unqualified.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory guide →</a></article><article><h3>Queries and search</h3><p>Cypher support is a documented subset. Nodes have one fixed label. BM25 full-text indexes rank term queries over node properties; phrases, fuzzy matching and vector (ANN) search are not native features. Virtual graphs read a documented Cypher subset and are read-only. Relationship property indexes are experimental and standalone-only.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Language support →</a></article><article><h3>History and security</h3><p>Events are application-managed; native <code>AS OF</code> reads and automatic retention are unavailable. Shared deployments need authentication and verified encryption. Optional native Bolt TLS uses a server certificate and requires a restart to rotate it.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-transport.md">Protected transport →</a></article><article><h3>Distribution and evidence</h3><p>Three-voter quorum is experimental. Standard deployment templates run one instance. Local synthetic tests do not qualify multi-machine failover or production performance.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/quorum-replication.md">Replication guide →</a></article></div>
       <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/beta-operator-checklist.md">Run a controlled trial →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/BENCHMARKS.md">Read benchmark conditions →</a></p>
     </section>
 
