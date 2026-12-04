@@ -408,7 +408,7 @@ impl Databases {
                 continue;
             };
             // The definition against today's stored catalog: a label or type added after attach
-            // (ontology apply, materialize --into) must not let either side win silently.
+            // (ontology apply) must not let either side win silently.
             let catalog = self.get(&name).and_then(|db| db.catalog().ok().flatten());
             let labels: std::collections::BTreeSet<String> = catalog
                 .iter()
@@ -418,34 +418,23 @@ impl Databases {
                 .iter()
                 .flat_map(|c| c.edge_types.iter().map(|t| t.name.clone()))
                 .collect();
-            let clashes = def.clashes(mapping, &labels, &types);
-            let graph = if !clashes.is_empty() {
-                Err(format!(
-                    "{} named both in the stored graph and in {attached_name}; remove the name from one side",
-                    clashes.iter().cloned().collect::<Vec<_>>().join(", ")
-                ))
-            } else if let Err(error) = def.validate(mapping, &labels, &types) {
-                Err(format!("the hybrid definition is invalid: {error}"))
-            } else {
-                self.virtuals
-                    .get(&attached_name)
-                    .map(|g| (**g).clone())
-                    .ok_or_else(|| format!("virtual graph {attached_name} failed to load"))
+            let graph = self
+                .virtuals
+                .get(&attached_name)
+                .map(|g| (**g).clone())
+                .ok_or_else(|| format!("virtual graph {attached_name} failed to load"));
+            let attached = match Attached::checked(&def, mapping, graph, Some((&labels, &types))) {
+                Ok(a) => {
+                    eprintln!("hybrid graph {name}: attached {attached_name}");
+                    a
+                }
+                Err((a, why)) => {
+                    eprintln!(
+                        "hybrid graph {name}: {attached_name} unavailable ({why}); stored-only queries run"
+                    );
+                    a
+                }
             };
-            let attached = Attached::new(&def, mapping, graph)
-                .or_else(|error| {
-                    eprintln!("hybrid graph {name}: {error}");
-                    let why = "a link table cannot be described (see the server log)";
-                    Attached::new(&def, mapping, Err(why.into()))
-                })
-                .unwrap_or_else(|error| Attached::unavailable(&attached_name, error.to_string()))
-                .with_clashes(clashes);
-            match attached.status() {
-                Ok(()) => eprintln!("hybrid graph {name}: attached {attached_name}"),
-                Err(e) => eprintln!(
-                    "hybrid graph {name}: {attached_name} unavailable ({e}); stored-only queries run"
-                ),
-            }
             self.hybrids.insert(name, Arc::new(attached));
         }
     }

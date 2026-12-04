@@ -8,7 +8,10 @@ Choose how to connect before running a query:
 | Query local database files | `brainwire cypher`, with the server stopped |
 | Inspect the running graph | The [connected TUI](connected-status.md), which is read-only |
 
-The local CLI needs exclusive access to its RocksDB directory. For the fastest
+The local CLI needs exclusive access to its RocksDB directory. On a
+[hybrid graph](hybrid-graphs.md) it reads the stored graph only and refuses a
+query that names a label or type the stored catalog lacks; run such queries
+through the server. For the fastest
 runnable server example, start with the [Docker guide](container.md).
 
 ## Run a local example
