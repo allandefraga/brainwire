@@ -230,8 +230,10 @@ DuckLake catalog file and a local data path) are resolved against the directory
 `create` or `drop`.
 
 `list` prints each graph's source kind, `governed` and `cache` flags and
-counts without opening any source; `show` prints the stored mapping (with
-absolute source paths) and the status of its source.
+counts without opening any source; `show` prints one JSON document, `{"mapping": ..., "status": ...}`: the stored
+mapping (with absolute source paths) and the status of its source. It exits with
+status 1 when the source failed, like `status`. `password=` values and the
+password in a `scheme://user:password@host` URL are shown as `***`.
 
 `status` opens every source and prints its counts. It exits with status 1 when
 any source failed to open or check (the JSON array is still printed), and prints

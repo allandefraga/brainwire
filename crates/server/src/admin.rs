@@ -793,17 +793,84 @@ pub fn vgraph_show(name: &str, config: Option<&Path>) -> Result<(), String> {
         .find(|(defined, _)| defined == name)
         .ok_or_else(|| format!("virtual graph {name:?} does not exist"))?
         .1;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&mapping).map_err(|e| e.to_string())?
-    );
     let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let status = source_status(name, &mapping, &options);
+    let failed = status["status"] == "failed";
+    let mut document = serde_json::json!({
+        "mapping": serde_json::to_value(&mapping).map_err(|e| e.to_string())?,
+        "status": status,
+    });
+    redact_json(&mut document);
     println!(
         "{}",
-        serde_json::to_string_pretty(&source_status(name, &mapping, &options))
-            .map_err(|e| e.to_string())?
+        serde_json::to_string_pretty(&document).map_err(|e| e.to_string())?
     );
+    if failed {
+        return Err(format!("virtual graph {name:?} failed"));
+    }
     Ok(())
+}
+
+/// Replaces `password=...` values and URI userinfo passwords in every string with `***`.
+#[cfg(feature = "virtual-duckdb")]
+fn redact_json(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => *s = redact_secrets(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_json),
+        serde_json::Value::Object(map) => map.values_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "virtual-duckdb")]
+fn redact_secrets(text: &str) -> String {
+    // ASCII lowercasing keeps byte offsets, so positions in `lower` index `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(found) = lower[at..].find("password") {
+        let key_end = at + found + "password".len();
+        let rest = &text[key_end..];
+        let after_key = rest.trim_start();
+        let Some(after_eq) = after_key.strip_prefix('=') else {
+            out.push_str(&text[at..key_end]);
+            at = key_end;
+            continue;
+        };
+        let value = after_eq.trim_start();
+        let value_start = text.len() - value.len();
+        let value_len = match value.chars().next() {
+            Some(q @ ('\'' | '"')) => value[1..].find(q).map_or(value.len(), |i| i + 2),
+            _ => value
+                .find(|c: char| c.is_whitespace() || c == ';')
+                .unwrap_or(value.len()),
+        };
+        out.push_str(&text[at..value_start]);
+        out.push_str("***");
+        at = value_start + value_len;
+    }
+    out.push_str(&text[at..]);
+    // `scheme://user:secret@host/...`
+    let mut result = String::new();
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        result.push_str(head);
+        let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at_sign) => match authority[..at_sign].split_once(':') {
+                Some((user, _)) => {
+                    result.push_str(&format!("{user}:***{}", &authority[at_sign..]));
+                }
+                None => result.push_str(authority),
+            },
+            None => result.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 /// `brainwire vgraph status`: opens each source and reports its counts, or why it failed.
@@ -918,6 +985,33 @@ pub fn vgraph_drop(_: &str, _: Option<&Path>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "virtual-duckdb")]
+    #[test]
+    fn secrets_in_connection_strings_are_redacted() {
+        for (input, want) in [
+            (
+                "postgres:dbname=x host=h password=s3cret user=u",
+                "postgres:dbname=x host=h password=*** user=u",
+            ),
+            ("PASSWORD = 's p;'; user=u", "PASSWORD = ***; user=u"),
+            ("a Password =x", "a Password =***"),
+            (
+                "postgresql://u:pw%40@host:5432/db?sslmode=require",
+                "postgresql://u:***@host:5432/db?sslmode=require",
+            ),
+            ("s3://bucket/key", "s3://bucket/key"),
+            ("https://user@host/p", "https://user@host/p"),
+            (
+                "https://a:b@host/x://c:d@e",
+                "https://a:***@host/x://c:***@e",
+            ),
+            ("no secret here", "no secret here"),
+            ("password", "password"),
+        ] {
+            assert_eq!(redact_secrets(input), want, "{input}");
+        }
+    }
 
     #[test]
     fn ontology_preserves_every_signature_and_rejects_dangling_types() {

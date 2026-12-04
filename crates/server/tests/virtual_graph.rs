@@ -1090,16 +1090,46 @@ fn list_and_show_read_the_catalog() {
         serde_json::from_str(&ok(run(root, &["vgraph", "list", "--json"]))).unwrap();
     assert_eq!(rows[0]["name"], "shop");
     assert_eq!(rows[0]["source"], "duckdb");
-    // `show` prints the stored mapping (absolute source path), then the source status.
-    let shown = ok(run(root, &["vgraph", "show", "shop"]));
-    let end = shown.find("\n}\n").unwrap() + 2;
-    let stored: serde_json::Value = serde_json::from_str(&shown[..end]).unwrap();
-    assert_eq!(stored["nodes"][0]["label"], "Customer");
-    assert!(stored["source"]["path"]
+    // `show` prints one JSON document: the stored mapping (absolute source path) and the status.
+    let shown: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["vgraph", "show", "shop"]))).unwrap();
+    assert_eq!(shown["mapping"]["nodes"][0]["label"], "Customer");
+    assert!(shown["mapping"]["source"]["path"]
         .as_str()
         .unwrap()
         .ends_with("shop.duckdb"));
-    let status: serde_json::Value = serde_json::from_str(&shown[end..]).unwrap();
-    assert_eq!(status["status"], "ok");
+    assert_eq!(shown["status"]["status"], "ok");
     assert!(!run(root, &["vgraph", "show", "nope"]).status.success());
+}
+
+#[test]
+fn show_redacts_secrets_and_exits_nonzero_for_a_failed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let definitions = root.join("data").join(".vgraphs");
+    std::fs::create_dir_all(&definitions).unwrap();
+    std::fs::write(
+        definitions.join("lake.json"),
+        r#"{"version":"1","source":{"kind":"ducklake","catalog":"postgres:host=h PASSWORD = s3cret user=u",
+ "data_path":"s3://key:topsecret@bucket/data","snapshot":"latest"},"governed":false,
+ "nodes":[{"label":"A","table":"a","key":["id"],"properties":{}}],"edges":[]}"#,
+    )
+    .unwrap();
+    let out = run(root, &["vgraph", "show", "lake"]);
+    assert!(!out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let shown: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(shown["status"]["status"], "failed");
+    assert_eq!(
+        shown["mapping"]["source"]["catalog"],
+        "postgres:host=h PASSWORD = *** user=u"
+    );
+    assert_eq!(
+        shown["mapping"]["source"]["data_path"],
+        "s3://key:***@bucket/data"
+    );
+    assert!(
+        !text.contains("s3cret") && !text.contains("topsecret"),
+        "{text}"
+    );
 }

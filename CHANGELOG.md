@@ -5,7 +5,7 @@
 - `examples/virtual_graph/`: a runnable virtual graph over a small synthetic DuckDB file, and a short virtual graph section in the Python client guide.
 - A virtual graph mapping error is reported as `Neo.ClientError.Statement.ArgumentError` instead of a transient code, so drivers stop retrying it; a source that cannot be reached stays transient.
 - Virtual graphs: `trim` removes the same characters as on a stored graph (Unicode whitespace, not only the space character), and `ltrim`, `rtrim` and `replace` are translated with the stored engine's results, including an empty search string.
-- `vgraph list` (name, source kind, governed, cache, counts; no source is opened) and `vgraph show <name>` (the stored mapping and the source status).
+- `vgraph list` (name, source kind, governed, cache, counts; no source is opened) and `vgraph show <name>` (one JSON document with the stored mapping and the source status; exits 1 when the source failed; `password=` values and URL passwords are shown as `***`).
 - `vgraph status` exits with status 1 when any source failed (the report is still printed) and says `no virtual graphs defined` when there are none.
 - At start, a virtual graph that fails to open is logged with a pointer to `vgraph status`, and one that opens is logged as loaded.
 - `vgraph create` and `vgraph drop` say to restart the server when one is running on the data directory.
