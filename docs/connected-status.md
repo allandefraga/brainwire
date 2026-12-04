@@ -153,8 +153,9 @@ budgets and their current limitations.
 
 ## Index declarations and readiness
 
-Indexes fetches `CALL db.indexes()` with `label`, `property`, `state` and, on
-new servers, `entityType`. It distinguishes node and relationship declarations.
+Indexes fetches `CALL db.showIndexes()`, and `CALL db.indexes()` from a server
+without it. It distinguishes node and relationship declarations, and scalar
+from full-text indexes (`fulltext_ready` displays as READY).
 Select and scroll declarations with Up/Down or PgUp/PgDn:
 
 | Server state | Display | Meaning |

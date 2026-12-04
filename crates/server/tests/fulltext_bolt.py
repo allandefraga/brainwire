@@ -112,9 +112,10 @@ limit = "2GiB"
                         assert shown["populationPercent"] == 100.0
                         assert shown["options"] == {"analyzer": "standard-folding", "k1": 1.2, "b": 0.75}
                         assert (shown["documents"], shown["truncatedDocuments"]) == (3, 0)
-                        legacy = session.run("CALL db.indexes() YIELD property, type "
-                            "WHERE type = 'FULLTEXT' RETURN property").value()
-                        assert legacy == ["title", "body"]
+                        # db.indexes keeps the pre-full-text columns and rows.
+                        legacy = session.run("CALL db.indexes()")
+                        assert list(legacy.keys()) == ["label", "property", "state", "name", "entityType"]
+                        assert "doc_text" not in [r["name"] for r in legacy]
                         analyzers = session.run("CALL db.index.fulltext.listAvailableAnalyzers() "
                             "YIELD analyzer, stopwords RETURN analyzer, stopwords").data()
                         assert analyzers == [{"analyzer": "standard-folding", "stopwords": []},

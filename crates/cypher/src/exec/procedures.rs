@@ -28,7 +28,9 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
             "sourceTable",
             "sources",
         ]),
-        "db.indexes" => Ok(&["label", "property", "state", "name", "entityType", "type"]),
+        // Byte-compatible with clients built before full-text: new columns and
+        // full-text rows go to `db.showIndexes` only.
+        "db.indexes" => Ok(&["label", "property", "state", "name", "entityType"]),
         "db.showIndexes" => Ok(&[
             "name",
             "state",
@@ -815,7 +817,6 @@ pub(super) fn run(
                     value(Value::Str(i.state.into())),
                     value(Value::Str(i.name.into())),
                     value(Value::Str(i.entity.into())),
-                    value(Value::Str(i.kind.into())),
                 ])
             }
         };
@@ -867,7 +868,14 @@ pub(super) fn run(
                 })?);
             }
         }
-        for ty in &ctx.catalog.node_types {
+        // `db.indexes` keeps main's rows: a client built before full-text
+        // rejects a state or column it does not know.
+        let fulltext = ctx
+            .catalog
+            .node_types
+            .iter()
+            .filter(|_| name == "db.showIndexes");
+        for ty in fulltext {
             for ft in &ty.fulltext {
                 let st = match ft.state {
                     brainwire_core::schema::FulltextState::Populating => "populating",
@@ -881,24 +889,16 @@ pub(super) fn run(
                 let percent = f64::from(brainwire_store::fulltext::population_percent(
                     ctx.txn, ty, ft,
                 )?);
-                // `db.indexes` lists one row per covered field.
-                let fields: Vec<&str> = if name == "db.showIndexes" {
-                    vec![""]
-                } else {
-                    ft.fields.iter().map(String::as_str).collect()
-                };
-                for field in fields {
-                    rows.push(bind_index(Index {
-                        label: &ty.label,
-                        property: field,
-                        state: st,
-                        name: &ft.name,
-                        entity: "node",
-                        kind: "FULLTEXT",
-                        percent: Some(percent),
-                        fulltext: Some((ft, counters)),
-                    })?);
-                }
+                rows.push(bind_index(Index {
+                    label: &ty.label,
+                    property: "",
+                    state: st,
+                    name: &ft.name,
+                    entity: "node",
+                    kind: "FULLTEXT",
+                    percent: Some(percent),
+                    fulltext: Some((ft, counters)),
+                })?);
             }
         }
         return Ok(rows);

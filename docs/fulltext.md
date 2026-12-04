@@ -204,22 +204,26 @@ SHOW INDEXES YIELD name, type, state, populationPercent, options, documents, tru
 | `options` | `{analyzer, k1, b}` |
 | `documents`, `truncatedDocuments` | Indexed documents and flagged ones; `null` for a reader under node visibility |
 
-`db.indexes()` also lists full-text indexes, one row per covered property, with
-the columns `label, property, state, name, entityType, type`. `db check NAME`
-audits every full-text index by rebuilding it from the rows and comparing keys
-and statistics, and prints `fulltext_indexes` and `fulltext_documents`.
+`db.indexes()` and a bare `SHOW INDEXES` keep the five columns of the previous
+release (`label, property, state, name, entityType`) and do not list full-text
+indexes; use `SHOW INDEXES YIELD ...` or `CALL db.showIndexes()` to see them.
+`db check NAME` audits every full-text index by rebuilding it from the rows and
+comparing keys and statistics, and prints `fulltext_indexes` and
+`fulltext_documents`.
 
 A query against a populating index is refused, because a scan would score
 against partial statistics.
 
 ### Clients older than this change
 
-`db.indexes()` now returns six columns, where the previous release returned
-five. A connected TUI built before this change accepts only four or five
-columns, so its Indexes pane reports `indexes RUN returned unexpected fields`
-and lists nothing until it is upgraded. Upgrade the client together with the
-server. The current client keys each index by name as well as by label and
-property, so two full-text indexes on the same property are listed separately.
+A client built before full-text keeps working against this server, because
+`db.indexes()` is unchanged. When a full-text index exists, such a client does
+not see it: a TUI built before this change lists only the scalar and
+relationship indexes. The current TUI reads `db.showIndexes()`, shows a
+full-text index as one row with its properties joined, and keys each index by
+name as well as by label and property, so two full-text indexes on the same
+property are listed separately. Against a server without `db.showIndexes()` it
+falls back to `db.indexes()`.
 
 ## Refusals
 

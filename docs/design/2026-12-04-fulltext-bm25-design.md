@@ -420,8 +420,8 @@ writers to use smaller batches, and an over-limit batch is refused as today.
   existing scalar and relationship indexes, `FULLTEXT`), `populationPercent`
   (the build cursor over the label's id range), `options` (analyzer, k1, b),
   `documents` and `truncatedDocuments`. The last two are `null` under read
-  visibility. `db.indexes` gains `type` and emits one row per indexed field,
-  keeping its `(label, property)` shape.
+  visibility. `db.indexes` keeps its five columns and does not list full-text
+  indexes, so a client built before full-text keeps working.
 - `db.index.fulltext.listAvailableAnalyzers()` returns
   `YIELD analyzer, description, stopwords`.
 - `db.memory` is unchanged. Query reservations appear in the pool counters.

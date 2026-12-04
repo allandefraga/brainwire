@@ -3,12 +3,37 @@ use crate::probe::{success, BoltClient};
 use brainwire_bolt::packstream::PackValue;
 use brainwire_tui::{IndexSummary, IndexesSnapshot};
 
-const QUERY: &str = "CALL db.indexes()";
+/// The inventory with full-text indexes; `db.indexes` keeps the columns that
+/// clients built before full-text accept, so it never lists them.
+const QUERY: &str = "CALL db.showIndexes()";
+/// Servers older than `db.showIndexes`.
+const FALLBACK: &str = "CALL db.indexes()";
 const LEGACY_FIELDS: [&str; 4] = ["label", "property", "state", "name"];
 const ENTITY_FIELDS: [&str; 5] = ["label", "property", "state", "name", "entityType"];
-const FIELDS: [&str; 6] = ["label", "property", "state", "name", "entityType", "type"];
+const SHOW_FIELDS: [&str; 5] = ["name", "state", "entityType", "labelsOrTypes", "properties"];
+const TYPED_FIELDS: [&str; 10] = [
+    "name",
+    "state",
+    "entityType",
+    "labelsOrTypes",
+    "properties",
+    "type",
+    "populationPercent",
+    "options",
+    "documents",
+    "truncatedDocuments",
+];
 const MAX_WIRE: usize = 128 * 1024;
 const MAX_ROWS: usize = 200;
+
+/// Column set the server sent for the query.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    /// `db.indexes`: 4 (legacy) or 5 (+ entityType) string columns.
+    Indexes(usize),
+    /// `db.showIndexes`: 5 columns, or 10 with `type` and the full-text ones.
+    Show(usize),
+}
 
 pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSnapshot, String> {
     if !(1..=10_000).contains(&timeout_ms) {
@@ -20,11 +45,25 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
                 .into(),
         );
     }
+    match fetch(address, graph, timeout_ms, QUERY) {
+        Err(error) if error.contains("unknown procedure") => {
+            fetch(address, graph, timeout_ms, FALLBACK)
+        }
+        result => result,
+    }
+}
+
+fn fetch(
+    address: &str,
+    graph: &str,
+    timeout_ms: u64,
+    query: &str,
+) -> Result<IndexesSnapshot, String> {
     let mut client = BoltClient::connect(address, timeout_ms, MAX_WIRE)?;
     client.send(
         0x10,
         vec![
-            PackValue::String(QUERY.into()),
+            PackValue::String(query.into()),
             PackValue::Map(vec![]),
             PackValue::Map(vec![("db".into(), PackValue::String(graph.into()))]),
         ],
@@ -38,15 +77,15 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
                 .collect(),
         )
     };
-    // Columns the server sends: 4 (legacy), 5 (+ entityType), 6 (+ type).
-    let columns = [
-        (&LEGACY_FIELDS[..], 4),
-        (&ENTITY_FIELDS[..], 5),
-        (&FIELDS[..], 6),
+    let layout = [
+        (&LEGACY_FIELDS[..], Layout::Indexes(4)),
+        (&ENTITY_FIELDS[..], Layout::Indexes(5)),
+        (&SHOW_FIELDS[..], Layout::Show(5)),
+        (&TYPED_FIELDS[..], Layout::Show(10)),
     ]
     .into_iter()
     .find(|(names, _)| metadata.get("fields") == Some(&fields(names)))
-    .map(|(_, n)| n)
+    .map(|(_, layout)| layout)
     .ok_or("indexes RUN returned unexpected fields")?;
     client.send(
         0x3f,
@@ -59,7 +98,7 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
             if snapshot.indexes.len() >= MAX_ROWS {
                 return Err("index snapshot exceeds 200 rows".into());
             }
-            let index = decode_record(response, columns)?;
+            let index = decode_record(response, layout)?;
             if snapshot.indexes.iter().any(|old| {
                 old.entity_type == index.entity_type
                     && old.kind == index.kind
@@ -83,27 +122,56 @@ pub fn indexes(address: &str, graph: &str, timeout_ms: u64) -> Result<IndexesSna
     Ok(snapshot)
 }
 
-fn decode_record(value: PackValue, columns: usize) -> Result<IndexSummary, String> {
+fn decode_record(value: PackValue, layout: Layout) -> Result<IndexSummary, String> {
     let PackValue::Struct { tag: 0x71, fields } = value else {
         return Err("expected index RECORD".into());
     };
     let [PackValue::List(row)] = fields.as_slice() else {
         return Err("expected one index row list".into());
     };
-    let strings: Option<Vec<&str>> = row
-        .iter()
-        .map(|v| match v {
-            PackValue::String(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .collect();
-    let strings = strings
-        .filter(|s| s.len() == columns)
-        .ok_or("unexpected index row layout")?;
-    let (label, property, state) = (strings[0], strings[1], strings[2]);
-    let entity_type = strings.get(4).copied().unwrap_or("node");
-    let kind = strings.get(5).copied().unwrap_or("RANGE");
-    let valid = match (entity_type, kind) {
+    let text = |i: usize| match row.get(i) {
+        Some(PackValue::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let texts = |i: usize| match row.get(i) {
+        Some(PackValue::List(items)) => items
+            .iter()
+            .map(|v| match v {
+                PackValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>(),
+        _ => None,
+    };
+    let parsed = match layout {
+        Layout::Indexes(columns) if row.len() == columns => (|| {
+            Some((
+                text(0)?.to_owned(),
+                text(1)?.to_owned(),
+                text(2)?,
+                text(3)?,
+                if columns == 5 { text(4)? } else { "node" }.to_owned(),
+                "RANGE",
+            ))
+        })(),
+        Layout::Show(columns) if row.len() == columns => (|| {
+            let [label] = texts(3)?[..] else { return None };
+            let properties = texts(4)?;
+            Some((
+                label.to_owned(),
+                // A full-text index covers several properties: one summary row.
+                properties.join(", "),
+                text(1)?,
+                text(0)?,
+                text(2)?.to_ascii_lowercase(),
+                if columns == 10 { text(5)? } else { "RANGE" },
+            ))
+        })(),
+        _ => None,
+    };
+    let (label, property, state, name, entity_type, kind) =
+        parsed.ok_or("unexpected index row layout")?;
+    let valid = match (entity_type.as_str(), kind) {
         ("node", "RANGE") => matches!(
             state,
             "scalar_equality_ready" | "declared_only" | "populating"
@@ -119,11 +187,11 @@ fn decode_record(value: PackValue, columns: usize) -> Result<IndexSummary, Strin
         return Err("unknown index entity or state".into());
     }
     Ok(IndexSummary {
-        entity_type: entity_type.into(),
+        entity_type,
         kind: kind.into(),
-        name: strings[3].into(),
-        label: label.into(),
-        property: property.into(),
+        name: name.into(),
+        label,
+        property,
         state: state.into(),
     })
 }
@@ -184,54 +252,95 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let thread = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut handshake = [0; 20];
-            stream.read_exact(&mut handshake).unwrap();
-            stream.write_all(&[0, 0, 4, 5]).unwrap();
-            for _ in 0..2 {
-                read_request(&mut stream);
-                stream.write_all(&success_bytes(vec![])).unwrap();
-            }
-            let PackValue::Struct {
-                tag: 0x10,
-                fields: run,
-            } = read_request(&mut stream)
-            else {
-                panic!("expected RUN")
-            };
-            assert_eq!(run[0], PackValue::String(QUERY.into()));
-            assert_eq!(
-                run[2].get("db"),
-                Some(&PackValue::String("selected".into()))
-            );
-            stream
-                .write_all(&success_bytes(vec![("fields".into(), fields)]))
-                .unwrap();
-            // A malformed RUN field list closes the client before PULL.
-            let mut byte = [0];
-            if stream.peek(&mut byte).unwrap_or(0) == 0 {
-                return;
-            }
-            let PackValue::Struct { tag: 0x3f, .. } = read_request(&mut stream) else {
-                panic!("expected PULL")
-            };
-            if let Some(split) = split {
-                stream.write_all(&responses[..split]).unwrap();
-                std::thread::sleep(Duration::from_millis(40));
-                let _ = stream.write_all(&responses[split..]);
-            } else {
-                let _ = stream.write_all(&responses);
-            }
-            if stream.peek(&mut byte).unwrap_or(0) > 0 {
-                let PackValue::Struct { tag: 0x02, .. } = read_request(&mut stream) else {
-                    panic!("expected GOODBYE")
-                };
-            }
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, QUERY, responses, fields, split);
         });
         (address, thread)
+    }
+
+    /// Reads the handshake, HELLO, LOGON and RUN of `query`; returns the stream.
+    fn accept_run(mut stream: TcpStream, query: &str) -> TcpStream {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut handshake = [0; 20];
+        stream.read_exact(&mut handshake).unwrap();
+        stream.write_all(&[0, 0, 4, 5]).unwrap();
+        for _ in 0..2 {
+            read_request(&mut stream);
+            stream.write_all(&success_bytes(vec![])).unwrap();
+        }
+        let PackValue::Struct {
+            tag: 0x10,
+            fields: run,
+        } = read_request(&mut stream)
+        else {
+            panic!("expected RUN")
+        };
+        assert_eq!(run[0], PackValue::String(query.into()));
+        assert_eq!(
+            run[2].get("db"),
+            Some(&PackValue::String("selected".into()))
+        );
+        stream
+    }
+
+    fn serve(
+        stream: TcpStream,
+        query: &str,
+        responses: Vec<u8>,
+        fields: PackValue,
+        split: Option<usize>,
+    ) {
+        let mut stream = accept_run(stream, query);
+        stream
+            .write_all(&success_bytes(vec![("fields".into(), fields)]))
+            .unwrap();
+        // A malformed RUN field list closes the client before PULL.
+        let mut byte = [0];
+        if stream.peek(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
+        let PackValue::Struct { tag: 0x3f, .. } = read_request(&mut stream) else {
+            panic!("expected PULL")
+        };
+        if let Some(split) = split {
+            stream.write_all(&responses[..split]).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            let _ = stream.write_all(&responses[split..]);
+        } else {
+            let _ = stream.write_all(&responses);
+        }
+        if stream.peek(&mut byte).unwrap_or(0) > 0 {
+            let PackValue::Struct { tag: 0x02, .. } = read_request(&mut stream) else {
+                panic!("expected GOODBYE")
+            };
+        }
+    }
+
+    fn names(names: &[&str]) -> PackValue {
+        PackValue::List(
+            names
+                .iter()
+                .map(|s| PackValue::String((*s).into()))
+                .collect(),
+        )
+    }
+
+    /// A `db.showIndexes` row with the full-text columns.
+    fn typed(name: &str, state: &str, kind: &str, properties: &[&str]) -> PackValue {
+        PackValue::List(vec![
+            PackValue::String(name.into()),
+            PackValue::String(state.into()),
+            PackValue::String("NODE".into()),
+            names(&["Item"]),
+            names(properties),
+            PackValue::String(kind.into()),
+            PackValue::Float(100.0),
+            PackValue::Map(vec![]),
+            PackValue::Null,
+            PackValue::Null,
+        ])
     }
 
     fn fields() -> PackValue {
@@ -258,10 +367,11 @@ mod tests {
     }
     #[test]
     fn strict_row_shape_and_states_preserve_catalog_strings() {
-        let decoded = decode_record(record(row("\x1b[31m", "declared_only")), 4).unwrap();
+        let decoded =
+            decode_record(record(row("\x1b[31m", "declared_only")), Layout::Indexes(4)).unwrap();
         assert_eq!(decoded.label, "\x1b[31m");
         assert_eq!(
-            decode_record(record(row("", "scalar_equality_ready")), 4)
+            decode_record(record(row("", "scalar_equality_ready")), Layout::Indexes(4))
                 .unwrap()
                 .label,
             ""
@@ -272,14 +382,14 @@ mod tests {
             PackValue::List(vec![PackValue::Null; 3]),
             PackValue::String("A".into()),
         ] {
-            assert!(decode_record(record(bad), 4).is_err());
+            assert!(decode_record(record(bad), Layout::Indexes(4)).is_err());
         }
         assert!(decode_record(
             PackValue::Struct {
                 tag: 0x71,
                 fields: vec![row("A", "declared_only"), PackValue::Null]
             },
-            4
+            Layout::Indexes(4)
         )
         .is_err());
     }
@@ -310,68 +420,105 @@ mod tests {
         assert_eq!(snapshot.indexes[0].entity_type, "node");
         assert_eq!(snapshot.indexes[1].entity_type, "relationship");
         server.join().unwrap();
-        assert!(decode_record(record(modern("scalar_range_ready", "unknown".into())), 5).is_err());
+        assert!(decode_record(
+            record(modern("scalar_range_ready", "unknown".into())),
+            Layout::Indexes(5)
+        )
+        .is_err());
     }
 
     #[test]
     fn a_scalar_and_a_fulltext_index_on_one_property_decode_into_two_summaries() {
-        let six = |state: &str, kind: &str| {
-            PackValue::List(
-                ["Item", "name", state, "idx", "node", kind]
-                    .map(|v| PackValue::String(v.into()))
-                    .to_vec(),
-            )
-        };
-        let mut bytes = message(0x71, six("scalar_equality_ready", "RANGE"));
-        bytes.extend(message(0x71, six("fulltext_ready", "FULLTEXT")));
-        bytes.extend(success_bytes(vec![]));
-        let fields = PackValue::List(
-            FIELDS
-                .iter()
-                .map(|name| PackValue::String((*name).into()))
-                .collect(),
+        let mut bytes = message(
+            0x71,
+            typed("idx", "scalar_equality_ready", "RANGE", &["name"]),
         );
-        let (address, server) = fake(bytes, fields);
+        bytes.extend(message(
+            0x71,
+            typed("idx_text", "fulltext_ready", "FULLTEXT", &["name", "body"]),
+        ));
+        bytes.extend(success_bytes(vec![]));
+        let (address, server) = fake(bytes, names(&TYPED_FIELDS));
         let snapshot = indexes(&address, "selected", 1000).unwrap();
         assert_eq!(
             snapshot
                 .indexes
                 .iter()
-                .map(|i| (i.kind.as_str(), i.state.as_str()))
+                .map(|i| (i.kind.as_str(), i.state.as_str(), i.property.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("RANGE", "scalar_equality_ready"),
-                ("FULLTEXT", "fulltext_ready")
+                ("RANGE", "scalar_equality_ready", "name"),
+                ("FULLTEXT", "fulltext_ready", "name, body")
             ]
         );
+        assert_eq!(snapshot.indexes[1].entity_type, "node");
         server.join().unwrap();
         // The full-text state is valid for FULLTEXT only.
-        assert!(decode_record(record(six("fulltext_ready", "RANGE")), 6).is_err());
-        assert!(decode_record(record(six("scalar_equality_ready", "FULLTEXT")), 6).is_err());
+        let show = Layout::Show(10);
+        let wrong = typed("i", "fulltext_ready", "RANGE", &["name"]);
+        assert!(decode_record(record(wrong), show).is_err());
+        let wrong = typed("i", "scalar_equality_ready", "FULLTEXT", &["name"]);
+        assert!(decode_record(record(wrong), show).is_err());
     }
 
     #[test]
     fn two_overlapping_fulltext_indexes_on_one_field_are_not_duplicates() {
-        let row = |name: &str| {
-            PackValue::List(
-                ["Doc", "body", "fulltext_ready", name, "node", "FULLTEXT"]
-                    .map(|v| PackValue::String(v.into()))
-                    .to_vec(),
-            )
-        };
+        let row = |name: &str| typed(name, "fulltext_ready", "FULLTEXT", &["body"]);
         let mut bytes = message(0x71, row("doc_text"));
         bytes.extend(message(0x71, row("doc_body")));
         bytes.extend(success_bytes(vec![]));
-        let fields = PackValue::List(
-            FIELDS
-                .iter()
-                .map(|name| PackValue::String((*name).into()))
-                .collect(),
-        );
-        let (address, server) = fake(bytes, fields);
+        let (address, server) = fake(bytes, names(&TYPED_FIELDS));
         let snapshot = indexes(&address, "selected", 1000).unwrap();
         assert_eq!(snapshot.indexes.len(), 2);
         assert_eq!(snapshot.indexes[1].name, "doc_body");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_show_indexes_server_without_type_lists_range_indexes() {
+        let row = PackValue::List(vec![
+            PackValue::String("rel_at".into()),
+            PackValue::String("scalar_range_ready".into()),
+            PackValue::String("RELATIONSHIP".into()),
+            names(&["EVENT"]),
+            names(&["at"]),
+        ]);
+        let mut bytes = message(0x71, row);
+        bytes.extend(success_bytes(vec![]));
+        let (address, server) = fake(bytes, names(&SHOW_FIELDS));
+        let snapshot = indexes(&address, "selected", 1000).unwrap();
+        let index = &snapshot.indexes[0];
+        assert_eq!(
+            (
+                index.entity_type.as_str(),
+                index.kind.as_str(),
+                index.label.as_str()
+            ),
+            ("relationship", "RANGE", "EVENT")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_without_show_indexes_falls_back_to_db_indexes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = accept_run(stream, QUERY);
+            let failure = PackValue::Map(vec![(
+                "message".into(),
+                PackValue::String("unknown procedure db.showIndexes".into()),
+            )]);
+            stream.write_all(&message(0x7f, failure)).unwrap();
+            drop(stream);
+            let (stream, _) = listener.accept().unwrap();
+            let mut bytes = message(0x71, row("A", "declared_only"));
+            bytes.extend(success_bytes(vec![]));
+            serve(stream, FALLBACK, bytes, fields(), None);
+        });
+        let snapshot = indexes(&address, "selected", 1000).unwrap();
+        assert_eq!(snapshot.indexes[0].state, "declared_only");
         server.join().unwrap();
     }
 

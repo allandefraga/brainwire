@@ -109,7 +109,7 @@ pub(crate) fn render_at(
         areas[0],
     );
     let mut status = format!(
-        " {} • {} {}s • CALL db.indexes()",
+        " {} • {} {}s • CALL db.showIndexes()",
         lang.choose("SNAPSHOT DO SERVIDOR", "SERVER SNAPSHOT"),
         lang.choose("idade", "age"),
         state.sampled.elapsed().as_secs()

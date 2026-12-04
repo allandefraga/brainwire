@@ -152,9 +152,11 @@ fn show_indexes_returns_exact_existing_columns_rows_and_population_states() {
         let expected = execute(&db, "CALL db.indexes()", &BTreeMap::new()).unwrap();
         let actual = execute(&db, "SHOW INDEXES", &BTreeMap::new()).unwrap();
         assert_eq!(actual, expected);
+        // Pinned to the columns before full-text: a client built then
+        // accepts exactly these and refuses a sixth.
         assert_eq!(
             actual.fields,
-            ["label", "property", "state", "name", "entityType", "type"]
+            ["label", "property", "state", "name", "entityType"]
         );
         for (name, entity, state) in [
             (
@@ -351,33 +353,15 @@ fn show_indexes_lists_fulltext_with_counters() {
     assert_eq!(row.split_off(7), vec![v(Value::Null), v(Value::Null)]);
     assert_eq!(row[0], s("fulltext_ready"));
 
-    // `db.indexes` has one row per field, typed.
-    let rows = execute(
-        &db,
-        "CALL db.indexes() YIELD label, property, state, name, entityType, type RETURN label, property, state, name, entityType, type",
-        &BTreeMap::new(),
-    )
-    .unwrap()
-    .rows;
-    let full_text: Vec<_> = rows.iter().filter(|r| r[5] == s("FULLTEXT")).collect();
-    assert_eq!(full_text.len(), 2);
-    for (row, field) in full_text.iter().zip(["name", "body"]) {
-        assert_eq!(
-            **row,
-            vec![
-                s("Item"),
-                s(field),
-                s("fulltext_ready"),
-                s("item_text"),
-                s("node"),
-                s("FULLTEXT")
-            ]
-        );
-    }
-    assert!(rows
-        .iter()
-        .filter(|r| r[5] != s("FULLTEXT"))
-        .all(|r| r[5] == s("RANGE")));
+    // `db.indexes` keeps its columns and leaves full-text out, so a client
+    // built before full-text never sees a state it rejects.
+    let legacy = execute(&db, "CALL db.indexes()", &BTreeMap::new()).unwrap();
+    assert_eq!(
+        legacy.fields,
+        ["label", "property", "state", "name", "entityType"]
+    );
+    assert_eq!(legacy.rows.len(), 2);
+    assert!(legacy.rows.iter().all(|r| r[3] != s("item_text")));
 }
 
 #[test]

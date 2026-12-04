@@ -14,9 +14,11 @@
   default is half the cores, at most 4.
 - The total write-ahead log is capped at twice the memtable budget. Before, a
   store kept every log file until the rarely flushed `meta` family flushed.
-- `SHOW INDEXES` and `db.indexes` list full-text indexes and gain a `type`
-  column. A TUI built before this change cannot read the new index columns;
-  upgrade the client together with the server.
+- `SHOW INDEXES YIELD` and `db.showIndexes` list full-text indexes and gain
+  the columns `type`, `populationPercent`, `options`, `documents` and
+  `truncatedDocuments`. `db.indexes` and a bare `SHOW INDEXES` keep their
+  columns and do not list full-text indexes, so an older client keeps working
+  and does not see them. The TUI's Indexes pane now reads `db.showIndexes`.
 
 ## 0.27.0-beta.3 — experimental candidate
 
