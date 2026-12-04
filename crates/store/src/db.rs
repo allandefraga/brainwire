@@ -147,6 +147,9 @@ pub struct Database {
     pub(crate) request_ledger: Option<request_ledger::LedgerState>,
     pub(crate) fulltext: crate::fulltext::StatsTable,
     pub(crate) build_threads: usize,
+    /// Test builds keep the DB options to read RocksDB's WAL sync counter.
+    #[cfg(test)]
+    pub(crate) statistics: Option<Options>,
 }
 
 fn family_options(res: &Resources) -> Options {
@@ -206,6 +209,8 @@ impl Database {
         create_typed: bool,
     ) -> Result<Database, StoreError> {
         let mut opts = Options::default();
+        #[cfg(test)]
+        opts.enable_statistics();
         opts.create_if_missing(create);
         opts.create_missing_column_families(create);
         opts.set_write_buffer_manager(&res.write_buffers);
@@ -254,6 +259,8 @@ impl Database {
             request_ledger: None,
             fulltext: Default::default(),
             build_threads: res.config.build_threads(),
+            #[cfg(test)]
+            statistics: Some(opts),
         };
         if !create_typed
             && database
@@ -471,6 +478,7 @@ impl Database {
             request_ledger: None,
             fulltext: Default::default(),
             build_threads: StoreConfig::for_tests().build_threads(),
+            statistics: None,
         };
         crate::fulltext::rebuild(&database).expect("readable test database");
         database

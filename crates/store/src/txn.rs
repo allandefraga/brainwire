@@ -222,6 +222,9 @@ struct CommitState {
     after_write: Option<std::sync::mpsc::Receiver<()>>,
     #[cfg(test)]
     groups: usize,
+    /// Last sequence of a write after which RocksDB counted a WAL sync.
+    #[cfg(test)]
+    synced_through: u64,
     // RAM commit state cannot be trusted after an ambiguous RocksDB error.
     unknown_write: bool,
     #[cfg(any(test, feature = "test-fault-injection"))]
@@ -1047,6 +1050,8 @@ impl<'db> Txn<'db> {
         self.done = true;
         loop {
             if st.seq >= seq {
+                #[cfg(test)]
+                assert_synced(db, &st, seq);
                 return Ok(seq);
             }
             if st.unknown_write {
@@ -1104,9 +1109,15 @@ impl<'db> Txn<'db> {
             put_marker(db, &mut batch, seq)?;
             db.fulltext
                 .persist(&self.fulltext, &mut batch, db.cf("meta")?);
+            #[cfg(test)]
+            let syncs = db.wal_syncs();
             let mut opts = rocksdb::WriteOptions::default();
             opts.set_sync(true);
             let written = db.db.write_opt(batch, &opts).map_err(StoreError::from);
+            #[cfg(test)]
+            if written.is_ok() && db.wal_syncs() > syncs {
+                st.synced_through = seq;
+            }
             #[cfg(any(test, feature = "test-fault-injection"))]
             let written = written.and_then(|()| match st.fail_after_write.take() {
                 Some(error) => Err(error),
@@ -1117,6 +1128,8 @@ impl<'db> Txn<'db> {
                 st.unknown_write = true;
                 return Err(error.into());
             }
+            #[cfg(test)]
+            assert_synced(db, &st, seq);
             st.seq = seq;
             st.assigned = seq;
             st.tracked = true;
@@ -1142,6 +1155,27 @@ fn put_marker(db: &Database, batch: &mut rocksdb::WriteBatch, seq: u64) -> Resul
     Ok(())
 }
 
+/// Test builds check every acknowledgement: the commit must be covered by a
+/// write after which RocksDB counted a WAL sync (`rocksdb.wal.synced`).
+#[cfg(test)]
+fn assert_synced(db: &Database, st: &CommitState, seq: u64) {
+    if db.statistics.is_some() {
+        assert!(
+            seq <= st.synced_through,
+            "commit {seq} acknowledged before a synced write covered it"
+        );
+    }
+}
+
+#[cfg(test)]
+impl Database {
+    fn wal_syncs(&self) -> Option<u64> {
+        self.statistics
+            .as_ref()
+            .map(|options| options.get_ticker_count(rocksdb::statistics::Ticker::WalFileSynced))
+    }
+}
+
 impl Committer {
     /// Lead one group: write the whole queue as one synced batch outside the
     /// lock, then publish it. The caller's own commit is in the queue.
@@ -1154,7 +1188,7 @@ impl Committer {
         let last = group.last().expect("the leader's commit is queued").0;
         st.writing = true;
         #[cfg(test)]
-        let gate = st.after_write.take();
+        let (gate, syncs) = (st.after_write.take(), db.wal_syncs());
         drop(st);
         let written =
             concat(group.into_iter().map(|(_, batch)| batch).collect()).and_then(|batch| {
@@ -1171,6 +1205,9 @@ impl Committer {
         #[cfg(test)]
         {
             st.groups += 1;
+            if written.is_ok() && db.wal_syncs() > syncs {
+                st.synced_through = last;
+            }
         }
         #[cfg(any(test, feature = "test-fault-injection"))]
         let written = written.and_then(|()| match st.fail_after_write.take() {
@@ -2175,6 +2212,7 @@ mod group_commit_tests {
         sequences.sort_unstable();
         assert_eq!(sequences, (1..=200).collect::<Vec<_>>());
         assert_eq!(db.commit_sequence(), Some(200));
+        assert_eq!(db.committer.lock().synced_through, 200);
         drop(db);
         let db = Database::open(dir.path(), &res).unwrap();
         assert_eq!(db.commit_sequence(), Some(200));
@@ -2280,6 +2318,29 @@ mod group_commit_tests {
         let db = Database::open(dir.path(), &res).unwrap();
         assert_eq!(db.commit_sequence(), Some(1));
         assert_eq!(db.begin().get(Cf::Note, b"queued").unwrap(), None);
+    }
+
+    #[test]
+    fn every_acknowledged_commit_follows_a_synced_write() {
+        let (_dir, _res, db) = open();
+        assert!(db.statistics.is_some());
+        std::thread::scope(|scope| {
+            for thread in 0..4u8 {
+                let db = &db;
+                scope.spawn(move || {
+                    for i in 0..20u8 {
+                        let mut txn = db.begin();
+                        txn.put(Cf::Note, vec![thread, i], vec![i]);
+                        // `commit` itself asserts the sync before acknowledging.
+                        txn.commit().unwrap();
+                    }
+                });
+            }
+        });
+        let syncs = db.wal_syncs().unwrap();
+        let st = db.committer.lock();
+        assert_eq!(st.synced_through, 80);
+        assert!(syncs >= st.groups as u64);
     }
 
     #[test]
