@@ -319,6 +319,7 @@ impl Databases {
                     "virtual graph {name:?} has the same name as a stored graph"
                 ));
             }
+            let cache = mapping.cache;
             match brainwire_virtual::graph::VirtualGraph::open_with_cache(
                 &name,
                 mapping,
@@ -326,9 +327,12 @@ impl Databases {
                 Some(&cache_root),
             ) {
                 Ok(graph) => {
+                    eprintln!("virtual graph {name}: loaded (cache {cache})");
                     self.virtuals.insert(name, Arc::new(graph));
                 }
-                Err(error) => eprintln!("virtual graph {name}: skipped, {error}"),
+                Err(error) => eprintln!(
+                    "virtual graph {name}: skipped, {error}; run `brainwire vgraph status {name}` for details"
+                ),
             }
         }
         Ok(())

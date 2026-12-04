@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- At start, a virtual graph that fails to open is logged with a pointer to `vgraph status`, and one that opens is logged as loaded.
 - `vgraph create` and `vgraph drop` say to restart the server when one is running on the data directory.
 
 ## 0.29.0-beta.1 — experimental candidate
