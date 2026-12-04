@@ -50,7 +50,7 @@ storage fit together.
 | --- | --- |
 | Docker commands and volumes | [Containers](container.md) |
 | Run a shared server | [Protected deployment](protected-containers.md) |
-| Configuration and memory controls | [Server](serve.md) · [Memory budgets](memory-defaults.md) |
+| Configuration and memory controls | [Server](serve.md) · [Memory budgets](memory-defaults.md) · [Reads larger than the cache](stored-read-performance.md) |
 | Authentication and permissions | [Bolt authentication](bolt-auth.md) |
 | An encrypted connection boundary | [Protected transport](protected-transport.md) |
 | Backups and recovery | [Checkpoints](checkpoints.md) · [Object storage backup](object-storage-backup.md) · [Termination and recovery](termination-recovery.md) |

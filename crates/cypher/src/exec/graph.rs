@@ -9,14 +9,166 @@ pub(super) fn acl_property(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acl_"))
 }
 
+/// The node the pipeline is running for on this thread: bound by a label
+/// scan (its streamed value) or by a point lookup or expansion (its value
+/// pinned by one point read, or no value when the binding only counts reads).
+/// Set only by [`with_bound_node`] for the duration of that binding.
+#[derive(Clone, Copy)]
+struct Bound {
+    /// Address of the transaction whose view produced `value`.
+    txn: usize,
+    id: NodeId,
+    /// The stored value, or null when the binding holds none.
+    value: *const u8,
+    len: usize,
+    /// The visibility decided for this node, with the address of the policy
+    /// it was decided under: nothing can change it inside the binding.
+    visible: Option<(usize, bool)>,
+    /// Row reads (property, visibility, whole node) made for this binding.
+    reads: u32,
+}
+
+thread_local! {
+    static BOUND: std::cell::Cell<Option<Bound>> = const { std::cell::Cell::new(None) };
+}
+
+// The bound value stays valid only because nothing can mutate it while the
+// binding holds `&Txn`: `Txn` has no interior mutability and every write
+// takes `&mut Txn`. A `Cell` or `RefCell` field would make `Txn` `!Sync` and
+// stop this from compiling; a `Mutex`-guarded overlay would not, so keep
+// `Txn`'s write overlay behind `&mut self` (see `bound_value`).
+const _: () = {
+    const fn require_sync<T: Sync>() {}
+    require_sync::<Txn<'static>>();
+};
+
+/// Run `f` (the rest of the pipeline for one node binding) with that node's
+/// stored value, when given, visible to property, visibility and whole-node
+/// reads on this thread, so they decode it instead of reading the row again.
+/// Nothing is copied or retained: the value is the caller's borrow, and the
+/// previous binding is restored when `f` returns or unwinds. Returns `f`'s
+/// result and how many row reads the binding served or counted.
+pub(super) fn with_bound_node<R>(
+    ctx: &Context<'_, '_>,
+    id: NodeId,
+    value: Option<&[u8]>,
+    f: impl FnOnce() -> R,
+) -> (R, u32) {
+    struct Restore {
+        previous: Option<Bound>,
+        id: NodeId,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BOUND.with(|cell| {
+                // Bindings nest like the calls that set them.
+                debug_assert!(cell.get().is_some_and(|entry| entry.id == self.id));
+                cell.set(self.previous)
+            });
+        }
+    }
+    let current = Some(Bound {
+        txn: ctx.txn as *const Txn<'_> as usize,
+        id,
+        value: value.map_or(std::ptr::null(), <[u8]>::as_ptr),
+        len: value.map_or(0, <[u8]>::len),
+        visible: None,
+        reads: 0,
+    });
+    let restore = Restore {
+        previous: BOUND.with(|cell| cell.replace(current)),
+        id,
+    };
+    let result = f();
+    let reads = BOUND.with(|cell| cell.get().map_or(0, |entry| entry.reads));
+    drop(restore);
+    (result, reads)
+}
+
+/// The binding of `id` in this context's transaction, if it is current.
+fn bound_entry(ctx: &Context<'_, '_>, id: NodeId) -> Option<Bound> {
+    BOUND
+        .with(std::cell::Cell::get)
+        .filter(|entry| entry.txn == ctx.txn as *const Txn<'_> as usize && entry.id == id)
+}
+
+/// Count one row read of `id` against its current binding, if any.
+fn count_read(ctx: &Context<'_, '_>, id: NodeId) {
+    if let Some(mut entry) = bound_entry(ctx, id) {
+        entry.reads = entry.reads.saturating_add(1);
+        BOUND.with(|cell| cell.set(Some(entry)));
+    }
+}
+
+/// Apply `read` to the bound value of `id` when this thread's pipeline is
+/// running inside a binding of that node, in this same transaction, that
+/// holds its value.
+fn bound_value<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let Bound { value, len, .. } = bound_entry(ctx, id).filter(|entry| !entry.value.is_null())?;
+    count_read(ctx, id);
+    // SAFETY: `with_bound_node` set this entry from a `&[u8]` borrowed for
+    // the whole call it wraps and restores the previous entry when that call
+    // ends (also on unwind), so a set entry points at a live value. The value
+    // is unmodified because it is a RocksDB iterator's current value (not
+    // advanced inside the binding), a pinned point read, or a borrow of
+    // `Txn`'s write overlay, and the binding only holds `&Txn`: `Txn` must
+    // stay free of interior mutability (compile-time check above), every
+    // write taking `&mut Txn`. The pointer never crosses threads: it lives in
+    // a thread-local, and a raw pointer makes `Bound` neither `Send` nor
+    // `Sync`; parallel workers start with their own empty entry. The
+    // transaction check keeps another transaction on this thread from using
+    // it, and the slice does not escape `read`.
+    Some(read(unsafe { std::slice::from_raw_parts(value, len) }))
+}
+
 pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
     let _scope = ctx.budget.scope();
     match ctx.visibility {
         None => Ok(true),
         Some(policy) => {
-            node_visible_with_control::<ExecError>(ctx.txn, ctx.catalog, id, policy, |bytes| {
-                ctx.budget.charge(bytes)
-            })
+            let key = policy as *const ReadVisibility as usize;
+            let charge = |bytes| ctx.budget.charge(bytes);
+            let Some(entry) = bound_entry(ctx, id) else {
+                return node_visible_with_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    id,
+                    policy,
+                    charge,
+                );
+            };
+            if let Some((decided, visible)) = entry.visible {
+                if decided == key {
+                    return Ok(visible);
+                }
+            }
+            let visible = match bound_value(ctx, id, |value| {
+                node_bytes_visible_with_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    id,
+                    value,
+                    policy,
+                    charge,
+                )
+            }) {
+                Some(visible) => visible?,
+                None => {
+                    count_read(ctx, id);
+                    node_visible_with_control::<ExecError>(
+                        ctx.txn,
+                        ctx.catalog,
+                        id,
+                        policy,
+                        charge,
+                    )?
+                }
+            };
+            if let Some(mut entry) = bound_entry(ctx, id) {
+                entry.visible = Some((key, visible));
+                BOUND.with(|cell| cell.set(Some(entry)));
+            }
+            Ok(visible)
         }
     }
 }
@@ -67,13 +219,29 @@ fn node_record(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeRecord, ExecErro
     if let Some(policy) = ctx.visibility {
         let (result, node_charge) = {
             let _visibility_scope = ctx.budget.scope();
-            let result = get_node_with_visibility_and_control::<ExecError>(
-                ctx.txn,
-                ctx.catalog,
-                id,
-                policy,
-                |bytes| ctx.budget.charge(bytes),
-            )?;
+            let charge = |bytes| ctx.budget.charge(bytes);
+            let result = match bound_value(ctx, id, |value| {
+                node_with_visibility_from_bytes_and_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    id,
+                    value,
+                    policy,
+                    charge,
+                )
+            }) {
+                Some(result) => Some(result?),
+                None => {
+                    count_read(ctx, id);
+                    get_node_with_visibility_and_control::<ExecError>(
+                        ctx.txn,
+                        ctx.catalog,
+                        id,
+                        policy,
+                        charge,
+                    )?
+                }
+            };
             let charge = result.as_ref().map_or(0, |(_, _, charge)| *charge);
             (result, charge)
         };
@@ -85,10 +253,15 @@ fn node_record(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeRecord, ExecErro
             _ => Err(ExecError::Forbidden("node is not readable")),
         };
     }
-    Ok(
-        get_node_with_control::<ExecError>(ctx.txn, id, |bytes| ctx.budget.charge(bytes))?
-            .ok_or(GraphError::NodeNotFound(id))?,
-    )
+    let charge = |bytes| ctx.budget.charge(bytes);
+    if let Some(record) = bound_value(ctx, id, |value| {
+        node_from_bytes_with_control::<ExecError>(id, value, charge)
+    }) {
+        return record;
+    }
+    count_read(ctx, id);
+    Ok(get_node_with_control::<ExecError>(ctx.txn, id, charge)?
+        .ok_or(GraphError::NodeNotFound(id))?)
 }
 
 pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, ExecError> {
@@ -157,6 +330,17 @@ pub(super) fn node_property_after_visibility(
 
 fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
     let column = node_type(ctx, id)?.column(name);
+    if let Some(value) = bound_value(ctx, id, |bytes| {
+        let _scope = ctx.budget.scope();
+        decode_node_field_with_control::<ExecError>(bytes, column, name, |size| {
+            ctx.budget.charge(size)
+        })
+    }) {
+        let value = value?;
+        ctx.budget
+            .charge(budget::value_bytes(&value).saturating_mul(2))?;
+        return Ok(value);
+    }
     if let Some(cache) = ctx.cache {
         if let Some((cached, bytes)) = cache.0.borrow().as_ref() {
             if *cached == id {
@@ -172,6 +356,7 @@ fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<
             }
         }
     }
+    count_read(ctx, id);
     let value = {
         let _scope = ctx.budget.scope();
         node_field_with_control::<ExecError>(ctx.txn, id, column, name, |bytes| {

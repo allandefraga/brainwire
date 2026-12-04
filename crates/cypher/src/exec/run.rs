@@ -1417,13 +1417,16 @@ fn anchor(
     let mut candidate = |id: NodeId, value: Option<&[u8]>| -> Result<(), Flow> {
         let _scope = ctx.budget.scope();
         ctx.budget.charge(16)?;
-        if !node_ok_with_value(ctx, node, id, &row, value)? {
-            return Ok(());
-        }
-        let mut row = row.clone();
-        row[node.slot] = Val::Node(id);
-        ctx.budget.row(&row)?;
-        next(row)
+        let rest = || {
+            if !node_ok_with_value(ctx, node, id, &row, value)? {
+                return Ok(());
+            }
+            let mut row = row.clone();
+            row[node.slot] = Val::Node(id);
+            ctx.budget.row(&row)?;
+            next(row)
+        };
+        bind_node(ctx, node, id, value, rest)
     };
     let ty = node
         .labels
@@ -1754,22 +1757,61 @@ fn try_edge(
     if rel_used(row, &expand.distinct_from, &rel) {
         return Ok(());
     }
-    if expand.to.bound {
-        if row[expand.to.slot] != Val::Node(edge.other)
-            || !node_ok(ctx, &expand.to, edge.other, row)?
-        {
+    if expand.to.bound
+        && (row[expand.to.slot] != Val::Node(edge.other)
+            || !node_ok(ctx, &expand.to, edge.other, row)?)
+    {
+        return Ok(());
+    }
+    let mut rest = || {
+        if !expand.to.bound && !node_ok(ctx, &expand.to, edge.other, row)? {
             return Ok(());
         }
-    } else if !node_ok(ctx, &expand.to, edge.other, row)? {
-        return Ok(());
+        if !rel_props_ok(ctx, &expand.rel_props, &rel, row)? {
+            return Ok(());
+        }
+        let mut next_row = row.to_vec();
+        next_row[expand.rel] = Val::Rel(rel);
+        next_row[expand.to.slot] = Val::Node(edge.other);
+        next(next_row)
+    };
+    if expand.to.bound {
+        rest()
+    } else {
+        bind_node(ctx, &expand.to, edge.other, None, rest)
     }
-    if !rel_props_ok(ctx, &expand.rel_props, &rel, row)? {
-        return Ok(());
+}
+
+/// Run the rest of the pipeline for one binding of `step`'s node. With the
+/// node's stored value in hand (a label scan streams it) its reads decode
+/// that value. Without it, a binding first only counts how often the
+/// pipeline reads the row; once one reads it twice or more, later bindings
+/// of the step read it once up front (pinned, not copied) and decode from
+/// it, until a binding reads it no more.
+fn bind_node(
+    ctx: &Context<'_, '_>,
+    step: &NodeStep,
+    id: NodeId,
+    value: Option<&[u8]>,
+    rest: impl FnOnce() -> Result<(), Flow>,
+) -> Result<(), Flow> {
+    if value.is_some() || !step.prefetch.get() {
+        let (result, reads) = graph::with_bound_node(ctx, id, value, rest);
+        if value.is_none() && reads >= 2 {
+            step.prefetch.set(true);
+        }
+        return result;
     }
-    let mut next_row = row.to_vec();
-    next_row[expand.rel] = Val::Rel(rel);
-    next_row[expand.to.slot] = Val::Node(edge.other);
-    next(next_row)
+    let (result, reads) = ctx
+        .txn
+        .with_get::<Flow, _>(Cf::Node, &id.0.to_be_bytes(), |bytes| {
+            let (result, reads) = graph::with_bound_node(ctx, id, bytes, rest);
+            Ok((result, reads))
+        })?;
+    if reads == 0 {
+        step.prefetch.set(false);
+    }
+    result
 }
 
 fn adjacency(
@@ -1980,6 +2022,7 @@ pub(super) fn pattern_exists(
             labels: pat.labels.clone(),
             props: pat.props.clone(),
             access: Access::Bound,
+            prefetch: Default::default(),
         };
         node_ok(ctx, &step, id, row)
     };
@@ -2627,6 +2670,7 @@ mod merge_budget_tests {
                 labels: vec!["Doc".into()],
                 props: vec![("title".into(), Expr::Literal(Value::Str("A".into())))],
                 access: Access::Scan,
+                prefetch: Default::default(),
             };
             node_ok_with_value(&context, &step, id, &[], Some(&raw))
         };
@@ -2699,6 +2743,7 @@ mod merge_budget_tests {
             labels: vec!["Doc".into()],
             props: vec![],
             access: Access::Scan,
+            prefetch: Default::default(),
         };
         let mut emitted = 0;
         finish(anchor(&context, &step, vec![Val::Null], &mut |_| {

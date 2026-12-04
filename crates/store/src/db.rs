@@ -8,8 +8,8 @@ use brainwire_core::codec::CodecError;
 use brainwire_core::keys::KeyError;
 use brainwire_core::schema::GraphMapping;
 use rocksdb::{
-    BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType, Options,
-    WriteBufferManager, DB,
+    BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    Options, WriteBufferManager, DB,
 };
 
 #[path = "request_ledger.rs"]
@@ -153,8 +153,36 @@ fn family_options(res: &Resources) -> Options {
     let mut block = BlockBasedOptions::default();
     block.set_block_cache(&res.cache);
     block.set_block_size(16 * 1024);
+    // Index and filter blocks are charged to the shared block cache instead
+    // of living, unbounded, beside every open SST, so a store many times
+    // larger than the cache keeps its reader memory inside the budget. Both
+    // are partitioned: a read caches only the partitions it touches. The
+    // small top-level partitions and L0's blocks stay pinned, and index and
+    // filter blocks enter the cache with high priority, so a large scan
+    // tends to evict data blocks first (HyperClockCache: priority only
+    // raises the initial clock count; there is no reserved pool). Old SSTs
+    // (no filter, one index block) keep working; these options apply to
+    // files RocksDB writes from now on, as it flushes and compacts.
+    block.set_cache_index_and_filter_blocks(true);
+    block.set_cache_index_and_filter_blocks_with_high_priority(true);
+    block.set_pin_l0_filter_and_index_blocks_in_cache(true);
+    block.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+    block.set_partition_filters(true);
+    block.set_pin_top_level_index_and_filter(true);
+    // Whole-key Bloom filters (10 bits per key, about 1% false positives) let
+    // a point read of a node, primary key or ACL skip SSTs that lack the key.
+    // No prefix extractor: it would change what an unbounded seek returns,
+    // and every range scan here already stops at an explicit upper bound.
+    block.set_bloom_filter(10.0, false);
+    block.set_optimize_filters_for_memory(true);
     let mut opts = Options::default();
     opts.set_block_based_table_factory(&block);
+    // No filters on the last level, which holds most keys: graph reads look
+    // up keys that exist (ids come from adjacency, indexes and the primary
+    // key), where a last-level filter only costs cache. Upper levels, where
+    // recent writes and most misses land, keep theirs. Measured: full
+    // filters took a quarter of a 64 MiB cache and slowed ACL-checked scans.
+    opts.set_optimize_filters_for_hits(true);
     opts.set_compression_type(DBCompressionType::Lz4);
     opts.set_bottommost_compression_type(DBCompressionType::Zstd);
     // Bulk ingestion fills memtables faster than the defaults flush and
@@ -630,6 +658,162 @@ mod tests {
         tx.commit().unwrap();
         check_invariants(&restored).unwrap();
         assert_eq!(restored.stats().unwrap().nodes, 2);
+    }
+
+    /// The table options of stores written before filters and cached,
+    /// partitioned indexes (v0.29 and earlier).
+    fn previous_family_options() -> Options {
+        let mut block = BlockBasedOptions::default();
+        block.set_block_size(16 * 1024);
+        let mut opts = Options::default();
+        opts.set_block_based_table_factory(&block);
+        opts.set_compression_type(DBCompressionType::Lz4);
+        opts.set_bottommost_compression_type(DBCompressionType::Zstd);
+        opts
+    }
+
+    type Dump = Vec<(&'static str, Vec<(Vec<u8>, Vec<u8>)>)>;
+
+    fn dump(db: &Database) -> Dump {
+        COLUMN_FAMILIES
+            .into_iter()
+            .map(|name| {
+                let rows = db
+                    .db
+                    .iterator_cf(db.cf(name).unwrap(), rocksdb::IteratorMode::Start)
+                    .map(|item| {
+                        let (key, value) = item.unwrap();
+                        (key.to_vec(), value.to_vec())
+                    })
+                    .collect();
+                (name, rows)
+            })
+            .collect()
+    }
+
+    fn filter_bytes(db: &Database, name: &'static str) -> u64 {
+        let properties = db
+            .db
+            .property_value_cf(db.cf(name).unwrap(), "rocksdb.aggregated-table-properties")
+            .unwrap()
+            .unwrap();
+        properties
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("filter block size="))
+            .map_or(0, |size| size.trim().parse().unwrap())
+    }
+
+    #[test]
+    fn a_store_written_with_the_previous_table_options_reads_identically() {
+        use crate::graph::{
+            check_invariants, find_by_entity_id, get_node, get_node_acl, in_edges, merge_edge,
+            merge_node, out_edges, set_node_acl,
+        };
+        use brainwire_core::{acl::NodeAcl, value::Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("previous");
+        let resources = Resources::new(StoreConfig::for_tests());
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let families = COLUMN_FAMILIES
+            .into_iter()
+            .map(|name| ColumnFamilyDescriptor::new(name, previous_family_options()));
+        let previous = Database::for_test(
+            DB::open_cf_descriptors(&opts, &path, families).unwrap(),
+            1_000_000,
+        );
+        let mapping: GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Item","properties":["n","tag"],"indexed_fields":["n"]}],
+                "edges":[{"type":"NEXT","from":{"label":"Item"},"to":{"label":"Item"},"properties":["w"]}]}"#,
+        )
+        .unwrap();
+        let catalog = previous.apply_ontology(&mapping).unwrap();
+        let mut ids = Vec::new();
+        let mut tx = previous.begin();
+        for i in 0..400i64 {
+            let mut props = BTreeMap::from([("n".to_string(), Value::Int(i))]);
+            if i % 3 != 0 {
+                props.insert("tag".into(), Value::Str(format!("t{}", i % 7)));
+            }
+            ids.push(merge_node(&mut tx, &catalog, "Item", &format!("item-{i}"), &props).unwrap());
+        }
+        for (i, pair) in ids.windows(2).enumerate() {
+            let props = BTreeMap::from([("w".to_string(), Value::Int(i as i64))]);
+            merge_edge(&mut tx, &catalog, pair[0], "NEXT", pair[1], &props).unwrap();
+        }
+        for id in ids.iter().step_by(5) {
+            let acl = NodeAcl {
+                allow: vec!["user:alice".into()],
+                ..Default::default()
+            };
+            set_node_acl(&mut tx, *id, &acl).unwrap();
+        }
+        tx.commit().unwrap();
+        for name in COLUMN_FAMILIES {
+            previous.db.flush_cf(previous.cf(name).unwrap()).unwrap();
+        }
+        let probe = |db: &Database| -> Vec<String> {
+            let txn = db.begin();
+            (0..420)
+                .map(|i| {
+                    let found = find_by_entity_id(&txn, &format!("item-{i}"), None).unwrap();
+                    let detail = found.first().map(|id| {
+                        (
+                            get_node(&txn, *id)
+                                .unwrap()
+                                .map(|node| (node.entity_id, node.row)),
+                            get_node_acl(&txn, *id).unwrap(),
+                            out_edges(&txn, *id).unwrap().len(),
+                            in_edges(&txn, *id).unwrap().len(),
+                        )
+                    });
+                    format!("{found:?} {detail:?}")
+                })
+                .collect()
+        };
+        let (rows, results) = (dump(&previous), probe(&previous));
+        assert_eq!(
+            filter_bytes(&previous, "node"),
+            0,
+            "previous files carry no filter"
+        );
+        drop(previous);
+
+        let current = Database::open(&path, &resources).unwrap();
+        assert_eq!(dump(&current), rows);
+        assert_eq!(probe(&current), results);
+        // RocksDB rewrites old files as it compacts; force it here.
+        let mut compact = rocksdb::CompactOptions::default();
+        compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+        for name in COLUMN_FAMILIES {
+            let cf = current.cf(name).unwrap();
+            current
+                .db
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+        }
+        assert_eq!(dump(&current), rows);
+        assert_eq!(probe(&current), results);
+        // The rewritten files are on the last level, which has no filters; a
+        // new upper-level file has one, and lookups through it stay exact.
+        let mut tx = current.begin();
+        merge_node(&mut tx, &catalog, "Item", "late", &BTreeMap::new()).unwrap();
+        tx.commit().unwrap();
+        current.db.flush_cf(current.cf("pk").unwrap()).unwrap();
+        assert!(
+            filter_bytes(&current, "pk") > 0,
+            "new upper-level files carry filters"
+        );
+        let txn = current.begin();
+        assert_eq!(find_by_entity_id(&txn, "late", None).unwrap().len(), 1);
+        assert!(find_by_entity_id(&txn, "absent", None).unwrap().is_empty());
+        drop(txn);
+        assert_eq!(probe(&current), results);
+        check_invariants(&current).unwrap();
+        drop(current);
+        let reopened = Database::open(&path, &resources).unwrap();
+        assert_eq!(probe(&reopened), results);
     }
 
     #[test]
