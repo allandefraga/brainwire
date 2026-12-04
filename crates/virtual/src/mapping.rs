@@ -36,6 +36,9 @@ pub enum SourceSpec {
         #[serde(default)]
         data_path: Option<String>,
         snapshot: SnapshotSpec,
+        /// Object-storage settings when `data_path` is an `s3://` URL.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3: Option<S3Spec>,
     },
     /// Parquet and Delta tables read in place, locally or from object storage.
     #[serde(rename = "files")]
@@ -43,7 +46,81 @@ pub enum SourceSpec {
         tables: BTreeMap<String, FileTable>,
         #[serde(default)]
         region: Option<String>,
+        /// An S3-compatible endpoint (MinIO, R2, Ceph) for the `s3://` tables.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3: Option<S3Spec>,
     },
+}
+
+/// Where S3 requests go. Credentials are never here: they come from the host's credential
+/// chain (environment, profile, instance role).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Spec {
+    /// `host` or `host:port`, no scheme, path or user info. Default: AWS.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// `path` (`host/bucket/key`) or `vhost` (`bucket.host/key`). Default: `vhost`.
+    #[serde(default)]
+    pub url_style: Option<UrlStyle>,
+    /// Default: `true`.
+    #[serde(default)]
+    pub use_ssl: Option<bool>,
+    /// Overrides the source's `region`.
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UrlStyle {
+    Path,
+    Vhost,
+}
+
+impl S3Spec {
+    fn validate(&self) -> Result<(), MappingError> {
+        if let Some(e) = &self.endpoint {
+            let (host, port) = e
+                .rsplit_once(':')
+                .map_or((e.as_str(), None), |(h, p)| (h, Some(p)));
+            let host_ok = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            let port_ok = port.is_none_or(|p| {
+                !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit())
+            });
+            if !host_ok || !port_ok {
+                return err(format!(
+                    "s3.endpoint \"{e}\" must be `host` or `host:port`, with no scheme, path or user info"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a path or URL is on S3.
+pub fn is_s3(path: &str) -> bool {
+    matches!(url_scheme(path), Some("s3" | "s3a"))
+}
+
+/// A DuckLake catalog string must not carry a password: the mapping is stored and shown.
+fn check_catalog(catalog: &str) -> Result<(), MappingError> {
+    let lower = catalog.to_ascii_lowercase();
+    let uri_password = lower.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('/')
+            .next()
+            .is_some_and(|a| a.contains('@') && a.contains(':'))
+    });
+    if lower.contains("password=") || uri_password {
+        return err(
+            "ducklake catalog must not contain a password; set PGPASSWORD or use a .pgpass file"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +258,7 @@ impl SourceSpec {
                 catalog,
                 data_path,
                 snapshot,
+                s3,
             } => {
                 let (lake, rest) = match catalog.strip_prefix("ducklake:") {
                     Some(rest) => ("ducklake:", rest),
@@ -201,9 +279,10 @@ impl SourceSpec {
                     catalog,
                     data_path,
                     snapshot: *snapshot,
+                    s3: s3.clone(),
                 }
             }
-            Self::Files { tables, region } => {
+            Self::Files { tables, region, s3 } => {
                 let mut out = BTreeMap::new();
                 for (name, t) in tables {
                     let path = if url_scheme(&t.path).is_some() {
@@ -231,6 +310,7 @@ impl SourceSpec {
                 Self::Files {
                     tables: out,
                     region: region.clone(),
+                    s3: s3.clone(),
                 }
             }
         })
@@ -293,7 +373,28 @@ impl VirtualMapping {
     }
 
     pub fn validate(&self) -> Result<(), MappingError> {
-        if let SourceSpec::Files { tables, .. } = &self.source {
+        if let SourceSpec::DuckLake {
+            catalog,
+            data_path,
+            s3,
+            ..
+        } = &self.source
+        {
+            check_catalog(catalog)?;
+            if let Some(s3) = s3 {
+                s3.validate()?;
+                if !data_path.as_deref().is_some_and(is_s3) {
+                    return err("ducklake \"s3\" settings need an s3:// data_path".into());
+                }
+            }
+        }
+        if let SourceSpec::Files { tables, s3, .. } = &self.source {
+            if let Some(s3) = s3 {
+                s3.validate()?;
+                if !tables.values().any(|t| is_s3(&t.path)) {
+                    return err("files \"s3\" settings need at least one s3:// table".into());
+                }
+            }
             if tables.is_empty() || tables.len() > 1000 {
                 return err("files source needs between 1 and 1000 tables".into());
             }
@@ -535,7 +636,8 @@ mod tests {
             SourceSpec::DuckLake {
                 catalog: "lake.db".into(),
                 data_path: None,
-                snapshot: SnapshotSpec::Version(3)
+                snapshot: SnapshotSpec::Version(3),
+                s3: None
             }
         );
         v["source"] =
@@ -547,6 +649,71 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn s3_endpoint_rules() {
+        let files = |s3: &str, path: &str| {
+            VirtualMapping::from_json(&format!(
+                r#"{{"version":"1","source":{{"kind":"files","s3":{s3},
+                  "tables":{{"t":{{"format":"parquet","path":"{path}"}}}}}},
+                  "nodes":[{{"label":"A","table":"t","key":["id"]}}]}}"#
+            ))
+        };
+        let ok = r#"{"endpoint":"minio.local:9000","url_style":"path","use_ssl":false}"#;
+        assert!(files(ok, "s3://b/c/").is_ok());
+        assert!(files(r#"{"endpoint":"localhost"}"#, "s3://b/c/").is_ok());
+        for bad in [
+            "http://h:9000",
+            "h/b",
+            "u@h",
+            "h:",
+            "h:99999x",
+            "",
+            "h:9:9",
+            "h p",
+        ] {
+            let e = files(&format!(r#"{{"endpoint":"{bad}"}}"#), "s3://b/c/").unwrap_err();
+            assert!(e.to_string().contains("s3.endpoint"), "{bad}: {e}");
+        }
+        assert!(files(r#"{"url_style":"bucket"}"#, "s3://b/c/").is_err());
+        // Settings with no s3:// table are a mistake, not a no-op.
+        let e = files(ok, "/local/c").unwrap_err();
+        assert!(e.to_string().contains("s3://"), "{e}");
+    }
+
+    #[test]
+    fn ducklake_catalog_refuses_a_password() {
+        let lake = |catalog: &str, data: serde_json::Value| {
+            let source = serde_json::json!({"kind":"ducklake","catalog":catalog,
+                "data_path":data,"snapshot":"latest"});
+            VirtualMapping::from_json(&format!(
+                r#"{{"version":"1","source":{source},
+                  "nodes":[{{"label":"A","table":"t","key":["id"]}}]}}"#
+            ))
+        };
+        let none = serde_json::Value::Null;
+        for bad in [
+            "ducklake:postgres:dbname=l host=h password=s3cret",
+            "postgres:dbname=l PASSWORD=x",
+            "postgresql://u:pw@h/l",
+        ] {
+            let e = lake(bad, none.clone()).unwrap_err().to_string();
+            assert!(
+                e.contains("PGPASSWORD") && !e.contains("s3cret"),
+                "{bad}: {e}"
+            );
+        }
+        assert!(lake("ducklake:postgres:dbname=l host=h user=u", none.clone()).is_ok());
+        assert!(lake("postgresql://u@h/l", none).is_ok());
+        // `s3` settings go with an s3:// data path.
+        let e = VirtualMapping::from_json(
+            r#"{"version":"1","source":{"kind":"ducklake","catalog":"x.db","data_path":"/d",
+              "snapshot":"latest","s3":{"endpoint":"h:9000"}},
+              "nodes":[{"label":"A","table":"t","key":["id"]}]}"#,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("s3://"), "{e}");
     }
 
     #[test]
@@ -668,6 +835,7 @@ mod tests {
             catalog: catalog.into(),
             data_path: data_path.map(Into::into),
             snapshot: SnapshotSpec::Latest,
+            s3: None,
         };
         let cases = [
             (
