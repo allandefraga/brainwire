@@ -294,7 +294,7 @@ pub(super) fn run(
         if heap.len() == k && heap.peek().is_some_and(|worst: &Hit| score <= worst.score) {
             continue;
         }
-        if !graph::visible(ctx, node)? {
+        if !graph::indexed_visible(ctx, node)? {
             continue;
         }
         heap.push(Hit { node, score });

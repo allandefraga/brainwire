@@ -21,6 +21,21 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
     }
 }
 
+/// `visible` for a node a full-text posting names: it exists in this view.
+pub(super) fn indexed_visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
+    let _scope = ctx.budget.scope();
+    match ctx.visibility {
+        None => Ok(true),
+        Some(policy) => existing_node_visible_with_control::<ExecError>(
+            ctx.txn,
+            ctx.catalog,
+            id,
+            policy,
+            |bytes| ctx.budget.charge(bytes),
+        ),
+    }
+}
+
 pub(super) fn node_type<'a>(
     ctx: &'a Context<'_, '_>,
     id: NodeId,

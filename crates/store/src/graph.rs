@@ -983,13 +983,41 @@ pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
         };
         // Preserve corrupt-row failures without allocating an unused NodeRecord.
         estimate_node_allocation(node_bytes)?;
-        txn.with_get(Cf::Acl, &key, |acl_bytes| {
-            if let Some(acl_bytes) = acl_bytes {
-                control(estimate_acl_allocation(acl_bytes)?)?;
-            }
-            let acl = acl_bytes.map(decode_node_acl).transpose()?;
-            Ok(policy.is_visible(acl.as_ref(), false))
-        })
+        acl_visible(txn, id, policy, &mut control)
+    })
+}
+
+/// `node_visible_with_control` for a node the caller knows exists in
+/// `txn`'s view, such as one a full-text posting names (postings change in
+/// the transaction that changes the node): only the ACL is read, so the
+/// large node row stays out of the block cache.
+pub fn existing_node_visible_with_control<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    catalog: &Catalog,
+    id: NodeId,
+    policy: &ReadVisibility,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    if policy.knowledge_grants.is_some() {
+        return node_visible_with_control(txn, catalog, id, policy, control);
+    }
+    policy.validate().map_err(GraphError::from)?;
+    control(0)?;
+    acl_visible(txn, id, policy, &mut control)
+}
+
+fn acl_visible<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    id: NodeId,
+    policy: &ReadVisibility,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
+        if let Some(acl_bytes) = acl_bytes {
+            control(estimate_acl_allocation(acl_bytes)?)?;
+        }
+        let acl = acl_bytes.map(decode_node_acl).transpose()?;
+        Ok(policy.is_visible(acl.as_ref(), false))
     })
 }
 
