@@ -175,6 +175,12 @@ fn family_options(res: &Resources) -> Options {
     block.set_optimize_filters_for_memory(true);
     let mut opts = Options::default();
     opts.set_block_based_table_factory(&block);
+    // No filters on the last level, which holds most keys: graph reads look
+    // up keys that exist (ids come from adjacency, indexes and the primary
+    // key), where a last-level filter only costs cache. Upper levels, where
+    // recent writes and most misses land, keep theirs. Measured: full
+    // filters took a quarter of a 64 MiB cache and slowed ACL-checked scans.
+    opts.set_optimize_filters_for_hits(true);
     opts.set_compression_type(DBCompressionType::Lz4);
     opts.set_bottommost_compression_type(DBCompressionType::Zstd);
     // Bulk ingestion fills memtables faster than the defaults flush and
@@ -797,11 +803,22 @@ mod tests {
         assert_eq!(dump(&current), rows);
         assert_eq!(probe(&current), results);
         current.compact_all();
-        assert!(
-            filter_bytes(&current, "node") > 0,
-            "rewritten files carry filters"
-        );
         assert_eq!(dump(&current), rows);
+        assert_eq!(probe(&current), results);
+        // The compaction rewrote the last level, which has no filters; a new
+        // upper-level file has one, and lookups through it stay exact.
+        let mut tx = current.begin();
+        merge_node(&mut tx, &catalog, "Item", "late", &BTreeMap::new()).unwrap();
+        tx.commit().unwrap();
+        current.db.flush_cf(current.cf("pk").unwrap()).unwrap();
+        assert!(
+            filter_bytes(&current, "pk") > 0,
+            "new upper-level files carry filters"
+        );
+        let txn = current.begin();
+        assert_eq!(find_by_entity_id(&txn, "late", None).unwrap().len(), 1);
+        assert!(find_by_entity_id(&txn, "absent", None).unwrap().is_empty());
+        drop(txn);
         assert_eq!(probe(&current), results);
         check_invariants(&current).unwrap();
         drop(current);
