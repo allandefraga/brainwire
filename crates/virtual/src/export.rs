@@ -172,11 +172,13 @@ fn acl_cols(a: &AclColumns) -> [Option<&String>; 5] {
     ]
 }
 
-fn from(txn: &SourceTxn, table: &str) -> Option<TableRef> {
+/// The mapped table at the transaction's snapshot, or `relation` (a temporary table with the
+/// same columns, such as change rows) read as it is.
+fn from(txn: &SourceTxn, table: &str, relation: Option<&str>) -> Option<TableRef> {
     Some(TableRef {
-        name: table.into(),
+        name: relation.unwrap_or(table).into(),
         alias: "t".into(),
-        at_version: txn.snapshot(),
+        at_version: txn.snapshot().filter(|_| relation.is_none()),
     })
 }
 
@@ -221,8 +223,14 @@ fn named(e: SqlExpr, name: &str) -> SelectItem {
 
 /// Every source row with a key, as the virtual graph sees it (a NULL first key column is an
 /// absent node), with the given items.
-fn keyed_select(txn: &SourceTxn, table: Table<'_>, r: &Reader, items: Vec<SelectItem>) -> Select {
-    let mut sel = select_of(items, from(txn, table.name()));
+fn keyed_select(
+    txn: &SourceTxn,
+    table: Table<'_>,
+    relation: Option<&str>,
+    r: &Reader,
+    items: Vec<SelectItem>,
+) -> Select {
+    let mut sel = select_of(items, from(txn, table.name(), relation));
     sel.where_ = Some(SqlExpr::IsNull(bx(r.col(&table.key()[0])), true));
     sel
 }
@@ -230,16 +238,46 @@ fn keyed_select(txn: &SourceTxn, table: Table<'_>, r: &Reader, items: Vec<Select
 /// SQL of `key, hash, source, target` (VARCHAR, UBIGINT, VARCHAR, VARCHAR), one row per source
 /// row with a key; `source` and `target` are the endpoint keys of an edge and NULL for a vertex.
 pub fn keys_sql(txn: &SourceTxn, table: Table<'_>) -> Result<String, VirtualError> {
+    keys_sql_from(txn, table, None, &[])
+}
+
+/// `keys_sql` over `relation` (a temporary table with the table's columns) when given, with its
+/// `extra` columns first.
+pub fn keys_sql_from(
+    txn: &SourceTxn,
+    table: Table<'_>,
+    relation: Option<&str>,
+    extra: &[&str],
+) -> Result<String, VirtualError> {
     let r = Reader::of(txn, table.name())?;
     let null = || SqlExpr::Cast(bx(SqlExpr::Null), "VARCHAR".into());
     let mut ends = endpoints(table, &r).into_iter();
-    let items = vec![
+    let mut items: Vec<SelectItem> = extra.iter().map(|c| named(col("t", c), c)).collect();
+    items.extend([
         named(r.id(table.key()), "key"),
         named(call("hash", hashed(table, &r)), "hash"),
         named(ends.next().unwrap_or_else(null), "source"),
         named(ends.next().unwrap_or_else(null), "target"),
-    ];
-    Ok(sql_of(keyed_select(txn, table, &r, items)))
+    ]);
+    Ok(sql_of(keyed_select(txn, table, relation, &r, items)))
+}
+
+/// Every column of the keyed rows of `table` (or of `relation`, a temporary table with its
+/// columns) whose canonical key `only` (a relation with a `key` column) holds, and `bw_ord`, the
+/// row's position in the scan (numbered before the filter, which may reorder rows).
+pub fn rows_sql(
+    txn: &SourceTxn,
+    table: Table<'_>,
+    relation: Option<&str>,
+    only: &str,
+) -> Result<String, VirtualError> {
+    let r = Reader::of(txn, table.name())?;
+    let items = vec![SelectItem::Star(vec![]), named(r.id(table.key()), "bw_key")];
+    let sql = sql_of(keyed_select(txn, table, relation, &r, items));
+    Ok(format!(
+        "SELECT s.* EXCLUDE (bw_key) FROM (SELECT *, row_number() OVER () AS bw_ord FROM ({sql})) \
+         AS s WHERE s.bw_key IN (SELECT key FROM {only})"
+    ))
 }
 
 /// Streams the full rows of `table` to `f`, one source scan. `only`, when given, is a relation
@@ -249,6 +287,31 @@ pub fn full_rows<E: From<VirtualError>>(
     txn: &mut SourceTxn,
     table: Table<'_>,
     only: Option<&str>,
+    f: &mut dyn FnMut(FullRow) -> Result<(), E>,
+) -> Result<(), E> {
+    full_rows_from(txn, table, None, only, Order::Any, f)
+}
+
+/// The order `full_rows_from` streams rows in.
+#[derive(Clone, Copy)]
+pub enum Order<'a> {
+    /// As DuckDB produces them: a filter over a parallel scan may reorder them.
+    Any,
+    /// Source order: numbered as scanned, before any filter, so a key that repeats ends with
+    /// its last row.
+    Scan,
+    /// By a column of the relation that holds a source position, after the key when `true`.
+    Column(&'a str, bool),
+}
+
+/// `full_rows` read from `relation` (a temporary table with the table's columns) when given, in
+/// `order`.
+pub fn full_rows_from<E: From<VirtualError>>(
+    txn: &mut SourceTxn,
+    table: Table<'_>,
+    relation: Option<&str>,
+    only: Option<&str>,
+    order: Order<'_>,
     f: &mut dyn FnMut(FullRow) -> Result<(), E>,
 ) -> Result<(), E> {
     let r = Reader::of(txn, table.name())?;
@@ -265,7 +328,7 @@ pub fn full_rows<E: From<VirtualError>>(
     }
     exprs.extend(endpoints(table, &r));
     // Named so the semi-join below can wrap the scan.
-    let items = exprs
+    let mut items: Vec<SelectItem> = exprs
         .into_iter()
         .enumerate()
         .map(|(i, e)| {
@@ -279,9 +342,23 @@ pub fn full_rows<E: From<VirtualError>>(
             )
         })
         .collect();
-    let mut sql = sql_of(keyed_select(txn, table, &r, items));
+    if let Order::Column(column, _) = order {
+        items.push(named(col("t", column), "bw_ord"));
+    }
+    let mut sql = sql_of(keyed_select(txn, table, relation, &r, items));
+    if let Order::Scan = order {
+        sql = format!("SELECT *, row_number() OVER () AS bw_ord FROM ({sql})");
+    }
     if let Some(only) = only {
         sql = format!("SELECT s.* FROM ({sql}) AS s WHERE s.key IN (SELECT key FROM {only})");
+    }
+    let key_first = match order {
+        Order::Any => None,
+        Order::Scan => Some(""),
+        Order::Column(_, by_key) => Some(if by_key { "key, " } else { "" }),
+    };
+    if let Some(key) = key_first {
+        sql = format!("SELECT * EXCLUDE (bw_ord) FROM ({sql}) ORDER BY {key}bw_ord");
     }
     let acl_at = 1 + props.len();
     let end_at = acl_at + if acl.is_some() { 5 } else { 0 };

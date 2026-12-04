@@ -280,6 +280,10 @@ enum VgraphCommands {
         /// Memory budget of the bulk loader's buffers and key maps (for example 512MiB).
         #[arg(long, default_value = "1GiB")]
         bulk_memory: crate::size::ByteSize,
+        /// Hash every source row instead of reading a DuckLake change feed or skipping
+        /// unchanged DuckDB files.
+        #[arg(long)]
+        no_feed: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -567,12 +571,14 @@ fn main() {
                 batch_size,
                 no_bulk,
                 bulk_memory,
+                no_feed,
                 config,
             } => admin::vgraph_materialize(
                 &name,
                 &into,
                 (full, batch_size),
                 (!no_bulk, bulk_memory.0),
+                !no_feed,
                 config.as_deref(),
             ),
         },

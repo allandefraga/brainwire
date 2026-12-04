@@ -990,6 +990,11 @@ impl SourceTxn {
             .map_err(classify)
     }
 
+    /// Runs statements that return no rows (`CREATE TEMP TABLE … AS …`).
+    pub fn execute(&mut self, sql: &str) -> Result<(), VirtualError> {
+        self.conn.execute_batch(sql).map_err(classify)
+    }
+
     /// Runs `sql` as a streaming query: DuckDB produces one chunk at a time and each row is
     /// charged before it is kept, so a refused charge drops the result and DuckDB stops. Only the
     /// chunk being read sits outside the budget.
