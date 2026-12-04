@@ -192,6 +192,17 @@ impl Database {
         opts.increase_parallelism(cpus.max(2));
         opts.set_max_background_jobs(cpus.clamp(4, 16));
         opts.set_max_subcompactions(4);
+        // Every commit writes `meta` (the sequence marker), whose memtable
+        // then rarely fills; a WAL file is kept until every family with data
+        // in it has flushed, so without a cap the WAL grows to about four
+        // times all families' write buffers. Past twice the memtable budget,
+        // flush the families that pin the oldest WAL.
+        opts.set_max_total_wal_size(
+            u64::try_from(res.config.memtable_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2)
+                .max(64 << 20),
+        );
         let existing_families = if path.join("CURRENT").is_file() {
             DB::list_cf(&opts, path)?
         } else {
