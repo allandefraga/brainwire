@@ -13,6 +13,7 @@ use std::io::{Cursor, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use brainwire_store::db::MAX_FULLTEXT_BUILD_THREADS;
 use serde::Deserialize;
 
 use crate::size::ByteSize;
@@ -694,6 +695,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.virtual_duckdb_threads must be positive".into(),
         ));
     }
+    if usize::from(config.server.fulltext_build_threads) > MAX_FULLTEXT_BUILD_THREADS {
+        return Err(ConfigError::Invalid(format!(
+            "server.fulltext_build_threads must be at most {MAX_FULLTEXT_BUILD_THREADS} (0 picks a default)"
+        )));
+    }
     if config.server.shutdown_grace_ms > 3_600_000 {
         return Err(ConfigError::Invalid(
             "server.shutdown_grace_ms must be between 0 and 3600000".into(),
@@ -1368,6 +1374,17 @@ mod tests {
             &env(&[("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "-1")])
         )
         .is_err());
+        assert!(load(
+            None,
+            &env(&[("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "64")])
+        )
+        .is_ok());
+        let refused = load(
+            None,
+            &env(&[("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "65")]),
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("at most 64"), "{refused}");
     }
 
     #[test]

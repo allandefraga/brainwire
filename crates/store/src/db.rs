@@ -64,14 +64,18 @@ pub struct StoreConfig {
     pub fulltext_build_threads: usize,
 }
 
+/// The most threads one full-text build batch may use.
+pub const MAX_FULLTEXT_BUILD_THREADS: usize = 64;
+
 impl StoreConfig {
-    /// `fulltext_build_threads` with 0 resolved to its default.
+    /// `fulltext_build_threads` with 0 resolved to its default and anything
+    /// above `MAX_FULLTEXT_BUILD_THREADS` clamped to it.
     pub fn build_threads(&self) -> usize {
         match self.fulltext_build_threads {
             0 => std::thread::available_parallelism()
                 .map_or(1, |n| n.get() / 2)
                 .clamp(1, 4),
-            n => n,
+            n => n.min(MAX_FULLTEXT_BUILD_THREADS),
         }
     }
 }
@@ -476,6 +480,18 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_threads_default_and_clamp() {
+        let config = |n| StoreConfig {
+            fulltext_build_threads: n,
+            ..StoreConfig::for_tests()
+        };
+        assert!((1..=4).contains(&config(0).build_threads()));
+        assert_eq!(config(3).build_threads(), 3);
+        assert_eq!(config(64).build_threads(), 64);
+        assert_eq!(config(65_535).build_threads(), MAX_FULLTEXT_BUILD_THREADS);
+    }
 
     #[test]
     fn existing_open_does_not_create_a_database_or_missing_column_families() {
