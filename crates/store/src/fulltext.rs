@@ -1001,8 +1001,16 @@ impl IndexStats {
         }
     }
 
-    fn add(&mut self, change: &Change) {
-        let add = |total: &mut u64, delta: i64| *total = total.saturating_add_signed(delta);
+    /// False when a total would go negative (and saturated at 0 instead).
+    /// A committed delta is exact, so that is a bug there; a transaction's
+    /// own view can dip below 0 when a newer commit already removed the
+    /// documents it removes, and that transaction then conflicts.
+    fn add(&mut self, change: &Change) -> bool {
+        let mut exact = true;
+        let mut add = |total: &mut u64, delta: i64| {
+            exact &= total.checked_add_signed(delta).is_some();
+            *total = total.saturating_add_signed(delta);
+        };
         add(&mut self.documents, change.documents);
         add(&mut self.truncated, change.truncated);
         if self.fields.len() < change.fields.len() {
@@ -1013,6 +1021,7 @@ impl IndexStats {
             add(&mut field.documents, documents);
             add(&mut field.length, length);
         }
+        exact
     }
 }
 
@@ -1105,7 +1114,8 @@ impl StatsTable {
                 .filter_map(|id| table.get(id).map(|stats| (*id, stats.clone())))
                 .collect()
         };
-        apply_delta(&mut touched, delta);
+        let exact = apply_delta(&mut touched, delta);
+        debug_assert!(exact, "a committed full-text delta drove a total negative");
         for id in ids {
             match touched.get(&id) {
                 Some(stats) => batch.put_cf(meta, stats_key(id), encode_stats(stats)),
@@ -1125,18 +1135,21 @@ impl StatsTable {
     }
 }
 
-fn apply_delta(table: &mut BTreeMap<u32, IndexStats>, delta: &Delta) {
+/// False when a total went negative (see `IndexStats::add`).
+fn apply_delta(table: &mut BTreeMap<u32, IndexStats>, delta: &Delta) -> bool {
     for (&id, &fields) in &delta.created {
         table.entry(id).or_insert_with(|| IndexStats::sized(fields));
     }
+    let mut exact = true;
     for (id, change) in &delta.changes {
         if let Some(stats) = table.get_mut(id) {
-            stats.add(change);
+            exact &= stats.add(change);
         }
     }
     for id in &delta.dropped {
         table.remove(id);
     }
+    exact
 }
 
 /// Stage one document's change: `old` and `new` are the committed and the

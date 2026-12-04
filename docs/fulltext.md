@@ -1,9 +1,11 @@
 # Full-text search with BM25
 
 A full-text index answers "the 10 most relevant tickets for *falha no deploy*"
-inside the database, with the same snapshot and the same per-node ACL as every
-other read. The surface is Neo4j's: `CREATE FULLTEXT INDEX` and
-`CALL db.index.fulltext.queryNodes`. The design, with the owner decisions, is in
+inside the database, matching on the same snapshot and under the same per-node
+ACL as every other read; scores use the latest committed corpus statistics (see
+[below](#statistics-and-the-snapshot)). The surface is Neo4j's:
+`CREATE FULLTEXT INDEX` and `CALL db.index.fulltext.queryNodes`. The design,
+with the owner decisions, is in
 [the design note](design/2026-12-04-fulltext-bm25-design.md).
 
 V1 supports ranked term queries over node properties. It does not support
@@ -119,7 +121,7 @@ flowchart TD
   E --> F[score from the posting values]
   F --> G{heap holds K and score does not beat the minimum?}
   G -- yes --> D
-  G -- no --> H[visible to this reader? node and ACL point read]
+  G -- no --> H[visible to this reader? ACL point read]
   H -- hidden --> D
   H -- visible --> I[push, evict the minimum above K]
   I --> D
@@ -146,6 +148,16 @@ hidden documents contain it), never their content or identity. Mitigations:
 `CREATE FULLTEXT INDEX` needs instance admin, and `SHOW INDEXES` reports `documents` and
 `truncatedDocuments` as `null` to a reader under node visibility. A
 `statistics: 'visible'` mode is deferred.
+
+### Statistics and the snapshot
+
+Which nodes match, and each term's document frequency and term frequencies,
+come from the query's snapshot plus its transaction's own writes. The document
+count and average field lengths come from the latest committed statistics plus
+that transaction's own writes, so a commit that lands after the snapshot can
+move a score slightly, never the set of matches or what the reader may see.
+Snapshot-consistent statistics would need versioned counters and are not worth
+it for a ranking input.
 
 ## Analyzers
 

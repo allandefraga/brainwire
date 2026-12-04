@@ -1984,9 +1984,11 @@ pub fn detach_delete_with_control<E: From<GraphError> + From<StoreError>>(
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), E> {
     control(0)?;
+    let mut row_bytes = 0;
     let record = get_node_with_control(txn, id, |bytes| {
         // Keep allowance for constructing the old scalar index keys as well
         // as the decoded row. The temporary row lives until removal completes.
+        row_bytes = bytes;
         control(bytes.saturating_mul(2))
     })?
     .ok_or_else(|| E::from(GraphError::NodeNotFound(id)))?;
@@ -2035,6 +2037,8 @@ pub fn detach_delete_with_control<E: From<GraphError> + From<StoreError>>(
         txn.delete(Cf::RelationshipIdx, key);
     }
     if let Some(ty) = ty {
+        // Each full-text index re-analyzes the old row into its posting keys.
+        control(row_bytes.saturating_mul(ty.fulltext.len()))?;
         update_node_indexes(txn, ty, id, &record.row, &Row::default())?;
     }
     for edge in outgoing {

@@ -596,3 +596,30 @@ fn a_build_batch_and_a_writer_of_the_same_node_conflict() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn detach_delete_reserves_the_row_for_its_full_text_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = Resources::new(StoreConfig::for_tests());
+    let db = Database::open(dir.path(), &resources).unwrap();
+    let mapping: GraphMapping = serde_json::from_str(
+        r#"{"version":"1","nodes":[
+        {"label":"Ticket","properties":["title"],"fulltext_fields":["title"]},
+        {"label":"Plain","properties":["title"]}]}"#,
+    )
+    .unwrap();
+    let catalog = db.apply_ontology(&mapping).unwrap();
+    let title = props(&[("title", text(&"word ".repeat(10_000)))]);
+    let reserved = |label: &str| {
+        let mut txn = db.begin();
+        let node = graph::merge_node(&mut txn, &catalog, label, "n", &title).unwrap();
+        let mut total = 0usize;
+        graph::detach_delete_with_control::<graph::GraphError>(&mut txn, &catalog, node, |n| {
+            total += n;
+            Ok(())
+        })
+        .unwrap();
+        total
+    };
+    assert!(reserved("Ticket") >= reserved("Plain") + 50_000);
+}
