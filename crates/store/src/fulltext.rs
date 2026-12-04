@@ -282,12 +282,6 @@ pub(crate) fn is_posting_key(cf: Cf, key: &[u8]) -> bool {
     is_fulltext_key(cf, key) && key.get(NAMESPACE.len() + 4) == Some(&b'p')
 }
 
-/// The index id of a document key, `None` for any other key.
-fn doc_key_index(cf: Cf, key: &[u8]) -> Option<u32> {
-    let rest = key.strip_prefix(&NAMESPACE[..]).filter(|_| cf == Cf::Idx)?;
-    (rest.len() == 13 && rest[4] == b'd').then(|| u32::from_be_bytes(rest[..4].try_into().unwrap()))
-}
-
 pub fn index_prefix(index: u32) -> Vec<u8> {
     [&NAMESPACE[..], &index.to_be_bytes()].concat()
 }
