@@ -919,8 +919,14 @@ impl<'db> QueryTransaction<'db> {
             );
         }
         let run = self.attachments.take().map(hybrid::Run::new);
+        // Refusals first, then the attached graph's grant and availability: a reader without
+        // the grant learns nothing about it, and a query naming it never matches nothing.
         let checked = run.as_ref().map_or(Ok(()), |r| {
-            hybrid::check_predicates(r, &self.catalog, query)
+            hybrid::check_predicates(r, &self.catalog, query)?;
+            if hybrid::touches(r, &self.catalog, query) {
+                r.check()?;
+            }
+            Ok(())
         });
         let result = match &run {
             _ if checked.is_err() => Err(checked.expect_err("checked above")),

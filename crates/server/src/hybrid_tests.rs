@@ -57,6 +57,24 @@ const ITEMS: &[(&str, &str, &str, Option<&[&str]>)] = &[
     ("i5", "o2", "A", Some(&["alice"])),
 ];
 
+// Stored accounts keyed by integer text: (account, acl).
+const ACCOUNTS: &[(&str, Acl)] = &[
+    ("1", Some(&["alice"])),
+    ("2", Some(&["bob"])),
+    ("007", Some(&["alice"])),
+    ("40", None),
+];
+// Lake payments with an integer account column: (payment, account, amount, acl). Account 7
+// is not "007": an integer key matches only the stored id that is its canonical text.
+const PAYMENTS: &[(&str, Option<i64>, i64, Acl)] = &[
+    ("p1", Some(1), 5, Some(&["alice"])),
+    ("p2", Some(1), 6, Some(&["bob"])),
+    ("p3", Some(2), 7, Some(&["alice"])),
+    ("p4", Some(7), 8, Some(&["alice"])),
+    ("p5", Some(40), 9, Some(&["alice"])),
+    ("p6", None, 1, Some(&["alice"])),
+];
+
 fn sql_list(acl: Option<&[&str]>) -> String {
     match acl {
         None => "NULL".into(),
@@ -82,8 +100,16 @@ fn sql_opt<T: std::fmt::Display>(v: Option<T>, quote: bool) -> String {
 fn lake_sql(prefix: &str) -> String {
     let mut sql = format!(
         "CREATE TABLE {prefix}orders(order_id VARCHAR, customer_id VARCHAR, status VARCHAR, amount BIGINT, acl_allow VARCHAR[]);
-         CREATE TABLE {prefix}items(item_id VARCHAR, order_id VARCHAR, sku VARCHAR, acl_allow VARCHAR[]);"
+         CREATE TABLE {prefix}items(item_id VARCHAR, order_id VARCHAR, sku VARCHAR, acl_allow VARCHAR[]);
+         CREATE TABLE {prefix}payments(payment_id VARCHAR, account_id BIGINT, amount BIGINT, acl_allow VARCHAR[]);"
     );
+    for (p, a, m, acl) in PAYMENTS {
+        sql += &format!(
+            "INSERT INTO {prefix}payments VALUES ('{p}', {}, {m}, {});",
+            sql_opt(*a, false),
+            sql_list(*acl)
+        );
+    }
     for (o, c, s, a, acl) in ORDERS {
         sql += &format!(
             "INSERT INTO {prefix}orders VALUES ('{o}', {}, '{s}', {}, {});",
@@ -207,11 +233,13 @@ fn fixture(kind: Kind) -> Option<Fx> {
     let mapping = format!(
         r#"{{"version":"1","source":{source},"governed":true,
  "nodes":[{{"label":"Order","table":"{o}","key":["order_id"],"properties":{{"status":"status","amount":"amount"}},{acl}}},
-          {{"label":"Item","table":"{i}","key":["item_id"],"properties":{{"sku":"sku"}},{acl}}}],
+          {{"label":"Item","table":"{i}","key":["item_id"],"properties":{{"sku":"sku"}},{acl}}},
+          {{"label":"Payment","table":"{pay}","key":["payment_id"],"properties":{{"amount":"amount"}},{acl}}}],
  "edges":[{{"type":"CONTAINS","table":"{i}","key":["item_id"],
    "source":{{"label":"Order","columns":["order_id"]}},"target":{{"label":"Item","columns":["item_id"]}}}}]}}"#,
         o = table("orders"),
         i = table("items"),
+        pay = table("payments"),
     );
     brainwire_virtual::catalog::save(
         &config.server.data_dir,
@@ -228,16 +256,20 @@ fn fixture(kind: Kind) -> Option<Fx> {
         };
         let customer = r#"{"label":"Customer","properties":["name","segment","flag"]}"#;
         let knows = r#"{"type":"KNOWS","from":{"label":"Customer"},"to":{"label":"Customer"}}"#;
+        let account = r#"{"label":"Account","properties":[]}"#;
         crm.apply_ontology(&ontology(&format!(
-            r#"{{"version":"1","nodes":[{customer}],"edges":[{knows}]}}"#
+            r#"{{"version":"1","nodes":[{customer},{account}],"edges":[{knows}]}}"#
         )))
         .unwrap();
         oracle
             .apply_ontology(&ontology(&format!(
-                r#"{{"version":"1","nodes":[{customer},
+                r#"{{"version":"1","nodes":[{customer},{account},
+                {{"label":"Payment","properties":["payment_id","amount"]}},
                 {{"label":"Order","properties":["order_id","status","amount"]}},
                 {{"label":"Item","properties":["item_id","sku"]}}],
-              "edges":[{knows},{{"type":"PLACED_BY","from":{{"label":"Order"}},"to":{{"label":"Customer"}},"properties":["order_id"]}},
+              "edges":[{knows},
+                       {{"type":"PAID_FROM","from":{{"label":"Payment"}},"to":{{"label":"Account"}},"properties":["payment_id"]}},
+                       {{"type":"PLACED_BY","from":{{"label":"Order"}},"to":{{"label":"Customer"}},"properties":["order_id"]}},
                        {{"type":"CONTAINS","from":{{"label":"Order"}},"to":{{"label":"Item"}},"properties":["item_id"]}}]}}"#
             )))
             .unwrap();
@@ -248,6 +280,31 @@ fn fixture(kind: Kind) -> Option<Fx> {
             run_stored(&oracle, &create);
             if let Some(call) = acl_call("Customer", c, *acl) {
                 run_stored(&crm, &call);
+                run_stored(&oracle, &call);
+            }
+        }
+        for (a, acl) in ACCOUNTS {
+            for g in [&crm, &oracle] {
+                run_stored(g, &format!("CREATE (:Account {{entity_id:'{a}'}})"));
+                if let Some(call) = acl_call("Account", a, *acl) {
+                    run_stored(g, &call);
+                }
+            }
+        }
+        for (p, a, m, acl) in PAYMENTS {
+            run_stored(
+                &oracle,
+                &format!("CREATE (:Payment {{entity_id:'{p}', payment_id:'{p}', amount:{m}}})"),
+            );
+            if let Some(a) = a {
+                run_stored(
+                    &oracle,
+                    &format!(
+                        "MATCH (p:Payment {{entity_id:'{p}'}}) MATCH (a:Account {{entity_id:'{a}'}}) CREATE (p)-[:PAID_FROM {{payment_id:'{p}'}}]->(a)"
+                    ),
+                );
+            }
+            if let Some(call) = acl_call("Payment", p, *acl) {
                 run_stored(&oracle, &call);
             }
         }
@@ -294,8 +351,12 @@ fn fixture(kind: Kind) -> Option<Fx> {
         r#"{{"version":"1","attach":["lake"],"links":[
             {{"type":"PLACED_BY","virtual":"lake","table":"{o}","key":["order_id"],
               "source":{{"label":"Order","columns":["order_id"]}},
-              "target":{{"label":"Customer","columns":["customer_id"]}}}}]}}"#,
-        o = table("orders")
+              "target":{{"label":"Customer","columns":["customer_id"]}}}},
+            {{"type":"PAID_FROM","virtual":"lake","table":"{pay}","key":["payment_id"],
+              "source":{{"label":"Payment","columns":["payment_id"]}},
+              "target":{{"label":"Account","columns":["account_id"]}}}}]}}"#,
+        o = table("orders"),
+        pay = table("payments")
     ))
     .unwrap();
     brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
@@ -438,6 +499,11 @@ const CORPUS: &[&str] = &[
     "MATCH (c:Customer) WHERE c.entity_id IN ['c2','c4'] MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o.amount AS a ORDER BY c, a",
     // no match on the stored side
     "MATCH (c:Customer {entity_id:'missing'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+    // an integer link column: keys converted from canonical text only ('007' is not 7)
+    "MATCH (a:Account)<-[:PAID_FROM]-(p:Payment) RETURN a.entity_id AS a, p.entity_id AS p ORDER BY a, p",
+    "MATCH (a:Account {entity_id:'1'})<-[r:PAID_FROM]-(p:Payment) RETURN p.amount AS x, r.payment_id AS r ORDER BY x",
+    "MATCH (p:Payment)-[:PAID_FROM]->(a:Account) WHERE p.amount > 5 RETURN a.entity_id AS a, p.amount AS x ORDER BY a, x",
+    "MATCH (a:Account) WHERE a.entity_id IN ['007','2','40'] OPTIONAL MATCH (a)<-[:PAID_FROM]-(p:Payment) RETURN a.entity_id AS a, p.entity_id AS p ORDER BY a, p",
 ];
 
 fn oracle(kind: Kind) {
@@ -819,5 +885,223 @@ fn a_cancellation_interrupts_a_running_fragment_and_a_whole_query() {
         setter.join().unwrap();
         assert!(matches!(result, Err(ExecError::TimedOut)), "{q}: {result:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "{q}: {:?}", started.elapsed());
+    }
+}
+
+/// The review's probes: every query either returns the oracle's rows (as a multiset) for all
+/// three readers, or is refused with NotSupported. Never different rows.
+const PROBES: &[&str] = &[
+    "MATCH (o:Order {status:'late'}) WITH o AS x MATCH (x:Order) RETURN count(x) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(:Order) RETURN c.entity_id AS c, count(*) AS n ORDER BY c",
+    "MATCH (:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order)-[:CONTAINS]->(:Item) RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer {entity_id:'c1'}) OPTIONAL MATCH (o:Order {status:'nope'}) RETURN c.entity_id AS c, o AS o",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS x UNION MATCH (c:Customer {entity_id:'c2'})<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS x",
+    "MATCH (o:Order {status:'late'})-[:PLACED_BY]->(c:Customer) MATCH (c)<-[:PLACED_BY]-(o2:Order) RETURN o.entity_id AS a, o2.entity_id AS b ORDER BY a, b",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WITH o LIMIT 3 RETURN count(*) AS n",
+    "MATCH (o:Order) WHERE o.status <> 'Exists(' RETURN count(o) AS n",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order) WHERE o.amount > 25 RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+    "MATCH (x:Order:Customer) RETURN count(x) AS n",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status='late' WITH c LIMIT 2 RETURN count(*) AS n",
+    "MATCH (o:Order)-[r:PLACED_BY]->(c:Customer) RETURN o.entity_id AS o, startNode(r) = o AS s, endNode(r) = c AS e ORDER BY o",
+    "MATCH (o:Order) OPTIONAL MATCH (o)-[:CONTAINS]->(i:Item) RETURN o.entity_id AS o, i.sku AS s ORDER BY o, s",
+    "MATCH (o:Order) OPTIONAL MATCH (o)-[:PLACED_BY]->(c:Customer) RETURN o.entity_id AS o, c.entity_id AS c ORDER BY o",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) WITH collect(o) AS os UNWIND os AS x RETURN x.status AS s ORDER BY s",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.status = 'late' OR c.segment = 'smb' RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status = 'late' AND c.segment = 'retail' RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer) WITH c MATCH (o:Order {status:'late'})-[:PLACED_BY]->(c) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+    "MATCH (c:Customer) MATCH (o:Order {status:'late'}) RETURN count(*) AS n",
+    "UNWIND [1,2,3] AS k MATCH (o:Order {status:'late'})-[:PLACED_BY]->(c:Customer) RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount = '10' RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.status IN [] RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount IS NULL RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE NOT o.amount > 15 RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.status STARTS WITH 'la' RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(DISTINCT o) AS n, collect(DISTINCT o.status) AS st ORDER BY c",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.entity_id = 'o1' RETURN o.entity_id AS o",
+    "MATCH (c:Customer)<-[r:PLACED_BY]-(o:Order) WHERE r.order_id = 'o1' RETURN o.entity_id AS o",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.order_id AS a, id(o) = id(o) AS same ORDER BY a",
+    "MATCH (o:Order) WITH o MATCH (c:Customer {entity_id:'c1'}) RETURN count(*) AS n",
+    "MATCH (c:Customer) WHERE c.entity_id IN ['c1','c2'] MATCH (o:Order {status:'late'}) WHERE o.amount < 40 RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE c.entity_id = 'c1' AND o.status = 'late' RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order) WITH c, o LIMIT 100 RETURN count(*) AS n",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o) RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount STARTS WITH '1' RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.status > 5 RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.status IN [1, 'late'] RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount IN ['10', 20] RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount = 10.0 RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.status = null RETURN count(*) AS n",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o:Customer RETURN count(*) AS n",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.amount > 0 RETURN c.entity_id AS c, count(*) AS n ORDER BY c",
+    "MATCH (c:Customer)-[:KNOWS]->(d:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, d.entity_id AS d, o.entity_id AS o ORDER BY c, d, o",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:KNOWS]-(k:Customer) WHERE o.status = 'late' RETURN o.entity_id AS o, k.entity_id AS k ORDER BY o, k",
+];
+
+fn sorted(r: Result<Vec<String>, ExecError>) -> Result<Vec<String>, ExecError> {
+    r.map(|mut v| {
+        v.sort();
+        v
+    })
+}
+
+#[test]
+fn review_probes_match_the_oracle_or_are_refused() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::new();
+    let mut refused = vec![];
+    for q in PROBES {
+        for (reader, v) in readers() {
+            let want = sorted(run(&fx, "oracle", q, &p, v.clone()))
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            match sorted(run(&fx, "crm", q, &p, v)) {
+                Ok(got) => assert_eq!(got, want, "{reader}: {q}"),
+                Err(ExecError::External {
+                    code: "Neo.ClientError.Statement.NotSupported",
+                    message,
+                }) => refused.push(format!("{q}: {message}")),
+                Err(e) => panic!("{reader}: {q}: {e}"),
+            }
+        }
+    }
+    eprintln!("refused:\n{}", refused.join("\n"));
+    // Refusals are the documented M1 limits, not most of the probes.
+    assert!(refused.len() <= 3 * 3, "{refused:#?}");
+}
+
+#[test]
+fn more_than_64_keys_for_a_restricted_reader_match_the_oracle() {
+    let fx = fixture(Kind::File).unwrap();
+    let acls: Vec<String> = (1..=200)
+        .filter(|i| i % 2 == 0)
+        .map(|i| format!("{{label:'Customer', entityId:'x{i}', allow:['alice']}}"))
+        .collect();
+    for g in ["crm", "oracle"] {
+        let db = fx.dbs().get(g).unwrap();
+        run_stored(
+            &db,
+            "UNWIND range(1, 200) AS i CREATE (:Customer {entity_id: 'x' + toString(i)})",
+        );
+        run_stored(&db, &format!("CALL db.setNodeAcls([{}])", acls.join(",")));
+    }
+    let p = BTreeMap::new();
+    for q in [
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(o) AS n ORDER BY c",
+        "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN count(c) AS n, count(o) AS m",
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WITH o LIMIT 3 RETURN count(*) AS n",
+    ] {
+        for (reader, v) in readers() {
+            let want = run(&fx, "oracle", q, &p, v.clone()).unwrap();
+            assert_eq!(run(&fx, "crm", q, &p, v).unwrap(), want, "{reader}: {q}");
+        }
+    }
+}
+
+/// The design pins the source the first time a query of the transaction reads it: a lake
+/// commit before that is visible, one after it is not (until the next transaction).
+#[test]
+fn the_source_is_pinned_at_the_first_virtual_read() {
+    let Some(fx) = fixture(Kind::Lake) else {
+        eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+        return;
+    };
+    let db = fx.dbs().get("crm").unwrap();
+    let p = BTreeMap::new();
+    let writer = fx.lake_writer.as_ref().unwrap();
+    let q = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    let mut t = hybrid_txn(&fx, &db, None, ExecutionLimits::default());
+    // A stored-only RUN pins nothing.
+    t.run("MATCH (c:Customer) RETURN count(c)", &p).unwrap();
+    writer
+        .execute_batch("INSERT INTO lk.orders VALUES ('o20', 'c1', 'ok', 1, ['alice']);")
+        .unwrap();
+    assert_eq!(t.run(q, &p).map(rows).unwrap(), ["Int(3)"]);
+    writer
+        .execute_batch("INSERT INTO lk.orders VALUES ('o21', 'c1', 'ok', 1, ['alice']);")
+        .unwrap();
+    assert_eq!(t.run(q, &p).map(rows).unwrap(), ["Int(3)"]);
+    drop(t);
+    let mut fresh = hybrid_txn(&fx, &db, None, ExecutionLimits::default());
+    assert_eq!(fresh.run(q, &p).map(rows).unwrap(), ["Int(4)"]);
+}
+
+/// Through the server's BEGIN wiring (`engine.rs`): the attached graph needs its own grant.
+mod bolt {
+    use super::super::DbEngine;
+    use super::*;
+    use brainwire_bolt::auth::{AccessContext, GraphAccess, Principal};
+    use brainwire_bolt::packstream::PackValue;
+    use brainwire_bolt::session::QueryEngine;
+
+    fn reader(
+        graphs: &[(&str, GraphAccess)],
+        node_visibility: Option<ReadVisibility>,
+    ) -> AccessContext {
+        AccessContext::Authenticated(Principal {
+            id: "synthetic-reader".into(),
+            graphs: graphs.iter().map(|(g, a)| (g.to_string(), *a)).collect(),
+            instance_admin: false,
+            node_visibility,
+            visibility_delegate: false,
+        })
+    }
+
+    #[test]
+    fn a_reader_without_the_attached_grant_is_refused() {
+        let fx = fixture(Kind::File).unwrap();
+        let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let empty = PackValue::Map(vec![]);
+        engine
+            .set_access(reader(&[("crm", GraphAccess::Write)], None))
+            .unwrap();
+        for q in [
+            "MATCH (c:Customer) RETURN count(c) AS n",
+            "MATCH (c:Customer)-[:KNOWS]->(d:Customer) RETURN count(d) AS n",
+        ] {
+            engine.begin(None).unwrap();
+            engine.run(None, q, &empty).unwrap();
+            engine.abort().unwrap();
+        }
+        for q in [
+            "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+            "MATCH (c:Customer {entity_id:'missing'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+            "MATCH (o:Order) RETURN count(o) AS n",
+            "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status = 'late' RETURN c",
+            "EXPLAIN MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o)",
+            "CREATE (:Order {entity_id:'zz'})",
+        ] {
+            engine.begin(None).unwrap();
+            let error = engine
+                .run(None, q, &empty)
+                .err()
+                .unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(
+                error.code, "Neo.ClientError.Security.Forbidden",
+                "{q}: {}",
+                error.message
+            );
+            assert!(!error.message.contains("lake"), "{q}: {}", error.message);
+            engine.abort().unwrap();
+        }
+        // With the grant, the same reader reads both sides; a static node policy applies to both.
+        let alice = readers()[1].1.clone();
+        for (visibility, want) in [(None, "7"), (alice, "4")] {
+            engine
+                .set_access(reader(
+                    &[("crm", GraphAccess::Read), ("lake", GraphAccess::Read)],
+                    visibility,
+                ))
+                .unwrap();
+            engine.begin(None).unwrap();
+            let result = engine
+                .run(
+                    None,
+                    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+                    &empty,
+                )
+                .unwrap();
+            assert_eq!(format!("{:?}", result.rows), format!("[[Int({want})]]"));
+            engine.abort().unwrap();
+        }
     }
 }
