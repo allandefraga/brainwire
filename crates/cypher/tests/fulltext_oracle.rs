@@ -6,7 +6,7 @@
 //! `ReadVisibility::is_visible` on each node's ACL, sorts by (score desc, node
 //! id asc) and pages. Only tokenization is shared (the public analyzer).
 //!
-//! `PROPTEST_CASES=n` overrides the default case count (CI: 48).
+//! `PROPTEST_CASES=n` overrides the default case count (CI: 64).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -64,7 +64,9 @@ const VOCAB: [&str; 30] = [
     "pedido",
 ];
 /// Document-only extras: punctuation-only, a hyphenated and a numeric token.
-const EXTRA: [&str; 3] = ["!!!", "e-mail", "3.14"];
+/// Queries draw the first `QUERY_EXTRA` of them (`!!!` is query syntax).
+const EXTRA: [&str; 3] = ["e-mail", "3.14", "!!!"];
+const QUERY_EXTRA: usize = 2;
 const ABSENT: [&str; 3] = ["zzzz", "qqqq", "xxxx"];
 const D1: &str = "knowledge-doc:1111111111111111111111111111111111111111111111111111111111111111";
 const D2: &str = "knowledge-doc:2222222222222222222222222222222222222222222222222222222222222222";
@@ -78,9 +80,20 @@ fn cases(default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+/// Fixed by default so a CI failure replays; `BW_ORACLE_SEED=<u64>` explores.
+fn seed() -> u64 {
+    std::env::var("BW_ORACLE_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0x0005_eedf_7b25)
+}
+
 fn config() -> ProptestConfig {
+    let seed = seed();
+    eprintln!("fulltext oracle: seed {seed} (BW_ORACLE_SEED to change)");
     ProptestConfig {
-        cases: cases(48),
+        cases: cases(64),
+        rng_seed: proptest::test_runner::RngSeed::Fixed(seed),
         failure_persistence: None,
         ..ProptestConfig::default()
     }
@@ -202,7 +215,7 @@ fn query() -> impl Strategy<Value = QuerySpec> {
     (
         prop::collection::vec(
             (
-                0..VOCAB.len() + ABSENT.len(),
+                0..VOCAB.len() + QUERY_EXTRA + ABSENT.len(),
                 prop_oneof![6 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)],
             ),
             1..=4,
@@ -231,10 +244,13 @@ fn analyzer() -> impl Strategy<Value = Analyzer> {
 }
 
 fn query_word(i: usize) -> &'static str {
+    let all = VOCAB.len() + QUERY_EXTRA;
     if i < VOCAB.len() {
         VOCAB[i]
+    } else if i < all {
+        EXTRA[i - VOCAB.len()]
     } else {
-        ABSENT[i - VOCAB.len()]
+        ABSENT[i - all]
     }
 }
 
@@ -602,7 +618,7 @@ fn rank(
                 continue;
             }
             let dfv = df(t);
-            let big_n = (n as usize).max(dfv) as f64;
+            let big_n = n as f64;
             let idf = (1.0 + (big_n - dfv as f64 + 0.5) / (dfv as f64 + 0.5)).ln();
             let tf = postings[t.as_str()][&i];
             let mut sat = 0.0;
@@ -800,11 +816,16 @@ proptest! {
 
     #[test]
     fn the_oracle_holds_after_reopen_checkpoint_and_replicated_apply(
-        ops in ops(), qs in queries(),
+        ops in ops(), qs in queries(), analyzer in analyzer(),
     ) {
-        let analyzer = Analyzer::StandardFolding;
-        let (ldir, lres, leader) = fresh(Some(ONTOLOGY));
-        let (fdir, fres, follower) = fresh(Some(ONTOLOGY));
+        // Folding goes through the ontology declaration, no-stop-words
+        // through DDL applied to both stores before the replicated writes.
+        let (ldir, lres, leader) = fresh((analyzer == Analyzer::StandardFolding).then_some(ONTOLOGY));
+        let (fdir, fres, follower) = fresh((analyzer == Analyzer::StandardFolding).then_some(ONTOLOGY));
+        if analyzer != Analyzer::StandardFolding {
+            create_index(&leader, analyzer, true);
+            create_index(&follower, analyzer, true);
+        }
         play(&Env::Replicated(&leader, &follower), None, &ops);
         check("leader", &leader, analyzer, &qs);
         check("replicated follower", &follower, analyzer, &qs);
