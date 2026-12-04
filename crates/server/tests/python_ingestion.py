@@ -145,6 +145,19 @@ def verify_keyed_events(driver, cycle):
             raise AssertionError("catalog change must conflict with the keyed deletion transaction")
         finally:
             graph._write = original_write
+        # The index above is built in the background; its build commit can
+        # conflict with the next deletion. Wait for it, as a client would.
+        with driver.session(database="timeline") as admin:
+            for _ in range(400):
+                state = admin.run(
+                    "CALL db.indexes() YIELD label, property, state "
+                    "WHERE label='Customer' AND property='title' RETURN state"
+                ).single()["state"]
+                if state == "scalar_equality_ready":
+                    break
+                time.sleep(.025)
+            else:
+                raise AssertionError(f"index timeline_title not ready: {state}")
         assert len(graph.run_cypher(query)) == 3
         selected = [event("r-2"), event("r-2"), event("absent"), event("r-3")]
         assert graph.delete_keyed_edges("Customer", "EVENT", "Customer", selected) == 2
