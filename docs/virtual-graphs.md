@@ -647,7 +647,7 @@ graph TD
   P -->|yes| U["file_fingerprint: the state is kept, nothing is read"]
   P -->|no| H["hash: key and hash of every row"]
   K -->|Parquet, Delta| H
-  F -->|"catalog change, expired snapshot, mapping changed, repeated key"| H
+  F -->|"catalog change, snapshot or table not the same, mapping or version changed, repeated key"| H
 ```
 
 - `ducklake_feed`: the state records the DuckLake snapshot it was built from. The
@@ -655,12 +655,20 @@ graph TD
   table, and applies it to the state: a touched key's row now is the inserted or
   updated row of the last snapshot that touched it, or none (deleted, or its key
   changed). Only the touched rows are hashed and read in full. A table with no
-  change rows keeps its state (`"skipped": "no changes"`). The run hashes instead,
-  with the reason in each table's `reason`, when the state has no snapshot, the
-  snapshot is no longer in the catalog (expired), a snapshot in the range did more
-  than insert and delete rows (a table created, altered or dropped, a compaction),
-  the mapping changed, or a mapped column is named `snapshot_id`, `rowid` or
-  `change_type`. A table whose touched keys repeat in the source is hashed alone.
+  change rows keeps its state (`"skipped": "no changes"`). The state also records
+  that snapshot's time and schema version and each mapped table's `table_uuid`.
+  The run hashes instead, with the reason in each table's `reason`, when the state
+  has no snapshot; the snapshot is no longer in the catalog (expired) or has
+  another time or schema version (the catalog was rebuilt or restored, which
+  reuses ids); a snapshot of the range is missing (expired); a mapped table has
+  another `table_uuid` (dropped and created again, or renamed and replaced); a
+  snapshot in the range did more than insert and delete rows (a table created,
+  altered or dropped, a compaction, inlined data flushed to files); the mapping or
+  the Brainwire or DuckDB version changed; or a mapped column is named
+  `snapshot_id`, `rowid` or `change_type`. A table whose touched keys repeat in the
+  source is hashed alone. Files added with `ducklake_add_data_files` are fed like
+  inserts; DuckLake does not see a later change to such a file made outside it,
+  and neither does the feed.
 - `file_fingerprint`: the state records each DuckDB file's device, inode, size,
   modification and status-change times and a SHA-256 of its first 12 KiB (the
   main header and both database headers, whose checkpoint counter changes at
@@ -671,20 +679,26 @@ graph TD
   is hashed (its status-change time differs) and writes nothing; a file whose
   modification time was set back is hashed as well, since the status-change time
   cannot be set back. A file is always hashed when one of its views may read more
-  than the file: a table function (`read_parquet`, a table macro), a table of
-  another database, a `CURRENT_*` value, or a function DuckDB does not declare
-  `CONSISTENT` (`now`, `random`, a macro). A view over the file's own tables with
-  ordinary functions does not stop the skip. Not on Windows: there every run
-  hashes.
+  than the file: anything but a table or view of the same file or a CTE (a file
+  path such as `FROM 'orders.parquet'`, a table function, a table macro, the
+  catalog schemas, another database), a `CURRENT_*` value, or a function DuckDB
+  does not declare `CONSISTENT` (`now`, `random`, a macro). A view over the file's
+  own tables with ordinary functions does not stop the skip. Not on Windows: there
+  every run hashes.
 - `hash`: the key and hash of every source row, compared inside DuckDB (below).
-  `--no-feed` forces it for every table; the stored graph is the same either way
-  (tested after every kind of change). A Parquet or Delta source is always hashed.
+  `--no-feed` forces it for every table. The tests compare the stored graph of both
+  ways, every column family, after inserts, updates, deletes, key changes, moved
+  and dangling edges, repeated commits, schema changes, compactions, rebuilt and
+  expired catalogs, rewritten files and views; that is evidence for those cases,
+  not a proof for every change. A Parquet or Delta source is always hashed.
 
 An edge table whose own rows did not change is still recomputed when a node label
 at one of its ends gained or lost keys: rows that become dangling are deleted,
-and rows that stop dangling are read back from the source. Outside a first load,
-the rows that take a new id (new keys, moved relationships) reach the store first,
-in key order, so both ways allocate the same ids; updates follow in source order.
+and rows that stop dangling are read back from the source. In a run that does not
+reconcile, the rows that take a new id (new keys, moved relationships) reach the
+store first, in key order and then source order, so both ways allocate the same
+ids when keys are unique; updates follow in source order. A key that repeats in
+the source keeps its last row, as in a first load.
 
 Per label and relationship type: `upserted` rows written, `deleted` removed,
 `unchanged` skipped by hash, `dangling` edge rows whose source or target is not a
@@ -693,7 +707,8 @@ current row (not written, and removed if an earlier run wrote them).
 **State.** Hashes are kept in `data_dir/.vgraphs/materialized/<virtual>@<target>/`,
 one Parquet file per mapped table, named in hex (`key, hash, source, target`; directory 0700,
 files 0600), a second file per edge table with its dangling rows, and `source.json`
-(the mapping, the DuckLake snapshot and the DuckDB file fingerprints the state was
+(the mapping, the DuckLake snapshot with its time, schema version and table uuids,
+the DuckDB file fingerprints, and the Brainwire and DuckDB versions the state was
 built from). A state written by an older version has no `source.json`: its next run
 hashes every table once. The comparison runs inside the source's DuckDB, in the run's pinned
 transaction: the current keys and hashes of each table are written to a new
