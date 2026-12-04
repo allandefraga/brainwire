@@ -28,9 +28,12 @@ OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words'}}
 administrator access, on a standalone server, like `CREATE INDEX`
 ([online catalog changes](online-catalog.md)); the server answers `catalog
 changes require graph write and instance administrator access` otherwise. Drop it with
-`DROP INDEX ticket_text`. Index names share one namespace with scalar and
-relationship indexes. A new index covers existing nodes through an online build
-that resumes after a restart; writers keep it current from the moment it exists.
+`DROP INDEX ticket_text`. The drop commits at once; a background job then
+deletes the index's keys with one range tombstone, which on 1M documents
+(207M keys) took 0.04 s, so it does not hold up the build of another index.
+Index names share one namespace with scalar and relationship indexes. A new
+index covers existing nodes through an online build that resumes after a
+restart; writers keep it current from the moment it exists.
 The build analyzes documents on `server.fulltext_build_threads` threads
 (`BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS`). The default, `0`, uses half the
 cores and at most 4, so a build leaves most of the host to queries; raise it to

@@ -222,22 +222,35 @@ fn a_conflicting_batch_is_retried() {
 }
 
 #[test]
-fn drop_removes_every_key_in_batches_and_the_job_survives_restart() {
+fn drop_removes_every_key_in_one_step_and_survives_restart() {
     let (dir, resources, db) = setup();
     tickets(&db, 4_000);
     create(&db, "tickets", &["title"]);
     db.build_pending_indexes().unwrap();
     assert_eq!(audit(&db).unwrap().documents, 4_000);
     drop_named(&db, "tickets");
-    assert!(db.index_step(INDEX_BATCH).unwrap());
-    assert!(!keys(&db, 0).is_empty());
     let job = [&b"fulltext-drop/"[..], &0u32.to_be_bytes()].concat();
     assert!(db.begin().get(Cf::Meta, &job).unwrap().is_some());
-    drop(db);
-    let db = open_at(dir.path(), &resources);
-    db.build_pending_indexes().unwrap();
+    // One range tombstone, whatever the key count.
+    assert!(db.index_step(INDEX_BATCH).unwrap());
     assert!(keys(&db, 0).is_empty());
     assert!(db.begin().get(Cf::Meta, &job).unwrap().is_none());
+    assert!(!db.index_step(INDEX_BATCH).unwrap());
+    // A checkpoint carries the tombstone.
+    let checkpoint = dir.path().with_extension("checkpoint");
+    db.checkpoint(&checkpoint).unwrap();
+    let copy = Database::open(&checkpoint, &resources).unwrap();
+    assert!(keys(&copy, 0).is_empty());
+    drop(copy);
+    std::fs::remove_dir_all(&checkpoint).unwrap();
+    drop(db);
+    // The tombstone is durable, and the id is reused cleanly.
+    let db = open_at(dir.path(), &resources);
+    assert!(keys(&db, 0).is_empty());
+    create(&db, "again", &["title"]);
+    assert_eq!(declared(&db).id, 0);
+    db.build_pending_indexes().unwrap();
+    assert_eq!(audit(&db).unwrap().documents, 4_000);
 }
 
 #[test]
@@ -404,6 +417,10 @@ fn a_declaration_change_in_the_same_transaction_invalidates_the_checked_label() 
     assert!(matches!(error, GraphError::Catalog(_)), "{error}");
     // A failed write leaves the transaction to be dropped.
     drop(txn);
-    assert!(catalog(&db).node_type("Ticket").unwrap().fulltext.is_empty());
+    assert!(catalog(&db)
+        .node_type("Ticket")
+        .unwrap()
+        .fulltext
+        .is_empty());
     audit(&db).unwrap();
 }

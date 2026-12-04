@@ -315,6 +315,10 @@ pub struct Txn<'db> {
     /// at commit after `writes`, invisible to this transaction's reads, and
     /// never in the conflict history (like every posting key).
     postings: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `idx` key ranges `[from, to)` deleted at commit before `writes`, by a
+    /// full-text drop (`delete_fulltext_range`); invisible to this
+    /// transaction's reads and never in the conflict history.
+    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
     depends: BTreeSet<Key>,
     /// Range dependencies recorded by `scan_prefix_for_update`: (cf, prefix)
     /// pairs such that a write landing anywhere under that prefix, by a
@@ -362,6 +366,7 @@ impl Database {
             snapshot_commit_sequence,
             writes: BTreeMap::new(),
             postings: Vec::new(),
+            range_deletes: Vec::new(),
             depends: BTreeSet::new(),
             depends_prefix: BTreeSet::new(),
             done: false,
@@ -485,6 +490,14 @@ impl<'db> Txn<'db> {
             .estimated_bytes
             .saturating_add(48 + key.len() + value.len());
         self.postings.push((key, value));
+    }
+
+    /// Delete every `idx` key in `[from, to)` with one range tombstone. For
+    /// a dropped full-text id only, which nothing writes any more.
+    pub(crate) fn delete_fulltext_range(&mut self, from: Vec<u8>, to: Vec<u8>) {
+        debug_assert!(crate::fulltext::is_fulltext_key(Cf::Idx, &from));
+        self.touch();
+        self.range_deletes.push((from, to));
     }
 
     fn stage(&mut self, cf: Cf, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -697,6 +710,7 @@ impl<'db> Txn<'db> {
         let start = self.start_seq;
         let touched_anything = !self.writes.is_empty()
             || !self.postings.is_empty()
+            || !self.range_deletes.is_empty()
             || !self.depends.is_empty()
             || !self.depends_prefix.is_empty();
         // A transaction old enough to predate `pruned_through` can no longer
@@ -747,7 +761,7 @@ impl<'db> Txn<'db> {
                 "replicated IDs must be enabled before writes",
             ));
         }
-        if !self.postings.is_empty() {
+        if !self.postings.is_empty() || !self.range_deletes.is_empty() {
             return Err(ApplyError::Invalid(
                 "full-text builds require standalone storage",
             ));
@@ -835,7 +849,8 @@ impl<'db> Txn<'db> {
         mut self,
         request: Option<crate::db::request_ledger::PreparedRequest>,
     ) -> Result<u64, crate::db::request_ledger::LedgerError> {
-        if !self.postings.is_empty() && (self.replicated_ids || request.is_some()) {
+        let fulltext_job = !self.postings.is_empty() || !self.range_deletes.is_empty();
+        if fulltext_job && (self.replicated_ids || request.is_some()) {
             return Err(StoreError::Corrupt(
                 "full-text builds require standalone, unidentified commits".into(),
             )
@@ -847,13 +862,6 @@ impl<'db> Txn<'db> {
             );
         }
         let db = self.db;
-        let mut st = db.committer.lock();
-        if st.unknown_write {
-            return Err(
-                StoreError::Corrupt("uncertain storage write requires reopen".into()).into(),
-            );
-        }
-        let start = self.start_seq;
         if self
             .writes
             .contains_key(&(Cf::Meta, COMMIT_SEQUENCE_KEY.to_vec()))
@@ -868,8 +876,38 @@ impl<'db> Txn<'db> {
         {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
         }
+        // The staged mutations go into the batch before the committer lock:
+        // a full-text build batch sorts up to 262,144 postings, and writers
+        // would wait on it. Under the lock only the request ledger (its own
+        // family), the sequence marker and the statistics join the batch;
+        // their keys are disjoint from these, so the order does not matter.
         let mut batch = rocksdb::WriteBatch::default();
-        let writes = !self.writes.is_empty() || !self.postings.is_empty();
+        // Range deletions first, so a put of this batch inside a range survives.
+        let idx = db.cf(Cf::Idx.name())?;
+        for (from, to) in &self.range_deletes {
+            batch.delete_range_cf(idx, from, to);
+        }
+        for ((cf, key), value) in &self.writes {
+            let handle = db.cf(cf.name())?;
+            match value {
+                Some(v) => batch.put_cf(handle, key, v),
+                None => batch.delete_cf(handle, key),
+            }
+        }
+        // In key order: the memtable inserts a sorted run much faster.
+        // A stable sort merges the builder's presorted runs in O(n log runs).
+        self.postings.sort();
+        for (key, value) in &self.postings {
+            batch.put_cf(idx, key, value);
+        }
+        let mut st = db.committer.lock();
+        if st.unknown_write {
+            return Err(
+                StoreError::Corrupt("uncertain storage write requires reopen".into()).into(),
+            );
+        }
+        let start = self.start_seq;
+        let writes = !self.writes.is_empty() || fulltext_job;
         let next_sequence = if writes || request.is_some() {
             st.seq
                 .checked_add(1)
@@ -888,20 +926,6 @@ impl<'db> Txn<'db> {
         }
         if writes || request.is_some() {
             let seq = next_sequence;
-            for ((cf, key), value) in &self.writes {
-                let handle = db.cf(cf.name())?;
-                match value {
-                    Some(v) => batch.put_cf(handle, key, v),
-                    None => batch.delete_cf(handle, key),
-                }
-            }
-            // In key order: the memtable inserts a sorted run much faster.
-            // A stable sort merges the builder's presorted runs in O(n log runs).
-            self.postings.sort();
-            let idx = db.cf(Cf::Idx.name())?;
-            for (key, value) in &self.postings {
-                batch.put_cf(idx, key, value);
-            }
             // Keep this internal write outside self.writes: ordinary disjoint
             // writers must not implicitly depend on the shared marker.
             let mut marker = [0; 9];

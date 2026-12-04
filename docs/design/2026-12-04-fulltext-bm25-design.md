@@ -167,9 +167,9 @@ the total length (for avgdl), plus df per term.
   log on mismatch).
 - **On open** the stats are read from those keys, one per index. A key that is
   missing or unreadable (a store written before they were persisted) is
-  recounted from the document entries and persisted. A replicated batch that
-  changes the catalog recounts every index, since declarations and drops are
-  not staged by the batch. `db check` compares the in-memory and the persisted
+  recounted from the document entries and persisted. Replication refuses
+  full-text keys, declarations and a catalog declaring one, like typed
+  properties, since cluster graphs refuse full-text. `db check` compares the in-memory and the persisted
   stats with a recount, for populating indexes too. A store written by a
   binary from before the stats were persisted, after a newer one has
   persisted them, keeps stale values until `db check` reports them; this is
@@ -377,7 +377,13 @@ compares.
   resumes after a restart. Writers maintain populating indexes, so the index is
   complete at the moment it becomes ready.
 - Drop removes the declaration and the in-memory stats on commit. The job
-  `fulltext-drop/<id>` deletes the index id's key range in batches.
+  `fulltext-drop/<id>` deletes the index id's key range with one RocksDB range
+  tombstone in one commit, so it never delays a build. Nothing writes under a
+  dropped id: the id is not reused while the job exists, a writer holding the
+  old catalog conflicts on its declaration key, and a build batch of the id
+  conflicts on its deleted build job. A native checkpoint carries the
+  tombstone; replication never sees one, since cluster graphs refuse
+  full-text.
 - States in `SHOW INDEXES`: `populating`, `fulltext_ready`. The build cannot fail
   on values, because oversized text is truncated (below), so there is no
   `failed` state.

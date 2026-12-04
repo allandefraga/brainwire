@@ -16,6 +16,10 @@
   not once per write. A 500,000-node load without full-text indexes runs at
   main's speed (about 398,000 nodes/s against 395,000; without the memo it
   was 16% slower).
+- Dropping a full-text index deletes its keys with one RocksDB range
+  tombstone instead of 1,024 keys per commit, which rescanned its own
+  tombstones: 4.1M keys took 353 s, now 207M keys (1M documents) take 0.04 s,
+  and a pending drop no longer delays other index builds.
 - The total write-ahead log is capped at twice the memtable budget. Before, a
   store kept every log file until the rarely flushed `meta` family flushed.
   The cap costs no load speed: 15M nodes without full-text load at 337,000

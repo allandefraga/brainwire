@@ -267,6 +267,14 @@ pub fn is_fulltext_key(cf: Cf, key: &[u8]) -> bool {
     cf == Cf::Idx && key.starts_with(&NAMESPACE)
 }
 
+/// True for the full-text declaration and job keys in `meta`.
+pub(crate) fn is_fulltext_meta(cf: Cf, key: &[u8]) -> bool {
+    cf == Cf::Meta
+        && [DECL_KEY, BUILD_JOB, DROP_JOB]
+            .iter()
+            .any(|tag| key.starts_with(tag))
+}
+
 /// True for postings only. They are never recorded in or checked against
 /// the committer's conflict history: each one follows a document key the
 /// same transaction reads for update and writes, and that key conflicts.
@@ -820,20 +828,18 @@ fn sort_ranges(ranges: Vec<Vec<Postings>>, cut: Option<NodeId>) -> Vec<Postings>
     })
 }
 
-/// One batch of a `fulltext-drop/<id>` job: delete up to `batch` keys of the
-/// id; the job ends with the batch that finds fewer.
-pub(crate) fn drop_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError> {
+/// A `fulltext-drop/<id>` job, in one step: a range tombstone over the id's
+/// keys. Nothing writes under a dropped id: `allocate_id` skips it while this
+/// job exists, a writer holding the old catalog conflicts on its label's
+/// declaration key, and a build batch of the id conflicts on its deleted
+/// build job. Cluster graphs refuse full-text, so no replica applies it, and
+/// a native checkpoint carries the tombstone.
+pub(crate) fn drop_job(txn: &mut Txn, job: &[u8]) -> Result<(), GraphError> {
     txn.get_for_update(Cf::Meta, job)?;
     let prefix = index_prefix(job_id(job, DROP_JOB)?);
-    let keys = take_keys(batch, |visit| {
-        txn.visit_prefix(Cf::Idx, &prefix, |key, _| visit(key))
-    })?;
-    if keys.len() < batch {
-        txn.delete(Cf::Meta, job.to_vec());
-    }
-    for key in keys {
-        txn.delete(Cf::Idx, key);
-    }
+    let end = crate::txn::prefix_end(&prefix).expect("the prefix starts below 0xFF 0xFF");
+    txn.delete_fulltext_range(prefix, end);
+    txn.delete(Cf::Meta, job.to_vec());
     Ok(())
 }
 
@@ -1161,26 +1167,6 @@ pub(crate) fn stage_drop(txn: &mut Txn, index: u32) {
     txn.fulltext.dropped.insert(index);
 }
 
-/// Stage the change of every document key in a replicated batch, reading
-/// the old entry before the mutation is staged.
-pub(crate) fn stage_replicated(
-    txn: &mut Txn,
-    cf: Cf,
-    key: &[u8],
-    new: Option<&[u8]>,
-) -> Result<(), StoreError> {
-    let Some(index) = doc_key_index(cf, key) else {
-        return Ok(());
-    };
-    let old = txn
-        .get(cf, key)?
-        .map(|bytes| decode_doc(&bytes))
-        .transpose()?;
-    let new = new.map(decode_doc).transpose()?;
-    stage_doc_change(txn, index, old.as_ref(), new.as_ref());
-    Ok(())
-}
-
 fn count_entry(stats: &mut IndexStats, value: &[u8]) -> Result<(), StoreError> {
     let mut change = Change::default();
     change.entry(&decode_doc(value)?, 1);
@@ -1249,11 +1235,10 @@ fn decode_stats(bytes: &[u8]) -> Option<IndexStats> {
 
 /// Load the table from the persisted statistics, O(indexes). An index whose
 /// statistics are missing or unreadable (a store written before they were
-/// persisted) is recounted from its document entries, and so is every index
-/// when `recount_all` (a replicated batch changed the catalog, whose
-/// declarations and drops it does not stage). Recounted values are persisted.
-/// Runs under the committer lock throughout, so no commit lands in between.
-pub(crate) fn rebuild(db: &Database, recount_all: bool) -> Result<(), StoreError> {
+/// persisted) is recounted from its document entries. Recounted values are
+/// persisted. Runs under the committer lock throughout, so no commit lands in
+/// between.
+pub(crate) fn rebuild(db: &Database) -> Result<(), StoreError> {
     db.committer.exclusive(|| {
         let snapshot = db.db.snapshot();
         let meta = db.cf(Cf::Meta.name())?;
@@ -1269,13 +1254,10 @@ pub(crate) fn rebuild(db: &Database, recount_all: bool) -> Result<(), StoreError
             .flat_map(|c| &c.node_types)
             .flat_map(|ty| &ty.fulltext)
         {
-            let persisted = match recount_all {
-                true => None,
-                false => snapshot
-                    .get_cf(meta, stats_key(index.id))?
-                    .and_then(|bytes| decode_stats(&bytes))
-                    .filter(|stats| stats.fields.len() == index.fields.len()),
-            };
+            let persisted = snapshot
+                .get_cf(meta, stats_key(index.id))?
+                .and_then(|bytes| decode_stats(&bytes))
+                .filter(|stats| stats.fields.len() == index.fields.len());
             let stats = match persisted {
                 Some(stats) => stats,
                 None => {
@@ -1286,7 +1268,7 @@ pub(crate) fn rebuild(db: &Database, recount_all: bool) -> Result<(), StoreError
             };
             table.insert(index.id, stats);
         }
-        // Statistics of ids no longer declared (left by a replicated drop).
+        // Statistics of ids no longer declared.
         let mut iter = snapshot.raw_iterator_cf(meta);
         iter.seek(STATS_KEY);
         while let Some(key) = iter.key().filter(|key| key.starts_with(STATS_KEY)) {

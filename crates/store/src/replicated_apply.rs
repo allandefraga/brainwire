@@ -163,6 +163,15 @@ impl Batch {
             {
                 return Err(ApplyError::ReservedMetadata);
             }
+            // Cluster graphs refuse full-text (`cluster/application.rs`); a
+            // batch carrying its keys did not come from a cluster writer.
+            if crate::fulltext::is_fulltext_key(cf, &mutation.key)
+                || crate::fulltext::is_fulltext_meta(cf, &mutation.key)
+            {
+                return Err(ApplyError::Invalid(
+                    "full-text indexes require standalone storage",
+                ));
+            }
             let overhead =
                 1 + mutation.cf.len() + 4 + 1 + mutation.value.as_ref().map_or(0, |v| 4 + v.len());
             size = size
@@ -196,6 +205,11 @@ impl Batch {
             if catalog.has_property_types() {
                 return Err(ApplyError::Invalid(
                     "typed properties require standalone storage",
+                ));
+            }
+            if catalog.node_types.iter().any(|ty| !ty.fulltext.is_empty()) {
+                return Err(ApplyError::Invalid(
+                    "full-text indexes require standalone storage",
                 ));
             }
         }
@@ -419,15 +433,7 @@ pub fn apply(
             received: batch.index,
         });
     }
-    let mut catalog_changed = false;
     for (mutation, cf) in entries {
-        catalog_changed |= cf == Cf::Meta && mutation.key == CATALOG_KEY;
-        crate::fulltext::stage_replicated(
-            &mut transaction,
-            cf,
-            &mutation.key,
-            mutation.value.as_deref(),
-        )?;
         match &mutation.value {
             Some(value) => transaction.put(cf, mutation.key.clone(), value.clone()),
             None => transaction.delete(cf, mutation.key.clone()),
@@ -441,10 +447,6 @@ pub fn apply(
     transaction.put(Cf::Meta, LEDGER_KEY.to_vec(), marker);
     let sequence = transaction.commit()?;
     database.clear_id_cache_after_apply();
-    if catalog_changed {
-        // Declarations and drops are not staged by the batch; recount.
-        crate::fulltext::rebuild(database, true)?;
-    }
     Ok(ApplyReceipt {
         state,
         already_applied: false,

@@ -4,14 +4,17 @@ use std::collections::BTreeMap;
 use std::sync::Barrier;
 
 use brainwire_core::fulltext::MAX_FIELD_TOKENS;
+use brainwire_core::ids::NodeId;
 use brainwire_core::schema::{Catalog, FulltextIndex, GraphMapping};
 use brainwire_core::value::Value;
 use brainwire_store::catalog::{drop_index, IndexTarget};
 use brainwire_store::db::{Database, Resources, StoreConfig};
-use brainwire_store::fulltext::{recount, FieldStats, IndexStats};
+use brainwire_store::fulltext::{index_prefix, posting_key, recount, FieldStats, IndexStats};
 use brainwire_store::graph;
-use brainwire_store::replicated_apply::{apply, ApplyLimits};
-use brainwire_store::txn::TxnError;
+use brainwire_store::replicated_apply::{
+    applied_state, apply, ApplyError, ApplyLimits, Batch, Mutation,
+};
+use brainwire_store::txn::{Cf, TxnError};
 
 const MAPPING: &str = r#"{"version":"1","nodes":[{"label":"Ticket",
     "properties":["title","body","priority"],
@@ -27,6 +30,13 @@ fn open() -> (tempfile::TempDir, Resources, Database, Catalog) {
     let db = Database::open(dir.path(), &resources).unwrap();
     let catalog = db.apply_ontology(&mapping()).unwrap();
     (dir, resources, db, catalog)
+}
+
+fn open_plain() -> (tempfile::TempDir, Resources, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = Resources::new(StoreConfig::for_tests());
+    let db = Database::open(dir.path(), &resources).unwrap();
+    (dir, resources, db)
 }
 
 fn index(catalog: &Catalog) -> FulltextIndex {
@@ -220,51 +230,11 @@ fn stats_are_rebuilt_on_open_and_from_a_checkpoint() {
 }
 
 #[test]
-fn replicated_apply_updates_follower_stats() {
+fn replication_refuses_full_text_like_typed_properties() {
     let (_ldir, _lres, leader, catalog) = open();
-    let (_fdir, _fres, follower, _) = open();
-    let index = index(&catalog);
+    let (_fdir, _fres, follower) = open_plain();
     let limits = ApplyLimits::default();
-    let replicate = |write: &dyn Fn(&mut brainwire_store::txn::Txn)| {
-        let mut txn = leader.begin().with_replicated_ids();
-        write(&mut txn);
-        let batch = txn.prepare_replication(limits).unwrap().unwrap();
-        // Preparation stages nothing locally.
-        apply(&follower, &batch, limits).unwrap();
-        apply(&leader, &batch, limits).unwrap();
-        assert_eq!(
-            follower.fulltext_stats(index.id),
-            leader.fulltext_stats(index.id)
-        );
-        assert_matches_recount(&follower, &index);
-        assert_matches_recount(&leader, &index);
-    };
-    replicate(&|txn| {
-        for (id, title) in [("a", "one two"), ("b", "three"), ("c", "four five six")] {
-            graph::merge_node(txn, &catalog, "Ticket", id, &props(&[("title", title)])).unwrap();
-        }
-    });
-    assert_eq!(
-        follower.fulltext_stats(index.id),
-        stats(3, 0, [(3, 6), (0, 0)])
-    );
-    replicate(&|txn| {
-        graph::merge_node(txn, &catalog, "Ticket", "a", &props(&[("body", "x y")])).unwrap();
-        let c = graph::find_by_entity_id(txn, "c", None).unwrap()[0];
-        graph::detach_delete(txn, c).unwrap();
-    });
-    assert_eq!(
-        follower.fulltext_stats(index.id),
-        stats(2, 0, [(2, 3), (1, 2)])
-    );
-}
-
-#[test]
-fn a_replicated_catalog_change_rebuilds_follower_stats() {
-    let (_ldir, _lres, leader, catalog) = open();
-    let (_fdir, _fres, follower, _) = open();
-    let index = index(&catalog);
-    let limits = ApplyLimits::default();
+    // A leader write maintaining an index cannot be prepared.
     let mut txn = leader.begin().with_replicated_ids();
     graph::merge_node(
         &mut txn,
@@ -274,15 +244,42 @@ fn a_replicated_catalog_change_rebuilds_follower_stats() {
         &props(&[("title", "one")]),
     )
     .unwrap();
-    let batch = txn.prepare_replication(limits).unwrap().unwrap();
-    apply(&follower, &batch, limits).unwrap();
-    apply(&leader, &batch, limits).unwrap();
-    assert_eq!(follower.fulltext_stats(index.id).documents, 1);
-    let mut txn = leader.begin().with_replicated_ids();
-    drop_index(&mut txn, IndexTarget::Name(&index.name), false).unwrap();
-    let batch = txn.prepare_replication(limits).unwrap().unwrap();
-    apply(&follower, &batch, limits).unwrap();
-    assert_eq!(follower.fulltext_stats(index.id), IndexStats::default());
+    let error = txn.prepare_replication(limits).unwrap_err();
+    assert!(error.to_string().contains("full-text"), "{error}");
+
+    // Nor is a batch carrying a full-text key, declaration or catalog applied.
+    let leader_catalog = leader.begin().get(Cf::Meta, b"catalog").unwrap().unwrap();
+    let decl = leader
+        .begin()
+        .scan_prefix(Cf::Meta, b"fulltext-decl/")
+        .unwrap()
+        .remove(0);
+    let posting = leader
+        .begin()
+        .scan_prefix(Cf::Idx, &index_prefix(index(&catalog).id))
+        .unwrap();
+    assert!(posting.is_empty(), "nothing was written");
+    let mutation = |cf: &str, key: &[u8], value: &[u8]| Batch {
+        version: 1,
+        index: 1,
+        mutations: vec![Mutation {
+            cf: cf.into(),
+            key: key.to_vec(),
+            value: Some(value.to_vec()),
+        }],
+    };
+    for batch in [
+        mutation("idx", &posting_key(0, "one", NodeId(1)), b"x"),
+        mutation("meta", &decl.0, &decl.1),
+        mutation("meta", b"catalog", &leader_catalog),
+    ] {
+        let error = apply(&follower, &batch, limits).unwrap_err();
+        assert!(
+            matches!(error, ApplyError::Invalid(m) if m.contains("full-text")),
+            "{error}"
+        );
+        assert_eq!(applied_state(&follower).unwrap(), None);
+    }
 }
 
 #[test]

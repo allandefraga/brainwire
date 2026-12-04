@@ -492,7 +492,7 @@ impl Database {
         } else if job.starts_with(BUILD_JOB) {
             build_batch(&mut txn, &job, batch)?;
         } else if job.starts_with(crate::fulltext::DROP_JOB) {
-            crate::fulltext::drop_batch(&mut txn, &job, batch)?;
+            crate::fulltext::drop_job(&mut txn, &job)?;
         } else if job.starts_with(crate::fulltext::BUILD_JOB) {
             crate::fulltext::build_batch(&mut txn, &job)?;
         } else {
