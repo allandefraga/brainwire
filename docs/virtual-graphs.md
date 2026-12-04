@@ -620,7 +620,7 @@ the transaction reads:
 | --- | --- |
 | `duckdb` (file or directory) | fixed until restart (files added later are seen after a restart), one build at start |
 | `ducklake` | the transaction's pinned snapshot id |
-| `files` | a hash of the transaction's pinned Delta versions and Parquet file lists |
+| `files` | the transaction's pinned Delta versions and Parquet file lists, compared exactly |
 
 ```mermaid
 sequenceDiagram
@@ -640,14 +640,16 @@ sequenceDiagram
 When the key differs, or no cache is ready, the transaction reads the source as
 before and a rebuild for its key starts in the background. One build runs per
 graph at a time; a request during a build is remembered (the latest key only)
-and runs after it. A failed build is logged with the graph name, reads stay on
-the source, and the next request retries it. A build runs in its own in-memory
+and runs after it. A failed build (an error or a panic) is logged with the graph
+name and reads stay on the source; the same key is built again only 30 seconds
+later, on a new request, while a different key builds at once. A build runs in its own in-memory
 DuckDB with the source's memory, thread, spill and extension settings, reads the
-source read-only at the key's snapshot, and writes a temp file that is
-checkpointed and renamed into place; the serving instance attaches it read-only
+source read-only at the key's snapshot, and writes a file in a private (0700)
+temporary directory that is checkpointed, made 0600 and renamed into place; the serving instance attaches it read-only
 as `bwcache_<n>`. A transaction holds the generation it started with until it
 ends, so a rebuild never changes what an open transaction reads; a generation
-neither current nor held is detached and its file deleted. Server start deletes
+neither current nor held is detached and its file deleted (a refused detach
+is retried at each later swap and at shutdown). Server start deletes
 every cache file and builds again: the cache is derived data.
 
 ### Limits

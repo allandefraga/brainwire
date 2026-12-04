@@ -330,6 +330,18 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
 
 /// Every `*.duckdb` file of `dir`, attached read-only under its file stem (a database name the
 /// mapping's `database.schema.table` names). The set of files is the one present at open.
+/// `ATTACH <file> AS "<stem>" (READ_ONLY);`: DuckDB names the catalog of a file it opens
+/// after its stem, so a directory source, the serving instance of one file and a cache build all
+/// resolve `file.schema.table` the same way.
+fn attach_file(file: &Path) -> String {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    format!(
+        " ATTACH {} AS {} (READ_ONLY);",
+        quote(&file.to_string_lossy()),
+        crate::sql::quote_ident(&stem)
+    )
+}
+
 fn attach_dir(dir: &Path) -> Result<String, VirtualError> {
     let entries = std::fs::read_dir(dir).map_err(|e| src(format!("{}: {e}", dir.display())))?;
     let mut files: Vec<PathBuf> = entries
@@ -343,17 +355,7 @@ fn attach_dir(dir: &Path) -> Result<String, VirtualError> {
             dir.display()
         )));
     }
-    Ok(files
-        .iter()
-        .map(|f| {
-            let stem = f.file_stem().unwrap_or_default().to_string_lossy();
-            format!(
-                " ATTACH {} AS \"{}\" (READ_ONLY);",
-                quote(&f.to_string_lossy()),
-                stem.replace('"', "\"\"")
-            )
-        })
-        .collect())
+    Ok(files.iter().map(|f| attach_file(f)).collect())
 }
 
 /// Extensions and credential-chain secrets a `files` source needs, loaded from the configured
@@ -488,9 +490,6 @@ struct Prepared {
     spill: Option<tempfile::TempDir>,
 }
 
-/// Alias of a single DuckDB file in a cache build's in-memory instance.
-const BUILD_SOURCE: &str = "bwsrc";
-
 /// `build` prepares a cache build: always in memory (a single DuckDB file is attached read-only
 /// and used as the default catalog), and a DuckLake source attached at `pin` when given.
 fn prepare(
@@ -541,10 +540,11 @@ fn prepare(
         if path.is_dir() {
             setup += &attach_dir(path)?;
         } else if build {
-            setup += &format!(
-                " ATTACH {} AS {BUILD_SOURCE} (READ_ONLY); USE {BUILD_SOURCE};",
-                quote(&path.to_string_lossy())
-            );
+            // Under the name the serving instance gives it, so a three-part mapped name
+            // (`file.schema.table`) resolves in the build as it does when serving.
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            setup += &attach_file(path);
+            setup += &format!(" USE {};", crate::sql::quote_ident(&stem));
         }
     }
     let mut snapshot = None;
@@ -854,15 +854,13 @@ impl SourceTxn {
         &self.pins
     }
 
-    /// What this transaction reads, as a cache built from it is keyed: a `files` source hashes
-    /// its pinned versions and file lists, DuckLake names its snapshot, and a DuckDB file or
+    /// What this transaction reads, as a cache built from it is keyed: a `files` source names
+    /// its pinned versions and file lists exactly, DuckLake names its snapshot, and a DuckDB file or
     /// directory is fixed for the life of the process (`static`).
     pub fn cache_token(&self) -> String {
-        use std::hash::{Hash, Hasher};
+        // The pinned text itself, not a hash of it: two snapshots never share a token.
         if !self.pins.is_empty() {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            self.pins.hash(&mut h);
-            return format!("files:{:016x}", h.finish());
+            return format!("files:{}", self.pins.concat());
         }
         match self.snapshot {
             Some(s) => format!("snapshot:{s}"),

@@ -124,12 +124,16 @@ fn norm(rows: Vec<Vec<Out>>) -> Vec<String> {
 }
 
 fn pair(dir: &Path, governed: bool) -> (VirtualGraph, VirtualGraph) {
+    pair_json(dir, |path| mapping(governed, path))
+}
+
+fn pair_json(dir: &Path, json: impl Fn(&Path) -> String) -> (VirtualGraph, VirtualGraph) {
     let path = dir.join("shop.duckdb");
     if !path.exists() {
         let c = duckdb::Connection::open(&path).unwrap();
         c.execute_batch(SETUP).unwrap();
     }
-    let m = VirtualMapping::from_json(&mapping(governed, &path)).unwrap();
+    let m = VirtualMapping::from_json(&json(&path)).unwrap();
     let plain = VirtualGraph::open("shop", m.clone(), &options()).unwrap();
     let cached =
         VirtualGraph::open_with_cache("shop", m, &options(), Some(&dir.join("cache"))).unwrap();
@@ -169,6 +173,32 @@ fn cached_graph_returns_the_rows_of_the_source() {
     assert!(sql.contains("\"n:customers\""), "{sql}");
     let (on, sql) = explain(&plain, QUERIES[2]);
     assert!(!on && !sql.contains("bwcache"), "{sql}");
+}
+
+/// One DuckDB file mapped with `file.schema.table` names: the build resolves them as the
+/// serving instance does (the catalog is named after the file stem).
+#[test]
+fn single_file_with_three_part_names_gets_a_cache() {
+    let d = tempfile::tempdir().unwrap();
+    let (plain, cached) = pair_json(d.path(), |path| {
+        let mut json = mapping(true, path);
+        for t in ["customers", "products", "order_lines", "knows"] {
+            json = json.replace(
+                &format!(r#""table":"{t}""#),
+                &format!(r#""table":"shop.main.{t}""#),
+            );
+        }
+        json
+    });
+    let (on, sql) = explain(&cached, QUERIES[1]);
+    assert!(
+        on && sql.contains("\"s:BOUGHT:shop/main/order_lines\""),
+        "{sql}"
+    );
+    for q in QUERIES {
+        let a = norm(run(&mut plain.begin(None).unwrap(), q));
+        assert_eq!(a, norm(run(&mut cached.begin(None).unwrap(), q)), "{q}");
+    }
 }
 
 #[test]
