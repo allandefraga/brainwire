@@ -34,6 +34,39 @@ pub enum SourceSpec {
         data_path: Option<String>,
         snapshot: SnapshotSpec,
     },
+    /// Parquet and Delta tables read in place, locally or from object storage.
+    #[serde(rename = "files")]
+    Files {
+        tables: BTreeMap<String, FileTable>,
+        #[serde(default)]
+        region: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTable {
+    pub format: FileFormat,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileFormat {
+    Parquet,
+    Delta,
+}
+
+/// URL schemes a `files` path may use.
+const FILE_SCHEMES: [&str; 8] = ["s3", "s3a", "gs", "gcs", "az", "azure", "abfss", "https"];
+
+/// The scheme of a remote path; `None` for a local one.
+pub fn url_scheme(path: &str) -> Option<&str> {
+    path.split_once("://").map(|(s, _)| s)
+}
+
+fn has_glob(path: &str) -> bool {
+    path.contains(['*', '?', '['])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +189,36 @@ impl SourceSpec {
                     snapshot: *snapshot,
                 }
             }
+            Self::Files { tables, region } => {
+                let mut out = BTreeMap::new();
+                for (name, t) in tables {
+                    let path = if url_scheme(&t.path).is_some() {
+                        t.path.clone()
+                    } else if has_glob(&t.path) {
+                        // Resolve the directory before the first glob character.
+                        let at = t.path.find(['*', '?', '[']).unwrap_or(0);
+                        let (dir, rest) = match t.path[..at].rfind('/') {
+                            Some(i) => t.path.split_at(i + 1),
+                            None => ("", t.path.as_str()),
+                        };
+                        let dir = if dir.is_empty() { "." } else { dir };
+                        format!("{}/{rest}", text(dir)?)
+                    } else {
+                        text(&t.path)?
+                    };
+                    out.insert(
+                        name.clone(),
+                        FileTable {
+                            format: t.format,
+                            path,
+                        },
+                    );
+                }
+                Self::Files {
+                    tables: out,
+                    region: region.clone(),
+                }
+            }
         })
     }
 }
@@ -212,6 +275,36 @@ impl VirtualMapping {
     }
 
     pub fn validate(&self) -> Result<(), MappingError> {
+        if let SourceSpec::Files { tables, .. } = &self.source {
+            if tables.is_empty() || tables.len() > 1000 {
+                return err("files source needs between 1 and 1000 tables".into());
+            }
+            for (name, t) in tables {
+                if name.len() > 64 || !is_ident(name) {
+                    return err(format!(
+                        "files table \"{name}\" must be a plain identifier of at most 64 bytes"
+                    ));
+                }
+                if let Some(s) = url_scheme(&t.path) {
+                    if !FILE_SCHEMES.contains(&s) {
+                        return err(format!(
+                            "files table \"{name}\": unsupported path scheme \"{s}\"; use one of {}",
+                            FILE_SCHEMES.join(", ")
+                        ));
+                    }
+                }
+            }
+            let used = self
+                .nodes
+                .iter()
+                .map(|n| &n.table)
+                .chain(self.edges.iter().map(|e| &e.table));
+            for t in used {
+                if !tables.contains_key(t) {
+                    return err(format!("table \"{t}\" is not declared in source.tables"));
+                }
+            }
+        }
         let mut labels = BTreeSet::new();
         let mut tables = BTreeSet::new();
         for n in &self.nodes {

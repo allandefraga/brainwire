@@ -1,4 +1,4 @@
-# Virtual graphs over DuckDB and DuckLake
+# Virtual graphs over DuckDB, DuckLake, Parquet and Delta
 
 A virtual graph is a named, read-only graph whose nodes and relationships are
 rows of tables that stay where they are. Brainwire translates each Cypher query
@@ -55,8 +55,9 @@ Optional settings, in the `[server]` table of the config file or as
 | `virtual_duckdb_extension_dir` | unset | Directory holding extension files |
 
 A DuckLake source needs the `ducklake` extension file (and `sqlite` for a
-SQLite catalog) in `virtual_duckdb_extension_dir`. Extensions are never
-installed or autoloaded.
+SQLite catalog) in `virtual_duckdb_extension_dir`. A `files` source needs `delta`
+for a Delta table, `httpfs` for any remote path, `aws` for `s3://` paths and
+`azure` for Azure paths. Extensions are never installed or autoloaded.
 
 Each virtual graph opens its own DuckDB instance with these limits, so N graphs
 can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
@@ -107,6 +108,7 @@ graph LR
   F["duckdb: one file<br/>table, schema.table"] --> V[Virtual graph]
   D["duckdb: a directory<br/>file.schema.table"] --> V
   L["ducklake: catalog + data path<br/>pinned snapshot"] --> V
+  P["files: Parquet and Delta<br/>local or object storage<br/>pinned file list / version"] --> V
 ```
 
 - **One DuckDB file:** `{"kind":"duckdb","path":"/data/shop.duckdb"}`. Tables
@@ -126,6 +128,45 @@ graph LR
   `{"kind":"ducklake","catalog":"/data/lake.sqlite","data_path":"/data/lake/","snapshot":"latest"}`
   (`snapshot` is `"latest"` or a number; it is resolved once per Bolt
   transaction).
+- **Parquet and Delta files:** a `files` source maps table names to files, read
+  in place through DuckDB's own readers, locally or in object storage.
+
+  ```json
+  {"kind": "files", "region": "us-east-1",
+   "tables": {"customers": {"format": "parquet", "path": "/data/customers"},
+              "orders": {"format": "delta", "path": "s3://bucket/lake/orders"}}}
+  ```
+
+  A table name is a plain identifier (at most 64 bytes, 1 to 1000 tables) and is
+  what `table` in a node or edge refers to. `format` is `parquet` or `delta`.
+  `path` is a local path or a URL with the scheme `s3`, `s3a`, `gs`, `gcs`,
+  `az`, `azure`, `abfss` or `https`. A Parquet path that is a directory (local)
+  or ends with `/` (remote) reads every `*.parquet` under it with Hive
+  partitioning (`region=eu/` becomes a `region` column); a path with `*`, `?` or
+  `[` is a glob used as given; any other path is one file. `region` is optional
+  and goes to the S3 secret.
+
+  Credentials are never in the mapping. A remote path makes the source create a
+  `credential_chain` secret at open (S3, GCS or Azure by scheme): the
+  environment, profile files and instance roles of the server's host decide
+  access. `https://` needs none.
+
+  Each Bolt transaction reads one snapshot of every table, pinned when it
+  begins: a Delta table at its latest version (the highest `_delta_log/*.json`
+  file), a Parquet table at the files its listing matched. Files added later are
+  seen by the next transaction, not mid-transaction. Pinning costs one listing
+  per table per transaction; on a remote path that is one object-store LIST
+  call per table per transaction.
+
+  **Redshift.** Export each mapped table with
+  `UNLOAD ('SELECT …') TO 's3://bucket/customers/' IAM_ROLE '…' FORMAT PARQUET`,
+  then map those prefixes as `parquet` tables (the path ends with `/`).
+  Consistency is that of the export: the graph reads what the last `UNLOAD`
+  wrote.
+
+  **Databricks.** A Delta table is read directly from its storage location with
+  `delta_scan`, with no SQL warehouse compute. Storage credentials come from the
+  host's credential chain.
 
 **SQL/PGQ DDL** (`shop.sql`) describes the same structure. A companion JSON
 (`shop-companion.json`, passed as `--mapping`) holds what DDL cannot express:
@@ -480,8 +521,9 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   the per-query memory limit: a result returning more distinct entities than the
   limit allows fails with the memory error instead of growing the server.
 - Graphs are loaded at server start; the source must be a DuckDB file, a
-  directory of DuckDB files or a DuckLake catalog. Delta, Redshift and Iceberg
-  are not implemented.
+  directory of DuckDB files, a DuckLake catalog or Parquet and Delta files
+  (`files`). Iceberg and a live Redshift or Databricks connection are not
+  implemented.
 - No freshness modes: one snapshot is pinned per Bolt transaction.
 - Only a standalone server loads virtual graphs; cluster and replica nodes do
   not.

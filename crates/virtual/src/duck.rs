@@ -1,6 +1,6 @@
 //! DuckDB and DuckLake source: read-only, snapshot-pinned, ACL by the Rust visibility rule.
 use crate::error::VirtualError;
-use crate::mapping::{SnapshotSpec, SourceSpec};
+use crate::mapping::{url_scheme, FileFormat, FileTable, SnapshotSpec, SourceSpec};
 use crate::translate::ScalarKind;
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::value::Value;
@@ -11,7 +11,7 @@ use duckdb::types::{DuckString, TimeUnit, Value as DValue};
 use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
 use duckdb::vtab::arrow::WritableVector;
 use duckdb::{params_from_iter, AccessMode, Config, Connection, InterruptHandle};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -241,6 +241,8 @@ pub struct DuckSource {
     next: AtomicU64,
     lake: bool,
     snapshot: Option<u64>,
+    /// Parquet and Delta tables of a `files` source, pinned per transaction as temp views.
+    files: BTreeMap<String, FileTable>,
     /// Dropped after `base`'s instance closes (field order), which removes the spill files.
     _spill: Option<tempfile::TempDir>,
 }
@@ -353,6 +355,114 @@ fn attach_dir(dir: &Path) -> Result<String, VirtualError> {
         .collect())
 }
 
+/// Extensions and credential-chain secrets a `files` source needs, loaded from the configured
+/// directory only: nothing is downloaded or autoloaded.
+fn files_setup(
+    tables: &BTreeMap<String, FileTable>,
+    region: Option<&str>,
+    options: &DuckOptions,
+) -> Result<String, VirtualError> {
+    let schemes: Vec<&str> = tables
+        .values()
+        .filter_map(|t| url_scheme(&t.path))
+        .collect();
+    let mut ext = Vec::new();
+    let mut secrets = Vec::new();
+    let any = |names: &[&str]| schemes.iter().any(|s| names.contains(s));
+    if tables.values().any(|t| t.format == FileFormat::Delta) {
+        ext.push("delta");
+    }
+    if !schemes.is_empty() {
+        ext.push("httpfs");
+    }
+    if any(&["s3", "s3a"]) {
+        ext.push("aws");
+        secrets.push(match region {
+            Some(r) => format!(
+                "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION {});",
+                quote(r)
+            ),
+            None => "CREATE SECRET (TYPE s3, PROVIDER credential_chain);".into(),
+        });
+    }
+    if any(&["gs", "gcs"]) {
+        secrets.push("CREATE SECRET (TYPE gcs, PROVIDER credential_chain);".into());
+    }
+    if any(&["az", "azure", "abfss"]) {
+        ext.push("azure");
+        secrets.push("CREATE SECRET (TYPE azure, PROVIDER credential_chain);".into());
+    }
+    if ext.is_empty() {
+        return Ok(String::new());
+    }
+    let dir = options.extension_dir.as_ref().ok_or_else(|| {
+        VirtualError::Mapping("files source needs server.virtual_duckdb_extension_dir".into())
+    })?;
+    let loads: String = ext.iter().map(|e| format!(" LOAD {e};")).collect();
+    Ok(format!(
+        "SET extension_directory={};{loads} {}",
+        quote(&dir.to_string_lossy()),
+        secrets.concat()
+    ))
+}
+
+/// Paths matching `pattern`, sorted: a listing is not guaranteed to come back in a stable order.
+fn glob(conn: &Connection, pattern: &str) -> Result<Vec<String>, VirtualError> {
+    let mut stmt = conn.prepare("SELECT file FROM glob(?)").map_err(classify)?;
+    let mut files = stmt
+        .query_map([pattern], |r| r.get::<_, String>(0))
+        .map_err(classify)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(classify)?;
+    files.sort();
+    Ok(files)
+}
+
+/// `CREATE TEMP VIEW` pinning one table to what exists now: a Delta version, or the Parquet
+/// files a listing matched. One listing per table per transaction (one LIST call when remote).
+fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<String, VirtualError> {
+    let view = name.replace('"', "\"\"");
+    let base = t.path.trim_end_matches('/');
+    let body = match t.format {
+        FileFormat::Delta => {
+            let version = glob(conn, &format!("{base}/_delta_log/*.json"))?
+                .iter()
+                .filter_map(|f| {
+                    let n = f.rsplit('/').next()?.strip_suffix(".json")?;
+                    n.parse::<u64>().ok()
+                })
+                .max()
+                .ok_or_else(|| src(format!("table \"{name}\": no Delta log at {}", t.path)))?;
+            format!(
+                "SELECT * FROM delta_scan({}, version => {version})",
+                quote(&t.path)
+            )
+        }
+        FileFormat::Parquet => {
+            let dir = t.path.ends_with('/')
+                || (url_scheme(&t.path).is_none() && Path::new(&t.path).is_dir());
+            let pattern = if dir {
+                format!("{base}/**/*.parquet")
+            } else {
+                t.path.clone()
+            };
+            let files = glob(conn, &pattern)?;
+            if files.is_empty() {
+                return Err(src(format!(
+                    "table \"{name}\": no Parquet files at {}",
+                    t.path
+                )));
+            }
+            let list: Vec<String> = files.iter().map(|f| quote(f)).collect();
+            format!(
+                "SELECT * FROM read_parquet([{}], hive_partitioning = {dir})",
+                list.join(", ")
+            )
+        }
+    };
+    Ok(format!("CREATE OR REPLACE TEMP VIEW \"{view}\" AS {body};"))
+}
+
 impl DuckSource {
     pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
         let (conn, lake, snapshot) = match spec {
@@ -370,6 +480,7 @@ impl DuckSource {
                 )
             }
             SourceSpec::DuckLake { .. } => (Connection::open_in_memory().map_err(src)?, true, None),
+            SourceSpec::Files { .. } => (Connection::open_in_memory().map_err(src)?, false, None),
         };
         // An empty temp_directory turns spilling off: an operation that would offload to disk
         // fails with the memory error. Otherwise it spills, capped, in a private directory.
@@ -437,6 +548,11 @@ impl DuckSource {
                 quote(&target)
             );
         }
+        let mut files = BTreeMap::new();
+        if let SourceSpec::Files { tables, region } = spec {
+            setup += &files_setup(tables, region.as_deref(), options)?;
+            files = tables.clone();
+        }
         // Locked last: a query can no longer change limits, extensions or paths.
         setup += "SET lock_configuration=true;";
         let registry = Registry::default();
@@ -451,6 +567,7 @@ impl DuckSource {
             next: AtomicU64::new(1),
             lake,
             snapshot,
+            files,
             _spill: spill.map(|(dir, _)| dir),
         })
     }
@@ -483,6 +600,11 @@ impl DuckSource {
             )
         });
         let mut sql = format!("CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS {body};");
+        // Pinned before the transaction opens: a view holds its version or file list, and a
+        // `ROLLBACK` in `restart` leaves it in place.
+        for (name, t) in &self.files {
+            sql += &pin_view(&txn.conn, name, t)?;
+        }
         if self.lake {
             sql += &format!("USE {LAKE};");
         }

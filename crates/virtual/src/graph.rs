@@ -502,6 +502,7 @@ impl VirtualTxn {
         let kind = match g.mapping.source {
             SourceSpec::DuckDb { .. } => "duckdb",
             SourceSpec::DuckLake { .. } => "ducklake",
+            SourceSpec::Files { .. } => "files",
         };
         let snapshot = self
             .txn

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Virtual graphs have a `files` source: Parquet (a file, a glob or a
+  Hive-partitioned directory) and Delta tables, local or in S3, GCS or Azure
+  storage, read in place through DuckDB. Each Bolt transaction pins a Delta
+  version or a Parquet file list, and credentials come from the host's
+  credential chain, never the mapping.
 - Virtual graphs evaluate a restricted reader's ACL as a SQL predicate
   (`list_has_any` / `list_has_all`) instead of a Rust function per row, so
   DuckDB filters inside the scan. On 1,000,000-row tables, restricted reads got
