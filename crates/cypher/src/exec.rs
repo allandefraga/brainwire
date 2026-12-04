@@ -901,14 +901,18 @@ impl<'db> QueryTransaction<'db> {
             );
         }
         let run = self.attachments.take().map(hybrid::Run::new);
+        let checked = run.as_ref().map_or(Ok(()), |r| {
+            hybrid::check_predicates(r, &self.catalog, query)
+        });
         let result = match &run {
+            _ if checked.is_err() => Err(checked.expect_err("checked above")),
             Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
                 hybrid::run_whole(r, query, params, limits, self.reservation.as_ref())
                     .map(|output| (T::from_output(output), false))
             }
             _ => run
                 .as_ref()
-                .map_or(Ok(()), |r| hybrid::check_writes(r, query))
+                .map_or(Ok(()), |r| hybrid::check_writes(r, &self.catalog, query))
                 .and_then(|()| {
                     execute_clauses_with(
                         self.txn.as_mut().expect("active transaction"),

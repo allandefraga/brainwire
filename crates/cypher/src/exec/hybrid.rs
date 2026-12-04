@@ -734,31 +734,233 @@ enum Hop {
     },
 }
 
-/// Whether the query names any attached label or relationship type.
-pub(super) fn touches(run: &Run, query: &Query) -> bool {
-    let clauses = query
+/// A label of the attached graph that the stored catalog does not hold (one name, one
+/// backing: a stored label wins).
+fn virtual_label(run: &Run, catalog: &Catalog, label: &str) -> bool {
+    catalog.node_type(label).is_none() && run.has_label(label)
+}
+
+/// What backs `rel_type` when the attached graph has it and the stored catalog does not.
+fn attached_type(run: &Run, catalog: &Catalog, rel_type: &str) -> Option<AttachedType> {
+    match catalog.edge_type(rel_type) {
+        Some(_) => None,
+        None => run.rel_type(rel_type),
+    }
+}
+
+/// The direct sub-expressions of `e`, including the property values of a pattern predicate.
+fn children(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Literal(_) | Expr::Param(_) | Expr::Var(_) | Expr::CountStar => vec![],
+        Expr::Prop(a, _)
+        | Expr::Neg(a)
+        | Expr::Not(a)
+        | Expr::IsNull(a, _)
+        | Expr::HasLabels(a, _) => {
+            vec![a]
+        }
+        Expr::Cmp(a, _, b)
+        | Expr::Arith(a, _, b)
+        | Expr::Text(a, _, b)
+        | Expr::In(a, b)
+        | Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Xor(a, b)
+        | Expr::Index(a, b) => vec![a, b],
+        Expr::Call { args, .. } | Expr::List(args) => args.iter().collect(),
+        Expr::Map(entries) => entries.iter().map(|(_, v)| v).collect(),
+        Expr::Slice(a, b, c) => std::iter::once(a.as_ref())
+            .chain(b.as_deref())
+            .chain(c.as_deref())
+            .collect(),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => operand
+            .as_deref()
+            .into_iter()
+            .chain(whens.iter().flat_map(|(w, t)| [w, t]))
+            .chain(otherwise.as_deref())
+            .collect(),
+        Expr::ListComp {
+            list, filter, map, ..
+        } => std::iter::once(list.as_ref())
+            .chain(filter.as_deref())
+            .chain(map.as_deref())
+            .collect(),
+        Expr::Quantifier {
+            list, predicate, ..
+        } => vec![list, predicate],
+        Expr::Reduce {
+            init, list, expr, ..
+        } => vec![init, list, expr],
+        Expr::MapProjection { items, .. } => items
+            .iter()
+            .filter_map(|i| match i {
+                MapItem::Entry(_, e) => Some(e),
+                _ => None,
+            })
+            .collect(),
+        Expr::Exists(p) => pattern_exprs(p),
+    }
+}
+
+fn pattern_exprs(p: &Pattern) -> Vec<&Expr> {
+    node_pats(p)
+        .flat_map(|n| n.props.iter().map(|(_, e)| e))
+        .chain(
+            p.hops
+                .iter()
+                .flat_map(|(r, _)| r.props.iter().map(|(_, e)| e)),
+        )
+        .collect()
+}
+
+/// Every pattern predicate (`exists(...)` or a bare pattern) in `e`, outermost first.
+fn predicates<'a>(e: &'a Expr, out: &mut Vec<&'a Pattern>) {
+    if let Expr::Exists(p) = e {
+        out.push(p);
+    }
+    for c in children(e) {
+        predicates(c, out);
+    }
+}
+
+fn set_values(items: &[SetItem]) -> impl Iterator<Item = &Expr> {
+    items.iter().filter_map(|i| match i {
+        SetItem::Prop { value, .. }
+        | SetItem::Replace { value, .. }
+        | SetItem::Merge { value, .. } => Some(value),
+        SetItem::Labels { .. } => None,
+    })
+}
+
+/// Every expression a query evaluates: clause expressions, pattern property values, `SET`
+/// values, projections, `ORDER BY`, `SKIP`, `LIMIT` and `WHERE`.
+fn query_exprs(query: &Query) -> Vec<&Expr> {
+    let mut out = vec![];
+    for c in query
         .clauses
         .iter()
-        .chain(query.unions.iter().flat_map(|(_, c)| c));
-    let mut hit = false;
-    let mut pattern = |p: &Pattern| {
-        for n in std::iter::once(&p.start).chain(p.hops.iter().map(|(_, n)| n)) {
-            hit |= n.labels.iter().any(|l| run.has_label(l));
-        }
-        for (r, _) in &p.hops {
-            hit |= r.types.iter().any(|t| run.rel_type(t).is_some());
-        }
-    };
-    for c in clauses {
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+    {
         match c {
-            Clause::Match { patterns, .. } | Clause::Create(patterns) => {
-                patterns.iter().for_each(&mut pattern)
+            Clause::Call { args, where_, .. } => out.extend(args.iter().chain(where_)),
+            Clause::Match {
+                patterns, where_, ..
+            } => {
+                out.extend(patterns.iter().flat_map(pattern_exprs));
+                out.extend(where_);
             }
-            Clause::Merge { pattern: p, .. } => pattern(p),
+            Clause::Merge {
+                pattern,
+                on_create,
+                on_match,
+            } => {
+                out.extend(pattern_exprs(pattern));
+                out.extend(set_values(on_create).chain(set_values(on_match)));
+            }
+            Clause::Create(patterns) => out.extend(patterns.iter().flat_map(pattern_exprs)),
+            Clause::Set(items) | Clause::Remove(items) => out.extend(set_values(items)),
+            Clause::Delete { targets, .. } => out.extend(targets),
+            Clause::Unwind { expr, .. } => out.push(expr),
+            Clause::With(p) | Clause::Return(p) => {
+                out.extend(p.items.iter().map(|i| &i.expr));
+                out.extend(p.order.iter().map(|o| &o.expr));
+                out.extend(p.skip.iter().chain(&p.limit).chain(&p.where_));
+            }
+        }
+    }
+    out
+}
+
+/// Every pattern predicate of the query.
+fn query_predicates(query: &Query) -> Vec<&Pattern> {
+    let mut out = vec![];
+    for e in query_exprs(query) {
+        predicates(e, &mut out);
+    }
+    out
+}
+
+/// A pattern that names an attached label or type, or has an untyped relationship (whose
+/// backing is ambiguous on a hybrid graph).
+fn virtual_pattern(run: &Run, catalog: &Catalog, p: &Pattern) -> bool {
+    node_pats(p).any(|n| n.labels.iter().any(|l| virtual_label(run, catalog, l)))
+        || p.hops.iter().any(|(r, _)| {
+            r.types.is_empty()
+                || r.types
+                    .iter()
+                    .any(|t| attached_type(run, catalog, t).is_some())
+        })
+}
+
+fn predicate_refusal() -> ExecError {
+    unsupported("EXISTS and pattern predicates with a virtual part")
+}
+
+/// Refuses pattern predicates whose pattern reaches the attached graph: the stored engine
+/// would evaluate them against RocksDB only and answer `false`.
+pub(super) fn check_predicates(
+    run: &Run,
+    catalog: &Catalog,
+    query: &Query,
+) -> Result<(), ExecError> {
+    if query_predicates(query)
+        .into_iter()
+        .any(|p| virtual_pattern(run, catalog, p))
+    {
+        return Err(predicate_refusal());
+    }
+    Ok(())
+}
+
+impl Planner<'_, '_, '_> {
+    /// Refuses a pattern predicate over a variable bound to a virtual node.
+    pub(super) fn check_virtual_predicates(&self, e: &Expr) -> Result<(), ExecError> {
+        if self.virtual_vars.is_empty() {
+            return Ok(());
+        }
+        let mut found = vec![];
+        predicates(e, &mut found);
+        let uses_virtual = |p: &Pattern| {
+            node_pats(p).any(|n| {
+                n.var
+                    .as_ref()
+                    .is_some_and(|v| self.virtual_vars.contains(v))
+            })
+        };
+        if found.into_iter().any(uses_virtual) {
+            return Err(predicate_refusal());
+        }
+        Ok(())
+    }
+}
+
+/// Whether the query names any attached label or relationship type, in a pattern or a
+/// pattern predicate.
+pub(super) fn touches(run: &Run, catalog: &Catalog, query: &Query) -> bool {
+    let mut patterns: Vec<&Pattern> = query_predicates(query);
+    for c in query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+    {
+        match c {
+            Clause::Match { patterns: p, .. } | Clause::Create(p) => patterns.extend(p),
+            Clause::Merge { pattern, .. } => patterns.push(pattern),
             _ => {}
         }
     }
-    hit
+    patterns.into_iter().any(|p| {
+        node_pats(p).any(|n| n.labels.iter().any(|l| virtual_label(run, catalog, l)))
+            || p.hops.iter().any(|(r, _)| {
+                r.types
+                    .iter()
+                    .any(|t| attached_type(run, catalog, t).is_some())
+            })
+    })
 }
 
 /// Whether every label and type the query names is attached and no stored one is named: the
@@ -778,7 +980,7 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
                     for n in std::iter::once(&p.start).chain(p.hops.iter().map(|(_, n)| n)) {
                         for l in &n.labels {
                             any = true;
-                            ok &= run.has_label(l) && catalog.node_type(l).is_none();
+                            ok &= virtual_label(run, catalog, l);
                         }
                         ok &=
                             !n.labels.is_empty() || p.hops.iter().any(|(r, _)| !r.types.is_empty());
@@ -786,7 +988,10 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
                     for (r, _) in &p.hops {
                         ok &= !r.types.is_empty();
                         for t in &r.types {
-                            ok &= matches!(run.rel_type(t), Some(AttachedType::Virtual));
+                            ok &= matches!(
+                                attached_type(run, catalog, t),
+                                Some(AttachedType::Virtual)
+                            );
                         }
                     }
                 }
@@ -795,13 +1000,8 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
             _ => ok = false,
         }
     }
-    ok && any && !has_exists(query)
-}
-
-fn has_exists(query: &Query) -> bool {
     // Pattern predicates may name stored labels; leave them to the hybrid planner.
-    // ponytail: scans the Debug text; walk the expressions if this shows up in a profile.
-    format!("{query:?}").contains("Exists(")
+    ok && any && query_predicates(query).is_empty()
 }
 
 fn node_pats(p: &Pattern) -> impl Iterator<Item = &NodePat> {
@@ -892,13 +1092,11 @@ impl Planner<'_, '_, '_> {
             }
         }
         let first = n.labels.first()?;
-        Some(
-            if run.has_label(first) && self.ctx.catalog.node_type(first).is_none() {
-                Back::Virtual
-            } else {
-                Back::Stored
-            },
-        )
+        Some(if virtual_label(run, self.ctx.catalog, first) {
+            Back::Virtual
+        } else {
+            Back::Stored
+        })
     }
 
     /// Splits a `MATCH` touching attached labels into stored patterns and one island, and
@@ -922,8 +1120,11 @@ impl Planner<'_, '_, '_> {
                 .collect();
             let mut hops = vec![];
             for (i, (r, _)) in p.hops.iter().enumerate() {
-                let kinds: Vec<Option<AttachedType>> =
-                    r.types.iter().map(|t| run.rel_type(t)).collect();
+                let kinds: Vec<Option<AttachedType>> = r
+                    .types
+                    .iter()
+                    .map(|t| attached_type(run, self.ctx.catalog, t))
+                    .collect();
                 let hop = if kinds.is_empty() {
                     None
                 } else if kinds.iter().all(|k| k.is_none()) {
@@ -1443,7 +1644,7 @@ pub(super) fn tune(plan: &mut Plan) {
 
 /// Refuses writes in a statement that reads an attached label, naming the virtual label a
 /// write targets when there is one.
-pub(super) fn check_writes(run: &Run, query: &Query) -> Result<(), ExecError> {
+pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Result<(), ExecError> {
     let clauses: Vec<&Clause> = query
         .clauses
         .iter()
@@ -1459,7 +1660,7 @@ pub(super) fn check_writes(run: &Run, query: &Query) -> Result<(), ExecError> {
                 | Clause::Delete { .. }
         ) || matches!(c, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls")
     });
-    if !writes || !touches(run, query) {
+    if !writes || !touches(run, catalog, query) {
         return Ok(());
     }
     let graph = run.graph();
@@ -1471,12 +1672,16 @@ pub(super) fn check_writes(run: &Run, query: &Query) -> Result<(), ExecError> {
         };
         for p in pats {
             for n in node_pats(p) {
-                if let Some(l) = n.labels.iter().find(|l| run.has_label(l)) {
+                if let Some(l) = n.labels.iter().find(|l| virtual_label(run, catalog, l)) {
                     return Err(read_only(l, &graph));
                 }
             }
             for (r, _) in &p.hops {
-                if let Some(t) = r.types.iter().find(|t| run.rel_type(t).is_some()) {
+                if let Some(t) = r
+                    .types
+                    .iter()
+                    .find(|t| attached_type(run, catalog, t).is_some())
+                {
                     return Err(read_only(t, &graph));
                 }
             }

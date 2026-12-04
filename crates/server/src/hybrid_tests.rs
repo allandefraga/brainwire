@@ -227,8 +227,9 @@ fn fixture(kind: Kind) -> Option<Fx> {
             serde_json::from_str(json).unwrap()
         };
         let customer = r#"{"label":"Customer","properties":["name","segment","flag"]}"#;
+        let knows = r#"{"type":"KNOWS","from":{"label":"Customer"},"to":{"label":"Customer"}}"#;
         crm.apply_ontology(&ontology(&format!(
-            r#"{{"version":"1","nodes":[{customer}],"edges":[]}}"#
+            r#"{{"version":"1","nodes":[{customer}],"edges":[{knows}]}}"#
         )))
         .unwrap();
         oracle
@@ -236,7 +237,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
                 r#"{{"version":"1","nodes":[{customer},
                 {{"label":"Order","properties":["order_id","status","amount"]}},
                 {{"label":"Item","properties":["item_id","sku"]}}],
-              "edges":[{{"type":"PLACED_BY","from":{{"label":"Order"}},"to":{{"label":"Customer"}},"properties":["order_id"]}},
+              "edges":[{knows},{{"type":"PLACED_BY","from":{{"label":"Order"}},"to":{{"label":"Customer"}},"properties":["order_id"]}},
                        {{"type":"CONTAINS","from":{{"label":"Order"}},"to":{{"label":"Item"}},"properties":["item_id"]}}]}}"#
             )))
             .unwrap();
@@ -249,6 +250,13 @@ fn fixture(kind: Kind) -> Option<Fx> {
                 run_stored(&crm, &call);
                 run_stored(&oracle, &call);
             }
+        }
+        // A stored relationship: c1 knows c2 and c3.
+        for g in [&crm, &oracle] {
+            run_stored(
+                g,
+                "MATCH (a:Customer {entity_id:'c1'}), (b:Customer) WHERE b.entity_id IN ['c2','c3'] CREATE (a)-[:KNOWS]->(b)",
+            );
         }
         for (o, c, s, a, acl) in ORDERS {
             let amount = a.map_or(String::new(), |a| format!(", amount:{a}"));
@@ -653,4 +661,45 @@ fn a_transaction_reads_one_snapshot_on_both_sides() {
     drop(t);
     let mut fresh = hybrid_txn(&fx, &db, None, ExecutionLimits::default());
     assert_eq!(fresh.run(q, &p).map(rows).unwrap(), ["Int(9)"]);
+}
+
+fn not_supported(r: Result<Vec<String>, ExecError>, needle: &str) {
+    match r {
+        Err(ExecError::External { code, message }) => {
+            assert_eq!(code, "Neo.ClientError.Statement.NotSupported", "{message}");
+            assert!(message.contains(needle), "{message}");
+        }
+        other => panic!("expected NotSupported ({needle}), got {other:?}"),
+    }
+}
+
+#[test]
+fn pattern_predicates_with_a_virtual_part_are_refused_and_delete_nothing() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::new();
+    for q in [
+        "MATCH (c:Customer) WHERE (c)<-[:PLACED_BY]-(:Order) RETURN c.entity_id AS c",
+        "MATCH (c:Customer) WHERE exists((c)<-[:PLACED_BY]-(:Order {status:'late'})) RETURN c.entity_id AS c",
+        "MATCH (o:Order) WHERE (o)-[:CONTAINS]->(:Item) RETURN o.entity_id AS o",
+        "MATCH (c:Customer) RETURN c.entity_id AS c, exists((c)<-[:PLACED_BY]-()) AS e",
+        "MATCH (c:Customer) WITH c ORDER BY exists((c)<-[:PLACED_BY]-()) RETURN c.entity_id AS c",
+        "MATCH (c:Customer) WHERE (c)--() RETURN count(c) AS n",
+        "MATCH (c:Customer) WHERE NOT (c)<-[:PLACED_BY]-(:Order) SET c.flag = true RETURN count(*) AS n",
+        "MATCH (c:Customer) WHERE NOT (c)<-[:PLACED_BY]-(:Order) DETACH DELETE c RETURN count(*) AS n",
+        "MATCH (c:Customer) SET c.flag = exists((c)<-[:PLACED_BY]-()) RETURN count(*) AS n",
+    ] {
+        not_supported(run(&fx, "crm", q, &p, None), "pattern predicates with a virtual part");
+    }
+    let count = "MATCH (c:Customer) WHERE c.flag IS NULL RETURN count(c) AS n";
+    assert_eq!(run(&fx, "crm", count, &p, None).unwrap(), ["Int(5)"]);
+    // Over stored parts only, pattern predicates still work, also beside a virtual MATCH.
+    for q in [
+        "MATCH (c:Customer) WHERE (c)-[:KNOWS]->(:Customer) RETURN c.entity_id AS c ORDER BY c",
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE NOT (c)<-[:KNOWS]-(:Customer) RETURN o.entity_id AS o ORDER BY o",
+    ] {
+        for (reader, v) in readers() {
+            let want = run(&fx, "oracle", q, &p, v.clone()).unwrap();
+            assert_eq!(run(&fx, "crm", q, &p, v).unwrap(), want, "{reader}: {q}");
+        }
+    }
 }

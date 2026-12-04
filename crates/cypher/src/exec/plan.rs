@@ -474,6 +474,7 @@ impl Planner<'_, '_, '_> {
     }
 
     fn expr(&mut self, e: &Expr, scope: &Scope, aggregates: bool) -> Result<(), ExecError> {
+        self.check_virtual_predicates(e)?;
         let mut locals = vec![];
         local_vars(e, &mut locals);
         for name in &locals {
