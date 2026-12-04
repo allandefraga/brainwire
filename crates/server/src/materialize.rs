@@ -1361,6 +1361,45 @@ fn run_once(
     })
 }
 
+/// A diff row whose relationship is written anew (a new id): a new key, or new endpoints.
+const MOVED: &str = "old_key IS NULL OR source IS DISTINCT FROM old_source \
+                     OR target IS DISTINCT FROM old_target";
+
+/// Streams the changed rows of `t` (the keys of `diff`) from `relation` (the mapped table when
+/// `None`) to `f`. Outside a first load the rows that take a new id (`fresh`, a condition on
+/// the diff) come first, in key order, so two runs that write the same rows give them the same
+/// ids; the others follow in the order the source holds them, which keeps the store's writes
+/// close together (key order measured about 2 s slower on 110,000 updates). A first load reads
+/// in source order, with no join when every key changed.
+fn changed_rows(
+    stxn: &mut SourceTxn,
+    t: Table<'_>,
+    relation: Option<&str>,
+    (diff, fresh): (&str, &str),
+    (ordered, all_changed): (bool, bool),
+    f: &mut dyn FnMut(FullRow) -> Result<(), String>,
+) -> Result<(), String> {
+    let only = format!("(SELECT key FROM {diff} WHERE key IS NOT NULL)");
+    if !ordered {
+        let only = (!all_changed || relation.is_some()).then_some(only.as_str());
+        return export::full_rows_from(stxn, t, relation, only, false, f);
+    }
+    // The changed rows once, then read twice.
+    let rows = export::rows_sql(stxn, t, relation, &only).map_err(src_err)?;
+    stxn.execute(&format!(
+        "CREATE OR REPLACE TEMP TABLE bw_changed AS {rows}"
+    ))
+    .map_err(src_err)?;
+    let part = |c: String| format!("(SELECT key FROM {diff} WHERE key IS NOT NULL AND {c})");
+    for (keys, sorted) in [
+        (part(format!("({fresh})")), true),
+        (part(format!("NOT coalesce(({fresh}), false)")), false),
+    ] {
+        export::full_rows_from(stxn, t, Some("bw_changed"), Some(&keys), sorted, f)?;
+    }
+    stxn.execute("DROP TABLE bw_changed").map_err(src_err)
+}
+
 struct Run<'a> {
     stxn: &'a mut SourceTxn,
     mapping: &'a VirtualMapping,
@@ -1374,8 +1413,8 @@ struct Run<'a> {
     scratch: &'a Path,
     /// By table (`node:Label`, `edge:TYPE`).
     plans: &'a BTreeMap<String, Plan>,
-    /// Rows go to the store in key order: every run but a first load, so two runs that write
-    /// the same rows give them the same ids.
+    /// Rows that take a new id go to the store first, in key order: every run but a first load
+    /// (see `changed_rows`).
     ordered: bool,
     /// Labels that gained or lost keys in this run.
     moved: HashSet<String>,
@@ -1523,17 +1562,15 @@ impl Run<'_> {
                     },
                 )?;
             } else if changed > 0 {
-                // Every key changed (a first load): one plain scan, no join.
-                let only = (changed < current || rows.is_some()).then_some(only.as_str());
                 in_batches(
                     self.batch,
                     |push| {
-                        export::full_rows_from(
+                        changed_rows(
                             self.stxn,
                             Table::Vertex(v),
                             rows.as_deref(),
-                            only,
-                            ordered,
+                            (&diff, "old_key IS NULL"),
+                            (ordered, changed == current),
                             push,
                         )
                     },
@@ -1661,8 +1698,8 @@ impl Run<'_> {
                          AND key NOT IN (SELECT key FROM bw_keys_{i}))"
                     );
                     if count(self.stxn, &format!("SELECT count(*) FROM {back}"))? > 0 {
-                        let source =
-                            export::rows_sql(self.stxn, Table::Edge(e), &back).map_err(src_err)?;
+                        let source = export::rows_sql(self.stxn, Table::Edge(e), None, &back)
+                            .map_err(src_err)?;
                         self.stxn
                             .execute(&format!(
                                 "CREATE OR REPLACE TEMP TABLE bw_back_{i} AS \
@@ -1698,12 +1735,12 @@ impl Run<'_> {
                 in_batches(
                     self.batch,
                     |push| {
-                        export::full_rows_from(
+                        changed_rows(
                             self.stxn,
                             Table::Edge(e),
                             rows.as_deref(),
-                            Some(&only),
-                            ordered,
+                            (&diff, MOVED),
+                            (ordered, false),
                             push,
                         )
                     },

@@ -262,12 +262,17 @@ pub fn keys_sql_from(
     Ok(sql_of(keyed_select(txn, table, relation, &r, items)))
 }
 
-/// Every column of the keyed rows of `table` whose canonical key `only` (a relation with a `key`
-/// column) holds.
-pub fn rows_sql(txn: &SourceTxn, table: Table<'_>, only: &str) -> Result<String, VirtualError> {
+/// Every column of the keyed rows of `table` (or of `relation`, a temporary table with its
+/// columns) whose canonical key `only` (a relation with a `key` column) holds.
+pub fn rows_sql(
+    txn: &SourceTxn,
+    table: Table<'_>,
+    relation: Option<&str>,
+    only: &str,
+) -> Result<String, VirtualError> {
     let r = Reader::of(txn, table.name())?;
     let items = vec![SelectItem::Star(vec![]), named(r.id(table.key()), "bw_key")];
-    let sql = sql_of(keyed_select(txn, table, None, &r, items));
+    let sql = sql_of(keyed_select(txn, table, relation, &r, items));
     Ok(format!(
         "SELECT s.* EXCLUDE (bw_key) FROM ({sql}) AS s WHERE s.bw_key IN (SELECT key FROM {only})"
     ))
