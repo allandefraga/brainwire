@@ -257,7 +257,9 @@ scalar index v2 rule. Do not open a store that has a full-text index with an
 older binary; `db check` detects the result.
 
 Checkpoints and backups need nothing new: the keys are ordinary `idx` entries,
-and statistics are rebuilt when a store or checkpoint opens.
+and the statistics are persisted in `meta` in the same write as each commit, so
+a store or checkpoint opens by reading one key per index. A store written before
+they were persisted is recounted once on open.
 
 ## Compatibility with Neo4j
 
@@ -279,25 +281,27 @@ The targets come from the design. The **measured** column comes from
 `scripts/bench_fulltext.py` at the commit named below, on a release build, as
 `BENCHMARKS.md` requires. A target that was missed stays visible.
 
-Run: 1,000,000 documents, seed 7, one run, release build of the source at
-`3847717` plus the benchmark script. Machine: Apple M5, 10 cores, 32 GiB RAM,
-Darwin 27.2.0 arm64, on AC power with low power mode off, local SSD. The server
-ran with a 1 GiB block cache, 256 MiB memtables and a 512 MiB query pool; its
-sampled RSS peaked at about 0.98 GB. The host was not otherwise idle (load
-average 8.3 over 15 minutes at the end, which includes the run), and each
-number is one run with its own samples, not several rounds. The raw report is
+Run: 1,000,000 documents, seed 7, release build of the source at `7e6f482`.
+Machine: Apple M5, 10 cores, 32 GiB RAM, Darwin 27.2.0 arm64, on AC power with
+low power mode off, local SSD. The server ran with a 1 GiB block cache, 256 MiB
+memtables and a 512 MiB query pool; its sampled RSS peaked at about 0.77 GB. The
+host was not otherwise idle (a local VM used about one core; load average 4 to
+7 during the runs). Both size readings follow the same 60 s settle and a server
+stop. The table shows the first of two runs; the second one, in the same
+conditions, built at 17,921 docs/s and matched every other row within a few
+percent. The raw report of the first run is
 [2026-12-04-fulltext-bm25-1m.json](benchmarks/2026-12-04-fulltext-bm25-1m.json).
 The corpus has 1,572,955,122 bytes of raw title and body text.
 
 | Measure | Target (not a measurement) | Measured | Result |
 | --- | --- | --- | --- |
-| Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 6,381 docs/s (156.7 s) | **Missed**, 3.1x slower |
-| Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.88 ms with, 0.59 ms without: 1.50x (p50 0.49 vs 0.30 ms) | Met |
-| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 2.40x: the store grew from 2.50 GB to 6.28 GB (+3.78 GB) for 1.57 GB of text. *Measured before symmetric settling; to be remeasured.* | **Missed** (to be remeasured). RocksDB was not force-compacted (no such command exists); the size was read after the server stopped, 60 s after the build |
-| Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.24 ms (p50 0.83 ms) | Met |
-| Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 91.5 ms (p50 75.6 ms); one common plus one rare term: 96.1 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
-| Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 2.04x (4.58 vs 2.24 ms); common 1.05x (95.9 vs 91.5 ms); common plus rare 0.99x | **Missed** by 2% on rare and mixed, at a few milliseconds in absolute terms |
-| Statistics rebuild on open, 1M documents | <= 0.5 s | Opening took 7.02 s with the index and 1.32 s without: 5.7 s more | **Missed**. This is an upper bound: the difference also includes opening the larger store |
+| Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 18,246 docs/s (54.8 s); second run 17,921 docs/s | **Missed** by 9%. The build analyzes on up to 8 threads; inserting about 150 posting keys per document into the memtable is single-threaded and is the largest remaining cost |
+| Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.54 ms with, 0.36 ms without: 1.51x (p50 0.43 vs 0.27 ms) | Met |
+| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 0.68x: the store grew from 0.89 GB to 1.96 GB (+1.07 GB) for 1.57 GB of text | Met. Read after the server stopped, without a forced compaction (no such command exists); a forced full compaction at 200,000 documents gave 0.64x |
+| Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.21 ms (p50 0.79 ms) | Met |
+| Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 87.6 ms (p50 74.8 ms); one common plus one rare term: 91.7 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
+| Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 1.43x (3.16 vs 2.21 ms); common 1.03x (90.7 vs 87.6 ms); common plus rare 1.00x | Met |
+| Statistics rebuild on open, 1M documents | <= 0.5 s | Opening took 0.53 s with the index and 0.23 s without: 0.30 s more | Met. An upper bound: the difference also includes opening the larger store. The statistics are persisted, so opening reads one key per index |
 | Rank agreement with Neo4j on the fixtures | overlap@10 >= 0.9, reported, not a gate | Not run | No Neo4j instance was available without credentials |
 
 All latencies include the Bolt round trip on the loopback interface and are
@@ -305,6 +309,11 @@ measured by the client. The "without index" commit is a second label with no
 index on the same server, written in alternation. Query samples are 40 rare and
 mixed queries and 20 of each common class, five timed rounds after one warm
 round. Each query returned 10 hits. Loading the 1M documents with their ACLs took 114 s.
+
+An earlier run, at `3847717`, measured 2.40x disk, 5.7 s more on open and a
+2.04x restricted ratio. Most of the disk and the open time was write-ahead log:
+every commit writes the small `meta` family, which rarely flushed and so kept
+every log file alive. The WAL is now capped at twice the memtable budget.
 
 ## Run the benchmark
 

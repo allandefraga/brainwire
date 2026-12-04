@@ -8,78 +8,78 @@
     "os": "Darwin 27.2.0 arm64"
   },
   "binary": "brainwire",
-  "load_s": 114.129653417,
+  "load_s": 113.567773,
   "raw_text_bytes": 1572955122,
   "bands": {
     "rare_terms": 58006,
     "common_terms": 40
   },
-  "store_bytes_without_index": 2496812894,
-  "open_s_without_index": 1.3175557499999968,
-  "build_s": 156.71638475000003,
-  "build_docs_per_s": 6380.953731131804,
+  "store_bytes_without_index": 892549895,
+  "open_s_without_index": 0.22624612499998875,
+  "build_s": 54.807421000000005,
+  "build_docs_per_s": 18245.704354525275,
   "indexed_documents": 1000000,
   "truncated_documents": 0,
-  "store_bytes_with_index": 6276814630,
-  "fulltext_bytes_over_raw_text": 2.4031211591045,
-  "open_s_with_index": 7.016242375000047,
-  "open_s_difference_upper_bound": 5.69868662500005,
+  "store_bytes_with_index": 1960530541,
+  "fulltext_bytes_over_raw_text": 0.678964473342425,
+  "open_s_with_index": 0.5250282079999806,
+  "open_s_difference_upper_bound": 0.29878208299999187,
   "commit_latency": {
     "with_index": {
       "n": 1000,
-      "p50_ms": 0.48779150000655136,
-      "p95_ms": 0.8806249999793181
+      "p50_ms": 0.43110400000045956,
+      "p95_ms": 0.5411249999838219
     },
     "without_index": {
       "n": 1000,
-      "p50_ms": 0.296957999978531,
-      "p95_ms": 0.585166999997
+      "p50_ms": 0.2682500000048549,
+      "p95_ms": 0.3588750000176333
     }
   },
   "queries_unrestricted": {
     "rare_mixed": {
       "n": 200,
-      "p50_ms": 0.8330204999822399,
-      "p95_ms": 2.2417499999960455,
+      "p50_ms": 0.7921669999575442,
+      "p95_ms": 2.209499999992204,
       "mean_hits": 10.0
     },
     "common": {
       "n": 100,
-      "p50_ms": 75.64412450003033,
-      "p95_ms": 91.46854099998336,
+      "p50_ms": 74.76568700002417,
+      "p95_ms": 87.63558300000795,
       "mean_hits": 10.0
     },
     "common_plus_rare": {
       "n": 100,
-      "p50_ms": 82.24604150001369,
-      "p95_ms": 96.05224999995698,
+      "p50_ms": 81.3591874999986,
+      "p95_ms": 91.72537500000999,
       "mean_hits": 10.0
     }
   },
   "queries_restricted": {
     "rare_mixed": {
       "n": 200,
-      "p50_ms": 2.248062500029846,
-      "p95_ms": 4.584167000018624,
+      "p50_ms": 1.29002100001685,
+      "p95_ms": 3.15720800000463,
       "mean_hits": 10.0
     },
     "common": {
       "n": 100,
-      "p50_ms": 76.65849999997931,
-      "p95_ms": 95.89295800003583,
+      "p50_ms": 77.00631299999827,
+      "p95_ms": 90.69283299999142,
       "mean_hits": 10.0
     },
     "common_plus_rare": {
       "n": 100,
-      "p50_ms": 86.55406250002784,
-      "p95_ms": 95.09737499996618,
+      "p50_ms": 82.59064550000517,
+      "p95_ms": 91.40570800002479,
       "mean_hits": 10.0
     }
   },
   "restricted_over_unrestricted_p95": {
-    "rare_mixed": 2.0449055425568017,
-    "common": 1.0483709147613196,
-    "common_plus_rare": 0.9900587961240759
+    "rare_mixed": 1.4289241910005748,
+    "common": 1.0348859435325852,
+    "common_plus_rare": 0.9965149556490212
   },
-  "server_rss_peak_bytes": 979959808
+  "server_rss_peak_bytes": 772145152
 }

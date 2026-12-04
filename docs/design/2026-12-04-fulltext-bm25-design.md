@@ -64,7 +64,8 @@ flowchart LR
   D --> C
   C --> M[in-memory stats<br/>updated under committer lock]
   R[replicated apply] --> M
-  O[open / recovery] -->|scan doc entries| M
+  C --> K[fulltext-stats keys<br/>same batch, no conflict]
+  O[open / recovery] -->|one key per index| M
 ```
 
 ### 1. Declaration and catalog
@@ -153,11 +154,23 @@ the total length (for avgdl), plus df per term.
 - **Replicated apply** computes the same delta by point-reading the document
   keys a batch touches before it applies them. Apply is serialized, and reads
   are bounded by batch entries.
-- **On open** the stats are rebuilt by scanning the document entries. A
-  1,000,000-document scan should take ≤ 0.5 s (target). They are also rebuilt
-  when the committer marks an ambiguous write (`unknown_write`). Nothing
-  persisted can drift. A checkpoint copies `idx` like every other family, and
-  stats are rebuilt when the checkpoint is opened.
+- **Persisted by the committer.** In the same RocksDB batch as each commit
+  that changes them, the committer writes the new totals of each touched index
+  to `fulltext-stats/<id>` in `meta`, while it holds its lock. These keys are
+  not in the transaction's writes, so they are not in the conflict history and
+  writers of different nodes never conflict on them; a user transaction cannot
+  write them, and a replicated batch that carries one is refused. Since they
+  land atomically with the keys they count, they are current after a crash, an
+  ambiguous write (`unknown_write`), a checkpoint or a replicated apply.
+  Rejected: a RocksDB merge operator (a custom operator, and still a recount
+  to validate it) and a periodic snapshot tagged with its sequence (a replay
+  log on mismatch).
+- **On open** the stats are read from those keys, one per index. A key that is
+  missing or unreadable (a store written before they were persisted) is
+  recounted from the document entries and persisted. A replicated batch that
+  changes the catalog recounts every index, since declarations and drops are
+  not staged by the batch. `db check` compares the in-memory and the persisted
+  stats with a recount.
 - **Rejected: a persisted counter key** (it serializes every indexed writer),
   **sharded counters** (batch writers touch every shard and conflict anyway),
   and **a RocksDB merge operator** (the `Txn` overlay, conflict checker,
@@ -351,9 +364,10 @@ compares.
 - Create writes the declaration as `Populating` plus a job key
   `fulltext-build/<id>`. `Database::index_step` gains the tag next to the
   existing four. Each batch reads nodes of the label by id range with
-  `get_for_update`, like `build_batch`. It stops at 256 nodes or 65,536
+  `get_for_update`, like `build_batch`. It stops at 1,024 nodes or 262,144
   posting keys, whichever comes first, and writes postings, document entries
-  and the stats delta. The last batch moves the index to `Ready`. The job
+  and the stats delta. It analyzes on up to 8 threads and hands the commit its
+  postings already in key order, outside the ordered overlay. The last batch moves the index to `Ready`. The job
   resumes after a restart. Writers maintain populating indexes, so the index is
   complete at the moment it becomes ready.
 - Drop removes the declaration and the in-memory stats on commit. The job
@@ -388,7 +402,8 @@ writers to use smaller batches, and an over-limit batch is refused as today.
   mutations and replicate unchanged. Followers update stats in the apply
   hook. Indexes are created offline before bootstrap, like other catalog
   changes.
-- **Checkpoints and backups** need nothing new. Stats are rebuilt on open.
+- **Checkpoints and backups** need nothing new. The persisted stats are copied
+  with `meta`.
 - **Downgrade:** an older binary ignores the unknown catalog field and stops
   maintaining postings. This matches the scalar v2 precedent ("do not
   downgrade"). `db check` detects the result; see owner decision 3.
