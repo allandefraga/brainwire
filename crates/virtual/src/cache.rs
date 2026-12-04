@@ -299,7 +299,7 @@ fn table(s: &str) -> String {
 }
 
 /// Each cache table: its name, the mapped source table, the columns copied and the sort order.
-fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[String])> {
+pub(crate) fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[String])> {
     fn distinct<'a>(cols: impl IntoIterator<Item = &'a String>) -> Vec<&'a String> {
         let mut out: Vec<&String> = vec![];
         for c in cols {

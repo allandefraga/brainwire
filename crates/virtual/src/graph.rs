@@ -35,6 +35,9 @@ struct Inner {
     source: DuckSource,
     column_types: ColumnTypes,
     temporal: BTreeMap<String, BTreeSet<String>>,
+    /// The same, per cache table and limited to the columns that copy holds: a copy keeps only
+    /// the mapped columns, so a temporal column the mapping does not use is not in it.
+    temporal_cached: BTreeMap<String, BTreeSet<String>>,
     property_types: discovery::PropertyTypes,
 }
 
@@ -107,6 +110,14 @@ impl VirtualGraph {
                 cache = Some(c);
             }
         }
+        let temporal_cached = crate::cache::copies(&mapping)
+            .into_iter()
+            .map(|(copy, table, cols, _)| {
+                let kept = temporal.get(table).into_iter().flatten();
+                let kept = kept.filter(|c| cols.contains(c)).cloned().collect();
+                (copy, kept)
+            })
+            .collect();
         Ok(Self {
             inner: Arc::new(Inner {
                 name: name.to_string(),
@@ -114,6 +125,7 @@ impl VirtualGraph {
                 source,
                 column_types,
                 temporal,
+                temporal_cached,
                 property_types,
                 cache,
             }),
@@ -524,7 +536,11 @@ impl VirtualTxn {
             visibility_filter: self.visibility.is_some(),
             snapshot: self.txn.snapshot(),
             column_types: g.column_types.clone(),
-            temporal: g.temporal.clone(),
+            temporal: if self.cache.is_some() {
+                g.temporal_cached.clone()
+            } else {
+                g.temporal.clone()
+            },
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
         };
         let t = translate(&parsed, &g.mapping, params, &options).map_err(|e| match e {
