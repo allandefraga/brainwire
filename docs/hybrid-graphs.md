@@ -86,9 +86,11 @@ How a `MATCH` runs:
   SQL statement on the attached source; the stored part runs as usual.
 - **Stored first (bind join)** when the stored part has an entity-id or index
   anchor, when the boundary node is already bound, or when the island has no
-  filter: the stored node keys go to DuckDB in batches, the first of at most 64
-  keys as bound values, later ones of up to 65,536 keys through a temporary key
-  table (binding one long list is slow in DuckDB).
+  filter: the stored node keys go to DuckDB in batches of up to 65,536 keys
+  (64 for the first batch when a later `LIMIT` without `ORDER BY` can stop the
+  query early). Up to 64 keys are bound values; more go through a temporary key
+  table (binding one long list is slow in DuckDB). Each batch costs about one
+  scan of an unsorted link table.
 - **Lake first (virtual anchor)** when the island has a filter and the stored
   part has no anchor: the fragment's rows bring the stored key, which is looked
   up in the stored primary-key index. A link whose stored node does not exist
@@ -153,4 +155,8 @@ an attached name, and `db.labels()` / `db.schema()` listing the virtual labels.
 `benchmarks/hybrid/` runs the design's goals G1 to G6 interleaved: a stored
 label A, a virtual label B and a link L from A to B, against the same query on
 an all-virtual graph, and stored queries with and without the attachment. See
-its README for the numbers measured on a 1,000,000-row dataset.
+its README for the numbers measured on a 1,000,000-row dataset: one stored key
+to its virtual neighbour 13.6 ms (all-virtual 17.7 ms), a lake-first query with
+`LIMIT 100` 37.9 ms (65.5 ms), and stored queries unchanged by the attachment;
+counting the neighbours of 10,000 stored keys took 267 ms against 80.9 ms for the
+all-virtual count, above the 2x goal (M2 pushes the aggregate into SQL).

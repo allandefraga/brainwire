@@ -504,7 +504,7 @@ fn explain_shows_the_fragments_without_key_values() {
         "{text}"
     );
     assert!(
-        text.contains("BindJoin") && text.contains("bw_keys"),
+        text.contains("BindJoin") && text.contains("bw_keys") && text.contains("keys 65536"),
         "{text}"
     );
     assert!(!text.contains("'c1'"), "{text}");

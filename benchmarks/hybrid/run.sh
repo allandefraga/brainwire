@@ -14,8 +14,11 @@ PY=${PYTHON:-python3}
 PORT=${PORT:-27941}
 mkdir -p "$OUT"
 serve() {
-  BRAINWIRE_SERVER_DATA_DIR="$DATA" BRAINWIRE_SERVER_LISTEN="127.0.0.1:$PORT" \
-    ${AUTH_FILE:+BRAINWIRE_SERVER_AUTH_FILE="$AUTH_FILE"} "$BIN" serve >"$OUT/$1.serve.log" 2>&1 &
+  (
+    export BRAINWIRE_SERVER_DATA_DIR="$DATA" BRAINWIRE_SERVER_LISTEN="127.0.0.1:$PORT"
+    if [ -n "${AUTH_FILE:-}" ]; then export BRAINWIRE_SERVER_AUTH_FILE="$AUTH_FILE"; fi
+    exec "$BIN" serve >"$OUT/$1.serve.log" 2>&1
+  ) &
   echo $!
 }
 for round in $(seq 1 "$ROUNDS"); do

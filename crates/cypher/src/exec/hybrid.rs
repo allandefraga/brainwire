@@ -353,6 +353,9 @@ pub(super) struct RemotePlan {
     pub filter: Vec<Expr>,
     /// Pushed conjuncts, for `EXPLAIN`.
     pub pushed: usize,
+    /// Keys of the first bind-join batch: [`FIRST_BATCH`] when a later `LIMIT` without
+    /// `ORDER BY` can stop the query early, else [`BATCH`] (each batch costs a scan).
+    pub first_batch: usize,
 }
 
 pub(super) struct Boundary {
@@ -523,7 +526,7 @@ pub(super) fn remote(
         }
         buffer.rows.push((row, key));
         let limit = if buffer.batches == 0 {
-            FIRST_BATCH
+            remote.first_batch
         } else {
             BATCH
         };
@@ -797,6 +800,7 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
 
 fn has_exists(query: &Query) -> bool {
     // Pattern predicates may name stored labels; leave them to the hybrid planner.
+    // ponytail: scans the Debug text; walk the expressions if this shows up in a profile.
     format!("{query:?}").contains("Exists(")
 }
 
@@ -1332,6 +1336,7 @@ impl Planner<'_, '_, '_> {
             binds,
             filter: vec![],
             pushed: pushed_count,
+            first_batch: FIRST_BATCH,
         };
         let mut ops = vec![];
         match (&boundary, bind) {
@@ -1418,6 +1423,21 @@ fn conjuncts_of(e: Expr, out: &mut Vec<Expr>) {
             conjuncts_of(*b, out);
         }
         e => out.push(e),
+    }
+}
+
+/// Rule 6: a bind join starts with a small batch only when a later `LIMIT` without `ORDER BY`
+/// or aggregation can stop the pipeline; otherwise its first batch is a full one.
+pub(super) fn tune(plan: &mut Plan) {
+    for part in &mut plan.parts {
+        for i in 0..part.ops.len() {
+            let stops = part.ops[i + 1..].iter().any(|op| {
+                matches!(op, Op::Project(p) if p.limit.is_some() && p.order.is_empty() && p.aggregate.is_none())
+            });
+            if let Op::Remote(r) = &mut part.ops[i] {
+                r.first_batch = if stops { FIRST_BATCH } else { BATCH };
+            }
+        }
     }
 }
 
@@ -1552,7 +1572,8 @@ pub(super) fn explain(
                         (
                             "BindJoin",
                             format!(
-                                "keys {FIRST_BATCH} then {BATCH}, {} pushed, {} local filters",
+                                "keys {} then {BATCH}, {} pushed, {} local filters",
+                                r.first_batch,
                                 r.pushed,
                                 r.filter.len()
                             ),

@@ -455,11 +455,15 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
     if parts.len() > 1 && parts.iter().any(|p| p.ops.iter().any(Op::is_write)) {
         return Err(unsupported("writes inside UNION"));
     }
-    Ok(Plan {
+    let mut plan = Plan {
         parts,
         union_all,
         vars: planner.vars,
-    })
+    };
+    if planner.remotes > 0 {
+        super::hybrid::tune(&mut plan);
+    }
+    Ok(plan)
 }
 
 impl Planner<'_, '_, '_> {
