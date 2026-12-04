@@ -246,8 +246,11 @@ used per Bolt transaction. Element ids are `v:<Label>:<entity_id>` for nodes and
 EXPLAIN MATCH (c:Customer) RETURN c.name
 ```
 
-returns one row with the columns `tier`, `source`, `snapshot` and `sql`, for example
-`pushdown`, `duckdb`, null and `SELECT "n0"."name" AS "c0" FROM "customers" AS "n0" WHERE ("n0"."id" IS NOT NULL)`.
+returns one row with the columns `tier`, `source`, `snapshot`, `sql` and
+`cache`, for example `pushdown`, `duckdb`, null,
+`SELECT "n0"."name" AS "c0" FROM "customers" AS "n0" WHERE ("n0"."id" IS NOT NULL)`
+and `false`. `cache` is `true` when the transaction reads the local cache
+(section 13).
 
 ## 6. Permissions
 
@@ -513,8 +516,9 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
 
 ## 12. Limits
 
-- Pushdown only: multi-hop patterns run as SQL joins, with no local topology
-  index and no cost guard yet.
+- Pushdown only: multi-hop patterns run as SQL joins, with no topology index
+  and no cost guard yet. The local cache (section 13) makes those joins prune by
+  sorted row groups; it is not an adjacency index.
 - A `UNION ALL` expansion (section 7) is bounded by 64 table combinations per
   clause and 150 table references per query, but a large result can still reach
   the DuckDB memory limit and fail with the memory error.
@@ -548,3 +552,111 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   graph with them for three readers (CI job `virtual`), on three fixtures: one
   file, a per-type table layout, and the same layout as a directory of files.
   The design's performance targets have not been measured.
+
+## 13. Local cache
+
+Opt in per graph with `"cache": true` at the top of the mapping (or of the
+companion JSON of the DDL form); the default is `false`.
+
+```json
+{"version": "1", "source": {"kind": "duckdb", "path": "/data/export"}, "cache": true, "nodes": [...]}
+```
+
+### Why
+
+A pattern anchored on one node,
+`MATCH (e:Usuario {entity_id: $a})-[r1]-(m)-[r2]-(x) RETURN m, r2, x LIMIT 51`,
+over 4 labels and 4 relationship types of 1,000,000 rows each (UUID keys) in
+DuckDB files, costs about 98 ms: every table reference is a full scan with a
+filter (about 14 ms each at 2 threads), because the source files are unsorted
+and have no index. The same SQL over local copies of the same tables, each node
+table sorted by its key and each edge table stored twice (sorted by its source
+columns and by its target columns), with DuckDB `ROW_GROUP_SIZE 4096`, reading
+the copy sorted by the joined endpoint, returns identical rows in about 15 ms:
+DuckDB's join filters skip row groups by their min/max. 16,384-row groups gave
+20.6 ms and 2,048 gave 18.1 ms (with a slower build); a sorted Parquet copy gave
+604 ms (no pruning across the join, metadata read again), so the cache is a
+DuckDB file. Building the 12 copies of 8M rows took 6.5 s. Through the server
+over Bolt (release build, median of 15), the same query went from 102 ms to
+17 ms with the cache, and from 126 ms to 26 ms for a restricted reader, with
+identical rows; the cache of those 8 tables took 1.9 GB. The cache also keeps
+a remote source (object storage, an exported warehouse) off the network for
+traversals.
+
+### What is copied
+
+```mermaid
+graph LR
+  S[(Source tables)] -->|"mapped columns,<br/>ORDER BY key"| N["n:&lt;table&gt;"]
+  S -->|"ORDER BY source columns"| ES["s:&lt;TYPE&gt;:&lt;table&gt;"]
+  S -->|"ORDER BY target columns"| ET["t:&lt;TYPE&gt;:&lt;table&gt;"]
+  N & ES & ET --> F["bwcache_&lt;n&gt;.duckdb<br/>4,096-row groups"]
+```
+
+One DuckDB file per build under `data_dir/.vgraphs/.cache/<graph>/` (directory
+0700, files 0600):
+
+- each node table: its mapped columns (key, properties, ACL columns, document
+  id column) sorted by the key;
+- each edge table: its mapped columns (key, source and target columns,
+  properties) twice, once sorted by the source columns and once by the target
+  columns.
+
+Table names come from the mapped name, with `/` for its dots (`n:`, `s:<TYPE>:`,
+`t:<TYPE>:` prefixes). Temporal columns are copied as they are. The disk taken
+is about the size of the mapped columns, edges twice.
+
+A node reference reads its node copy. An edge in a hop reads the copy sorted by
+the endpoint the join starts from (an incoming hop reads the copy by target);
+everywhere else, including an undirected hop over a self-typed edge, the copy by
+source. The ACL filter and the temporal conversion apply as on the source.
+
+### Snapshot rule
+
+A transaction reads the cache only when it was built from exactly the snapshot
+the transaction reads:
+
+| Source | Cache key |
+| --- | --- |
+| `duckdb` (file or directory) | fixed until restart (files added later are seen after a restart), one build at start |
+| `ducklake` | the transaction's pinned snapshot id |
+| `files` | a hash of the transaction's pinned Delta versions and Parquet file lists |
+
+```mermaid
+sequenceDiagram
+  participant T as Transaction
+  participant C as Cache
+  participant B as Build
+  T->>C: begin (key K)
+  alt ready cache built at K
+    C-->>T: read the cache (EXPLAIN cache: true)
+  else no cache or another key
+    C-->>T: read the source (EXPLAIN cache: false)
+    C->>B: build at K (one at a time; the latest request waits)
+    B-->>C: attach read-only as bwcache_n
+  end
+```
+
+When the key differs, or no cache is ready, the transaction reads the source as
+before and a rebuild for its key starts in the background. One build runs per
+graph at a time; a request during a build is remembered (the latest key only)
+and runs after it. A failed build is logged with the graph name, reads stay on
+the source, and the next request retries it. A build runs in its own in-memory
+DuckDB with the source's memory, thread, spill and extension settings, reads the
+source read-only at the key's snapshot, and writes a temp file that is
+checkpointed and renamed into place; the serving instance attaches it read-only
+as `bwcache_<n>`. A transaction holds the generation it started with until it
+ends, so a rebuild never changes what an open transaction reads; a generation
+neither current nor held is detached and its file deleted. Server start deletes
+every cache file and builds again: the cache is derived data.
+
+### Limits
+
+- A build reads every mapped table in full; until it finishes, reads go to the
+  source. A source that changes often (a DuckLake catalog written every few
+  seconds, a Parquet directory with steady appends) rebuilds as often and may
+  rarely be served from the cache.
+- The build runs beside the serving queries with the same memory limit, so the
+  source's DuckDB memory can be used twice while it runs.
+- `vgraph materialize` and `vgraph create` read the source; only the serving
+  process builds and reads the cache.

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Virtual graphs can keep a local sorted cache (`"cache": true` in the mapping):
+  the mapped columns of every table in a DuckDB file under
+  `data_dir/.vgraphs/.cache/`, node tables sorted by key and edge tables twice
+  (by source, by target), in 4,096-row groups. A two-hop pattern from one node
+  over 1,000,000-row tables went from 102 ms to 17 ms over Bolt (126 ms to
+  26 ms for a restricted reader). A transaction reads
+  the cache only when it was built from its own snapshot; otherwise it reads the
+  source and a rebuild starts in the background. EXPLAIN gains a `cache` column.
 - Virtual graphs have a `files` source: Parquet (a file, a glob or a
   Hive-partitioned directory) and Delta tables, local or in S3, GCS or Azure
   storage, read in place through DuckDB. Each Bolt transaction pins a Delta
