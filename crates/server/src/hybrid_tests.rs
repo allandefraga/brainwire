@@ -1193,3 +1193,28 @@ fn offline_cypher_refuses_attached_names() {
     )
     .unwrap();
 }
+
+/// `hgraph status` runs the checks the server runs at start: a stored name added after
+/// attach is reported failed (exit 1), not ok.
+#[test]
+fn hgraph_status_reports_what_the_server_would_fail() {
+    let mut fx = fixture(Kind::File).unwrap();
+    fx.dbs = None;
+    let (report, ok) = crate::admin::hgraph_report(&fx.config, "crm").unwrap();
+    assert!(ok, "{report}");
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let added: brainwire_core::schema::GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Order","properties":["status"]}],"edges":[]}"#,
+        )
+        .unwrap();
+        dbs.get("crm").unwrap().apply_ontology(&added).unwrap();
+    }
+    let (report, ok) = crate::admin::hgraph_report(&fx.config, "crm").unwrap();
+    assert!(!ok, "{report}");
+    assert_eq!(report["status"], "failed");
+    assert!(
+        report["error"].as_str().unwrap().contains("Order"),
+        "{report}"
+    );
+}

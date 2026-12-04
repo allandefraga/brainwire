@@ -1033,28 +1033,13 @@ pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Re
     Ok(())
 }
 
-/// `brainwire hgraph status`: the stored definition and whether its source opens now.
+/// `brainwire hgraph status`: the stored definition and the checks the server runs at start
+/// (definition, names clashing with the stored catalog, the source, the link tables). Exits 1
+/// when the server would keep the attachment failed.
 #[cfg(feature = "virtual-duckdb")]
 pub fn hgraph_status(name: &str, json: bool, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
-    let def = brainwire_virtual::hybrid::load(&config.server.data_dir, name)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("graph {name:?} has no attachment"))?;
-    let attached = def.attach.first().cloned().unwrap_or_default();
-    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
-    let source = brainwire_virtual::catalog::load_one(&config.server.data_dir, &attached)
-        .map_err(|e| e.to_string())
-        .and_then(|m| {
-            brainwire_virtual::graph::VirtualGraph::open(&attached, m, &options)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        });
-    let report = serde_json::json!({
-        "graph": name,
-        "definition": def,
-        "status": if source.is_ok() { "ok" } else { "failed" },
-        "error": source.err().map(|e| redact_secrets(&e)),
-    });
+    let (report, ok) = hgraph_report(&config, name)?;
     if json {
         println!("{report}");
     } else {
@@ -1063,7 +1048,71 @@ pub fn hgraph_status(name: &str, json: bool, config: Option<&Path>) -> Result<()
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     }
-    Ok(())
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "graph {name}: the attachment would not load: {}",
+            report["error"].as_str().unwrap_or("")
+        ))
+    }
+}
+
+/// The `hgraph status` report and whether the attachment would load.
+#[cfg(feature = "virtual-duckdb")]
+pub(crate) fn hgraph_report(
+    config: &crate::config::Config,
+    name: &str,
+) -> Result<(serde_json::Value, bool), String> {
+    use brainwire_virtual::hybrid::Attached;
+    let data_dir = &config.server.data_dir;
+    let def = brainwire_virtual::hybrid::load(data_dir, name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("graph {name:?} has no attachment"))?;
+    // The stored catalog needs the store; with a server running it is not checked here.
+    let catalog = crate::databases::Databases::open_existing(config, name)
+        .and_then(|db| db.catalog().map_err(|e| e.to_string()));
+    let (stored, catalog_note) = match &catalog {
+        Ok(c) => (
+            Some((
+                c.iter()
+                    .flat_map(|c| c.node_types.iter().map(|t| t.label.clone()))
+                    .collect(),
+                c.iter()
+                    .flat_map(|c| c.edge_types.iter().map(|t| t.name.clone()))
+                    .collect(),
+            )),
+            "checked".to_string(),
+        ),
+        Err(e) => (None, format!("not checked: {e}")),
+    };
+    type Names = std::collections::BTreeSet<String>;
+    let stored: Option<(Names, Names)> = stored;
+    let checked = match def.attach.first() {
+        None => Err("the hybrid definition attaches no virtual graph".to_string()),
+        Some(attached) => brainwire_virtual::catalog::load_one(data_dir, attached)
+            .map_err(|e| format!("virtual graph {attached}: {e}"))
+            .and_then(|mapping| {
+                let options = crate::databases::duck_options(config, crate::databases::CLI_SPILL);
+                let graph = brainwire_virtual::graph::VirtualGraph::open(
+                    attached,
+                    mapping.clone(),
+                    &options,
+                )
+                .map_err(|e| format!("virtual graph {attached}: {e}"));
+                Attached::checked(&def, &mapping, graph, stored.as_ref().map(|(l, t)| (l, t)))
+                    .map(|_| ())
+                    .map_err(|(_, why)| why)
+            }),
+    };
+    let report = serde_json::json!({
+        "graph": name,
+        "definition": def,
+        "status": if checked.is_ok() { "ok" } else { "failed" },
+        "error": checked.as_ref().err().map(|e| redact_secrets(e)),
+        "stored_catalog": catalog_note,
+    });
+    Ok((report, checked.is_ok()))
 }
 
 /// `brainwire hgraph detach`: removes the attachment; both graphs are untouched.

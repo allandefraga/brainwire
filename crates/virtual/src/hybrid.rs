@@ -432,6 +432,55 @@ mod runtime {
             }
         }
 
+        /// The checks the server runs at start, shared with `hgraph status`: names the
+        /// stored catalog also holds, the definition against that catalog (when `stored` is
+        /// given), and the link tables. `Err` carries the failed attachment and the detailed
+        /// reason (for the log or an operator; the attachment's own message is shorter).
+        #[allow(clippy::result_large_err)]
+        pub fn checked(
+            def: &HybridDefinition,
+            mapping: &VirtualMapping,
+            graph: Result<VirtualGraph, String>,
+            stored: Option<(&BTreeSet<String>, &BTreeSet<String>)>,
+        ) -> Result<Self, (Self, String)> {
+            let attached_name = def.attach.first().cloned().unwrap_or_default();
+            let (clashes, invalid) = match stored {
+                Some((labels, types)) => (
+                    def.clashes(mapping, labels, types),
+                    def.validate(mapping, labels, types).err(),
+                ),
+                None => (BTreeSet::new(), None),
+            };
+            let graph = if !clashes.is_empty() {
+                Err(format!(
+                    "{} named both in the stored graph and in {attached_name}; remove the name from one side",
+                    clashes.iter().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            } else if let Some(error) = invalid {
+                Err(format!("the hybrid definition is invalid: {error}"))
+            } else {
+                graph
+            };
+            let attached = match Self::new(def, mapping, graph) {
+                Ok(a) => a,
+                Err(error) => {
+                    let why = "a link table cannot be described (see the server log)";
+                    let failed = Self::new(def, mapping, Err(why.into()))
+                        .unwrap_or_else(|e| Self::unavailable(&attached_name, e.to_string()))
+                        .with_clashes(clashes);
+                    return Err((failed, error.to_string()));
+                }
+            }
+            .with_clashes(clashes);
+            match attached.status() {
+                Ok(()) => Ok(attached),
+                Err(why) => {
+                    let why = why.to_string();
+                    Err((attached, why))
+                }
+            }
+        }
+
         /// Marks names the stored catalog also holds; queries naming them fail.
         pub fn with_clashes(mut self, clashes: BTreeSet<String>) -> Self {
             self.clashes = clashes;
