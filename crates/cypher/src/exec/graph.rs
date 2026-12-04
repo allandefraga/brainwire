@@ -9,10 +9,20 @@ pub(super) fn acl_property(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("acl_"))
 }
 
-/// The node a label scan is positioned on: (transaction address, node id,
-/// value pointer, value length). Set only by [`with_scanned_node`] for the
-/// duration of the scan callback, while RocksDB keeps the value pinned.
-type ScannedNode = Option<(usize, NodeId, *const u8, usize)>;
+/// The node a label scan is positioned on. Set only by [`with_scanned_node`]
+/// for the duration of the scan callback, while RocksDB keeps the value pinned.
+#[derive(Clone, Copy)]
+struct Scanned {
+    /// Address of the transaction whose view produced `value`.
+    txn: usize,
+    id: NodeId,
+    value: *const u8,
+    len: usize,
+    /// The visibility decided for this node, with the address of the policy
+    /// it was decided under: nothing can change it inside the callback.
+    visible: Option<(usize, bool)>,
+}
+type ScannedNode = Option<Scanned>;
 
 thread_local! {
     static SCANNED: std::cell::Cell<ScannedNode> = const { std::cell::Cell::new(None) };
@@ -35,25 +45,34 @@ pub(super) fn with_scanned_node<R>(
             SCANNED.with(|cell| cell.set(self.0));
         }
     }
-    let txn = ctx.txn as *const Txn<'_> as usize;
-    let current = Some((txn, id, value.as_ptr(), value.len()));
+    let current = Some(Scanned {
+        txn: ctx.txn as *const Txn<'_> as usize,
+        id,
+        value: value.as_ptr(),
+        len: value.len(),
+        visible: None,
+    });
     let _restore = Restore(SCANNED.with(|cell| cell.replace(current)));
     f()
+}
+
+/// The scan entry for `id` in this context's transaction, if there is one.
+fn scanned_entry(ctx: &Context<'_, '_>, id: NodeId) -> Option<Scanned> {
+    SCANNED
+        .with(std::cell::Cell::get)
+        .filter(|entry| entry.txn == ctx.txn as *const Txn<'_> as usize && entry.id == id)
 }
 
 /// Apply `read` to the scanned value of `id` when this thread's pipeline is
 /// running inside the scan callback of that node in this same transaction.
 fn scanned_node<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let (txn, scanned, ptr, len) = SCANNED.with(std::cell::Cell::get)?;
-    if txn != ctx.txn as *const Txn<'_> as usize || scanned != id {
-        return None;
-    }
+    let Scanned { value, len, .. } = scanned_entry(ctx, id)?;
     // SAFETY: `with_scanned_node` set this entry from a `&[u8]` borrowed for
     // the whole call it wraps and restores the previous entry when that call
     // ends, so a set entry always points at a live, unmodified value. The
     // transaction check keeps a different snapshot on this thread from using
     // it, and the slice does not escape `read`.
-    Some(read(unsafe { std::slice::from_raw_parts(ptr, len) }))
+    Some(read(unsafe { std::slice::from_raw_parts(value, len) }))
 }
 
 pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
@@ -61,20 +80,38 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
     match ctx.visibility {
         None => Ok(true),
         Some(policy) => {
-            let charge = |bytes| ctx.budget.charge(bytes);
-            if let Some(visible) = scanned_node(ctx, id, |value| {
+            let key = policy as *const ReadVisibility as usize;
+            match scanned_entry(ctx, id).map(|entry| entry.visible) {
+                Some(Some((decided, visible))) if decided == key => return Ok(visible),
+                Some(_) => {}
+                None => {
+                    return node_visible_with_control::<ExecError>(
+                        ctx.txn,
+                        ctx.catalog,
+                        id,
+                        policy,
+                        |bytes| ctx.budget.charge(bytes),
+                    )
+                }
+            }
+            let visible = scanned_node(ctx, id, |value| {
                 node_bytes_visible_with_control::<ExecError>(
                     ctx.txn,
                     ctx.catalog,
                     id,
                     value,
                     policy,
-                    charge,
+                    |bytes| ctx.budget.charge(bytes),
                 )
-            }) {
-                return visible;
-            }
-            node_visible_with_control::<ExecError>(ctx.txn, ctx.catalog, id, policy, charge)
+            })
+            .expect("entry checked above")?;
+            SCANNED.with(|cell| {
+                if let Some(mut entry) = cell.get().filter(|entry| entry.id == id) {
+                    entry.visible = Some((key, visible));
+                    cell.set(Some(entry));
+                }
+            });
+            Ok(visible)
         }
     }
 }
