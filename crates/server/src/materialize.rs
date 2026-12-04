@@ -556,8 +556,11 @@ pub fn materialize(
         .find(|(name, _)| name == virtual_name)
         .map(|(_, m)| m)
         .ok_or_else(|| format!("virtual graph {virtual_name:?} does not exist"))?;
-    let source = DuckSource::open(&mapping.source, &crate::databases::duck_options(config))
-        .map_err(src_err)?;
+    let source = DuckSource::open(
+        &mapping.source,
+        &crate::databases::duck_options(config, crate::databases::CLI_SPILL),
+    )
+    .map_err(src_err)?;
     // One pinned source transaction for the whole run.
     let mut stxn = source.begin(None).map_err(src_err)?;
     let ontology = export::ontology(
@@ -628,7 +631,7 @@ pub fn materialize(
             &catalog,
             &mapping,
             (&dir, &work),
-            &crate::databases::duck_options(config),
+            &crate::databases::duck_options(config, crate::databases::CLI_SPILL),
         )?;
         dir
     } else {

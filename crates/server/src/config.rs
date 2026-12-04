@@ -51,7 +51,8 @@ pub struct ServerSection {
     /// N graphs can use N times this on top of it. A join, sort or aggregate that needs more
     /// spills to disk up to `virtual_duckdb_spill_mib`, then fails with the memory error.
     pub virtual_duckdb_memory_mib: u64,
-    /// Disk a virtual graph's DuckDB may spill to, in MiB, under `data_dir/.vgraphs/.spill`;
+    /// Disk a virtual graph's DuckDB may spill to, in MiB, under `data_dir/.vgraphs/.spill`
+    /// (`serve/` for the server, `cli/` for `vgraph` commands);
     /// 0 turns spilling off.
     pub virtual_duckdb_spill_mib: u64,
     /// DuckDB threads per virtual graph; 0 picks half the cores, at most 8.

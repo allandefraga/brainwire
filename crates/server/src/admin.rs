@@ -655,8 +655,11 @@ pub fn vgraph_create(
         .source
         .resolve_paths(&cwd)
         .map_err(|e| e.to_string())?;
-    let source = DuckSource::open(&parsed.source, &crate::databases::duck_options(&config))
-        .map_err(|e| e.to_string())?;
+    let source = DuckSource::open(
+        &parsed.source,
+        &crate::databases::duck_options(&config, crate::databases::CLI_SPILL),
+    )
+    .map_err(|e| e.to_string())?;
     let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
     catalog::save(data_dir, name, &parsed).map_err(|e| e.to_string())?;
     println!("virtual graph {name} ready");
@@ -678,7 +681,7 @@ fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::V
 pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::{catalog, check, duck::DuckSource};
     let config = load_config(config)?;
-    let options = crate::databases::duck_options(&config);
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
     let mut definitions = catalog::load_all(&config.server.data_dir).map_err(|e| e.to_string())?;
     if let Some(name) = name {
         definitions.retain(|(defined, _)| defined == name);

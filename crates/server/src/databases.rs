@@ -66,8 +66,17 @@ fn resources(config: &Config) -> Result<Resources, String> {
     }))
 }
 
+/// The spill base of each process kind under `data_dir/.vgraphs/.spill/`: the server clears its
+/// own at start, so a CLI command running beside it keeps its spill files.
 #[cfg(feature = "virtual-duckdb")]
-pub(crate) fn duck_options(config: &Config) -> brainwire_virtual::duck::DuckOptions {
+pub(crate) const SERVE_SPILL: &str = "serve";
+#[cfg(feature = "virtual-duckdb")]
+pub(crate) const CLI_SPILL: &str = "cli";
+
+/// DuckDB options of a virtual graph source; `spill` is [`SERVE_SPILL`] or [`CLI_SPILL`]. Each
+/// source still spills in its own temporary directory under that base.
+#[cfg(feature = "virtual-duckdb")]
+pub(crate) fn duck_options(config: &Config, spill: &str) -> brainwire_virtual::duck::DuckOptions {
     let threads = match config.server.virtual_duckdb_threads {
         0 => std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8) as u16),
         n => n,
@@ -77,7 +86,9 @@ pub(crate) fn duck_options(config: &Config) -> brainwire_virtual::duck::DuckOpti
         threads,
         extension_dir: config.server.virtual_duckdb_extension_dir.clone(),
         spill: Some((
-            brainwire_virtual::catalog::definitions_dir(&config.server.data_dir).join(".spill"),
+            brainwire_virtual::catalog::definitions_dir(&config.server.data_dir)
+                .join(".spill")
+                .join(spill),
             config.server.virtual_duckdb_spill_mib,
         )),
     }
@@ -287,11 +298,12 @@ impl Databases {
     /// error, so one missing file never blocks the stored graphs or the other virtual graphs.
     #[cfg(feature = "virtual-duckdb")]
     fn load_virtuals(&mut self, config: &Config) -> Result<(), String> {
-        let options = duck_options(config);
-        // Spill files of a previous process that did not close cleanly, and every local cache
-        // (derived data, rebuilt below for each graph that asks for one).
+        let options = duck_options(config, SERVE_SPILL);
+        // Spill files of a previous server that did not close cleanly (not a CLI command's, which
+        // may be running now), and every local cache (derived data, rebuilt below for each graph
+        // that asks for one).
         let vgraphs = brainwire_virtual::catalog::definitions_dir(&self.data_dir);
-        let _ = fs::remove_dir_all(vgraphs.join(".spill"));
+        let _ = fs::remove_dir_all(vgraphs.join(".spill").join(SERVE_SPILL));
         let cache_root = vgraphs.join(".cache");
         let _ = fs::remove_dir_all(&cache_root);
         // The catalog-inspection store: private, in the dot-prefixed definitions directory that no
@@ -472,6 +484,29 @@ mod tests {
         config.server.checkpoint_dir = Some(dir.path().join("backups"));
         assert!(Databases::open_existing(&config, "ledger").is_err());
         assert!(!config.server.data_dir.join("default").exists());
+    }
+
+    #[cfg(feature = "virtual-duckdb")]
+    #[test]
+    fn server_start_clears_only_its_own_spill_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(&dir.path().join("data"));
+        let spill =
+            brainwire_virtual::catalog::definitions_dir(&config.server.data_dir).join(".spill");
+        let (serve, cli) = (
+            spill.join(SERVE_SPILL).join("spill-old"),
+            spill.join(CLI_SPILL).join("spill-running"),
+        );
+        for d in [&serve, &cli] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("block"), b"x").unwrap();
+        }
+        drop(Databases::open_all(&config).unwrap());
+        assert!(!serve.exists());
+        assert!(cli.join("block").exists());
+        let opts = |s| duck_options(&config, s).spill.unwrap().0;
+        assert_eq!(opts(SERVE_SPILL), spill.join("serve"));
+        assert_eq!(opts(CLI_SPILL), spill.join("cli"));
     }
 
     #[test]

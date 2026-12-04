@@ -62,9 +62,12 @@ for a Delta table, `httpfs` for any remote path, `aws` for `s3://` paths and
 Each virtual graph opens its own DuckDB instance with these limits, so N graphs
 can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
 A join, sort or aggregate that needs more than the memory limit spills to a
-private directory, `data_dir/.vgraphs/.spill/`, up to `virtual_duckdb_spill_mib`
-per graph; the directory is removed when the graph closes and cleared at
-startup. Past that cap, or with spilling off, the query fails with the memory
+private directory up to `virtual_duckdb_spill_mib` per graph: each source
+spills in its own temporary directory under `data_dir/.vgraphs/.spill/serve/`
+for the server and `data_dir/.vgraphs/.spill/cli/` for `vgraph status`,
+`create` and `materialize`. A source's directory is removed when it closes,
+and the server clears `serve/` at startup; it never touches `cli/`, so a
+command running beside the server keeps its spill files. Past that cap, or with spilling off, the query fails with the memory
 error (`Neo.TransientError.General.MemoryPressure`, message `virtual graph
 source out of memory (server.virtual_duckdb_memory_mib)`). A hash join builds
 over a whole table, and every thread builds its own part: on tables of
