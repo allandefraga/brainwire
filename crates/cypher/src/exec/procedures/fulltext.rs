@@ -1,7 +1,9 @@
 //! `db.index.fulltext.queryNodes`: exact BM25F top-K over the posting ranges,
 //! document at a time, with the ACL checked as candidates enter the heap.
 use super::*;
-use brainwire_core::fulltext::{parse_query, Occur, QueryError, B, DEFAULT_LIMIT, K1, MAX_WINDOW};
+use brainwire_core::fulltext::{
+    parse_query, Occur, QueryError, B, DEFAULT_LIMIT, K1, MAX_FIELDS, MAX_WINDOW,
+};
 use brainwire_core::schema::{FulltextIndex, FulltextState};
 use brainwire_store::fulltext::{decode_posting, key_node, population_percent, term_prefix};
 use brainwire_store::txn::Cf;
@@ -10,7 +12,9 @@ use std::{cmp::Ordering, collections::BinaryHeap, collections::VecDeque};
 pub(super) const NAME: &str = "db.index.fulltext.queryNodes";
 /// Postings one cursor holds at a time; charged up front at `REFILL_BYTES` each.
 const REFILL: usize = 256;
-const REFILL_BYTES: usize = 96;
+/// Worst-case buffered posting: every field of a 16-field index with two
+/// 5-byte varints, plus the buffer slot.
+const REFILL_BYTES: usize = MAX_FIELDS * (1 + 5 + 5) + std::mem::size_of::<(NodeId, Vec<u8>)>();
 const HIT_BYTES: usize = 64;
 
 pub(super) struct Query<'a> {
@@ -115,8 +119,6 @@ struct Cursor {
     buffer: VecDeque<(NodeId, Vec<u8>)>,
     next: Option<Vec<u8>>,
     exhausted: bool,
-    /// Postings consumed: df of a term counted while merging.
-    seen: u64,
 }
 
 impl Cursor {
@@ -151,7 +153,6 @@ impl Cursor {
     }
 
     fn pop(&mut self) -> Option<Vec<u8>> {
-        self.seen += 1;
         self.buffer.pop_front().map(|(_, value)| value)
     }
 
@@ -233,28 +234,24 @@ pub(super) fn run(
             buffer: VecDeque::new(),
             next: None,
             exhausted: false,
-            seen: 0,
         })
         .collect();
     let positive: Vec<usize> = (0..cursors.len())
         .filter(|&i| cursors[i].occur != Occur::MustNot)
         .collect();
-    // Pass 1: df per positive term. One positive term ranks the same without
-    // its IDF, which is applied at the end from the postings pass 2 consumed.
-    // ponytail: that end multiplication can round two near-equal scores into a
-    // tie decided by node id; run pass 1 always if the oracle ever disagrees.
-    let single = positive.len() == 1;
+    // Pass 1: df per positive term, also for a single term, so every score is
+    // final before it enters the heap and ties are exact at the K boundary.
+    // ponytail: one extra key scan per single-term query; skip it (scaling by
+    // IDF afterwards) only if the benchmark shows that scan matters.
     let mut weights = vec![1.0; cursors.len()];
-    if !single {
-        for &i in &positive {
-            let mut df = 0u64;
-            ctx.txn
-                .visit_prefix::<ExecError>(Cf::Idx, &cursors[i].prefix, |_, _| {
-                    df += 1;
-                    ctx.budget.tick()
-                })?;
-            weights[i] = idf(stats.documents, df);
-        }
+    for &i in &positive {
+        let mut df = 0u64;
+        ctx.txn
+            .visit_prefix::<ExecError>(Cf::Idx, &cursors[i].prefix, |_, _| {
+                df += 1;
+                ctx.budget.tick()
+            })?;
+        weights[i] = idf(stats.documents, df);
     }
     // Pass 2: merge the positive cursors in node id order.
     let mut heap = BinaryHeap::with_capacity(k);
@@ -305,20 +302,33 @@ pub(super) fn run(
             heap.pop();
         }
     }
-    let scale = if single {
-        let i = positive[0];
-        idf(stats.documents, cursors[i].seen)
-    } else {
-        1.0
-    };
     heap.into_sorted_vec()
         .into_iter()
         .skip(query.skip)
         .map(|hit| {
             bind(vec![
                 Binding::Node(hit.node),
-                value(Value::Float(hit.score * scale)),
+                value(Value::Float(hit.score)),
             ])
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brainwire_store::fulltext::{encode_posting, FieldHit};
+
+    #[test]
+    fn refill_charge_covers_the_widest_posting() {
+        let hits: Vec<FieldHit> = (0..MAX_FIELDS as u8)
+            .map(|field| FieldHit {
+                field,
+                tf: u32::MAX,
+                len: u32::MAX,
+            })
+            .collect();
+        let slot = std::mem::size_of::<(NodeId, Vec<u8>)>();
+        assert_eq!(encode_posting(&hits).len() + slot, REFILL_BYTES);
+    }
 }

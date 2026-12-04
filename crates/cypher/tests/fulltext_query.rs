@@ -172,6 +172,63 @@ fn scores_equal_the_bm25f_formula() {
     assert_eq!(ids(&hits(&db, "falha deploy -rollback", "")), ["d1", "d3"]);
     assert_eq!(ids(&hits(&db, "+rede +deploy", "")), Vec::<&str>::new());
     assert_eq!(ids(&hits(&db, "+rede -rollback", "")), ["d3"]);
+    // An absent term: required empties the result, optional matches nothing.
+    assert!(hits(&db, "+nosuch falha", "").is_empty());
+    assert!(hits(&db, "nosuch", "").is_empty());
+    // `grave` is only in d1's body, `rede` only in d3's title.
+    assert_eq!(ids(&hits(&db, "deploy -grave", "")), ["d2"]);
+    assert_eq!(ids(&hits(&db, "falha -rede", "")), ["d1"]);
+}
+
+#[test]
+fn a_wide_index_with_many_terms_runs_within_its_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let fields: Vec<String> = (0..16).map(|f| format!("f{f}")).collect();
+    let mapping: GraphMapping = serde_json::from_value(serde_json::json!({
+        "version": "1", "nodes": [{"label": "Wide", "properties": fields}]
+    }))
+    .unwrap();
+    db.apply_ontology(&mapping).unwrap();
+    // 300 documents (more than one cursor refill), each with all 32 terms in all 16 fields.
+    let text: String = (0..32).map(|t| format!("w{t} ")).collect();
+    let row = Value::Map(
+        fields
+            .iter()
+            .map(|f| (f.clone(), Value::Str(text.clone())))
+            .collect(),
+    );
+    let rows = BTreeMap::from([("rows".into(), Value::List(vec![row; 300]))]);
+    let sets: Vec<String> = fields.iter().map(|f| format!("{f}: r.{f}")).collect();
+    execute(
+        &db,
+        &format!(
+            "UNWIND range(0, 299) AS i WITH i, $rows[i] AS r CREATE (:Wide {{entity_id: toString(i), {}}})",
+            sets.join(", ")
+        ),
+        &rows,
+    )
+    .unwrap();
+    let on: Vec<String> = fields.iter().map(|f| format!("n.{f}")).collect();
+    run(
+        &db,
+        &format!(
+            "CREATE FULLTEXT INDEX wide FOR (n:Wide) ON EACH [{}]",
+            on.join(", ")
+        ),
+    );
+    db.build_pending_indexes().unwrap();
+    let out = execute_with_limits(
+        &db,
+        &call("wide", ""),
+        &params(text.trim()),
+        ExecutionLimits {
+            memory_bytes: 4 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(out.rows.len(), 300);
 }
 
 #[test]
