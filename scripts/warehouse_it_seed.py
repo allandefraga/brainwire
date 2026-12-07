@@ -6,24 +6,39 @@ stand-in of Redshift, where list columns are JSON text.
 """
 import datetime
 import json
+import struct
 import sys
 from pathlib import Path
 
 import duckdb
 
 REGIONS = ["north", "south", "east", "west"]
+UTC = datetime.timezone.utc
+
+
+def nick(i):
+    # 'AB' and 'ab' differ in DuckDB; the stand-ins compare them case-insensitively, as a
+    # Redshift CASE_INSENSITIVE column or a Databricks UTF8_LCASE one does.
+    return {1: "AB", 2: "ab"}.get(i, None if i % 60 == 0 else f"n{i}")
 
 
 def customers():
     for i in range(1, 301):
         allow = None if i % 50 == 0 else (["group:vip"] if i % 7 == 0 else ["group:all", f"user:u{i % 5}"])
+        # ratio needs 16 or 17 significant digits; seen_at is a TIMESTAMPTZ with microseconds.
+        seen = datetime.datetime(2024, 1, 1, tzinfo=UTC) + datetime.timedelta(hours=i, microseconds=123456)
         yield (i, f"cust-{i:03}", REGIONS[i % 4], i * 0.5, i % 3 != 0,
-               datetime.date(2024, 1, 1) + datetime.timedelta(days=i), allow)
+               datetime.date(2024, 1, 1) + datetime.timedelta(days=i), allow, i / 3, seen, nick(i))
+
+
+def float32(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
 
 
 def products():
     for j in range(40):
-        yield (f"SKU-{j:02}", f"product {j}", ["group:restricted"] if j % 5 == 0 else ["group:all"])
+        yield (f"SKU-{j:02}", f"product {j}", ["group:restricted"] if j % 5 == 0 else ["group:all"],
+               float32(j * 1.1))
 
 
 def orders():
@@ -38,6 +53,8 @@ def lit(v):
         return "TRUE" if v else "FALSE"
     if isinstance(v, (int, float)):
         return repr(v)
+    if isinstance(v, datetime.datetime):
+        return f"TIMESTAMPTZ '{v.isoformat(sep=' ')}'"
     if isinstance(v, datetime.date):
         return f"DATE '{v.isoformat()}'"
     if isinstance(v, list):
@@ -50,11 +67,13 @@ def main(out: Path):
     db = out / "oracle.duckdb"
     db.unlink(missing_ok=True)
     con = duckdb.connect(str(db))
+    con.execute("SET TimeZone = 'UTC'")
     con.execute("CREATE TABLE customers (id BIGINT, name VARCHAR, region VARCHAR, score DOUBLE,"
-                " active BOOLEAN, joined DATE, acl_allow VARCHAR[])")
-    con.executemany("INSERT INTO customers VALUES (?, ?, ?, ?, ?, ?, ?)", list(customers()))
-    con.execute("CREATE TABLE products (sku VARCHAR, title VARCHAR, acl_allow VARCHAR[])")
-    con.executemany("INSERT INTO products VALUES (?, ?, ?)", list(products()))
+                " active BOOLEAN, joined DATE, acl_allow VARCHAR[], ratio DOUBLE,"
+                " seen_at TIMESTAMPTZ, nick VARCHAR)")
+    con.executemany("INSERT INTO customers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", list(customers()))
+    con.execute("CREATE TABLE products (sku VARCHAR, title VARCHAR, acl_allow VARCHAR[], weight FLOAT)")
+    con.executemany("INSERT INTO products VALUES (?, ?, ?, ?)", list(products()))
     con.execute("CREATE TABLE orders (order_id BIGINT, customer_id BIGINT, sku VARCHAR, qty BIGINT)")
     con.executemany("INSERT INTO orders VALUES (?, ?, ?, ?)", list(orders()))
     con.close()
@@ -62,9 +81,14 @@ def main(out: Path):
     sql = [
         "DROP SCHEMA IF EXISTS shop CASCADE;",
         "CREATE SCHEMA shop;",
+        # Case-insensitive equality, like a Redshift CASE_INSENSITIVE column.
+        "CREATE COLLATION IF NOT EXISTS ci (provider = icu, locale = 'und-u-ks-level2',"
+        " deterministic = false);",
         "CREATE TABLE shop.customers (id bigint, name varchar(64), region varchar(16),"
-        " score double precision, active boolean, joined date, acl_allow varchar(256));",
-        "CREATE TABLE shop.products (sku varchar(16), title varchar(64), acl_allow varchar(256));",
+        " score double precision, active boolean, joined date, acl_allow varchar(256),"
+        " ratio double precision, seen_at timestamptz, nick varchar(16) COLLATE ci);",
+        "CREATE TABLE shop.products (sku varchar(16), title varchar(64), acl_allow varchar(256),"
+        " weight real);",
         "CREATE TABLE shop.orders (order_id bigint, customer_id bigint, sku varchar(16), qty integer);",
         # A table read slowly, for the deadline test: every row sleeps 50 ms (the sleep is
         # correlated with the row, or PostgreSQL runs it once).

@@ -50,9 +50,10 @@ fn mapping(source: &str, slow: bool) -> String {
   "nodes": [
     {{"label": "Customer", "table": "customers", "key": ["id"],
      "properties": {{"name": "name", "region": "region", "score": "score", "active": "active",
-                     "joined": "joined"}},
+                     "joined": "joined", "ratio": "ratio", "seen_at": "seen_at", "nick": "nick"}},
      "acl": {{"allow": "acl_allow"}}}},
-    {{"label": "Product", "table": "products", "key": ["sku"], "properties": {{"title": "title"}},
+    {{"label": "Product", "table": "products", "key": ["sku"],
+     "properties": {{"title": "title", "weight": "weight"}},
      "acl": {{"allow": "acl_allow"}}}}{slow}
   ],
   "edges": [
@@ -173,6 +174,20 @@ const CORPUS: &[&str] = &[
     // An anchor that matches nothing: the hop's semi-join list is empty.
     "MATCH (c:Customer {id: 99999})-[o:ORDERED]->(p:Product) RETURN count(o)",
     "MATCH (p:Product {sku: 'SKU-03'})<-[o:ORDERED]-(c:Customer) WHERE c.region = 'nowhere' RETURN count(o)",
+    // An aggregate inside an expression: no LIMIT may reach the scan (review C2).
+    "MATCH (c:Customer) RETURN count(c) + 0 AS n LIMIT 5",
+    "MATCH (c:Customer) RETURN CASE WHEN count(c) > 10 THEN 'many' ELSE 'few' END AS k LIMIT 1",
+    // String comparisons the stand-ins make case-insensitive, 'AB' against 'ab' (review I1).
+    "MATCH (c:Customer) WHERE c.nick <> 'ab' RETURN c.id ORDER BY c.id LIMIT 3",
+    "MATCH (c:Customer) WHERE c.nick = 'ab' RETURN c.id LIMIT 1",
+    "MATCH (c:Customer) WHERE c.nick IN ['ab', 'n3'] RETURN c.id ORDER BY c.id",
+    "MATCH (c:Customer) WHERE c.nick IS NULL RETURN count(c)",
+    // Floats that need 16 or 17 digits, and a REAL column (review I2).
+    "MATCH (c:Customer) WHERE c.ratio = 0.3333333333333333 RETURN c.id, c.ratio",
+    "MATCH (p:Product) WHERE p.weight > 2.0 RETURN p.sku, p.weight ORDER BY p.sku LIMIT 5",
+    // TIMESTAMPTZ, read as UTC text and compared (review I3).
+    "MATCH (c:Customer) WHERE c.id <= 3 RETURN c.id, c.ratio, c.seen_at ORDER BY c.id",
+    "MATCH (c:Customer) WHERE c.seen_at > '2024-01-05' RETURN count(c)",
 ];
 
 fn readers() -> Vec<Option<ReadVisibility>> {
@@ -195,16 +210,22 @@ fn readers() -> Vec<Option<ReadVisibility>> {
 
 fn same_as_oracle(e: &Env, g: &VirtualGraph) {
     let oracle = e.oracle();
+    // Every difference, not only the first: one defect must not hide another.
+    let mut diffs = vec![];
     for v in readers() {
         for q in CORPUS {
-            assert_eq!(
-                rows(g, v.as_ref(), q),
-                rows(&oracle, v.as_ref(), q),
-                "{} differs from the oracle for {v:?}: {q}",
-                g.name()
-            );
+            let (got, want) = (rows(g, v.as_ref(), q), rows(&oracle, v.as_ref(), q));
+            if got != want {
+                diffs.push(format!("{v:?}: {q}\n  got  {got:?}\n  want {want:?}"));
+            }
         }
     }
+    assert!(
+        diffs.is_empty(),
+        "{} differs from the oracle:\n{}",
+        g.name(),
+        diffs.join("\n")
+    );
 }
 
 #[test]
@@ -381,8 +402,12 @@ fn a_deadline_cancels_the_remote_statement() {
     let later = try_run(&mut txn, "MATCH (c:Customer {id: 1}) RETURN c.name").unwrap_err();
     assert!(later.contains("start a new transaction"), "{later}");
 
-    // Databricks: statements stay RUNNING; a reset (the cancellation flag) cancels them.
+    // Databricks: a reset (the cancellation flag) cancels the running scan.
     let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let mut txn = g.begin(None).unwrap();
+    // The first read pins the table, so the delayed statement below is the scan itself.
+    try_run(&mut txn, "MATCH (c:Customer {id: 2}) RETURN c.name").unwrap();
+    let before = e.seen().len();
     e.mock("POST", "/mock/config", Some(r#"{"delay_ms": 30000}"#));
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
@@ -392,24 +417,180 @@ fn a_deadline_cancels_the_remote_statement() {
     });
     let started = Instant::now();
     let mut b = budget_with(None, cancel);
-    let r = g
-        .begin(None)
-        .unwrap()
+    let r = txn
         .run(
-            "MATCH (c:Customer {id: 2}) RETURN c.name",
+            "MATCH (c:Customer {id: 3}) RETURN c.name",
             &BTreeMap::new(),
             &mut b,
         )
         .map(|_| ());
     t.join().unwrap();
     e.mock("POST", "/mock/config", Some(r#"{"delay_ms": 0}"#));
-    assert!(r.is_err());
-    assert!(started.elapsed() < Duration::from_secs(8));
-    let state = e.mock("GET", "/mock/state", None);
+    let err = r.unwrap_err().to_string();
+    assert!(err.contains("query cancelled"), "{err}");
     assert!(
-        !state["cancelled"].as_array().unwrap().is_empty(),
-        "{state}"
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
     );
+    e.assert_scan_cancelled(before);
+}
+
+impl Env {
+    /// The statements the mock received, in order.
+    fn seen(&self) -> Vec<serde_json::Value> {
+        self.mock("GET", "/mock/state", None)["seen"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// A scan statement submitted after `before` was cancelled through the API.
+    fn assert_scan_cancelled(&self, before: usize) {
+        let state = self.mock("GET", "/mock/state", None);
+        let cancelled = state["cancelled"].as_array().unwrap();
+        let scans: Vec<&serde_json::Value> = state["seen"].as_array().unwrap()[before..]
+            .iter()
+            .filter(|s| s["statement"].as_str().unwrap().contains("VERSION AS OF"))
+            .collect();
+        assert!(
+            scans.iter().any(|s| cancelled.contains(&s["id"])),
+            "no scan of this test was cancelled: {state}"
+        );
+    }
+
+    fn pg_log(&self) -> String {
+        let out = std::process::Command::new("docker")
+            .args(["logs", &std::env::var("WH_PG_CONTAINER").unwrap()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    }
+}
+
+/// The API holds a submitted statement for `wait_timeout`; the client must not wait there
+/// past a deadline (review I4).
+#[test]
+fn a_databricks_deadline_cancels_the_running_scan_promptly() {
+    let Some(e) = env() else { return };
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let mut txn = g.begin(None).unwrap();
+    try_run(&mut txn, "MATCH (c:Customer {id: 4}) RETURN c.name").unwrap();
+    let before = e.seen().len();
+    e.mock("POST", "/mock/config", Some(r#"{"delay_ms": 30000}"#));
+    let started = Instant::now();
+    let mut b = budget_with(
+        Some(Duration::from_millis(500)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let r = txn
+        .run(
+            "MATCH (c:Customer {id: 5}) RETURN c.name",
+            &BTreeMap::new(),
+            &mut b,
+        )
+        .map(|_| ());
+    let elapsed = started.elapsed();
+    e.mock("POST", "/mock/config", Some(r#"{"delay_ms": 0}"#));
+    let err = r.unwrap_err().to_string();
+    assert!(err.contains("deadline"), "{err}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    e.assert_scan_cancelled(before);
+}
+
+/// Only a table without Delta history (a view) reads its latest state; any other failure of
+/// `DESCRIBE HISTORY` fails the read (review I5).
+#[test]
+fn a_databricks_history_failure_fails_the_read_unless_the_table_is_a_view() {
+    let Some(e) = env() else { return };
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let q = "MATCH (c:Customer {id: 6}) RETURN c.name";
+    let config = |err: &str| {
+        let body = serde_json::json!({ "history_error": err }).to_string();
+        e.mock("POST", "/mock/config", Some(&body));
+    };
+    config("[INSUFFICIENT_PERMISSIONS] User does not have permission MODIFY on table.");
+    let denied = try_run(&mut g.begin(None).unwrap(), q);
+    config("[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] 'DESCRIBE HISTORY' expects a table.");
+    let view = try_run(&mut g.begin(None).unwrap(), q);
+    config("");
+    let err = denied.unwrap_err();
+    assert!(err.contains("INSUFFICIENT_PERMISSIONS"), "{err}");
+    assert_eq!(view.unwrap().len(), 1);
+    // EXPLAIN in that transaction shows the pin.
+    let mut txn = g.begin(None).unwrap();
+    try_run(&mut txn, q).unwrap();
+    let out = try_run(&mut txn, &format!("EXPLAIN {q}")).unwrap();
+    assert!(format!("{out:?}").contains("VERSION AS OF"), "{out:?}");
+}
+
+/// A list longer than one statement's worth, with a duplicate and with two values the
+/// warehouse treats as equal ('AB', 'ab'), returns each row once (review C1).
+#[test]
+fn a_long_in_list_returns_each_row_once() {
+    let Some(e) = env() else { return };
+    let ids: Vec<String> = (1..=10_050).chain([1]).map(|i| i.to_string()).collect();
+    let by_id = format!(
+        "MATCH (c:Customer) WHERE c.id IN [{}] RETURN count(c) AS n, sum(c.id) AS s",
+        ids.join(", ")
+    );
+    let nicks: Vec<String> = std::iter::once("'AB'".to_string())
+        .chain((0..10_050).map(|i| format!("'zz{i}'")))
+        .chain(["'ab'".to_string()])
+        .collect();
+    let by_nick = format!(
+        "MATCH (c:Customer) WHERE c.nick IN [{}] RETURN c.id ORDER BY c.id",
+        nicks.join(", ")
+    );
+    let oracle = e.oracle();
+    for src in [e.redshift(), e.databricks()] {
+        let g = e.graph("big", &src, false).unwrap();
+        for q in [&by_id, &by_nick] {
+            assert_eq!(rows(&g, None, q), rows(&oracle, None, q), "{}", &q[..60]);
+        }
+    }
+}
+
+/// A Databricks IN list over 256 values is one statement with one parameter, not one
+/// statement per 256 values (review I7).
+#[test]
+fn a_long_databricks_in_list_is_one_statement() {
+    let Some(e) = env() else { return };
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let ids: Vec<String> = (1..=300).map(|i| i.to_string()).collect();
+    let before = e.seen().len();
+    let q = format!(
+        "MATCH (c:Customer) WHERE c.id IN [{}] RETURN count(c)",
+        ids.join(", ")
+    );
+    assert_eq!(rows(&g, None, &q), rows(&e.oracle(), None, &q));
+    let scans = e.seen()[before..]
+        .iter()
+        .filter(|s| {
+            let s = s["statement"].as_str().unwrap();
+            s.contains("VERSION AS OF") && s.contains("`customers`")
+        })
+        .count();
+    assert_eq!(scans, 1);
+}
+
+/// A secret goes only to the host the environment names (review M3).
+#[test]
+fn credentials_go_only_to_the_host_the_environment_names() {
+    let Some(e) = env() else { return };
+    let host = std::env::var("PGHOST").unwrap();
+    std::env::set_var("PGHOST", "other.example");
+    let err = e.graph("rs", &e.redshift(), false).map(|_| ()).unwrap_err();
+    std::env::set_var("PGHOST", &host);
+    assert!(err.contains("PGHOST"), "{err}");
+    let host = std::env::var("DATABRICKS_HOST").unwrap();
+    std::env::set_var("DATABRICKS_HOST", "https://other.example");
+    let err = e
+        .graph("dbx", &e.databricks(), false)
+        .map(|_| ())
+        .unwrap_err();
+    std::env::set_var("DATABRICKS_HOST", &host);
+    assert!(err.contains("DATABRICKS_HOST"), "{err}");
 }
 
 #[test]
@@ -455,18 +636,24 @@ fn auth_errors_are_clear_and_never_print_the_secret() {
 fn semi_joins_return_the_oracle_rows() {
     let Some(e) = env() else { return };
     // The customers' keys restrict the orders scan (an IN list), and the result is unchanged.
+    let q = "MATCH (c:Customer) WHERE c.id IN [5, 6] MATCH (c)-[o:ORDERED]->(p:Product) RETURN count(o)";
     let g = e.graph("rs", &e.redshift(), false).unwrap();
-    let out = rows(
-        &g,
-        None,
-        "MATCH (c:Customer) WHERE c.id IN [5, 6] MATCH (c)-[o:ORDERED]->(p:Product) RETURN count(o)",
+    let oracle = rows(&e.oracle(), None, q);
+    assert_eq!(rows(&g, None, q), oracle);
+    // The orders scan was restricted to the two customers' keys.
+    let log = e.pg_log();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("FROM \"shop\".\"orders\"") && l.contains("\"customer_id\" IN (")),
+        "no restricted orders scan in the PostgreSQL log"
     );
-    let oracle = rows(
-        &e.oracle(),
-        None,
-        "MATCH (c:Customer) WHERE c.id IN [5, 6] MATCH (c)-[o:ORDERED]->(p:Product) RETURN count(o)",
-    );
-    assert_eq!(out, oracle);
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let before = e.seen().len();
+    assert_eq!(rows(&g, None, q), oracle);
+    assert!(e.seen()[before..].iter().any(|s| {
+        let s = s["statement"].as_str().unwrap();
+        s.contains("`orders`") && s.contains("`customer_id` IN (")
+    }));
 }
 
 /// The server opens graphs (and may run queries) on async runtime threads; the PostgreSQL

@@ -24,28 +24,28 @@ enum Kind {
     Databricks,
 }
 
-/// The lake tables in PostgreSQL schema `hyb`, list columns as JSON text (as on Redshift).
-fn pg_sql() -> String {
+/// The lake tables in PostgreSQL schema `schema`, list columns as JSON text (as on Redshift).
+fn pg_sql(schema: &str) -> String {
     let json = |acl: Option<&[&str]>| match acl {
         None => "NULL".to_string(),
         Some(l) => format!("'{}'", serde_json::to_string(l).unwrap()),
     };
-    let mut sql = String::from(
-        "DROP SCHEMA IF EXISTS hyb CASCADE; CREATE SCHEMA hyb;
-         CREATE TABLE hyb.orders(order_id varchar, customer_id varchar, status varchar, amount bigint, acl_allow varchar);
-         CREATE TABLE hyb.items(item_id varchar, order_id varchar, sku varchar, acl_allow varchar);
-         CREATE TABLE hyb.payments(payment_id varchar, account_id bigint, amount bigint, acl_allow varchar);",
+    let mut sql = format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.orders(order_id varchar, customer_id varchar, status varchar, amount bigint, acl_allow varchar);
+         CREATE TABLE {schema}.items(item_id varchar, order_id varchar, sku varchar, acl_allow varchar);
+         CREATE TABLE {schema}.payments(payment_id varchar, account_id bigint, amount bigint, acl_allow varchar);",
     );
     for (p, a, m, acl) in PAYMENTS {
         sql += &format!(
-            "INSERT INTO hyb.payments VALUES ('{p}', {}, {m}, {});",
+            "INSERT INTO {schema}.payments VALUES ('{p}', {}, {m}, {});",
             sql_opt(*a, false),
             json(*acl)
         );
     }
     for (o, c, st, a, acl) in ORDERS {
         sql += &format!(
-            "INSERT INTO hyb.orders VALUES ('{o}', {}, '{st}', {}, {});",
+            "INSERT INTO {schema}.orders VALUES ('{o}', {}, '{st}', {}, {});",
             sql_opt(*c, true),
             sql_opt(*a, false),
             json(*acl)
@@ -53,7 +53,7 @@ fn pg_sql() -> String {
     }
     for (i, o, sku, acl) in ITEMS {
         sql += &format!(
-            "INSERT INTO hyb.items VALUES ('{i}', '{o}', '{sku}', {});",
+            "INSERT INTO {schema}.items VALUES ('{i}', '{o}', '{sku}', {});",
             json(*acl)
         );
     }
@@ -256,7 +256,15 @@ fn fixture(kind: Kind) -> Option<Fx> {
         Kind::Redshift | Kind::Databricks => {
             std::env::var_os("BRAINWIRE_WAREHOUSE_IT")?;
             let var = |k: &str| std::env::var(k).unwrap();
-            let tables = r#"{"orders":"hyb.orders","items":"hyb.items","payments":"hyb.payments"}"#;
+            // A schema per fixture: tests run in parallel against the same stand-ins.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let schema = format!(
+                "hyb{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let tables = format!(
+                r#"{{"orders":"{schema}.orders","items":"{schema}.items","payments":"{schema}.payments"}}"#
+            );
             let source = if kind == Kind::Redshift {
                 sh(
                     std::process::Command::new("docker").args([
@@ -270,7 +278,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
                         "-v",
                         "ON_ERROR_STOP=1",
                     ]),
-                    &pg_sql(),
+                    &pg_sql(&schema),
                 );
                 format!(
                     r#"{{"kind":"redshift","host":"127.0.0.1","port":{},"database":"postgres","user":"postgres","tables":{tables}}}"#,
@@ -282,7 +290,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
                     .unwrap()
                     .execute_batch(&lake_sql(""))
                     .unwrap();
-                let body = serde_json::json!({"path": file, "schema": "hyb"}).to_string();
+                let body = serde_json::json!({"path": file, "schema": schema}).to_string();
                 let url = format!("http://{}/mock/load", var("WH_DATABRICKS_HOST"));
                 sh(
                     std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
@@ -766,6 +774,30 @@ fn a_bind_join_batches_more_than_64_keys_through_the_key_table() {
         run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
         ["Int(7)"]
     );
+}
+
+/// The same through a warehouse: the key table's values go to the warehouse as an IN list.
+#[test]
+fn a_warehouse_bind_join_pushes_more_than_64_keys() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture(kind) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let db = fx.dbs().get("crm").unwrap();
+        let mut t = QueryTransaction::begin(&db).unwrap();
+        t.run(
+            "UNWIND range(1, 200) AS i CREATE (:Customer {entity_id: 'x' + toString(i)})",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        t.commit().unwrap();
+        let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+        assert_eq!(
+            run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
+            ["Int(7)"]
+        );
+    }
 }
 
 #[test]

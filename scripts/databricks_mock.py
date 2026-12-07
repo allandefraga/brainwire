@@ -39,6 +39,8 @@ def db_type(t: pa.DataType):
         return "LONG", "bigint"
     if pa.types.is_int32(t):
         return "INT", "int"
+    if pa.types.is_float32(t):
+        return "FLOAT", "float"
     if pa.types.is_floating(t):
         return "DOUBLE", "double"
     if pa.types.is_boolean(t):
@@ -69,8 +71,12 @@ def manifest(table: pa.Table, chunks: int):
 
 
 def to_duckdb(sql: str):
-    """Databricks SQL (backticks, VERSION AS OF, :named) to DuckDB."""
+    """Databricks SQL (backticks, VERSION AS OF, array_contains(from_json(..)), :named) to DuckDB."""
     sql = sql.replace("`", '"')
+    types = {"bigint": "BIGINT", "string": "VARCHAR", "double": "DOUBLE", "boolean": "BOOLEAN"}
+    sql = re.sub(r"array_contains\(from_json\((:p\d+), 'array<(\w+)>'\), (\"[^\"]+\")\)",
+                 lambda m: f"list_contains(CAST(CAST({m.group(1)} AS JSON) AS {types[m.group(2)]}[]), {m.group(3)})",
+                 sql)
 
     def version(m):
         parts = m.group(1).split(".")
@@ -95,8 +101,10 @@ def execute(stmt):
         cur = CON.cursor()
         if m:
             name = ".".join(m.group(1).replace("`", "").split(".")[-2:])
+            if STATE.get("history_error"):
+                raise ValueError(STATE["history_error"])
             if name not in STATE["versions"]:
-                raise ValueError(f"[DELTA_TABLE_NOT_FOUND] {name} has no history")
+                raise ValueError(f"[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] {name} is a view")
             return pa.table({"version": pa.array([STATE["versions"][name]], pa.int64()),
                              "operation": pa.array(["WRITE"])})
         params = {p["name"]: param(p) for p in stmt.get("parameters") or []}
@@ -190,11 +198,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/2.0/sql/statements":
             req = json.loads(self.body())
             sid = str(uuid.uuid4())
-            STATE["seen"].append({"statement": req["statement"], "format": req.get("format"),
+            STATE["seen"].append({"id": sid, "statement": req["statement"], "format": req.get("format"),
                                   "disposition": req.get("disposition"),
                                   "parameters": req.get("parameters") or []})
             STATE["statements"][sid] = {"req": req, "state": "PENDING", "chunks": [],
                                         "ready_at": time.time() + STATE["delay_ms"] / 1000}
+            # wait_timeout: the API holds the response until the statement ends or it elapses.
+            wait = int(str(req.get("wait_timeout", "10s")).rstrip("s") or 0)
+            until = time.time() + wait
+            while wait and time.time() < until and STATE["statements"][sid]["ready_at"] > time.time():
+                time.sleep(0.02)
+            if wait and STATE["statements"][sid]["ready_at"] <= time.time():
+                return self.reply(200, self.status(sid))
             return self.reply(200, {"statement_id": sid, "status": {"state": "PENDING"}})
         m = re.match(r"/api/2.0/sql/statements/([^/]+)/cancel$", path)
         if m and m.group(1) in STATE["statements"]:
@@ -230,7 +245,10 @@ def load(path, schema):
     CON.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
     CON.execute(f'CREATE SCHEMA "{schema}"')
     for (t,) in CON.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'src'").fetchall():
-        CON.execute(f'CREATE TABLE "{schema}"."{t}__v0" AS SELECT * FROM src."{t}"')
+        cols = [c for (c,) in CON.execute(f'SELECT column_name FROM (DESCRIBE src."{t}")').fetchall()]
+        # A UTF8_LCASE column: equality ignores case, like the Redshift stand-in's.
+        star = "* REPLACE (nick COLLATE NOCASE AS nick)" if "nick" in cols else "*"
+        CON.execute(f'CREATE TABLE "{schema}"."{t}__v0" AS SELECT {star} FROM src."{t}"')
         CON.execute(f'CREATE VIEW "{schema}"."{t}" AS SELECT * FROM "{schema}"."{t}__v0"')
         STATE["versions"][f"{schema}.{t}"] = 0
     CON.execute("DETACH src")
@@ -256,6 +274,7 @@ def main():
     ap.add_argument("--port-file")
     a = ap.parse_args()
     CON = duckdb.connect()
+    CON.execute("SET GLOBAL TimeZone = 'UTC'")
     load(a.source, "shop")
     # Parallel tests open many connections at once; the default backlog of 5 resets some.
     ThreadingHTTPServer.request_queue_size = 256

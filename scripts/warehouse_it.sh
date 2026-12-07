@@ -15,6 +15,7 @@ cd "$(dirname "$0")/.."
 PG_IMAGE=${PG_IMAGE:-postgres:16.6}
 PY=${WAREHOUSE_PY:-${LAKE_PY:-python3}}
 # Throwaway values for throwaway stand-ins, generated per run.
+# PGHOST and DATABRICKS_HOST name the only hosts the secrets may go to.
 export PGUSER=postgres PGHOST=127.0.0.1
 export PGPASSWORD="pg-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
 export MOCK_DATABRICKS_TOKEN="dapi-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
@@ -34,7 +35,7 @@ cleanup() {
 trap cleanup EXIT
 
 docker run -d --name "$PG" -m 512m -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$PGPASSWORD" \
-  "$PG_IMAGE" -c log_statement=all >/dev/null
+  "$PG_IMAGE" -c log_statement=all -c extra_float_digits=0 >/dev/null
 export WH_PG_CONTAINER=$PG
 export PGPORT=$(docker port "$PG" 5432/tcp | head -n1 | sed 's/.*://')
 
@@ -52,13 +53,16 @@ done
 sleep 2
 docker exec -i "$PG" psql -q -U postgres -v ON_ERROR_STOP=1 <"$WORK/pg.sql"
 export WH_DATABRICKS_HOST=127.0.0.1:$(cat "$WORK/port")
+export DATABRICKS_HOST=http://$WH_DATABRICKS_HOST
 export BRAINWIRE_WAREHOUSE_IT=required
 
 LOG=$WORK/test.log
 # A skipped test passes silently in cargo's summary: fail the run if any test skipped.
-cargo test -p brainwire-virtual --features duckdb --locked --test warehouse -- --test-threads=1 2>&1 | tee "$LOG"
+cargo test -p brainwire-virtual --features duckdb --locked --test warehouse -- --test-threads=1 \
+  --nocapture 2>&1 | tee "$LOG"
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
-  hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks --nocapture 2>&1 | tee -a "$LOG"
+  hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks \
+  hybrid_tests::a_warehouse_bind_join --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
 
 # Only the simple query protocol: the extended protocol logs `execute`, `bind` or `parse`
