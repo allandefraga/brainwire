@@ -539,6 +539,10 @@ impl<'a> Budget<'a> {
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
         }
     }
+    /// The query's memory limit in bytes.
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
     pub fn high_water(&self) -> usize {
         self.peak.get()
     }

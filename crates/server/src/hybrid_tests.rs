@@ -1640,3 +1640,89 @@ fn lake_it_hybrid_over_object_storage() {
         ]
     );
 }
+
+/// A partial-aggregate bind join over more stored keys than one batch (65,536) holds: the
+/// pushed aggregates, folded across batches, equal the row-by-row ones.
+#[test]
+fn partial_aggregates_over_many_keys_match_the_row_path() {
+    const CUSTOMERS: usize = 70_000;
+    const ORDERS: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.server.data_dir = dir.path().join("data");
+    config.memory.cache = crate::size::ByteSize(64 << 20);
+    config.memory.memtables = crate::size::ByteSize(16 << 20);
+    let file = dir.path().join("lake.duckdb");
+    duckdb::Connection::open(&file)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE orders AS SELECT 'o' || i AS order_id, 'c' || (i % {CUSTOMERS}) AS customer_id,
+                    i % 7 AS amount, ['alice'] AS acl_allow FROM range({ORDERS}) t(i);"
+        ))
+        .unwrap();
+    let mapping = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":true,
+          "nodes":[{{"label":"Order","table":"orders","key":["order_id"],"properties":{{"amount":"amount"}},
+                     "acl":{{"allow":"acl_allow"}}}}]}}"#,
+        json(&file)
+    );
+    brainwire_virtual::catalog::save(
+        &config.server.data_dir,
+        "lake",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    {
+        let dbs = Databases::open_all(&config).unwrap();
+        let crm = dbs.create("crm").unwrap();
+        let ontology: brainwire_core::schema::GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Customer","properties":["segment"]}],"edges":[]}"#,
+        )
+        .unwrap();
+        crm.apply_ontology(&ontology).unwrap();
+        run_stored(
+            &crm,
+            &format!(
+                "UNWIND range(0, {}) AS i CREATE (:Customer {{entity_id: 'c' + toString(i),
+                 segment: CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END}})",
+                CUSTOMERS - 1
+            ),
+        );
+    }
+    let def = brainwire_virtual::hybrid::HybridDefinition::from_json(
+        r#"{"version":"1","attach":["lake"],"links":[
+            {"type":"PLACED_BY","virtual":"lake","table":"orders","key":["order_id"],
+             "source":{"label":"Order","columns":["order_id"]},
+             "target":{"label":"Customer","columns":["customer_id"]}}]}"#,
+    )
+    .unwrap();
+    brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
+    let dbs = Arc::new(Databases::open_all(&config).unwrap());
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let p = BTreeMap::new();
+    let mut t = QueryTransaction::begin(&db)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let pushed = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount) AS s, count(DISTINCT o.amount) AS d ORDER BY seg";
+    // `o.amount + 0` is not a plain property: the row-by-row path.
+    let rows_path = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount + 0) AS s, count(DISTINCT o.amount + 0) AS d ORDER BY seg";
+    let explain = t.run(&format!("EXPLAIN {pushed}"), &p).map(rows).unwrap();
+    assert!(
+        explain.join(" ").contains("partial aggregates"),
+        "{explain:?}"
+    );
+    let want: Vec<String> = ["even", "odd"]
+        .iter()
+        .enumerate()
+        .map(|(parity, seg)| {
+            let mine: Vec<usize> = (0..ORDERS)
+                .filter(|i| (i % CUSTOMERS) % 2 == parity)
+                .collect();
+            let sum: usize = mine.iter().map(|i| i % 7).sum();
+            format!("Str({seg:?}) | Int({}) | Int({sum}) | Int(7)", mine.len())
+        })
+        .collect();
+    assert_eq!(t.run(pushed, &p).map(rows).unwrap(), want);
+    assert_eq!(t.run(rows_path, &p).map(rows).unwrap(), want);
+}

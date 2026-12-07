@@ -764,7 +764,10 @@ pub(super) fn remote(
         } else {
             BATCH
         };
-        buffer.keys.len() >= limit
+        // Buffered rows stay under 1/16 of the query's memory (design). Larger batches for
+        // partial aggregates (fewer scans) were measured slower: one batch of 1,000,000 keys
+        // made DuckDB's semi join and grouping cost more than 16 batches of 65,536.
+        buffer.keys.len() >= limit || buffer.bytes >= ctx.budget.limit() / 16
     };
     if full {
         return batch(ctx, remote, streams(rest), emit);
