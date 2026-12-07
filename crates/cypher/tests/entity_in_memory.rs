@@ -220,10 +220,17 @@ fn large_parameter_lists_answer_membership_like_small_ones() {
         items.extend(extra);
         BTreeMap::from([("l".into(), Value::List(items))])
     };
+    // 40 probes of the same list: the first ones scan, the rest use the index.
     let ask = |input: &BTreeMap<String, Value>, probe: &str| {
-        execute(&db, &format!("RETURN {probe} IN $l AS r"), input)
-            .unwrap()
-            .rows
+        let rows = execute(
+            &db,
+            &format!("UNWIND range(1, 40) AS i RETURN {probe} IN $l AS r"),
+            input,
+        )
+        .unwrap()
+        .rows;
+        assert!(rows.windows(2).all(|w| w[0] == w[1]), "{probe}");
+        rows[..1].to_vec()
     };
     let plain = list(None);
     let with_null = list(Some(Value::Null));
@@ -233,4 +240,65 @@ fn large_parameter_lists_answer_membership_like_small_ones() {
     assert_eq!(ask(&plain, "7"), value(Value::Bool(true)));
     assert_eq!(ask(&with_null, "'s3'"), value(Value::Bool(true)));
     assert_eq!(ask(&with_null, "'nope'"), value(Value::Null));
+}
+
+#[test]
+fn two_large_parameter_lists_and_a_parallel_scan_agree_with_a_linear_scan() {
+    // Enough nodes for a parallel label scan; each node probes two big lists,
+    // more than IN_SET_PROBES times, so both indexes get built.
+    let (_dir, db) = setup(60_000);
+    let list = |step: usize| {
+        Value::List(
+            (0..60_000)
+                .step_by(step)
+                .map(|i| Value::Str(format!("item-{i:04}")))
+                .chain([Value::Int(1)])
+                .collect(),
+        )
+    };
+    let input = BTreeMap::from([("x".into(), list(3)), ("y".into(), list(5))]);
+    let count = |q: &str| execute(&db, q, &input).unwrap().rows;
+    // multiples of 3 and of 5 below 60,000: 20,000 and 12,000; both: 4,000.
+    let both =
+        count("MATCH (n:Item) WHERE n.entity_id IN $x AND n.entity_id IN $y RETURN count(n)");
+    assert_eq!(both, vec![vec![Out::Value(Value::Int(4_000))]]);
+    let either =
+        count("MATCH (n:Item) WHERE n.entity_id IN $x OR n.entity_id IN $y RETURN count(n)");
+    assert_eq!(either, vec![vec![Out::Value(Value::Int(28_000))]]);
+    // A non-indexed property keeps the scan: same answer through the hash path.
+    let via_prop = count("MATCH (n:Item) WHERE n.entity_id + '' IN $x RETURN count(n)");
+    assert_eq!(via_prop, vec![vec![Out::Value(Value::Int(20_000))]]);
+}
+
+#[test]
+fn the_in_index_is_charged_to_the_query_budget() {
+    let (_dir, db) = setup(1);
+    let ids = Value::List(
+        (0..200_000)
+            .map(|i| Value::Str(format!("member-{i:07}")))
+            .collect(),
+    );
+    let input = BTreeMap::from([("l".into(), ids)]);
+    let probe = |n: u32, memory_bytes: usize| {
+        let query = format!(
+            "UNWIND range(1, {n}) AS i RETURN count(CASE WHEN 'member-0000007' IN $l THEN 1 END)"
+        );
+        execute_with_limits(
+            &db,
+            &query,
+            &input,
+            ExecutionLimits {
+                memory_bytes,
+                timeout: None,
+            },
+        )
+    };
+    // The parameter alone fits in 52 MiB (a few probes just scan it); the
+    // index built by the 200-probe query does not.
+    assert!(probe(10, 52 << 20).is_ok());
+    assert!(matches!(
+        probe(200, 52 << 20),
+        Err(ExecError::MemoryLimit { .. })
+    ));
+    assert!(probe(200, 256 << 20).is_ok());
 }

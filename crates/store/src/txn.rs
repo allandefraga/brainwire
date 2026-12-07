@@ -635,6 +635,10 @@ impl<'db> Txn<'db> {
         sorted: bool,
         mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
     ) -> Result<(), E> {
+        debug_assert!(
+            !sorted || keys.windows(2).all(|w| w[0].as_ref() <= w[1].as_ref()),
+            "with_multi_get: keys promised sorted"
+        );
         let overlay: Vec<Option<&Option<Vec<u8>>>> = if self.writes.is_empty() {
             vec![None; keys.len()]
         } else {
@@ -1464,7 +1468,7 @@ mod tests {
         tx.put(Cf::Note, vec![b'k', 60], b"new".to_vec());
         tx.delete(Cf::Note, vec![b'k', 7]);
         tx.delete(Cf::Note, vec![b'k', 61]);
-        let keys: Vec<Vec<u8>> = (0..70u8).map(|i| vec![b'k', i]).collect();
+        let keys: Vec<Vec<u8>> = (0..100u8).map(|i| vec![b'k', i]).collect();
         let mut seen = 0;
         tx.with_multi_get::<StoreError>(Cf::Note, &keys, true, |i, value| {
             assert_eq!(
@@ -1476,6 +1480,21 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        assert_eq!(seen, keys.len());
+        // k99 was committed after the snapshot: invisible to this transaction.
+        assert_eq!(tx.get(Cf::Note, &[b'k', 99]).unwrap(), None);
+        // No pending writes: the fast branch; unsorted input with `sorted = false`.
+        let plain = db.begin();
+        let mut shuffled = keys.clone();
+        shuffled.reverse();
+        let mut seen = 0;
+        plain
+            .with_multi_get::<StoreError>(Cf::Note, &shuffled, false, |i, value| {
+                assert_eq!(value, plain.get(Cf::Note, &shuffled[i]).unwrap().as_deref());
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(seen, keys.len());
         assert_eq!(tx.get(Cf::Note, &[b'k', 3]).unwrap(), Some(vec![3]));
         assert_eq!(tx.get(Cf::Note, &[b'k', 7]).unwrap(), None);

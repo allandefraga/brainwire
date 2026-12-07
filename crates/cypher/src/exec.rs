@@ -1381,7 +1381,7 @@ fn execute_clauses_with<T: FromOutput>(
             budget.set_cancellation(flag);
         }
     }
-    let param_vals = params
+    let param_vals: BTreeMap<String, val::Val> = params
         .iter()
         .map(|(k, v)| (k.clone(), val::Val::from(v)))
         .collect();
@@ -1394,7 +1394,7 @@ fn execute_clauses_with<T: FromOutput>(
         vars: &plan.vars,
         cache: NodeCache::default(),
         param_vals: &param_vals,
-        in_sets: Default::default(),
+        in_sets: eval::InSets::new(&param_vals),
         hybrid,
     };
     finish(txn, &env, &plan)

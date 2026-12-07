@@ -1508,10 +1508,13 @@ fn anchor(
             // primary keys, then one for the node rows. The ID set keeps the
             // emission order (ascending) and the duplicate handling.
             const BATCH: usize = 1024;
-            let mut entities = HashSet::new();
+            // Node rows stay pinned in the block cache while the rest of the
+            // query runs on each one, so that phase uses a much smaller batch.
+            const ROW_BATCH: usize = 128;
+            let mut entities: HashSet<&str> = HashSet::new();
             let mut ids = BTreeSet::new();
-            let mut pending: Vec<String> = Vec::with_capacity(BATCH);
-            let mut flush = |pending: &mut Vec<String>| -> Result<(), Flow> {
+            let mut pending: Vec<&str> = Vec::with_capacity(BATCH);
+            let mut flush = |pending: &mut Vec<&str>| -> Result<(), Flow> {
                 store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
                     if !ids.contains(&id) {
                         ctx.budget.charge(128)?;
@@ -1522,10 +1525,10 @@ fn anchor(
                 pending.clear();
                 Ok(())
             };
-            for item in items {
+            for item in &items {
                 ctx.budget.tick()?;
                 if let Val::Str(entity_id) = item {
-                    if entities.contains(&entity_id) {
+                    if entities.contains(entity_id.as_str()) {
                         continue;
                     }
                     // Include set overhead and the temporary primary-key buffer.
@@ -1536,7 +1539,7 @@ fn anchor(
                             .saturating_add(std::mem::size_of::<String>())
                             .saturating_add(128),
                     )?;
-                    entities.insert(entity_id.clone());
+                    entities.insert(entity_id);
                     pending.push(entity_id);
                     if pending.len() == BATCH {
                         flush(&mut pending)?;
@@ -1545,7 +1548,7 @@ fn anchor(
             }
             flush(&mut pending)?;
             let ids: Vec<NodeId> = ids.into_iter().collect();
-            for chunk in ids.chunks(BATCH) {
+            for chunk in ids.chunks(ROW_BATCH) {
                 store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
             }
             Ok(())

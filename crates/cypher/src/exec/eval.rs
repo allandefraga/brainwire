@@ -2,7 +2,8 @@
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -231,8 +232,8 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                     if let (Val::Str(text), Some(sets), Val::List(items)) =
                         (&value, ctx.in_sets, list)
                     {
-                        if items.len() >= IN_SET_MIN {
-                            return Ok(sets.contains(name, items, text));
+                        if let Some(found) = sets.contains(name, items, text, ctx.budget)? {
+                            return Ok(found);
                         }
                     }
                     return membership(&value, list);
@@ -512,46 +513,117 @@ pub(super) fn cmp(a: &Val, op: CmpOp, b: &Val) -> Option<bool> {
     }
 }
 
-/// Cypher list membership: true on an equal element; otherwise null when the value
-/// or any element is null (the answer is unknown), else false. A null list is null.
-/// Lists at least this long are probed through a hash set.
+/// Lists at least this long may be probed through a hash index.
 const IN_SET_MIN: usize = 32;
 
-/// The string members of large `IN $param` lists, built on first use, so a
-/// membership test costs one hash probe and not a scan of the list. Only
-/// string probes use it; the answer matches `membership`: a string equals
-/// another string only, and a null member makes a miss unknown.
-#[derive(Default)]
-pub(super) struct InSets(std::sync::Mutex<HashMap<String, std::sync::Arc<StringMembers>>>);
+/// Probes answered by a linear scan before a list is indexed. Building the
+/// index costs about as much as 15 scans of a short list, so a list probed
+/// only a few times (a point query) never pays for it.
+const IN_SET_PROBES: usize = 16;
 
-/// A list's string members, and whether it also holds a null.
-type StringMembers = (HashSet<String>, bool);
+/// Hash index over the string members of one list: chains of positions,
+/// keyed by the string's hash, so nothing is copied from the list.
+struct StrIndex {
+    hasher: std::collections::hash_map::RandomState,
+    head: HashMap<u64, u32>,
+    next: Vec<u32>,
+    has_null: bool,
+}
+
+struct InSlot {
+    probes: std::sync::atomic::AtomicUsize,
+    index: std::sync::OnceLock<StrIndex>,
+}
+
+/// Hash indexes of large `IN $param` lists, shared by every worker of one
+/// query. The slots are created with the query; an index is built by the
+/// first probe past `IN_SET_PROBES` and charged to that probe's budget.
+/// Only string probes use it, and the answer matches `membership`: a string
+/// equals another string only, and a null member makes a miss unknown.
+#[derive(Default)]
+pub(super) struct InSets(HashMap<String, InSlot>);
 
 impl InSets {
-    fn contains(&self, name: &str, items: &[Val], text: &str) -> Val {
-        let set = {
-            let mut sets = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            sets.entry(name.to_string())
-                .or_insert_with(|| {
-                    let strings = items
-                        .iter()
-                        .filter_map(|item| match item {
-                            Val::Str(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    std::sync::Arc::new((strings, items.iter().any(Val::is_null)))
+    pub(super) fn new(params: &BTreeMap<String, Val>) -> Self {
+        InSets(
+            params
+                .iter()
+                .filter(|(_, v)| matches!(v, Val::List(l) if l.len() >= IN_SET_MIN && l.len() < u32::MAX as usize))
+                .map(|(k, _)| {
+                    let slot = InSlot {
+                        probes: Default::default(),
+                        index: Default::default(),
+                    };
+                    (k.clone(), slot)
                 })
-                .clone()
+                .collect(),
+        )
+    }
+
+    /// `None` means the caller should scan the list.
+    fn contains(
+        &self,
+        name: &str,
+        items: &[Val],
+        text: &str,
+        budget: &Budget<'_>,
+    ) -> Result<Option<Val>, ExecError> {
+        let Some(slot) = self.0.get(name) else {
+            return Ok(None);
         };
-        if set.0.contains(text) {
-            Val::Bool(true)
-        } else {
-            truth(if set.1 { None } else { Some(false) })
+        if slot.index.get().is_none() {
+            if slot
+                .probes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                < IN_SET_PROBES
+            {
+                return Ok(None);
+            }
+            // Head table, chain and slack, per member.
+            budget.retain(items.len().saturating_mul(48).saturating_add(256))?;
+            let hasher = std::collections::hash_map::RandomState::new();
+            let mut head: HashMap<u64, u32> = HashMap::new();
+            let mut next = vec![u32::MAX; items.len()];
+            let mut has_null = false;
+            for (i, item) in items.iter().enumerate() {
+                if i % 8192 == 0 {
+                    budget.tick()?;
+                }
+                match item {
+                    Val::Str(s) => {
+                        let slot = head.entry(hasher.hash_one(s.as_str())).or_insert(u32::MAX);
+                        next[i] = std::mem::replace(slot, i as u32);
+                    }
+                    Val::Null => has_null = true,
+                    _ => {}
+                }
+            }
+            // A concurrent builder may have won; its index is equivalent.
+            let _ = slot.index.set(StrIndex {
+                hasher,
+                head,
+                next,
+                has_null,
+            });
         }
+        let index = slot.index.get().expect("index was just built");
+        let mut at = index
+            .head
+            .get(&index.hasher.hash_one(text))
+            .copied()
+            .unwrap_or(u32::MAX);
+        while at != u32::MAX {
+            if matches!(&items[at as usize], Val::Str(s) if s == text) {
+                return Ok(Some(Val::Bool(true)));
+            }
+            at = index.next[at as usize];
+        }
+        Ok(Some(truth(if index.has_null { None } else { Some(false) })))
     }
 }
 
+/// Cypher list membership: true on an equal element; otherwise null when the value
+/// or any element is null (the answer is unknown), else false. A null list is null.
 fn membership(value: &Val, list: &Val) -> Result<Val, ExecError> {
     let items = match list {
         Val::Null => return Ok(Val::Null),
