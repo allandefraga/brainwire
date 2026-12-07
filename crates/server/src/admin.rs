@@ -844,6 +844,21 @@ fn redact_json(value: &mut serde_json::Value) {
 
 #[cfg(feature = "virtual-duckdb")]
 fn redact_secrets(text: &str) -> String {
+    // Validation reads percent-encoded text decoded (`?%70assword=x`, `u%3Apw@`), so
+    // redact the decoded form when that finds a secret the raw form hides. Redact
+    // the raw form first: decoding a plain secret's value (`password=a%20b`,
+    // `u:a%2Fb@`) would split it at the decoded delimiter and show its tail.
+    let raw = redact_plain(text);
+    let decoded = brainwire_virtual::mapping::percent_decode(&raw);
+    let from_decoded = redact_plain(&decoded);
+    if from_decoded != decoded {
+        return from_decoded;
+    }
+    raw
+}
+
+#[cfg(feature = "virtual-duckdb")]
+fn redact_plain(text: &str) -> String {
     // ASCII lowercasing keeps byte offsets, so positions in `lower` index `text`.
     let lower = text.to_ascii_lowercase();
     let mut out = String::new();
@@ -1191,6 +1206,17 @@ mod tests {
             ),
             ("no secret here", "no secret here"),
             ("password", "password"),
+            ("postgresql://u%3Apw@h/l", "postgresql://u:***@h/l"),
+            (
+                "postgresql://h/l?%70assword=x",
+                "postgresql://h/l?password=***",
+            ),
+            ("host=h %50assword%3Dx user=u", "host=h Password=*** user=u"),
+            ("host=h password=se%20cret", "host=h password=***"),
+            (
+                "postgresql://u:a%2Fb@h/l?%70assword=x",
+                "postgresql://u:***@h/l?password=***",
+            ),
         ] {
             assert_eq!(redact_secrets(input), want, "{input}");
         }
