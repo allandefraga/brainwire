@@ -66,6 +66,10 @@ pub struct TranslateOptions {
     pub uncached: BTreeSet<String>,
     /// Hybrid graphs: the keys a stored endpoint ([`STORED_TABLE`]) is restricted to.
     pub stored_keys: Option<StoredKeys>,
+    /// Warehouse sources: every reference to one of these tables becomes a scan (`pushdown`).
+    pub warehouse: BTreeSet<String>,
+    /// The values of a hybrid fragment's key table, pushed to a warehouse as `IN` lists.
+    pub key_values: Vec<Value>,
 }
 
 /// The table of a stored label's pseudo vertex in a hybrid fragment: it has no table; its key
@@ -142,6 +146,8 @@ pub struct Translation {
     pub sql: String,
     pub binds: Vec<Value>,
     pub columns: Vec<OutputColumn>,
+    /// Warehouse sources: the scans that fill the temp tables `sql` reads.
+    pub scans: Vec<crate::pushdown::Scan>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -816,19 +822,30 @@ pub fn translate(
         }
         unions.push((*all, select));
     }
-    let sql = render(
-        &SqlQuery {
-            with: std::mem::take(&mut cx.ctes),
-            materialized: std::mem::take(&mut cx.materialized),
-            body,
-            unions,
-        },
-        &cx.binds,
-    );
+    let mut query = SqlQuery {
+        with: std::mem::take(&mut cx.ctes),
+        materialized: std::mem::take(&mut cx.materialized),
+        body,
+        unions,
+    };
+    let scans = if options.warehouse.is_empty() {
+        vec![]
+    } else {
+        crate::pushdown::plan(
+            &mut query,
+            mapping,
+            &options.warehouse,
+            &options.column_types,
+            &cx.binds,
+            &options.key_values,
+        )
+    };
+    let sql = render(&query, &cx.binds);
     Ok(Translation {
         sql,
         binds: cx.binds,
         columns,
+        scans,
     })
 }
 
@@ -889,7 +906,12 @@ impl<'a> Cx<'a> {
     /// sort keys, carried out of the CTE. Anything else keeps its SQL unchanged.
     // ponytail: DISTINCT and grouped RETURNs keep the wide form; add them if they show up at scale.
     fn late_fetch(&mut self, select: Select, fields: &[PField<'a>]) -> Select {
-        if select.limit.is_none() || select.distinct || !select.group_by.is_empty() {
+        // A warehouse scan joined back by key alone would fetch the whole table.
+        if select.limit.is_none()
+            || select.distinct
+            || !select.group_by.is_empty()
+            || !self.opts.warehouse.is_empty()
+        {
             return select;
         }
         let acl = self.acl_on();

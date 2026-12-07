@@ -1,0 +1,245 @@
+# Warehouse sources: Redshift and Databricks, read live
+
+A virtual graph can read Amazon Redshift and Databricks SQL **live**: no export,
+no sync. Each Cypher statement is translated to DuckDB SQL as for any
+[virtual graph](virtual-graphs.md); every reference to a warehouse table
+becomes a remote `SELECT` of what that reference needs, and DuckDB computes the
+rest (joins, aggregates, ordering, the ACL filter). A warehouse graph can also
+be attached to a stored graph in a [hybrid graph](hybrid-graphs.md). It is
+read-only: Brainwire never writes to the warehouse, not even temp tables.
+
+This is experimental (beta). It is in builds with the `virtual-duckdb` feature
+(the `-virtual` image). Design: [warehouse sources](design/2026-12-07-warehouse-sources.md).
+
+```mermaid
+flowchart LR
+  C[Bolt client] --> T[Cypher to DuckDB SQL]
+  T --> P["scan per table reference:<br/>mapped columns, own-column filters,<br/>key IN lists, LIMIT"]
+  P -->|"Redshift: PostgreSQL protocol, text<br/>Databricks: SQL API, Arrow"| W[(warehouse)]
+  W -->|rows| S[DuckDB temp table<br/>of the transaction]
+  S --> D["DuckDB: joins, aggregates,<br/>ORDER BY, ACL per row"]
+  D --> C
+```
+
+## Mapping
+
+The source names each table the mapping uses, by a logical name, and where it
+lives in the warehouse (`table`, `schema.table` or `database.schema.table`).
+Nodes and edges refer to the logical names.
+
+**Redshift** (`port` defaults to 5439):
+
+```json
+{"kind": "redshift", "host": "examplecluster.abc123.us-east-1.redshift.amazonaws.com",
+ "port": 5439, "database": "dev", "user": "graph_reader",
+ "tables": {"customers": "sales.customers", "orders": "sales.orders"}}
+```
+
+**Databricks** (`catalog` and `schema` are optional defaults for one-part names):
+
+```json
+{"kind": "databricks", "host": "adb-1234567890123456.7.azuredatabricks.net",
+ "warehouse_id": "abcdef1234567890", "catalog": "main", "schema": "sales",
+ "tables": {"customers": "customers", "orders": "sales.orders"}}
+```
+
+`host` is a host name only (Databricks also takes `host:port`): no scheme, path
+or user info. A password, token or any other secret in the mapping is refused.
+`"cache": true` is refused on a warehouse source, and so is `vgraph
+materialize`: both read whole tables. To cache or materialize, export the
+tables (`UNLOAD` to Parquet, Delta files) and map a `files` source.
+
+`vgraph create` describes every table and runs the usual checks (key columns
+unique and non-null, ACL list types, dangling edges) as `count(*)` statements in
+the warehouse.
+
+## Credentials
+
+Only from the server's environment, never in the mapping or the logs.
+
+| Warehouse | How |
+| --- | --- |
+| Redshift | `PGPASSWORD` together with `PGHOST` (the password goes only to that host; for any other host it is ignored), or a `~/.pgpass` line (`host:port:database:user:password`, mode 0600, or `PGPASSFILE`; read as libpq does). IAM authentication is not supported yet. |
+| Databricks | `DATABRICKS_HOST` (the workspace, `https://<host>`: the credentials go only there) and `DATABRICKS_TOKEN` (a personal access token), or OAuth M2M with `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` (a service principal). |
+
+Whoever can write a mapping cannot send these secrets to another host. A
+Redshift mapping whose host is not `PGHOST` gets a password only from a
+`~/.pgpass` line for that host, and fails to open without one. A Databricks
+mapping whose host is not `DATABRICKS_HOST` is refused, so a server process
+reads **one Databricks workspace**; several Redshift clusters work through
+`~/.pgpass`.
+
+The principal needs read access only: `SELECT` on the tables (Redshift), or
+`CAN USE` on the SQL warehouse plus `USE CATALOG`, `USE SCHEMA` and `SELECT`
+(Databricks). The warehouse's own grants, row filters and column masks apply to
+what Brainwire reads; Brainwire's ACL then applies to every row on top.
+
+Transport: Redshift requires TLS (rustls, Mozilla root certificates) unless the
+host is `localhost` or a literal loopback address (`127.0.0.1`); Databricks is
+HTTPS under the same rule. A DNS name is never treated as loopback. A rejected
+login fails with a client error that names the variable to check, never its
+value.
+
+## Types
+
+| Warehouse type | Read as |
+| --- | --- |
+| SMALLINT, INTEGER, BIGINT (Redshift); BYTE, SHORT, INT, LONG (Databricks) | integer |
+| REAL, DOUBLE PRECISION; FLOAT, DOUBLE | float, exactly: Redshift sessions set `extra_float_digits = 2` (17 digits for a DOUBLE PRECISION) and a REAL is selected as `CAST(col AS FLOAT8)`, since Redshift prints a REAL with 8 digits and 9 are needed; Databricks sends Arrow. A REAL keeps single precision, as a DuckDB `FLOAT` column reads |
+| BOOLEAN | boolean |
+| VARCHAR, CHAR, TEXT; STRING | string |
+| DECIMAL(p, 0) | integer (usable as a key) |
+| DECIMAL(p, s) with s > 0, or with no declared scale (an unconstrained `numeric`) | **refused** when returned or read; cast it in a view |
+| DATE, TIMESTAMP, TIMESTAMPTZ; DATE, TIMESTAMP_NTZ, TIMESTAMP | ISO-8601 text, as everywhere; a TIMESTAMPTZ (Redshift) or TIMESTAMP (Databricks) is UTC with a `Z` suffix, as a DuckDB `TIMESTAMPTZ` column reads (Redshift sessions set `timezone = 'UTC'` and `datestyle = 'ISO, MDY'`) |
+| SUPER, JSON (Redshift) | string (the JSON text) |
+| ARRAY&lt;STRING&gt; (Databricks) | list of strings |
+| anything else (TIME, VARBYTE, GEOMETRY, MAP, STRUCT) | refused when the column is mapped |
+
+**List columns.** The ACL columns `allow`, `deny`, `connector_ids` and `sources`
+are lists of strings. Redshift has no array type, so on Redshift they are a
+`SUPER` or `VARCHAR` column holding a **JSON array of strings**
+(`["group:sales","user:ana"]`); `NULL` is no ACL. On Databricks they are
+`ARRAY<STRING>`, or a `STRING` holding the same JSON.
+
+## Snapshot
+
+Each Bolt transaction reads one snapshot.
+
+- **Redshift:** one connection per transaction, opened on its first warehouse
+  read, with `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`. Redshift treats
+  every level as its serializable (or snapshot) isolation and takes the snapshot
+  at the transaction's first `SELECT`, so every later read sees the same data.
+  A statement cancelled by a deadline or a reset aborts the warehouse
+  transaction (Redshift has no savepoints); a later read in the same Bolt
+  transaction then fails instead of silently reading a new snapshot.
+- **Databricks:** the API has no multi-statement transaction. The first read of
+  a table in a transaction runs `DESCRIBE HISTORY t LIMIT 1`, and every read of
+  it in that transaction is `t VERSION AS OF n`. Only an error meaning "no Delta
+  history" (a view: `EXPECT_TABLE_NOT_VIEW`, a non-Delta table) makes it read
+  the latest state per statement; any other failure fails the read. `EXPLAIN`
+  in the transaction shows the pin, or that there is none. Statements are
+  submitted with `wait_timeout: 0s` and polled, so a deadline or a reset
+  cancels them within one poll interval (at most 1 s).
+
+## What is pushed to the warehouse
+
+For each table reference, a `SELECT` of the columns the mapping uses, with:
+
+- `=`, `<>`, `IN (...)`, `IS [NOT] NULL` on numeric and boolean columns;
+- `=`, `IN (...)` and `IS [NOT] NULL` on character columns, as a **superset**: a
+  warehouse may call more strings equal than DuckDB does (Redshift ignores
+  trailing blanks and may compare case-insensitively; Databricks has
+  `UTF8_LCASE`), never fewer, and the local re-check keeps the exact ones. A
+  string `<>` and string ranges (`<`, `>`) would drop rows, so they are evaluated
+  locally, and a string equality is never sent with a `LIMIT`;
+- nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
+- `<`, `<=`, `>`, `>=` on numeric and boolean columns;
+- an `entity_id` anchor, as an equality on the key;
+- a **semi-join**: once one table of an equality join is fetched, the other is
+  restricted to its keys (`IN`), when there are at most 10,000 distinct keys.
+  An anchored hop reads only the edges and nodes around the anchor;
+- the hybrid bind join's keys, as `IN` lists;
+- `LIMIT` (with `SKIP`) when the reference is the only table of the clause and
+  nothing else can drop rows (no other filter, grouping, ordering, or ACL filter).
+
+`IN` lists are deduplicated and split into one statement per 10,000 values. On
+Databricks a list of up to 256 values is one named parameter per value, a longer
+one is a single JSON array parameter
+(`array_contains(from_json(:p0, 'array<bigint>'), col)`). Each statement of a
+split list keeps only the rows whose value is in its own part by DuckDB's
+comparison, so a row a warehouse matches through two parts enters once. On
+Redshift values are inlined as literals (the simple query protocol has no
+parameters); a predicate with a string that has a backslash or a control
+character, a whole `IN` list included, is not pushed and is filtered locally.
+Everything else (functions, `STARTS WITH`, string ranges, `OR`, temporal
+comparisons) runs locally: the local statement re-applies every filter, so
+pushdown only reduces what is fetched.
+
+`EXPLAIN` shows the local SQL followed by one line per scan,
+`-- bw_scan_0 <- SELECT ... FROM ... WHERE ...`, values as placeholders. It
+reads nothing from the warehouse, so the semi-join lists, which depend on the
+rows fetched, are not shown.
+
+A reader who sees nothing (`deny_all`) sends no statement at all.
+
+## Row cap
+
+A scan that would return more than `server.virtual_warehouse_max_rows` rows
+(default 1,000,000; environment `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_MAX_ROWS`)
+fails with `Neo.ClientError.Statement.ArgumentError`, naming the table and the
+setting. Add a selective filter (a key, an anchored start), raise the cap, or
+copy the table to files. `MATCH (n:Label) RETURN count(n)` over a large table
+is the typical case: in this version the rows are fetched and counted locally.
+
+The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
+rows × row width per scan, outside the query memory budget. Lower
+`virtual_warehouse_max_rows` for wide tables. A scan also fails once more than
+`server.virtual_duckdb_memory_mib` bytes have been downloaded: on Databricks
+while its Arrow chunks arrive, and the remaining chunks are not fetched; on
+Redshift only once the result has arrived, because the client receives a
+statement's rows whole (bytes are the values' text).
+
+The cap error is a coarse signal to a restricted reader: it tells them that more
+than the cap of rows match their filter, counting rows they cannot see (the scan
+runs before the ACL filter). A reader who sees nothing sends no scan.
+
+## How this differs from exporting with UNLOAD
+
+| | Live (this page) | `UNLOAD` / Delta files ([virtual graphs](virtual-graphs.md#sources)) |
+| --- | --- | --- |
+| Freshness | the warehouse now, one snapshot per transaction | the last export |
+| Warehouse compute | every query (a scan per table reference) | only the export |
+| Governance | warehouse grants, views, row filters and masks apply | bypassed (files are read directly) |
+| Large scans and counts | capped; best for anchored reads | fast, any size |
+| Cache, `vgraph materialize` | no | yes |
+
+## Limits
+
+- Scan-level pushdown only: a join or aggregate over large tables fetches their
+  rows. Full-statement pushdown (compiling the whole query to the warehouse's
+  SQL, as Neo4j's Virtual Graph does) is the planned next step (M2 in the design).
+- One connection per Bolt transaction that reads Redshift; no pool yet.
+- `OPTIONAL MATCH` is a left join of a sub-query, which takes no semi-join: its
+  side reads whole tables (capped) even from an anchored node.
+- Redshift names are matched as written: use the lowercase names Redshift
+  stores (it folds unquoted identifiers to lowercase). A three-part name is
+  described in the current database only.
+- Memory a scan buffers is not charged to the query budget (see the row cap).
+- No IAM authentication for Redshift; no Unity Catalog credential vending.
+- Verified against PostgreSQL 16 standing in for Redshift and a local mock of
+  the Databricks API (`scripts/warehouse_it.sh`, run in CI), not against a real
+  cluster or workspace. Redshift's acceptance of `REPEATABLE READ READ ONLY`,
+  Databricks' `VERSION AS OF` on every table type, the Arrow types a real
+  warehouse sends, and the parameter limit per statement come from vendor
+  documentation, not from a run. The kit below checks them on your account.
+
+## Try it on your Redshift / Databricks
+
+`scripts/warehouse_live_check.sh` runs against an existing small table of your
+choice. It only reads: it creates a virtual graph and a tiny stored graph
+locally, never writes to the warehouse, and never prints secrets.
+
+1. Copy and edit a template: `examples/warehouse/redshift.json` or
+   `examples/warehouse/databricks.json`. Point `tables.items` at your table and
+   set `key` and one property column. The template is ungoverned (no ACL
+   columns needed).
+2. Export the credentials in your shell: `PGHOST` and `PGPASSWORD`, or
+   `DATABRICKS_HOST` and `DATABRICKS_TOKEN`.
+3. Run it with a `virtual-duckdb` build:
+
+   ```sh
+   BRAINWIRE_BINARY=target/release/brainwire \
+   WH_MAPPING=my-redshift.json WH_KEY=42 \
+     scripts/warehouse_live_check.sh
+   ```
+
+   `WH_KEY` is one key value present in the table. The script prints
+   `vgraph status`, then three timed queries (a key lookup, a hop through the
+   template's self-relationship, a count) and one hybrid query joining a stored
+   node to your table, each with its time and the pushed SQL from `EXPLAIN`.
+   It then checks what the stand-ins cannot: the connection is TLS (any non-loopback
+   host), two reads in one transaction return the same rows (a plumbing check
+   only: on a table nobody writes it cannot show a snapshot), a string `<>` is
+   not pushed, every value of the property round-trips through a pushed
+   equality (floats and padded strings), and a 1 s deadline on a full count
+   fails within about 2 s.

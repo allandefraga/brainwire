@@ -45,6 +45,11 @@ pub enum ColumnType {
     Other(String),
 }
 
+/// The column type of a DuckDB type name.
+pub(crate) fn parse_column_type(ty: &str) -> ColumnType {
+    ColumnType::parse(ty)
+}
+
 impl ColumnType {
     pub fn scalar_kind(&self) -> Option<ScalarKind> {
         Some(match self {
@@ -68,6 +73,7 @@ impl ColumnType {
             "DATE"
             | "TIMESTAMP"
             | "TIMESTAMP WITH TIME ZONE"
+            | "TIMESTAMPTZ"
             | "TIMESTAMP_S"
             | "TIMESTAMP_MS"
             | "TIMESTAMP_NS" => Self::Temporal,
@@ -247,6 +253,8 @@ pub struct DuckSource {
     snapshot: Option<u64>,
     /// Parquet and Delta tables of a `files` source, pinned per transaction as temp views.
     files: BTreeMap<String, FileTable>,
+    /// A warehouse source (Redshift, Databricks): its tables are fetched per scan.
+    remote: Option<Arc<crate::warehouse::Remote>>,
     /// Dropped after `base`'s instance closes (field order), which removes the spill files.
     _spill: Option<tempfile::TempDir>,
 }
@@ -259,7 +267,10 @@ fn src(e: impl std::fmt::Display) -> VirtualError {
 /// message can quote identifiers and values, so it never decides. Catalog and binder errors stay
 /// `Source`: the graph layer tells a dropped table or column from a bad query.
 fn classify(e: duckdb::Error) -> VirtualError {
-    let m = e.to_string();
+    classify_text(e.to_string())
+}
+
+pub(crate) fn classify_text(m: String) -> VirtualError {
     let is = |kind: &str| m.starts_with(kind);
     if is("INTERRUPT Error:") {
         VirtualError::Cancelled
@@ -721,6 +732,17 @@ pub(crate) fn open_build(
 
 impl DuckSource {
     pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
+        Self::open_with_lists(spec, options, BTreeMap::new())
+    }
+
+    /// As [`DuckSource::open`]; `lists` names each warehouse table's list columns (ACL lists,
+    /// JSON arrays of strings in a text column).
+    pub fn open_with_lists(
+        spec: &SourceSpec,
+        options: &DuckOptions,
+        lists: BTreeMap<String, std::collections::BTreeSet<String>>,
+    ) -> Result<Self, VirtualError> {
+        let remote = crate::warehouse::Remote::open(spec, lists)?.map(Arc::new);
         let Prepared {
             conn,
             mut setup,
@@ -745,8 +767,18 @@ impl DuckSource {
             lake,
             snapshot,
             files,
+            remote,
             _spill: spill,
         })
+    }
+
+    pub(crate) fn remote(&self) -> Option<&Arc<crate::warehouse::Remote>> {
+        self.remote.as_ref()
+    }
+
+    /// The warehouse's tables when this is a warehouse source.
+    pub fn warehouse_tables(&self) -> std::collections::BTreeSet<String> {
+        self.remote.as_ref().map(|r| r.tables()).unwrap_or_default()
     }
 
     /// Another connection to the serving instance (a cache attaches and detaches through it).
@@ -779,6 +811,8 @@ impl DuckSource {
             snapshot: self.snapshot,
             pins: vec![],
             stamps: String::new(),
+            remote: self.remote.as_ref().map(|r| r.session()),
+            deny_all: visibility.is_some_and(|v| v.deny_all),
         };
         let body = visibility.and_then(visible_sql).unwrap_or_else(|| {
             format!(
@@ -827,6 +861,11 @@ pub struct SourceTxn {
     pins: Vec<String>,
     /// Size and modification time of every Parquet file the pins name, in pin order.
     stamps: String,
+    /// A warehouse source: this transaction's remote session (its snapshot).
+    remote: Option<crate::warehouse::Session>,
+    /// A reader who sees nothing: a warehouse scan is never sent (every row would be filtered,
+    /// and the cap error would tell how many rows match).
+    deny_all: bool,
 }
 
 impl Drop for SourceTxn {
@@ -1072,7 +1111,115 @@ impl SourceTxn {
         Ok(format!("temp.main.{table}"))
     }
 
+    /// Fills the temp table of every scan from the warehouse, in an order that lets a fetched
+    /// scan restrict the next one through an equality join (a semi-join, at most
+    /// `SEMI_JOIN_MAX` values). Each scan drops the previous statement's table of the same name.
+    pub fn load_scans(
+        &mut self,
+        scans: &[crate::pushdown::Scan],
+        stop: &crate::warehouse::Stop,
+    ) -> Result<(), VirtualError> {
+        use crate::pushdown::{Op, Pred};
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        // Temp tables an earlier, wider statement left: free them.
+        let stale: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT table_name FROM duckdb_tables() WHERE temporary \
+                     AND table_name LIKE 'bw\\_scan\\_%' ESCAPE '\\'",
+                )
+                .map_err(classify)?;
+            let names = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(classify)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(classify)?;
+            names
+                .into_iter()
+                .filter(|n| !scans.iter().any(|s| &s.temp == n))
+                .collect()
+        };
+        for n in stale {
+            self.conn
+                .execute_batch(&format!(
+                    "DROP TABLE IF EXISTS temp.main.{};",
+                    crate::sql::quote_ident(&n)
+                ))
+                .map_err(classify)?;
+        }
+        if self.deny_all {
+            let session = self.remote.as_mut().expect("checked above");
+            for s in scans {
+                session.empty(&self.conn, s)?;
+            }
+            return Ok(());
+        }
+        let anchored = |s: &crate::pushdown::Scan| {
+            s.limit.is_some()
+                || s.preds
+                    .iter()
+                    .any(|p| matches!(p, Pred::In(..) | Pred::Cmp(_, Op::Eq, _)))
+        };
+        let mut done = vec![false; scans.len()];
+        loop {
+            let pending: Vec<usize> = (0..scans.len()).filter(|i| !done[*i]).collect();
+            let joined = |i: &&usize| scans[**i].joins.iter().any(|(_, j, _)| done[*j]);
+            let next = pending
+                .iter()
+                .find(|i| anchored(&scans[**i]))
+                .or_else(|| pending.iter().find(joined))
+                .or(pending.first())
+                .copied();
+            let Some(i) = next else { break };
+            let s = &scans[i];
+            let mut extra: Option<Pred> = None;
+            let kinds = self.columns(&s.table)?;
+            for (col, j, other) in &s.joins {
+                if !done[*j] {
+                    continue;
+                }
+                let values = distinct(&self.conn, &scans[*j].temp, other)?;
+                // The list must match the column's type, or the warehouse refuses it.
+                let kind = kinds.iter().find(|(c, _)| c == col).map(|(_, k)| k);
+                let fits = match kind {
+                    Some(ColumnType::Integer) => values.iter().all(|v| matches!(v, Value::Int(_))),
+                    Some(ColumnType::String) => values.iter().all(|v| matches!(v, Value::Str(_))),
+                    _ => false,
+                };
+                let smaller = extra
+                    .as_ref()
+                    .is_none_or(|p| matches!(p, Pred::In(_, e) if e.len() > values.len()));
+                if values.len() <= crate::warehouse::SEMI_JOIN_MAX && fits && smaller {
+                    extra = Some(Pred::In(col.clone(), values));
+                }
+            }
+            let session = self.remote.as_mut().expect("checked above");
+            session.fetch(&self.conn, s, extra, stop)?;
+            done[i] = true;
+        }
+        Ok(())
+    }
+
+    /// The statements the scans send, values as placeholders (`EXPLAIN`).
+    pub fn explain_scans(&self, scans: &[crate::pushdown::Scan]) -> String {
+        let Some(r) = &self.remote else {
+            return String::new();
+        };
+        scans
+            .iter()
+            .map(|s| format!("\n-- {} <- {}", s.temp, r.explain(s)))
+            .collect()
+    }
+
     pub fn columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
+        if let Some(r) = &self.remote {
+            if r.remote().tables().contains(table) {
+                return r.remote().remote_columns(table);
+            }
+        }
         let name = table
             .split('.')
             .map(|p| format!("\"{}\"", p.replace('"', "\"\"")))
@@ -1088,6 +1235,22 @@ impl SourceTxn {
         rows.map(|r| r.map(|(n, t)| (n, ColumnType::parse(&t))).map_err(classify))
             .collect()
     }
+}
+
+/// The distinct non-null values of `column` in temp table `table`, at most one past
+/// `SEMI_JOIN_MAX`.
+fn distinct(conn: &Connection, table: &str, column: &str) -> Result<Vec<Value>, VirtualError> {
+    let sql = format!(
+        "SELECT DISTINCT {c} FROM temp.main.{t} WHERE {c} IS NOT NULL LIMIT {}",
+        crate::warehouse::SEMI_JOIN_MAX + 1,
+        c = crate::sql::quote_ident(column),
+        t = crate::sql::quote_ident(table)
+    );
+    let mut stmt = conn.prepare(&sql).map_err(classify)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, DValue>(0))
+        .map_err(classify)?;
+    rows.map(|v| convert(v.map_err(classify)?, false)).collect()
 }
 
 #[cfg(test)]

@@ -745,7 +745,7 @@ impl ExternalQueryBudget {
     pub(super) fn pool(&self) -> Arc<QueryMemoryPool> {
         Arc::clone(&self.pool)
     }
-    pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancellation)
     }
     pub fn charge(&self, bytes: usize) -> Result<(), ExecError> {

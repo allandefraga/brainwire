@@ -1455,3 +1455,197 @@ fn late_fetch_reads_the_pinned_snapshot_and_acl_columns() {
     );
     assert_eq!(visible_calls(&t), 2, "{}", t.sql);
 }
+
+// ---- warehouse scans (pushdown) ------------------------------------------------------------
+
+mod warehouse {
+    use super::*;
+    use brainwire_virtual::pushdown::{Op, Pred, Scan};
+
+    fn wh(q: &str, params: &[(&str, Value)], governed: bool) -> Translation {
+        let (text, filter) = if governed {
+            (GOVERNED, true)
+        } else {
+            (MAPPING, false)
+        };
+        let mapping = VirtualMapping::from_json(text).unwrap();
+        let opts = TranslateOptions {
+            visibility_filter: filter,
+            column_types: types(),
+            warehouse: [
+                "customers",
+                "products",
+                "order_lines",
+                "referrals",
+                "regions",
+            ]
+            .map(String::from)
+            .into(),
+            ..Default::default()
+        };
+        let params = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        translate(
+            &brainwire_cypher::parse(q).unwrap(),
+            &mapping,
+            &params,
+            &opts,
+        )
+        .unwrap()
+    }
+
+    fn scan<'a>(t: &'a Translation, table: &str) -> &'a Scan {
+        t.scans.iter().find(|s| s.table == table).unwrap()
+    }
+
+    #[test]
+    fn an_anchored_lookup_pushes_the_key_and_reads_the_temp_table() {
+        let t = wh(
+            "MATCH (c:Customer {customer_id: $id}) RETURN c.name",
+            &[("id", Value::Int(7))],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(s
+            .preds
+            .contains(&Pred::Cmp("customer_id".into(), Op::Eq, Value::Int(7))));
+        assert_eq!(s.columns, ["customer_id", "name", "segment"]);
+        assert!(t.sql.contains("FROM \"bw_scan_0\" AS \"n0\""), "{}", t.sql);
+        assert!(!t.sql.contains("\"customers\""), "{}", t.sql);
+    }
+
+    #[test]
+    fn an_entity_id_anchor_becomes_a_key_equality() {
+        let t = wh(
+            "MATCH (c:Customer {entity_id: $k}) RETURN c.name",
+            &[("k", Value::Str("7".into()))],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(s
+            .preds
+            .contains(&Pred::Cmp("customer_id".into(), Op::Eq, Value::Int(7))));
+    }
+
+    #[test]
+    fn a_hop_records_the_semi_join_and_string_ranges_stay_local() {
+        let t = wh(
+            "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WHERE c.segment = 'smb' AND p.name > 'm' \
+             AND b.quantity >= 2 RETURN p.name",
+            &[],
+            false,
+        );
+        let c = scan(&t, "customers");
+        assert!(c.preds.contains(&Pred::Cmp(
+            "segment".into(),
+            Op::Eq,
+            Value::Str("smb".into())
+        )));
+        let p = scan(&t, "products");
+        assert!(p
+            .preds
+            .iter()
+            .all(|x| !matches!(x, Pred::Cmp(c, ..) if c == "name")));
+        let b = scan(&t, "order_lines");
+        assert!(b
+            .preds
+            .contains(&Pred::Cmp("quantity".into(), Op::Ge, Value::Int(2))));
+        let ci = t.scans.iter().position(|s| s.table == "customers").unwrap();
+        assert!(
+            b.joins
+                .contains(&("customer_id".into(), ci, "customer_id".into())),
+            "{:?}",
+            b.joins
+        );
+        assert!(c.limit.is_none() && b.limit.is_none());
+    }
+
+    #[test]
+    fn a_limit_goes_with_a_single_unfiltered_table() {
+        let t = wh(
+            "MATCH (c:Customer) RETURN c.name SKIP 2 LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, Some(7));
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.name > 'm' RETURN c.name LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None, "{}", t.sql);
+        let t = wh(
+            "MATCH (c:Customer) RETURN c.name ORDER BY c.name LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None);
+    }
+
+    #[test]
+    fn an_aggregate_inside_an_expression_keeps_the_limit_local() {
+        let t = wh(
+            "MATCH (c:Customer) RETURN count(c) + 0 AS n LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None, "{}", t.sql);
+        let t = wh(
+            "MATCH (c:Customer) RETURN CASE WHEN count(c) > 10 THEN 'many' ELSE 'few' END AS k LIMIT 1",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None, "{}", t.sql);
+    }
+
+    #[test]
+    fn string_inequality_stays_local_and_string_equality_takes_no_limit() {
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.name <> 'x' RETURN c.name",
+            &[],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(
+            !s.preds
+                .iter()
+                .any(|p| matches!(p, Pred::Cmp(c, Op::Ne, _) if c == "name")),
+            "{:?}",
+            s.preds
+        );
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name LIMIT 2",
+            &[],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(s
+            .preds
+            .contains(&Pred::Cmp("name".into(), Op::Eq, Value::Str("x".into()))));
+        assert_eq!(s.limit, None);
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.customer_id = 3 RETURN c.name LIMIT 2",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, Some(2));
+    }
+
+    #[test]
+    fn under_the_acl_filter_predicates_go_through_the_wrapper_but_no_limit() {
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name LIMIT 3",
+            &[],
+            true,
+        );
+        let s = scan(&t, "customers");
+        assert!(s
+            .preds
+            .contains(&Pred::Cmp("name".into(), Op::Eq, Value::Str("x".into()))));
+        assert_eq!(s.limit, None);
+        assert!(s.columns.contains(&"acl_allow".to_string()));
+        assert!(t.sql.contains("bw_visible("), "{}", t.sql);
+    }
+}

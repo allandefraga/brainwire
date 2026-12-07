@@ -1,0 +1,19 @@
+{
+  "version": "1",
+  "source": {
+    "kind": "databricks",
+    "host": "adb-1234567890123456.7.azuredatabricks.net",
+    "warehouse_id": "abcdef1234567890",
+    "catalog": "main",
+    "schema": "default",
+    "tables": {"items": "your_small_table"}
+  },
+  "nodes": [
+    {"label": "Item", "table": "items", "key": ["id"], "properties": {"name": "name"}}
+  ],
+  "edges": [
+    {"type": "SAME_ROW", "table": "items", "key": ["id"],
+     "source": {"label": "Item", "columns": ["id"]},
+     "target": {"label": "Item", "columns": ["id"]}}
+  ]
+}

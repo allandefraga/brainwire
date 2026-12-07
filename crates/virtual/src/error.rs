@@ -40,6 +40,9 @@ pub enum VirtualError {
     Cancelled,
     #[error("ACL recheck failed")]
     AclRecheck,
+    /// A warehouse source refused the read: too many rows, bad credentials, an unreadable type.
+    #[error("warehouse: {0}")]
+    Warehouse(String),
 }
 
 /// Lets callers that report errors as text pass their own errors through a streaming callback.
@@ -61,7 +64,7 @@ impl VirtualError {
             Self::Arithmetic(_) => "Neo.ClientError.Statement.ArithmeticError",
             // A bad mapping or missing extension fails the same way every time: drivers retry
             // transient codes, so this one must be a client error.
-            Self::Mapping(_) => "Neo.ClientError.Statement.ArgumentError",
+            Self::Mapping(_) | Self::Warehouse(_) => "Neo.ClientError.Statement.ArgumentError",
             Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
             Self::Procedure(e) => match e {
                 ExecError::Syntax(_) | ExecError::Unsupported(_) => {

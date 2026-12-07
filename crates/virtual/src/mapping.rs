@@ -50,6 +50,165 @@ pub enum SourceSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         s3: Option<S3Spec>,
     },
+    /// Amazon Redshift read live over the PostgreSQL protocol (docs/warehouse-sources.md).
+    /// The password comes from `PGPASSWORD` or `~/.pgpass`, never from here.
+    #[serde(rename = "redshift")]
+    Redshift {
+        host: String,
+        #[serde(default = "redshift_port")]
+        port: u16,
+        database: String,
+        user: String,
+        /// Logical name -> `table`, `schema.table` or `database.schema.table`.
+        tables: BTreeMap<String, String>,
+    },
+    /// Databricks SQL read live through the Statement Execution API. The token comes from
+    /// `DATABRICKS_TOKEN` (or OAuth M2M client variables), never from here.
+    #[serde(rename = "databricks")]
+    Databricks {
+        /// The workspace host (`adb-1234.5.azuredatabricks.net`), no scheme or path.
+        host: String,
+        warehouse_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
+        tables: BTreeMap<String, String>,
+    },
+}
+
+fn redshift_port() -> u16 {
+    5439
+}
+
+/// `localhost` or a literal loopback address (`127.x.x.x`, `::1`), with or without a port: the
+/// only hosts read without TLS.
+pub fn is_loopback(host: &str) -> bool {
+    // A literal address or `localhost` only: a DNS name such as `127.example` resolves anywhere.
+    let h = match host.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+impl SourceSpec {
+    /// The tables of a warehouse source (`redshift`, `databricks`), by logical name.
+    pub fn warehouse_tables(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            Self::Redshift { tables, .. } | Self::Databricks { tables, .. } => Some(tables),
+            _ => None,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::DuckDb { .. } => "duckdb",
+            Self::DuckLake { .. } => "ducklake",
+            Self::Files { .. } => "files",
+            Self::Redshift { .. } => "redshift",
+            Self::Databricks { .. } => "databricks",
+        }
+    }
+}
+
+/// A host name, optionally with `:port` (`allow_port`): no scheme, path, user info or spaces.
+fn check_host(what: &str, host: &str, allow_port: bool) -> Result<(), MappingError> {
+    let (name, port) = match host.rsplit_once(':') {
+        Some((h, p)) if allow_port => (h, Some(p)),
+        _ => (host, None),
+    };
+    let name_ok = !name.is_empty()
+        && name.len() <= 253
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
+    if name_ok && port_ok {
+        return Ok(());
+    }
+    let form = if allow_port {
+        "`host` or `host:port`"
+    } else {
+        "a host name"
+    };
+    err(format!(
+        "{what} \"{host}\" must be {form}, with no scheme, path or user info"
+    ))
+}
+
+fn check_warehouse(spec: &SourceSpec, cache: bool) -> Result<(), MappingError> {
+    let (kind, tables) = match spec {
+        SourceSpec::Redshift {
+            host,
+            database,
+            user,
+            tables,
+            ..
+        } => {
+            check_host("redshift host", host, false)?;
+            for (what, v) in [("database", database), ("user", user)] {
+                if v.is_empty() || v.len() > 128 || v.chars().any(|c| c.is_control() || c == '\'') {
+                    return err(format!("redshift {what} \"{v}\" is not a valid name"));
+                }
+                check_catalog(v).map_err(|_| {
+                    MappingError(format!(
+                        "redshift {what} must not contain a password; set PGPASSWORD or use a \
+                         .pgpass file"
+                    ))
+                })?;
+            }
+            ("redshift", tables)
+        }
+        SourceSpec::Databricks {
+            host,
+            warehouse_id,
+            catalog,
+            schema,
+            tables,
+        } => {
+            check_host("databricks host", host, true)?;
+            if warehouse_id.is_empty()
+                || warehouse_id.len() > 64
+                || !warehouse_id.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return err(format!(
+                    "databricks warehouse_id \"{warehouse_id}\" must be letters and digits"
+                ));
+            }
+            for v in [catalog, schema].into_iter().flatten() {
+                ident("databricks catalog or schema", v)?;
+            }
+            ("databricks", tables)
+        }
+        _ => return Ok(()),
+    };
+    if cache {
+        return err(format!(
+            "\"cache\": true is not supported on a {kind} source: it would copy whole tables \
+             through the warehouse; export them (UNLOAD, Delta files) and map a files source"
+        ));
+    }
+    if tables.is_empty() || tables.len() > 1000 {
+        return err(format!("{kind} source needs between 1 and 1000 tables"));
+    }
+    for (name, remote) in tables {
+        if name.len() > 64 || !is_ident(name) {
+            return err(format!(
+                "{kind} table \"{name}\" must be a plain identifier of at most 64 bytes"
+            ));
+        }
+        if remote.split('.').count() > 3 || !remote.split('.').all(is_ident) {
+            return err(format!(
+                "{kind} table \"{name}\": \"{remote}\" must be `table`, `schema.table` or \
+                 `catalog.schema.table`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where S3 requests go. Credentials are never here: they come from the host's credential
@@ -347,6 +506,7 @@ impl SourceSpec {
                     s3: s3.clone(),
                 }
             }
+            Self::Redshift { .. } | Self::Databricks { .. } => self.clone(),
         })
     }
 }
@@ -407,6 +567,19 @@ impl VirtualMapping {
     }
 
     pub fn validate(&self) -> Result<(), MappingError> {
+        check_warehouse(&self.source, self.cache)?;
+        if let Some(tables) = self.source.warehouse_tables() {
+            let used = self
+                .nodes
+                .iter()
+                .map(|n| &n.table)
+                .chain(self.edges.iter().map(|e| &e.table));
+            for t in used {
+                if !tables.contains_key(t) {
+                    return err(format!("table \"{t}\" is not declared in source.tables"));
+                }
+            }
+        }
         if let SourceSpec::DuckLake {
             catalog,
             data_path,
@@ -933,5 +1106,49 @@ mod tests {
             entity_id(&[Value::Str("x".into()), Value::Int(1)]),
             "[\"x\",1]"
         );
+    }
+
+    #[test]
+    fn warehouse_sources_validate_hosts_tables_and_secrets() {
+        let with = |source: serde_json::Value, cache: bool| {
+            let mut v = serde_json::json!({"version": "1", "cache": cache, "source": source,
+                "nodes": [{"label": "C", "table": "customers", "key": ["id"]}]});
+            v["source"]["tables"] = serde_json::json!({"customers": "sales.customers"});
+            parse(v)
+        };
+        let rs = serde_json::json!({"kind": "redshift", "host": "c1.example.com",
+            "database": "dev", "user": "reader"});
+        let m = with(rs.clone(), false).unwrap();
+        assert!(matches!(m.source, SourceSpec::Redshift { port: 5439, .. }));
+        assert_eq!(m.source.kind(), "redshift");
+        let dbx = serde_json::json!({"kind": "databricks", "host": "127.0.0.1:8080",
+            "warehouse_id": "abc123"});
+        assert!(with(dbx.clone(), false).is_ok());
+        let refused = |source: serde_json::Value, cache: bool, needle: &str| {
+            let e = with(source, cache).unwrap_err().0;
+            assert!(e.contains(needle), "{e}");
+        };
+        let mut v = rs.clone();
+        v["host"] = "https://c1.example.com".into();
+        refused(v, false, "no scheme");
+        let mut v = rs.clone();
+        v["password"] = "x".into();
+        refused(v, false, "password");
+        let mut v = rs.clone();
+        v["user"] = "reader password=x".into();
+        refused(v, false, "password");
+        refused(rs.clone(), true, "cache");
+        let mut v = dbx;
+        v["host"] = "adb.example.net/path".into();
+        refused(v, false, "no scheme");
+        let mut m = serde_json::json!({"version": "1", "source": rs,
+            "nodes": [{"label": "C", "table": "other", "key": ["id"]}]});
+        m["source"]["tables"] = serde_json::json!({"customers": "sales.customers"});
+        assert!(parse(m).unwrap_err().0.contains("not declared"));
+        assert!(is_loopback("127.0.0.1") && is_loopback("localhost") && !is_loopback("10.0.0.1"));
+        // Only literal loopback addresses: a DNS name may resolve anywhere (review I6).
+        assert!(is_loopback("127.0.0.1:8080") && is_loopback("127.1.2.3"));
+        assert!(!is_loopback("127.attacker.example") && !is_loopback("127.0.0.1.example.com"));
+        assert!(!is_loopback("localhost.example") && !is_loopback("127.example:8080"));
     }
 }

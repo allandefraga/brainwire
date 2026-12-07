@@ -26,6 +26,10 @@ flowchart LR
   ST & R --> X["local: WITH, aggregates,<br/>ORDER BY, LIMIT, functions"]
 ```
 
+The attached virtual graph may also read Redshift or Databricks live; the bind
+join's keys then go to the warehouse as `IN` lists (see
+[warehouse sources](warehouse-sources.md#what-is-pushed-to-the-warehouse)).
+
 ## Attach
 
 Both graphs must exist first: the stored graph (`brainwire db create`) and the

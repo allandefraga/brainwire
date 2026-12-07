@@ -203,6 +203,11 @@ graph LR
   each transaction's pinned view, so a table with many thousands of files makes
   every transaction list them and send a long statement; compact small files.
 
+  **Redshift and Databricks, live.** A `redshift` or `databricks` source reads
+  the warehouse itself, one snapshot per transaction, with filters pushed to it:
+  see [warehouse sources](warehouse-sources.md). The two paragraphs below read
+  exports instead.
+
   **Redshift.** Export each mapped table with
   `UNLOAD ('SELECT …') TO 's3://bucket/customers/' IAM_ROLE '…' FORMAT PARQUET`,
   then map those prefixes as `parquet` tables (the path ends with `/`).

@@ -2,6 +2,7 @@
 use crate::duck::{ColumnType, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{AclColumns, VirtualMapping};
+use crate::warehouse::Remote;
 use brainwire_core::value::Value;
 use std::collections::BTreeMap;
 
@@ -26,11 +27,29 @@ fn qt(table: &str) -> String {
     table.split('.').map(q).collect::<Vec<_>>().join(".")
 }
 
-fn cols(list: &[String], prefix: &str) -> String {
-    list.iter()
-        .map(|c| format!("{prefix}{}", q(c)))
-        .collect::<Vec<_>>()
-        .join(", ")
+/// Where the check's counts run: DuckDB, or the warehouse itself (its dialect's quoting).
+#[derive(Clone, Copy)]
+struct On<'a>(Option<&'a Remote>);
+
+impl On<'_> {
+    fn q(&self, s: &str) -> String {
+        self.0.map_or_else(|| q(s), |r| r.quote(s))
+    }
+    fn qt(&self, t: &str) -> Result<String, VirtualError> {
+        self.0.map_or_else(|| Ok(qt(t)), |r| r.qualified(t))
+    }
+    fn cols(&self, list: &[String], prefix: &str) -> String {
+        list.iter()
+            .map(|c| format!("{prefix}{}", self.q(c)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    fn count(&self, txn: &mut SourceTxn, sql: &str) -> Result<u64, VirtualError> {
+        match self.0 {
+            Some(r) => r.count_sql(sql),
+            None => count(txn, sql),
+        }
+    }
 }
 
 fn count(txn: &mut SourceTxn, sql: &str) -> Result<u64, VirtualError> {
@@ -123,25 +142,30 @@ fn acl_wanted(a: &AclColumns) -> Vec<Wanted<'_>> {
     v
 }
 
-fn check_key(txn: &mut SourceTxn, table: &str, key: &[String]) -> Result<u64, VirtualError> {
-    let t = qt(table);
+fn check_key(
+    on: On,
+    txn: &mut SourceTxn,
+    table: &str,
+    key: &[String],
+) -> Result<u64, VirtualError> {
+    let t = on.qt(table)?;
     let any_null = key
         .iter()
-        .map(|c| format!("{} IS NULL", q(c)))
+        .map(|c| format!("{} IS NULL", on.q(c)))
         .collect::<Vec<_>>()
         .join(" OR ");
-    if count(txn, &format!("SELECT count(*) FROM {t} WHERE {any_null}"))? > 0 {
+    if on.count(txn, &format!("SELECT count(*) FROM {t} WHERE {any_null}"))? > 0 {
         return Err(bad(format!(
             "table \"{table}\" has null values in key ({})",
             key.join(", ")
         )));
     }
-    let rows = count(txn, &format!("SELECT count(*) FROM {t}"))?;
-    let distinct = count(
+    let rows = on.count(txn, &format!("SELECT count(*) FROM {t}"))?;
+    let distinct = on.count(
         txn,
         &format!(
-            "SELECT count(*) FROM (SELECT DISTINCT {} FROM {t})",
-            cols(key, "")
+            "SELECT count(*) FROM (SELECT DISTINCT {} FROM {t}) AS d",
+            on.cols(key, "")
         ),
     )?;
     if distinct != rows {
@@ -157,8 +181,10 @@ pub fn check_source(
     mapping: &VirtualMapping,
     source: &DuckSource,
 ) -> Result<SourceReport, VirtualError> {
-    // One read-only transaction, so every count sees the same snapshot.
+    // One read-only transaction, so every count sees the same snapshot (a warehouse counts in
+    // its own statements, each at the table's latest state).
     let mut txn = source.begin(None)?;
+    let on = On(source.remote().map(|r| &**r));
     let mut report = SourceReport {
         snapshot: txn.snapshot(),
         rows: BTreeMap::new(),
@@ -185,7 +211,7 @@ pub fn check_source(
             wanted.extend(acl_wanted(a));
         }
         check_columns(&txn, &n.table, &wanted)?;
-        let rows = check_key(&mut txn, &n.table, &n.key)?;
+        let rows = check_key(on, &mut txn, &n.table, &n.key)?;
         report.rows.insert(n.table.clone(), rows);
     }
     for e in &mapping.edges {
@@ -213,7 +239,7 @@ pub fn check_source(
                 }),
         );
         check_columns(&txn, &e.table, &wanted)?;
-        let rows = check_key(&mut txn, &e.table, &e.key)?;
+        let rows = check_key(on, &mut txn, &e.table, &e.key)?;
         report.rows.insert(e.table.clone(), rows);
         let mut dangling = Vec::new();
         for ep in [&e.source, &e.target] {
@@ -221,23 +247,23 @@ pub fn check_source(
             let v = mapping
                 .vertex(&ep.label)
                 .ok_or_else(|| bad(format!("{}: unknown label {}", e.rel_type, ep.label)))?;
-            let on = v
+            let join = v
                 .key
                 .iter()
                 .zip(&ep.columns)
-                .map(|(k, c)| format!("v.{} = e.{}", q(k), q(c)))
+                .map(|(k, c)| format!("v.{} = e.{}", on.q(k), on.q(c)))
                 .collect::<Vec<_>>()
                 .join(" AND ");
             dangling.push(format!(
-                "NOT EXISTS (SELECT 1 FROM {} v WHERE {on})",
-                qt(&v.table)
+                "NOT EXISTS (SELECT 1 FROM {} v WHERE {join})",
+                on.qt(&v.table)?
             ));
         }
-        let n = count(
+        let n = on.count(
             &mut txn,
             &format!(
                 "SELECT count(*) FROM {} e WHERE {}",
-                qt(&e.table),
+                on.qt(&e.table)?,
                 dangling.join(" OR ")
             ),
         )?;

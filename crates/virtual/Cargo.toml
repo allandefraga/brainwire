@@ -12,12 +12,22 @@ brainwire-store = { path = "../store", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-duckdb = { version = "=1.10505.0", features = ["bundled", "vscalar", "parquet", "json"], optional = true }
+duckdb = { version = "=1.10505.0", features = ["bundled", "vscalar", "parquet", "json", "appender-arrow"], optional = true }
 tempfile = { workspace = true, optional = true }
+# Warehouse sources (Redshift over the PostgreSQL protocol, Databricks over its SQL API).
+postgres = { version = "0.19", optional = true }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"], optional = true }
+rustls = { workspace = true, optional = true }
+webpki-roots = { version = "1", optional = true }
+ureq = { version = "=3.4.2", optional = true }
+arrow-ipc = { version = "=58.4.2", default-features = false, optional = true }
+base64 = { version = "0.22", optional = true }
 
 [features]
-duckdb = ["dep:duckdb", "dep:tempfile", "dep:brainwire-store"]
+duckdb = ["dep:duckdb", "dep:tempfile", "dep:brainwire-store", "dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:ureq", "dep:arrow-ipc", "dep:base64"]
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+# A warehouse test runs inside an async runtime, as the server opens graphs.
+tokio.workspace = true

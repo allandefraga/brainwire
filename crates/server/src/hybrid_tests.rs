@@ -21,6 +21,63 @@ enum Kind {
     /// A `files` source: orders as a Delta table, payments as Redshift UNLOAD slices, items
     /// as Hive folders of Parquet files.
     Files,
+    /// The PostgreSQL stand-in of `scripts/warehouse_it.sh` (`BRAINWIRE_WAREHOUSE_IT`).
+    Redshift,
+    /// The Databricks API mock of `scripts/warehouse_it.sh`.
+    Databricks,
+}
+
+/// The lake tables in PostgreSQL schema `schema`, list columns as JSON text (as on Redshift).
+fn pg_sql(schema: &str) -> String {
+    let json = |acl: Option<&[&str]>| match acl {
+        None => "NULL".to_string(),
+        Some(l) => format!("'{}'", serde_json::to_string(l).unwrap()),
+    };
+    let mut sql = format!(
+        "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};
+         CREATE TABLE {schema}.orders(order_id varchar, customer_id varchar, status varchar, amount bigint, acl_allow varchar);
+         CREATE TABLE {schema}.items(item_id varchar, order_id varchar, sku varchar, acl_allow varchar);
+         CREATE TABLE {schema}.payments(payment_id varchar, account_id bigint, amount bigint, acl_allow varchar);",
+    );
+    for (p, a, m, acl) in PAYMENTS {
+        sql += &format!(
+            "INSERT INTO {schema}.payments VALUES ('{p}', {}, {m}, {});",
+            sql_opt(*a, false),
+            json(*acl)
+        );
+    }
+    for (o, c, st, a, acl) in ORDERS {
+        sql += &format!(
+            "INSERT INTO {schema}.orders VALUES ('{o}', {}, '{st}', {}, {});",
+            sql_opt(*c, true),
+            sql_opt(*a, false),
+            json(*acl)
+        );
+    }
+    for (i, o, sku, acl) in ITEMS {
+        sql += &format!(
+            "INSERT INTO {schema}.items VALUES ('{i}', '{o}', '{sku}', {});",
+            json(*acl)
+        );
+    }
+    sql
+}
+
+/// Runs a command of the warehouse fixtures, failing the test on error.
+fn sh(cmd: &mut std::process::Command, stdin: &str) {
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{cmd:?}");
 }
 
 // (customer, name, segment, acl)
@@ -284,6 +341,56 @@ fn fixture(kind: Kind) -> Option<Fx> {
                 format!(r#"{{"kind":"duckdb","path":{}}}"#, json(&src)),
                 |t: &str| format!("sales.main.{t}"),
             )
+        }
+        Kind::Redshift | Kind::Databricks => {
+            std::env::var_os("BRAINWIRE_WAREHOUSE_IT")?;
+            let var = |k: &str| std::env::var(k).unwrap();
+            // A schema per fixture: tests run in parallel against the same stand-ins.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let schema = format!(
+                "hyb{}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let tables = format!(
+                r#"{{"orders":"{schema}.orders","items":"{schema}.items","payments":"{schema}.payments"}}"#
+            );
+            let source = if kind == Kind::Redshift {
+                sh(
+                    std::process::Command::new("docker").args([
+                        "exec",
+                        "-i",
+                        &var("WH_PG_CONTAINER"),
+                        "psql",
+                        "-q",
+                        "-U",
+                        "postgres",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                    ]),
+                    &pg_sql(&schema),
+                );
+                format!(
+                    r#"{{"kind":"redshift","host":"127.0.0.1","port":{},"database":"postgres","user":"postgres","tables":{tables}}}"#,
+                    var("PGPORT")
+                )
+            } else {
+                let file = dir.path().join("hyb.duckdb");
+                duckdb::Connection::open(&file)
+                    .unwrap()
+                    .execute_batch(&lake_sql(""))
+                    .unwrap();
+                let body = serde_json::json!({"path": file, "schema": schema}).to_string();
+                let url = format!("http://{}/mock/load", var("WH_DATABRICKS_HOST"));
+                sh(
+                    std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+                    &body,
+                );
+                format!(
+                    r#"{{"kind":"databricks","host":"{}","warehouse_id":"wh1","schema":"hyb","tables":{tables}}}"#,
+                    var("WH_DATABRICKS_HOST")
+                )
+            };
+            (source, |t: &str| t.to_string())
         }
         Kind::Lake => {
             let ext = ext_dir()?;
@@ -646,7 +753,10 @@ const AGG_CORPUS: &[&str] = &[
 
 fn oracle(kind: Kind) {
     let Some(fx) = fixture(kind) else {
-        eprintln!("skipped: the extension directory is not set");
+        eprintln!(
+            "skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR or BRAINWIRE_TEST_FILES_EXTENSION_DIR \
+             (DuckLake, files) or BRAINWIRE_WAREHOUSE_IT (warehouses) is not set"
+        );
         return;
     };
     let params = BTreeMap::from([
@@ -736,6 +846,16 @@ fn fragments_return_only_the_properties_the_query_reads() {
     // A property used only in a pushed filter is read for the filter.
     let q = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order {status:'late'}) RETURN count(*) AS n";
     assert!(explain(&fx, q).contains("status"));
+}
+
+#[test]
+fn oracle_redshift() {
+    oracle(Kind::Redshift);
+}
+
+#[test]
+fn oracle_databricks() {
+    oracle(Kind::Databricks);
 }
 
 #[test]
@@ -848,6 +968,68 @@ fn a_bind_join_batches_more_than_64_keys_through_the_key_table() {
         run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
         ["Int(7)"]
     );
+}
+
+/// What the warehouse stand-in received, one entry per statement: the PostgreSQL log lines, or
+/// the Databricks mock's statements with their parameters.
+fn warehouse_statements(kind: Kind) -> Vec<String> {
+    let var = |k: &str| std::env::var(k).unwrap();
+    if kind == Kind::Redshift {
+        let out = std::process::Command::new("docker")
+            .args(["logs", &var("WH_PG_CONTAINER")])
+            .output()
+            .unwrap();
+        return String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .map(String::from)
+            .collect();
+    }
+    let url = format!("http://{}/mock/state", var("WH_DATABRICKS_HOST"));
+    let out = std::process::Command::new("curl")
+        .args(["-fsS", &url])
+        .output()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    state["seen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The same through a warehouse: the key table's values go to the warehouse as an IN list.
+#[test]
+fn a_warehouse_bind_join_pushes_more_than_64_keys() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture(kind) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let before = warehouse_statements(kind).len();
+        let db = fx.dbs().get("crm").unwrap();
+        let mut t = QueryTransaction::begin(&db).unwrap();
+        t.run(
+            "UNWIND range(1, 200) AS i CREATE (:Customer {entity_id: 'x' + toString(i)})",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        t.commit().unwrap();
+        let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+        assert_eq!(
+            run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
+            ["Int(7)"]
+        );
+        // The 205 stored keys reached the warehouse as a list on the link column.
+        let pushed = warehouse_statements(kind)[before..]
+            .iter()
+            .any(|s| s.contains("customer_id") && s.contains("IN (") && s.contains("x200"));
+        assert!(
+            pushed,
+            "the key batch was not pushed ({})",
+            kind == Kind::Redshift
+        );
+    }
 }
 
 #[test]

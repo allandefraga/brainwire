@@ -359,6 +359,9 @@ jobs:
           python -m pip install pyarrow deltalake==1.7.0
           BRAINWIRE_BINARY=target/debug/brainwire LAKE_PY=python scripts/lake_it.sh
 
+      - name: Verify warehouse sources against a PostgreSQL stand-in and a Databricks API mock
+        run: WAREHOUSE_PY=python scripts/warehouse_it.sh
+
       - name: Verify virtual graphs against the stored-graph oracle
         run: |
           python -m unittest crates/server/tests/test_virtual_differential.py
