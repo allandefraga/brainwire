@@ -128,7 +128,8 @@ def checks(driver, label, prop, key):
         with s.begin_transaction() as tx:
             first = [r.data() for r in tx.run(lookup, k=key)]
             second = [r.data() for r in tx.run(lookup, k=key)]
-        print("   one snapshot per transaction (two reads equal):", first == second)
+        # Not a snapshot check: the table does not change between the reads.
+        print("   two reads in one transaction equal (plumbing only):", first == second)
         plan = s.run(f"EXPLAIN MATCH (n:{label}) WHERE n.{prop} <> 'x' RETURN n.{prop} LIMIT 1").single()
         pushed = [line for line in (plan["sql"] or "").splitlines() if line.startswith("--")]
         print("   string <> kept local:", not any("<>" in line for line in pushed))

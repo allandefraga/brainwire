@@ -59,12 +59,15 @@ Only from the server's environment, never in the mapping or the logs.
 
 | Warehouse | How |
 | --- | --- |
-| Redshift | `PGPASSWORD` together with `PGHOST` (the password goes only to that host), or a `~/.pgpass` line (`host:port:database:user:password`, mode 0600, or `PGPASSFILE`; read as libpq does). IAM authentication is not supported yet. |
+| Redshift | `PGPASSWORD` together with `PGHOST` (the password goes only to that host; for any other host it is ignored), or a `~/.pgpass` line (`host:port:database:user:password`, mode 0600, or `PGPASSFILE`; read as libpq does). IAM authentication is not supported yet. |
 | Databricks | `DATABRICKS_HOST` (the workspace, `https://<host>`: the credentials go only there) and `DATABRICKS_TOKEN` (a personal access token), or OAuth M2M with `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` (a service principal). |
 
-Whoever can write a mapping cannot send these secrets to another host: a
-mapping whose host differs from `PGHOST` (with `PGPASSWORD`) or from
-`DATABRICKS_HOST` is refused when the graph opens.
+Whoever can write a mapping cannot send these secrets to another host. A
+Redshift mapping whose host is not `PGHOST` gets a password only from a
+`~/.pgpass` line for that host, and fails to open without one. A Databricks
+mapping whose host is not `DATABRICKS_HOST` is refused, so a server process
+reads **one Databricks workspace**; several Redshift clusters work through
+`~/.pgpass`.
 
 The principal needs read access only: `SELECT` on the tables (Redshift), or
 `CAN USE` on the SQL warehouse plus `USE CATALOG`, `USE SCHEMA` and `SELECT`
@@ -82,7 +85,7 @@ value.
 | Warehouse type | Read as |
 | --- | --- |
 | SMALLINT, INTEGER, BIGINT (Redshift); BYTE, SHORT, INT, LONG (Databricks) | integer |
-| REAL, DOUBLE PRECISION; FLOAT, DOUBLE | float, exactly (Redshift sessions set `extra_float_digits = 2`; REAL keeps single precision, as a DuckDB `FLOAT` column reads) |
+| REAL, DOUBLE PRECISION; FLOAT, DOUBLE | float, exactly: Redshift sessions set `extra_float_digits = 2` (17 digits for a DOUBLE PRECISION) and a REAL is selected as `CAST(col AS FLOAT8)`, since Redshift prints a REAL with 8 digits and 9 are needed; Databricks sends Arrow. A REAL keeps single precision, as a DuckDB `FLOAT` column reads |
 | BOOLEAN | boolean |
 | VARCHAR, CHAR, TEXT; STRING | string |
 | DECIMAL(p, 0) | integer (usable as a key) |
@@ -168,6 +171,17 @@ setting. Add a selective filter (a key, an anchored start), raise the cap, or
 copy the table to files. `MATCH (n:Label) RETURN count(n)` over a large table
 is the typical case: in this version the rows are fetched and counted locally.
 
+The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
+rows × row width per scan, outside the query memory budget. Lower
+`virtual_warehouse_max_rows` for wide tables. A scan also fails past
+`server.virtual_duckdb_memory_mib` bytes read: on Databricks while its Arrow
+chunks arrive (the statement is cancelled); on Redshift only once the result has
+arrived, because the client receives a statement's rows whole.
+
+The cap error is a coarse signal to a restricted reader: it tells them that more
+than the cap of rows match their filter, counting rows they cannot see (the scan
+runs before the ACL filter). A reader who sees nothing sends no scan.
+
 ## How this differs from exporting with UNLOAD
 
 | | Live (this page) | `UNLOAD` / Delta files ([virtual graphs](virtual-graphs.md#sources)) |
@@ -189,7 +203,7 @@ is the typical case: in this version the rows are fetched and counted locally.
 - Redshift names are matched as written: use the lowercase names Redshift
   stores (it folds unquoted identifiers to lowercase). A three-part name is
   described in the current database only.
-- Memory a scan buffers (at most the cap) is not charged to the query budget.
+- Memory a scan buffers is not charged to the query budget (see the row cap).
 - No IAM authentication for Redshift; no Unity Catalog credential vending.
 - Verified against PostgreSQL 16 standing in for Redshift and a local mock of
   the Databricks API (`scripts/warehouse_it.sh`, run in CI), not against a real
@@ -223,7 +237,8 @@ locally, never writes to the warehouse, and never prints secrets.
    template's self-relationship, a count) and one hybrid query joining a stored
    node to your table, each with its time and the pushed SQL from `EXPLAIN`.
    It then checks what the stand-ins cannot: the connection is TLS (any non-loopback
-   host), two reads in one transaction return the same rows, a string `<>` is
+   host), two reads in one transaction return the same rows (a plumbing check
+   only: on a table nobody writes it cannot show a snapshot), a string `<>` is
    not pushed, every value of the property round-trips through a pushed
    equality (floats and padded strings), and a 1 s deadline on a full count
    fails within about 2 s.
