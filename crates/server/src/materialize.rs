@@ -909,6 +909,10 @@ fn plan(
         }
         SourceSpec::DuckDb { path } => file_plan(stxn, &all, path, &previous.files, &now.files),
         SourceSpec::Files { .. } => Ok(hash("Parquet and Delta tables are always hashed".into())),
+        // Refused before a run starts.
+        SourceSpec::Redshift { .. } | SourceSpec::Databricks { .. } => {
+            Ok(hash("warehouse tables are not materialized".into()))
+        }
     }
 }
 
@@ -1368,6 +1372,14 @@ fn run_once(
     }
     let mapping =
         brainwire_virtual::catalog::load_one(data_dir, virtual_name).map_err(|e| e.to_string())?;
+    if mapping.source.warehouse_tables().is_some() {
+        return Err(format!(
+            "vgraph materialize does not read a {} source: it would copy whole tables through \
+             the warehouse; export them (UNLOAD to Parquet, Delta files) and map a files source",
+            mapping.source.kind()
+        )
+        .into());
+    }
     let files = fingerprints(&mapping.source);
     let source = DuckSource::open(
         &mapping.source,

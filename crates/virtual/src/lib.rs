@@ -16,5 +16,8 @@ pub mod export;
 pub mod graph;
 pub mod hybrid;
 pub mod mapping;
+pub mod pushdown;
 pub(crate) mod sql;
 pub mod translate;
+#[cfg(feature = "duckdb")]
+pub mod warehouse;

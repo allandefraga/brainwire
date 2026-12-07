@@ -3,7 +3,7 @@ use crate::cache::{Cache, Generation};
 use crate::discovery;
 use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
-use crate::mapping::{entity_id, SourceSpec, VirtualMapping};
+use crate::mapping::{entity_id, VirtualMapping};
 use crate::translate::{
     translate, ColumnTypes, OutputColumn, StoredKeys, TranslateError, TranslateOptions, Translation,
 };
@@ -41,6 +41,8 @@ struct Inner {
     /// the mapped columns, so a temporal column the mapping does not use is not in it.
     temporal_cached: BTreeMap<String, BTreeSet<String>>,
     property_types: discovery::PropertyTypes,
+    /// A warehouse source's tables: every reference to one is a scan (`pushdown`).
+    warehouse: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -70,7 +72,12 @@ impl VirtualGraph {
         mapping
             .validate()
             .map_err(|e| VirtualError::Mapping(format!("graph '{name}': {e}")))?;
-        let source = DuckSource::open(&mapping.source, options)?;
+        let source = DuckSource::open_with_lists(
+            &mapping.source,
+            options,
+            crate::warehouse::list_columns(&mapping),
+        )?;
+        let warehouse = source.warehouse_tables();
         let mut column_types = ColumnTypes::new();
         let mut temporal = BTreeMap::new();
         let mut property_types = discovery::PropertyTypes::new();
@@ -130,6 +137,7 @@ impl VirtualGraph {
                 temporal_cached,
                 property_types,
                 cache,
+                warehouse,
             }),
         })
     }
@@ -207,7 +215,12 @@ fn virtual_of(e: ExecError) -> VirtualError {
 }
 
 impl VirtualTxn {
-    fn mapped_options(&self, extra: &FragmentExtra, keys: Option<StoredKeys>) -> TranslateOptions {
+    fn mapped_options(
+        &self,
+        extra: &FragmentExtra,
+        keys: Option<StoredKeys>,
+        key_values: Vec<Value>,
+    ) -> TranslateOptions {
         let g = &self.graph;
         let mut column_types = g.column_types.clone();
         column_types.extend(extra.column_types.clone());
@@ -225,15 +238,13 @@ impl VirtualTxn {
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
             uncached: extra.uncached.clone(),
             stored_keys: keys,
+            warehouse: g.warehouse.clone(),
+            key_values,
         }
     }
 
     fn source_kind(&self) -> &'static str {
-        match self.graph.mapping.source {
-            SourceSpec::DuckDb { .. } => "duckdb",
-            SourceSpec::DuckLake { .. } => "ducklake",
-            SourceSpec::Files { .. } => "files",
-        }
+        self.graph.mapping.source.kind()
     }
 
     /// A hybrid fragment's SQL, its source kind and pinned snapshot, without running it. Keys
@@ -247,9 +258,21 @@ impl VirtualTxn {
         keyed: bool,
     ) -> Result<(String, Option<u64>, String), VirtualError> {
         let keys = keyed.then(|| StoredKeys::Table("temp.main.bw_keys".into()));
-        let t = translate(query, mapping, params, &self.mapped_options(extra, keys))
-            .map_err(translate_error)?;
-        Ok((self.source_kind().into(), self.txn.snapshot(), t.sql))
+        // A warehouse scan shows its key list as one placeholder.
+        let values = if keyed {
+            vec![Value::Str("…".into())]
+        } else {
+            vec![]
+        };
+        let t = translate(
+            query,
+            mapping,
+            params,
+            &self.mapped_options(extra, keys, values),
+        )
+        .map_err(translate_error)?;
+        let sql = t.sql.clone() + &self.txn.explain_scans(&t.scans);
+        Ok((self.source_kind().into(), self.txn.snapshot(), sql))
     }
 
     /// Runs `query` translated over `mapping` (the graph's own, or a hybrid fragment mapping)
@@ -269,6 +292,7 @@ impl VirtualTxn {
         control: &FragmentControl<'_>,
         row: &mut dyn FnMut(Vec<Out>) -> Result<bool, VirtualError>,
     ) -> Result<Vec<String>, VirtualError> {
+        let mut key_values = vec![];
         let stored_keys = match keys {
             None => None,
             Some((keys, integer)) => {
@@ -286,9 +310,17 @@ impl VirtualTxn {
                     })
                     .collect();
                 if values.is_empty() {
-                    let t = translate(query, mapping, params, &self.mapped_options(extra, None))
-                        .map_err(translate_error)?;
+                    let t = translate(
+                        query,
+                        mapping,
+                        params,
+                        &self.mapped_options(extra, None, vec![]),
+                    )
+                    .map_err(translate_error)?;
                     return Ok(fields(&t));
+                }
+                if !self.graph.warehouse.is_empty() {
+                    key_values = values.clone();
                 }
                 if values.len() <= brainwire_cypher::exec::hybrid::FIRST_BATCH {
                     Some(StoredKeys::Binds(values))
@@ -301,9 +333,19 @@ impl VirtualTxn {
             query,
             mapping,
             params,
-            &self.mapped_options(extra, stored_keys),
+            &self.mapped_options(extra, stored_keys, key_values),
         )
         .map_err(translate_error)?;
+        if !t.scans.is_empty() {
+            let stop = crate::warehouse::Stop {
+                deadline: control.deadline,
+                cancel: control.cancel.as_deref(),
+            };
+            if let Err(e) = self.txn.load_scans(&t.scans, &stop) {
+                self.restart_source();
+                return Err(self.source_error(e, control.deadline));
+            }
+        }
         let interrupt = self.txn.interrupt_handle();
         let done = AtomicBool::new(false);
         let fired = AtomicBool::new(false);
@@ -673,7 +715,7 @@ impl VirtualTxn {
 
     /// Everything before reading the source: refusals, EXPLAIN, discovery and translation.
     fn plan(
-        &self,
+        &mut self,
         query: &str,
         params: &BTreeMap<String, Value>,
         budget: &mut ExternalQueryBudget,
@@ -734,17 +776,27 @@ impl VirtualTxn {
                 g.temporal.clone()
             },
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
+            warehouse: g.warehouse.clone(),
             ..Default::default()
         };
         let t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;
         if !explain {
+            if !t.scans.is_empty() {
+                let cancel = budget.cancellation();
+                let stop = crate::warehouse::Stop {
+                    deadline: budget.deadline(),
+                    cancel: Some(&cancel),
+                };
+                let deadline = budget.deadline();
+                if let Err(e) = self.txn.load_scans(&t.scans, &stop) {
+                    self.restart_source();
+                    return Err(self.source_error(e, deadline));
+                }
+            }
             return Ok(Plan::Sql(t));
         }
-        let kind = match g.mapping.source {
-            SourceSpec::DuckDb { .. } => "duckdb",
-            SourceSpec::DuckLake { .. } => "ducklake",
-            SourceSpec::Files { .. } => "files",
-        };
+        let scans = self.txn.explain_scans(&t.scans);
+        let kind = g.mapping.source.kind();
         let snapshot = self
             .txn
             .snapshot()
@@ -757,7 +809,7 @@ impl VirtualTxn {
                 Out::Value(Value::Str("pushdown".into())),
                 Out::Value(Value::Str(kind.into())),
                 Out::Value(snapshot),
-                Out::Value(Value::Str(t.sql)),
+                Out::Value(Value::Str(t.sql + &scans)),
                 Out::Value(Value::Bool(self.cache.is_some())),
             ]],
         }))

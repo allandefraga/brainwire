@@ -80,6 +80,7 @@ pub(crate) const CLI_SPILL: &str = "cli";
 /// source still spills in its own temporary directory under that base.
 #[cfg(feature = "virtual-duckdb")]
 pub(crate) fn duck_options(config: &Config, spill: &str) -> brainwire_virtual::duck::DuckOptions {
+    brainwire_virtual::warehouse::set_max_rows(config.server.virtual_warehouse_max_rows);
     let threads = match config.server.virtual_duckdb_threads {
         0 => std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8) as u16),
         n => n,

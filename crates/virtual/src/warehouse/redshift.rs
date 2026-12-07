@@ -1,0 +1,377 @@
+//! Redshift over the PostgreSQL protocol: simple query only (text results, no extended protocol,
+//! no `COPY`, no binary format), TLS unless the host is loopback, one session per Brainwire
+//! transaction holding its snapshot.
+use super::{literal, src, wh_err, Rows, Stop};
+use crate::error::VirtualError;
+use crate::mapping::{is_loopback, SourceSpec};
+use crate::pushdown::{Pred, Scan};
+use crate::sql::quote_ident;
+use postgres::{Client, NoTls, SimpleQueryMessage};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// Values per pushed `IN` list (one statement each); literals keep it far below Redshift's
+/// 16 MB statement limit.
+pub(crate) const IN_CHUNK: usize = 10_000;
+
+/// Snapshot from the first SELECT on: Redshift maps every level to its serializable or snapshot
+/// isolation; PostgreSQL needs REPEATABLE READ for the same.
+const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+pub(crate) struct Redshift {
+    host: String,
+    port: u16,
+    database: String,
+    user: String,
+}
+
+/// `~/.pgpass` (or `PGPASSFILE`): `host:port:database:user:password`, `*` matches anything,
+/// `\` escapes. Read only when not readable by group or others, as libpq does.
+fn pgpass(host: &str, port: u16, database: &str, user: &str) -> Option<String> {
+    let path = std::env::var_os("PGPASSFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pgpass")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&path).ok()?.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let port = port.to_string();
+    let want = [host, port.as_str(), database, user];
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|line| {
+            let mut fields = vec![String::new()];
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => fields.last_mut()?.extend(chars.next()),
+                    ':' if fields.len() < 5 => fields.push(String::new()),
+                    c => fields.last_mut()?.push(c),
+                }
+            }
+            let ok = fields.len() == 5 && fields.iter().zip(want).all(|(f, w)| f == "*" || f == w);
+            ok.then(|| fields.pop()).flatten()
+        })
+}
+
+fn tls() -> Result<MakeRustlsConnect, VirtualError> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(src)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(MakeRustlsConnect::new(config))
+}
+
+/// A connection error as the client sees it: the server's message (never the password).
+fn pg(e: postgres::Error) -> VirtualError {
+    match e.as_db_error() {
+        Some(db) if db.code().code().starts_with("28") => wh_err(format!(
+            "redshift rejected the login ({}); check the mapping's user and PGPASSWORD or ~/.pgpass",
+            db.message()
+        )),
+        Some(db) => src(format!("redshift: {} ({})", db.message(), db.code().code())),
+        None => src(format!("redshift: {e}")),
+    }
+}
+
+impl Redshift {
+    pub(crate) fn new(spec: &SourceSpec) -> Result<Self, VirtualError> {
+        let SourceSpec::Redshift {
+            host,
+            port,
+            database,
+            user,
+            ..
+        } = spec
+        else {
+            unreachable!("a redshift spec")
+        };
+        Ok(Self {
+            host: host.clone(),
+            port: *port,
+            database: database.clone(),
+            user: user.clone(),
+        })
+    }
+
+    fn connect(&self) -> Result<Client, VirtualError> {
+        let password = std::env::var("PGPASSWORD")
+            .ok()
+            .or_else(|| pgpass(&self.host, self.port, &self.database, &self.user))
+            .ok_or_else(|| {
+                wh_err(format!(
+                    "no password for redshift user \"{}\": set PGPASSWORD in the server's \
+                     environment or add a ~/.pgpass line (mode 0600)",
+                    self.user
+                ))
+            })?;
+        let mut c = postgres::Config::new();
+        c.host(&self.host)
+            .port(self.port)
+            .dbname(&self.database)
+            .user(&self.user)
+            .password(password)
+            .application_name("brainwire")
+            .connect_timeout(Duration::from_secs(15));
+        if is_loopback(&self.host) {
+            c.connect(NoTls).map_err(pg)
+        } else {
+            c.ssl_mode(postgres::config::SslMode::Require);
+            c.connect(tls()?).map_err(pg)
+        }
+    }
+
+    /// Column name, DuckDB type and whether it is text, from `information_schema.columns`.
+    pub(crate) fn describe(
+        &self,
+        remote: &str,
+    ) -> Result<Vec<(String, String, bool)>, VirtualError> {
+        let parts: Vec<&str> = remote.split('.').collect();
+        let (schema, table) = match parts.as_slice() {
+            [t] => ("current_schema()".to_string(), *t),
+            [s, t] | [_, s, t] => (
+                literal(&brainwire_core::value::Value::Str((*s).into())).unwrap_or_default(),
+                *t,
+            ),
+            _ => return Err(src(format!("bad table name {remote}"))),
+        };
+        let table = literal(&brainwire_core::value::Value::Str(table.into())).unwrap_or_default();
+        let sql = format!(
+            "SELECT column_name, data_type, numeric_precision, numeric_scale \
+             FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {table} \
+             ORDER BY ordinal_position"
+        );
+        let mut client = self.connect()?;
+        let rows = text_rows(client.simple_query(&sql).map_err(pg)?);
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let get = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                let (name, ty) = (get(0), get(1).to_ascii_lowercase());
+                let (p, s) = (get(2).parse::<u32>().ok(), get(3).parse::<u32>().ok());
+                let (duck, text) = duck_type(&ty, p, s);
+                (name, duck, text)
+            })
+            .collect())
+    }
+
+    pub(crate) fn count(&self, sql: &str) -> Result<u64, VirtualError> {
+        let mut client = self.connect()?;
+        let rows = text_rows(client.simple_query(sql).map_err(pg)?);
+        rows.first()
+            .and_then(|r| r.first().cloned().flatten())
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| src("redshift: count returned no row"))
+    }
+
+    pub(crate) fn begin(&self) -> Result<Session, VirtualError> {
+        let mut client = self.connect()?;
+        client.batch_execute(BEGIN).map_err(pg)?;
+        let tls = if is_loopback(&self.host) {
+            None
+        } else {
+            Some(tls()?)
+        };
+        Ok(Session { client, tls })
+    }
+}
+
+/// The DuckDB type of a PostgreSQL / Redshift `information_schema` type, and whether the remote
+/// value is text.
+fn duck_type(ty: &str, precision: Option<u32>, scale: Option<u32>) -> (String, bool) {
+    let t = match ty {
+        "smallint" | "integer" | "bigint" => "BIGINT",
+        "real" | "double precision" => "DOUBLE",
+        "boolean" => "BOOLEAN",
+        "date" => "DATE",
+        "timestamp without time zone" => "TIMESTAMP",
+        "timestamp with time zone" => "TIMESTAMPTZ",
+        "numeric" | "decimal" => {
+            let p = precision.unwrap_or(38).clamp(1, 38);
+            let s = scale.unwrap_or(0).min(p);
+            return (format!("DECIMAL({p},{s})"), false);
+        }
+        "character varying" | "character" | "text" | "\"char\"" | "name" | "super" | "json"
+        | "jsonb" | "uuid" | "bpchar" => return ("VARCHAR".into(), true),
+        other => return (format!("VARCHAR /* {} */", other.replace("*/", "")), false),
+    };
+    (t.into(), false)
+}
+
+fn qualified(remote: &str) -> String {
+    remote
+        .split('.')
+        .map(quote_ident)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// The scan's statement; `explain` writes `$n` placeholders for values. The second value counts
+/// the predicates dropped (values that cannot be written safely).
+pub(crate) fn select(
+    remote: &str,
+    scan: &Scan,
+    preds: &[Pred],
+    limit: u64,
+    explain: bool,
+) -> (String, usize) {
+    let mut n = 0;
+    let mut lit = |v: &brainwire_core::value::Value| {
+        if explain {
+            n += 1;
+            Some(format!("${n}"))
+        } else {
+            literal(v)
+        }
+    };
+    let mut conds = vec![];
+    let mut dropped = 0;
+    for p in preds {
+        let c = match p {
+            Pred::Cmp(c, op, v) => lit(v).map(|l| format!("{} {} {l}", quote_ident(c), op.sql())),
+            Pred::In(c, vs) => vs
+                .iter()
+                .map(&mut lit)
+                .collect::<Option<Vec<_>>>()
+                .map(|l| format!("{} IN ({})", quote_ident(c), l.join(", "))),
+            Pred::Null(c, not) => Some(format!(
+                "{} IS {}NULL",
+                quote_ident(c),
+                if *not { "NOT " } else { "" }
+            )),
+        };
+        match c {
+            Some(c) => conds.push(c),
+            None => dropped += 1,
+        }
+    }
+    let cols: Vec<String> = scan.columns.iter().map(|c| quote_ident(c)).collect();
+    let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
+    if !conds.is_empty() {
+        sql += &format!(" WHERE {}", conds.join(" AND "));
+    }
+    sql += &format!(" LIMIT {limit}");
+    (sql, dropped)
+}
+
+fn text_rows(messages: Vec<SimpleQueryMessage>) -> Vec<Vec<Option<String>>> {
+    messages
+        .into_iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) struct Session {
+    client: Client,
+    tls: Option<MakeRustlsConnect>,
+}
+
+impl Session {
+    /// Runs `sql` in the transaction; a deadline or cancellation cancels it on the server.
+    pub(crate) fn query(&mut self, sql: &str, stop: &Stop) -> Result<Rows, VirtualError> {
+        let token = self.client.cancel_token();
+        let tls = self.tls.clone();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (result, fired) = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| loop {
+                if done.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
+                if let Some(e) = stop.now() {
+                    let _ = match &tls {
+                        Some(t) => token.cancel_query(t.clone()),
+                        None => token.cancel_query(NoTls),
+                    };
+                    return Some(e);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            });
+            let r = self.client.simple_query(sql);
+            done.store(true, std::sync::atomic::Ordering::Release);
+            (r, watcher.join().ok().flatten())
+        });
+        if let Some(e) = fired {
+            return Err(e);
+        }
+        Ok(Rows::Text(text_rows(result.map_err(pg)?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pushdown::Op;
+    use brainwire_core::value::Value;
+
+    #[test]
+    fn a_scan_is_plain_sql_with_inlined_literals_and_a_limit() {
+        let scan = Scan {
+            table: "t".into(),
+            temp: "bw_scan_0".into(),
+            columns: vec!["id".into(), "name".into()],
+            preds: vec![],
+            limit: None,
+            joins: vec![],
+        };
+        let preds = vec![
+            Pred::Cmp("name".into(), Op::Eq, Value::Str("o'k".into())),
+            Pred::In("id".into(), vec![Value::Int(1), Value::Int(2)]),
+            Pred::Cmp("name".into(), Op::Eq, Value::Str("a\\b".into())),
+            Pred::Null("id".into(), true),
+        ];
+        let (sql, dropped) = select("sales.t", &scan, &preds, 11, false);
+        assert_eq!(
+            sql,
+            "SELECT \"id\", \"name\" FROM \"sales\".\"t\" WHERE \"name\" = 'o''k' AND \
+             \"id\" IN (1, 2) AND \"id\" IS NOT NULL LIMIT 11"
+        );
+        assert_eq!(dropped, 1);
+        let (explain, _) = select("t", &scan, &preds[..1], 5, true);
+        assert!(explain.contains("\"name\" = $1"), "{explain}");
+    }
+
+    #[test]
+    fn types_follow_the_existing_rules() {
+        assert_eq!(duck_type("integer", None, None), ("BIGINT".into(), false));
+        assert_eq!(
+            duck_type("numeric", Some(12), Some(2)),
+            ("DECIMAL(12,2)".into(), false)
+        );
+        assert_eq!(duck_type("super", None, None), ("VARCHAR".into(), true));
+        assert!(duck_type("time without time zone", None, None)
+            .0
+            .starts_with("VARCHAR /*"));
+    }
+
+    #[test]
+    fn pgpass_lines_match_with_wildcards_and_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pgpass");
+        std::fs::write(&file, "# c\nother:5439:*:u:no\nh:*:db:u:p\\:w\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // This test is the only one reading PGPASSFILE.
+        std::env::set_var("PGPASSFILE", &file);
+        assert_eq!(pgpass("h", 5439, "db", "u").as_deref(), Some("p:w"));
+        assert_eq!(pgpass("h", 5439, "other", "u"), None);
+        std::env::remove_var("PGPASSFILE");
+    }
+}

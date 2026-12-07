@@ -55,6 +55,9 @@ pub struct ServerSection {
     /// (`serve/` for the server, `cli/` for `vgraph` commands);
     /// 0 turns spilling off.
     pub virtual_duckdb_spill_mib: u64,
+    /// The most rows one scan of a warehouse table (Redshift, Databricks) may fetch; a query
+    /// that needs more fails with a client error.
+    pub virtual_warehouse_max_rows: u64,
     /// DuckDB threads per virtual graph; 0 picks half the cores, at most 8.
     pub virtual_duckdb_threads: u16,
     /// Threads an online full-text build batch analyzes on; 0 picks half the
@@ -84,6 +87,7 @@ impl Default for ServerSection {
             relationship_indexes: false,
             virtual_duckdb_memory_mib: 1024,
             virtual_duckdb_spill_mib: 4096,
+            virtual_warehouse_max_rows: 1_000_000,
             virtual_duckdb_threads: 0,
             fulltext_build_threads: 0,
             virtual_duckdb_extension_dir: None,
@@ -152,7 +156,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 24] = [
+pub(crate) const KEYS: [&str; 25] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -169,6 +173,7 @@ pub(crate) const KEYS: [&str; 24] = [
     "server.relationship_indexes",
     "server.virtual_duckdb_memory_mib",
     "server.virtual_duckdb_spill_mib",
+    "server.virtual_warehouse_max_rows",
     "server.virtual_duckdb_threads",
     "server.virtual_duckdb_extension_dir",
     "server.fulltext_build_threads",
@@ -239,6 +244,7 @@ struct FileServerSection {
     virtual_duckdb_memory_mib: Option<u64>,
     #[serde(default)]
     virtual_duckdb_spill_mib: Option<u64>,
+    virtual_warehouse_max_rows: Option<u64>,
     #[serde(default)]
     virtual_duckdb_threads: Option<u16>,
     #[serde(default)]
@@ -396,6 +402,13 @@ fn apply_file(
         config.server.virtual_duckdb_spill_mib = v;
         sources.insert(
             "server.virtual_duckdb_spill_mib",
+            Source::File(path.to_path_buf()),
+        );
+    }
+    if let Some(v) = file.server.virtual_warehouse_max_rows {
+        config.server.virtual_warehouse_max_rows = v;
+        sources.insert(
+            "server.virtual_warehouse_max_rows",
             Source::File(path.to_path_buf()),
         );
     }
@@ -568,6 +581,17 @@ fn apply_env(
                     message: error.to_string(),
                 })?;
         sources.insert("server.virtual_duckdb_spill_mib", Source::Env(var));
+    }
+    let var = env_var_name("server.virtual_warehouse_max_rows");
+    if let Some(value) = env.get(&var) {
+        config.server.virtual_warehouse_max_rows =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.virtual_warehouse_max_rows".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.virtual_warehouse_max_rows", Source::Env(var));
     }
     let var = env_var_name("server.virtual_duckdb_threads");
     if let Some(value) = env.get(&var) {
@@ -825,6 +849,8 @@ pub fn default_file() -> String {
          # virtual_duckdb_memory_mib = 1024\n\
          # virtual_duckdb_spill_mib = 4096\n\
          # virtual_duckdb_threads = 0\n\
+         # Most rows one scan of a Redshift or Databricks table may fetch.\n\
+         # virtual_warehouse_max_rows = 1000000\n\
          # virtual_duckdb_extension_dir = \"/opt/duckdb-extensions\"\n\
          \n\
          # Threads an online full-text index build analyzes on; 0 is half the\n\
@@ -1002,6 +1028,7 @@ fn value_text(config: &Config, key: &str) -> String {
             .unwrap_or_else(|| "<unset>".into()),
         "server.virtual_duckdb_memory_mib" => config.server.virtual_duckdb_memory_mib.to_string(),
         "server.virtual_duckdb_spill_mib" => config.server.virtual_duckdb_spill_mib.to_string(),
+        "server.virtual_warehouse_max_rows" => config.server.virtual_warehouse_max_rows.to_string(),
         "server.virtual_duckdb_threads" => config.server.virtual_duckdb_threads.to_string(),
         "server.fulltext_build_threads" => config.server.fulltext_build_threads.to_string(),
         "server.virtual_duckdb_extension_dir" => config

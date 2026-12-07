@@ -697,9 +697,10 @@ pub fn vgraph_create(
         .source
         .resolve_paths(&cwd)
         .map_err(|e| e.to_string())?;
-    let source = DuckSource::open(
+    let source = DuckSource::open_with_lists(
         &parsed.source,
         &crate::databases::duck_options(&config, crate::databases::CLI_SPILL),
+        brainwire_virtual::warehouse::list_columns(&parsed),
     )
     .map_err(|e| e.to_string())?;
     let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
@@ -729,7 +730,8 @@ fn source_status(
     options: &brainwire_virtual::duck::DuckOptions,
 ) -> serde_json::Value {
     use brainwire_virtual::{check, duck::DuckSource};
-    match DuckSource::open(&mapping.source, options)
+    let lists = brainwire_virtual::warehouse::list_columns(mapping);
+    match DuckSource::open_with_lists(&mapping.source, options, lists)
         .and_then(|source| check::check_source(mapping, &source))
     {
         Ok(report) => {
@@ -744,7 +746,6 @@ fn source_status(
 /// `brainwire vgraph list`: the defined virtual graphs, without opening any source.
 #[cfg(feature = "virtual-duckdb")]
 pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
-    use brainwire_virtual::mapping::SourceSpec;
     let config = load_config(config)?;
     let loaded = brainwire_virtual::catalog::load_catalog(&config.server.data_dir)
         .map_err(|e| e.to_string())?;
@@ -752,11 +753,7 @@ pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
         .ok
         .iter()
         .map(|(name, mapping)| {
-            let kind = match mapping.source {
-                SourceSpec::DuckDb { .. } => "duckdb",
-                SourceSpec::DuckLake { .. } => "ducklake",
-                SourceSpec::Files { .. } => "files",
-            };
+            let kind = mapping.source.kind();
             serde_json::json!({
                 "name": name, "source": kind, "governed": mapping.governed, "cache": mapping.cache,
                 "nodes": mapping.nodes.len(), "edges": mapping.edges.len(),
