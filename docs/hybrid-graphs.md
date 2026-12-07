@@ -126,12 +126,18 @@ How a `MATCH` runs:
 - **Only the properties the query reads** come back from the source: a node
   returned whole (or passed to `properties()`, `keys()` or a map projection,
   or carried by `WITH`) brings every mapped property, otherwise only those the
-  query names.
+  query names. A query that reaches a node through `startNode`, `endNode`,
+  `nodes` or `relationships` reads every property of every virtual label.
 - `ORDER BY`, `DISTINCT`, `SKIP`, `LIMIT` and the other aggregates run
   locally. A `LIMIT` without `ORDER BY` stops a running fragment early, on
   either side.
 - A query that reads only labels of the attached graph runs whole on it, as it
-  would on the virtual graph.
+  would on the virtual graph, except in a paged RUN (below) when it has one
+  `MATCH` (not OPTIONAL, no path or variable-length relationship) and no
+  aggregation, ordering, `DISTINCT` or `SKIP`/`LIMIT`: that runs as one
+  fragment whose rows stream, with functions evaluated locally.
+- Without `ORDER BY`, rows come in the order the source returns them, not in
+  the order of the rows that drove the join (Cypher promises no order).
 
 `EXPLAIN <query>` returns one row per operator with `id`, `parent`, `operator`,
 `tier`, `detail`, `source`, `snapshot` and `sql`. The SQL shows the key table,
@@ -144,11 +150,17 @@ never key values.
   (DuckLake snapshot id; each Delta table's version and each Parquet table's
   file list; a DuckDB file is fixed until restart). Both hold until
   COMMIT or ROLLBACK, so every RUN reads the same data. They are a pinned pair,
-  not one instant: no writer updates both atomically.
+  not one instant: no writer updates both atomically. One exception: the
+  Parquet file list is pinned by file name, so a file rewritten in place under
+  the same name (Redshift `UNLOAD ... ALLOWOVERWRITE`) is read with its new
+  contents by the next fragment, even inside a transaction or a paged RUN.
+  Write new names (or use Delta) when readers must not see a mix.
 - **ACL.** One visibility rule decides both sides. Stored nodes are checked
-  before their keys go to SQL; virtual nodes are filtered in SQL and rechecked
-  in Rust. A link is visible only when both ends are. Counts and aggregates are
-  computed after filtering.
+  before their keys go to SQL. Virtual nodes are filtered in SQL on every table
+  reference; those a fragment returns are checked again in Rust. Aggregates
+  computed in the fragment return no nodes, so they rest on the SQL filter
+  alone, which runs before the grouping. A link is visible only when both ends
+  are. Counts and aggregates are computed after filtering.
 - **Lake down.** If the attached graph fails to load (its source does not open,
   its definition is missing or invalid, or the `.hybrid` file does not parse),
   the stored graph still serves stored-only queries; queries naming virtual
@@ -162,8 +174,11 @@ never key values.
 - **Paging, deadlines and cancellation.** A query without aggregation,
   `ORDER BY`, `DISTINCT`, `SKIP`/`LIMIT` or writes streams by PULL, as on a
   stored graph: RUN answers before the first fragment row, the fragment runs as
-  the client pulls, and memory follows the page, not the result (each virtual
-  node keeps a small identity entry for the RUN, as on a virtual graph). A Bolt
+  the client pulls, and memory follows the page, not the result, except that
+  each distinct virtual node or relationship keeps an identity entry (about
+  200 bytes, charged to the query budget) for the RUN. Queries that read only
+  the attached graph page this way when they have one plain `MATCH` (see
+  above); others of them are materialized. A Bolt
   RESET, a DISCARD, a client that stops pulling, the query and transaction
   deadlines and the server's cancellation flag all interrupt a running
   fragment; the source restarts on the same snapshot. Time spent waiting for
