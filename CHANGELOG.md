@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.32.0-beta.1 — experimental candidate
+
 - Hybrid graphs (M2, part): aggregates over the virtual side (`count`, `sum`,
   `avg`, `min`, `max`, also `DISTINCT`) grouped by stored values run in the
   SQL fragment as partial results per stored key, combined locally; fragments
