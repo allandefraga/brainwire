@@ -25,6 +25,14 @@ impl<R: std::io::Read> std::io::Read for Counted<R> {
     }
 }
 
+/// `send`, and once more if it failed in transport (no HTTP response arrived).
+fn once_more<T>(send: impl Fn() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    match send() {
+        Err(ureq::Error::Io(_)) => send(),
+        r => r,
+    }
+}
+
 /// Values per statement. A list of at most [`PARAMS_IN`] values is `IN (:p0, ...)`, one named
 /// parameter each (data skipping applies); a longer one is one JSON array parameter,
 /// `array_contains(from_json(:p0, 'array<..>'), col)`, so a bind-join batch of 65,536 keys is
@@ -285,13 +293,17 @@ impl Databricks {
         }
         use base64::Engine;
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("{id}:{secret}"));
-        let mut resp = self
-            .agent
-            .post(format!("{}/oidc/v1/token", self.base))
-            .header("Authorization", format!("Basic {basic}"))
-            .content_type("application/x-www-form-urlencoded")
-            .send("grant_type=client_credentials&scope=all-apis")
-            .map_err(|e| src(format!("databricks token request failed: {e}")))?;
+        let send = || {
+            self.agent
+                .post(format!("{}/oidc/v1/token", self.base))
+                .header("Authorization", format!("Basic {basic}"))
+                .content_type("application/x-www-form-urlencoded")
+                .send("grant_type=client_credentials&scope=all-apis")
+        };
+        // Once more after a transport error (a reused connection the server closed): a token
+        // request has no side effect. An HTTP status is never retried.
+        let mut resp =
+            once_more(send).map_err(|e| src(format!("databricks token request failed: {e}")))?;
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string().unwrap_or_default();
         if status != 200 {
@@ -327,13 +339,13 @@ impl Databricks {
                 .header("Authorization", &auth)
                 .send_empty(),
         };
-        // A reused connection the server closed fails once in transport; a status poll, a chunk
-        // list or a cancel is safe to send again (a new statement is not resent).
-        let resp = match send() {
-            Err(ureq::Error::Io(_)) if method == "GET" || body.is_none() => send(),
-            r => r,
-        };
-        let mut resp = resp.map_err(|e| src(format!("databricks request failed: {e}")))?;
+        // A reused connection the server closed fails once in transport; every request is sent
+        // once more. That is safe because every statement this client submits is read-only
+        // (SELECT, DESCRIBE HISTORY): if the first submit did arrive, it runs with no reader,
+        // and only the second statement's id is polled and downloaded. A write statement must
+        // never come through here. An HTTP status is never retried.
+        let mut resp =
+            once_more(send).map_err(|e| src(format!("databricks request failed: {e}")))?;
         let status = resp.status().as_u16();
         let text = resp.body_mut().read_to_string().unwrap_or_default();
         match status {

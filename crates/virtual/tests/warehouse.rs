@@ -801,3 +801,59 @@ fn repeated_scans_in_one_transaction_keep_duckdb_memory_flat() {
         }
     }
 }
+
+/// A connection closed before any response (a peer closing a reused keep-alive connection) is
+/// retried once, for a statement and for the OAuth token request; a second drop fails the read.
+#[test]
+fn a_dropped_databricks_connection_is_retried_once() {
+    let Some(e) = env() else { return };
+    let dropped = |e: &Env| {
+        e.mock("GET", "/mock/state", None)["dropped"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let q = "MATCH (c:Customer {id: 9}) RETURN c.name";
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let before = dropped(&e);
+    e.mock(
+        "POST",
+        "/mock/config",
+        Some(r#"{"drop": {"/api/2.0/sql/statements": 1}}"#),
+    );
+    assert_eq!(rows(&g, None, q), rows(&e.oracle(), None, q));
+    assert_eq!(dropped(&e), before + 1);
+
+    e.mock(
+        "POST",
+        "/mock/config",
+        Some(r#"{"drop": {"/api/2.0/sql/statements": 2}}"#),
+    );
+    let err = try_run(&mut g.begin(None).unwrap(), q).unwrap_err();
+    assert!(err.contains("databricks request failed"), "{err}");
+    assert_eq!(dropped(&e), before + 3);
+
+    // OAuth M2M: the token request is dropped once, then answered.
+    let token = std::env::var("DATABRICKS_TOKEN").unwrap();
+    std::env::remove_var("DATABRICKS_TOKEN");
+    std::env::set_var(
+        "DATABRICKS_CLIENT_ID",
+        std::env::var("MOCK_DATABRICKS_CLIENT_ID").unwrap(),
+    );
+    std::env::set_var(
+        "DATABRICKS_CLIENT_SECRET",
+        std::env::var("MOCK_DATABRICKS_CLIENT_SECRET").unwrap(),
+    );
+    e.mock(
+        "POST",
+        "/mock/config",
+        Some(r#"{"drop": {"/oidc/v1/token": 1}}"#),
+    );
+    let m2m = e.graph("dbx", &e.databricks(), false);
+    std::env::remove_var("DATABRICKS_CLIENT_ID");
+    std::env::remove_var("DATABRICKS_CLIENT_SECRET");
+    std::env::set_var("DATABRICKS_TOKEN", &token);
+    let g = m2m.unwrap();
+    assert_eq!(rows(&g, None, q).len(), 1);
+    assert_eq!(dropped(&e), before + 4);
+}

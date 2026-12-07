@@ -9,7 +9,9 @@ downloads carry none), answers OAuth M2M token requests, and supports cancel and
     python scripts/databricks_mock.py --source oracle.duckdb --port 0 --port-file p.txt
 
 Control endpoints (tests only): POST /mock/config {"delay_ms": n} keeps new statements RUNNING
-for n ms; POST /mock/commit {"table": "customers", "sql": "UPDATE {t} SET ..."} writes a new
+for n ms, and {"drop": {"/oidc/v1/token": n, "/api/2.0/sql/statements": n}} closes the next n
+connections of that path without a reply (a transport error, as a peer closing a reused
+connection gives); POST /mock/commit {"table": "customers", "sql": "UPDATE {t} SET ..."} writes a new
 version; GET /mock/state returns the cancelled statement ids and the statements seen.
 """
 import argparse
@@ -30,7 +32,8 @@ TOKEN = os.environ.get("MOCK_DATABRICKS_TOKEN", "")
 CLIENT = (os.environ.get("MOCK_DATABRICKS_CLIENT_ID", ""), os.environ.get("MOCK_DATABRICKS_CLIENT_SECRET", ""))
 CHUNK_ROWS = 100
 LOCK = threading.Lock()
-STATE = {"delay_ms": 0, "versions": {}, "statements": {}, "cancelled": [], "seen": []}
+STATE = {"delay_ms": 0, "versions": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
+         "dropped": []}
 CON = None
 
 
@@ -182,6 +185,14 @@ class Handler(BaseHTTPRequestHandler):
         # Read the body before any reply: on a kept-alive connection an unread body would be
         # taken for the next request.
         data = self.body()
+        with LOCK:
+            drop = STATE["drop"].get(path, 0) > 0
+            if drop:
+                STATE["drop"][path] -= 1
+                STATE["dropped"].append(path)
+        if drop:
+            self.close_connection = True
+            return
         if path == "/oidc/v1/token":
             want = base64.b64encode(f"{CLIENT[0]}:{CLIENT[1]}".encode()).decode()
             if not CLIENT[0] or self.headers.get("Authorization") != f"Basic {want}":
@@ -228,7 +239,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path
         if path == "/mock/state":
-            return self.reply(200, {"cancelled": STATE["cancelled"], "seen": STATE["seen"]})
+            return self.reply(200, {"cancelled": STATE["cancelled"], "seen": STATE["seen"],
+                                    "dropped": STATE["dropped"]})
         m = re.match(r"/mock/chunks/([^/]+)/(\d+)$", path)
         if m:
             if self.headers.get("Authorization"):
