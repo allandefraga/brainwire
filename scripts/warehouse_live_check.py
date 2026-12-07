@@ -20,7 +20,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from neo4j import GraphDatabase
+from neo4j import GraphDatabase, Query
 
 SECRETS = ("PGPASSWORD", "DATABRICKS_TOKEN", "DATABRICKS_CLIENT_SECRET")
 
@@ -112,11 +112,39 @@ def main():
             timed("wh", "hop", f"MATCH (n:{label} {{entity_id: $k}})-[r:{edge['type']}]->(m) RETURN m.entity_id AS m LIMIT 10")
         timed("wh", "count", f"MATCH (n:{label}) RETURN count(n) AS n")
         timed("local", "hybrid", f"MATCH (a:Anchor {{entity_id: $k}})<-[:ROW_OF]-(n:{label}) RETURN a.entity_id AS a, n.{prop} AS v")
+        checks(driver, label, prop, key)
         driver.close()
     finally:
         server.kill()
         server.wait()
     print(f"\nnothing was written to the warehouse; local files in {root}")
+
+
+def checks(driver, label, prop, key):
+    """What the local stand-ins cannot show: semantics of the real warehouse."""
+    print("\n== checks against the real warehouse")
+    lookup = f"MATCH (n:{label} {{entity_id: $k}}) RETURN n.{prop} AS v"
+    with driver.session(database="wh") as s:
+        with s.begin_transaction() as tx:
+            first = [r.data() for r in tx.run(lookup, k=key)]
+            second = [r.data() for r in tx.run(lookup, k=key)]
+        print("   one snapshot per transaction (two reads equal):", first == second)
+        plan = s.run(f"EXPLAIN MATCH (n:{label}) WHERE n.{prop} <> 'x' RETURN n.{prop} LIMIT 1").single()
+        pushed = [line for line in (plan["sql"] or "").splitlines() if line.startswith("--")]
+        print("   string <> kept local:", not any("<>" in line for line in pushed))
+        # Every value read back through a pushed equality: exact floats, padded strings.
+        values = [r["v"] for r in s.run(f"MATCH (n:{label}) WHERE n.{prop} IS NOT NULL RETURN n.{prop} AS v LIMIT 20")]
+        missed = [v for v in values
+                  if s.run(f"MATCH (n:{label}) WHERE n.{prop} = $v RETURN count(n) AS c", v=v).single()["c"] == 0]
+        print(f"   values that round-trip through a pushed equality: {len(values) - len(missed)}/{len(values)}",
+              f"(missed: {missed[:3]})" if missed else "")
+        t = time.monotonic()
+        try:
+            s.run(Query(f"MATCH (n:{label}) RETURN count(n) AS n", timeout=1.0)).consume()
+            outcome = "finished within the deadline"
+        except Exception as e:  # noqa: BLE001 - the deadline error is the expected outcome
+            outcome = type(e).__name__
+        print(f"   1 s deadline on a full count: {outcome} after {time.monotonic() - t:.2f} s")
 
 
 if __name__ == "__main__":

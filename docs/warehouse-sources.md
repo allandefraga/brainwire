@@ -59,8 +59,12 @@ Only from the server's environment, never in the mapping or the logs.
 
 | Warehouse | How |
 | --- | --- |
-| Redshift | `PGPASSWORD`, or a `~/.pgpass` line (`host:port:database:user:password`, mode 0600, or `PGPASSFILE`). IAM authentication is not supported yet. |
-| Databricks | `DATABRICKS_TOKEN` (a personal access token), or OAuth M2M with `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` (a service principal). |
+| Redshift | `PGPASSWORD` together with `PGHOST` (the password goes only to that host), or a `~/.pgpass` line (`host:port:database:user:password`, mode 0600, or `PGPASSFILE`; read as libpq does). IAM authentication is not supported yet. |
+| Databricks | `DATABRICKS_HOST` (the workspace, `https://<host>`: the credentials go only there) and `DATABRICKS_TOKEN` (a personal access token), or OAuth M2M with `DATABRICKS_CLIENT_ID` and `DATABRICKS_CLIENT_SECRET` (a service principal). |
+
+Whoever can write a mapping cannot send these secrets to another host: a
+mapping whose host differs from `PGHOST` (with `PGPASSWORD`) or from
+`DATABRICKS_HOST` is refused when the graph opens.
 
 The principal needs read access only: `SELECT` on the tables (Redshift), or
 `CAN USE` on the SQL warehouse plus `USE CATALOG`, `USE SCHEMA` and `SELECT`
@@ -68,7 +72,8 @@ The principal needs read access only: `SELECT` on the tables (Redshift), or
 what Brainwire reads; Brainwire's ACL then applies to every row on top.
 
 Transport: Redshift requires TLS (rustls, Mozilla root certificates) unless the
-host is loopback; Databricks is HTTPS unless the host is loopback. A rejected
+host is `localhost` or a literal loopback address (`127.0.0.1`); Databricks is
+HTTPS under the same rule. A DNS name is never treated as loopback. A rejected
 login fails with a client error that names the variable to check, never its
 value.
 
@@ -77,12 +82,12 @@ value.
 | Warehouse type | Read as |
 | --- | --- |
 | SMALLINT, INTEGER, BIGINT (Redshift); BYTE, SHORT, INT, LONG (Databricks) | integer |
-| REAL, DOUBLE PRECISION; FLOAT, DOUBLE | float |
+| REAL, DOUBLE PRECISION; FLOAT, DOUBLE | float, exactly (Redshift sessions set `extra_float_digits = 2`; REAL keeps single precision, as a DuckDB `FLOAT` column reads) |
 | BOOLEAN | boolean |
 | VARCHAR, CHAR, TEXT; STRING | string |
 | DECIMAL(p, 0) | integer (usable as a key) |
-| DECIMAL(p, s) with s > 0 | **refused** with `unsupported source value` when returned; cast it in a view |
-| DATE, TIMESTAMP, TIMESTAMPTZ; DATE, TIMESTAMP_NTZ, TIMESTAMP | ISO-8601 text, as everywhere |
+| DECIMAL(p, s) with s > 0, or with no declared scale (an unconstrained `numeric`) | **refused** when returned or read; cast it in a view |
+| DATE, TIMESTAMP, TIMESTAMPTZ; DATE, TIMESTAMP_NTZ, TIMESTAMP | ISO-8601 text, as everywhere; a TIMESTAMPTZ (Redshift) or TIMESTAMP (Databricks) is UTC with a `Z` suffix, as a DuckDB `TIMESTAMPTZ` column reads (Redshift sessions set `timezone = 'UTC'` and `datestyle = 'ISO, MDY'`) |
 | SUPER, JSON (Redshift) | string (the JSON text) |
 | ARRAY&lt;STRING&gt; (Databricks) | list of strings |
 | anything else (TIME, VARBYTE, GEOMETRY, MAP, STRUCT) | refused when the column is mapped |
@@ -106,16 +111,26 @@ Each Bolt transaction reads one snapshot.
   transaction then fails instead of silently reading a new snapshot.
 - **Databricks:** the API has no multi-statement transaction. The first read of
   a table in a transaction runs `DESCRIBE HISTORY t LIMIT 1`, and every read of
-  it in that transaction is `t VERSION AS OF n`. A view (no history) reads its
-  latest state per statement.
+  it in that transaction is `t VERSION AS OF n`. Only an error meaning "no Delta
+  history" (a view: `EXPECT_TABLE_NOT_VIEW`, a non-Delta table) makes it read
+  the latest state per statement; any other failure fails the read. `EXPLAIN`
+  in the transaction shows the pin, or that there is none. Statements are
+  submitted with `wait_timeout: 0s` and polled, so a deadline or a reset
+  cancels them within one poll interval (at most 1 s).
 
 ## What is pushed to the warehouse
 
 For each table reference, a `SELECT` of the columns the mapping uses, with:
 
-- `=`, `<>`, `IN (...)`, `IS [NOT] NULL` on the table's own columns;
-- `<`, `<=`, `>`, `>=` on numeric and boolean columns (string order depends on
-  the warehouse collation, so string ranges are evaluated locally);
+- `=`, `<>`, `IN (...)`, `IS [NOT] NULL` on numeric and boolean columns;
+- `=`, `IN (...)` and `IS [NOT] NULL` on character columns, as a **superset**: a
+  warehouse may call more strings equal than DuckDB does (Redshift ignores
+  trailing blanks and may compare case-insensitively; Databricks has
+  `UTF8_LCASE`), never fewer, and the local re-check keeps the exact ones. A
+  string `<>` and string ranges (`<`, `>`) would drop rows, so they are evaluated
+  locally, and a string equality is never sent with a `LIMIT`;
+- nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
+- `<`, `<=`, `>`, `>=` on numeric and boolean columns;
 - an `entity_id` anchor, as an equality on the key;
 - a **semi-join**: once one table of an equality join is fetched, the other is
   restricted to its keys (`IN`), when there are at most 10,000 distinct keys.
@@ -124,10 +139,15 @@ For each table reference, a `SELECT` of the columns the mapping uses, with:
 - `LIMIT` (with `SKIP`) when the reference is the only table of the clause and
   nothing else can drop rows (no other filter, grouping, ordering, or ACL filter).
 
-`IN` lists are split into one statement per 10,000 values on Redshift and per
-256 values on Databricks (named parameters). On Redshift values are inlined as
-literals (the simple query protocol has no parameters); a string with a
-backslash or a control character is not pushed and is filtered locally.
+`IN` lists are deduplicated and split into one statement per 10,000 values. On
+Databricks a list of up to 256 values is one named parameter per value, a longer
+one is a single JSON array parameter
+(`array_contains(from_json(:p0, 'array<bigint>'), col)`). Each statement of a
+split list keeps only the rows whose value is in its own part by DuckDB's
+comparison, so a row a warehouse matches through two parts enters once. On
+Redshift values are inlined as literals (the simple query protocol has no
+parameters); a predicate with a string that has a backslash or a control
+character, a whole `IN` list included, is not pushed and is filtered locally.
 Everything else (functions, `STARTS WITH`, string ranges, `OR`, temporal
 comparisons) runs locally: the local statement re-applies every filter, so
 pushdown only reduces what is fetched.
@@ -136,6 +156,8 @@ pushdown only reduces what is fetched.
 `-- bw_scan_0 <- SELECT ... FROM ... WHERE ...`, values as placeholders. It
 reads nothing from the warehouse, so the semi-join lists, which depend on the
 rows fetched, are not shown.
+
+A reader who sees nothing (`deny_all`) sends no statement at all.
 
 ## Row cap
 
@@ -162,6 +184,12 @@ is the typical case: in this version the rows are fetched and counted locally.
   rows. Full-statement pushdown (compiling the whole query to the warehouse's
   SQL, as Neo4j's Virtual Graph does) is the planned next step (M2 in the design).
 - One connection per Bolt transaction that reads Redshift; no pool yet.
+- `OPTIONAL MATCH` is a left join of a sub-query, which takes no semi-join: its
+  side reads whole tables (capped) even from an anchored node.
+- Redshift names are matched as written: use the lowercase names Redshift
+  stores (it folds unquoted identifiers to lowercase). A three-part name is
+  described in the current database only.
+- Memory a scan buffers (at most the cap) is not charged to the query budget.
 - No IAM authentication for Redshift; no Unity Catalog credential vending.
 - Verified against PostgreSQL 16 standing in for Redshift and a local mock of
   the Databricks API (`scripts/warehouse_it.sh`, run in CI), not against a real
@@ -180,7 +208,8 @@ locally, never writes to the warehouse, and never prints secrets.
    `examples/warehouse/databricks.json`. Point `tables.items` at your table and
    set `key` and one property column. The template is ungoverned (no ACL
    columns needed).
-2. Export the credentials in your shell (`PGPASSWORD`, or `DATABRICKS_TOKEN`).
+2. Export the credentials in your shell: `PGHOST` and `PGPASSWORD`, or
+   `DATABRICKS_HOST` and `DATABRICKS_TOKEN`.
 3. Run it with a `virtual-duckdb` build:
 
    ```sh
@@ -193,3 +222,8 @@ locally, never writes to the warehouse, and never prints secrets.
    `vgraph status`, then three timed queries (a key lookup, a hop through the
    template's self-relationship, a count) and one hybrid query joining a stored
    node to your table, each with its time and the pushed SQL from `EXPLAIN`.
+   It then checks what the stand-ins cannot: the connection is TLS (any non-loopback
+   host), two reads in one transaction return the same rows, a string `<>` is
+   not pushed, every value of the property round-trips through a pushed
+   equality (floats and padded strings), and a 1 s deadline on a full count
+   fails within about 2 s.
