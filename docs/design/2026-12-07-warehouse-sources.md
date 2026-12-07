@@ -39,7 +39,10 @@ push is simply evaluated locally.
 Pushed, per table reference, when every column in the conjunct is the table's
 own (not read through `bw_iso`):
 
-- `=`, `<>`, `IN (values)`, `IS [NOT] NULL` on any scalar column;
+- `=`, `<>`, `IN (values)`, `IS [NOT] NULL` on numeric and boolean columns;
+  `=`, `IN` and `IS [NOT] NULL` on character columns as a superset (a warehouse
+  may call more strings equal: trailing blanks, case-insensitive collations),
+  never with a `LIMIT`; string `<>` stays local (review round 1);
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns only (string order
   depends on the warehouse collation, so string ranges stay local);
 - the hybrid bind join's key list, as chunked `IN` lists;
@@ -84,7 +87,7 @@ ordering and the ACL filter run in DuckDB.
   type OIDs, and the catalog also gives numeric scale). Text is staged as
   `VARCHAR` and cast in DuckDB.
 - **Databricks:** the SQL Statement Execution API, `format: ARROW_STREAM`,
-  `disposition: EXTERNAL_LINKS`, `wait_timeout: 10s`, polling, chunk links
+  `disposition: EXTERNAL_LINKS`, `wait_timeout: 0s`, polling, chunk links
   fetched without the bearer token, cancel on deadline or reset. Every value is
   a named parameter. Arrow batches go through DuckDB's Arrow appender.
 - **Types** follow the existing rules: integers, `DECIMAL(p,0)` and booleans
@@ -104,10 +107,12 @@ the variable, never its value.
 ### Hybrid
 
 An attached virtual graph may be a warehouse graph. The bind join's keys (64,
-then batches of up to 65,536) are pushed as `IN` lists of at most 10,000
-literals per Redshift statement and 256 named parameters per Databricks
-statement; a batch larger than that is several statements appended to one temp
-table. Nothing is ever written to the warehouse (no temp tables there).
+then batches of up to 65,536) are pushed as deduplicated `IN` lists of at most
+10,000 values per statement: literals on Redshift; on Databricks one named
+parameter per value up to 256, else one JSON array parameter
+(`array_contains(from_json(..))`). A batch larger than that is several
+statements appended to one temp table, each keeping only the rows whose value
+is in its own part. Nothing is ever written to the warehouse (no temp tables there).
 
 ### Not in M1
 
