@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Hybrid graphs (M2, part): aggregates over the virtual side (`count`, `sum`,
+  `avg`, `min`, `max`, also `DISTINCT`) grouped by stored values run in the
+  SQL fragment as partial results per stored key, combined locally; fragments
+  return only the properties a query reads; results without aggregation,
+  ordering or writes page by PULL, so RUN answers before the fragment ends and
+  a Bolt RESET, a DISCARD or a client that stops pulling ends a running
+  fragment; an attached virtual graph may be a `files` source (Parquet and
+  Delta, local or object storage), pinned per transaction. On 1,000,000-row
+  tables (3 interleaved rounds, shared machine), counting the virtual
+  neighbours of 10,000 stored keys went from 1,244 to 468 ms (all-virtual
+  count 134 ms, so still above the 2x goal: the 10,000 stored entity-id
+  lookups are most of what remains), and a count over every stored key
+  finishes in about 5 s where M1 timed out at 30 s.
+
 ## 0.31.0-beta.1 — experimental candidate
 
 - `vgraph materialize` no longer hashes every source row on a run that can tell

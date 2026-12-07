@@ -2,14 +2,17 @@
 
 A hybrid graph is a stored graph with a virtual graph attached to it. Some
 labels live in RocksDB (the entities you curate and write); others stay in
-DuckDB files or a DuckLake catalog (the facts that pile up elsewhere). A
+DuckDB files, a DuckLake catalog or Parquet and Delta files (the facts that
+pile up elsewhere). A
 **link** is a relationship type whose rows are rows of a lake table, with one
 end pointing at a stored node by its `entity_id`. One Cypher statement reads
 both sides.
 
-This is milestone M1 of the [design](design/2026-12-04-hybrid-graphs.md):
-read-only statements over the virtual labels, one attached graph, one link per
-`MATCH`. It is experimental.
+This is milestones M1 and part of M2 of the
+[design](design/2026-12-04-hybrid-graphs.md): read-only statements over the
+virtual labels, one attached graph, one link per `MATCH`; aggregates and
+projections pushed into the SQL, results paged by PULL, and `files` sources.
+It is experimental.
 
 ```mermaid
 flowchart LR
@@ -17,7 +20,7 @@ flowchart LR
   S --> P[planner: split each MATCH by backing]
   P --> ST["stored steps<br/>RocksDB snapshot from BEGIN"]
   P --> R["remote step<br/>SQL fragment"]
-  R -->|"keys of stored nodes<br/>(bind join)"| D[(DuckDB file · directory · DuckLake<br/>pinned at first use)]
+  R -->|"keys of stored nodes<br/>(bind join)"| D[(DuckDB file · directory · DuckLake ·<br/>Parquet/Delta, pinned at first use)]
   D -->|"rows with the stored key<br/>(virtual anchor)"| PK[primary-key probe + stored ACL]
   PK --> ST
   ST & R --> X["local: WITH, aggregates,<br/>ORDER BY, LIMIT, functions"]
@@ -26,7 +29,11 @@ flowchart LR
 ## Attach
 
 Both graphs must exist first: the stored graph (`brainwire db create`) and the
-virtual graph (`brainwire vgraph create`). Then write a definition:
+virtual graph (`brainwire vgraph create`), of any source kind: a DuckDB file or
+directory, DuckLake, or a `files` source of Parquet and Delta tables, local or
+in `s3://`, `gs://` or `az://` storage (Redshift `UNLOAD` slices and Databricks
+Delta tables are read in place; see [virtual graphs](virtual-graphs.md)). Then
+write a definition:
 
 ```json
 {
@@ -96,7 +103,7 @@ How a `MATCH` runs:
   anchor, when the boundary node is already bound, or when the island has no
   filter: the stored node keys go to DuckDB in batches of up to 65,536 keys
   (64 for the first batch when a later `LIMIT` without `ORDER BY` can stop the
-  query early). Up to 64 keys are bound values; more go through a temporary key
+  query early), and the buffered rows stay under 1/16 of the query memory. Up to 64 keys are bound values; more go through a temporary key
   table (binding one long list is slow in DuckDB). Each batch costs about one
   scan of an unsorted link table.
 - **Lake first (virtual anchor)** when the island has a filter and the stored
@@ -107,8 +114,22 @@ How a `MATCH` runs:
   with a literal or parameter (`=`, `<>`, `<`, `IN`, `STARTS WITH`, `IS NULL`,
   `AND`/`OR`/`NOT`). Everything else (arithmetic, functions, filters across both
   sides) runs after the rows arrive, with the stored engine's semantics.
-- Aggregation, `ORDER BY`, `DISTINCT`, `SKIP` and `LIMIT` run locally. A `LIMIT`
-  without `ORDER BY` stops a lake-first fragment early.
+- **Aggregates go into the SQL** when they read only the virtual part and the
+  query groups by stored values (or not at all): `count`, `sum`, `avg`, `min`,
+  `max`, also with `DISTINCT`. The fragment returns one row of partial results
+  per stored key (`count(DISTINCT x)` returns the key's distinct values), and
+  the local aggregation combines them, so `count(b)` over 10,000 stored keys
+  returns 10,000 small rows instead of every `b`. The ACL filter runs in the
+  SQL before the aggregate. `collect`, percentiles, standard deviations, a
+  grouping key on the virtual part and a filter that is not sent to SQL keep
+  the row-by-row path; `EXPLAIN` says `partial aggregates` when it applies.
+- **Only the properties the query reads** come back from the source: a node
+  returned whole (or passed to `properties()`, `keys()` or a map projection,
+  or carried by `WITH`) brings every mapped property, otherwise only those the
+  query names.
+- `ORDER BY`, `DISTINCT`, `SKIP`, `LIMIT` and the other aggregates run
+  locally. A `LIMIT` without `ORDER BY` stops a running fragment early, on
+  either side.
 - A query that reads only labels of the attached graph runs whole on it, as it
   would on the virtual graph.
 
@@ -120,7 +141,8 @@ never key values.
 
 - **Snapshot.** A transaction reads the RocksDB snapshot taken at BEGIN and one
   pinned snapshot of the source, taken the first time a query reads it
-  (DuckLake snapshot id; a DuckDB file is fixed until restart). Both hold until
+  (DuckLake snapshot id; each Delta table's version and each Parquet table's
+  file list; a DuckDB file is fixed until restart). Both hold until
   COMMIT or ROLLBACK, so every RUN reads the same data. They are a pinned pair,
   not one instant: no writer updates both atomically.
 - **ACL.** One visibility rule decides both sides. Stored nodes are checked
@@ -137,15 +159,21 @@ never key values.
   stored label or type added after attach with an attached name
   (`db apply-ontology`, `cypher --ontology`) keeps the attachment failed, and queries
   naming that name fail too, instead of one side winning.
-- **Deadlines and cancellation.** The query and transaction deadlines, and the
-  server's cancellation flag, interrupt a running fragment; the source restarts
-  on the same snapshot. A Bolt RESET is read only after the RUN in progress
-  returns (the session waits for it), and hybrid results are materialized per
-  RUN, so RESET does not interrupt a running fragment.
+- **Paging, deadlines and cancellation.** A query without aggregation,
+  `ORDER BY`, `DISTINCT`, `SKIP`/`LIMIT` or writes streams by PULL, as on a
+  stored graph: RUN answers before the first fragment row, the fragment runs as
+  the client pulls, and memory follows the page, not the result (each virtual
+  node keeps a small identity entry for the RUN, as on a virtual graph). A Bolt
+  RESET, a DISCARD, a client that stops pulling, the query and transaction
+  deadlines and the server's cancellation flag all interrupt a running
+  fragment; the source restarts on the same snapshot. Time spent waiting for
+  the client does not count against the query deadline. Other queries are
+  materialized per RUN within the query memory budget, and a RESET reaches them
+  only after they return (the deadlines still interrupt them).
 - A labeled, typed stored-only query on a hybrid graph runs as on a stored
   graph and never pins the source.
 
-## Limits (M1)
+## Limits
 
 Refused with `Neo.ClientError.Statement.NotSupported`, message
 `unsupported on a hybrid graph: …`:
@@ -163,25 +191,34 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 - `OPTIONAL MATCH` that binds new stored and virtual variables together;
 - non-constant property maps on virtual nodes.
 
-Also not in M1: several attached graphs, partial aggregation pushed to SQL,
-lazy paging of results (each RUN's result is materialized within the query
-memory budget), `PROFILE`, row-count estimates for choosing the start side, the
-local cache for link tables (they are read from the source, and so is a vertex
-table that is also a link table), `EXPLAIN` of a query run whole on the attached
-graph (it shows the hybrid plan, not the single SQL statement that runs),
-refusing an offline ontology change (`db apply-ontology`, `cypher --ontology`)
-that adds an attached name
-(the next start reports the clash instead; online, `db.createLabel` and
+Not built yet: writes in a statement that reads a virtual label, `PROFILE`,
+prefetching the next bind batch while one is joined (measured as not worth it
+yet, see the benchmark README), several attached graphs, row-count estimates
+for choosing the start side, the local cache for link tables (they are read
+from the source, and so is a vertex table that is also a link table),
+`EXPLAIN` of a query run whole on the attached graph (it shows the hybrid plan,
+not the single SQL statement that runs), refusing an offline ontology change
+(`db apply-ontology`, `cypher --ontology`) that adds an attached name (the next
+start reports the clash instead; online, `db.createLabel` and
 `db.createRelationshipType` refuse attached names), and `db.labels()` /
-`db.schema()` listing the virtual labels.
+`db.schema()` listing the virtual labels. A bind join's buffered rows are
+capped at 1/16 of the query memory, but its per-batch key map is not charged
+to the query budget.
 
 ## Benchmark
 
 `benchmarks/hybrid/` runs the design's goals G1 to G6 interleaved: a stored
 label A, a virtual label B and a link L from A to B, against the same query on
-an all-virtual graph, and stored queries with and without the attachment. See
-its README for the numbers measured on a 1,000,000-row dataset: one stored key
-to its virtual neighbour 13.6 ms (all-virtual 17.7 ms), a lake-first query with
-`LIMIT 100` 37.9 ms (65.5 ms), and stored queries unchanged by the attachment;
-counting the neighbours of 10,000 stored keys took 267 ms against 80.9 ms for the
-all-virtual count, above the 2x goal (M2 pushes the aggregate into SQL).
+an all-virtual graph, and stored queries with and without the attachment. Its
+README has the numbers measured on a 1,000,000-row dataset, M1 and M2 builds
+alternating. In short (M2, medians of 3 rounds on a shared machine): one stored
+key to its virtual neighbour as fast as the all-virtual graph (21.1 against
+20.6 ms), a lake-first query with `LIMIT 100` faster (52.1 against 117.6 ms),
+stored queries unchanged by the attachment, and counting the neighbours of
+10,000 stored keys 2.1x to 2.7x faster than M1 but still 2.6x the all-virtual
+count: most of what remains is the 10,000 entity-id lookups on the stored side
+(198 of 286 ms on a quieter run). An unanchored count over all 1,000,000 stored
+keys now finishes (M1 timed out at 30 s in two of three rounds) but takes 2 to
+6 s against about 0.1 s on the all-virtual graph: each 65,536-key batch scans
+the link and B tables once. G1 (the local cache) is not
+measured: link tables are not cached yet.
