@@ -776,6 +776,34 @@ fn a_bind_join_batches_more_than_64_keys_through_the_key_table() {
     );
 }
 
+/// What the warehouse stand-in received, one entry per statement: the PostgreSQL log lines, or
+/// the Databricks mock's statements with their parameters.
+fn warehouse_statements(kind: Kind) -> Vec<String> {
+    let var = |k: &str| std::env::var(k).unwrap();
+    if kind == Kind::Redshift {
+        let out = std::process::Command::new("docker")
+            .args(["logs", &var("WH_PG_CONTAINER")])
+            .output()
+            .unwrap();
+        return String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .map(String::from)
+            .collect();
+    }
+    let url = format!("http://{}/mock/state", var("WH_DATABRICKS_HOST"));
+    let out = std::process::Command::new("curl")
+        .args(["-fsS", &url])
+        .output()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    state["seen"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// The same through a warehouse: the key table's values go to the warehouse as an IN list.
 #[test]
 fn a_warehouse_bind_join_pushes_more_than_64_keys() {
@@ -784,6 +812,7 @@ fn a_warehouse_bind_join_pushes_more_than_64_keys() {
             eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
             return;
         };
+        let before = warehouse_statements(kind).len();
         let db = fx.dbs().get("crm").unwrap();
         let mut t = QueryTransaction::begin(&db).unwrap();
         t.run(
@@ -796,6 +825,15 @@ fn a_warehouse_bind_join_pushes_more_than_64_keys() {
         assert_eq!(
             run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
             ["Int(7)"]
+        );
+        // The 205 stored keys reached the warehouse as a list on the link column.
+        let pushed = warehouse_statements(kind)[before..]
+            .iter()
+            .any(|s| s.contains("customer_id") && s.contains("IN (") && s.contains("x200"));
+        assert!(
+            pushed,
+            "the key batch was not pushed ({})",
+            kind == Kind::Redshift
         );
     }
 }

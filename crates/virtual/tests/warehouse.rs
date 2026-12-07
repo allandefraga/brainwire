@@ -354,6 +354,35 @@ fn a_scan_over_the_row_cap_fails_with_a_client_error() {
     }
 }
 
+/// A scan reading more bytes than the limit fails while it reads (N4).
+#[test]
+fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
+    let Some(e) = env() else { return };
+    brainwire_virtual::warehouse::set_max_scan_bytes(20_000);
+    let results: Vec<_> = [e.redshift(), e.databricks()]
+        .iter()
+        .map(|src| {
+            let g = e.graph("bytes", src, false).unwrap();
+            (
+                try_run(
+                    &mut g.begin(None).unwrap(),
+                    "MATCH (c:Customer) RETURN count(c)",
+                ),
+                try_run(
+                    &mut g.begin(None).unwrap(),
+                    "MATCH (c:Customer {id: 3}) RETURN c.name",
+                ),
+            )
+        })
+        .collect();
+    brainwire_virtual::warehouse::set_max_scan_bytes(1 << 30);
+    for (wide, anchored) in results {
+        let err = wide.unwrap_err();
+        assert!(err.contains("more than 20000 bytes"), "{err}");
+        assert_eq!(anchored.unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn a_deadline_cancels_the_remote_statement() {
     let Some(e) = env() else { return };
@@ -534,6 +563,14 @@ fn a_long_in_list_returns_each_row_once() {
         "MATCH (c:Customer) WHERE c.id IN [{}] RETURN count(c) AS n, sum(c.id) AS s",
         ids.join(", ")
     );
+    // `2.0` equals 2 on an integer column: one value, not one per part (N2).
+    let by_float = format!(
+        "MATCH (c:Customer) WHERE c.id IN [{}, 2.0] RETURN count(c) AS n, sum(c.id) AS s",
+        (1..=10_050)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let nicks: Vec<String> = std::iter::once("'AB'".to_string())
         .chain((0..10_050).map(|i| format!("'zz{i}'")))
         .chain(["'ab'".to_string()])
@@ -545,7 +582,7 @@ fn a_long_in_list_returns_each_row_once() {
     let oracle = e.oracle();
     for src in [e.redshift(), e.databricks()] {
         let g = e.graph("big", &src, false).unwrap();
-        for q in [&by_id, &by_nick] {
+        for q in [&by_id, &by_float, &by_nick] {
             assert_eq!(rows(&g, None, q), rows(&oracle, None, q), "{}", &q[..60]);
         }
     }
@@ -581,8 +618,26 @@ fn credentials_go_only_to_the_host_the_environment_names() {
     let host = std::env::var("PGHOST").unwrap();
     std::env::set_var("PGHOST", "other.example");
     let err = e.graph("rs", &e.redshift(), false).map(|_| ()).unwrap_err();
+    // PGPASSWORD is for another host, but a ~/.pgpass line for this one still works (N1).
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pgpass");
+    let line = format!(
+        "127.0.0.1:{}:postgres:postgres:{}\n",
+        e.pg_port,
+        std::env::var("PGPASSWORD").unwrap()
+    );
+    std::fs::write(&file, line).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::env::set_var("PGPASSFILE", &file);
+    let by_pgpass = e.graph("rs", &e.redshift(), false).map(|_| ());
+    std::env::remove_var("PGPASSFILE");
     std::env::set_var("PGHOST", &host);
     assert!(err.contains("PGHOST"), "{err}");
+    by_pgpass.unwrap();
     let host = std::env::var("DATABRICKS_HOST").unwrap();
     std::env::set_var("DATABRICKS_HOST", "https://other.example");
     let err = e
@@ -639,13 +694,17 @@ fn semi_joins_return_the_oracle_rows() {
     let q = "MATCH (c:Customer) WHERE c.id IN [5, 6] MATCH (c)-[o:ORDERED]->(p:Product) RETURN count(o)";
     let g = e.graph("rs", &e.redshift(), false).unwrap();
     let oracle = rows(&e.oracle(), None, q);
+    let before = e.pg_log().lines().count();
     assert_eq!(rows(&g, None, q), oracle);
-    // The orders scan was restricted to the two customers' keys.
+    // This query's orders scan was restricted to the two customers' keys.
     let log = e.pg_log();
     assert!(
         log.lines()
-            .any(|l| l.contains("FROM \"shop\".\"orders\"") && l.contains("\"customer_id\" IN (")),
-        "no restricted orders scan in the PostgreSQL log"
+            .skip(before)
+            .any(|l| l.contains("FROM \"shop\".\"orders\"")
+                && (l.contains("\"customer_id\" IN (5, 6)")
+                    || l.contains("\"customer_id\" IN (6, 5)"))),
+        "no restricted orders scan in this query's PostgreSQL log"
     );
     let g = e.graph("dbx", &e.databricks(), false).unwrap();
     let before = e.seen().len();
@@ -672,4 +731,29 @@ fn a_redshift_graph_opens_and_reads_inside_an_async_runtime() {
         r
     });
     assert_eq!(out.len(), 1);
+}
+
+/// The session settings and `BEGIN` travel as two statements: one implicit block must not decide
+/// whether the snapshot transaction exists (N3). A REAL column is read widened to FLOAT8, since
+/// Redshift prints a float4 with 8 digits and 9 are needed (I2-R); the PostgreSQL stand-in
+/// prints shortest-exact output, so the statement text is what this checks.
+#[test]
+fn the_redshift_session_and_real_columns_are_read_exactly() {
+    let Some(e) = env() else { return };
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    let before = e.pg_log().lines().count();
+    let q = "MATCH (p:Product) WHERE p.weight = 1000.0000610351562 RETURN p.sku, p.weight";
+    assert_eq!(rows(&g, None, q), rows(&e.oracle(), None, q));
+    let log = e.pg_log();
+    let new: Vec<&str> = log.lines().skip(before).collect();
+    assert!(
+        new.iter()
+            .any(|l| l.ends_with("statement: BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")),
+        "BEGIN was not sent on its own: {new:?}"
+    );
+    assert!(
+        new.iter()
+            .any(|l| l.contains("CAST(\"weight\" AS FLOAT8) AS \"weight\"")),
+        "the REAL column was not widened: {new:?}"
+    );
 }

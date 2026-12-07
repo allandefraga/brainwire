@@ -37,8 +37,10 @@ def float32(x):
 
 def products():
     for j in range(40):
+        # 1000 + 2**-14 needs 9 digits as a float4; Redshift prints 8 (review I2-R).
+        weight = 1000.00006103515625 if j == 39 else float32(j * 1.1)
         yield (f"SKU-{j:02}", f"product {j}", ["group:restricted"] if j % 5 == 0 else ["group:all"],
-               float32(j * 1.1))
+               weight)
 
 
 def orders():
