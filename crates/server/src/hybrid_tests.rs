@@ -1391,41 +1391,6 @@ mod bolt {
         session
     }
 
-    /// A query that reads only the attached graph pages too: RUN answers before its fragment
-    /// ends, and RESET ends a fragment that is still computing.
-    #[test]
-    fn reset_interrupts_a_query_that_reads_only_the_attached_graph() {
-        use brainwire_bolt::message::{Request, Response};
-        let fx = fixture(Kind::File).unwrap();
-        let mut session = session(&fx);
-        let cross = (0..12)
-            .map(|i| format!("(x{i}:Order)"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let started = Instant::now();
-        let reply = session.handle(Request::Run {
-            query: format!("MATCH {cross} RETURN x0.entity_id AS o"),
-            params: PackValue::Map(vec![]),
-            extra: PackValue::Map(vec![]),
-        });
-        assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
-        drop(reply);
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "RUN waited for the fragment"
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        let reset = Instant::now();
-        let reply = session.handle(Request::Reset);
-        assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
-        drop(reply);
-        assert!(
-            reset.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            reset.elapsed()
-        );
-    }
-
     /// Time the client spends between PULLs does not count against the query timeout: a
     /// paged hybrid RUN paused past it (its fragment waiting on the full page queue) resumes
     /// and finishes, as a stored one does.
@@ -1948,8 +1913,8 @@ fn a_paged_run_charges_what_it_keeps_per_distinct_virtual_node() {
 
 /// Queries that page (no aggregation, ordering, DISTINCT, SKIP/LIMIT or writes) run through
 /// the lazy path and return the oracle's rows (as a multiset) for the three readers: the
-/// streaming bind join, the virtual anchor, projections, the arena's property drop, and
-/// queries that read only the attached graph.
+/// streaming bind join, the virtual anchor, projections and the arena's property drop.
+/// (Queries that read only the attached graph run whole and are materialized.)
 const LAZY_CORPUS: &[&str] = &[
     "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o, o.status AS s",
     "MATCH (c:Customer)<-[r:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o, r",
@@ -1960,8 +1925,6 @@ const LAZY_CORPUS: &[&str] = &[
     "MATCH (c:Customer {entity_id:'c1'})<-[r:PLACED_BY]-(o:Order) RETURN labels(o) AS l, keys(o) AS k, o {.status} AS m, startNode(r).amount AS a, properties(endNode(r)) AS cp",
     "MATCH (a:Account)<-[:PAID_FROM]-(p:Payment) RETURN a.entity_id AS a, p.amount AS x",
     "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) MATCH (c)<-[:PLACED_BY]-(o2:Order) WHERE o2 = o RETURN o.status AS s, o2.amount AS a",
-    "MATCH (o:Order)-[:CONTAINS]->(i:Item) WHERE o.status = 'late' RETURN o.entity_id AS o, i.sku AS s",
-    "MATCH (o:Order) RETURN o",
     "MATCH (c:Customer) RETURN c.entity_id AS c, c.name AS n",
 ];
 
@@ -2037,4 +2000,147 @@ fn a_small_memory_limit_never_truncates_a_bind_join() {
         }
     }
     assert!(ok > 0 && refused > 0, "ok {ok}, refused {refused}");
+}
+
+/// A lazy RUN of a query that reads only the attached graph runs whole, as one SQL statement
+/// with its filter in SQL: a function filter over 100,000 orders keeps the 100 matches, not
+/// an entry per scanned row (an island plan converts every row before the local filter).
+#[test]
+fn a_lazy_all_virtual_scan_keeps_only_its_matches() {
+    use std::sync::atomic::AtomicBool;
+    let (_dir, dbs) = keyed_fixture(
+        10,
+        "SELECT 'o' || i AS order_id, 'c' || (i % 10) AS customer_id, i AS amount,
+                ['alice'] AS acl_allow FROM range(100000) t(i)",
+    );
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let limits = ExecutionLimits {
+        memory_bytes: 8 << 20,
+        ..ExecutionLimits::default()
+    };
+    let mut t = QueryTransaction::begin_with_limits(&db, limits)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let mut streamed = 0usize;
+    let result = t.run_lazy_leased_with_access(
+        "MATCH (o:Order) WHERE o.amount % 1000 = 7 RETURN o.entity_id AS o",
+        &BTreeMap::new(),
+        brainwire_cypher::QueryAccess::UNRESTRICTED,
+        &mut |_| true,
+        Arc::new(AtomicBool::new(false)),
+        &mut |_, _, _| {
+            streamed += 1;
+            true
+        },
+    );
+    let n = match result {
+        Ok(brainwire_cypher::LazyRun::Output(brainwire_cypher::RunOutput::Ready(output))) => {
+            output.rows.len()
+        }
+        Ok(brainwire_cypher::LazyRun::Streamed) => streamed,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(n, 100);
+}
+
+/// Pushed aggregates accept and refuse the types the row path does: over a text column of
+/// numbers, `sum` and `avg` fail as row by row (not a number, not a SQL error), `min`/`max`
+/// compare as text. `o.amount + ''` is the same text but not a plain property: the row path.
+#[test]
+fn pushed_aggregates_take_the_types_the_row_path_takes() {
+    let (_dir, dbs) = keyed_fixture(
+        3,
+        "SELECT 'o' || i AS order_id, 'c' || (i % 3) AS customer_id, CAST(i * 7 AS VARCHAR) AS amount,
+                ['alice'] AS acl_allow FROM range(30) t(i)",
+    );
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let p = BTreeMap::new();
+    // A failed query fails its transaction: one per query.
+    let run = |q: &str| {
+        QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(attached.begin(None, true)))
+            .run(q, &p)
+            .map(rows)
+            .map_err(|e| e.to_string())
+    };
+    let mut errors = 0;
+    for f in ["count", "sum", "avg", "min", "max"] {
+        for distinct in ["", "DISTINCT "] {
+            let q = |arg: &str| {
+                format!("MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, {f}({distinct}{arg}) AS x ORDER BY c")
+            };
+            let want = run(&q("o.amount + ''"));
+            let got = run(&q("o.amount"));
+            assert_eq!(got, want, "{f}({distinct}o.amount)");
+            errors += usize::from(want.is_err());
+        }
+    }
+    // sum and avg, with and without DISTINCT, refuse text.
+    assert_eq!(errors, 4);
+}
+
+/// The bind join's 1/16 memory cap: a full batch of 65,536 buffered rows needs about 30 MB,
+/// so at 16 MiB this pushed count finishes, exactly, only because the cap ends each batch at
+/// 1 MiB of buffered rows (without it the batch fails with MemoryLimit).
+#[test]
+fn the_buffer_cap_lets_a_large_bind_join_finish_in_a_small_budget() {
+    const CUSTOMERS: usize = 70_000;
+    let (_dir, dbs) = keyed_fixture(
+        CUSTOMERS,
+        &format!(
+            "SELECT 'o' || i AS order_id, 'c' || (i % {CUSTOMERS}) AS customer_id, i AS amount,
+                    ['alice'] AS acl_allow FROM range(100000) t(i)"
+        ),
+    );
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let limits = ExecutionLimits {
+        memory_bytes: 16 << 20,
+        ..ExecutionLimits::default()
+    };
+    let mut t = QueryTransaction::begin_with_limits(&db, limits)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    assert_eq!(
+        t.run(q, &BTreeMap::new()).map(rows).unwrap(),
+        ["Int(100000)"]
+    );
+}
+
+/// Nodes and relationships repeated across rows of a paged RUN are charged once (plus the
+/// properties they regain after a drop): c1's two links times 9^5 orders (118,098 rows)
+/// stream within 1 MiB.
+#[test]
+fn repeated_virtual_nodes_and_relationships_are_charged_once() {
+    use std::sync::atomic::AtomicBool;
+    let fx = fixture(Kind::File).unwrap();
+    let db = fx.dbs().get("crm").unwrap();
+    let limits = ExecutionLimits {
+        memory_bytes: 1 << 20,
+        ..ExecutionLimits::default()
+    };
+    let mut t = hybrid_txn(&fx, &db, None, limits);
+    let mut n = 0usize;
+    let result = t.run_lazy_leased_with_access(
+        "MATCH (c:Customer {entity_id:'c1'})<-[r:PLACED_BY]-(o:Order), (x:Order), (y:Order), (z:Order), (w:Order), (v:Order) \
+         RETURN r, x.status AS s",
+        &BTreeMap::new(),
+        brainwire_cypher::QueryAccess::UNRESTRICTED,
+        &mut |_| true,
+        Arc::new(AtomicBool::new(false)),
+        &mut |row, _, _| {
+            assert!(matches!(&row[0], Out::Relationship(r) if r.props.contains_key("order_id")));
+            n += 1;
+            true
+        },
+    );
+    assert!(
+        matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+        "{result:?}"
+    );
+    assert_eq!(n, 2 * 9usize.pow(5));
 }

@@ -142,6 +142,11 @@ impl VirtualGraph {
         &self.inner.mapping
     }
 
+    /// The kind of a source column, as described when the graph opened.
+    pub fn column_kind(&self, table: &str, column: &str) -> Option<crate::translate::ScalarKind> {
+        self.inner.column_types.get(table)?.get(column).copied()
+    }
+
     /// The columns of a source table, at the current snapshot.
     pub fn describe(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         self.inner.source.begin(None)?.columns(table)
@@ -184,6 +189,10 @@ pub struct FragmentExtra {
 }
 
 impl FragmentExtra {
+    pub fn column_kind(&self, table: &str, column: &str) -> Option<crate::translate::ScalarKind> {
+        self.column_types.get(table)?.get(column).copied()
+    }
+
     pub fn add_table(&mut self, table: &str, cols: &[(String, ColumnType)]) {
         self.column_types.insert(
             table.to_string(),

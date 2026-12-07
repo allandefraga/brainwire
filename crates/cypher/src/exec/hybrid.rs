@@ -30,6 +30,16 @@ pub const FIRST_BATCH: usize = 64;
 /// Later batches; the attachment loads more than [`FIRST_BATCH`] keys into a key table.
 pub const BATCH: usize = 65_536;
 
+/// The kind of a mapped property's source column, as the attached graph describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Number,
+    Text,
+    Boolean,
+    /// Lists, unknown or undescribed columns, and names that are not mapped properties.
+    Other,
+}
+
 /// What backs a relationship type of the attached graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachedType {
@@ -224,6 +234,12 @@ pub trait Attachments: Send {
     fn clashes(&self, _name: &str) -> bool {
         false
     }
+    /// The kind of property `property` of label or type `name`: aggregates whose result
+    /// depends on it (`sum`, `avg`, `min`, `max`) are pushed only over the kinds where SQL
+    /// and the row path agree.
+    fn column_kind(&self, _name: &str, _property: &str) -> ColumnKind {
+        ColumnKind::Other
+    }
     /// The SQL of a fragment, without running it.
     fn explain(
         &mut self,
@@ -339,6 +355,9 @@ impl Run {
     }
     pub(super) fn check(&self) -> Result<(), ExecError> {
         self.attach.borrow_mut().check()
+    }
+    fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
+        self.attach.borrow().column_kind(name, property)
     }
     pub(super) fn graph(&self) -> String {
         self.attach.borrow().graph().to_string()
@@ -471,11 +490,12 @@ impl Arena {
                     added.insert(k, v);
                 }
             }
-            let bytes = budget::map_bytes(&added);
-            if !added.is_empty() {
-                node.props.extend(added);
-                self.touched.push((true, index));
+            if added.is_empty() {
+                return Ok((*id, 0));
             }
+            let bytes = budget::map_bytes(&added);
+            node.props.extend(added);
+            self.touched.push((true, index));
             return Ok((*id, bytes));
         }
         let id = NodeId::new(PARTITION, TypeId(0), self.nodes.len() as u64)
@@ -735,19 +755,10 @@ fn partials(remote: &RemotePlan, outs: Vec<Out>) -> Result<Vec<Val>, ExecError> 
     for p in &remote.partial {
         let first = next()?;
         values.push(match (p.kind, p.columns) {
-            (Partial::Avg, 3) => {
-                let (n, numbers) = (next()?, next()?);
-                if n != numbers {
-                    // What the row path refuses: a value that is not a number.
-                    return Err(ExecError::Semantic(
-                        "numeric aggregate does not accept a value that is not a number".into(),
-                    ));
-                }
-                match n {
-                    Val::Int(0) | Val::Null => Val::Null,
-                    n => Val::List(vec![first, n]),
-                }
-            }
+            (Partial::Avg, 2) => match next()? {
+                Val::Int(0) | Val::Null => Val::Null,
+                n => Val::List(vec![first, n]),
+            },
             (_, 2) => match next()? {
                 Val::Int(0) | Val::Null => Val::Null,
                 _ => first,
@@ -1403,50 +1414,6 @@ pub(super) fn touches(run: &Run, catalog: &Catalog, query: &Query) -> bool {
                     .any(|t| attached_type(run, catalog, t).is_some())
             })
     })
-}
-
-/// A rule-5 query a lazy RUN pages through an island instead (whole, it would be one
-/// materialized SQL result): one `MATCH` (not OPTIONAL, no path, variable length or
-/// non-constant property map), then projections that neither aggregate, sort, deduplicate nor
-/// skip or limit. The island planner plans every such query.
-pub(super) fn pages_as_island(query: &Query) -> bool {
-    if !query.unions.is_empty() {
-        return false;
-    }
-    let mut matches = 0;
-    for c in &query.clauses {
-        match c {
-            Clause::Match {
-                optional: false,
-                patterns,
-                ..
-            } => {
-                matches += 1;
-                let plain = patterns.iter().all(|p| {
-                    p.path.is_none()
-                        && node_pats(p).all(|n| n.props.iter().all(|(_, e)| is_const(e)))
-                        && p.hops.iter().all(|(r, _)| {
-                            r.length.is_none() && r.props.iter().all(|(_, e)| is_const(e))
-                        })
-                });
-                if !plain {
-                    return false;
-                }
-            }
-            Clause::With(p) | Clause::Return(p) => {
-                if p.distinct
-                    || !p.order.is_empty()
-                    || p.skip.is_some()
-                    || p.limit.is_some()
-                    || p.items.iter().any(|i| i.expr.has_aggregate())
-                {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    matches == 1
 }
 
 /// Whether every label and type the query names is attached and no stored one is named: the
@@ -2198,12 +2165,26 @@ impl Planner<'_, '_, '_> {
             if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
                 continue;
             }
-            let Some(items) = agg
-                .aggs
-                .iter()
-                .map(|s| partial_items(s, &island))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let items = {
+                let query = &r.query;
+                let run = self.ctx.hybrid;
+                // The source column's kind behind `var.prop`, when `var` has one label or type.
+                let kind = |e: &Expr| match (e, run) {
+                    (Expr::Prop(base, prop), Some(run)) => match (base.as_ref(), query) {
+                        (Expr::Var(v), q) => match names_of(q, v).as_slice() {
+                            [name] => run.column_kind(name, prop),
+                            _ => ColumnKind::Other,
+                        },
+                        _ => ColumnKind::Other,
+                    },
+                    _ => ColumnKind::Other,
+                };
+                agg.aggs
+                    .iter()
+                    .map(|s| partial_items(s, &island, &kind))
+                    .collect::<Option<Vec<_>>>()
+            };
+            let Some(items) = items else {
                 continue;
             };
             let Some(Clause::Return(projection)) = r.query.clauses.get_mut(1) else {
@@ -2254,8 +2235,37 @@ fn filter_only(op: &Op, island: &BTreeSet<String>) -> bool {
         })
 }
 
-/// The fragment columns that compute `spec` per key, and how they fold.
-fn partial_items(spec: &AggSpec, island: &BTreeSet<String>) -> Option<(Partial, Vec<Expr>)> {
+/// The labels or types of `var` in a fragment's patterns.
+fn names_of(query: &Query, var: &str) -> Vec<String> {
+    let mut out = vec![];
+    for c in &query.clauses {
+        if let Clause::Match { patterns, .. } = c {
+            for p in patterns {
+                for n in node_pats(p) {
+                    if n.var.as_deref() == Some(var) {
+                        out.extend(n.labels.iter().cloned());
+                    }
+                }
+                for (r, _) in &p.hops {
+                    if r.var.as_deref() == Some(var) {
+                        out.extend(r.types.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The fragment columns that compute `spec` per key, and how they fold. `kind` gives the
+/// source column behind an argument: `sum` and `avg` are pushed over numbers only and
+/// `min`/`max` over numbers, text and booleans, so SQL never accepts or refuses a type the
+/// row path would not (`DISTINCT` values fold through the row path's own checks).
+fn partial_items(
+    spec: &AggSpec,
+    island: &BTreeSet<String>,
+    kind: &dyn Fn(&Expr) -> ColumnKind,
+) -> Option<(Partial, Vec<Expr>)> {
     let call = |name: &str, distinct: bool, arg: Expr| Expr::Call {
         name: name.into(),
         distinct,
@@ -2278,20 +2288,21 @@ fn partial_items(spec: &AggSpec, island: &BTreeSet<String>) -> Option<(Partial, 
         ("count" | "sum" | "avg" | "min" | "max", true) if prop => {
             (Partial::Distinct, vec![call("collect", true, a())])
         }
-        ("sum", false) if prop => (
+        ("sum", false) if prop && kind(arg) == ColumnKind::Number => (
             Partial::Value,
             vec![call("sum", false, a()), call("count", false, a())],
         ),
         // The row path adds floats: an integer sum could overflow where it does not.
-        ("avg", false) if prop => (
+        ("avg", false) if prop && kind(arg) == ColumnKind::Number => (
             Partial::Avg,
             vec![
                 call("sum", false, call("tofloat", false, a())),
                 call("count", false, a()),
-                call("count", false, call("tofloat", false, a())),
             ],
         ),
-        ("min" | "max", false) if prop => (Partial::Value, vec![call(&spec.func, false, a())]),
+        ("min" | "max", false) if prop && kind(arg) != ColumnKind::Other => {
+            (Partial::Value, vec![call(&spec.func, false, a())])
+        }
         _ => return None,
     })
 }
