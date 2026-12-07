@@ -1,0 +1,81 @@
+"""Synthetic fixtures for scripts/warehouse_it.sh: the same rows as a DuckDB file (the oracle,
+read by the duckdb source and served by the Databricks mock) and as SQL for the PostgreSQL
+stand-in of Redshift, where list columns are JSON text.
+
+    python scripts/warehouse_it_seed.py <dir>   # writes <dir>/oracle.duckdb and <dir>/pg.sql
+"""
+import datetime
+import json
+import sys
+from pathlib import Path
+
+import duckdb
+
+REGIONS = ["north", "south", "east", "west"]
+
+
+def customers():
+    for i in range(1, 301):
+        allow = None if i % 50 == 0 else (["group:vip"] if i % 7 == 0 else ["group:all", f"user:u{i % 5}"])
+        yield (i, f"cust-{i:03}", REGIONS[i % 4], i * 0.5, i % 3 != 0,
+               datetime.date(2024, 1, 1) + datetime.timedelta(days=i), allow)
+
+
+def products():
+    for j in range(40):
+        yield (f"SKU-{j:02}", f"product {j}", ["group:restricted"] if j % 5 == 0 else ["group:all"])
+
+
+def orders():
+    for k in range(1, 1501):
+        yield (k, (k * 37) % 300 + 1, f"SKU-{(k * 11) % 40:02}", k % 5 + 1)
+
+
+def lit(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, datetime.date):
+        return f"DATE '{v.isoformat()}'"
+    if isinstance(v, list):
+        return "'" + json.dumps(v).replace("'", "''") + "'"
+    return "'" + str(v).replace("'", "''") + "'"
+
+
+def main(out: Path):
+    out.mkdir(parents=True, exist_ok=True)
+    db = out / "oracle.duckdb"
+    db.unlink(missing_ok=True)
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE customers (id BIGINT, name VARCHAR, region VARCHAR, score DOUBLE,"
+                " active BOOLEAN, joined DATE, acl_allow VARCHAR[])")
+    con.executemany("INSERT INTO customers VALUES (?, ?, ?, ?, ?, ?, ?)", list(customers()))
+    con.execute("CREATE TABLE products (sku VARCHAR, title VARCHAR, acl_allow VARCHAR[])")
+    con.executemany("INSERT INTO products VALUES (?, ?, ?)", list(products()))
+    con.execute("CREATE TABLE orders (order_id BIGINT, customer_id BIGINT, sku VARCHAR, qty BIGINT)")
+    con.executemany("INSERT INTO orders VALUES (?, ?, ?, ?)", list(orders()))
+    con.close()
+
+    sql = [
+        "DROP SCHEMA IF EXISTS shop CASCADE;",
+        "CREATE SCHEMA shop;",
+        "CREATE TABLE shop.customers (id bigint, name varchar(64), region varchar(16),"
+        " score double precision, active boolean, joined date, acl_allow varchar(256));",
+        "CREATE TABLE shop.products (sku varchar(16), title varchar(64), acl_allow varchar(256));",
+        "CREATE TABLE shop.orders (order_id bigint, customer_id bigint, sku varchar(16), qty integer);",
+        # A table read slowly, for the deadline test: every row sleeps 50 ms (the sleep is
+        # correlated with the row, or PostgreSQL runs it once).
+        "CREATE VIEW shop.slow_customers AS SELECT c.* FROM shop.customers c,"
+        " LATERAL (SELECT pg_sleep(0.05 + c.id * 0)) s;",
+    ]
+    for table, rows in (("customers", customers()), ("products", products()), ("orders", orders())):
+        values = ",\n".join("(" + ", ".join(lit(v) for v in r) + ")" for r in rows)
+        sql.append(f"INSERT INTO shop.{table} VALUES\n{values};")
+    (out / "pg.sql").write_text("\n".join(sql) + "\n")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

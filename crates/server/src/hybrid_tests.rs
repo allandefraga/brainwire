@@ -18,6 +18,63 @@ enum Kind {
     File,
     Dir,
     Lake,
+    /// The PostgreSQL stand-in of `scripts/warehouse_it.sh` (`BRAINWIRE_WAREHOUSE_IT`).
+    Redshift,
+    /// The Databricks API mock of `scripts/warehouse_it.sh`.
+    Databricks,
+}
+
+/// The lake tables in PostgreSQL schema `hyb`, list columns as JSON text (as on Redshift).
+fn pg_sql() -> String {
+    let json = |acl: Option<&[&str]>| match acl {
+        None => "NULL".to_string(),
+        Some(l) => format!("'{}'", serde_json::to_string(l).unwrap()),
+    };
+    let mut sql = String::from(
+        "DROP SCHEMA IF EXISTS hyb CASCADE; CREATE SCHEMA hyb;
+         CREATE TABLE hyb.orders(order_id varchar, customer_id varchar, status varchar, amount bigint, acl_allow varchar);
+         CREATE TABLE hyb.items(item_id varchar, order_id varchar, sku varchar, acl_allow varchar);
+         CREATE TABLE hyb.payments(payment_id varchar, account_id bigint, amount bigint, acl_allow varchar);",
+    );
+    for (p, a, m, acl) in PAYMENTS {
+        sql += &format!(
+            "INSERT INTO hyb.payments VALUES ('{p}', {}, {m}, {});",
+            sql_opt(*a, false),
+            json(*acl)
+        );
+    }
+    for (o, c, st, a, acl) in ORDERS {
+        sql += &format!(
+            "INSERT INTO hyb.orders VALUES ('{o}', {}, '{st}', {}, {});",
+            sql_opt(*c, true),
+            sql_opt(*a, false),
+            json(*acl)
+        );
+    }
+    for (i, o, sku, acl) in ITEMS {
+        sql += &format!(
+            "INSERT INTO hyb.items VALUES ('{i}', '{o}', '{sku}', {});",
+            json(*acl)
+        );
+    }
+    sql
+}
+
+/// Runs a command of the warehouse fixtures, failing the test on error.
+fn sh(cmd: &mut std::process::Command, stdin: &str) {
+    use std::io::Write;
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success(), "{cmd:?}");
 }
 
 // (customer, name, segment, acl)
@@ -195,6 +252,48 @@ fn fixture(kind: Kind) -> Option<Fx> {
                 format!(r#"{{"kind":"duckdb","path":{}}}"#, json(&src)),
                 |t: &str| format!("sales.main.{t}"),
             )
+        }
+        Kind::Redshift | Kind::Databricks => {
+            std::env::var_os("BRAINWIRE_WAREHOUSE_IT")?;
+            let var = |k: &str| std::env::var(k).unwrap();
+            let tables = r#"{"orders":"hyb.orders","items":"hyb.items","payments":"hyb.payments"}"#;
+            let source = if kind == Kind::Redshift {
+                sh(
+                    std::process::Command::new("docker").args([
+                        "exec",
+                        "-i",
+                        &var("WH_PG_CONTAINER"),
+                        "psql",
+                        "-q",
+                        "-U",
+                        "postgres",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                    ]),
+                    &pg_sql(),
+                );
+                format!(
+                    r#"{{"kind":"redshift","host":"127.0.0.1","port":{},"database":"postgres","user":"postgres","tables":{tables}}}"#,
+                    var("PGPORT")
+                )
+            } else {
+                let file = dir.path().join("hyb.duckdb");
+                duckdb::Connection::open(&file)
+                    .unwrap()
+                    .execute_batch(&lake_sql(""))
+                    .unwrap();
+                let body = serde_json::json!({"path": file, "schema": "hyb"}).to_string();
+                let url = format!("http://{}/mock/load", var("WH_DATABRICKS_HOST"));
+                sh(
+                    std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+                    &body,
+                );
+                format!(
+                    r#"{{"kind":"databricks","host":"{}","warehouse_id":"wh1","schema":"hyb","tables":{tables}}}"#,
+                    var("WH_DATABRICKS_HOST")
+                )
+            };
+            (source, |t: &str| t.to_string())
         }
         Kind::Lake => {
             let ext = ext_dir()?;
@@ -508,7 +607,10 @@ const CORPUS: &[&str] = &[
 
 fn oracle(kind: Kind) {
     let Some(fx) = fixture(kind) else {
-        eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+        eprintln!(
+            "skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR (DuckLake) or BRAINWIRE_WAREHOUSE_IT \
+             (warehouses) is not set"
+        );
         return;
     };
     let params = BTreeMap::from([(
@@ -542,6 +644,16 @@ fn oracle_duckdb_directory() {
 #[test]
 fn oracle_ducklake() {
     oracle(Kind::Lake);
+}
+
+#[test]
+fn oracle_redshift() {
+    oracle(Kind::Redshift);
+}
+
+#[test]
+fn oracle_databricks() {
+    oracle(Kind::Databricks);
 }
 
 #[test]
