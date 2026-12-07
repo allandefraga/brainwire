@@ -1502,8 +1502,24 @@ fn anchor(
             let Val::List(items) = eval(expr, &row, ctx)? else {
                 return Ok(());
             };
+            // Resolve and read in batches: one multi-get per batch for the
+            // primary keys, then one for the node rows. The ID set keeps the
+            // emission order (ascending) and the duplicate handling.
+            const BATCH: usize = 1024;
             let mut entities = HashSet::new();
             let mut ids = BTreeSet::new();
+            let mut pending: Vec<String> = Vec::with_capacity(BATCH);
+            let mut flush = |pending: &mut Vec<String>| -> Result<(), Flow> {
+                store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
+                    if !ids.contains(&id) {
+                        ctx.budget.charge(128)?;
+                        ids.insert(id);
+                    }
+                    Ok(())
+                })?;
+                pending.clear();
+                Ok(())
+            };
             for item in items {
                 ctx.budget.tick()?;
                 if let Val::Str(entity_id) = item {
@@ -1518,17 +1534,17 @@ fn anchor(
                             .saturating_add(std::mem::size_of::<String>())
                             .saturating_add(128),
                     )?;
-                    for id in store::find_by_entity_id(ctx.txn, &entity_id, Some(ty.id))? {
-                        if !ids.contains(&id) {
-                            ctx.budget.charge(128)?;
-                            ids.insert(id);
-                        }
+                    entities.insert(entity_id.clone());
+                    pending.push(entity_id);
+                    if pending.len() == BATCH {
+                        flush(&mut pending)?;
                     }
-                    entities.insert(entity_id);
                 }
             }
-            for id in ids {
-                candidate(id, None)?;
+            flush(&mut pending)?;
+            let ids: Vec<NodeId> = ids.into_iter().collect();
+            for chunk in ids.chunks(BATCH) {
+                store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, |id, row| candidate(id, row))?;
             }
             Ok(())
         }

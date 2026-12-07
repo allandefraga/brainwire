@@ -175,3 +175,38 @@ fn duplicate_and_nonstring_members_preserve_visibility_without_duplicate_rows() 
     .unwrap();
     assert_eq!(result.rows, vec![vec![Out::Value(Value::Int(1))]]);
 }
+
+#[test]
+fn entity_in_crosses_batches_and_sees_the_transactions_own_writes() {
+    let (_dir, db) = setup(3000);
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    tx.run("CREATE (:Item {entity_id:'fresh'})", &BTreeMap::new())
+        .unwrap();
+    tx.run(
+        "MATCH (n:Item {entity_id:'item-0007'}) DELETE n",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    // 2,500 stored ids (duplicated), a deleted one, a created one, a missing one.
+    let mut ids: Vec<Value> = (0..2500)
+        .rev()
+        .map(|i| Value::Str(format!("item-{i:04}")))
+        .collect();
+    ids.extend((0..100).map(|i| Value::Str(format!("item-{i:04}"))));
+    ids.extend(["fresh", "missing"].map(|s| Value::Str(s.into())));
+    let input = BTreeMap::from([("ids".into(), Value::List(ids))]);
+    assert_eq!(
+        tx.run(COUNT, &input).unwrap().rows,
+        vec![vec![Out::Value(Value::Int(2500))]]
+    );
+    let first = tx
+        .run(
+            "MATCH (n:Item) WHERE n.entity_id IN $ids RETURN n.entity_id LIMIT 1",
+            &input,
+        )
+        .unwrap();
+    assert_eq!(
+        first.rows,
+        vec![vec![Out::Value(Value::Str("item-0000".into()))]]
+    );
+}

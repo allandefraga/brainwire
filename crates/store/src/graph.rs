@@ -1169,6 +1169,37 @@ pub fn find_typed_entity_id(
     })
 }
 
+/// Resolve many entity IDs of one label with one batched read, in the
+/// transaction's current view. Reports each ID that exists, in no particular
+/// order; missing IDs are skipped.
+pub fn find_typed_entity_ids<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    entity_ids: &[impl AsRef<str>],
+    ty: TypeId,
+    mut found: impl FnMut(NodeId) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut keys: Vec<Vec<u8>> = entity_ids
+        .iter()
+        .map(|id| pk_key(id.as_ref(), ty))
+        .collect();
+    keys.sort_unstable();
+    txn.with_multi_get(Cf::Pk, &keys, true, |_, value| match value {
+        Some(value) => found(node_id_value(value).map_err(GraphError::from)?),
+        None => Ok(()),
+    })
+}
+
+/// Read many node rows with one batched read. `ids` must ascend. `visit`
+/// gets `None` for an ID with no row in the transaction's view.
+pub fn visit_nodes_by_id<E: From<StoreError>>(
+    txn: &Txn,
+    ids: &[NodeId],
+    mut visit: impl FnMut(NodeId, Option<&[u8]>) -> Result<(), E>,
+) -> Result<(), E> {
+    let keys: Vec<[u8; 8]> = ids.iter().map(|id| id.0.to_be_bytes()).collect();
+    txn.with_multi_get(Cf::Node, &keys, true, |i, row| visit(ids[i], row))
+}
+
 /// Compare node fields against the current transaction view and register exact
 /// primary-key and row dependencies for conflict checks at commit.
 pub fn guard_node_state<E: From<GraphError> + From<StoreError>>(
