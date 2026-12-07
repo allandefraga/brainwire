@@ -1585,6 +1585,55 @@ mod warehouse {
     }
 
     #[test]
+    fn an_aggregate_inside_an_expression_keeps_the_limit_local() {
+        let t = wh(
+            "MATCH (c:Customer) RETURN count(c) + 0 AS n LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None, "{}", t.sql);
+        let t = wh(
+            "MATCH (c:Customer) RETURN CASE WHEN count(c) > 10 THEN 'many' ELSE 'few' END AS k LIMIT 1",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None, "{}", t.sql);
+    }
+
+    #[test]
+    fn string_inequality_stays_local_and_string_equality_takes_no_limit() {
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.name <> 'x' RETURN c.name",
+            &[],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(
+            !s.preds
+                .iter()
+                .any(|p| matches!(p, Pred::Cmp(c, Op::Ne, _) if c == "name")),
+            "{:?}",
+            s.preds
+        );
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name LIMIT 2",
+            &[],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(s
+            .preds
+            .contains(&Pred::Cmp("name".into(), Op::Eq, Value::Str("x".into()))));
+        assert_eq!(s.limit, None);
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.customer_id = 3 RETURN c.name LIMIT 2",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, Some(2));
+    }
+
+    #[test]
     fn under_the_acl_filter_predicates_go_through_the_wrapper_but_no_limit() {
         let t = wh(
             "MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name LIMIT 3",

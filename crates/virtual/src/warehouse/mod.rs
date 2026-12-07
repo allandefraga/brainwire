@@ -27,6 +27,13 @@ pub fn max_rows() -> u64 {
     MAX_ROWS.load(Ordering::Relaxed)
 }
 
+/// The `LIMIT` a scan sends: its pushed limit, at most one past the cap.
+fn scan_limit(pushed: Option<u64>, cap: u64) -> u64 {
+    // `LIMIT` is a BIGINT on both warehouses; an "unlimited" cap must not wrap to 0.
+    let cap = cap.saturating_add(1).min(i64::MAX as u64 - 1);
+    pushed.unwrap_or(cap).min(cap)
+}
+
 /// Above this many distinct values, a semi-join restriction is not pushed (the scan is read
 /// without it and the join filters locally).
 pub(crate) const SEMI_JOIN_MAX: usize = 10_000;
@@ -39,6 +46,9 @@ pub(crate) struct RemoteColumn {
     /// The remote value is text holding a JSON array of strings (a list column).
     pub json_list: bool,
     pub kind: ColumnType,
+    /// The warehouse compares it like DuckDB, or wider (a character or numeric column): a
+    /// predicate on it may be pushed. `SUPER`, `json` or `uuid` compare by their own rules.
+    pub pushable: bool,
 }
 
 /// When a fetch should stop: the query's deadline or its cancellation flag.
@@ -69,13 +79,14 @@ pub(crate) fn src(m: impl std::fmt::Display) -> VirtualError {
 
 /// The DuckDB type and Cypher-facing kind of a remote column. `text` is a string type (its
 /// values may be JSON arrays when `list`).
-fn column(name: &str, duck: String, text: bool, list: bool) -> RemoteColumn {
+fn column(name: &str, duck: String, text: bool, pushable: bool, list: bool) -> RemoteColumn {
     if list && text {
         return RemoteColumn {
             name: name.into(),
             duck: "VARCHAR[]".into(),
             json_list: true,
             kind: ColumnType::StringList,
+            pushable: false,
         };
     }
     let kind = crate::duck::parse_column_type(&duck);
@@ -84,6 +95,7 @@ fn column(name: &str, duck: String, text: bool, list: bool) -> RemoteColumn {
         duck,
         json_list: false,
         kind,
+        pushable,
     }
 }
 
@@ -166,9 +178,9 @@ impl Remote {
         }
         let cols: Vec<RemoteColumn> = raw
             .into_iter()
-            .map(|(name, duck, text)| {
+            .map(|(name, duck, text, pushable)| {
                 let list = lists.contains(&name);
-                column(&name, duck, text, list)
+                column(&name, duck, text, pushable, list)
             })
             .collect();
         let cols = Arc::new(cols);
@@ -198,16 +210,22 @@ impl Remote {
         }
     }
 
-    /// The statement a scan sends, values as placeholders (`EXPLAIN`).
-    pub fn explain(&self, scan: &Scan) -> String {
+    /// The statement a scan sends, values as placeholders (`EXPLAIN`); `pin` is the table's
+    /// Delta version when the transaction has read it (`Some(None)`: no history, latest).
+    fn explain(&self, scan: &Scan, pin: Option<Option<u64>>) -> String {
         let Ok(remote) = self.remote_name(&scan.table) else {
             return String::new();
         };
-        let limit = scan.limit.unwrap_or(max_rows() + 1).min(max_rows() + 1);
+        let limit = scan_limit(scan.limit, max_rows());
         match &self.backend {
             Backend::Redshift(_) => redshift::select(remote, scan, &scan.preds, limit, true).0,
             Backend::Databricks(_) => {
-                databricks::select(remote, None, scan, &scan.preds, limit, true).0
+                let sql =
+                    databricks::select(remote, pin.flatten(), scan, &scan.preds, limit, true).0;
+                match pin {
+                    Some(None) => sql + " /* no Delta history: latest state */",
+                    _ => sql,
+                }
             }
         }
     }
@@ -260,8 +278,25 @@ pub(crate) enum Rows {
     Arrow(Vec<duckdb::arrow::record_batch::RecordBatch>),
 }
 
+/// The longest IN list split into statements of at most `size` values, each value in one
+/// statement only (a value in two would fetch its rows twice); another IN list longer than
+/// `size` is dropped (filtered locally).
 fn chunks(preds: &[Pred], size: usize) -> Vec<Vec<Pred>> {
-    // The longest IN list is split; another IN list longer than a chunk is dropped (local).
+    let preds: Vec<Pred> = preds
+        .iter()
+        .map(|p| match p {
+            Pred::In(c, v) => {
+                let mut seen = std::collections::HashSet::new();
+                let unique = v
+                    .iter()
+                    .filter(|x| seen.insert(format!("{x:?}")))
+                    .cloned()
+                    .collect();
+                Pred::In(c.clone(), unique)
+            }
+            p => p.clone(),
+        })
+        .collect();
     let big = preds
         .iter()
         .enumerate()
@@ -297,19 +332,32 @@ impl Session {
     }
 
     pub fn explain(&self, scan: &Scan) -> String {
-        self.remote.explain(scan)
+        let pin = match &self.state {
+            State::Databricks(versions) => self
+                .remote
+                .remote_name(&scan.table)
+                .ok()
+                .and_then(|n| versions.get(n).copied()),
+            State::Redshift(_) => None,
+        };
+        self.remote.explain(scan, pin)
     }
 
-    pub fn snapshot_note(&self) -> Option<String> {
-        match &self.state {
-            State::Databricks(v) if !v.is_empty() => Some(
-                v.iter()
-                    .map(|(t, n)| format!("{t}@{}", n.map_or("latest".into(), |n| n.to_string())))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
-            _ => None,
-        }
+    /// Creates the scan's temp table empty, reading nothing.
+    pub(crate) fn empty(&mut self, conn: &Connection, scan: &Scan) -> Result<(), VirtualError> {
+        let cols = self.remote.describe(&scan.table)?;
+        let defs: Vec<String> = scan
+            .columns
+            .iter()
+            .filter_map(|c| cols.iter().find(|r| &r.name == c))
+            .map(|c| format!("{} {}", quote_ident(&c.name), c.duck))
+            .collect();
+        conn.execute_batch(&format!(
+            "DROP TABLE IF EXISTS temp.main.{t}; CREATE TEMP TABLE {t} ({});",
+            defs.join(", "),
+            t = quote_ident(&scan.temp)
+        ))
+        .map_err(|e| src(e.to_string()))
     }
 
     /// Fetches `scan` (plus `extra`, a semi-join restriction) into its temp table on `conn`.
@@ -356,6 +404,13 @@ impl Session {
         .map_err(|e| src(e.to_string()))?;
         let mut preds = scan.preds.clone();
         preds.extend(extra);
+        // A column the warehouse compares by other rules (SUPER, json, uuid) is filtered locally.
+        let pushable = |c: &str| wanted.iter().any(|w| w.name == c && w.pushable);
+        let before = preds.len();
+        preds.retain(|p| match p {
+            Pred::Cmp(c, ..) | Pred::In(c, _) | Pred::Null(c, _) => pushable(c),
+        });
+        let mut dropped = preds.len() < before;
         // An empty IN list (a semi-join partner without rows) matches nothing: nothing to send.
         if preds
             .iter()
@@ -370,17 +425,25 @@ impl Session {
             Backend::Redshift(_) => redshift::IN_CHUNK,
             Backend::Databricks(_) => databricks::IN_CHUNK,
         };
+        if let Backend::Redshift(_) = remote.backend {
+            // A value Redshift could read differently (a backslash) cannot be written: its
+            // predicate, a whole IN list included, stays local rather than split around it.
+            let before = preds.len();
+            preds.retain(|p| {
+                redshift::select(&name, scan, std::slice::from_ref(p), 1, false).1 == 0
+            });
+            dropped |= preds.len() < before;
+        }
         let parts = chunks(&preds, size);
         // A pushed LIMIT is exact only when every predicate went with it: a dropped one (an
         // oversized IN list, a value that cannot be written) leaves rows the local filter drops.
-        let mut dropped = parts.iter().any(|p| p.len() < preds.len());
-        if let Backend::Redshift(_) = remote.backend {
-            dropped |= parts
-                .iter()
-                .any(|p| redshift::select(&name, scan, p, 1, false).1 > 0);
-        }
+        dropped |= parts.iter().any(|p| p.len() < preds.len());
+        // Several statements: each keeps only the rows whose value is in its own chunk by
+        // DuckDB's comparison, so a row a warehouse matches through two chunks (`'a'` and
+        // `'A'` under a case-insensitive collation) enters once.
+        let split = parts.len() > 1;
         let pushed_limit = scan.limit.filter(|_| !dropped);
-        let limit = pushed_limit.unwrap_or(cap + 1).min(cap + 1);
+        let limit = scan_limit(pushed_limit, cap);
         for part in parts {
             if let Some(e) = stop.now() {
                 return Err(e);
@@ -415,7 +478,11 @@ impl Session {
                 }
                 _ => unreachable!("session state matches its backend"),
             };
-            total += load(conn, &scan.temp, &wanted, rows)?;
+            let only = match (split, part.last()) {
+                (true, Some(Pred::In(c, values))) => Some((c.as_str(), values.as_slice())),
+                _ => None,
+            };
+            total += load(conn, scan, &wanted, rows, only)?;
             if total > cap && pushed_limit.is_none_or(|l| l > cap) {
                 return Err(wh_err(format!(
                     "a scan of warehouse table \"{}\" returned more than \
@@ -430,13 +497,17 @@ impl Session {
     }
 }
 
-/// Appends fetched rows to `temp` through a staging table and DuckDB casts.
+/// Appends fetched rows to the scan's temp table through a staging table and DuckDB casts;
+/// `only` keeps the rows whose column value is among the given values (a chunk of an IN list).
+/// Returns the rows received.
 fn load(
     conn: &Connection,
-    temp: &str,
+    scan: &Scan,
     cols: &[&RemoteColumn],
     rows: Rows,
+    only: Option<(&str, &[Value])>,
 ) -> Result<u64, VirtualError> {
+    let temp = scan.temp.as_str();
     let db = |e: duckdb::Error| src(e.to_string());
     let stage = format!("{temp}_stage");
     let n;
@@ -497,26 +568,54 @@ fn load(
             app.flush().map_err(db)?;
         }
     }
-    let select: Vec<String> = cols
-        .iter()
-        .map(|c| {
-            let q = quote_ident(&c.name);
-            if c.json_list {
-                format!("CAST(CAST({q} AS JSON) AS VARCHAR[])")
-            } else {
-                format!("CAST({q} AS {})", c.duck)
+    let cast = |c: &RemoteColumn| {
+        let q = quote_ident(&c.name);
+        if c.json_list {
+            format!("CAST(CAST({q} AS JSON) AS VARCHAR[])")
+        } else {
+            format!("CAST({q} AS {})", c.duck)
+        }
+    };
+    let select: Vec<String> = cols.iter().map(|c| cast(c)).collect();
+    let mut filter = String::new();
+    if let Some((col, values)) = only {
+        let c = cols
+            .iter()
+            .find(|c| c.name == col)
+            .ok_or_else(|| src(format!("no column {col}")))?;
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TEMP TABLE bw_chunk (v {});",
+            c.duck
+        ))
+        .map_err(db)?;
+        let mut app = conn
+            .appender_to_catalog_and_db("bw_chunk", "temp", "main")
+            .map_err(db)?;
+        for v in values {
+            match v {
+                Value::Int(i) => app.append_row([i]),
+                Value::Str(s) => app.append_row([s]),
+                Value::Float(f) => app.append_row([f]),
+                Value::Bool(b) => app.append_row([b]),
+                _ => Ok(()),
             }
-        })
-        .collect();
+            .map_err(db)?;
+        }
+        app.flush().map_err(db)?;
+        filter = format!(" WHERE {} IN (SELECT v FROM temp.main.bw_chunk)", cast(c));
+    }
     conn.execute_batch(&format!(
-        "INSERT INTO temp.main.{t} SELECT {} FROM temp.main.{s}; DROP TABLE temp.main.{s};",
+        "INSERT INTO temp.main.{t} SELECT {} FROM temp.main.{s}{filter}; DROP TABLE temp.main.{s};",
         select.join(", "),
         t = quote_ident(temp),
         s = quote_ident(&stage)
     ))
     .map_err(|e| match crate::duck::classify_text(e.to_string()) {
-        VirtualError::TypeMismatch(m) => VirtualError::TypeMismatch(format!(
-            "a warehouse value does not convert to its column type: {m}"
+        // DuckDB quotes the value; it may belong to a row the reader cannot see.
+        VirtualError::TypeMismatch(_) => VirtualError::TypeMismatch(format!(
+            "a value of warehouse table \"{}\" does not convert to its column's type \
+             (the value is not shown)",
+            scan.table
         )),
         e => e,
     })?;
@@ -591,5 +690,38 @@ mod tests {
             .iter()
             .all(|p| p.len() == 2 && matches!(&p[0], Pred::Null(..))));
         assert_eq!(chunks(&preds, 10), vec![preds.clone()]);
+    }
+
+    #[test]
+    fn a_chunked_list_holds_each_value_once() {
+        // 1 twice: across two chunks it would fetch the same row twice (review C1).
+        let mut values: Vec<Value> = (0..5).map(Value::Int).collect();
+        values.push(Value::Int(1));
+        let parts = chunks(&[Pred::In("a".into(), values)], 3);
+        let all: Vec<Value> = parts
+            .iter()
+            .flat_map(|p| match &p[0] {
+                Pred::In(_, v) => v.clone(),
+                _ => vec![],
+            })
+            .collect();
+        assert_eq!(all, (0..5).map(Value::Int).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_row_cap_saturates() {
+        assert_eq!(scan_limit(None, u64::MAX), i64::MAX as u64 - 1);
+        assert_eq!(scan_limit(Some(7), 100), 7);
+        assert_eq!(scan_limit(None, 100), 101);
+        assert_eq!(scan_limit(Some(500), 100), 101);
+    }
+
+    #[test]
+    fn timestamptz_is_a_temporal_column() {
+        // Redshift timestamptz and Databricks TIMESTAMP are read, as ISO text in UTC (review I3).
+        assert_eq!(
+            crate::duck::parse_column_type("TIMESTAMPTZ"),
+            ColumnType::Temporal
+        );
     }
 }

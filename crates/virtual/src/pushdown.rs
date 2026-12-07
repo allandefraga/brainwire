@@ -131,8 +131,46 @@ fn refs(s: &mut Select) -> Vec<&mut TableRef> {
     out
 }
 
+/// No function call anywhere in `e`: an aggregate inside arithmetic or a `CASE` still
+/// aggregates every row, so a `LIMIT` must not cut the scan under it.
 fn is_aggregate_free(e: &SqlExpr) -> bool {
-    !matches!(e, SqlExpr::Func { .. })
+    match e {
+        SqlExpr::Func { .. } => false,
+        SqlExpr::Bin(_, l, r) => is_aggregate_free(l) && is_aggregate_free(r),
+        SqlExpr::Not(x)
+        | SqlExpr::Neg(x)
+        | SqlExpr::IsNull(x, _)
+        | SqlExpr::Cast(x, _)
+        | SqlExpr::TryCast(x, _)
+        | SqlExpr::InKeys(x, _) => is_aggregate_free(x),
+        SqlExpr::In(x, l) => is_aggregate_free(x) && l.iter().all(is_aggregate_free),
+        SqlExpr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            operand.as_deref().is_none_or(is_aggregate_free)
+                && whens
+                    .iter()
+                    .all(|(w, t)| is_aggregate_free(w) && is_aggregate_free(t))
+                && else_.as_deref().is_none_or(is_aggregate_free)
+        }
+        SqlExpr::Column(..)
+        | SqlExpr::Bind(_)
+        | SqlExpr::Null
+        | SqlExpr::Bool(_)
+        | SqlExpr::Star => true,
+    }
+}
+
+/// A string equality or `IN`: a warehouse may match more rows than DuckDB does (blank-padded
+/// or case-insensitive comparison), never fewer. Pushed as a superset, so never with a `LIMIT`.
+fn widens(p: &Pred) -> bool {
+    match p {
+        Pred::Cmp(_, _, v) => matches!(v, Value::Str(_)),
+        Pred::In(_, vs) => vs.iter().any(|v| matches!(v, Value::Str(_))),
+        Pred::Null(..) => false,
+    }
 }
 
 impl Planner<'_> {
@@ -166,7 +204,7 @@ impl Planner<'_> {
             (ScalarKind::Integer | ScalarKind::Float, Value::Int(_)) => true,
             (ScalarKind::Integer | ScalarKind::Float, Value::Float(f)) => f.is_finite(),
             (ScalarKind::Boolean, Value::Bool(_)) => true,
-            // String order depends on the warehouse collation: equality only.
+            // String order depends on the warehouse collation: equality only (see `widens`).
             (ScalarKind::String, Value::Str(_)) => !range,
             _ => false,
         }
@@ -191,6 +229,11 @@ impl Planner<'_> {
                 };
                 let v = self.value(v)?;
                 let kind = self.kind(table, c)?;
+                // `<>` on a string would drop rows a padded or case-insensitive warehouse
+                // comparison calls equal: it stays local.
+                if op == Op::Ne && kind == ScalarKind::String {
+                    return None;
+                }
                 Self::fits(kind, &v, !matches!(op, Op::Eq | Op::Ne))
                     .then(|| Pred::Cmp(c.to_string(), op, v))
             }
@@ -334,8 +377,9 @@ impl Planner<'_> {
                     }
                 }
             }
+            let exact = !preds.iter().any(widens);
             self.scans[*scan].preds.extend(preds);
-            if single && plain && !filtered && left.is_none() && own_scan.is_none() {
+            if single && plain && exact && !filtered && left.is_none() && own_scan.is_none() {
                 if let Some(n) = limit {
                     self.scans[*scan].limit = Some(n);
                 }

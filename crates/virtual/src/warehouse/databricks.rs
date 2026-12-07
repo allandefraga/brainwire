@@ -10,8 +10,12 @@ use serde_json::{json, Value as J};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Named parameters per statement: an `IN` list longer than this is several statements.
-pub(crate) const IN_CHUNK: usize = 256;
+/// Values per statement. A list of at most [`PARAMS_IN`] values is `IN (:p0, ...)`, one named
+/// parameter each (data skipping applies); a longer one is one JSON array parameter,
+/// `array_contains(from_json(:p0, 'array<..>'), col)`, so a bind-join batch of 65,536 keys is
+/// 7 statements, not 256.
+pub(crate) const IN_CHUNK: usize = 10_000;
+const PARAMS_IN: usize = 256;
 
 pub(crate) fn quote(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
@@ -65,15 +69,42 @@ fn excerpt(body: &str) -> String {
     message.chars().take(300).collect()
 }
 
-fn param(name: String, v: &Value) -> J {
-    let (ty, text) = match v {
+/// A value as a named parameter's type and text.
+fn typed(v: &Value) -> (&'static str, String) {
+    match v {
         Value::Int(i) => ("BIGINT", i.to_string()),
         Value::Float(f) => ("DOUBLE", format!("{f:?}")),
         Value::Bool(b) => ("BOOLEAN", b.to_string()),
         Value::Str(s) => ("STRING", s.clone()),
         _ => ("STRING", String::new()),
+    }
+}
+
+/// A long IN list as one parameter: a JSON array, its element type for `from_json`.
+fn json_list(vs: &[Value]) -> (&'static str, String) {
+    let ty = if vs.iter().all(|v| matches!(v, Value::Int(_))) {
+        "bigint"
+    } else if vs
+        .iter()
+        .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+    {
+        "double"
+    } else if vs.iter().all(|v| matches!(v, Value::Bool(_))) {
+        "boolean"
+    } else {
+        "string"
     };
-    json!({"name": name, "value": text, "type": ty})
+    let list: Vec<J> = vs
+        .iter()
+        .map(|v| match v {
+            Value::Int(i) => json!(i),
+            Value::Float(f) => json!(f),
+            Value::Bool(b) => json!(b),
+            Value::Str(s) => json!(s),
+            _ => J::Null,
+        })
+        .collect();
+    (ty, J::Array(list).to_string())
 }
 
 /// The scan's statement and its parameters; `explain` leaves the parameters out.
@@ -85,31 +116,35 @@ pub(crate) fn select(
     limit: u64,
     _explain: bool,
 ) -> (String, Vec<J>) {
-    let mut params = vec![];
-    let mut p = |v: &Value| {
+    let mut params: Vec<J> = vec![];
+    let mut add = |(ty, text): (&str, String)| {
         let name = format!("p{}", params.len());
-        params.push(param(name.clone(), v));
+        params.push(json!({"name": name, "value": text, "type": ty}));
         format!(":{name}")
     };
-    let conds: Vec<String> = preds
-        .iter()
-        .filter(|x| match x {
+    let mut conds: Vec<String> = vec![];
+    for x in preds {
+        conds.push(match x {
             // Only scalar values; the pushdown pass never produces others.
-            Pred::Cmp(_, _, v) => !matches!(v, Value::List(_) | Value::Map(_) | Value::Null),
-            _ => true,
-        })
-        .map(|x| match x {
-            Pred::Cmp(c, op, v) => format!("{} {} {}", quote(c), op.sql(), p(v)),
-            Pred::In(c, vs) => format!(
-                "{} IN ({})",
-                quote(c),
-                vs.iter().map(&mut p).collect::<Vec<_>>().join(", ")
-            ),
+            Pred::Cmp(_, _, Value::List(_) | Value::Map(_) | Value::Null) => continue,
+            Pred::Cmp(c, op, v) => format!("{} {} {}", quote(c), op.sql(), add(typed(v))),
+            Pred::In(c, vs) if vs.len() > PARAMS_IN => {
+                let (ty, list) = json_list(vs);
+                let p = add(("STRING", list));
+                format!(
+                    "array_contains(from_json({p}, 'array<{ty}>'), {})",
+                    quote(c)
+                )
+            }
+            Pred::In(c, vs) => {
+                let items: Vec<String> = vs.iter().map(|v| add(typed(v))).collect();
+                format!("{} IN ({})", quote(c), items.join(", "))
+            }
             Pred::Null(c, not) => {
                 format!("{} IS {}NULL", quote(c), if *not { "NOT " } else { "" })
             }
-        })
-        .collect();
+        });
+    }
     let cols: Vec<String> = scan.columns.iter().map(|c| quote(c)).collect();
     let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
     if let Some(v) = version {
@@ -128,16 +163,21 @@ fn duck_type(c: &J) -> (String, bool) {
     let text = c["type_text"].as_str().unwrap_or("").to_ascii_uppercase();
     let t = match name.as_str() {
         "BYTE" | "SHORT" | "INT" | "LONG" => "BIGINT",
-        "FLOAT" | "DOUBLE" => "DOUBLE",
+        // FLOAT stays single precision, as a FLOAT column of a DuckDB file reads.
+        "FLOAT" => "FLOAT",
+        "DOUBLE" => "DOUBLE",
         "BOOLEAN" => "BOOLEAN",
         "DATE" => "DATE",
         "TIMESTAMP" => "TIMESTAMPTZ",
         "TIMESTAMP_NTZ" => "TIMESTAMP",
         "DECIMAL" => {
             let n = |k: &str| c[k].as_u64().or_else(|| c[k].as_str()?.parse().ok());
-            let p = n("type_precision").unwrap_or(38).clamp(1, 38);
-            let s = n("type_scale").unwrap_or(0).min(p);
-            return (format!("DECIMAL({p},{s})"), false);
+            // No scale in the manifest: refused, never rounded to an integer.
+            let (Some(p), Some(s)) = (n("type_precision"), n("type_scale")) else {
+                return ("VARCHAR /* DECIMAL without a scale */".into(), false);
+            };
+            let p = p.clamp(1, 38);
+            return (format!("DECIMAL({p},{})", s.min(p)), false);
         }
         "STRING" | "CHAR" | "VARCHAR" => return ("VARCHAR".into(), true),
         "ARRAY" if text == "ARRAY<STRING>" => "VARCHAR[]",
@@ -145,6 +185,15 @@ fn duck_type(c: &J) -> (String, bool) {
     };
     (t.into(), false)
 }
+
+/// Error classes of `DESCRIBE HISTORY` on something without Delta history. From the Databricks
+/// error class reference; not verified against a workspace.
+const NO_HISTORY: [&str; 4] = [
+    "EXPECT_TABLE_NOT_VIEW",
+    "DELTA_ONLY_OPERATION",
+    "DELTA_TABLE_ONLY_OPERATION",
+    "is not a Delta table",
+];
 
 impl Databricks {
     pub(crate) fn new(spec: &SourceSpec) -> Result<Self, VirtualError> {
@@ -176,7 +225,22 @@ impl Databricks {
                      DATABRICKS_CLIENT_SECRET (OAuth M2M), in the server's environment",
                 )),
             };
-        // Plain HTTP only for a loopback host (a local test double); TLS everywhere else.
+        // The credentials go only to the workspace DATABRICKS_HOST names: a mapping cannot
+        // send them elsewhere.
+        let named = env("DATABRICKS_HOST").map(|h| {
+            let h = h.trim_end_matches('/');
+            h.strip_prefix("https://")
+                .or_else(|| h.strip_prefix("http://"))
+                .unwrap_or(h)
+                .to_ascii_lowercase()
+        });
+        if named.as_deref() != Some(host.to_ascii_lowercase().as_str()) {
+            return Err(wh_err(format!(
+                "Databricks credentials are sent only to the workspace DATABRICKS_HOST names; set \
+                 DATABRICKS_HOST=https://{host} in the server's environment"
+            )));
+        }
+        // Plain HTTP only for a loopback address (a local test double); TLS everywhere else.
         let scheme = if is_loopback(host) { "http" } else { "https" };
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -283,7 +347,8 @@ impl Databricks {
             "parameters": params,
             "format": format,
             "disposition": disposition,
-            "wait_timeout": "10s",
+            // Answered at once; polling sees the deadline and a reset (a 10 s wait would not).
+            "wait_timeout": "0s",
             "on_wait_timeout": "CONTINUE",
         });
         if let Some(c) = &self.catalog {
@@ -309,7 +374,18 @@ impl Databricks {
             }
             std::thread::sleep(wait);
             wait = (wait * 2).min(Duration::from_secs(1));
-            body = self.call("GET", &format!("/api/2.0/sql/statements/{id}"), None)?;
+            body = match self.call("GET", &format!("/api/2.0/sql/statements/{id}"), None) {
+                Ok(b) => b,
+                Err(e) => {
+                    // Best effort: do not leave the statement running.
+                    let _ = self.call(
+                        "POST",
+                        &format!("/api/2.0/sql/statements/{id}/cancel"),
+                        None,
+                    );
+                    return Err(e);
+                }
+            };
         }
         match state(&body) {
             "SUCCEEDED" => Ok(Statement { id, body }),
@@ -333,7 +409,7 @@ impl Databricks {
     pub(crate) fn describe(
         &self,
         remote: &str,
-    ) -> Result<Vec<(String, String, bool)>, VirtualError> {
+    ) -> Result<Vec<(String, String, bool, bool)>, VirtualError> {
         let stop = Stop {
             deadline: None,
             cancel: None,
@@ -350,7 +426,12 @@ impl Databricks {
             .iter()
             .map(|c| {
                 let (duck, text) = duck_type(c);
-                (c["name"].as_str().unwrap_or("").to_string(), duck, text)
+                (
+                    c["name"].as_str().unwrap_or("").to_string(),
+                    duck,
+                    text,
+                    true,
+                )
             })
             .collect())
     }
@@ -374,8 +455,13 @@ impl Databricks {
             stop,
         ) {
             Ok(s) => s,
-            // The statement ran and failed (a view or a table without history): read latest.
-            Err(VirtualError::Source(m)) if m.starts_with("databricks statement FAILED") => {
+            // Only "this has no Delta history" (a view, a table of another format) reads the
+            // latest state; any other failure (a privilege, a transient error) fails the read
+            // rather than silently giving up the snapshot.
+            Err(VirtualError::Source(m))
+                if m.starts_with("databricks statement FAILED")
+                    && NO_HISTORY.iter().any(|code| m.contains(code)) =>
+            {
                 return Ok(None)
             }
             Err(e) => return Err(e),
@@ -420,7 +506,13 @@ impl Databricks {
                 )?["external_links"]
                     .clone()
             };
-            for link in links.as_array().into_iter().flatten() {
+            // One chunk per request: a response listing further chunks would append them twice.
+            let links = links
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|l| l["chunk_index"].as_u64().is_none_or(|c| c == i));
+            for link in links {
                 let url = link["external_link"]
                     .as_str()
                     .ok_or_else(|| src("databricks chunk has no external_link"))?;
@@ -442,6 +534,14 @@ impl Databricks {
                 )
                 .map_err(|e| src(format!("databricks chunk is not an Arrow stream: {e}")))?;
                 for b in reader {
+                    if let Some(e) = stop.now() {
+                        let _ = self.call(
+                            "POST",
+                            &format!("/api/2.0/sql/statements/{}/cancel", s.id),
+                            None,
+                        );
+                        return Err(e);
+                    }
                     batches.push(b.map_err(|e| src(format!("databricks chunk: {e}")))?);
                 }
             }
@@ -476,5 +576,39 @@ mod tests {
         );
         assert_eq!(params[0]["value"], "a\\b'");
         assert_eq!(params[2]["type"], "BIGINT");
+    }
+
+    #[test]
+    fn a_long_in_list_is_one_json_parameter() {
+        let scan = Scan {
+            table: "t".into(),
+            temp: "bw_scan_0".into(),
+            columns: vec!["id".into()],
+            preds: vec![],
+            limit: None,
+            joins: vec![],
+        };
+        let ids: Vec<Value> = (0..300).map(Value::Int).collect();
+        let (sql, params) = select("t", None, &scan, &[Pred::In("id".into(), ids)], 9, false);
+        assert_eq!(
+            sql,
+            "SELECT `id` FROM `t` WHERE array_contains(from_json(:p0, 'array<bigint>'), `id`) LIMIT 9"
+        );
+        assert_eq!(params.len(), 1);
+        assert!(params[0]["value"].as_str().unwrap().starts_with("[0,1,2"));
+    }
+
+    #[test]
+    fn types_keep_precision_and_refuse_an_unknown_scale() {
+        let c = |v: serde_json::Value| duck_type(&v);
+        assert_eq!(c(json!({"type_name": "FLOAT"})).0, "FLOAT");
+        assert_eq!(c(json!({"type_name": "DOUBLE"})).0, "DOUBLE");
+        assert!(c(json!({"type_name": "DECIMAL"}))
+            .0
+            .starts_with("VARCHAR /*"));
+        assert_eq!(
+            c(json!({"type_name": "DECIMAL", "type_precision": 10, "type_scale": 2})).0,
+            "DECIMAL(10,2)"
+        );
     }
 }

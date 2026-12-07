@@ -81,17 +81,18 @@ fn redshift_port() -> u16 {
     5439
 }
 
-/// `localhost`, `127.x.x.x` or `::1`, with or without a port: the only hosts read without TLS.
+/// `localhost` or a literal loopback address (`127.x.x.x`, `::1`), with or without a port: the
+/// only hosts read without TLS.
 pub fn is_loopback(host: &str) -> bool {
-    let h = host
-        .strip_prefix('[')
-        .map_or(host, |h| h.split(']').next().unwrap_or(h));
-    let h = if h.contains("::") {
-        h
-    } else {
-        h.split(':').next().unwrap_or(h)
+    // A literal address or `localhost` only: a DNS name such as `127.example` resolves anywhere.
+    let h = match host.rsplit_once(':') {
+        Some((h, port)) if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
     };
-    h == "localhost" || h == "::1" || h.starts_with("127.")
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 impl SourceSpec {
@@ -1145,5 +1146,9 @@ mod tests {
         m["source"]["tables"] = serde_json::json!({"customers": "sales.customers"});
         assert!(parse(m).unwrap_err().0.contains("not declared"));
         assert!(is_loopback("127.0.0.1") && is_loopback("localhost") && !is_loopback("10.0.0.1"));
+        // Only literal loopback addresses: a DNS name may resolve anywhere (review I6).
+        assert!(is_loopback("127.0.0.1:8080") && is_loopback("127.1.2.3"));
+        assert!(!is_loopback("127.attacker.example") && !is_loopback("127.0.0.1.example.com"));
+        assert!(!is_loopback("localhost.example") && !is_loopback("127.example:8080"));
     }
 }

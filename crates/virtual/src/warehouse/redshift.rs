@@ -20,6 +20,12 @@ pub(crate) const IN_CHUNK: usize = 10_000;
 /// isolation; PostgreSQL needs REPEATABLE READ for the same.
 const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
+/// The text forms the decoding relies on, set on every connection: floats round-trip exactly
+/// (Redshift's default `extra_float_digits = 0` sends 15 digits, 6 for REAL), dates are ISO and
+/// timestamps with a zone are UTC.
+const SESSION: &str =
+    "SET extra_float_digits TO 2; SET datestyle TO 'ISO, MDY'; SET timezone TO 'UTC';";
+
 pub(crate) struct Redshift {
     host: String,
     port: u16,
@@ -27,8 +33,9 @@ pub(crate) struct Redshift {
     user: String,
 }
 
-/// `~/.pgpass` (or `PGPASSFILE`): `host:port:database:user:password`, `*` matches anything,
-/// `\` escapes. Read only when not readable by group or others, as libpq does.
+/// `~/.pgpass` (or `PGPASSFILE`): `host:port:database:user:password`, an unescaped `*` matches
+/// anything, `\` escapes, and the password ends at the next unescaped `:`, as libpq reads it.
+/// Read only when not readable by group or others.
 fn pgpass(host: &str, port: u16, database: &str, user: &str) -> Option<String> {
     let path = std::env::var_os("PGPASSFILE")
         .map(PathBuf::from)
@@ -46,17 +53,36 @@ fn pgpass(host: &str, port: u16, database: &str, user: &str) -> Option<String> {
     text.lines()
         .filter(|l| !l.starts_with('#'))
         .find_map(|line| {
-            let mut fields = vec![String::new()];
+            // Each field's text, and whether it was a bare `*` (an escaped one is literal).
+            let mut fields = vec![(String::new(), false)];
             let mut chars = line.chars();
             while let Some(c) = chars.next() {
+                if c == ':' {
+                    if fields.len() == 5 {
+                        break;
+                    }
+                    fields.push((String::new(), false));
+                    continue;
+                }
+                let f = fields.last_mut()?;
                 match c {
-                    '\\' => fields.last_mut()?.extend(chars.next()),
-                    ':' if fields.len() < 5 => fields.push(String::new()),
-                    c => fields.last_mut()?.push(c),
+                    '\\' => f.0.extend(chars.next()),
+                    '*' if f.0.is_empty() => {
+                        f.0.push('*');
+                        f.1 = true;
+                    }
+                    c => {
+                        f.0.push(c);
+                        f.1 = false;
+                    }
                 }
             }
-            let ok = fields.len() == 5 && fields.iter().zip(want).all(|(f, w)| f == "*" || f == w);
-            ok.then(|| fields.pop()).flatten()
+            let ok = fields.len() == 5
+                && fields
+                    .iter()
+                    .zip(want)
+                    .all(|((f, star), w)| (*star && f == "*") || f == w);
+            ok.then(|| fields.pop().map(|f| f.0)).flatten()
         })
 }
 
@@ -108,8 +134,19 @@ impl Redshift {
     /// server opens graphs and may run queries on runtime threads): every call goes through
     /// a plain thread.
     fn connect(&self) -> Result<Client, VirtualError> {
-        let password = std::env::var("PGPASSWORD")
-            .ok()
+        // PGPASSWORD goes only to the host PGHOST names: a mapping cannot send it elsewhere.
+        // A ~/.pgpass line is already bound to its host.
+        let env = std::env::var("PGPASSWORD").ok().filter(|p| !p.is_empty());
+        if env.is_some()
+            && !std::env::var("PGHOST").is_ok_and(|h| h.eq_ignore_ascii_case(&self.host))
+        {
+            return Err(wh_err(format!(
+                "PGPASSWORD is sent only to the host PGHOST names; set PGHOST={} in the \
+                 server's environment, or use a ~/.pgpass line for this host",
+                self.host
+            )));
+        }
+        let password = env
             .or_else(|| pgpass(&self.host, self.port, &self.database, &self.user))
             .ok_or_else(|| {
                 wh_err(format!(
@@ -140,7 +177,9 @@ impl Redshift {
         let client = self.connect()?;
         off_runtime(move || {
             let mut client = client;
-            client.simple_query(sql).map(text_rows)
+            client
+                .simple_query(&format!("{SESSION} {sql}"))
+                .map(text_rows)
         })
         .map_err(pg)
     }
@@ -149,7 +188,7 @@ impl Redshift {
     pub(crate) fn describe(
         &self,
         remote: &str,
-    ) -> Result<Vec<(String, String, bool)>, VirtualError> {
+    ) -> Result<Vec<(String, String, bool, bool)>, VirtualError> {
         let parts: Vec<&str> = remote.split('.').collect();
         let (schema, table) = match parts.as_slice() {
             [t] => ("current_schema()".to_string(), *t),
@@ -173,7 +212,13 @@ impl Redshift {
                 let (name, ty) = (get(0), get(1).to_ascii_lowercase());
                 let (p, s) = (get(2).parse::<u32>().ok(), get(3).parse::<u32>().ok());
                 let (duck, text) = duck_type(&ty, p, s);
-                (name, duck, text)
+                // Character types compare like DuckDB or wider; SUPER, json and uuid do not.
+                let pushable = !text
+                    || matches!(
+                        ty.as_str(),
+                        "character varying" | "character" | "text" | "bpchar"
+                    );
+                (name, duck, text, pushable)
             })
             .collect())
     }
@@ -197,7 +242,7 @@ impl Redshift {
             tls,
         };
         let client = session.client.as_mut().expect("connected");
-        off_runtime(|| client.batch_execute(BEGIN)).map_err(pg)?;
+        off_runtime(|| client.batch_execute(&format!("{SESSION} {BEGIN}"))).map_err(pg)?;
         Ok(session)
     }
 }
@@ -207,15 +252,23 @@ impl Redshift {
 fn duck_type(ty: &str, precision: Option<u32>, scale: Option<u32>) -> (String, bool) {
     let t = match ty {
         "smallint" | "integer" | "bigint" => "BIGINT",
-        "real" | "double precision" => "DOUBLE",
+        // REAL stays single precision, as a FLOAT column of a DuckDB file reads.
+        "real" => "FLOAT",
+        "double precision" => "DOUBLE",
         "boolean" => "BOOLEAN",
         "date" => "DATE",
         "timestamp without time zone" => "TIMESTAMP",
         "timestamp with time zone" => "TIMESTAMPTZ",
         "numeric" | "decimal" => {
-            let p = precision.unwrap_or(38).clamp(1, 38);
-            let s = scale.unwrap_or(0).min(p);
-            return (format!("DECIMAL({p},{s})"), false);
+            // An unconstrained numeric has no scale to read: refused, never rounded.
+            let (Some(p), Some(s)) = (precision, scale) else {
+                return (
+                    "VARCHAR /* numeric without a declared scale */".into(),
+                    false,
+                );
+            };
+            let p = p.clamp(1, 38);
+            return (format!("DECIMAL({p},{})", s.min(p)), false);
         }
         "character varying" | "character" | "text" | "\"char\"" | "name" | "super" | "json"
         | "jsonb" | "uuid" | "bpchar" => return ("VARCHAR".into(), true),
@@ -394,13 +447,21 @@ mod tests {
         assert!(duck_type("time without time zone", None, None)
             .0
             .starts_with("VARCHAR /*"));
+        // An unknown scale is refused, not rounded to an integer (review M2).
+        assert!(duck_type("numeric", None, None).0.starts_with("VARCHAR /*"));
+        // REAL keeps its single precision, as the DuckDB-file path reads FLOAT (review I2).
+        assert_eq!(duck_type("real", None, None), ("FLOAT".into(), false));
     }
 
     #[test]
     fn pgpass_lines_match_with_wildcards_and_escapes() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pgpass");
-        std::fs::write(&file, "# c\nother:5439:*:u:no\nh:*:db:u:p\\:w\n").unwrap();
+        std::fs::write(
+            &file,
+            "# c\nother:5439:*:u:no\n\\*:*:db:u:star\nh:*:db:u:p\\:w\nh2:*:db:u:pa:ss\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -410,6 +471,9 @@ mod tests {
         std::env::set_var("PGPASSFILE", &file);
         assert_eq!(pgpass("h", 5439, "db", "u").as_deref(), Some("p:w"));
         assert_eq!(pgpass("h", 5439, "other", "u"), None);
+        // As libpq: an escaped `*` is a literal, and the password ends at an unescaped `:`.
+        assert_eq!(pgpass("*", 5439, "db", "u").as_deref(), Some("star"));
+        assert_eq!(pgpass("h2", 5439, "db", "u").as_deref(), Some("pa"));
         std::env::remove_var("PGPASSFILE");
     }
 }
