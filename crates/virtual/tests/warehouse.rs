@@ -375,11 +375,27 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
             )
         })
         .collect();
+    // The full scan is a few tens of KB on the wire: under a 200,000-byte limit it must pass,
+    // however many columns (Arrow buffers) its batches have (R2-1).
+    brainwire_virtual::warehouse::set_max_scan_bytes(200_000);
+    let under: Vec<_> = [e.redshift(), e.databricks()]
+        .iter()
+        .map(|src| {
+            let g = e.graph("bytes", src, false).unwrap();
+            try_run(
+                &mut g.begin(None).unwrap(),
+                "MATCH (c:Customer) RETURN count(c)",
+            )
+        })
+        .collect();
     brainwire_virtual::warehouse::set_max_scan_bytes(1 << 30);
     for (wide, anchored) in results {
         let err = wide.unwrap_err();
         assert!(err.contains("more than 20000 bytes"), "{err}");
         assert_eq!(anchored.unwrap().len(), 1);
+    }
+    for r in under {
+        assert_eq!(format!("{:?}", r.unwrap()), "[[Value(Int(300))]]");
     }
 }
 

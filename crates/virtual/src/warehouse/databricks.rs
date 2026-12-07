@@ -7,8 +7,23 @@ use crate::mapping::{is_loopback, SourceSpec};
 use crate::pushdown::{Pred, Scan};
 use brainwire_core::value::Value;
 use serde_json::{json, Value as J};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// A reader that counts the bytes read through it.
+struct Counted<R> {
+    inner: R,
+    n: Arc<AtomicU64>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n.fetch_add(k as u64, Ordering::Relaxed);
+        Ok(k)
+    }
+}
 
 /// Values per statement. A list of at most [`PARAMS_IN`] values is `IN (:p0, ...)`, one named
 /// parameter each (data skipping applies); a longer one is one JSON array parameter,
@@ -484,7 +499,7 @@ impl Databricks {
         stop: &Stop,
         max_bytes: u64,
     ) -> Result<Rows, VirtualError> {
-        let mut read = 0u64;
+        let downloaded = Arc::new(AtomicU64::new(0));
         let s = self.run(sql, params, "ARROW_STREAM", "EXTERNAL_LINKS", stop)?;
         let chunks = s.body["manifest"]["total_chunk_count"]
             .as_u64()
@@ -531,8 +546,13 @@ impl Databricks {
                         resp.status().as_u16()
                     )));
                 }
+                // Bytes as they arrive: the decoded batches share one buffer per message, so
+                // their allocation sizes would count it once per column.
                 let reader = arrow_ipc::reader::StreamReader::try_new_buffered(
-                    resp.into_body().into_reader(),
+                    Counted {
+                        inner: resp.into_body().into_reader(),
+                        n: downloaded.clone(),
+                    },
                     None,
                 )
                 .map_err(|e| src(format!("databricks chunk is not an Arrow stream: {e}")))?;
@@ -546,20 +566,15 @@ impl Databricks {
                         return Err(e);
                     }
                     let b = b.map_err(|e| src(format!("databricks chunk: {e}")))?;
-                    read += b.get_array_memory_size() as u64;
-                    if read > max_bytes {
-                        let _ = self.call(
-                            "POST",
-                            &format!("/api/2.0/sql/statements/{}/cancel", s.id),
-                            None,
-                        );
+                    // The remaining chunks are not downloaded (the statement has ended).
+                    if downloaded.load(Ordering::Relaxed) > max_bytes {
                         return Err(wh_err(format!("bytes: more than {max_bytes}")));
                     }
                     batches.push(b);
                 }
             }
         }
-        Ok(Rows::Arrow(batches))
+        Ok(Rows::Arrow(batches, downloaded.load(Ordering::Relaxed)))
     }
 }
 

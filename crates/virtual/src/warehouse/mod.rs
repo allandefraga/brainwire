@@ -328,7 +328,8 @@ pub struct Session {
 /// Rows a fetch delivers: text (Redshift) or Arrow batches (Databricks).
 pub(crate) enum Rows {
     Text(Vec<Vec<Option<String>>>),
-    Arrow(Vec<duckdb::arrow::record_batch::RecordBatch>),
+    /// The batches, and the bytes downloaded for them.
+    Arrow(Vec<duckdb::arrow::record_batch::RecordBatch>, u64),
 }
 
 /// Redshift REAL columns, read as FLOAT8 (see `redshift::select`).
@@ -559,7 +560,7 @@ impl Session {
             // check only saves the two DuckDB copies.
             read += match &rows {
                 Rows::Text(r) => over_bytes(r, 0).unwrap_or(0),
-                Rows::Arrow(b) => b.iter().map(|b| b.get_array_memory_size() as u64).sum(),
+                Rows::Arrow(_, bytes) => *bytes,
             };
             if read > max_scan_bytes() {
                 return Err(too_many_bytes(&scan.table, max_scan_bytes()));
@@ -622,7 +623,7 @@ fn load(
             }
             app.flush().map_err(db)?;
         }
-        Rows::Arrow(batches) => {
+        Rows::Arrow(batches, _) => {
             n = batches.iter().map(|b| b.num_rows() as u64).sum();
             let Some(first) = batches.first() else {
                 return Ok(0);

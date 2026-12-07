@@ -173,10 +173,11 @@ is the typical case: in this version the rows are fetched and counted locally.
 
 The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
 rows × row width per scan, outside the query memory budget. Lower
-`virtual_warehouse_max_rows` for wide tables. A scan also fails past
-`server.virtual_duckdb_memory_mib` bytes read: on Databricks while its Arrow
-chunks arrive (the statement is cancelled); on Redshift only once the result has
-arrived, because the client receives a statement's rows whole.
+`virtual_warehouse_max_rows` for wide tables. A scan also fails once more than
+`server.virtual_duckdb_memory_mib` bytes have been downloaded: on Databricks
+while its Arrow chunks arrive, and the remaining chunks are not fetched; on
+Redshift only once the result has arrived, because the client receives a
+statement's rows whole (bytes are the values' text).
 
 The cap error is a coarse signal to a restricted reader: it tells them that more
 than the cap of rows match their filter, counting rows they cannot see (the scan
