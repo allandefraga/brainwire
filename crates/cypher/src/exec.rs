@@ -435,6 +435,8 @@ pub struct QueryTransaction<'db> {
     attachments: Option<Box<dyn hybrid::Attachments>>,
     /// The session's cancellation flag during a lazy RUN: it interrupts hybrid fragments.
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// A lazy RUN is in progress: a query rule 5 would materialize pages through an island.
+    paging: bool,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -479,6 +481,7 @@ impl<'db> QueryTransaction<'db> {
             checkpoint_dir: None,
             attachments: None,
             cancellation: None,
+            paging: false,
         })
     }
 
@@ -709,8 +712,10 @@ impl<'db> QueryTransaction<'db> {
         rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
     ) -> Result<LazyRun, ExecError> {
         self.cancellation = Some(std::sync::Arc::clone(&cancellation));
+        self.paging = true;
         let result = self.run_lazy_leased_inner(query, params, access, fields, cancellation, rows);
         self.cancellation = None;
+        self.paging = false;
         result
     }
 
@@ -942,7 +947,12 @@ impl<'db> QueryTransaction<'db> {
         });
         let result = match &run {
             _ if checked.is_err() => Err(checked.expect_err("checked above")),
-            Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
+            // A lazy RUN pages what it can through an island plan instead.
+            Some(r)
+                if !explain
+                    && hybrid::whole_virtual(r, &self.catalog, query)
+                    && !(self.paging && hybrid::pages_as_island(query)) =>
+            {
                 hybrid::run_whole(
                     r,
                     query,

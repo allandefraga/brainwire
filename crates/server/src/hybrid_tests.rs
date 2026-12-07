@@ -633,6 +633,15 @@ const AGG_CORPUS: &[&str] = &[
     // two fragments read different properties of the same orders
     "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) MATCH (c)<-[:PLACED_BY]-(o2:Order) WHERE o2 = o RETURN o.status AS s, o2.amount AS a ORDER BY a",
     "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.status AS s, o AS whole ORDER BY whole.amount",
+    // virtual nodes reached without their variable: every property must come back
+    "MATCH (c:Customer {entity_id:'c1'})<-[r:PLACED_BY]-(o:Order) RETURN startNode(r).status AS s ORDER BY s",
+    "MATCH (c:Customer {entity_id:'c1'})<-[r:PLACED_BY]-(o:Order) RETURN startNode(r) AS n ORDER BY n.entity_id",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order)-[k:CONTAINS]->(:Item) RETURN endNode(k).sku AS sku ORDER BY sku",
+    "MATCH (c:Customer {entity_id:'c1'})<-[r:PLACED_BY]-(o:Order) RETURN properties(startNode(r)) AS p ORDER BY p.status",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order)-[k:CONTAINS]->(:Item) RETURN endNode(k).sku AS s, keys(endNode(k)) AS ks ORDER BY s",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN keys(o) AS ks, o.entity_id AS e ORDER BY e",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o {.*} AS m ORDER BY m.status",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) WITH collect(o) AS os RETURN size([x IN os WHERE x.amount > 15]) AS n",
 ];
 
 fn oracle(kind: Kind) {
@@ -1076,6 +1085,9 @@ fn a_cancellation_interrupts_a_running_fragment_and_a_whole_query() {
 /// The review's probes: every query either returns the oracle's rows (as a multiset) for all
 /// three readers, or is refused with NotSupported. Never different rows.
 const PROBES: &[&str] = &[
+    // paths through an island are refused; if they ever run, they must equal the oracle
+    "MATCH p = (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN [n IN nodes(p) | n.status] AS s",
+    "MATCH p = (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN p",
     "MATCH (o:Order {status:'late'}) WITH o AS x MATCH (x:Order) RETURN count(x) AS n",
     "MATCH (c:Customer)<-[:PLACED_BY]-(:Order) RETURN c.entity_id AS c, count(*) AS n ORDER BY c",
     "MATCH (:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o ORDER BY o",
@@ -1150,8 +1162,8 @@ fn review_probes_match_the_oracle_or_are_refused() {
         }
     }
     eprintln!("refused:\n{}", refused.join("\n"));
-    // Refusals are the documented M1 limits, not most of the probes.
-    assert!(refused.len() <= 3 * 3, "{refused:#?}");
+    // Refusals are the documented limits, not most of the probes.
+    assert!(refused.len() <= 4 * 3, "{refused:#?}");
 }
 
 #[test]
@@ -1363,6 +1375,110 @@ mod bolt {
             Response::Record(vec![PackValue::Int(2)]),
             "{reply:?}"
         );
+    }
+
+    fn session(fx: &Fx) -> brainwire_bolt::session::Session<DbEngine> {
+        use brainwire_bolt::message::Request;
+        use brainwire_bolt::session::{AuthMode, Session};
+        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let mut session = Session::new(engine, AuthMode::AllowAll);
+        session.handle(Request::Hello {
+            extra: PackValue::Map(vec![]),
+        });
+        session.handle(Request::Logon {
+            auth: PackValue::Map(vec![]),
+        });
+        session
+    }
+
+    /// A query that reads only the attached graph pages too: RUN answers before its fragment
+    /// ends, and RESET ends a fragment that is still computing.
+    #[test]
+    fn reset_interrupts_a_query_that_reads_only_the_attached_graph() {
+        use brainwire_bolt::message::{Request, Response};
+        let fx = fixture(Kind::File).unwrap();
+        let mut session = session(&fx);
+        let cross = (0..12)
+            .map(|i| format!("(x{i}:Order)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let started = Instant::now();
+        let reply = session.handle(Request::Run {
+            query: format!("MATCH {cross} RETURN x0.entity_id AS o"),
+            params: PackValue::Map(vec![]),
+            extra: PackValue::Map(vec![]),
+        });
+        assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+        drop(reply);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "RUN waited for the fragment"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let reset = Instant::now();
+        let reply = session.handle(Request::Reset);
+        assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+        drop(reply);
+        assert!(
+            reset.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            reset.elapsed()
+        );
+    }
+
+    /// Time the client spends between PULLs does not count against the query timeout: a
+    /// paged hybrid RUN paused past it (its fragment waiting on the full page queue) resumes
+    /// and finishes, as a stored one does.
+    #[test]
+    fn a_paused_paged_run_outlives_the_query_timeout() {
+        use brainwire_bolt::message::{Request, Response};
+        let mut fx = fixture(Kind::File).unwrap();
+        fx.dbs = None;
+        fx.config.server.query_timeout_ms = 2_000;
+        fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+        let mut session = session(&fx);
+        // Seven linked orders times 9^3 orders: 5,103 rows, more than the two queued pages.
+        let reply = session.handle(Request::Run {
+            query: "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order), (x:Order), (y:Order), (z:Order) \
+                    RETURN o.entity_id AS o, x.status AS s, y.amount AS a, z.entity_id AS z"
+                .into(),
+            params: PackValue::Map(vec![]),
+            extra: PackValue::Map(vec![]),
+        });
+        assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+        drop(reply);
+        let records = |reply: &[Response]| {
+            reply
+                .iter()
+                .filter(|r| matches!(r, Response::Record(_)))
+                .count()
+        };
+        let reply = session.handle(Request::Pull {
+            extra: PackValue::Map(vec![("n".into(), PackValue::Int(10))]),
+        });
+        let mut n = records(&reply);
+        drop(reply);
+        std::thread::sleep(Duration::from_secs(3));
+        loop {
+            let reply = session.handle(Request::Pull {
+                extra: PackValue::Map(vec![("n".into(), PackValue::Int(1000))]),
+            });
+            n += records(&reply);
+            let last = reply.last().cloned();
+            drop(reply);
+            match last {
+                Some(Response::Success(meta)) => {
+                    if !meta
+                        .iter()
+                        .any(|(k, v)| k == "has_more" && *v == PackValue::Bool(true))
+                    {
+                        break;
+                    }
+                }
+                other => panic!("after {n} rows: {other:?}"),
+            }
+        }
+        assert_eq!(n, 7 * 9usize.pow(3));
     }
 }
 
@@ -1641,12 +1757,10 @@ fn lake_it_hybrid_over_object_storage() {
     );
 }
 
-/// A partial-aggregate bind join over more stored keys than one batch (65,536) holds: the
-/// pushed aggregates, folded across batches, equal the row-by-row ones.
-#[test]
-fn partial_aggregates_over_many_keys_match_the_row_path() {
-    const CUSTOMERS: usize = 70_000;
-    const ORDERS: usize = 100_000;
+/// A stored graph `crm` of `customers` customers (`c<i>`, segment by parity) with an attached
+/// DuckDB file whose `orders` table is `select` (order_id, customer_id, amount, acl_allow),
+/// linked by PLACED_BY.
+fn keyed_fixture(customers: usize, select: &str) -> (tempfile::TempDir, Arc<Databases>) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config::default();
     config.server.data_dir = dir.path().join("data");
@@ -1655,10 +1769,7 @@ fn partial_aggregates_over_many_keys_match_the_row_path() {
     let file = dir.path().join("lake.duckdb");
     duckdb::Connection::open(&file)
         .unwrap()
-        .execute_batch(&format!(
-            "CREATE TABLE orders AS SELECT 'o' || i AS order_id, 'c' || (i % {CUSTOMERS}) AS customer_id,
-                    i % 7 AS amount, ['alice'] AS acl_allow FROM range({ORDERS}) t(i);"
-        ))
+        .execute_batch(&format!("CREATE TABLE orders AS {select};"))
         .unwrap();
     let mapping = format!(
         r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":true,
@@ -1685,7 +1796,7 @@ fn partial_aggregates_over_many_keys_match_the_row_path() {
             &format!(
                 "UNWIND range(0, {}) AS i CREATE (:Customer {{entity_id: 'c' + toString(i),
                  segment: CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END}})",
-                CUSTOMERS - 1
+                customers - 1
             ),
         );
     }
@@ -1697,21 +1808,29 @@ fn partial_aggregates_over_many_keys_match_the_row_path() {
     )
     .unwrap();
     brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
-    let dbs = Arc::new(Databases::open_all(&config).unwrap());
+    (dir, Arc::new(Databases::open_all(&config).unwrap()))
+}
+
+/// A partial-aggregate bind join over more stored keys than one batch (65,536) holds: the
+/// pushed aggregates, folded across batches, equal the row-by-row ones; with a memory limit
+/// whose 1/16 cap ends batches early, they still do.
+#[test]
+fn partial_aggregates_over_many_keys_match_the_row_path() {
+    const CUSTOMERS: usize = 70_000;
+    const ORDERS: usize = 100_000;
+    let (_dir, dbs) = keyed_fixture(
+        CUSTOMERS,
+        &format!(
+            "SELECT 'o' || i AS order_id, 'c' || (i % {CUSTOMERS}) AS customer_id,
+                    i % 7 AS amount, ['alice'] AS acl_allow FROM range({ORDERS}) t(i)"
+        ),
+    );
     let db = dbs.get("crm").unwrap();
     let attached = dbs.hybrid("crm").unwrap();
     let p = BTreeMap::new();
-    let mut t = QueryTransaction::begin(&db)
-        .unwrap()
-        .with_attachments(Box::new(attached.begin(None, true)));
     let pushed = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount) AS s, count(DISTINCT o.amount) AS d ORDER BY seg";
     // `o.amount + 0` is not a plain property: the row-by-row path.
     let rows_path = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount + 0) AS s, count(DISTINCT o.amount + 0) AS d ORDER BY seg";
-    let explain = t.run(&format!("EXPLAIN {pushed}"), &p).map(rows).unwrap();
-    assert!(
-        explain.join(" ").contains("partial aggregates"),
-        "{explain:?}"
-    );
     let want: Vec<String> = ["even", "odd"]
         .iter()
         .enumerate()
@@ -1723,6 +1842,199 @@ fn partial_aggregates_over_many_keys_match_the_row_path() {
             format!("Str({seg:?}) | Int({}) | Int({sum}) | Int(7)", mine.len())
         })
         .collect();
-    assert_eq!(t.run(pushed, &p).map(rows).unwrap(), want);
-    assert_eq!(t.run(rows_path, &p).map(rows).unwrap(), want);
+    for memory in [usize::MAX, 48 << 20] {
+        let limits = ExecutionLimits {
+            memory_bytes: memory,
+            ..ExecutionLimits::default()
+        };
+        let mut t = QueryTransaction::begin_with_limits(&db, limits)
+            .unwrap()
+            .with_attachments(Box::new(attached.begin(None, true)));
+        let explain = t.run(&format!("EXPLAIN {pushed}"), &p).map(rows).unwrap();
+        assert!(
+            explain.join(" ").contains("partial aggregates"),
+            "{explain:?}"
+        );
+        assert_eq!(t.run(pushed, &p).map(rows).unwrap(), want, "{memory}");
+        if memory == usize::MAX {
+            // Row by row, 100,000 orders do not fit in the smaller limit.
+            assert_eq!(t.run(rows_path, &p).map(rows).unwrap(), want);
+        }
+    }
+}
+
+/// `avg` over integers too large to sum as a 64-bit integer: the row path adds floats; the
+/// pushed partial must give the same value, not a SQL overflow.
+#[test]
+fn a_pushed_avg_of_large_integers_matches_the_row_path() {
+    let (_dir, dbs) = keyed_fixture(
+        3,
+        "SELECT 'o' || i AS order_id, 'c' || (i % 3) AS customer_id,
+                2000000000000000000::BIGINT AS amount, ['alice'] AS acl_allow FROM range(18) t(i)",
+    );
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let p = BTreeMap::new();
+    let mut t = QueryTransaction::begin(&db)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let q = |arg: &str| {
+        format!("MATCH (c:Customer {{entity_id:'c1'}})<-[:PLACED_BY]-(o:Order) RETURN avg({arg}) AS a, count(o) AS n")
+    };
+    let rows_path = t.run(&q("o.amount + 0"), &p).map(rows).unwrap();
+    assert_eq!(rows_path, ["2000000000000000000 | Int(6)"]);
+    let explain = t
+        .run(&format!("EXPLAIN {}", q("o.amount")), &p)
+        .map(rows)
+        .unwrap();
+    assert!(
+        explain.join(" ").contains("partial aggregates"),
+        "{explain:?}"
+    );
+    assert_eq!(t.run(&q("o.amount"), &p).map(rows).unwrap(), rows_path);
+}
+
+/// What a paged RUN keeps per distinct virtual node (its identity in the RUN, and the
+/// fragment's id table while the fragment runs) is charged: streaming 100,000 distinct orders
+/// does not fit in 20 MiB, and fits without a limit.
+#[test]
+fn a_paged_run_charges_what_it_keeps_per_distinct_virtual_node() {
+    use std::sync::atomic::AtomicBool;
+    const ORDERS: usize = 100_000;
+    let (_dir, dbs) = keyed_fixture(
+        1_000,
+        &format!(
+            "SELECT 'o' || i AS order_id, 'c' || (i % 1000) AS customer_id, i AS amount,
+                    ['alice'] AS acl_allow FROM range({ORDERS}) t(i)"
+        ),
+    );
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let q = "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.amount >= 0 RETURN o.entity_id AS o, c.entity_id AS c";
+    for (memory, fits) in [(20usize << 20, false), (usize::MAX, true)] {
+        let limits = ExecutionLimits {
+            memory_bytes: memory,
+            ..ExecutionLimits::default()
+        };
+        let mut t = QueryTransaction::begin_with_limits(&db, limits)
+            .unwrap()
+            .with_attachments(Box::new(attached.begin(None, true)));
+        let mut n = 0usize;
+        let result = t.run_lazy_leased_with_access(
+            q,
+            &BTreeMap::new(),
+            brainwire_cypher::QueryAccess::UNRESTRICTED,
+            &mut |_| true,
+            Arc::new(AtomicBool::new(false)),
+            &mut |_, _, _| {
+                n += 1;
+                true
+            },
+        );
+        if fits {
+            assert!(
+                matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+                "{result:?}"
+            );
+            assert_eq!(n, ORDERS);
+        } else {
+            assert!(
+                matches!(result, Err(ExecError::MemoryLimit { .. })),
+                "{n} rows: {result:?}"
+            );
+        }
+    }
+}
+
+/// Queries that page (no aggregation, ordering, DISTINCT, SKIP/LIMIT or writes) run through
+/// the lazy path and return the oracle's rows (as a multiset) for the three readers: the
+/// streaming bind join, the virtual anchor, projections, the arena's property drop, and
+/// queries that read only the attached graph.
+const LAZY_CORPUS: &[&str] = &[
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o, o.status AS s",
+    "MATCH (c:Customer)<-[r:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o, r",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status = 'late' RETURN c.name AS name, o.amount AS amount",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o.entity_id AS o",
+    "MATCH (c:Customer)<-[r:PLACED_BY]-(o:Order)-[:CONTAINS]->(i:Item) RETURN c.entity_id AS c, r.order_id AS ro, i.sku AS sku, i",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE c.segment = 'retail' AND o.amount * 2 > 30 RETURN c.entity_id AS c, o.entity_id AS o",
+    "MATCH (c:Customer {entity_id:'c1'})<-[r:PLACED_BY]-(o:Order) RETURN labels(o) AS l, keys(o) AS k, o {.status} AS m, startNode(r).amount AS a, properties(endNode(r)) AS cp",
+    "MATCH (a:Account)<-[:PAID_FROM]-(p:Payment) RETURN a.entity_id AS a, p.amount AS x",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) MATCH (c)<-[:PLACED_BY]-(o2:Order) WHERE o2 = o RETURN o.status AS s, o2.amount AS a",
+    "MATCH (o:Order)-[:CONTAINS]->(i:Item) WHERE o.status = 'late' RETURN o.entity_id AS o, i.sku AS s",
+    "MATCH (o:Order) RETURN o",
+    "MATCH (c:Customer) RETURN c.entity_id AS c, c.name AS n",
+];
+
+fn lazy_rows(
+    fx: &Fx,
+    q: &str,
+    visibility: Option<ReadVisibility>,
+) -> (Result<Vec<String>, ExecError>, bool) {
+    use std::sync::atomic::AtomicBool;
+    let db = fx.dbs().get("crm").unwrap();
+    let mut t = hybrid_txn(fx, &db, visibility, ExecutionLimits::default());
+    let mut got = vec![];
+    let result = t.run_lazy_leased_with_access(
+        q,
+        &BTreeMap::new(),
+        brainwire_cypher::QueryAccess::UNRESTRICTED,
+        &mut |_| true,
+        Arc::new(AtomicBool::new(false)),
+        &mut |row, _, _| {
+            got.push(row.iter().map(norm).collect::<Vec<_>>().join(" | "));
+            true
+        },
+    );
+    match result {
+        Ok(brainwire_cypher::LazyRun::Streamed) => (Ok(got), true),
+        // Materialized instead of paged: the caller fails on `false`.
+        Ok(brainwire_cypher::LazyRun::Output(_)) => (Ok(vec![]), false),
+        Err(e) => (Err(e), false),
+    }
+}
+
+#[test]
+fn paged_queries_match_the_oracle() {
+    let fx = fixture(Kind::File).unwrap();
+    for (reader, v) in readers() {
+        for q in LAZY_CORPUS {
+            let want = sorted(run(&fx, "oracle", q, &BTreeMap::new(), v.clone()))
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let (got, streamed) = lazy_rows(&fx, q, v.clone());
+            assert!(streamed, "{reader}: {q}: not paged");
+            assert_eq!(sorted(got).unwrap(), want, "{reader}: {q}");
+        }
+    }
+}
+
+/// Under memory limits small enough that a bind join's batch ends at its 1/16 cap, a query
+/// returns the oracle's rows or fails with MemoryLimit: never fewer rows.
+#[test]
+fn a_small_memory_limit_never_truncates_a_bind_join() {
+    let fx = fixture(Kind::File).unwrap();
+    let db = fx.dbs().get("crm").unwrap();
+    let p = BTreeMap::new();
+    let (mut ok, mut refused) = (0, 0);
+    for q in [
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(o) AS n, sum(o.amount) AS s ORDER BY c",
+    ] {
+        let want = run(&fx, "oracle", q, &p, None).unwrap();
+        for memory in [2usize << 10, 8 << 10, 32 << 10, 128 << 10, 512 << 10, 2 << 20] {
+            let limits = ExecutionLimits {
+                memory_bytes: memory,
+                ..ExecutionLimits::default()
+            };
+            let mut t = hybrid_txn(&fx, &db, None, limits);
+            match t.run(q, &p).map(rows) {
+                Ok(got) => {
+                    assert_eq!(got, want, "{memory}: {q}");
+                    ok += 1;
+                }
+                Err(ExecError::MemoryLimit { .. }) => refused += 1,
+                Err(e) => panic!("{memory}: {q}: {e}"),
+            }
+        }
+    }
+    assert!(ok > 0 && refused > 0, "ok {ok}, refused {refused}");
 }

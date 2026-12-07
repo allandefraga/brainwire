@@ -55,9 +55,8 @@ impl SharedDeadline {
         Self(deadline.map(|d| (base, Arc::new(AtomicU64::new(nanos(d, base))))))
     }
     pub fn get(&self) -> Option<Instant> {
-        self.0
-            .as_ref()
-            .map(|(base, n)| *base + Duration::from_nanos(n.load(Ordering::Acquire)))
+        let (base, n) = self.0.as_ref()?;
+        base.checked_add(Duration::from_nanos(n.load(Ordering::Acquire)))
     }
     pub fn is_some(&self) -> bool {
         self.0.is_some()
@@ -67,6 +66,22 @@ impl SharedDeadline {
             n.store(nanos(d, *base), Ordering::Release);
         }
     }
+    /// No deadline until the next [`SharedDeadline::set`].
+    fn pause(&self) {
+        if let Some((_, n)) = &self.0 {
+            n.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
+/// Runs `emit` with the fragment's watchdog paused, then gives it the query's deadline again:
+/// a lazy RUN's `emit` can wait for the client's PULL (not counted, as for stored results),
+/// and the query thread checks its own deadline meanwhile.
+fn paused<T>(control: &FragmentControl<'_>, ctx: &Context<'_, '_>, emit: impl FnOnce() -> T) -> T {
+    control.deadline.pause();
+    let result = emit();
+    control.deadline.set(ctx.budget.deadline());
+    result
 }
 
 fn nanos(deadline: Instant, base: Instant) -> u64 {
@@ -78,7 +93,10 @@ fn nanos(deadline: Instant, base: Instant) -> u64 {
 pub struct FragmentControl<'a> {
     pub deadline: SharedDeadline,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Bytes a row needs while it is converted.
     pub charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+    /// Bytes kept until the fragment ends (the attachment's per-entity id table).
+    pub keep: &'a dyn Fn(usize) -> Result<(), ExecError>,
 }
 
 /// Per label or relationship type a fragment reads: the properties its rows must carry (design
@@ -132,6 +150,15 @@ pub fn needs(query: &Query) -> Needs {
             Expr::Var(v) | Expr::MapProjection { var: v, .. } => {
                 out.names.insert(v.clone(), None);
             }
+            // A node reached through a relationship or a path has no variable of its own.
+            Expr::Call { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "startnode" | "endnode" | "nodes" | "relationships"
+                ) =>
+            {
+                out.all = true;
+            }
             _ => {}
         }
         for c in children(e) {
@@ -142,7 +169,7 @@ pub fn needs(query: &Query) -> Needs {
     for e in query_exprs(query) {
         walk(e, &mut out);
     }
-    out.all = query
+    out.all |= query
         .clauses
         .iter()
         .chain(query.unions.iter().flat_map(|(_, c)| c))
@@ -453,7 +480,8 @@ impl Arena {
         }
         let id = NodeId::new(PARTITION, TypeId(0), self.nodes.len() as u64)
             .map_err(|e| ExecError::Semantic(format!("virtual node id: {e:?}")))?;
-        let bytes = 64 + element.len() * 2 + budget::map_bytes(&out.props);
+        // The entry, its two copies of the element id, the label and the id map's slot.
+        let bytes = 160 + element.len() * 2 + out.label.len() + budget::map_bytes(&out.props);
         self.touched.push((true, self.nodes.len()));
         self.node_ids.insert(element.clone(), id);
         self.nodes.push(VNode {
@@ -465,20 +493,29 @@ impl Arena {
     }
 
     fn rel(&mut self, out: RelationshipOut, start: NodeId, end: NodeId) -> (Relationship, usize) {
+        let mut bytes = 0;
         let index = match self.rel_ids.get(&out.element_id) {
             Some(i) => {
                 // Properties dropped by a strip, or read by another fragment, come back.
                 let rel = &mut self.rels[*i as usize];
-                let before = rel.props.len();
+                let mut added = BTreeMap::new();
                 for (k, v) in out.props {
-                    rel.props.entry(k).or_insert(v);
+                    if !rel.props.contains_key(&k) {
+                        added.insert(k, v);
+                    }
                 }
-                if rel.props.len() != before {
+                if !added.is_empty() {
+                    bytes = budget::map_bytes(&added);
+                    rel.props.extend(added);
                     self.touched.push((false, *i as usize));
                 }
                 *i
             }
             None => {
+                bytes = 160
+                    + out.element_id.len() * 2
+                    + out.rel_type.len()
+                    + budget::map_bytes(&out.props);
                 self.touched.push((false, self.rels.len()));
                 let i = self.rels.len() as u64;
                 self.rel_ids.insert(out.element_id.clone(), i);
@@ -492,7 +529,6 @@ impl Arena {
                 i
             }
         };
-        let bytes = 64 + budget::map_bytes(&self.rels[index as usize].props);
         (
             Relationship {
                 source: start,
@@ -561,11 +597,30 @@ pub(super) struct Boundary {
 fn control<'a>(
     ctx: &Context<'_, '_>,
     charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+    keep: &'a dyn Fn(usize) -> Result<(), ExecError>,
 ) -> FragmentControl<'a> {
     FragmentControl {
         deadline: SharedDeadline::new(ctx.budget.deadline()),
         cancel: ctx.budget.cancellation(),
         charge,
+        keep,
+    }
+}
+
+/// Retains what a fragment keeps until it ends; `release` gives it back afterwards.
+struct KeptBytes<'c, 'a, 'db> {
+    ctx: &'c Context<'a, 'db>,
+    bytes: std::cell::Cell<usize>,
+}
+
+impl KeptBytes<'_, '_, '_> {
+    fn keep(&self, bytes: usize) -> Result<(), ExecError> {
+        self.ctx.budget.retain(bytes)?;
+        self.bytes.set(self.bytes.get() + bytes);
+        Ok(())
+    }
+    fn release(&self) {
+        self.ctx.budget.release(self.bytes.take());
     }
 }
 
@@ -624,6 +679,9 @@ fn convert(
             values[i] = Val::Rel(rel);
         }
     }
+    if !run.strip.get() {
+        arena.touched.clear();
+    }
     drop(arena);
     ctx.budget.retain(charged)?;
     Ok(values)
@@ -676,14 +734,25 @@ fn partials(remote: &RemotePlan, outs: Vec<Out>) -> Result<Vec<Val>, ExecError> 
     let mut values = vec![];
     for p in &remote.partial {
         let first = next()?;
-        values.push(if p.columns == 2 {
-            match next()? {
-                Val::Int(0) | Val::Null => Val::Null,
-                n if p.kind == Partial::Avg => Val::List(vec![first, n]),
-                _ => first,
+        values.push(match (p.kind, p.columns) {
+            (Partial::Avg, 3) => {
+                let (n, numbers) = (next()?, next()?);
+                if n != numbers {
+                    // What the row path refuses: a value that is not a number.
+                    return Err(ExecError::Semantic(
+                        "numeric aggregate does not accept a value that is not a number".into(),
+                    ));
+                }
+                match n {
+                    Val::Int(0) | Val::Null => Val::Null,
+                    n => Val::List(vec![first, n]),
+                }
             }
-        } else {
-            first
+            (_, 2) => match next()? {
+                Val::Int(0) | Val::Null => Val::Null,
+                _ => first,
+            },
+            _ => first,
         });
     }
     Ok(values)
@@ -876,9 +945,14 @@ fn join(
     let mut stop = false;
     // Collected fragment rows by key, in fragment order (when not streaming).
     let mut matched: HashMap<String, Vec<Vec<Val>>> = HashMap::new();
+    let kept = KeptBytes {
+        ctx,
+        bytes: Default::default(),
+    };
     if !buffer.keys.is_empty() {
         let charge = transient(ctx);
-        let control = control(ctx, &charge);
+        let keep = |bytes| kept.keep(bytes);
+        let control = control(ctx, &charge, &keep);
         let mut attach = run.attach.borrow_mut();
         attach.fragment(
             &remote.query,
@@ -910,17 +984,17 @@ fn join(
                     let row = buffer.rows[i].0.clone();
                     if let Some(next) = bind(ctx, remote, row, values.clone(), Some(*id))? {
                         found[i] = true;
-                        if !emitted(emit(next), &mut stop)? {
+                        if !emitted(paused(&control, ctx, || emit(next)), &mut stop)? {
                             return Ok(false);
                         }
                     }
                 }
-                control.deadline.set(ctx.budget.deadline());
                 run.strip(ctx);
                 Ok(true)
             },
         )?;
     }
+    kept.release();
     if stop {
         return Err(Flow::Stop);
     }
@@ -992,9 +1066,14 @@ fn anchor(
         }
         Ok(())
     };
+    let kept = KeptBytes {
+        ctx,
+        bytes: Default::default(),
+    };
     {
         let charge = transient(ctx);
-        let control = control(ctx, &charge);
+        let keep = |bytes| kept.keep(bytes);
+        let control = control(ctx, &charge, &keep);
         let mut attach = run.attach.borrow_mut();
         let boundary = remote.boundary.as_ref().map(|b| b.var.as_str());
         attach.fragment(
@@ -1018,20 +1097,23 @@ fn anchor(
                         pending_partial.push(next);
                         return Ok(true);
                     }
-                    return emitted(emit(next), &mut stop);
+                    return emitted(paused(&control, ctx, || emit(next)), &mut stop);
                 }
                 let values = convert(ctx, remote, outs, stored)?;
                 if !streams {
                     pending.push((stored, values));
                     return Ok(true);
                 }
-                let more = emitted(each(stored, values, &mut found, emit), &mut stop)?;
-                control.deadline.set(ctx.budget.deadline());
+                let more = emitted(
+                    paused(&control, ctx, || each(stored, values, &mut found, emit)),
+                    &mut stop,
+                )?;
                 run.strip(ctx);
                 Ok(more)
             },
         )?;
     }
+    kept.release();
     if stop {
         return Err(Flow::Stop);
     }
@@ -1321,6 +1403,50 @@ pub(super) fn touches(run: &Run, catalog: &Catalog, query: &Query) -> bool {
                     .any(|t| attached_type(run, catalog, t).is_some())
             })
     })
+}
+
+/// A rule-5 query a lazy RUN pages through an island instead (whole, it would be one
+/// materialized SQL result): one `MATCH` (not OPTIONAL, no path, variable length or
+/// non-constant property map), then projections that neither aggregate, sort, deduplicate nor
+/// skip or limit. The island planner plans every such query.
+pub(super) fn pages_as_island(query: &Query) -> bool {
+    if !query.unions.is_empty() {
+        return false;
+    }
+    let mut matches = 0;
+    for c in &query.clauses {
+        match c {
+            Clause::Match {
+                optional: false,
+                patterns,
+                ..
+            } => {
+                matches += 1;
+                let plain = patterns.iter().all(|p| {
+                    p.path.is_none()
+                        && node_pats(p).all(|n| n.props.iter().all(|(_, e)| is_const(e)))
+                        && p.hops.iter().all(|(r, _)| {
+                            r.length.is_none() && r.props.iter().all(|(_, e)| is_const(e))
+                        })
+                });
+                if !plain {
+                    return false;
+                }
+            }
+            Clause::With(p) | Clause::Return(p) => {
+                if p.distinct
+                    || !p.order.is_empty()
+                    || p.skip.is_some()
+                    || p.limit.is_some()
+                    || p.items.iter().any(|i| i.expr.has_aggregate())
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    matches == 1
 }
 
 /// Whether every label and type the query names is attached and no stored one is named: the
@@ -2156,9 +2282,14 @@ fn partial_items(spec: &AggSpec, island: &BTreeSet<String>) -> Option<(Partial, 
             Partial::Value,
             vec![call("sum", false, a()), call("count", false, a())],
         ),
+        // The row path adds floats: an integer sum could overflow where it does not.
         ("avg", false) if prop => (
             Partial::Avg,
-            vec![call("sum", false, a()), call("count", false, a())],
+            vec![
+                call("sum", false, call("tofloat", false, a())),
+                call("count", false, a()),
+                call("count", false, call("tofloat", false, a())),
+            ],
         ),
         ("min" | "max", false) if prop => (Partial::Value, vec![call(&spec.func, false, a())]),
         _ => return None,
@@ -2500,6 +2631,7 @@ pub(super) fn run_whole(
         deadline: SharedDeadline::new(budget.deadline()),
         cancel: budget.cancellation(),
         charge: &charge,
+        keep: &charge,
     };
     let output = run.attach.borrow_mut().whole(query, params, &control)?;
     for row in &output.rows {

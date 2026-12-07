@@ -330,6 +330,10 @@ impl VirtualTxn {
             let r = txn.for_each(&t.sql, &t.binds, &mut |values: Vec<Value>| {
                 (control.charge)(row_bytes(&values)).map_err(virtual_of)?;
                 let out = convert_row(mapping, visibility.as_ref(), &t.columns, values, &mut ids)?;
+                let grown = std::mem::take(&mut ids.grown);
+                if grown > 0 {
+                    (control.keep)(grown).map_err(virtual_of)?;
+                }
                 if !row(out)? {
                     stopped = true;
                     return Err(VirtualError::Cancelled);
