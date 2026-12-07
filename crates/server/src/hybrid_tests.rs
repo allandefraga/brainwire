@@ -1079,6 +1079,37 @@ fn warehouse_bind_batches_keep_duckdb_memory_flat() {
     }
 }
 
+/// EXPLAIN of a bind join over a warehouse shows the key list on the link scan, for a string
+/// and for an integer link column (values as placeholders).
+#[test]
+fn warehouse_explain_shows_the_key_list_of_every_link() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture(kind) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        for (q, column) in [
+            (
+                "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.amount AS a",
+                "customer_id",
+            ),
+            (
+                "MATCH (a:Account)<-[:PAID_FROM]-(p:Payment) RETURN p.amount AS a",
+                "account_id",
+            ),
+        ] {
+            // The scan lines follow the local SQL in the `sql` column (escaped newlines here).
+            let text = explain(&fx, q);
+            // Redshift quotes identifiers with `"` (escaped here), Databricks with backticks.
+            let quote = if kind == Kind::Redshift { "\\\"" } else { "`" };
+            let pushed = text.split("\\n").any(|l| {
+                l.starts_with("-- bw_scan_") && l.contains(&format!("{quote}{column}{quote} IN ("))
+            });
+            assert!(pushed, "{q}: {text}");
+        }
+    }
+}
+
 /// The same through a warehouse: the key table's values go to the warehouse as an IN list.
 #[test]
 fn a_warehouse_bind_join_pushes_more_than_64_keys() {

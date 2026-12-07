@@ -257,7 +257,8 @@ impl VirtualTxn {
     }
 
     /// A hybrid fragment's SQL, its source kind and pinned snapshot, without running it. Keys
-    /// show as the key table, never as values.
+    /// show as the key table, never as values; `integer`: the link's stored-key column is an
+    /// integer (as for `run_mapped`).
     pub fn explain_mapped(
         &self,
         mapping: &VirtualMapping,
@@ -265,13 +266,15 @@ impl VirtualTxn {
         query: &Query,
         params: &BTreeMap<String, Value>,
         keyed: bool,
+        integer: bool,
     ) -> Result<(String, Option<u64>, String), VirtualError> {
         let keys = keyed.then(|| StoredKeys::Table("temp.main.bw_keys".into()));
-        // A warehouse scan shows its key list as one placeholder.
-        let values = if keyed {
-            vec![Value::Str("…".into())]
-        } else {
-            vec![]
+        // A warehouse scan shows its key list as one placeholder, of the column's kind (a list
+        // that does not fit the column is not pushed).
+        let values = match (keyed, integer) {
+            (false, _) => vec![],
+            (true, true) => vec![Value::Int(0)],
+            (true, false) => vec![Value::Str("…".into())],
         };
         let t = translate(
             query,

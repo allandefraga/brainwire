@@ -718,10 +718,13 @@ mod runtime {
             projection: &Kept,
         ) -> Result<FragmentExplain, ExecError> {
             let attached = Arc::clone(&self.attached);
+            let integer = link_of(&attached, query)
+                .and_then(|t| attached.integer_keys.get(t).copied())
+                .unwrap_or(false);
             let txn = self.txn()?;
             let mapping = project(&attached.fragment, projection);
             let (source, snapshot, sql) = txn
-                .explain_mapped(&mapping, &attached.extra, query, params, keyed)
+                .explain_mapped(&mapping, &attached.extra, query, params, keyed, integer)
                 .map_err(exec)?;
             Ok(FragmentExplain {
                 source,
