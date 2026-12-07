@@ -2,8 +2,8 @@
 # Virtual graphs against an S3-compatible store and a Postgres DuckLake catalog.
 #
 # Starts MinIO (bw-lake-minio-<pid>) and Postgres (bw-lake-pg-<pid>), seeds them with synthetic data,
-# runs the lake tests, and removes the containers. Needs Docker, Python with pyarrow,
-# deltalake and duckdb==1.5.5, and DuckDB 1.5.5 extensions (delta httpfs aws ducklake
+# runs the lake tests and one hybrid-graph case, and removes the containers. Needs Docker, Python
+# with pyarrow, deltalake and duckdb==1.5.5, and DuckDB 1.5.5 extensions (delta httpfs aws ducklake
 # postgres_scanner) in ~/.duckdb/extensions (or BRAINWIRE_TEST_FILES_EXTENSION_DIR).
 #
 #   scripts/lake_it.sh                      # Rust tests
@@ -56,7 +56,12 @@ export BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$BRAINWIRE_TEST_FILES_EXTENSION_DIR
 LOG=$(mktemp)
 # A skipped test passes silently in cargo's summary: fail the run if any test skipped.
 cargo test -p brainwire-virtual --features duckdb --locked --test lake -- --test-threads=1 --nocapture 2>&1 | tee "$LOG"
+# A hybrid graph whose attachment reads the Redshift-shaped slices from MinIO.
+cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire \
+  hybrid_tests::lake_it_hybrid_over_object_storage -- --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a lake test skipped" >&2; exit 1; }
+grep -q 'hybrid_tests::lake_it_hybrid_over_object_storage ... ok' "$LOG" ||
+  { echo "the hybrid lake test did not run" >&2; exit 1; }
 rm -f "$LOG"
 
 if [ -n "${BRAINWIRE_BINARY:-}" ]; then

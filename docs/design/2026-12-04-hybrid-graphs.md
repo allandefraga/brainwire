@@ -1,7 +1,11 @@
 # Hybrid graphs: stored and virtual labels in one graph
 
-Status: **M1 implemented** (2026-12-04; see [hybrid graphs](../hybrid-graphs.md) for what
-shipped and its limits). M2 to M4 are proposed.
+Status: **M1 implemented** (2026-12-04). **M2 in part** (2026-12-07): partial aggregation
+and projection pushdown (rule 7), lazy paging of hybrid results (RESET and the client's
+pace reach a running fragment), and `files` sources (Parquet and Delta) as attachments; writes
+in statements that read virtual labels, `PROFILE`, size hints and the prefetch of the next
+batch are not built (prefetch was measured, see the benchmark README). See
+[hybrid graphs](../hybrid-graphs.md) for what shipped and its limits. M3 and M4 are proposed.
 Builds on [virtual graphs](2026-12-02-virtual-graphs.md) (its section 7,
 "Combining with stored graphs") and
 [materialized virtual graphs](2026-12-03-materialized-virtual-graphs.md).

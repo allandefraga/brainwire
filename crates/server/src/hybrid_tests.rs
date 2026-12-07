@@ -18,6 +18,9 @@ enum Kind {
     File,
     Dir,
     Lake,
+    /// A `files` source: orders as a Delta table, payments as Redshift UNLOAD slices, items
+    /// as Hive folders of Parquet files.
+    Files,
 }
 
 // (customer, name, segment, acl)
@@ -133,6 +136,8 @@ struct Fx {
     dbs: Option<Arc<Databases>>,
     /// DuckLake: the writer connection and its catalog name.
     lake_writer: Option<duckdb::Connection>,
+    /// `files`: the folder holding the tables.
+    files: Option<PathBuf>,
 }
 
 impl Fx {
@@ -143,6 +148,70 @@ impl Fx {
 
 fn ext_dir() -> Option<String> {
     std::env::var("BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR").ok()
+}
+
+/// The extensions a `files` source with a Delta table needs (`delta`).
+fn files_ext_dir() -> Option<String> {
+    std::env::var("BRAINWIRE_TEST_FILES_EXTENSION_DIR")
+        .ok()
+        .or_else(ext_dir)
+}
+
+/// The fixture's lake tables as files: `orders/` a Delta table (version 0), `payments/` two
+/// Redshift UNLOAD slices (`<slice>_part_<part>.parquet`), `items/` Hive folders by `sku`.
+fn write_files(root: &Path) -> duckdb::Connection {
+    let c = duckdb::Connection::open_in_memory().unwrap();
+    c.execute_batch(&lake_sql("")).unwrap();
+    let orders = root.join("orders");
+    std::fs::create_dir_all(orders.join("_delta_log")).unwrap();
+    delta_commit(&c, &orders, 0, "SELECT * FROM orders");
+    let payments = root.join("payments");
+    std::fs::create_dir_all(&payments).unwrap();
+    c.execute_batch(&format!(
+        "COPY (SELECT * FROM payments WHERE payment_id <= 'p3') TO '{}' (FORMAT parquet);
+         COPY (SELECT * FROM payments WHERE payment_id > 'p3') TO '{}' (FORMAT parquet);
+         COPY items TO '{}' (FORMAT parquet, PARTITION_BY (sku));",
+        payments.join("0000_part_00.parquet").display(),
+        payments.join("0001_part_00.parquet").display(),
+        root.join("items").display()
+    ))
+    .unwrap();
+    c
+}
+
+/// Delta version `v` of an orders table: one Parquet file with the rows of `select`, and its
+/// log entry (with the protocol and schema at version 0).
+fn delta_commit(c: &duckdb::Connection, table: &Path, v: u64, select: &str) {
+    let file = format!("part-{v:05}.parquet");
+    c.execute_batch(&format!(
+        "COPY ({select}) TO '{}' (FORMAT parquet);",
+        table.join(&file).display()
+    ))
+    .unwrap();
+    let size = std::fs::metadata(table.join(&file)).unwrap().len();
+    let field = |name: &str, ty: serde_json::Value| serde_json::json!({"name": name, "type": ty, "nullable": true, "metadata": {}});
+    let schema = serde_json::json!({"type": "struct", "fields": [
+        field("order_id", "string".into()),
+        field("customer_id", "string".into()),
+        field("status", "string".into()),
+        field("amount", "long".into()),
+        field("acl_allow", serde_json::json!({"type": "array", "elementType": "string", "containsNull": true})),
+    ]});
+    let mut log = vec![];
+    if v == 0 {
+        log.push(serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}));
+        log.push(serde_json::json!({"metaData": {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(),
+            "partitionColumns": [], "configuration": {}, "createdTime": 0}}));
+    }
+    log.push(
+        serde_json::json!({"add": {"path": file, "partitionValues": {}, "size": size,
+        "modificationTime": 0, "dataChange": true}}),
+    );
+    let text: String = log.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(table.join("_delta_log").join(format!("{v:020}.json")), text).unwrap();
 }
 
 fn run_stored(db: &brainwire_store::db::Database, q: &str) {
@@ -172,7 +241,27 @@ fn fixture(kind: Kind) -> Option<Fx> {
     config.memory.cache = crate::size::ByteSize(64 << 20);
     config.memory.memtables = crate::size::ByteSize(16 << 20);
     let mut lake_writer = None;
+    let mut files = None;
     let (source, table): (String, fn(&str) -> String) = match kind {
+        Kind::Files => {
+            let ext = files_ext_dir()?;
+            let root = dir.path().join("files");
+            lake_writer = Some(write_files(&root));
+            files = Some(root.clone());
+            config.server.virtual_duckdb_extension_dir = Some(PathBuf::from(&ext));
+            (
+                format!(
+                    r#"{{"kind":"files","tables":{{
+                        "orders":{{"format":"delta","path":{}}},
+                        "payments":{{"format":"parquet","path":{}}},
+                        "items":{{"format":"parquet","path":{}}}}}}}"#,
+                    json(&root.join("orders")),
+                    json(&root.join("payments")),
+                    json(&root.join("items"))
+                ),
+                |t: &str| t.to_string(),
+            )
+        }
         Kind::File => {
             let file = dir.path().join("lake.duckdb");
             duckdb::Connection::open(&file)
@@ -367,6 +456,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
         config,
         dbs: Some(dbs),
         lake_writer,
+        files,
     })
 }
 
@@ -506,18 +596,67 @@ const CORPUS: &[&str] = &[
     "MATCH (a:Account) WHERE a.entity_id IN ['007','2','40'] OPTIONAL MATCH (a)<-[:PAID_FROM]-(p:Payment) RETURN a.entity_id AS a, p.entity_id AS p ORDER BY a, p",
 ];
 
+/// Aggregates over the virtual side (M2, rule 7: partial aggregates per key in the fragment),
+/// and fragments that read part of a node. Every query has a total `ORDER BY` or one row.
+const AGG_CORPUS: &[&str] = &[
+    // every pushed aggregate, grouped by the boundary; o7 has no amount (NULL)
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(o) AS n, count(*) AS r, count(o.amount) AS na, sum(o.amount) AS s, min(o.amount) AS lo, max(o.amount) AS hi, avg(o.amount) AS a, min(o.status) AS ms ORDER BY c",
+    // DISTINCT aggregates across keys (no grouping)
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(DISTINCT o.status) AS d, count(DISTINCT o) AS n, sum(DISTINCT o.amount) AS s, avg(DISTINCT o.amount) AS a, max(DISTINCT o.status) AS m",
+    // grouped by a stored property: several keys per group
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount) AS s, count(DISTINCT o.status) AS st ORDER BY seg",
+    // the G3 shape: ids by parameter, one count
+    "MATCH (c:Customer) WHERE c.entity_id IN $ids MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+    // no key matches: an empty batch
+    "MATCH (c:Customer {entity_id:'missing'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n, count(*) AS r, sum(o.amount) AS s, avg(o.amount) AS a, min(o.amount) AS m",
+    // only NULL amounts for the key: sum 0, avg and max null
+    "MATCH (c:Customer {entity_id:'c2'})<-[:PLACED_BY]-(o:Order {status:'ok'}) RETURN sum(o.amount) AS s, avg(o.amount) AS a, max(o.amount) AS m, count(o.amount) AS n, count(*) AS r",
+    // OPTIONAL MATCH: unmatched rows count once in count(*) and nothing elsewhere
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(o) AS n, count(*) AS r, sum(o.amount) AS s ORDER BY c",
+    // a virtual anchor: partials per key, then the probe
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status = 'late' RETURN c.name AS name, count(o) AS n, sum(o.amount) AS s ORDER BY name",
+    // ... with a stored filter on the probed node
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status = 'late' AND c.segment = 'retail' RETURN count(o) AS n, max(o.amount) AS m",
+    // WITH ... WHERE over a pushed aggregate
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WITH c, count(o) AS n WHERE n > 1 RETURN c.entity_id AS c, n ORDER BY c",
+    // repeated stored rows keep their multiplicity
+    "UNWIND [1, 2] AS k MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n, count(DISTINCT o) AS d, sum(o.amount) AS s",
+    // the link relationship and a two-label island
+    "MATCH (c:Customer)<-[r:PLACED_BY]-(o:Order) RETURN count(DISTINCT r) AS n, count(r) AS m",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order)-[:CONTAINS]->(i:Item) RETURN c.entity_id AS c, count(i) AS n, count(DISTINCT i.sku) AS k ORDER BY c",
+    // an integer link column
+    "MATCH (a:Account)<-[:PAID_FROM]-(p:Payment) RETURN a.entity_id AS a, count(p) AS n, sum(p.amount) AS s ORDER BY a",
+    // not pushed: collect, a grouping key on the island, a local filter
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, collect(o.amount) AS l ORDER BY c",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.status AS s, count(*) AS n ORDER BY s",
+    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount * 2 > 50 RETURN count(o) AS n",
+    // two fragments read different properties of the same orders
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) MATCH (c)<-[:PLACED_BY]-(o2:Order) WHERE o2 = o RETURN o.status AS s, o2.amount AS a ORDER BY a",
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.status AS s, o AS whole ORDER BY whole.amount",
+];
+
 fn oracle(kind: Kind) {
     let Some(fx) = fixture(kind) else {
-        eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+        eprintln!("skipped: the extension directory is not set");
         return;
     };
-    let params = BTreeMap::from([(
-        "st".to_string(),
-        Value::List(vec![Value::Str("late".into())]),
-    )]);
+    let params = BTreeMap::from([
+        (
+            "st".to_string(),
+            Value::List(vec![Value::Str("late".into())]),
+        ),
+        (
+            "ids".to_string(),
+            Value::List(
+                ["c1", "c2", "c4", "c5", "zz"]
+                    .map(|s| Value::Str(s.into()))
+                    .to_vec(),
+            ),
+        ),
+    ]);
     let mut checked = 0;
     for (reader, visibility) in readers() {
-        for q in CORPUS {
+        for q in CORPUS.iter().chain(AGG_CORPUS) {
             let want = run(&fx, "oracle", q, &params, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
             let got = run(&fx, "crm", q, &params, visibility.clone())
@@ -526,7 +665,7 @@ fn oracle(kind: Kind) {
             checked += 1;
         }
     }
-    assert_eq!(checked, CORPUS.len() * 3);
+    assert_eq!(checked, (CORPUS.len() + AGG_CORPUS.len()) * 3);
 }
 
 #[test]
@@ -542,6 +681,52 @@ fn oracle_duckdb_directory() {
 #[test]
 fn oracle_ducklake() {
     oracle(Kind::Lake);
+}
+
+#[test]
+fn oracle_files_delta_and_parquet() {
+    oracle(Kind::Files);
+}
+
+/// `EXPLAIN` text of a query on the hybrid graph.
+fn explain(fx: &Fx, q: &str) -> String {
+    run(fx, "crm", &format!("EXPLAIN {q}"), &BTreeMap::new(), None)
+        .unwrap()
+        .join("\n")
+}
+
+#[test]
+fn aggregates_over_the_virtual_side_run_in_the_fragment() {
+    let fx = fixture(Kind::File).unwrap();
+    for (q, pushed) in [
+        ("MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS s, count(o) AS n, sum(o.amount) AS t, avg(o.amount) AS a, count(DISTINCT o.status) AS d", true),
+        ("MATCH (c:Customer) WHERE c.entity_id IN ['c1','c2'] MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n", true),
+        ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.status = 'late' RETURN c.name AS n, max(o.amount) AS m", true),
+        ("MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, collect(o.amount) AS l", false),
+        ("MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.status AS s, count(*) AS n", false),
+        ("MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE o.amount * 2 > 50 RETURN count(o) AS n", false),
+    ] {
+        let text = explain(&fx, q);
+        assert_eq!(text.contains("partial aggregates"), pushed, "{q}: {text}");
+        assert_eq!(text.contains("GROUP BY"), pushed, "{q}: {text}");
+    }
+}
+
+#[test]
+fn fragments_return_only_the_properties_the_query_reads() {
+    let fx = fixture(Kind::File).unwrap();
+    let q = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.status AS s";
+    let text = explain(&fx, q);
+    assert!(
+        text.contains("status") && !text.contains("amount"),
+        "{text}"
+    );
+    // A node returned whole carries every property.
+    let q = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o";
+    assert!(explain(&fx, q).contains("amount"));
+    // A property used only in a pushed filter is read for the filter.
+    let q = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order {status:'late'}) RETURN count(*) AS n";
+    assert!(explain(&fx, q).contains("status"));
 }
 
 #[test]
@@ -1104,6 +1289,81 @@ mod bolt {
             engine.abort().unwrap();
         }
     }
+
+    /// M2: hybrid results stream by PULL, so RUN answers before its fragment ends, and a RESET
+    /// ends a running fragment and gives the session back: one still computing its first row
+    /// (a cross join DuckDB cannot finish), and one paused on its consumer after a PULL.
+    #[test]
+    fn reset_interrupts_a_running_fragment_over_bolt() {
+        use brainwire_bolt::message::{Request, Response};
+        use brainwire_bolt::session::{AuthMode, Session};
+        let fx = fixture(Kind::File).unwrap();
+        let engine = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+        let mut session = Session::new(engine, AuthMode::AllowAll);
+        let empty = || PackValue::Map(vec![]);
+        session.handle(Request::Hello { extra: empty() });
+        session.handle(Request::Logon { auth: empty() });
+        let cross = |n: usize| {
+            (0..n)
+                .map(|i| format!("(x{i}:Order)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for (orders, pull) in [(12, false), (4, true)] {
+            let started = Instant::now();
+            let reply = session.handle(Request::Run {
+                query: format!(
+                    "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order), {} RETURN o.entity_id AS o, x0.status AS s",
+                    cross(orders)
+                ),
+                params: empty(),
+                extra: empty(),
+            });
+            assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+            drop(reply);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "RUN waited for the fragment"
+            );
+            if pull {
+                let reply = session.handle(Request::Pull {
+                    extra: PackValue::Map(vec![("n".into(), PackValue::Int(10))]),
+                });
+                let records = reply
+                    .iter()
+                    .filter(|r| matches!(r, Response::Record(_)))
+                    .count();
+                assert_eq!(records, 10, "{reply:?}");
+                drop(reply);
+            } else {
+                // Let DuckDB start on the fragment.
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let reset = Instant::now();
+            let reply = session.handle(Request::Reset);
+            assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+            drop(reply);
+            assert!(
+                reset.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                reset.elapsed()
+            );
+        }
+        // The session (and its attachment) serves the next query.
+        session.handle(Request::Run {
+            query:
+                "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n"
+                    .into(),
+            params: empty(),
+            extra: empty(),
+        });
+        let reply = session.handle(Request::Pull { extra: empty() });
+        assert_eq!(
+            reply[0],
+            Response::Record(vec![PackValue::Int(2)]),
+            "{reply:?}"
+        );
+    }
 }
 
 /// A stored label or type added after attach with an attached name: the attachment loads
@@ -1217,4 +1477,252 @@ fn hgraph_status_reports_what_the_server_would_fail() {
         report["error"].as_str().unwrap().contains("Order"),
         "{report}"
     );
+}
+
+/// A lazy RUN (M2) streams hybrid rows with their virtual nodes: a result far larger than the
+/// query's memory limit goes through, where the materialized RUN fails, and every row's nodes
+/// keep their properties although the arena drops them between fragment rows.
+#[test]
+fn a_lazy_hybrid_run_streams_within_a_small_memory_limit() {
+    use std::sync::atomic::AtomicBool;
+    let fx = fixture(Kind::File).unwrap();
+    let db = fx.dbs().get("crm").unwrap();
+    let p = BTreeMap::new();
+    // c1's two orders times 9^4 orders: 13,122 rows with two whole nodes each.
+    let q = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order), (x:Order), (y:Order), (z:Order), (w:Order) \
+             RETURN o, x.status AS a, y.amount AS b, z.entity_id AS d, w";
+    let limits = ExecutionLimits {
+        memory_bytes: 1 << 20,
+        ..ExecutionLimits::default()
+    };
+    let mut t = hybrid_txn(&fx, &db, None, limits);
+    assert!(
+        matches!(t.run(q, &p), Err(ExecError::MemoryLimit { .. })),
+        "the materialized result should not fit"
+    );
+    let mut t = hybrid_txn(&fx, &db, None, limits);
+    let mut n = 0usize;
+    let mut whole = true;
+    let result = t.run_lazy_leased_with_access(
+        q,
+        &p,
+        brainwire_cypher::QueryAccess::UNRESTRICTED,
+        &mut |_| true,
+        Arc::new(AtomicBool::new(false)),
+        &mut |row, _, _| {
+            n += 1;
+            for o in [&row[0], &row[4]] {
+                whole &= matches!(o, Out::Node(node) if node.props.contains_key("status"));
+            }
+            true
+        },
+    );
+    assert!(
+        matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+        "{result:?}"
+    );
+    assert_eq!(n, 2 * 9usize.pow(4));
+    assert!(whole, "a streamed node lost its properties");
+}
+
+/// Delta versions and Parquet file lists are pinned at the transaction's first read of the
+/// attachment: a Delta commit and a new UNLOAD slice written after it stay invisible until
+/// the next transaction.
+#[test]
+fn a_files_attachment_reads_one_pinned_delta_version_and_file_list() {
+    let Some(fx) = fixture(Kind::Files) else {
+        eprintln!("skipped: the extension directory is not set");
+        return;
+    };
+    let db = fx.dbs().get("crm").unwrap();
+    let p = BTreeMap::new();
+    let orders = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    let payments =
+        "MATCH (a:Account {entity_id:'1'})<-[:PAID_FROM]-(x:Payment) RETURN count(x) AS n";
+    let mut t = hybrid_txn(&fx, &db, None, ExecutionLimits::default());
+    assert_eq!(t.run(orders, &p).map(rows).unwrap(), ["Int(2)"]);
+    assert_eq!(t.run(payments, &p).map(rows).unwrap(), ["Int(2)"]);
+    let root = fx.files.as_ref().unwrap();
+    let c = fx.lake_writer.as_ref().unwrap();
+    delta_commit(
+        c,
+        &root.join("orders"),
+        1,
+        "SELECT 'o12' AS order_id, 'c1' AS customer_id, 'ok' AS status, 1::BIGINT AS amount, ['alice'] AS acl_allow",
+    );
+    c.execute_batch(&format!(
+        "COPY (SELECT 'p7' AS payment_id, 1::BIGINT AS account_id, 3::BIGINT AS amount, ['alice'] AS acl_allow) TO '{}' (FORMAT parquet);",
+        root.join("payments/0002_part_00.parquet").display()
+    ))
+    .unwrap();
+    assert_eq!(t.run(orders, &p).map(rows).unwrap(), ["Int(2)"]);
+    assert_eq!(t.run(payments, &p).map(rows).unwrap(), ["Int(2)"]);
+    drop(t);
+    let mut fresh = hybrid_txn(&fx, &db, None, ExecutionLimits::default());
+    assert_eq!(fresh.run(orders, &p).map(rows).unwrap(), ["Int(3)"]);
+    assert_eq!(fresh.run(payments, &p).map(rows).unwrap(), ["Int(3)"]);
+}
+
+/// `scripts/lake_it.sh`: a hybrid graph whose attachment reads Redshift UNLOAD slices from an
+/// S3-compatible store (MinIO), with the source's `s3` endpoint block and the credential chain.
+#[test]
+fn lake_it_hybrid_over_object_storage() {
+    if std::env::var_os("BRAINWIRE_LAKE_IT").is_none() {
+        eprintln!("skipped: BRAINWIRE_LAKE_IT is not set (run scripts/lake_it.sh)");
+        return;
+    }
+    let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.server.data_dir = dir.path().join("data");
+    config.memory.cache = crate::size::ByteSize(64 << 20);
+    config.memory.memtables = crate::size::ByteSize(16 << 20);
+    config.server.virtual_duckdb_extension_dir =
+        Some(PathBuf::from(var("BRAINWIRE_TEST_FILES_EXTENSION_DIR")));
+    let mapping = format!(
+        r#"{{"version":"1","source":{{"kind":"files",
+            "s3":{{"endpoint":"{}","url_style":"path","use_ssl":false}},
+            "tables":{{"orders":{{"format":"parquet","path":"s3://lake/redshift/orders/"}}}}}},
+          "nodes":[{{"label":"Order","table":"orders","key":["order_id"],"properties":{{"qty":"qty"}}}}]}}"#,
+        var("LAKE_S3_ENDPOINT")
+    );
+    brainwire_virtual::catalog::save(
+        &config.server.data_dir,
+        "lake",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    {
+        let dbs = Databases::open_all(&config).unwrap();
+        let crm = dbs.create("crm").unwrap();
+        let ontology: brainwire_core::schema::GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Customer","properties":[]}],"edges":[]}"#,
+        )
+        .unwrap();
+        crm.apply_ontology(&ontology).unwrap();
+        for c in ["1", "2", "3", "4"] {
+            run_stored(&crm, &format!("CREATE (:Customer {{entity_id:'{c}'}})"));
+        }
+    }
+    let def = brainwire_virtual::hybrid::HybridDefinition::from_json(
+        r#"{"version":"1","attach":["lake"],"links":[
+            {"type":"PLACED_BY","virtual":"lake","table":"orders","key":["order_id"],
+             "source":{"label":"Order","columns":["order_id"]},
+             "target":{"label":"Customer","columns":["customer_id"]}}]}"#,
+    )
+    .unwrap();
+    brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
+    let dbs = Arc::new(Databases::open_all(&config).unwrap());
+    let attached = dbs.hybrid("crm").unwrap();
+    assert!(attached.status().is_ok(), "{:?}", attached.status());
+    let db = dbs.get("crm").unwrap();
+    let mut t = QueryTransaction::begin(&db)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let p = BTreeMap::new();
+    // The seed: orders 1..6 of six slices' rows, customer 1 + id % 3, qty id * 10.
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(o) AS n, sum(o.qty) AS q ORDER BY c";
+    assert_eq!(
+        t.run(q, &p).map(rows).unwrap(),
+        [
+            "Str(\"1\") | Int(2) | Int(90)",
+            "Str(\"2\") | Int(2) | Int(50)",
+            "Str(\"3\") | Int(2) | Int(70)"
+        ]
+    );
+    let q = "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) WHERE o.qty >= 40 RETURN c.entity_id AS c, o.entity_id AS o ORDER BY o";
+    assert_eq!(
+        t.run(q, &p).map(rows).unwrap(),
+        [
+            "Str(\"2\") | Str(\"4\")",
+            "Str(\"3\") | Str(\"5\")",
+            "Str(\"1\") | Str(\"6\")"
+        ]
+    );
+}
+
+/// A partial-aggregate bind join over more stored keys than one batch (65,536) holds: the
+/// pushed aggregates, folded across batches, equal the row-by-row ones.
+#[test]
+fn partial_aggregates_over_many_keys_match_the_row_path() {
+    const CUSTOMERS: usize = 70_000;
+    const ORDERS: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.server.data_dir = dir.path().join("data");
+    config.memory.cache = crate::size::ByteSize(64 << 20);
+    config.memory.memtables = crate::size::ByteSize(16 << 20);
+    let file = dir.path().join("lake.duckdb");
+    duckdb::Connection::open(&file)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE orders AS SELECT 'o' || i AS order_id, 'c' || (i % {CUSTOMERS}) AS customer_id,
+                    i % 7 AS amount, ['alice'] AS acl_allow FROM range({ORDERS}) t(i);"
+        ))
+        .unwrap();
+    let mapping = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":true,
+          "nodes":[{{"label":"Order","table":"orders","key":["order_id"],"properties":{{"amount":"amount"}},
+                     "acl":{{"allow":"acl_allow"}}}}]}}"#,
+        json(&file)
+    );
+    brainwire_virtual::catalog::save(
+        &config.server.data_dir,
+        "lake",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    {
+        let dbs = Databases::open_all(&config).unwrap();
+        let crm = dbs.create("crm").unwrap();
+        let ontology: brainwire_core::schema::GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Customer","properties":["segment"]}],"edges":[]}"#,
+        )
+        .unwrap();
+        crm.apply_ontology(&ontology).unwrap();
+        run_stored(
+            &crm,
+            &format!(
+                "UNWIND range(0, {}) AS i CREATE (:Customer {{entity_id: 'c' + toString(i),
+                 segment: CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END}})",
+                CUSTOMERS - 1
+            ),
+        );
+    }
+    let def = brainwire_virtual::hybrid::HybridDefinition::from_json(
+        r#"{"version":"1","attach":["lake"],"links":[
+            {"type":"PLACED_BY","virtual":"lake","table":"orders","key":["order_id"],
+             "source":{"label":"Order","columns":["order_id"]},
+             "target":{"label":"Customer","columns":["customer_id"]}}]}"#,
+    )
+    .unwrap();
+    brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
+    let dbs = Arc::new(Databases::open_all(&config).unwrap());
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let p = BTreeMap::new();
+    let mut t = QueryTransaction::begin(&db)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let pushed = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount) AS s, count(DISTINCT o.amount) AS d ORDER BY seg";
+    // `o.amount + 0` is not a plain property: the row-by-row path.
+    let rows_path = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.segment AS seg, count(o) AS n, sum(o.amount + 0) AS s, count(DISTINCT o.amount + 0) AS d ORDER BY seg";
+    let explain = t.run(&format!("EXPLAIN {pushed}"), &p).map(rows).unwrap();
+    assert!(
+        explain.join(" ").contains("partial aggregates"),
+        "{explain:?}"
+    );
+    let want: Vec<String> = ["even", "odd"]
+        .iter()
+        .enumerate()
+        .map(|(parity, seg)| {
+            let mine: Vec<usize> = (0..ORDERS)
+                .filter(|i| (i % CUSTOMERS) % 2 == parity)
+                .collect();
+            let sum: usize = mine.iter().map(|i| i % 7).sum();
+            format!("Str({seg:?}) | Int({}) | Int({sum}) | Int(7)", mine.len())
+        })
+        .collect();
+    assert_eq!(t.run(pushed, &p).map(rows).unwrap(), want);
+    assert_eq!(t.run(rows_path, &p).map(rows).unwrap(), want);
 }

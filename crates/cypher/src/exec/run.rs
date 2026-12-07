@@ -155,17 +155,14 @@ fn retain_union_key(
 
 /// The one part of a plan that can run lazily: write-free, no UNION, and no operator
 /// that needs every row first (aggregation, ORDER BY, DISTINCT, SKIP/LIMIT, writes,
-/// catalog procedures). Its rows can go to the client as they are produced.
+/// catalog procedures). Its rows can go to the client as they are produced; a hybrid
+/// graph's fragments then run while the client pulls.
 pub(super) fn lazy_part(plan: &Plan) -> Option<&Part> {
     let [part] = plan.parts.as_slice() else {
         return None;
     };
-    (!part.columns.is_empty()
-        && !part
-            .ops
-            .iter()
-            .any(|op| op.blocking() || op.is_write() || matches!(op, Op::Remote(_))))
-    .then_some(part)
+    (!part.columns.is_empty() && !part.ops.iter().any(|op| op.blocking() || op.is_write()))
+        .then_some(part)
 }
 
 /// Runs a [`lazy_part`] and hands each output row, materialized under the read
@@ -181,7 +178,10 @@ pub(super) fn stream_part(
     *env.cache.0.borrow_mut() = None;
     let outputs = output_slots(&part.outputs);
     let row = vec![Val::Null; env.vars.len()];
-    finish(stream(ctx, &part.ops, row, &mut |row| {
+    if let Some(run) = ctx.hybrid {
+        run.set_lazy(&part.ops);
+    }
+    let mut emit = |row| {
         let row = project_output(row, &outputs);
         let out = graph::output_row(ctx, row)?;
         let bytes = Budget::output_bytes(&out);
@@ -197,7 +197,11 @@ pub(super) fn stream_part(
         } else {
             Err(Flow::Stop)
         }
-    }))
+    };
+    match stream(ctx, &part.ops, row, &mut emit) {
+        Ok(()) => finish(super::hybrid::flush(ctx, &part.ops, &mut emit)),
+        other => finish(other),
+    }
 }
 
 /// Sequential lazy rows with owned output accounting. Only the callback owns
@@ -578,6 +582,10 @@ impl<'p> Accumulator<'p> {
             let group = &mut self.group_list[index];
             for ((spec, state), seen) in agg.aggs.iter().zip(&mut group.states).zip(&mut group.seen)
             {
+                if let (Some(kind), Some(arg)) = (spec.partial, &spec.arg) {
+                    fold_partial(state, seen, kind, eval(arg, &row, ctx)?, ctx)?;
+                    continue;
+                }
                 let mut value = match &spec.arg {
                     None => {
                         if let AggState::Count(n) = state {
@@ -917,6 +925,56 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
             ctx.budget.retain(8)?;
             items.push(number(&value)?);
         }
+    }
+    Ok(())
+}
+
+/// Folds one key's partial aggregate from a hybrid fragment (rule 7) into a group: the same
+/// result as folding each of the key's rows. A null partial (no value for the key, or an
+/// unmatched OPTIONAL row) adds nothing.
+fn fold_partial(
+    state: &mut AggState,
+    seen: &mut Option<HashSet<Key>>,
+    kind: Partial,
+    value: Val,
+    ctx: &Context<'_, '_>,
+) -> Result<(), ExecError> {
+    let bad = || ExecError::Semantic("malformed partial aggregate".into());
+    match (kind, value) {
+        (_, Val::Null) => {}
+        (Partial::Count, Val::Int(n)) => match state {
+            AggState::Count(c) => *c += n,
+            _ => return Err(bad()),
+        },
+        (Partial::Value, value) => update(state, value, ctx)?,
+        (Partial::Avg, Val::List(pair)) => match (state, pair.as_slice()) {
+            (AggState::Avg { sum, n }, [s, Val::Int(c)]) => {
+                *sum += match s {
+                    Val::Int(i) => *i as f64,
+                    Val::Float(f) => *f,
+                    _ => return Err(bad()),
+                };
+                *n += c;
+            }
+            _ => return Err(bad()),
+        },
+        (Partial::Distinct, Val::List(items)) => {
+            let seen = seen.as_mut().ok_or_else(bad)?;
+            for item in items {
+                if item.is_null() {
+                    continue;
+                }
+                let key = Key(vec![item]);
+                if seen.contains(&key) {
+                    continue;
+                }
+                ctx.budget.retain(key.0[0].bytes())?;
+                let value = key.0[0].clone();
+                seen.insert(key);
+                update(state, value, ctx)?;
+            }
+        }
+        _ => return Err(bad()),
     }
     Ok(())
 }
@@ -2331,6 +2389,7 @@ mod merge_budget_tests {
                         arg: Some(Expr::Param("payload".into())),
                         fraction: None,
                         slot: 0,
+                        partial: None,
                     }],
                 }),
             );
@@ -2359,6 +2418,7 @@ mod merge_budget_tests {
                         distinct: false,
                         arg: None,
                         fraction: None,
+                        partial: None,
                         slot: 1,
                     }],
                 }),
@@ -2385,6 +2445,7 @@ mod merge_budget_tests {
                         arg: Some(Expr::Param("payload".into())),
                         fraction: None,
                         slot: 0,
+                        partial: None,
                     }],
                 });
                 let plan = projection(!aggregate, agg);

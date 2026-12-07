@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hybrid-graph goals G1-G6 (docs/design/2026-12-04-hybrid-graphs.md, M1) over Bolt.
+"""Hybrid-graph goals G1-G6 (docs/design/2026-12-04-hybrid-graphs.md) over Bolt.
 
 A stored label A in the hybrid graph, a virtual label B in its attached graph, a link L from A
 to B, and the same three names in an all-virtual graph for comparison. Each query runs once to
@@ -56,6 +56,8 @@ g = {
                       f"MATCH (a:{A} {{entity_id:$k}})-[:{L}]->(b:{B}) RETURN b"),
     "G3 10k ids": (f"MATCH (a:{A}) WHERE a.entity_id IN $ids MATCH (a)-[:{L}]->(b:{B}) RETURN count(b)",
                    {"ids": ids}, f"MATCH (a:{A})-[:{L}]->(b:{B}) RETURN count(b)"),
+    "G3b every A": (f"MATCH (a:{A})-[:{L}]->(b:{B}) RETURN count(b)", {},
+                    f"MATCH (a:{A})-[:{L}]->(b:{B}) RETURN count(b)"),
     "G4 virtual anchor": (f"MATCH (b:{B})<-[:{L}]-(a:{A}) WHERE b.{P} = $v RETURN a.entity_id LIMIT 100",
                           {"v": value},
                           f"MATCH (b:{B})<-[:{L}]-(a:{A}) WHERE b.{P} = $v RETURN a.entity_id LIMIT 100"),

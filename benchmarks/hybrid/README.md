@@ -1,6 +1,6 @@
 # Hybrid graphs: goals G1 to G6
 
-Measures the M1 goals of the [hybrid-graph design](../../docs/design/2026-12-04-hybrid-graphs.md):
+Measures the goals of the [hybrid-graph design](../../docs/design/2026-12-04-hybrid-graphs.md):
 a stored label A, a virtual label B, and a link L from A to B, against the same
 query on an all-virtual graph, plus stored queries with and without the
 attachment.
@@ -36,7 +36,63 @@ as is and runs every goal, hybrid and all-virtual alternating per query; then
 serves it with the attachment moved aside and runs G6 again. `run.sh` prints the
 medians per variant.
 
-## Result (2026-12-04)
+To compare two builds on the same data directory, `ab.sh` runs every goal with
+each binary in turn per round (then G6 without the attachment):
+
+```sh
+BENCH_ARGS="..." AUTH_FILE=policy.json \
+  ab.sh OUT 3 DATA_DIR hyb base=path/to/old/brainwire new=path/to/new/brainwire
+```
+
+G3b, an unanchored count over every A (`MATCH (a:A)-[:L]->(b:B) RETURN
+count(b)`), is measured beside the goals: it is the shape of rule 8, where the
+bind join receives every stored key.
+
+## Result, M2 (2026-12-07)
+
+The same dataset and setup (A stored, B virtual with 11 mapped properties, L a
+link; DuckDB limited to 2 GiB, no cache), `ab.sh` with the M1
+build (`base`, v0.31.0-beta.1) and the M2 build alternating, 3 rounds, medians
+in ms. The machine was shared with other builds (load average 20 to 80 during
+the run), so absolute times are high; compare within a column pair.
+
+| Goal | M1 hybrid | M1 all-virtual | M2 hybrid | M2 all-virtual | Target | M2 met |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| G2 one key, cache off | 25.4 | 25.2 | 21.1 | 20.6 | ≤ 1.2x | yes (1.02x) |
+| G3 10,000 ids, `count(b)` | 1,244 | 212 | 468 | 134 | ≤ 2x | no (2.6x per round, median) |
+| G4 lake first, `LIMIT 100` | 56.2 | 190.5 | 52.1 | 117.6 | ≤ 1.2x | yes (0.44x) |
+| G5 restricted G2 / G3 / G4 | 19.9 / 662 / 108 | | 21.0 / 525 / 33.6 | | ≤ 1.25x unrestricted | G2 yes, G3 1.12x yes, G4 yes |
+| G6 count / keyset / point (with the attachment) | 64.4 / 7.3 / 1.1 | | 51.3 / 9.2 / 0.9 | | within 3% of without (46.7 / 7.7 / 1.0) | within noise, see below |
+| G3b every A, `count(b)` | 12,731 (timed out at 30 s in 2 of 3 rounds) | 309 | 5,225 | 121 | none | |
+
+G3 per round (hybrid / all-virtual): M1 5.9x, 3.7x, 5.9x; M2 2.2x, 5.9x,
+2.6x. The hybrid side is 2.1x to 2.7x faster than M1 in every round: the
+fragment returns one `(key, count)` row per stored key instead of every B
+node with its 11 properties. What remains is the stored side: on a quieter
+machine (load 17), `MATCH (a:A) WHERE a.entity_id IN $ids RETURN count(a)`
+alone took 198 ms of G3's 286 ms (all-virtual count 110 ms): ten thousand
+entity-id point reads in RocksDB, one at a time. Batched point reads
+(`multi_get`) in the stored `IN` anchor are the next step for G3; they would
+speed up the same query on a stored graph too.
+
+G6 is the same stored queries on the same store; with and without the
+attachment they differ by less than the spread between rounds (the M2 count
+ran 58.9, 51.3, 40.0 ms with the attachment and 85.6, 46.7, 44.0 ms without).
+
+Prefetch of the next bind batch was not built: in G3 there is one batch, and
+in G3b the stored side (a scan of 1,000,000 A reading `entity_id`: 91 ms) is
+a small part of a 2 to 6 s run, which DuckDB dominates with one scan of the
+link and B tables per 65,536-key batch (a sample of the server during G3b
+shows DuckDB's hash join and string decompression as the only busy code), so
+overlapping the stored side would save a few percent at most. Fewer, larger
+batches for partial aggregates were tried (up to 1,048,576 keys, memory
+permitting) and measured slower in two interleaved rounds (unrestricted G3b
+6.06 -> 9.75 s and 5.94 -> 11.48 s), so batches stay at 65,536 keys. Running
+the fragment once without keys (one grouped statement over the whole link
+table, then one hash lookup per stored row) is the next thing to try for
+G3b. G1 is still not run: link tables are not cached.
+
+## Result, M1 (2026-12-04)
 
 Synthetic dataset: four labels and four relationship types of 1,000,000 rows
 each, UUID keys, ACL lists, in a directory of DuckDB files, no local cache. A is
