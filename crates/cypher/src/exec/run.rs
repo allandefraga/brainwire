@@ -1546,7 +1546,7 @@ fn anchor(
             flush(&mut pending)?;
             let ids: Vec<NodeId> = ids.into_iter().collect();
             for chunk in ids.chunks(BATCH) {
-                store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, |id, row| candidate(id, row))?;
+                store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
             }
             Ok(())
         }

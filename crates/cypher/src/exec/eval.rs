@@ -522,9 +522,10 @@ const IN_SET_MIN: usize = 32;
 /// string probes use it; the answer matches `membership`: a string equals
 /// another string only, and a null member makes a miss unknown.
 #[derive(Default)]
-pub(super) struct InSets(
-    std::sync::Mutex<HashMap<String, std::sync::Arc<(HashSet<String>, bool)>>>,
-);
+pub(super) struct InSets(std::sync::Mutex<HashMap<String, std::sync::Arc<StringMembers>>>);
+
+/// A list's string members, and whether it also holds a null.
+type StringMembers = (HashSet<String>, bool);
 
 impl InSets {
     fn contains(&self, name: &str, items: &[Val], text: &str) -> Val {
