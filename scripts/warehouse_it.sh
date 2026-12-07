@@ -62,7 +62,7 @@ cargo test -p brainwire-virtual --features duckdb --locked --test warehouse -- -
   --nocapture 2>&1 | tee "$LOG"
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
   hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks \
-  hybrid_tests::a_warehouse_bind_join --nocapture 2>&1 | tee -a "$LOG"
+  hybrid_tests::a_warehouse_bind_join hybrid_tests::paged_oracle_ --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
 
 # Only the simple query protocol: the extended protocol logs `execute`, `bind` or `parse`

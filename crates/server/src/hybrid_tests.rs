@@ -195,6 +195,8 @@ struct Fx {
     lake_writer: Option<duckdb::Connection>,
     /// `files`: the folder holding the tables.
     files: Option<PathBuf>,
+    /// A warehouse stand-in: this fixture's schema (tests share the stand-ins).
+    schema: Option<String>,
 }
 
 impl Fx {
@@ -299,6 +301,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
     config.memory.memtables = crate::size::ByteSize(16 << 20);
     let mut lake_writer = None;
     let mut files = None;
+    let mut fixture_schema = None;
     let (source, table): (String, fn(&str) -> String) = match kind {
         Kind::Files => {
             let ext = files_ext_dir()?;
@@ -354,6 +357,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
             let tables = format!(
                 r#"{{"orders":"{schema}.orders","items":"{schema}.items","payments":"{schema}.payments"}}"#
             );
+            fixture_schema = Some(schema.clone());
             let source = if kind == Kind::Redshift {
                 sh(
                     std::process::Command::new("docker").args([
@@ -564,6 +568,7 @@ fn fixture(kind: Kind) -> Option<Fx> {
         dbs: Some(dbs),
         lake_writer,
         files,
+        schema: fixture_schema,
     })
 }
 
@@ -2138,9 +2143,11 @@ fn lazy_rows(
     }
 }
 
-#[test]
-fn paged_queries_match_the_oracle() {
-    let fx = fixture(Kind::File).unwrap();
+fn paged(kind: Kind) {
+    let Some(fx) = fixture(kind) else {
+        eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+        return;
+    };
     for (reader, v) in readers() {
         for q in LAZY_CORPUS {
             let want = sorted(run(&fx, "oracle", q, &BTreeMap::new(), v.clone()))
@@ -2149,6 +2156,137 @@ fn paged_queries_match_the_oracle() {
             assert!(streamed, "{reader}: {q}: not paged");
             assert_eq!(sorted(got).unwrap(), want, "{reader}: {q}");
         }
+    }
+}
+
+#[test]
+fn paged_queries_match_the_oracle() {
+    paged(Kind::File);
+}
+
+/// Paged fragments over warehouse tables: each fragment loads its scans before it runs.
+#[test]
+fn paged_oracle_redshift() {
+    paged(Kind::Redshift);
+}
+
+#[test]
+fn paged_oracle_databricks() {
+    paged(Kind::Databricks);
+}
+
+/// A RESET (the session's cancellation flag) during a paged RUN over a warehouse: the batches
+/// after it send no scan. Without the flag the same RUN takes several batches, each with its
+/// own scans, so the assertion is not vacuous.
+#[test]
+fn paged_oracle_warehouse_reset_sends_no_later_scan() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture(kind) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let db = fx.dbs().get("crm").unwrap();
+        let mut t = QueryTransaction::begin(&db).unwrap();
+        t.run(
+            "UNWIND range(1, 200) AS i CREATE (:Customer {entity_id: 'x' + toString(i)})",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        t.commit().unwrap();
+        let q =
+            "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o.entity_id AS o";
+        // A small budget ends each bind batch at its 1/16 cap: several fragments.
+        let limits = ExecutionLimits {
+            memory_bytes: 256 << 10,
+            ..ExecutionLimits::default()
+        };
+        // This fixture's scans only: other tests run against the same stand-ins.
+        let schema = fx.schema.clone().unwrap();
+        let scans = || {
+            warehouse_statements(kind)
+                .into_iter()
+                .filter(|s| s.contains(&format!("{schema}\"")) || s.contains(&format!("{schema}`")))
+                .count()
+        };
+        let paged_run = |reset: bool| -> (usize, usize, usize) {
+            let before = scans();
+            let flag = Arc::new(AtomicBool::new(false));
+            let mut at_reset = None;
+            let mut rows = 0;
+            let mut t = hybrid_txn(&fx, &db, None, limits);
+            let result = t.run_lazy_leased_with_access(
+                q,
+                &BTreeMap::new(),
+                brainwire_cypher::QueryAccess::UNRESTRICTED,
+                &mut |_| true,
+                Arc::clone(&flag),
+                &mut |_, _, _| {
+                    rows += 1;
+                    if reset && at_reset.is_none() {
+                        at_reset = Some(scans());
+                        flag.store(true, Ordering::Release);
+                    }
+                    true
+                },
+            );
+            assert!(
+                matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+                "{result:?}"
+            );
+            let after = scans();
+            (after - at_reset.unwrap_or(after), after - before, rows)
+        };
+        let (_, whole, rows) = paged_run(false);
+        assert_eq!(rows, 7, "{}", kind == Kind::Redshift);
+        let (later, _, _) = paged_run(true);
+        assert_eq!(
+            later,
+            0,
+            "scans after the reset ({})",
+            kind == Kind::Redshift
+        );
+        // Several batches, each loading scans: more statements than one fragment sends.
+        let one = {
+            let before = scans();
+            let p = "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o";
+            run(&fx, "crm", p, &BTreeMap::new(), None).unwrap();
+            scans() - before
+        };
+        assert!(whole > one, "{whole} statements, one fragment {one}");
+        // The fragment itself: one started after the flag is set sends no scan, whatever the
+        // executor checked before calling it.
+        use brainwire_cypher::exec::hybrid::{Attachments, FragmentControl, SharedDeadline};
+        let query = brainwire_cypher::parse("MATCH (o:Order) RETURN o.entity_id AS o").unwrap();
+        let fragment = |cancelled: bool| {
+            let mut h = fx.dbs().hybrid("crm").unwrap().begin(None, true);
+            let ok = |_: usize| Ok(());
+            let control = FragmentControl {
+                deadline: SharedDeadline::new(None),
+                cancel: Some(Arc::new(AtomicBool::new(cancelled))),
+                charge: &ok,
+                keep: &ok,
+            };
+            let before = scans();
+            let mut n = 0;
+            let r = h.fragment(
+                &query,
+                &BTreeMap::new(),
+                None,
+                None,
+                &Default::default(),
+                &control,
+                &mut |_| {
+                    n += 1;
+                    Ok(true)
+                },
+            );
+            (r.is_ok(), n, scans() - before)
+        };
+        let (ok, n, sent) = fragment(false);
+        assert!(ok && n > 0 && sent > 0, "{ok} {n} {sent}");
+        let (ok, n, sent) = fragment(true);
+        assert!(!ok && n == 0 && sent == 0, "{ok} {n} {sent}");
     }
 }
 
