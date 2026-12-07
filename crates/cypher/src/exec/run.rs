@@ -53,6 +53,7 @@ pub(super) struct Env<'a> {
     pub vars: &'a Vars,
     pub cache: NodeCache,
     pub param_vals: &'a BTreeMap<String, Val>,
+    pub in_sets: super::eval::InSets,
     pub hybrid: Option<&'a super::hybrid::Run>,
 }
 
@@ -68,6 +69,7 @@ impl<'a> Env<'a> {
             vars: self.vars,
             cache: Some(&self.cache),
             param_vals: Some(self.param_vals),
+            in_sets: Some(&self.in_sets),
             partition: None,
             hybrid: self.hybrid,
         }
@@ -1560,12 +1562,31 @@ fn anchor(
             let Val::List(items) = eval(expr, &row, ctx)? else {
                 return Ok(());
             };
-            let mut entities = HashSet::new();
+            // Resolve and read in batches: one multi-get per batch for the
+            // primary keys, then one for the node rows. The ID set keeps the
+            // emission order (ascending) and the duplicate handling.
+            const BATCH: usize = 1024;
+            // Node rows stay pinned in the block cache while the rest of the
+            // query runs on each one, so that phase uses a much smaller batch.
+            const ROW_BATCH: usize = 128;
+            let mut entities: HashSet<&str> = HashSet::new();
             let mut ids = BTreeSet::new();
-            for item in items {
+            let mut pending: Vec<&str> = Vec::with_capacity(BATCH);
+            let mut flush = |pending: &mut Vec<&str>| -> Result<(), Flow> {
+                store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
+                    if !ids.contains(&id) {
+                        ctx.budget.charge(128)?;
+                        ids.insert(id);
+                    }
+                    Ok(())
+                })?;
+                pending.clear();
+                Ok(())
+            };
+            for item in &items {
                 ctx.budget.tick()?;
                 if let Val::Str(entity_id) = item {
-                    if entities.contains(&entity_id) {
+                    if entities.contains(entity_id.as_str()) {
                         continue;
                     }
                     // Include set overhead and the temporary primary-key buffer.
@@ -1576,17 +1597,17 @@ fn anchor(
                             .saturating_add(std::mem::size_of::<String>())
                             .saturating_add(128),
                     )?;
-                    for id in store::find_by_entity_id(ctx.txn, &entity_id, Some(ty.id))? {
-                        if !ids.contains(&id) {
-                            ctx.budget.charge(128)?;
-                            ids.insert(id);
-                        }
-                    }
                     entities.insert(entity_id);
+                    pending.push(entity_id);
+                    if pending.len() == BATCH {
+                        flush(&mut pending)?;
+                    }
                 }
             }
-            for id in ids {
-                candidate(id, None)?;
+            flush(&mut pending)?;
+            let ids: Vec<NodeId> = ids.into_iter().collect();
+            for chunk in ids.chunks(ROW_BATCH) {
+                store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
             }
             Ok(())
         }
@@ -2274,6 +2295,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: None,
             param_vals: Some(&param_vals),
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -2315,6 +2337,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -2503,6 +2526,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: None,
             param_vals: Some(&param_vals),
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -2516,6 +2540,7 @@ mod merge_budget_tests {
             vars: &plan.vars,
             cache: NodeCache::default(),
             param_vals: &param_vals,
+            in_sets: Default::default(),
             hybrid: None,
         };
         let result = execute_rows(&mut txn, &env, &plan).map(|(_, rows, _)| rows.len());
@@ -2618,6 +2643,7 @@ mod merge_budget_tests {
                 vars: &vars,
                 cache: enabled.then_some(&cache),
                 param_vals: Some(&param_vals),
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -2631,6 +2657,7 @@ mod merge_budget_tests {
                 vars: &plan.vars,
                 cache,
                 param_vals: &param_vals,
+                in_sets: Default::default(),
                 hybrid: None,
             };
             let mut context = env.ctx(&txn);
@@ -2749,6 +2776,7 @@ mod merge_budget_tests {
                 vars: &vars,
                 cache: Some(&cache),
                 param_vals: None,
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -2823,6 +2851,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: Some(&cache),
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };

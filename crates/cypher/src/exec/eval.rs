@@ -2,6 +2,8 @@
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -227,6 +229,13 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             // A parameter list is borrowed, not copied, for every row.
             if let Expr::Param(name) = b.as_ref() {
                 if let Some(list) = ctx.param_vals.and_then(|vals| vals.get(name)) {
+                    if let (Val::Str(text), Some(sets), Val::List(items)) =
+                        (&value, ctx.in_sets, list)
+                    {
+                        if let Some(found) = sets.contains(name, items, text, ctx.budget)? {
+                            return Ok(found);
+                        }
+                    }
                     return membership(&value, list);
                 }
             }
@@ -501,6 +510,153 @@ pub(super) fn cmp(a: &Val, op: CmpOp, b: &Val) -> Option<bool> {
                 _ => ord.is_ge(),
             })
         }
+    }
+}
+
+/// Lists at least this long may be probed through a hash index.
+const IN_SET_MIN: usize = 32;
+
+/// Probes answered by a linear scan before a list is indexed. Building the
+/// index costs about as much as 15 scans of a short list, so a list probed
+/// only a few times (a point query) never pays for it.
+const IN_SET_PROBES: usize = 16;
+
+/// Hash index over the string members of one list: chains of positions,
+/// keyed by the string's hash, so nothing is copied from the list.
+struct StrIndex {
+    hasher: std::collections::hash_map::RandomState,
+    head: HashMap<u64, u32>,
+    next: Vec<u32>,
+    has_null: bool,
+}
+
+struct InSlot {
+    probes: std::sync::atomic::AtomicUsize,
+    /// `None` once the budget refused the index: callers keep scanning.
+    index: std::sync::OnceLock<Option<StrIndex>>,
+    /// Index builds attempted (the charge is taken once per build).
+    builds: std::sync::atomic::AtomicUsize,
+}
+
+/// Hash indexes of large `IN $param` lists, shared by every worker of one
+/// query. The slots are created with the query; an index is built by the
+/// first probe past `IN_SET_PROBES` and charged to that probe's budget.
+/// Only string probes use it, and the answer matches `membership`: a string
+/// equals another string only, and a null member makes a miss unknown.
+#[derive(Default)]
+pub(super) struct InSets(HashMap<String, InSlot>);
+
+impl StrIndex {
+    /// An optional cache: `None` when the budget does not admit it, and the
+    /// caller scans the list as it would without an index.
+    fn build(items: &[Val], budget: &Budget<'_>) -> Result<Option<StrIndex>, ExecError> {
+        // Head table, chain and slack, per member.
+        if !budget.try_retain_cache(items.len().saturating_mul(48).saturating_add(256), 0)? {
+            return Ok(None);
+        }
+        let hasher = std::collections::hash_map::RandomState::new();
+        let mut head: HashMap<u64, u32> = HashMap::new();
+        let mut next = vec![u32::MAX; items.len()];
+        let mut has_null = false;
+        for (i, item) in items.iter().enumerate() {
+            if i % 8192 == 0 {
+                budget.tick()?;
+            }
+            match item {
+                Val::Str(s) => {
+                    let slot = head.entry(hasher.hash_one(s.as_str())).or_insert(u32::MAX);
+                    next[i] = std::mem::replace(slot, i as u32);
+                }
+                Val::Null => has_null = true,
+                _ => {}
+            }
+        }
+        Ok(Some(StrIndex {
+            hasher,
+            head,
+            next,
+            has_null,
+        }))
+    }
+}
+
+impl InSets {
+    #[cfg(test)]
+    fn builds(&self, name: &str) -> usize {
+        self.0[name]
+            .builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn new(params: &BTreeMap<String, Val>) -> Self {
+        InSets(
+            params
+                .iter()
+                .filter(|(_, v)| matches!(v, Val::List(l) if l.len() >= IN_SET_MIN && l.len() < u32::MAX as usize))
+                .map(|(k, _)| {
+                    let slot = InSlot {
+                        probes: Default::default(),
+                        index: Default::default(),
+                        builds: Default::default(),
+                    };
+                    (k.clone(), slot)
+                })
+                .collect(),
+        )
+    }
+
+    /// `None` means the caller should scan the list.
+    fn contains(
+        &self,
+        name: &str,
+        items: &[Val],
+        text: &str,
+        budget: &Budget<'_>,
+    ) -> Result<Option<Val>, ExecError> {
+        let Some(slot) = self.0.get(name) else {
+            return Ok(None);
+        };
+        let index = match slot.index.get() {
+            Some(index) => index,
+            None => {
+                if slot
+                    .probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    < IN_SET_PROBES
+                {
+                    return Ok(None);
+                }
+                // One worker builds and charges; the others wait for it.
+                let mut failed = None;
+                let built = slot.index.get_or_init(|| {
+                    slot.builds
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    StrIndex::build(items, budget).unwrap_or_else(|e| {
+                        failed = Some(e);
+                        None
+                    })
+                });
+                if let Some(error) = failed {
+                    return Err(error);
+                }
+                built
+            }
+        };
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let mut at = index
+            .head
+            .get(&index.hasher.hash_one(text))
+            .copied()
+            .unwrap_or(u32::MAX);
+        while at != u32::MAX {
+            if matches!(&items[at as usize], Val::Str(s) if s == text) {
+                return Ok(Some(Val::Bool(true)));
+            }
+            at = index.next[at as usize];
+        }
+        Ok(Some(truth(if index.has_null { None } else { Some(false) })))
     }
 }
 
@@ -1344,5 +1500,77 @@ mod regex_cache_tests {
         .unwrap();
         assert_eq!(output.rows, vec![vec![Out::Value(Value::Int(10000))]]);
         assert_eq!(REGEX_COMPILATIONS.with(|count| count.get()), 1);
+    }
+
+    #[cfg(test)]
+    mod in_index {
+        use super::super::*;
+        use crate::exec::budget::ExecutionLimits;
+
+        fn setup(n: usize) -> (BTreeMap<String, Val>, InSets) {
+            let list = Val::List((0..n).map(|i| Val::Str(format!("m{i}"))).collect());
+            let params = BTreeMap::from([("l".to_string(), list)]);
+            let sets = InSets::new(&params);
+            (params, sets)
+        }
+        fn budget(bytes: usize) -> Budget<'static> {
+            Budget::new(
+                ExecutionLimits {
+                    memory_bytes: bytes,
+                    timeout: None,
+                },
+                None,
+            )
+        }
+        fn probe(
+            sets: &InSets,
+            params: &BTreeMap<String, Val>,
+            b: &Budget<'_>,
+            t: &str,
+        ) -> Option<Val> {
+            let Val::List(items) = &params["l"] else {
+                unreachable!()
+            };
+            sets.contains("l", items, t, b).unwrap()
+        }
+
+        #[test]
+        fn index_is_built_and_charged_once_across_workers() {
+            let (params, sets) = setup(100);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let b = budget(1 << 20);
+                        for _ in 0..200 {
+                            probe(&sets, &params, &b, "m7");
+                        }
+                    });
+                }
+            });
+            assert_eq!(sets.builds("l"), 1);
+            let b = budget(1 << 20);
+            assert!(matches!(
+                probe(&sets, &params, &b, "m7"),
+                Some(Val::Bool(true))
+            ));
+            assert!(matches!(
+                probe(&sets, &params, &b, "zz"),
+                Some(Val::Bool(false))
+            ));
+        }
+
+        #[test]
+        fn a_refused_charge_falls_back_to_scanning_and_is_not_retried() {
+            let (params, sets) = setup(100);
+            let tiny = budget(100);
+            for _ in 0..100 {
+                assert!(probe(&sets, &params, &tiny, "m7").is_none());
+            }
+            assert_eq!(sets.builds("l"), 1);
+            // The refusal is remembered: a roomy budget does not build later.
+            let roomy = budget(1 << 20);
+            assert!(probe(&sets, &params, &roomy, "m7").is_none());
+            assert_eq!(sets.builds("l"), 1);
+        }
     }
 }

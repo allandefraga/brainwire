@@ -240,6 +240,8 @@ struct Context<'a, 'db> {
     cache: Option<&'a NodeCache>,
     /// Parameters converted once per query.
     param_vals: Option<&'a BTreeMap<String, val::Val>>,
+    /// Hash sets of large `IN $param` lists, built on first use.
+    in_sets: Option<&'a eval::InSets>,
     /// A parallel worker's share of one label scan: (anchor slot, lo, hi).
     partition: Option<(usize, NodeId, NodeId)>,
     /// The attached virtual graph's per-RUN state, when the plan reads it.
@@ -660,6 +662,7 @@ impl<'db> QueryTransaction<'db> {
                     vars: &vars,
                     cache: None,
                     param_vals: None,
+                    in_sets: None,
                     partition: None,
                     hybrid: None,
                 };
@@ -1347,6 +1350,7 @@ fn execute_clauses_with<T: FromOutput>(
             vars: &empty,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid,
         },
@@ -1366,6 +1370,7 @@ fn execute_clauses_with<T: FromOutput>(
             vars: &plan.vars,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid,
         };
@@ -1387,7 +1392,7 @@ fn execute_clauses_with<T: FromOutput>(
             budget.set_cancellation(flag);
         }
     }
-    let param_vals = params
+    let param_vals: BTreeMap<String, val::Val> = params
         .iter()
         .map(|(k, v)| (k.clone(), val::Val::from(v)))
         .collect();
@@ -1400,6 +1405,7 @@ fn execute_clauses_with<T: FromOutput>(
         vars: &plan.vars,
         cache: NodeCache::default(),
         param_vals: &param_vals,
+        in_sets: eval::InSets::new(&param_vals),
         hybrid,
     };
     finish(txn, &env, &plan)

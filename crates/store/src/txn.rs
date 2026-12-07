@@ -628,6 +628,59 @@ impl<'db> Txn<'db> {
         visit(value.as_deref())
     }
 
+    /// Read many keys of one family in one batched RocksDB call, with exactly
+    /// the semantics of `with_get` per key: a pending write or delete wins
+    /// over the pinned snapshot. `visit` gets each key's index and value, in
+    /// input order. `sorted` promises the keys ascend bytewise (a speed hint
+    /// RocksDB relies on).
+    pub fn with_multi_get<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        keys: &[impl AsRef<[u8]>],
+        sorted: bool,
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        debug_assert!(
+            !sorted || keys.windows(2).all(|w| w[0].as_ref() <= w[1].as_ref()),
+            "with_multi_get: keys promised sorted"
+        );
+        let overlay: Vec<Option<&Option<Vec<u8>>>> = if self.writes.is_empty() {
+            vec![None; keys.len()]
+        } else {
+            keys.iter()
+                .map(|k| self.writes.get(&(cf, k.as_ref().to_vec())))
+                .collect()
+        };
+        // Keys the overlay does not answer, in input order (still ascending
+        // when the input is).
+        let disk_keys: Vec<&[u8]> = keys
+            .iter()
+            .zip(&overlay)
+            .filter(|(_, o)| o.is_none())
+            .map(|(k, _)| k.as_ref())
+            .collect();
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_snapshot(&self.snapshot);
+        let mut disk = self
+            .db
+            .db
+            .batched_multi_get_cf_opt(self.db.cf(cf.name())?, disk_keys, sorted, &options)
+            .into_iter();
+        for (i, hit) in overlay.into_iter().enumerate() {
+            match hit {
+                Some(value) => visit(i, value.as_deref())?,
+                None => {
+                    let value = disk
+                        .next()
+                        .expect("one result per key")
+                        .map_err(StoreError::from)?;
+                    visit(i, value.as_deref())?
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Join the committer's writer set before the first write or dependency,
     /// so conflict history this transaction needs is kept past the cap.
     fn touch(&mut self) {
@@ -1400,6 +1453,56 @@ mod tests {
         let res = Resources::new(StoreConfig::for_tests());
         let db = Database::open(dir.path(), &res).unwrap();
         (dir, res, db)
+    }
+
+    #[test]
+    fn with_multi_get_matches_get_through_overlay_and_snapshot() {
+        let (_dir, _res, db) = open();
+        let mut seed = db.begin();
+        for i in 0..40u8 {
+            seed.put(Cf::Note, vec![b'k', i], vec![i]);
+        }
+        seed.commit().unwrap();
+        let mut tx = db.begin();
+        // A later commit is invisible to the snapshot; the overlay is not.
+        let mut other = db.begin();
+        other.put(Cf::Note, vec![b'k', 3], b"later".to_vec());
+        other.put(Cf::Note, vec![b'k', 99], b"later".to_vec());
+        other.commit().unwrap();
+        tx.put(Cf::Note, vec![b'k', 5], b"overlay".to_vec());
+        tx.put(Cf::Note, vec![b'k', 60], b"new".to_vec());
+        tx.delete(Cf::Note, vec![b'k', 7]);
+        tx.delete(Cf::Note, vec![b'k', 61]);
+        let keys: Vec<Vec<u8>> = (0..100u8).map(|i| vec![b'k', i]).collect();
+        let mut seen = 0;
+        tx.with_multi_get::<StoreError>(Cf::Note, &keys, true, |i, value| {
+            assert_eq!(
+                value,
+                tx.get(Cf::Note, &keys[i]).unwrap().as_deref(),
+                "key {i}"
+            );
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, keys.len());
+        // k99 was committed after the snapshot: invisible to this transaction.
+        assert_eq!(tx.get(Cf::Note, &[b'k', 99]).unwrap(), None);
+        // No pending writes: the fast branch; unsorted input with `sorted = false`.
+        let plain = db.begin();
+        let mut shuffled = keys.clone();
+        shuffled.reverse();
+        let mut seen = 0;
+        plain
+            .with_multi_get::<StoreError>(Cf::Note, &shuffled, false, |i, value| {
+                assert_eq!(value, plain.get(Cf::Note, &shuffled[i]).unwrap().as_deref());
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, keys.len());
+        assert_eq!(tx.get(Cf::Note, &[b'k', 3]).unwrap(), Some(vec![3]));
+        assert_eq!(tx.get(Cf::Note, &[b'k', 7]).unwrap(), None);
     }
 
     #[test]

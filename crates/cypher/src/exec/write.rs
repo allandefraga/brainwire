@@ -175,6 +175,7 @@ fn env_ctx<'t, 'db>(env: &'t Env<'_>, txn: &'t Txn<'db>) -> Context<'t, 'db> {
         vars: env.vars,
         cache: None,
         param_vals: Some(env.param_vals),
+        in_sets: Some(&env.in_sets),
         partition: None,
         hybrid: None,
     }

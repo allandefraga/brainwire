@@ -100,12 +100,13 @@ fn split<'p, T: Send>(
         .iter()
         .map(|reservation| ctx.budget.fork(workers, reservation.as_ref()))
         .collect();
-    let (txn, catalog, params, vars, param_vals, checkpoint_dir, visibility) = (
+    let (txn, catalog, params, vars, param_vals, in_sets, checkpoint_dir, visibility) = (
         ctx.txn,
         ctx.catalog,
         ctx.params,
         ctx.vars,
         ctx.param_vals,
+        ctx.in_sets,
         ctx.checkpoint_dir,
         ctx.visibility,
     );
@@ -128,6 +129,7 @@ fn split<'p, T: Send>(
                         vars,
                         cache: Some(&cache),
                         param_vals,
+                        in_sets,
                         partition: Some((slot, start, end)),
                         hybrid: None,
                     };
@@ -233,12 +235,13 @@ pub(super) fn stream_leased(
         .iter()
         .map(|reservation| ctx.budget.fork(workers, reservation.as_ref()))
         .collect();
-    let (txn, catalog, params, vars, param_vals, checkpoint_dir, visibility) = (
+    let (txn, catalog, params, vars, param_vals, in_sets, checkpoint_dir, visibility) = (
         ctx.txn,
         ctx.catalog,
         ctx.params,
         ctx.vars,
         ctx.param_vals,
+        ctx.in_sets,
         ctx.checkpoint_dir,
         ctx.visibility,
     );
@@ -267,6 +270,7 @@ pub(super) fn stream_leased(
                     vars,
                     cache: Some(&cache),
                     param_vals,
+                    in_sets,
                     partition: Some((slot, start, end)),
                     hybrid: None,
                 };
