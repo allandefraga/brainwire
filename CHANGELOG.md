@@ -5,11 +5,12 @@
 - Hybrid graphs (M2, part): aggregates over the virtual side (`count`, `sum`,
   `avg`, `min`, `max`, also `DISTINCT`) grouped by stored values run in the
   SQL fragment as partial results per stored key, combined locally; fragments
-  return only the properties a query reads; results of queries that name a
-  stored label or a link, without aggregation, ordering or writes, page by
-  PULL, so RUN answers before the fragment ends, a client that stops pulling
-  pauses it and a Bolt RESET or DISCARD ends it (a query made only of the
-  attached graph's labels and types still runs whole and is materialized); an
+  return only the properties a query reads; results of a one-part query
+  without aggregation, `ORDER BY`, `DISTINCT`, `SKIP`/`LIMIT`, `UNION` or
+  writes page by PULL, so RUN answers before the fragment ends, a client that
+  stops pulling pauses it and a Bolt RESET or DISCARD ends it (a query made
+  only of the attached graph's labels and types runs whole and is
+  materialized; see the guide's Paging bullet); an
   attached virtual graph may be a `files` source (Parquet and Delta, local or
   object storage) or a live warehouse, pinned per transaction. On 1,000,000-row
   tables (3 interleaved rounds against 0.31.0-beta.1, load average about 4),
@@ -27,8 +28,9 @@
   0.31.0-beta.1), counting 10,000 ids went from 181.2 to 24.8 ms, 1,000 ids
   from 4.37 to 2.43 ms; 100 ids and one id are unchanged (0.64 / 0.59 ms,
   0.40 / 0.40 ms), and a label scan filtered by a 200-string `IN` list went
-  from 196.2 to 58.2 ms.- Bulk first load: the SST files are built with the column families' table options
-  (partitioned index and filters, bloom filters) and Zstd instead of one index
+  from 196.2 to 58.2 ms.
+- Bulk first load: the SST files are built with the column families' table
+  options (partitioned index and filters, bloom filters) and Zstd instead of one index
   block per file and LZ4, so a bulk-loaded store reads like one loaded by
   transactions. The runs ingested into the last level are never compacted, so
   before this the largest family kept whole-file index blocks and LZ4 for good.
