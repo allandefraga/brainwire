@@ -257,15 +257,15 @@ returns keeps its identity entry, matched or not.
 `benchmarks/hybrid/` runs the design's goals G1 to G6 interleaved: a stored
 label A, a virtual label B and a link L from A to B, against the same query on
 an all-virtual graph, and stored queries with and without the attachment. Its
-README has the numbers measured on a 1,000,000-row dataset, M1 and M2 builds
-alternating. In short (M2, medians of 3 rounds on a shared machine): one stored
-key to its virtual neighbour as fast as the all-virtual graph (21.1 against
-20.6 ms), a lake-first query with `LIMIT 100` faster (52.1 against 117.6 ms),
-stored queries unchanged by the attachment, and counting the neighbours of
-10,000 stored keys 2.1x to 2.7x faster than M1 but still 2.6x the all-virtual
-count: most of what remains is the 10,000 entity-id lookups on the stored side
-(198 of 286 ms on a quieter run). An unanchored count over all 1,000,000 stored
-keys now finishes (M1 timed out at 30 s in two of three rounds) but takes 2 to
-6 s against about 0.1 s on the all-virtual graph: each 65,536-key batch scans
-the link and B tables once. G1 (the local cache) is not
-measured: link tables are not cached yet.
+README has the numbers measured on a 1,000,000-row dataset, M1 and the current
+build alternating. In short (medians of 3 rounds, load average about 4): one
+stored key to its virtual neighbour about as fast as the all-virtual graph
+(13.2 against 12.1 ms), a lake-first query with `LIMIT 100` faster (31.8
+against 48.4 ms), stored queries unchanged by the attachment, and counting the
+neighbours of 10,000 stored keys faster than on the all-virtual graph (51.9
+against 61.6 ms; M1 took 248.9 ms), now that the stored entity-id lookups are
+batched. Restricted to an ACL, that count takes 91.7 ms, 1.77x the
+unrestricted one (the all-virtual graph: 1.47x). An unanchored count over all
+1,000,000 stored keys takes about 1.5 s (M1: 4.4 s) against about 0.06 s on
+the all-virtual graph: each 65,536-key batch scans the link and B tables
+once. G1 (the local cache) is not measured: link tables are not cached yet.

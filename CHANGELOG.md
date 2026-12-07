@@ -8,15 +8,26 @@
   return only the properties a query reads; results of queries that name a
   stored label or a link, without aggregation, ordering or writes, page by
   PULL, so RUN answers before the fragment ends, a client that stops pulling
-  pauses it and a Bolt RESET or DISCARD ends it (queries that name only the
-  attached graph still run whole and are materialized); an attached virtual graph may be a `files` source (Parquet and
-  Delta, local or object storage), pinned per transaction. On 1,000,000-row
-  tables (3 interleaved rounds, shared machine), counting the virtual
-  neighbours of 10,000 stored keys went from 1,244 to 468 ms (all-virtual
-  count 134 ms, so still above the 2x goal: the 10,000 stored entity-id
-  lookups are most of what remains), and a count over every stored key
-  finishes in about 5 s where M1 timed out at 30 s.
-- Bulk first load: the SST files are built with the column families' table options
+  pauses it and a Bolt RESET or DISCARD ends it (a query made only of the
+  attached graph's labels and types still runs whole and is materialized); an
+  attached virtual graph may be a `files` source (Parquet and Delta, local or
+  object storage) or a live warehouse, pinned per transaction. On 1,000,000-row
+  tables (3 interleaved rounds against 0.31.0-beta.1, load average about 4),
+  counting the virtual neighbours of 10,000 stored keys went from 248.9 to
+  51.9 ms (all-virtual count 61.6 ms; with the batched entity-id anchor below),
+  and a count over every stored key from 4.4 to 1.5 s.
+- Stored reads: an entity-id anchor (`WHERE n.entity_id IN $ids` on a label)
+  resolves its ids with batched RocksDB point reads (1,024 keys per batch,
+  through the transaction's snapshot and its own uncommitted writes) and reads
+  the node rows in batches, with the same rows, order and ACL checks as
+  before. An `x IN $param` list of 32 or more items gets a hash index once the
+  same list has been probed 16 times in a query; the index is charged to the
+  query budget as an optional cache, and when the budget refuses it the list is
+  scanned as before. On 1,000,000 stored nodes (3 interleaved rounds against
+  0.31.0-beta.1), counting 10,000 ids went from 181.2 to 24.8 ms, 1,000 ids
+  from 4.37 to 2.43 ms; 100 ids and one id are unchanged (0.64 / 0.59 ms,
+  0.40 / 0.40 ms), and a label scan filtered by a 200-string `IN` list went
+  from 196.2 to 58.2 ms.- Bulk first load: the SST files are built with the column families' table options
   (partitioned index and filters, bloom filters) and Zstd instead of one index
   block per file and LZ4, so a bulk-loaded store reads like one loaded by
   transactions. The runs ingested into the last level are never compacted, so

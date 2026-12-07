@@ -48,6 +48,31 @@ G3b, an unanchored count over every A (`MATCH (a:A)-[:L]->(b:B) RETURN
 count(b)`), is measured beside the goals: it is the shape of rule 8, where the
 bind join receives every stored key.
 
+## Result, M2 with batched entity-id anchors (2026-12-07)
+
+The release candidate (M2, warehouse sources and the batched stored `IN`
+anchor merged) against v0.31.0-beta.1 (M1), `ab.sh` as above, 3 rounds,
+medians in ms, on a quieter machine (load average 3.6 to 5.1 at the end of
+each round).
+
+| Goal | M1 hybrid | M1 all-virtual | candidate hybrid | candidate all-virtual | Target | met |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| G2 one key, cache off | 13.4 | 12.9 | 13.2 | 12.1 | ≤ 1.2x | yes (1.09x) |
+| G3 10,000 ids, `count(b)` | 248.9 | 60.9 | 51.9 | 61.6 | ≤ 2x | yes (0.82x, 0.87x, 0.84x per round) |
+| G4 lake first, `LIMIT 100` | 31.3 | 51.6 | 31.8 | 48.4 | ≤ 1.2x | yes (0.66x) |
+| G5 restricted G2 / G3 / G4 | 13.5 / 297.4 / 32.6 | | 13.3 / 91.7 / 20.4 | | ≤ 1.25x unrestricted | G2 yes, G3 no (1.77x; all-virtual 1.47x), G4 yes |
+| G6 count / keyset / point (with the attachment) | 29.2 / 3.9 / 0.5 | | 34.6 / 3.5 / 0.4 | | within 3% of without (32.7 / 3.9 / 0.4) | within noise |
+| G3b every A, `count(b)` | 4,384 | 62.5 | 1,517 | 62.0 | none | |
+
+G3 is now faster on the hybrid graph than on the all-virtual one: the 10,000
+stored entity ids are resolved by batched point reads and the `IN` list is
+probed through a hash index, so the stored side no longer dominates. With
+G3 this fast, the restricted run's ACL work (in SQL and on the stored side)
+is a larger share, and G5's G3 is over its 1.25x target. A separate 5-round
+A/B of the stored G6 queries alone gave a count of 31.6 ms (M1) against
+32.7 ms (candidate), slower in each round by 0.3 to 5 ms; keyset and point
+lookups are equal.
+
 ## Result, M2 (2026-12-07)
 
 The same dataset and setup (A stored, B virtual with 11 mapped properties, L a
