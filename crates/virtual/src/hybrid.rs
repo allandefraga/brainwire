@@ -310,7 +310,7 @@ mod runtime {
     use brainwire_core::value::Value;
     use brainwire_cypher::ast::{Clause, Pattern, Query};
     use brainwire_cypher::exec::hybrid::{
-        AttachedType, Attachments, FragmentControl, FragmentExplain, Kept,
+        AttachedType, Attachments, ColumnKind, FragmentControl, FragmentExplain, Kept,
     };
     use brainwire_cypher::{ExecError, Out, QueryOutput};
     use std::borrow::Cow;
@@ -616,6 +616,29 @@ mod runtime {
         }
         fn clashes(&self, name: &str) -> bool {
             self.attached.clashes.contains(name)
+        }
+        fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
+            let a = &self.attached;
+            let Ok(graph) = &a.graph else {
+                return ColumnKind::Other;
+            };
+            let (table, column) = match (a.fragment.vertex(name), a.fragment.edge(name)) {
+                (Some(v), _) => (&v.table, v.properties.get(property)),
+                (None, Some(e)) => (&e.table, e.properties.get(property)),
+                _ => return ColumnKind::Other,
+            };
+            let Some(column) = column else {
+                return ColumnKind::Other;
+            };
+            match graph
+                .column_kind(table, column)
+                .or_else(|| a.extra.column_kind(table, column))
+            {
+                Some(ScalarKind::Integer | ScalarKind::Float) => ColumnKind::Number,
+                Some(ScalarKind::String) => ColumnKind::Text,
+                Some(ScalarKind::Boolean) => ColumnKind::Boolean,
+                _ => ColumnKind::Other,
+            }
         }
         fn fragment(
             &mut self,

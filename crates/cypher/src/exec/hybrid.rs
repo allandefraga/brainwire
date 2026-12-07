@@ -30,6 +30,16 @@ pub const FIRST_BATCH: usize = 64;
 /// Later batches; the attachment loads more than [`FIRST_BATCH`] keys into a key table.
 pub const BATCH: usize = 65_536;
 
+/// The kind of a mapped property's source column, as the attached graph describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Number,
+    Text,
+    Boolean,
+    /// Lists, unknown or undescribed columns, and names that are not mapped properties.
+    Other,
+}
+
 /// What backs a relationship type of the attached graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachedType {
@@ -55,9 +65,8 @@ impl SharedDeadline {
         Self(deadline.map(|d| (base, Arc::new(AtomicU64::new(nanos(d, base))))))
     }
     pub fn get(&self) -> Option<Instant> {
-        self.0
-            .as_ref()
-            .map(|(base, n)| *base + Duration::from_nanos(n.load(Ordering::Acquire)))
+        let (base, n) = self.0.as_ref()?;
+        base.checked_add(Duration::from_nanos(n.load(Ordering::Acquire)))
     }
     pub fn is_some(&self) -> bool {
         self.0.is_some()
@@ -67,6 +76,22 @@ impl SharedDeadline {
             n.store(nanos(d, *base), Ordering::Release);
         }
     }
+    /// No deadline until the next [`SharedDeadline::set`].
+    fn pause(&self) {
+        if let Some((_, n)) = &self.0 {
+            n.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
+/// Runs `emit` with the fragment's watchdog paused, then gives it the query's deadline again:
+/// a lazy RUN's `emit` can wait for the client's PULL (not counted, as for stored results),
+/// and the query thread checks its own deadline meanwhile.
+fn paused<T>(control: &FragmentControl<'_>, ctx: &Context<'_, '_>, emit: impl FnOnce() -> T) -> T {
+    control.deadline.pause();
+    let result = emit();
+    control.deadline.set(ctx.budget.deadline());
+    result
 }
 
 fn nanos(deadline: Instant, base: Instant) -> u64 {
@@ -78,7 +103,10 @@ fn nanos(deadline: Instant, base: Instant) -> u64 {
 pub struct FragmentControl<'a> {
     pub deadline: SharedDeadline,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Bytes a row needs while it is converted.
     pub charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+    /// Bytes kept until the fragment ends (the attachment's per-entity id table).
+    pub keep: &'a dyn Fn(usize) -> Result<(), ExecError>,
 }
 
 /// Per label or relationship type a fragment reads: the properties its rows must carry (design
@@ -132,6 +160,15 @@ pub fn needs(query: &Query) -> Needs {
             Expr::Var(v) | Expr::MapProjection { var: v, .. } => {
                 out.names.insert(v.clone(), None);
             }
+            // A node reached through a relationship or a path has no variable of its own.
+            Expr::Call { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "startnode" | "endnode" | "nodes" | "relationships"
+                ) =>
+            {
+                out.all = true;
+            }
             _ => {}
         }
         for c in children(e) {
@@ -142,7 +179,7 @@ pub fn needs(query: &Query) -> Needs {
     for e in query_exprs(query) {
         walk(e, &mut out);
     }
-    out.all = query
+    out.all |= query
         .clauses
         .iter()
         .chain(query.unions.iter().flat_map(|(_, c)| c))
@@ -196,6 +233,12 @@ pub trait Attachments: Send {
     /// it fails) instead of letting the stored side win.
     fn clashes(&self, _name: &str) -> bool {
         false
+    }
+    /// The kind of property `property` of label or type `name`: aggregates whose result
+    /// depends on it (`sum`, `avg`, `min`, `max`) are pushed only over the kinds where SQL
+    /// and the row path agree.
+    fn column_kind(&self, _name: &str, _property: &str) -> ColumnKind {
+        ColumnKind::Other
     }
     /// The SQL of a fragment, without running it.
     fn explain(
@@ -312,6 +355,9 @@ impl Run {
     }
     pub(super) fn check(&self) -> Result<(), ExecError> {
         self.attach.borrow_mut().check()
+    }
+    fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
+        self.attach.borrow().column_kind(name, property)
     }
     pub(super) fn graph(&self) -> String {
         self.attach.borrow().graph().to_string()
@@ -444,16 +490,18 @@ impl Arena {
                     added.insert(k, v);
                 }
             }
-            let bytes = budget::map_bytes(&added);
-            if !added.is_empty() {
-                node.props.extend(added);
-                self.touched.push((true, index));
+            if added.is_empty() {
+                return Ok((*id, 0));
             }
+            let bytes = budget::map_bytes(&added);
+            node.props.extend(added);
+            self.touched.push((true, index));
             return Ok((*id, bytes));
         }
         let id = NodeId::new(PARTITION, TypeId(0), self.nodes.len() as u64)
             .map_err(|e| ExecError::Semantic(format!("virtual node id: {e:?}")))?;
-        let bytes = 64 + element.len() * 2 + budget::map_bytes(&out.props);
+        // The entry, its two copies of the element id, the label and the id map's slot.
+        let bytes = 160 + element.len() * 2 + out.label.len() + budget::map_bytes(&out.props);
         self.touched.push((true, self.nodes.len()));
         self.node_ids.insert(element.clone(), id);
         self.nodes.push(VNode {
@@ -465,20 +513,29 @@ impl Arena {
     }
 
     fn rel(&mut self, out: RelationshipOut, start: NodeId, end: NodeId) -> (Relationship, usize) {
+        let mut bytes = 0;
         let index = match self.rel_ids.get(&out.element_id) {
             Some(i) => {
                 // Properties dropped by a strip, or read by another fragment, come back.
                 let rel = &mut self.rels[*i as usize];
-                let before = rel.props.len();
+                let mut added = BTreeMap::new();
                 for (k, v) in out.props {
-                    rel.props.entry(k).or_insert(v);
+                    if !rel.props.contains_key(&k) {
+                        added.insert(k, v);
+                    }
                 }
-                if rel.props.len() != before {
+                if !added.is_empty() {
+                    bytes = budget::map_bytes(&added);
+                    rel.props.extend(added);
                     self.touched.push((false, *i as usize));
                 }
                 *i
             }
             None => {
+                bytes = 160
+                    + out.element_id.len() * 2
+                    + out.rel_type.len()
+                    + budget::map_bytes(&out.props);
                 self.touched.push((false, self.rels.len()));
                 let i = self.rels.len() as u64;
                 self.rel_ids.insert(out.element_id.clone(), i);
@@ -492,7 +549,6 @@ impl Arena {
                 i
             }
         };
-        let bytes = 64 + budget::map_bytes(&self.rels[index as usize].props);
         (
             Relationship {
                 source: start,
@@ -561,11 +617,30 @@ pub(super) struct Boundary {
 fn control<'a>(
     ctx: &Context<'_, '_>,
     charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+    keep: &'a dyn Fn(usize) -> Result<(), ExecError>,
 ) -> FragmentControl<'a> {
     FragmentControl {
         deadline: SharedDeadline::new(ctx.budget.deadline()),
         cancel: ctx.budget.cancellation(),
         charge,
+        keep,
+    }
+}
+
+/// Retains what a fragment keeps until it ends; `release` gives it back afterwards.
+struct KeptBytes<'c, 'a, 'db> {
+    ctx: &'c Context<'a, 'db>,
+    bytes: std::cell::Cell<usize>,
+}
+
+impl KeptBytes<'_, '_, '_> {
+    fn keep(&self, bytes: usize) -> Result<(), ExecError> {
+        self.ctx.budget.retain(bytes)?;
+        self.bytes.set(self.bytes.get() + bytes);
+        Ok(())
+    }
+    fn release(&self) {
+        self.ctx.budget.release(self.bytes.take());
     }
 }
 
@@ -624,6 +699,9 @@ fn convert(
             values[i] = Val::Rel(rel);
         }
     }
+    if !run.strip.get() {
+        arena.touched.clear();
+    }
     drop(arena);
     ctx.budget.retain(charged)?;
     Ok(values)
@@ -676,14 +754,16 @@ fn partials(remote: &RemotePlan, outs: Vec<Out>) -> Result<Vec<Val>, ExecError> 
     let mut values = vec![];
     for p in &remote.partial {
         let first = next()?;
-        values.push(if p.columns == 2 {
-            match next()? {
+        values.push(match (p.kind, p.columns) {
+            (Partial::Avg, 2) => match next()? {
                 Val::Int(0) | Val::Null => Val::Null,
-                n if p.kind == Partial::Avg => Val::List(vec![first, n]),
+                n => Val::List(vec![first, n]),
+            },
+            (_, 2) => match next()? {
+                Val::Int(0) | Val::Null => Val::Null,
                 _ => first,
-            }
-        } else {
-            first
+            },
+            _ => first,
         });
     }
     Ok(values)
@@ -876,9 +956,14 @@ fn join(
     let mut stop = false;
     // Collected fragment rows by key, in fragment order (when not streaming).
     let mut matched: HashMap<String, Vec<Vec<Val>>> = HashMap::new();
+    let kept = KeptBytes {
+        ctx,
+        bytes: Default::default(),
+    };
     if !buffer.keys.is_empty() {
         let charge = transient(ctx);
-        let control = control(ctx, &charge);
+        let keep = |bytes| kept.keep(bytes);
+        let control = control(ctx, &charge, &keep);
         let mut attach = run.attach.borrow_mut();
         attach.fragment(
             &remote.query,
@@ -910,17 +995,17 @@ fn join(
                     let row = buffer.rows[i].0.clone();
                     if let Some(next) = bind(ctx, remote, row, values.clone(), Some(*id))? {
                         found[i] = true;
-                        if !emitted(emit(next), &mut stop)? {
+                        if !emitted(paused(&control, ctx, || emit(next)), &mut stop)? {
                             return Ok(false);
                         }
                     }
                 }
-                control.deadline.set(ctx.budget.deadline());
                 run.strip(ctx);
                 Ok(true)
             },
         )?;
     }
+    kept.release();
     if stop {
         return Err(Flow::Stop);
     }
@@ -992,9 +1077,14 @@ fn anchor(
         }
         Ok(())
     };
+    let kept = KeptBytes {
+        ctx,
+        bytes: Default::default(),
+    };
     {
         let charge = transient(ctx);
-        let control = control(ctx, &charge);
+        let keep = |bytes| kept.keep(bytes);
+        let control = control(ctx, &charge, &keep);
         let mut attach = run.attach.borrow_mut();
         let boundary = remote.boundary.as_ref().map(|b| b.var.as_str());
         attach.fragment(
@@ -1018,20 +1108,23 @@ fn anchor(
                         pending_partial.push(next);
                         return Ok(true);
                     }
-                    return emitted(emit(next), &mut stop);
+                    return emitted(paused(&control, ctx, || emit(next)), &mut stop);
                 }
                 let values = convert(ctx, remote, outs, stored)?;
                 if !streams {
                     pending.push((stored, values));
                     return Ok(true);
                 }
-                let more = emitted(each(stored, values, &mut found, emit), &mut stop)?;
-                control.deadline.set(ctx.budget.deadline());
+                let more = emitted(
+                    paused(&control, ctx, || each(stored, values, &mut found, emit)),
+                    &mut stop,
+                )?;
                 run.strip(ctx);
                 Ok(more)
             },
         )?;
     }
+    kept.release();
     if stop {
         return Err(Flow::Stop);
     }
@@ -2072,12 +2165,26 @@ impl Planner<'_, '_, '_> {
             if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
                 continue;
             }
-            let Some(items) = agg
-                .aggs
-                .iter()
-                .map(|s| partial_items(s, &island))
-                .collect::<Option<Vec<_>>>()
-            else {
+            let items = {
+                let query = &r.query;
+                let run = self.ctx.hybrid;
+                // The source column's kind behind `var.prop`, when `var` has one label or type.
+                let kind = |e: &Expr| match (e, run) {
+                    (Expr::Prop(base, prop), Some(run)) => match (base.as_ref(), query) {
+                        (Expr::Var(v), q) => match names_of(q, v).as_slice() {
+                            [name] => run.column_kind(name, prop),
+                            _ => ColumnKind::Other,
+                        },
+                        _ => ColumnKind::Other,
+                    },
+                    _ => ColumnKind::Other,
+                };
+                agg.aggs
+                    .iter()
+                    .map(|s| partial_items(s, &island, &kind))
+                    .collect::<Option<Vec<_>>>()
+            };
+            let Some(items) = items else {
                 continue;
             };
             let Some(Clause::Return(projection)) = r.query.clauses.get_mut(1) else {
@@ -2128,8 +2235,37 @@ fn filter_only(op: &Op, island: &BTreeSet<String>) -> bool {
         })
 }
 
-/// The fragment columns that compute `spec` per key, and how they fold.
-fn partial_items(spec: &AggSpec, island: &BTreeSet<String>) -> Option<(Partial, Vec<Expr>)> {
+/// The labels or types of `var` in a fragment's patterns.
+fn names_of(query: &Query, var: &str) -> Vec<String> {
+    let mut out = vec![];
+    for c in &query.clauses {
+        if let Clause::Match { patterns, .. } = c {
+            for p in patterns {
+                for n in node_pats(p) {
+                    if n.var.as_deref() == Some(var) {
+                        out.extend(n.labels.iter().cloned());
+                    }
+                }
+                for (r, _) in &p.hops {
+                    if r.var.as_deref() == Some(var) {
+                        out.extend(r.types.iter().cloned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The fragment columns that compute `spec` per key, and how they fold. `kind` gives the
+/// source column behind an argument: `sum` and `avg` are pushed over numbers only and
+/// `min`/`max` over numbers, text and booleans, so SQL never accepts or refuses a type the
+/// row path would not (`DISTINCT` values fold through the row path's own checks).
+fn partial_items(
+    spec: &AggSpec,
+    island: &BTreeSet<String>,
+    kind: &dyn Fn(&Expr) -> ColumnKind,
+) -> Option<(Partial, Vec<Expr>)> {
     let call = |name: &str, distinct: bool, arg: Expr| Expr::Call {
         name: name.into(),
         distinct,
@@ -2152,15 +2288,21 @@ fn partial_items(spec: &AggSpec, island: &BTreeSet<String>) -> Option<(Partial, 
         ("count" | "sum" | "avg" | "min" | "max", true) if prop => {
             (Partial::Distinct, vec![call("collect", true, a())])
         }
-        ("sum", false) if prop => (
+        ("sum", false) if prop && kind(arg) == ColumnKind::Number => (
             Partial::Value,
             vec![call("sum", false, a()), call("count", false, a())],
         ),
-        ("avg", false) if prop => (
+        // The row path adds floats: an integer sum could overflow where it does not.
+        ("avg", false) if prop && kind(arg) == ColumnKind::Number => (
             Partial::Avg,
-            vec![call("sum", false, a()), call("count", false, a())],
+            vec![
+                call("sum", false, call("tofloat", false, a())),
+                call("count", false, a()),
+            ],
         ),
-        ("min" | "max", false) if prop => (Partial::Value, vec![call(&spec.func, false, a())]),
+        ("min" | "max", false) if prop && kind(arg) != ColumnKind::Other => {
+            (Partial::Value, vec![call(&spec.func, false, a())])
+        }
         _ => return None,
     })
 }
@@ -2500,6 +2642,7 @@ pub(super) fn run_whole(
         deadline: SharedDeadline::new(budget.deadline()),
         cancel: budget.cancellation(),
         charge: &charge,
+        keep: &charge,
     };
     let output = run.attach.borrow_mut().whole(query, params, &control)?;
     for row in &output.rows {
