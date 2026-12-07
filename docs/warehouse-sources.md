@@ -133,7 +133,9 @@ comparisons) runs locally: the local statement re-applies every filter, so
 pushdown only reduces what is fetched.
 
 `EXPLAIN` shows the local SQL followed by one line per scan,
-`-- bw_scan_0 <- SELECT ... FROM ... WHERE ...`, values as placeholders.
+`-- bw_scan_0 <- SELECT ... FROM ... WHERE ...`, values as placeholders. It
+reads nothing from the warehouse, so the semi-join lists, which depend on the
+rows fetched, are not shown.
 
 ## Row cap
 

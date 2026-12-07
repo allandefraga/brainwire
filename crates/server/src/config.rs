@@ -1859,6 +1859,7 @@ mod tests {
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_MEMORY_MIB", "512"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "4"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_SPILL_MIB", "128"),
+                ("BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_MAX_ROWS", "5000"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
                 ("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "3"),
                 ("BRAINWIRE_MEMORY_CACHE", "1GiB"),
@@ -1882,6 +1883,7 @@ mod tests {
         assert_eq!(loaded.config.server.shutdown_grace_ms, 20000);
         assert!(loaded.config.server.relationship_indexes);
         assert_eq!(loaded.config.server.fulltext_build_threads, 3);
+        assert_eq!(loaded.config.server.virtual_warehouse_max_rows, 5000);
         assert_eq!(
             loaded.config.server.auth_file.as_deref(),
             Some(Path::new("/run/secrets/policy.json"))

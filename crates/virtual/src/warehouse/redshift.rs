@@ -104,6 +104,9 @@ impl Redshift {
         })
     }
 
+    /// The `postgres` crate drives its own runtime, which panics inside another one (the
+    /// server opens graphs and may run queries on runtime threads): every call goes through
+    /// a plain thread.
     fn connect(&self) -> Result<Client, VirtualError> {
         let password = std::env::var("PGPASSWORD")
             .ok()
@@ -124,11 +127,22 @@ impl Redshift {
             .application_name("brainwire")
             .connect_timeout(Duration::from_secs(15));
         if is_loopback(&self.host) {
-            c.connect(NoTls).map_err(pg)
+            off_runtime(|| c.connect(NoTls)).map_err(pg)
         } else {
             c.ssl_mode(postgres::config::SslMode::Require);
-            c.connect(tls()?).map_err(pg)
+            let tls = tls()?;
+            off_runtime(|| c.connect(tls)).map_err(pg)
         }
+    }
+
+    /// Rows of one statement on a connection of its own (closed off any runtime, too).
+    fn rows_of(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, VirtualError> {
+        let client = self.connect()?;
+        off_runtime(move || {
+            let mut client = client;
+            client.simple_query(sql).map(text_rows)
+        })
+        .map_err(pg)
     }
 
     /// Column name, DuckDB type and whether it is text, from `information_schema.columns`.
@@ -151,8 +165,7 @@ impl Redshift {
              FROM information_schema.columns WHERE table_schema = {schema} AND table_name = {table} \
              ORDER BY ordinal_position"
         );
-        let mut client = self.connect()?;
-        let rows = text_rows(client.simple_query(&sql).map_err(pg)?);
+        let rows = self.rows_of(&sql)?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -166,8 +179,7 @@ impl Redshift {
     }
 
     pub(crate) fn count(&self, sql: &str) -> Result<u64, VirtualError> {
-        let mut client = self.connect()?;
-        let rows = text_rows(client.simple_query(sql).map_err(pg)?);
+        let rows = self.rows_of(sql)?;
         rows.first()
             .and_then(|r| r.first().cloned().flatten())
             .and_then(|n| n.parse().ok())
@@ -175,14 +187,18 @@ impl Redshift {
     }
 
     pub(crate) fn begin(&self) -> Result<Session, VirtualError> {
-        let mut client = self.connect()?;
-        client.batch_execute(BEGIN).map_err(pg)?;
         let tls = if is_loopback(&self.host) {
             None
         } else {
             Some(tls()?)
         };
-        Ok(Session { client, tls })
+        let mut session = Session {
+            client: Some(self.connect()?),
+            tls,
+        };
+        let client = session.client.as_mut().expect("connected");
+        off_runtime(|| client.batch_execute(BEGIN)).map_err(pg)?;
+        Ok(session)
     }
 }
 
@@ -276,15 +292,36 @@ fn text_rows(messages: Vec<SimpleQueryMessage>) -> Vec<Vec<Option<String>>> {
         .collect()
 }
 
+/// Runs `f` on a plain thread: a runtime the `postgres` crate starts (or drops) inside another
+/// runtime's thread panics.
+fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        s.spawn(f)
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
 pub(crate) struct Session {
-    client: Client,
+    /// `None` only while dropping.
+    client: Option<Client>,
     tls: Option<MakeRustlsConnect>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Closing the connection drops its runtime: off any runtime thread.
+        if let Some(c) = self.client.take() {
+            off_runtime(move || drop(c));
+        }
+    }
 }
 
 impl Session {
     /// Runs `sql` in the transaction; a deadline or cancellation cancels it on the server.
     pub(crate) fn query(&mut self, sql: &str, stop: &Stop) -> Result<Rows, VirtualError> {
-        let token = self.client.cancel_token();
+        let client = self.client.as_mut().expect("open until dropped");
+        let token = client.cancel_token();
         let tls = self.tls.clone();
         let done = std::sync::atomic::AtomicBool::new(false);
         let (result, fired) = std::thread::scope(|scope| {
@@ -301,10 +338,11 @@ impl Session {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             });
-            let r = self.client.simple_query(sql);
+            let r = scope.spawn(|| client.simple_query(sql)).join();
             done.store(true, std::sync::atomic::Ordering::Release);
             (r, watcher.join().ok().flatten())
         });
+        let result = result.unwrap_or_else(|p| std::panic::resume_unwind(p));
         if let Some(e) = fired {
             return Err(e);
         }

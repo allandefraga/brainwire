@@ -93,7 +93,8 @@ def main():
 
         def timed(db, title, query):
             with driver.session(database=db) as s:
-                plan = s.run("EXPLAIN " + query, k=key).single()
+                # One row on a virtual graph; one row per operator on a hybrid graph.
+                plan = [r.data() for r in s.run("EXPLAIN " + query, k=key)]
                 t = time.monotonic()
                 rows = [r.data() for r in s.run(query, k=key)]
                 ms = (time.monotonic() - t) * 1000
@@ -101,11 +102,9 @@ def main():
             print("   ", query)
             for r in rows[:5]:
                 print("   ", r)
-            sql = plan.get("sql") if "sql" in plan.keys() else None
-            if sql:
-                print("   pushed:", "\n    ".join(line for line in sql.splitlines() if line.startswith("--")))
-            else:
-                print("   plan:", plan.data())
+            pushed = [line for p in plan for line in (p.get("sql") or "").splitlines()
+                      if line.startswith("--")]
+            print("   pushed:", "\n    ".join(pushed) if pushed else plan)
 
         prop = next(iter(node.get("properties") or {key_col: key_col}))
         timed("wh", "lookup", f"MATCH (n:{label} {{entity_id: $k}}) RETURN n.{prop} AS v")

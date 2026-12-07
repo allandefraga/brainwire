@@ -465,3 +465,21 @@ fn semi_joins_return_the_oracle_rows() {
     );
     assert_eq!(out, oracle);
 }
+
+/// The server opens graphs (and may run queries) on async runtime threads; the PostgreSQL
+/// client starts its own runtime, which must never happen on such a thread.
+#[test]
+fn a_redshift_graph_opens_and_reads_inside_an_async_runtime() {
+    let Some(e) = env() else { return };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let out = rt.block_on(async {
+        let g = e.graph("rs", &e.redshift(), false).unwrap();
+        let mut txn = g.begin(None).unwrap();
+        let r = try_run(&mut txn, "MATCH (c:Customer {id: 3}) RETURN c.name").unwrap();
+        drop(txn);
+        r
+    });
+    assert_eq!(out.len(), 1);
+}

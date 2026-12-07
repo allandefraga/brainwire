@@ -29,3 +29,5 @@ duckdb = ["dep:duckdb", "dep:tempfile", "dep:brainwire-store", "dep:postgres", "
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+# A warehouse test runs inside an async runtime, as the server opens graphs.
+tokio.workspace = true
