@@ -156,8 +156,17 @@ pub struct Database {
 }
 
 fn family_options(res: &Resources) -> Options {
+    table_options(Some(&res.cache))
+}
+
+/// The options of a column family, and of the SST files the bulk loader builds
+/// (no cache there: a writer has none), so a bulk-loaded store reads like one
+/// loaded by transactions.
+pub(crate) fn table_options(cache: Option<&Cache>) -> Options {
     let mut block = BlockBasedOptions::default();
-    block.set_block_cache(&res.cache);
+    if let Some(cache) = cache {
+        block.set_block_cache(cache);
+    }
     block.set_block_size(16 * 1024);
     // Index and filter blocks are charged to the shared block cache instead
     // of living, unbounded, beside every open SST, so a store many times

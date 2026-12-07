@@ -20,7 +20,7 @@ use brainwire_core::codec::{encode_row, Row};
 use brainwire_core::ids::{EdgeId, EdgeTypeId, NodeId, TypeId};
 use brainwire_core::schema::{Catalog, EdgeType, NodeType};
 use brainwire_core::value::Value;
-use rocksdb::{BlockBasedOptions, DBCompressionType, IngestExternalFileOptions, Options};
+use rocksdb::{DBCompressionType, IngestExternalFileOptions, Options};
 
 use crate::db::{Database, StoreError};
 use crate::graph::{
@@ -142,12 +142,12 @@ impl Sorter {
     }
 }
 
+/// Same table options as the column families. Runs ingested into the last
+/// level are never compacted, so they get the bottommost compression (Zstd)
+/// here: `SstFileWriter` writes one compression for the whole file.
 fn sst_options() -> Options {
-    let mut block = BlockBasedOptions::default();
-    block.set_block_size(16 * 1024);
-    let mut opts = Options::default();
-    opts.set_block_based_table_factory(&block);
-    opts.set_compression_type(DBCompressionType::Lz4);
+    let mut opts = crate::db::table_options(None);
+    opts.set_compression_type(DBCompressionType::Zstd);
     opts
 }
 
@@ -1054,6 +1054,55 @@ mod tests {
             check_invariants(&bulk_db).unwrap();
             assert!(!b.path().join(SCRATCH_DIR).exists());
         }
+    }
+
+    /// Index layout and compression of every SST in a store directory, read from
+    /// the properties block (written uncompressed): the top-level index size
+    /// exists only for a partitioned index, and `rocksdb.compression_name` is
+    /// `BuiltinV2;<hex compression type>;`.
+    fn sst_properties(dir: &Path) -> Vec<(bool, String)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+            .map(|p| {
+                let bytes = std::fs::read(&p).unwrap();
+                let find = |needle: &[u8]| bytes.windows(needle.len()).position(|w| w == needle);
+                let compression = find(b"BuiltinV2;").map_or(String::new(), |at| {
+                    String::from_utf8_lossy(&bytes[at..at + 13]).into_owned()
+                });
+                (find(b"level.index.size").is_some(), compression)
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    #[test]
+    fn bulk_sst_files_use_the_table_options_of_the_column_families() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_ra, txn_db, catalog) = open(a.path());
+        load_by_transactions(&txn_db, &catalog);
+        for name in COLUMN_FAMILIES {
+            let cf = txn_db.cf(name).unwrap();
+            txn_db.db.flush_cf(cf).unwrap();
+            // Force: a lone file would otherwise be moved down without rewriting.
+            let mut compact = rocksdb::CompactOptions::default();
+            compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
+            txn_db
+                .db
+                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+        }
+        let (_rb, mut bulk_db, catalog) = open(b.path());
+        let mut load = bulk_loader(&bulk_db, &catalog, DEFAULT_BUDGET);
+        feed(&mut load);
+        let prepared = load.finish().unwrap();
+        bulk_db.publish_bulk(prepared).unwrap();
+        let (expected, actual) = (sst_properties(a.path()), sst_properties(b.path()));
+        let zstd = vec![(true, "BuiltinV2;07;".to_string())];
+        assert_eq!(expected, zstd, "the transactional store");
+        assert_eq!(actual, expected, "the bulk-loaded store");
     }
 
     #[test]
