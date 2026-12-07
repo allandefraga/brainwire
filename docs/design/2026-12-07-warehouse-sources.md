@@ -43,6 +43,10 @@ own (not read through `bw_iso`):
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns only (string order
   depends on the warehouse collation, so string ranges stay local);
 - the hybrid bind join's key list, as chunked `IN` lists;
+- a semi-join: scans are fetched anchored ones first, and an equality join to
+  an already fetched scan restricts the next one to its distinct values (`IN`,
+  at most 10,000), so an anchored hop reads only the neighbourhood (added during
+  M1: without it every hop fetches whole edge tables and hits the cap);
 - `CAST(key AS VARCHAR) = value` (an `entity_id` anchor) as an equality on the key;
 - `LIMIT` (plus `OFFSET`) when the reference is the only table of a select with
   no other filter, grouping, ordering, `DISTINCT` or aggregate, and no ACL filter.

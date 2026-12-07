@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Warehouse sources (experimental): a virtual graph can read Amazon Redshift
+  (PostgreSQL protocol, simple queries, TLS) and Databricks SQL (Statement
+  Execution API, Arrow results) live, one snapshot per transaction (a Redshift
+  read-only transaction; a Delta version per table on Databricks), ACL on every
+  row. Each table reference is a scan with its columns, own-column filters,
+  semi-join key lists and `LIMIT` pushed; DuckDB computes the rest. A scan over
+  `server.virtual_warehouse_max_rows` (default 1,000,000) fails with a client
+  error. Credentials only from the environment (`PGPASSWORD` or `~/.pgpass`;
+  `DATABRICKS_TOKEN` or OAuth M2M). Hybrid graphs can attach such a graph.
+  Tested against PostgreSQL 16 and a mock of the Databricks API
+  (`scripts/warehouse_it.sh`), not against real accounts;
+  `scripts/warehouse_live_check.sh` checks your own. See
+  [warehouse sources](docs/warehouse-sources.md).
+
 ## 0.31.0-beta.1 — experimental candidate
 
 - `vgraph materialize` no longer hashes every source row on a run that can tell

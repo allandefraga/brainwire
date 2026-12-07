@@ -1,0 +1,19 @@
+{
+  "version": "1",
+  "source": {
+    "kind": "redshift",
+    "host": "examplecluster.abc123.us-east-1.redshift.amazonaws.com",
+    "port": 5439,
+    "database": "dev",
+    "user": "graph_reader",
+    "tables": {"items": "public.your_small_table"}
+  },
+  "nodes": [
+    {"label": "Item", "table": "items", "key": ["id"], "properties": {"name": "name"}}
+  ],
+  "edges": [
+    {"type": "SAME_ROW", "table": "items", "key": ["id"],
+     "source": {"label": "Item", "columns": ["id"]},
+     "target": {"label": "Item", "columns": ["id"]}}
+  ]
+}
