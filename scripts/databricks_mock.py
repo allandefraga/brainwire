@@ -112,6 +112,10 @@ def execute(stmt):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Keep-alive, as the real API: an HTTP/1.0 reply without `Connection: close` lets the client
+    # pool a connection this server has closed, and a later request on it fails at random.
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, *a):
         pass
 
@@ -175,28 +179,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path
+        # Read the body before any reply: on a kept-alive connection an unread body would be
+        # taken for the next request.
+        data = self.body()
         if path == "/oidc/v1/token":
             want = base64.b64encode(f"{CLIENT[0]}:{CLIENT[1]}".encode()).decode()
             if not CLIENT[0] or self.headers.get("Authorization") != f"Basic {want}":
                 return self.reply(401, {"error": "invalid_client"})
             return self.reply(200, {"access_token": TOKEN, "token_type": "Bearer", "expires_in": 3600})
         if path == "/mock/config":
-            STATE.update(json.loads(self.body()))
+            STATE.update(json.loads(data))
             return self.reply(200, {})
         if path == "/mock/load":
-            req = json.loads(self.body())
+            req = json.loads(data)
             with LOCK:
                 load(req["path"], req["schema"])
             return self.reply(200, {})
         if path == "/mock/commit":
-            req = json.loads(self.body())
+            req = json.loads(data)
             with LOCK:
                 commit(req["table"], req["sql"])
             return self.reply(200, {})
         if not self.authorized():
             return
         if path == "/api/2.0/sql/statements":
-            req = json.loads(self.body())
+            req = json.loads(data)
             sid = str(uuid.uuid4())
             STATE["seen"].append({"id": sid, "statement": req["statement"], "format": req.get("format"),
                                   "disposition": req.get("disposition"),
