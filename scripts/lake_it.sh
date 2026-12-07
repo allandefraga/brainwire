@@ -58,9 +58,9 @@ LOG=$(mktemp)
 cargo test -p brainwire-virtual --features duckdb --locked --test lake -- --test-threads=1 --nocapture 2>&1 | tee "$LOG"
 # A hybrid graph whose attachment reads the Redshift-shaped slices from MinIO.
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire \
-  hybrid_tests::lake_it_hybrid_over_object_storage -- --exact --nocapture 2>&1 | tee -a "$LOG"
+  hybrid_tests::lake_it_hybrid_over_object_storage -- --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a lake test skipped" >&2; exit 1; }
-grep -q 'test hybrid_tests::lake_it_hybrid_over_object_storage ... ok' "$LOG" ||
+grep -q 'hybrid_tests::lake_it_hybrid_over_object_storage ... ok' "$LOG" ||
   { echo "the hybrid lake test did not run" >&2; exit 1; }
 rm -f "$LOG"
 
