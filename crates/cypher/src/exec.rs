@@ -730,6 +730,17 @@ impl<'db> QueryTransaction<'db> {
             };
             env.budget
                 .set_cancellation(std::sync::Arc::clone(&cancellation));
+            if env.hybrid.is_some() {
+                // Virtual values live in this RUN's arena: rows stream with their entities,
+                // so RUN answers before the first fragment and the client paces it.
+                if fields(&part.columns) {
+                    let streamed = run::stream_part_leased(&env.ctx(txn), env, part, rows);
+                    if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                        streamed?;
+                    }
+                }
+                return Ok((LazyRun::Streamed, false));
+            }
             if let Some(scan) = parallel::streaming_scan(&env.ctx(txn), &part.ops)? {
                 if fields(&part.columns) {
                     parallel::stream_leased(&env.ctx(txn), part, scan, &cancellation, rows)?;

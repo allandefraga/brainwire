@@ -313,10 +313,10 @@ impl VirtualTxn {
         let result = std::thread::scope(|scope| {
             if control.deadline.is_some() || control.cancel.is_some() {
                 let (done, fired, interrupt) = (&done, &fired, &interrupt);
-                let (deadline, cancel) = (control.deadline, control.cancel.clone());
+                let (deadline, cancel) = (control.deadline.clone(), control.cancel.clone());
                 scope.spawn(move || {
                     while !done.load(Ordering::Acquire) {
-                        let late = deadline.is_some_and(|d| Instant::now() >= d);
+                        let late = deadline.get().is_some_and(|d| Instant::now() >= d);
                         let cancelled = cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
                         if late || cancelled {
                             fired.store(true, Ordering::Release);
@@ -346,7 +346,7 @@ impl VirtualTxn {
             self.restart_source();
             return Err(VirtualError::TimedOut);
         }
-        result.map_err(|e| self.source_error(e, control.deadline))?;
+        result.map_err(|e| self.source_error(e, control.deadline.get()))?;
         Ok(fields(&t))
     }
 

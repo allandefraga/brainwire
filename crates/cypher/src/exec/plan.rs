@@ -253,6 +253,22 @@ pub(super) struct AggSpec {
     /// The constant percentile of `percentileCont` / `percentileDisc`.
     pub fraction: Option<Expr>,
     pub slot: usize,
+    /// Hybrid graphs (rule 7): `arg` reads a per-key partial computed in a fragment, folded
+    /// in as this says instead of as one value.
+    pub partial: Option<Partial>,
+}
+
+/// How a fragment's per-key partial aggregate folds into the local one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Partial {
+    /// A count, added.
+    Count,
+    /// A sum, minimum or maximum (null when the key had no value), folded like one value.
+    Value,
+    /// `[sum, count]`, for `avg`.
+    Avg,
+    /// The key's distinct values, each folded through the aggregate's seen-set.
+    Distinct,
 }
 
 pub(super) struct WritePattern {
@@ -304,6 +320,8 @@ pub(super) struct Planner<'c, 'a, 'db> {
     pub(super) virtual_vars: BTreeSet<String>,
     /// Remote operators planned so far.
     pub(super) remotes: usize,
+    /// Hybrid graphs: the properties each variable name is read for (`None`: read whole).
+    pub(super) needs: super::hybrid::Needs,
 }
 
 /// Variables an expression reads (excluding list-comprehension locals).
@@ -436,6 +454,11 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
         hidden: 0,
         virtual_vars: BTreeSet::new(),
         remotes: 0,
+        needs: if ctx.hybrid.is_some() {
+            super::hybrid::needs(query)
+        } else {
+            Default::default()
+        },
     };
     let mut parts = vec![planner.part(&query.clauses, query.unions.is_empty())?];
     let mut union_all = vec![];
@@ -454,6 +477,11 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
     }
     if parts.len() > 1 && parts.iter().any(|p| p.ops.iter().any(Op::is_write)) {
         return Err(unsupported("writes inside UNION"));
+    }
+    if planner.remotes > 0 {
+        for part in &mut parts {
+            planner.push_aggregates(&mut part.ops);
+        }
     }
     let mut plan = Plan {
         parts,
@@ -1130,6 +1158,7 @@ impl Planner<'_, '_, '_> {
                     arg: None,
                     fraction: None,
                     slot,
+                    partial: None,
                 });
                 Expr::Var(self.slot_name(slot))
             }
@@ -1161,6 +1190,7 @@ impl Planner<'_, '_, '_> {
                     arg: Some(arg),
                     fraction,
                     slot,
+                    partial: None,
                 });
                 Expr::Var(self.slot_name(slot))
             }

@@ -310,9 +310,10 @@ mod runtime {
     use brainwire_core::value::Value;
     use brainwire_cypher::ast::{Clause, Pattern, Query};
     use brainwire_cypher::exec::hybrid::{
-        AttachedType, Attachments, FragmentControl, FragmentExplain,
+        AttachedType, Attachments, FragmentControl, FragmentExplain, Kept,
     };
     use brainwire_cypher::{ExecError, Out, QueryOutput};
+    use std::borrow::Cow;
     use std::sync::Arc;
 
     /// A stored graph's attachment, shared by its transactions. `graph` is the attached
@@ -534,6 +535,26 @@ mod runtime {
         }
     }
 
+    /// The fragment mapping with each projected label's and type's properties cut to what the
+    /// plan reads: the SQL returns no other column.
+    fn project<'m>(mapping: &'m VirtualMapping, projection: &Kept) -> Cow<'m, VirtualMapping> {
+        if projection.is_empty() {
+            return Cow::Borrowed(mapping);
+        }
+        let mut m = mapping.clone();
+        for n in &mut m.nodes {
+            if let Some(keep) = projection.get(&n.label) {
+                n.properties.retain(|p, _| keep.contains(p));
+            }
+        }
+        for e in &mut m.edges {
+            if let Some(keep) = projection.get(&e.rel_type) {
+                e.properties.retain(|p, _| keep.contains(p));
+            }
+        }
+        Cow::Owned(m)
+    }
+
     /// The link type a fragment reads, if any.
     fn link_of<'q>(a: &Attached, query: &'q Query) -> Option<&'q str> {
         query.clauses.iter().find_map(|c| match c {
@@ -602,6 +623,7 @@ mod runtime {
             params: &BTreeMap<String, Value>,
             boundary: Option<&str>,
             keys: Option<&[String]>,
+            projection: &Kept,
             control: &FragmentControl<'_>,
             row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
         ) -> Result<(), ExecError> {
@@ -612,8 +634,9 @@ mod runtime {
             let _ = boundary;
             let txn = self.txn()?;
             let mut failed = None;
+            let mapping = project(&attached.fragment, projection);
             let result = txn.run_mapped(
-                &attached.fragment,
+                &mapping,
                 &attached.extra,
                 query,
                 params,
@@ -669,11 +692,13 @@ mod runtime {
             params: &BTreeMap<String, Value>,
             _boundary: Option<&str>,
             keyed: bool,
+            projection: &Kept,
         ) -> Result<FragmentExplain, ExecError> {
             let attached = Arc::clone(&self.attached);
             let txn = self.txn()?;
+            let mapping = project(&attached.fragment, projection);
             let (source, snapshot, sql) = txn
-                .explain_mapped(&attached.fragment, &attached.extra, query, params, keyed)
+                .explain_mapped(&mapping, &attached.extra, query, params, keyed)
                 .map_err(exec)?;
             Ok(FragmentExplain {
                 source,

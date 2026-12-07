@@ -507,6 +507,11 @@ impl<'a> Budget<'a> {
         self.retained.set(self.retained.get().saturating_add(bytes));
         Ok(())
     }
+    /// Gives back bytes an earlier `retain` kept (a hybrid batch's buffer, stripped arena
+    /// properties).
+    pub fn release(&self, bytes: usize) {
+        self.retained.set(self.retained.get().saturating_sub(bytes));
+    }
     /// Restore only temporary accounting when this row leaves the pipeline.
     /// Output rows and eager collections use `retain` and survive this scope.
     pub fn scope(&self) -> Scope<'_> {

@@ -17,9 +17,9 @@ use brainwire_core::ids::{EdgeId, EdgeTypeId, TypeId};
 use brainwire_store::graph as store;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Virtual node ids use the partition virtual graphs use; stored nodes use partition 0.
 pub(super) const PARTITION: u16 = 511;
@@ -44,12 +44,110 @@ pub enum AttachedType {
     },
 }
 
+/// A deadline the fragment's watchdog thread reads while the query thread moves it: time a lazy
+/// RUN spends waiting for its consumer does not count against it.
+#[derive(Clone, Default)]
+pub struct SharedDeadline(Option<(Instant, Arc<AtomicU64>)>);
+
+impl SharedDeadline {
+    pub fn new(deadline: Option<Instant>) -> Self {
+        let base = Instant::now();
+        Self(deadline.map(|d| (base, Arc::new(AtomicU64::new(nanos(d, base))))))
+    }
+    pub fn get(&self) -> Option<Instant> {
+        self.0
+            .as_ref()
+            .map(|(base, n)| *base + Duration::from_nanos(n.load(Ordering::Acquire)))
+    }
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+    fn set(&self, deadline: Option<Instant>) {
+        if let (Some((base, n)), Some(d)) = (&self.0, deadline) {
+            n.store(nanos(d, *base), Ordering::Release);
+        }
+    }
+}
+
+fn nanos(deadline: Instant, base: Instant) -> u64 {
+    u64::try_from(deadline.saturating_duration_since(base).as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Deadline and cancellation a fragment observes (the attachment interrupts DuckDB on either),
 /// and the query budget its rows are charged to.
 pub struct FragmentControl<'a> {
-    pub deadline: Option<Instant>,
+    pub deadline: SharedDeadline,
     pub cancel: Option<Arc<AtomicBool>>,
     pub charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
+}
+
+/// Per label or relationship type a fragment reads: the properties its rows must carry (design
+/// rule 7, projection). A name that is absent carries every mapped property.
+pub type Kept = BTreeMap<String, BTreeSet<String>>;
+
+/// Per variable name, the properties a query reads from it (`None`: the value is used whole).
+/// A name that is absent is never read beyond its identity (counted, labelled, identified).
+#[derive(Debug, Default)]
+pub struct Needs {
+    names: BTreeMap<String, Option<BTreeSet<String>>>,
+    /// `RETURN *` or `WITH *`: every variable is used whole.
+    all: bool,
+}
+
+impl Needs {
+    /// `None`: whole; `Some(set)`: only these properties.
+    fn of(&self, var: &str) -> Option<BTreeSet<String>> {
+        if self.all {
+            return None;
+        }
+        match self.names.get(var) {
+            Some(set) => set.clone(),
+            None => Some(BTreeSet::new()),
+        }
+    }
+}
+
+/// What every expression of `query` reads from each variable.
+pub fn needs(query: &Query) -> Needs {
+    fn walk(e: &Expr, out: &mut Needs) {
+        match e {
+            Expr::Prop(base, p) => {
+                if let Expr::Var(v) = base.as_ref() {
+                    let entry = out.names.entry(v.clone());
+                    if let Some(set) = entry.or_insert_with(|| Some(BTreeSet::new())) {
+                        set.insert(p.clone());
+                    }
+                    return;
+                }
+            }
+            Expr::HasLabels(base, _) if matches!(base.as_ref(), Expr::Var(_)) => return,
+            Expr::Call { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    "count" | "labels" | "elementid" | "id" | "type"
+                ) && matches!(args.as_slice(), [Expr::Var(_)]) =>
+            {
+                return
+            }
+            Expr::Var(v) | Expr::MapProjection { var: v, .. } => {
+                out.names.insert(v.clone(), None);
+            }
+            _ => {}
+        }
+        for c in children(e) {
+            walk(c, out);
+        }
+    }
+    let mut out = Needs::default();
+    for e in query_exprs(query) {
+        walk(e, &mut out);
+    }
+    out.all = query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, c)| c))
+        .any(|c| matches!(c, Clause::With(p) | Clause::Return(p) if p.star));
+    out
 }
 
 /// One fragment as `EXPLAIN` shows it.
@@ -70,7 +168,8 @@ pub trait Attachments: Send {
     fn rel_type(&self, rel_type: &str) -> Option<AttachedType>;
     /// Runs `query` (one `MATCH` and a `RETURN`) on the attached graph. When `boundary` names
     /// a node variable of a stored label, the first returned column is its `entity_id`, and
-    /// `keys` (if given) restricts it. Each row goes to `row` until it returns `false`.
+    /// `keys` (if given) restricts it. Nodes and relationships carry the properties
+    /// `projection` keeps. Each row goes to `row` until it returns `false`.
     #[allow(clippy::too_many_arguments)]
     fn fragment(
         &mut self,
@@ -78,6 +177,7 @@ pub trait Attachments: Send {
         params: &BTreeMap<String, Value>,
         boundary: Option<&str>,
         keys: Option<&[String]>,
+        projection: &Kept,
         control: &FragmentControl<'_>,
         row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
     ) -> Result<(), ExecError>;
@@ -104,6 +204,7 @@ pub trait Attachments: Send {
         params: &BTreeMap<String, Value>,
         boundary: Option<&str>,
         keyed: bool,
+        projection: &Kept,
     ) -> Result<FragmentExplain, ExecError>;
 }
 
@@ -137,6 +238,8 @@ struct Arena {
     node_ids: HashMap<String, NodeId>,
     rels: Vec<VRel>,
     rel_ids: HashMap<String, u64>,
+    /// Entries whose properties were set since the last [`Run::strip`].
+    touched: Vec<(bool, usize)>,
 }
 
 /// Rows a bind join holds until its batch is full or its input ends.
@@ -147,6 +250,8 @@ struct Buffer {
     keys: Vec<String>,
     seen: HashSet<String>,
     batches: usize,
+    /// What the rows and keys retain, given back after the batch.
+    bytes: usize,
 }
 
 /// What one RUN of a query with attached labels holds besides the stored executor's state.
@@ -154,6 +259,10 @@ pub(super) struct Run {
     attach: RefCell<Box<dyn Attachments>>,
     arena: RefCell<Arena>,
     buffers: RefCell<HashMap<usize, Buffer>>,
+    /// A lazy RUN with one remote operator: once a fragment row's results have left the
+    /// pipeline nothing holds its virtual values, so their properties are dropped (identity
+    /// stays, as a virtual graph's interner keeps it) and memory follows the page.
+    strip: std::cell::Cell<bool>,
 }
 
 impl Run {
@@ -162,7 +271,32 @@ impl Run {
             attach: RefCell::new(attach),
             arena: RefCell::default(),
             buffers: RefCell::default(),
+            strip: std::cell::Cell::new(false),
         }
+    }
+    /// Lazy output of `ops`: strip arena properties after each fragment row when it has one
+    /// remote operator (no other operator can hold its values).
+    pub(super) fn set_lazy(&self, ops: &[Op]) {
+        let remotes = ops.iter().filter(|op| matches!(op, Op::Remote(_))).count();
+        self.strip.set(remotes == 1);
+    }
+    fn strip(&self, ctx: &Context<'_, '_>) {
+        if !self.strip.get() {
+            return;
+        }
+        let mut arena = self.arena.borrow_mut();
+        let arena = &mut *arena;
+        let mut bytes = 0;
+        for (node, i) in arena.touched.drain(..) {
+            let props = if node {
+                &mut arena.nodes[i].props
+            } else {
+                &mut arena.rels[i].props
+            };
+            bytes += budget::map_bytes(props);
+            *props = BTreeMap::new();
+        }
+        ctx.budget.release(bytes);
     }
     pub(super) fn into_inner(self) -> Box<dyn Attachments> {
         self.attach.into_inner()
@@ -301,11 +435,26 @@ impl Arena {
     fn node(&mut self, out: NodeOut) -> Result<(NodeId, usize), ExecError> {
         let element = out.element_id.clone().unwrap_or_default();
         if let Some(id) = self.node_ids.get(&element) {
-            return Ok((*id, 0));
+            // Another fragment may have read other properties of the same node.
+            let index = id.seq() as usize;
+            let node = &mut self.nodes[index];
+            let mut added = BTreeMap::new();
+            for (k, v) in out.props {
+                if !node.props.contains_key(&k) {
+                    added.insert(k, v);
+                }
+            }
+            let bytes = budget::map_bytes(&added);
+            if !added.is_empty() {
+                node.props.extend(added);
+                self.touched.push((true, index));
+            }
+            return Ok((*id, bytes));
         }
         let id = NodeId::new(PARTITION, TypeId(0), self.nodes.len() as u64)
             .map_err(|e| ExecError::Semantic(format!("virtual node id: {e:?}")))?;
         let bytes = 64 + element.len() * 2 + budget::map_bytes(&out.props);
+        self.touched.push((true, self.nodes.len()));
         self.node_ids.insert(element.clone(), id);
         self.nodes.push(VNode {
             label: out.label,
@@ -317,8 +466,20 @@ impl Arena {
 
     fn rel(&mut self, out: RelationshipOut, start: NodeId, end: NodeId) -> (Relationship, usize) {
         let index = match self.rel_ids.get(&out.element_id) {
-            Some(i) => *i,
+            Some(i) => {
+                // Properties dropped by a strip, or read by another fragment, come back.
+                let rel = &mut self.rels[*i as usize];
+                let before = rel.props.len();
+                for (k, v) in out.props {
+                    rel.props.entry(k).or_insert(v);
+                }
+                if rel.props.len() != before {
+                    self.touched.push((false, *i as usize));
+                }
+                *i
+            }
             None => {
+                self.touched.push((false, self.rels.len()));
                 let i = self.rels.len() as u64;
                 self.rel_ids.insert(out.element_id.clone(), i);
                 self.rels.push(VRel {
@@ -371,6 +532,23 @@ pub(super) struct RemotePlan {
     /// Keys of the first bind-join batch: [`FIRST_BATCH`] when a later `LIMIT` without
     /// `ORDER BY` can stop the query early, else [`BATCH`] (each batch costs a scan).
     pub first_batch: usize,
+    /// The island's variables, in `outputs` order.
+    pub island: Vec<String>,
+    /// The properties the fragment's nodes and relationships carry.
+    pub projection: Kept,
+    /// Rule 7: the fragment returns per-key partial aggregates, one entry per local aggregate,
+    /// instead of rows; the operator binds them and nothing of the island.
+    pub partial: Vec<PartialItem>,
+}
+
+/// One partial aggregate of a fragment: how it folds, the slot it is bound to, how many
+/// fragment columns make it (`sum` and `avg` add a count), and whether it is `count(*)` (an
+/// unmatched OPTIONAL row counts one).
+pub(super) struct PartialItem {
+    pub kind: Partial,
+    pub slot: usize,
+    pub columns: usize,
+    pub star: bool,
 }
 
 pub(super) struct Boundary {
@@ -385,7 +563,7 @@ fn control<'a>(
     charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
 ) -> FragmentControl<'a> {
     FragmentControl {
-        deadline: ctx.budget.deadline(),
+        deadline: SharedDeadline::new(ctx.budget.deadline()),
         cancel: ctx.budget.cancellation(),
         charge,
     }
@@ -479,6 +657,46 @@ fn null_row(remote: &RemotePlan, mut row: Row) -> Row {
     for slot in &remote.binds {
         row[*slot] = Val::Null;
     }
+    for p in &remote.partial {
+        row[p.slot] = if p.star { Val::Int(1) } else { Val::Null };
+    }
+    row
+}
+
+/// A partial-aggregate fragment row (after its key) as one value per [`PartialItem`]: a sum
+/// over no values is null (Cypher's sum over nothing stays an integer 0), `avg` a
+/// `[sum, count]` pair.
+fn partials(remote: &RemotePlan, outs: Vec<Out>) -> Result<Vec<Val>, ExecError> {
+    let bad = || ExecError::Semantic("malformed partial aggregate row".into());
+    let mut cols = outs.into_iter().map(|o| match o {
+        Out::Value(v) => Ok(Val::from(v)),
+        _ => Err(bad()),
+    });
+    let mut next = || cols.next().ok_or_else(bad)?;
+    let mut values = vec![];
+    for p in &remote.partial {
+        let first = next()?;
+        values.push(if p.columns == 2 {
+            match next()? {
+                Val::Int(0) | Val::Null => Val::Null,
+                n if p.kind == Partial::Avg => Val::List(vec![first, n]),
+                _ => first,
+            }
+        } else {
+            first
+        });
+    }
+    Ok(values)
+}
+
+/// Binds a key's partial aggregates (and the boundary's stored node) into `row`.
+fn bind_partial(remote: &RemotePlan, mut row: Row, values: &[Val], stored: Option<NodeId>) -> Row {
+    if let (Some(b), Some(id)) = (&remote.boundary, stored) {
+        row[b.slot] = Val::Node(id);
+    }
+    for (p, v) in remote.partial.iter().zip(values) {
+        row[p.slot] = v.clone();
+    }
     row
 }
 
@@ -531,14 +749,15 @@ pub(super) fn remote(
         let run = run_of(ctx)?;
         let mut buffers = run.buffers.borrow_mut();
         let buffer = buffers.entry(remote.id).or_default();
-        ctx.budget.retain_row(&row)?;
-        ctx.budget.retain(64)?;
+        let mut bytes = Budget::row_bytes(&row) + 64;
         if let Some(k) = &key {
             if buffer.seen.insert(k.clone()) {
-                ctx.budget.retain(k.len() * 3 + 128)?;
+                bytes += k.len() * 3 + 128;
                 buffer.keys.push(k.clone());
             }
         }
+        ctx.budget.retain(bytes)?;
+        buffer.bytes += bytes;
         buffer.rows.push((row, key));
         let limit = if buffer.batches == 0 {
             remote.first_batch
@@ -548,9 +767,15 @@ pub(super) fn remote(
         buffer.keys.len() >= limit
     };
     if full {
-        return batch(ctx, remote, emit);
+        return batch(ctx, remote, streams(rest), emit);
     }
     Ok(())
+}
+
+/// Whether a remote operator may emit while its fragment runs: no later remote operator in the
+/// segment needs the source connection (or buffers what it emits).
+fn streams(rest: &[Op]) -> bool {
+    !rest.iter().any(|op| matches!(op, Op::Remote(_)))
 }
 
 /// Runs every buffered bind join of `segment`, in order: a batch can feed a later one.
@@ -567,7 +792,7 @@ pub(super) fn flush(
             if r.bind {
                 let rest = &segment[i + 1..];
                 let mut forward = |row: Row| stream(ctx, rest, row, emit);
-                batch(ctx, r, &mut forward)?;
+                batch(ctx, r, streams(rest), &mut forward)?;
                 run.buffers.borrow_mut().remove(&r.id);
             }
         }
@@ -575,9 +800,38 @@ pub(super) fn flush(
     Ok(())
 }
 
-/// One bind-join batch: the buffered rows' keys go to the fragment, its rows are joined back to
-/// the buffered rows by key, and the result continues down the segment in input order.
-fn batch(ctx: &Context<'_, '_>, remote: &RemotePlan, emit: &mut Emit<'_>) -> Result<(), Flow> {
+/// Charges a fragment row while it is converted, without keeping the charge: what it becomes
+/// is retained by the arena (or the batch), and the rest is gone once the row is.
+fn transient<'c>(ctx: &'c Context<'_, '_>) -> impl Fn(usize) -> Result<(), ExecError> + 'c {
+    |bytes| {
+        let _scope = ctx.budget.scope();
+        ctx.budget.charge(bytes)
+    }
+}
+
+/// Maps the outcome of an `emit` inside a fragment callback: `Ok(false)` stops the fragment.
+fn emitted(result: Result<(), Flow>, stop: &mut bool) -> Result<bool, ExecError> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(Flow::Stop) => {
+            *stop = true;
+            Ok(false)
+        }
+        Err(Flow::Error(e)) => Err(e),
+    }
+}
+
+/// One bind-join batch: the buffered rows' keys go to the fragment, and each fragment row is
+/// joined to the buffered rows of its key. When `streams`, rows continue down the segment as
+/// the fragment produces them (a `LIMIT` stops DuckDB, a lazy RUN pages); otherwise the
+/// batch's rows are collected first and continue in input order. Partial aggregates are one
+/// row per key and always collected.
+fn batch(
+    ctx: &Context<'_, '_>,
+    remote: &RemotePlan,
+    streams: bool,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
     let run = run_of(ctx)?;
     let buffer = {
         let mut buffers = run.buffers.borrow_mut();
@@ -587,6 +841,19 @@ fn batch(ctx: &Context<'_, '_>, remote: &RemotePlan, emit: &mut Emit<'_>) -> Res
         buffer.batches = batches;
         taken
     };
+    let result = join(ctx, run, remote, &buffer, streams, emit);
+    ctx.budget.release(buffer.bytes);
+    result
+}
+
+fn join(
+    ctx: &Context<'_, '_>,
+    run: &Run,
+    remote: &RemotePlan,
+    buffer: &Buffer,
+    streams: bool,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
     if buffer.rows.is_empty() {
         return Ok(());
     }
@@ -594,16 +861,20 @@ fn batch(ctx: &Context<'_, '_>, remote: &RemotePlan, emit: &mut Emit<'_>) -> Res
         .boundary
         .as_ref()
         .expect("a bind join has a boundary");
-    let mut stored: HashMap<&str, NodeId> = HashMap::new();
-    for (row, key) in &buffer.rows {
+    // Buffered rows by key (in input order), with the key's stored node.
+    let mut by_key: HashMap<&str, (NodeId, Vec<usize>)> = HashMap::new();
+    for (i, (row, key)) in buffer.rows.iter().enumerate() {
         if let (Some(k), Val::Node(id)) = (key, &row[b.slot]) {
-            stored.insert(k.as_str(), *id);
+            by_key.entry(k.as_str()).or_insert((*id, vec![])).1.push(i);
         }
     }
-    // Fragment rows by key, in fragment order.
+    let streams = streams && remote.partial.is_empty();
+    let mut found = vec![false; buffer.rows.len()];
+    let mut stop = false;
+    // Collected fragment rows by key, in fragment order (when not streaming).
     let mut matched: HashMap<String, Vec<Vec<Val>>> = HashMap::new();
     if !buffer.keys.is_empty() {
-        let charge = |bytes: usize| ctx.budget.retain(bytes);
+        let charge = transient(ctx);
         let control = control(ctx, &charge);
         let mut attach = run.attach.borrow_mut();
         attach.fragment(
@@ -611,41 +882,75 @@ fn batch(ctx: &Context<'_, '_>, remote: &RemotePlan, emit: &mut Emit<'_>) -> Res
             ctx.params,
             Some(&b.var),
             Some(&buffer.keys),
+            &remote.projection,
             &control,
             &mut |out| {
                 ctx.budget.tick()?;
                 let (key, outs) = split_key(remote, out);
                 let Some(key) = key else { return Ok(true) };
-                let Some(id) = stored.get(key.as_str()).copied() else {
+                let Some((id, rows)) = by_key.get(key.as_str()) else {
                     return Ok(true);
                 };
-                let values = convert(ctx, remote, outs, Some(id))?;
-                matched.entry(key).or_default().push(values);
+                if !remote.partial.is_empty() {
+                    let values = partials(remote, outs)?;
+                    ctx.budget.retain(Budget::row_bytes(&values))?;
+                    matched.entry(key).or_default().push(values);
+                    return Ok(true);
+                }
+                let values = convert(ctx, remote, outs, Some(*id))?;
+                if !streams {
+                    ctx.budget.retain(Budget::row_bytes(&values))?;
+                    matched.entry(key).or_default().push(values);
+                    return Ok(true);
+                }
+                for &i in rows {
+                    let row = buffer.rows[i].0.clone();
+                    if let Some(next) = bind(ctx, remote, row, values.clone(), Some(*id))? {
+                        found[i] = true;
+                        if !emitted(emit(next), &mut stop)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                control.deadline.set(ctx.budget.deadline());
+                run.strip(ctx);
                 Ok(true)
             },
         )?;
     }
-    for (row, key) in buffer.rows {
-        let mut found = false;
+    if stop {
+        return Err(Flow::Stop);
+    }
+    for (i, (row, key)) in buffer.rows.iter().enumerate() {
+        let values = key.as_ref().and_then(|k| matched.get(k));
+        if !remote.partial.is_empty() {
+            match values.and_then(|v| v.first()) {
+                Some(values) => emit(bind_partial(remote, row.clone(), values, None))?,
+                None if remote.optional => emit(null_row(remote, row.clone()))?,
+                None => {}
+            }
+            continue;
+        }
         let id = match &row[b.slot] {
             Val::Node(id) => Some(*id),
             _ => None,
         };
-        for values in key
-            .as_ref()
-            .and_then(|k| matched.get(k))
-            .into_iter()
-            .flatten()
-        {
+        for values in values.into_iter().flatten() {
             if let Some(next) = bind(ctx, remote, row.clone(), values.clone(), id)? {
-                found = true;
+                found[i] = true;
                 emit(next)?;
             }
         }
-        if remote.optional && !found {
-            emit(null_row(remote, row))?;
+        if remote.optional && !found[i] {
+            emit(null_row(remote, row.clone()))?;
         }
     }
+    let kept: usize = matched
+        .values()
+        .flatten()
+        .map(|v| Budget::row_bytes(v))
+        .sum();
+    ctx.budget.release(kept);
     Ok(())
 }
 
@@ -662,8 +967,9 @@ fn anchor(
     let run = run_of(ctx)?;
     let mut found = false;
     let mut stop = false;
-    let streams = !rest.iter().any(|op| matches!(op, Op::Remote(_)));
+    let streams = streams(rest);
     let mut pending: Vec<(Option<NodeId>, Vec<Val>)> = vec![];
+    let mut pending_partial: Vec<Row> = vec![];
     // The stored endpoint, or `Err(())` when the row does not match.
     let resolve = |key: Option<String>| -> Result<Result<Option<NodeId>, ()>, ExecError> {
         Ok(match (&remote.boundary, key) {
@@ -684,7 +990,7 @@ fn anchor(
         Ok(())
     };
     {
-        let charge = |bytes: usize| ctx.budget.retain(bytes);
+        let charge = transient(ctx);
         let control = control(ctx, &charge);
         let mut attach = run.attach.borrow_mut();
         let boundary = remote.boundary.as_ref().map(|b| b.var.as_str());
@@ -693,6 +999,7 @@ fn anchor(
             ctx.params,
             boundary,
             None,
+            &remote.projection,
             &control,
             &mut |out| {
                 ctx.budget.tick()?;
@@ -700,19 +1007,25 @@ fn anchor(
                 let Ok(stored) = resolve(key)? else {
                     return Ok(true);
                 };
+                if !remote.partial.is_empty() {
+                    let values = partials(remote, outs)?;
+                    let next = bind_partial(remote, row.clone(), &values, stored);
+                    found = true;
+                    if !streams {
+                        pending_partial.push(next);
+                        return Ok(true);
+                    }
+                    return emitted(emit(next), &mut stop);
+                }
                 let values = convert(ctx, remote, outs, stored)?;
                 if !streams {
                     pending.push((stored, values));
                     return Ok(true);
                 }
-                match each(stored, values, &mut found, emit) {
-                    Ok(()) => Ok(true),
-                    Err(Flow::Stop) => {
-                        stop = true;
-                        Ok(false)
-                    }
-                    Err(Flow::Error(e)) => Err(e),
-                }
+                let more = emitted(each(stored, values, &mut found, emit), &mut stop)?;
+                control.deadline.set(ctx.budget.deadline());
+                run.strip(ctx);
+                Ok(more)
             },
         )?;
     }
@@ -721,6 +1034,9 @@ fn anchor(
     }
     for (stored, values) in pending {
         each(stored, values, &mut found, emit)?;
+    }
+    for next in pending_partial {
+        emit(next)?;
     }
     if remote.optional && !found {
         emit(null_row(remote, row))?;
@@ -1564,6 +1880,7 @@ impl Planner<'_, '_, '_> {
             items.push(return_item(Expr::Var(v.clone()), v));
         }
         let pushed_count = pushed.len();
+        let projection = self.island_projection(&island, boundary_var.as_deref());
         let query = Query {
             clauses: vec![
                 Clause::Match {
@@ -1597,6 +1914,9 @@ impl Planner<'_, '_, '_> {
             filter: vec![],
             pushed: pushed_count,
             first_batch: FIRST_BATCH,
+            island: island_vars.iter().map(|(v, _)| v.clone()).collect(),
+            projection,
+            partial: vec![],
         };
         let mut ops = vec![];
         match (&boundary, bind) {
@@ -1674,6 +1994,172 @@ impl Planner<'_, '_, '_> {
         }
         Ok(Some(ops))
     }
+}
+
+impl Planner<'_, '_, '_> {
+    /// Per label and type of an island, the properties its fragment must return: what the
+    /// query reads of each variable, plus the island's own pattern properties (they filter in
+    /// SQL). Nothing is trimmed when a node has no label or a hop no type (its table is the
+    /// translator's to infer), or for a label read whole anywhere in the island.
+    fn island_projection(&self, island: &[Pattern], boundary: Option<&str>) -> Kept {
+        let mut keep: Kept = BTreeMap::new();
+        let mut whole = BTreeSet::new();
+        let mut add = |names: &[String], var: Option<&String>, props: &[(String, Expr)]| {
+            let need = var.map_or(Some(BTreeSet::new()), |v| self.needs.of(v));
+            for name in names {
+                let set = keep.entry(name.clone()).or_default();
+                set.extend(props.iter().map(|(k, _)| k.clone()));
+                match &need {
+                    Some(n) => set.extend(n.iter().cloned()),
+                    None => {
+                        whole.insert(name.clone());
+                    }
+                }
+            }
+        };
+        for p in island {
+            for n in node_pats(p) {
+                if n.var.is_some() && n.var.as_deref() == boundary {
+                    continue;
+                }
+                if n.labels.len() != 1 {
+                    return BTreeMap::new();
+                }
+                add(&n.labels, n.var.as_ref(), &n.props);
+            }
+            for (r, _) in &p.hops {
+                if r.types.is_empty() {
+                    return BTreeMap::new();
+                }
+                add(&r.types, r.var.as_ref(), &r.props);
+            }
+        }
+        keep.retain(|name, _| !whole.contains(name));
+        keep
+    }
+
+    /// Rule 7: a remote operator whose rows only feed an aggregation grouped by stored values
+    /// returns per-key partial aggregates instead of rows, and the aggregation folds them in.
+    /// The aggregation must follow it directly (a bind join), or after stored matches that only
+    /// filter the probed boundary (a virtual anchor); the operator has no local filter; no
+    /// grouping key reads the island; every aggregate is `count`, `sum`, `avg`, `min` or `max`
+    /// of an island variable or property (`DISTINCT` too).
+    pub(super) fn push_aggregates(&mut self, ops: &mut [Op]) {
+        for i in 0..ops.len() {
+            let (head, tail) = ops.split_at_mut(i + 1);
+            let Op::Remote(r) = &mut head[i] else {
+                continue;
+            };
+            let island: BTreeSet<String> = r.island.iter().cloned().collect();
+            let mut j = 0;
+            if !r.bind {
+                while j < tail.len() && filter_only(&tail[j], &island) {
+                    j += 1;
+                }
+            }
+            let Some(Op::Project(p)) = tail.get_mut(j) else {
+                continue;
+            };
+            let Some(agg) = &mut p.aggregate else {
+                continue;
+            };
+            if !r.filter.is_empty() || r.boundary.is_none() || !r.partial.is_empty() {
+                continue;
+            }
+            if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
+                continue;
+            }
+            let Some(items) = agg
+                .aggs
+                .iter()
+                .map(|s| partial_items(s, &island))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let Some(Clause::Return(projection)) = r.query.clauses.get_mut(1) else {
+                continue;
+            };
+            projection.items.truncate(1);
+            r.outputs.clear();
+            r.link = None;
+            for (spec, (kind, exprs)) in agg.aggs.iter_mut().zip(items) {
+                self.hidden += 1;
+                let name = format!(" bwp{}", self.hidden);
+                let slot = self.vars.add(&name);
+                r.partial.push(PartialItem {
+                    kind,
+                    slot,
+                    columns: exprs.len(),
+                    star: spec.arg.is_none(),
+                });
+                for e in exprs {
+                    let alias = format!("bwp{}", projection.items.len());
+                    projection.items.push(return_item(e, &alias));
+                }
+                spec.arg = Some(Expr::Var(name));
+                spec.partial = Some(kind);
+            }
+        }
+    }
+}
+
+/// Whether `e` reads one of `vars`.
+fn reads(e: &Expr, vars: &BTreeSet<String>) -> bool {
+    let mut free = BTreeSet::new();
+    free_vars(e, &mut free);
+    !free.is_disjoint(vars)
+}
+
+/// A stored match after a virtual anchor that only checks the probed boundary: every step a
+/// bound node, nothing reading the island. It keeps or drops a row, never repeats it.
+fn filter_only(op: &Op, island: &BTreeSet<String>) -> bool {
+    let Op::Match(m) = op else {
+        return false;
+    };
+    !m.optional
+        && !m.pre.iter().any(|e| reads(e, island))
+        && m.steps.iter().all(|s| {
+            matches!(&s.kind, StepKind::Anchor(n) if n.bound && !n.props.iter().any(|(_, e)| reads(e, island)))
+                && !s.filters.iter().any(|e| reads(e, island))
+        })
+}
+
+/// The fragment columns that compute `spec` per key, and how they fold.
+fn partial_items(spec: &AggSpec, island: &BTreeSet<String>) -> Option<(Partial, Vec<Expr>)> {
+    let call = |name: &str, distinct: bool, arg: Expr| Expr::Call {
+        name: name.into(),
+        distinct,
+        args: vec![arg],
+    };
+    let Some(arg) = &spec.arg else {
+        return (spec.func == "count").then(|| (Partial::Count, vec![Expr::CountStar]));
+    };
+    let var = matches!(arg, Expr::Var(v) if island.contains(v));
+    let prop =
+        matches!(arg, Expr::Prop(b, _) if matches!(b.as_ref(), Expr::Var(v) if island.contains(v)));
+    let a = || arg.clone();
+    Some(match (spec.func.as_str(), spec.distinct) {
+        ("count", false) if var || prop => (Partial::Count, vec![call("count", false, a())]),
+        // A node or relationship is distinct by its element id.
+        ("count", true) if var => (
+            Partial::Distinct,
+            vec![call("collect", true, call("elementid", false, a()))],
+        ),
+        ("count" | "sum" | "avg" | "min" | "max", true) if prop => {
+            (Partial::Distinct, vec![call("collect", true, a())])
+        }
+        ("sum", false) if prop => (
+            Partial::Value,
+            vec![call("sum", false, a()), call("count", false, a())],
+        ),
+        ("avg", false) if prop => (
+            Partial::Avg,
+            vec![call("sum", false, a()), call("count", false, a())],
+        ),
+        ("min" | "max", false) if prop => (Partial::Value, vec![call(&spec.func, false, a())]),
+        _ => return None,
+    })
 }
 
 fn conjuncts_of(e: Expr, out: &mut Vec<Expr>) {
@@ -1860,31 +2346,36 @@ pub(super) fn explain(
                 Op::Remote(r) => {
                     let run = run_of(ctx)?;
                     let boundary = r.boundary.as_ref().map(|b| b.var.as_str());
-                    let f = run
-                        .attach
-                        .borrow_mut()
-                        .explain(&r.query, ctx.params, boundary, r.bind)?;
+                    let f = run.attach.borrow_mut().explain(
+                        &r.query,
+                        ctx.params,
+                        boundary,
+                        r.bind,
+                        &r.projection,
+                    )?;
                     let (operator, detail) = if r.bind {
                         (
                             "BindJoin",
                             format!(
-                                "keys {} then {BATCH}, {} pushed, {} local filters",
+                                "keys {} then {BATCH}, {} pushed, {} local filters{}",
                                 r.first_batch,
                                 r.pushed,
-                                r.filter.len()
+                                r.filter.len(),
+                                partial_note(r)
                             ),
                         )
                     } else {
                         (
                             "VirtualAnchor",
                             format!(
-                                "{}{} pushed, {} local filters",
+                                "{}{} pushed, {} local filters{}",
                                 match &r.boundary {
                                     Some(b) => format!("probe {} by entity_id, ", b.label),
                                     None => String::new(),
                                 },
                                 r.pushed,
-                                r.filter.len()
+                                r.filter.len(),
+                                partial_note(r)
                             ),
                         )
                     };
@@ -1964,6 +2455,14 @@ pub(super) fn explain(
     })
 }
 
+fn partial_note(r: &RemotePlan) -> String {
+    if r.partial.is_empty() {
+        String::new()
+    } else {
+        format!(", {} partial aggregates", r.partial.len())
+    }
+}
+
 fn access_name(a: &Access) -> &'static str {
     match a {
         Access::Empty => "Empty",
@@ -1995,7 +2494,7 @@ pub(super) fn run_whole(
     }
     let charge = |bytes: usize| budget.retain(bytes);
     let control = FragmentControl {
-        deadline: budget.deadline(),
+        deadline: SharedDeadline::new(budget.deadline()),
         cancel: budget.cancellation(),
         charge: &charge,
     };
