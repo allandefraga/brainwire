@@ -170,6 +170,9 @@ const CORPUS: &[&str] = &[
     "MATCH (c:Customer) WHERE c.id IN [1, 2, 3, 50] OPTIONAL MATCH (c)-[o:ORDERED]->(p:Product) RETURN c.id, count(p) ORDER BY c.id",
     "MATCH (c:Customer) WHERE c.name STARTS WITH 'cust-01' RETURN c.id ORDER BY c.id",
     "MATCH (p:Product) RETURN p.title ORDER BY p.title LIMIT 3",
+    // An anchor that matches nothing: the hop's semi-join list is empty.
+    "MATCH (c:Customer {id: 99999})-[o:ORDERED]->(p:Product) RETURN count(o)",
+    "MATCH (p:Product {sku: 'SKU-03'})<-[o:ORDERED]-(c:Customer) WHERE c.region = 'nowhere' RETURN count(o)",
 ];
 
 fn readers() -> Vec<Option<ReadVisibility>> {
@@ -304,23 +307,23 @@ fn one_snapshot_per_transaction() {
 fn a_scan_over_the_row_cap_fails_with_a_client_error() {
     let Some(e) = env() else { return };
     brainwire_virtual::warehouse::set_max_rows(50);
-    let results: Vec<(Result<Vec<Vec<Out>>, String>, Result<Vec<Vec<Out>>, String>)> =
-        [e.redshift(), e.databricks()]
-            .iter()
-            .map(|src| {
-                let g = e.graph("cap", src, false).unwrap();
-                (
-                    try_run(
-                        &mut g.begin(None).unwrap(),
-                        "MATCH (c:Customer) RETURN count(c)",
-                    ),
-                    try_run(
-                        &mut g.begin(None).unwrap(),
-                        "MATCH (c:Customer {id: 3}) RETURN c.name",
-                    ),
-                )
-            })
-            .collect();
+    type Rows = Result<Vec<Vec<Out>>, String>;
+    let results: Vec<(Rows, Rows)> = [e.redshift(), e.databricks()]
+        .iter()
+        .map(|src| {
+            let g = e.graph("cap", src, false).unwrap();
+            (
+                try_run(
+                    &mut g.begin(None).unwrap(),
+                    "MATCH (c:Customer) RETURN count(c)",
+                ),
+                try_run(
+                    &mut g.begin(None).unwrap(),
+                    "MATCH (c:Customer {id: 3}) RETURN c.name",
+                ),
+            )
+        })
+        .collect();
     brainwire_virtual::warehouse::set_max_rows(1_000_000);
     for (wide, anchored) in results {
         let err = wide.unwrap_err();

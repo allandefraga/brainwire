@@ -240,7 +240,7 @@ impl Remote {
 
 enum State {
     /// The session opened on the first scan, holding the transaction's snapshot.
-    Redshift(Option<redshift::Session>),
+    Redshift(Option<Box<redshift::Session>>),
     /// Each table's Delta version, read on its first scan.
     Databricks(HashMap<String, Option<u64>>),
 }
@@ -356,6 +356,13 @@ impl Session {
         .map_err(|e| src(e.to_string()))?;
         let mut preds = scan.preds.clone();
         preds.extend(extra);
+        // An empty IN list (a semi-join partner without rows) matches nothing: nothing to send.
+        if preds
+            .iter()
+            .any(|p| matches!(p, Pred::In(_, v) if v.is_empty()))
+        {
+            return Ok(0);
+        }
         let cap = max_rows();
         let name = remote.remote_name(&scan.table)?.to_string();
         let mut total = 0u64;
@@ -381,9 +388,9 @@ impl Session {
             let rows = match (&remote.backend, &mut self.state) {
                 (Backend::Redshift(r), State::Redshift(session)) => {
                     if session.is_none() {
-                        *session = Some(r.begin().inspect_err(|e| {
+                        *session = Some(Box::new(r.begin().inspect_err(|e| {
                             self.broken = Some(format!("the warehouse session failed: {e}"));
-                        })?);
+                        })?));
                     }
                     let s = session.as_mut().expect("opened above");
                     let (sql, _) = redshift::select(&name, scan, &part, limit, false);

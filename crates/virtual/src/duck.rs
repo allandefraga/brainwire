@@ -1125,16 +1125,16 @@ impl SourceTxn {
                     .any(|p| matches!(p, Pred::In(..) | Pred::Cmp(_, Op::Eq, _)))
         };
         let mut done = vec![false; scans.len()];
-        while let Some(i) = {
+        loop {
             let pending: Vec<usize> = (0..scans.len()).filter(|i| !done[*i]).collect();
             let joined = |i: &&usize| scans[**i].joins.iter().any(|(_, j, _)| done[*j]);
-            pending
+            let next = pending
                 .iter()
                 .find(|i| anchored(&scans[**i]))
                 .or_else(|| pending.iter().find(joined))
                 .or(pending.first())
-                .copied()
-        } {
+                .copied();
+            let Some(i) = next else { break };
             let s = &scans[i];
             let mut extra: Option<Pred> = None;
             for (col, j, other) in &s.joins {
