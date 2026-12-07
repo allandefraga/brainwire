@@ -120,9 +120,12 @@ How a `MATCH` runs:
   per stored key (`count(DISTINCT x)` returns the key's distinct values), and
   the local aggregation combines them, so `count(b)` over 10,000 stored keys
   returns 10,000 small rows instead of every `b`. The ACL filter runs in the
-  SQL before the aggregate. `collect`, percentiles, standard deviations, a
-  grouping key on the virtual part and a filter that is not sent to SQL keep
-  the row-by-row path; `EXPLAIN` says `partial aggregates` when it applies.
+  SQL before the aggregate. `sum` and `avg` are pushed only over number
+  columns, and `min` and `max` over number, text and boolean columns, so a
+  type the row path refuses (text to `sum`) is refused the same way.
+  `collect`, percentiles, standard deviations, a grouping key on the virtual
+  part and a filter that is not sent to SQL keep the row-by-row path;
+  `EXPLAIN` says `partial aggregates` when it applies.
 - **Only the properties the query reads** come back from the source: a node
   returned whole (or passed to `properties()`, `keys()` or a map projection,
   or carried by `WITH`) brings every mapped property, otherwise only those the
@@ -131,11 +134,9 @@ How a `MATCH` runs:
 - `ORDER BY`, `DISTINCT`, `SKIP`, `LIMIT` and the other aggregates run
   locally. A `LIMIT` without `ORDER BY` stops a running fragment early, on
   either side.
-- A query that reads only labels of the attached graph runs whole on it, as it
-  would on the virtual graph, except in a paged RUN (below) when it has one
-  `MATCH` (not OPTIONAL, no path or variable-length relationship) and no
-  aggregation, ordering, `DISTINCT` or `SKIP`/`LIMIT`: that runs as one
-  fragment whose rows stream, with functions evaluated locally.
+- A query that names only labels and types of the attached graph runs whole
+  on it as one SQL statement, as it would on the virtual graph. Its result is
+  materialized (see Paging below).
 - Without `ORDER BY`, rows come in the order the source returns them, not in
   the order of the rows that drove the join (Cypher promises no order).
 
@@ -171,20 +172,28 @@ never key values.
   stored label or type added after attach with an attached name
   (`db apply-ontology`, `cypher --ontology`) keeps the attachment failed, and queries
   naming that name fail too, instead of one side winning.
-- **Paging, deadlines and cancellation.** A query without aggregation,
-  `ORDER BY`, `DISTINCT`, `SKIP`/`LIMIT` or writes streams by PULL, as on a
-  stored graph: RUN answers before the first fragment row, the fragment runs as
-  the client pulls, and memory follows the page, not the result, except that
-  each distinct virtual node or relationship keeps an identity entry (about
-  200 bytes, charged to the query budget) for the RUN. Queries that read only
-  the attached graph page this way when they have one plain `MATCH` (see
-  above); others of them are materialized. A Bolt
-  RESET, a DISCARD, a client that stops pulling, the query and transaction
-  deadlines and the server's cancellation flag all interrupt a running
-  fragment; the source restarts on the same snapshot. Time spent waiting for
-  the client does not count against the query deadline. Other queries are
-  materialized per RUN within the query memory budget, and a RESET reaches them
-  only after they return (the deadlines still interrupt them).
+- **Paging.** A RUN streams by PULL, as on a stored graph, when all of these
+  hold: it names at least one stored label or type, or a link (a query that
+  names only the attached graph runs whole, above); it has one part (no
+  `UNION`); no `WITH` or `RETURN` aggregates, sorts (`ORDER BY`), deduplicates
+  (`DISTINCT`) or uses `SKIP` or `LIMIT`; it does not write; it is not
+  `EXPLAIN` or a catalog procedure. Then RUN answers before the first fragment
+  row, the fragment runs as the client pulls, and memory follows the page, not
+  the result, except that each distinct virtual node or relationship keeps an
+  identity entry (about 200 bytes, charged to the query budget) for the RUN,
+  and the fragment's own id table (about 70 bytes per entity) while it runs.
+  Every other RUN, including every query that names only the attached graph,
+  is materialized within the query memory budget.
+- **Deadlines and cancellation.** In a paged RUN, a client that stops pulling
+  pauses the fragment: DuckDB is idle and the source connection and pinned
+  snapshot are held, as a stored result holds its snapshot; time spent waiting
+  for the client does not count against the query deadline. A Bolt RESET or
+  DISCARD, closing the session, the transaction deadline and the server's
+  cancellation flag end it, and the source restarts on the same snapshot. A
+  materialized RUN is ended by the query and transaction deadlines and the
+  cancellation flag; RESET reaches it only after its statement ends (for a
+  query that names only the attached graph, after the whole SQL statement has
+  run).
 - A labeled, typed stored-only query on a hybrid graph runs as on a stored
   graph and never pins the source.
 
@@ -206,7 +215,9 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 - `OPTIONAL MATCH` that binds new stored and virtual variables together;
 - non-constant property maps on virtual nodes.
 
-Not built yet: writes in a statement that reads a virtual label, `PROFILE`,
+Not built yet: paging of queries that name only the attached graph (they run
+whole and are materialized), writes in a statement that reads a virtual label,
+`PROFILE`,
 prefetching the next bind batch while one is joined (measured as not worth it
 yet, see the benchmark README), several attached graphs, row-count estimates
 for choosing the start side, the local cache for link tables (they are read
@@ -218,7 +229,9 @@ start reports the clash instead; online, `db.createLabel` and
 `db.createRelationshipType` refuse attached names), and `db.labels()` /
 `db.schema()` listing the virtual labels. A bind join's buffered rows are
 capped at 1/16 of the query memory, but its per-batch key map is not charged
-to the query budget.
+to the query budget. A filter on the virtual side that is not sent to SQL runs
+after each fragment row is converted, so in a paged RUN every row the fragment
+returns keeps its identity entry, matched or not.
 
 ## Benchmark
 
