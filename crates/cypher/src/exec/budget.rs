@@ -906,6 +906,7 @@ mod tests {
                 vars: &vars,
                 cache: None,
                 param_vals: None,
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -968,6 +969,7 @@ mod tests {
                 vars: &vars,
                 cache: None,
                 param_vals: None,
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -1017,6 +1019,7 @@ mod tests {
             vars: &vars,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -1148,6 +1151,7 @@ mod tests {
                 vars: &vars,
                 cache: None,
                 param_vals: Some(&param_vals),
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -1244,6 +1248,7 @@ mod tests {
             vars: &vars,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -1461,6 +1466,7 @@ mod tests {
             vars: &vars,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };

@@ -53,6 +53,7 @@ pub(super) struct Env<'a> {
     pub vars: &'a Vars,
     pub cache: NodeCache,
     pub param_vals: &'a BTreeMap<String, Val>,
+    pub in_sets: super::eval::InSets,
     pub hybrid: Option<&'a super::hybrid::Run>,
 }
 
@@ -68,6 +69,7 @@ impl<'a> Env<'a> {
             vars: self.vars,
             cache: Some(&self.cache),
             param_vals: Some(self.param_vals),
+            in_sets: Some(&self.in_sets),
             partition: None,
             hybrid: self.hybrid,
         }
@@ -2232,6 +2234,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: None,
             param_vals: Some(&param_vals),
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -2273,6 +2276,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: None,
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -2458,6 +2462,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: None,
             param_vals: Some(&param_vals),
+            in_sets: None,
             partition: None,
             hybrid: None,
         };
@@ -2471,6 +2476,7 @@ mod merge_budget_tests {
             vars: &plan.vars,
             cache: NodeCache::default(),
             param_vals: &param_vals,
+            in_sets: Default::default(),
             hybrid: None,
         };
         let result = execute_rows(&mut txn, &env, &plan).map(|(_, rows, _)| rows.len());
@@ -2573,6 +2579,7 @@ mod merge_budget_tests {
                 vars: &vars,
                 cache: enabled.then_some(&cache),
                 param_vals: Some(&param_vals),
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -2586,6 +2593,7 @@ mod merge_budget_tests {
                 vars: &plan.vars,
                 cache,
                 param_vals: &param_vals,
+                in_sets: Default::default(),
                 hybrid: None,
             };
             let mut context = env.ctx(&txn);
@@ -2704,6 +2712,7 @@ mod merge_budget_tests {
                 vars: &vars,
                 cache: Some(&cache),
                 param_vals: None,
+                in_sets: None,
                 partition: None,
                 hybrid: None,
             };
@@ -2778,6 +2787,7 @@ mod merge_budget_tests {
             vars: &vars,
             cache: Some(&cache),
             param_vals: None,
+            in_sets: None,
             partition: None,
             hybrid: None,
         };

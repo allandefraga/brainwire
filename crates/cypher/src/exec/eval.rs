@@ -2,6 +2,7 @@
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -227,6 +228,13 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             // A parameter list is borrowed, not copied, for every row.
             if let Expr::Param(name) = b.as_ref() {
                 if let Some(list) = ctx.param_vals.and_then(|vals| vals.get(name)) {
+                    if let (Val::Str(text), Some(sets), Val::List(items)) =
+                        (&value, ctx.in_sets, list)
+                    {
+                        if items.len() >= IN_SET_MIN {
+                            return Ok(sets.contains(name, items, text));
+                        }
+                    }
                     return membership(&value, list);
                 }
             }
@@ -506,6 +514,43 @@ pub(super) fn cmp(a: &Val, op: CmpOp, b: &Val) -> Option<bool> {
 
 /// Cypher list membership: true on an equal element; otherwise null when the value
 /// or any element is null (the answer is unknown), else false. A null list is null.
+/// Lists at least this long are probed through a hash set.
+const IN_SET_MIN: usize = 32;
+
+/// The string members of large `IN $param` lists, built on first use, so a
+/// membership test costs one hash probe and not a scan of the list. Only
+/// string probes use it; the answer matches `membership`: a string equals
+/// another string only, and a null member makes a miss unknown.
+#[derive(Default)]
+pub(super) struct InSets(
+    std::sync::Mutex<HashMap<String, std::sync::Arc<(HashSet<String>, bool)>>>,
+);
+
+impl InSets {
+    fn contains(&self, name: &str, items: &[Val], text: &str) -> Val {
+        let set = {
+            let mut sets = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            sets.entry(name.to_string())
+                .or_insert_with(|| {
+                    let strings = items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Val::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    std::sync::Arc::new((strings, items.iter().any(Val::is_null)))
+                })
+                .clone()
+        };
+        if set.0.contains(text) {
+            Val::Bool(true)
+        } else {
+            truth(if set.1 { None } else { Some(false) })
+        }
+    }
+}
+
 fn membership(value: &Val, list: &Val) -> Result<Val, ExecError> {
     let items = match list {
         Val::Null => return Ok(Val::Null),

@@ -210,3 +210,27 @@ fn entity_in_crosses_batches_and_sees_the_transactions_own_writes() {
         vec![vec![Out::Value(Value::Str("item-0000".into()))]]
     );
 }
+
+#[test]
+fn large_parameter_lists_answer_membership_like_small_ones() {
+    let (_dir, db) = setup(1);
+    let list = |extra: Option<Value>| {
+        let mut items: Vec<Value> = (0..40).map(|i| Value::Str(format!("s{i}"))).collect();
+        items.push(Value::Int(7));
+        items.extend(extra);
+        BTreeMap::from([("l".into(), Value::List(items))])
+    };
+    let ask = |input: &BTreeMap<String, Value>, probe: &str| {
+        execute(&db, &format!("RETURN {probe} IN $l AS r"), input)
+            .unwrap()
+            .rows
+    };
+    let plain = list(None);
+    let with_null = list(Some(Value::Null));
+    let value = |v: Value| vec![vec![Out::Value(v)]];
+    assert_eq!(ask(&plain, "'s39'"), value(Value::Bool(true)));
+    assert_eq!(ask(&plain, "'nope'"), value(Value::Bool(false)));
+    assert_eq!(ask(&plain, "7"), value(Value::Bool(true)));
+    assert_eq!(ask(&with_null, "'s3'"), value(Value::Bool(true)));
+    assert_eq!(ask(&with_null, "'nope'"), value(Value::Null));
+}
