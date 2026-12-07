@@ -33,7 +33,9 @@ join's keys go to the warehouse as `IN` lists, see
 [warehouse sources](warehouse-sources.md#what-is-pushed-to-the-warehouse)), then
 runs on them. Those scans are bounded by the warehouse row cap and byte limit,
 not by the query memory budget, and a paged RUN pages the fragment's result,
-not its scans.
+not its scans. Each statement or bind batch frees the previous one's scans
+when it loads its own, so a RUN of many batches holds one batch's scans at a
+time.
 
 ## Attach
 

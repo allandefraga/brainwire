@@ -773,3 +773,31 @@ fn the_redshift_session_and_real_columns_are_read_exactly() {
         "the REAL column was not widened: {new:?}"
     );
 }
+
+/// Every statement (and every hybrid bind batch) loads its own scans into DuckDB temp tables.
+/// Those of the previous load must be freed, not kept until the transaction ends: DuckDB keeps
+/// a table dropped inside an open transaction until it commits (review I1). With a 16 MiB
+/// DuckDB and no spill, one full scan of `customers` fits; a hundred kept ones do not.
+#[test]
+fn repeated_scans_in_one_transaction_keep_duckdb_memory_flat() {
+    let Some(e) = env() else { return };
+    let small = DuckOptions {
+        memory_limit_mib: 16,
+        threads: 1,
+        extension_dir: None,
+        spill: None,
+    };
+    for src in [e.redshift(), e.databricks()] {
+        let m = VirtualMapping::from_json(&mapping(&src, false)).unwrap();
+        let g = VirtualGraph::open("flat", m, &small).unwrap();
+        let mut txn = g.begin(None).unwrap();
+        for i in 0..120 {
+            let r = try_run(
+                &mut txn,
+                "MATCH (c:Customer) RETURN count(c), max(c.name), max(c.nick)",
+            )
+            .unwrap_or_else(|err| panic!("statement {i}: {err}"));
+            assert_eq!(format!("{:?}", r[0][0]), "Value(Int(300))");
+        }
+    }
+}

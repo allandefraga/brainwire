@@ -294,11 +294,17 @@ fn acl_call(label: &str, id: &str, acl: Option<&[&str]>) -> Option<String> {
 /// The stored `crm` graph (customers), the `oracle` graph (everything stored) and the `lake`
 /// virtual graph attached to `crm`.
 fn fixture(kind: Kind) -> Option<Fx> {
+    fixture_with(kind, |_| {})
+}
+
+/// [`fixture`] with the server configuration adjusted first.
+fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Option<Fx> {
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config::default();
     config.server.data_dir = dir.path().join("data");
     config.memory.cache = crate::size::ByteSize(64 << 20);
     config.memory.memtables = crate::size::ByteSize(16 << 20);
+    tune(&mut config);
     let mut lake_writer = None;
     let mut files = None;
     let mut fixture_schema = None;
@@ -1001,6 +1007,76 @@ fn warehouse_statements(kind: Kind) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Each bind batch over a warehouse loads its own scans (and key table); the previous batch's
+/// must be freed when the next one loads, not kept until the transaction ends (review I1). A
+/// 16 MiB DuckDB without spill holds one batch; dozens of kept batches do not fit.
+#[test]
+fn warehouse_bind_batches_keep_duckdb_memory_flat() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture_with(kind, |c| {
+            c.server.virtual_duckdb_memory_mib = 16;
+            c.server.virtual_duckdb_spill_mib = 0;
+        }) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        // An order for each of 10,000 more customers, so every batch fetches rows.
+        let schema = fx.schema.clone().unwrap();
+        let var = |k: &str| std::env::var(k).unwrap();
+        if kind == Kind::Redshift {
+            sh(
+                std::process::Command::new("docker").args([
+                    "exec",
+                    "-i",
+                    &var("WH_PG_CONTAINER"),
+                    "psql",
+                    "-q",
+                    "-U",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                ]),
+                &format!(
+                    "INSERT INTO {schema}.orders SELECT 'ox' || i, 'x' || i, 'ok', i, NULL \
+                     FROM generate_series(1, 10000) i;"
+                ),
+            );
+        } else {
+            let body = serde_json::json!({
+                "table": format!("{schema}.orders"),
+                "sql": "INSERT INTO {t} SELECT 'ox' || i, 'x' || i, 'ok', i, NULL FROM range(1, 10001) r(i)",
+            })
+            .to_string();
+            let url = format!("http://{}/mock/commit", var("WH_DATABRICKS_HOST"));
+            sh(
+                std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+                &body,
+            );
+        }
+        let db = fx.dbs().get("crm").unwrap();
+        let mut t = QueryTransaction::begin(&db).unwrap();
+        t.run(
+            "UNWIND range(1, 10000) AS i CREATE (:Customer {entity_id: 'x' + toString(i)})",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        t.commit().unwrap();
+        // A 1 MiB query budget ends each batch at its 1/16 cap: dozens of batches of a few
+        // hundred keys (each through the key table), each fetching its orders.
+        let limits = ExecutionLimits {
+            memory_bytes: 1 << 20,
+            ..ExecutionLimits::default()
+        };
+        let mut t = hybrid_txn(&fx, &db, None, limits);
+        let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+        let got = t
+            .run(q, &BTreeMap::new())
+            .map(rows)
+            .unwrap_or_else(|e| panic!("{}: {e}", kind == Kind::Redshift));
+        assert_eq!(got, ["Int(10007)"]);
+    }
 }
 
 /// The same through a warehouse: the key table's values go to the warehouse as an IN list.

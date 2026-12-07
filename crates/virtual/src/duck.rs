@@ -1091,10 +1091,10 @@ impl SourceTxn {
         } else {
             ("bw_keys_s", "VARCHAR")
         };
+        // Replaced, not emptied: over a warehouse the next scan load commits, which frees the
+        // replaced table (a `DELETE` would keep its rows).
         self.conn
-            .execute_batch(&format!(
-                "CREATE TEMP TABLE IF NOT EXISTS {table}(key {ty}); DELETE FROM {table};"
-            ))
+            .execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {table}(key {ty});"))
             .map_err(classify)?;
         let mut app = self
             .conn
@@ -1123,8 +1123,13 @@ impl SourceTxn {
         if self.remote.is_none() {
             return Ok(());
         }
-        // Temp tables an earlier, wider statement left: free them.
-        let stale: Vec<String> = {
+        // The previous load's tables (an earlier statement's or bind batch's): drop them all and
+        // commit, which is what frees them; DuckDB keeps a table dropped inside an open
+        // transaction until that transaction ends. A warehouse source's DuckDB transaction pins
+        // nothing (the snapshot is the remote session, and `bw_visible` is created before
+        // `BEGIN`), and no statement is in flight on this connection while scans load, so the
+        // commit changes no result; the key table loaded just before survives it.
+        let old: Vec<String> = {
             let mut stmt = self
                 .conn
                 .prepare(
@@ -1134,22 +1139,20 @@ impl SourceTxn {
                 .map_err(classify)?;
             let names = stmt
                 .query_map([], |r| r.get::<_, String>(0))
-                .map_err(classify)?
-                .collect::<Result<Vec<_>, _>>()
                 .map_err(classify)?;
-            names
-                .into_iter()
-                .filter(|n| !scans.iter().any(|s| &s.temp == n))
-                .collect()
+            names.collect::<Result<_, _>>().map_err(classify)?
         };
-        for n in stale {
-            self.conn
-                .execute_batch(&format!(
+        let mut sql: String = old
+            .iter()
+            .map(|n| {
+                format!(
                     "DROP TABLE IF EXISTS temp.main.{};",
-                    crate::sql::quote_ident(&n)
-                ))
-                .map_err(classify)?;
-        }
+                    crate::sql::quote_ident(n)
+                )
+            })
+            .collect();
+        sql += "COMMIT; BEGIN TRANSACTION;";
+        self.conn.execute_batch(&sql).map_err(classify)?;
         if self.deny_all {
             let session = self.remote.as_mut().expect("checked above");
             for s in scans {
