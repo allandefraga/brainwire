@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Bulk first load: the SST files are built with the column families' table options
+  (partitioned index and filters, bloom filters) and Zstd instead of one index
+  block per file and LZ4, so a bulk-loaded store reads like one loaded by
+  transactions. The runs ingested into the last level are never compacted, so
+  before this the largest family kept whole-file index blocks and LZ4 for good.
+- `vgraph show` also redacts secrets that are percent-encoded
+  (`postgresql://u%3Apw@h/l`, `?%70assword=x`), the forms catalog validation
+  refuses.
+- Change detection of `vgraph materialize`, re-measured after the review fixes of
+  0.31 (3 interleaved rounds against the hashing build, shared machine, load
+  average 20 to 100): a run with no change 3.51 -> 0.11 s and 1.38 -> 0.06 GB
+  (DuckDB directory), 6.26 -> 0.14 s and 1.07 -> 0.08 GB (DuckLake). The
+  140,000-row change cycle ran 13.46 -> 6.47 s (directory) and 9.16 -> 6.56 s
+  (DuckLake) but is not separable from the machine's load; the 0.31 figures for it
+  stand as the quieter measurement. Same row counts as the hashing build in every
+  run.
+
 ## 0.31.0-beta.1 — experimental candidate
 
 - `vgraph materialize` no longer hashes every source row on a run that can tell

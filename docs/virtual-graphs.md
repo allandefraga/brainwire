@@ -751,14 +751,27 @@ ACL lists on every node; one run each, machine under some load):
 | `--full` over the loaded graph, 8M rows | not measured | 145.7 s | 2.2 GB |
 
 With change detection (§ "Finding the changes"; medians of three interleaved
-rounds against the hashing build, same data and change cycle, each round from a
-fresh data directory; the machine was shared and loaded, so the change runs vary
-by up to 2x between rounds):
+rounds against the hashing build (v0.30.0-beta.1 code), same data and change
+cycle, each round from a fresh data directory; re-measured after the review
+fixes of the feature, on a machine shared with other builds and benchmarks, with a
+load average of 20 to 100, so every figure varies by 2x or more between rounds
+and the per-round values are listed):
 
 | Run | Directory of DuckDB files, hashing | `file_fingerprint` | DuckLake copy, hashing | `ducklake_feed` |
 | --- | --- | --- | --- | --- |
-| No change, 8 tables | 3.13 s, 1.47 GB | 0.10 s, 0.05 GB | 2.73 s, 1.14 GB | 0.14 s, 0.07 GB |
-| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 5.90 s, 2.22 GB | 5.82 s, 2.05 GB | 7.53 s, 2.15 GB | 5.99 s, 2.38 GB |
+| No change, 8 tables | 3.51 s, 1.38 GB | 0.11 s, 0.06 GB | 6.26 s, 1.07 GB | 0.14 s, 0.08 GB |
+| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 13.46 s, 1.99 GB | 6.47 s, 1.93 GB | 9.16 s, 1.96 GB | 6.56 s, 2.09 GB |
+
+Per round (wall seconds): no change, directory 3.51 / 2.32 / 3.88 hashing and
+0.09 / 0.11 / 0.24 fingerprint; DuckLake 6.26 / 9.99 / 2.55 and 0.21 / 0.12 /
+0.14. Change cycle, directory 13.46 / 7.93 / 39.66 and 6.47 / 4.96 / 24.19;
+DuckLake 14.24 / 9.16 / 5.97 and 24.32 / 6.40 / 6.56. The change cycle is
+dominated by the store writes and by the load of the machine: in each round the
+hashing build ran just before the new one, so a round with a heavy load shows up
+in both, and only the no-change runs differ by more than the noise. An earlier
+run on a quieter machine (hashing 5.90 s and 7.53 s, new 5.82 s and 5.99 s)
+showed the change cycle as a small gain on DuckLake and none on DuckDB files;
+the re-measure does not contradict that.
 
 A change run is now mostly the store writes (about 4 s of it, traced) plus
 rewriting the state of the tables it touched. The DuckDB files of the change
