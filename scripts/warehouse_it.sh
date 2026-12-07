@@ -57,8 +57,8 @@ export BRAINWIRE_WAREHOUSE_IT=required
 LOG=$WORK/test.log
 # A skipped test passes silently in cargo's summary: fail the run if any test skipped.
 cargo test -p brainwire-virtual --features duckdb --locked --test warehouse -- --test-threads=1 2>&1 | tee "$LOG"
-cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire \
-  hybrid_tests::oracle_ -- --nocapture 2>&1 | tee -a "$LOG"
+cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
+  hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
 
 # Only the simple query protocol: the extended protocol logs `execute`, `bind` or `parse`
