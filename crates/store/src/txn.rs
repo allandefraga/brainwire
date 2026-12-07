@@ -185,13 +185,18 @@ impl Committer {
             .assigned
             .checked_add(1)
             .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?;
+        // Read right before the marker write: `publish` may sync the WAL itself.
         #[cfg(test)]
-        let syncs = db.wal_syncs();
+        let mut syncs = None;
         let mut batch = rocksdb::WriteBatch::default();
         let written = publish(&mut batch).and_then(|()| {
             put_marker(db, &mut batch, seq)?;
             let mut opts = rocksdb::WriteOptions::default();
             opts.set_sync(true);
+            #[cfg(test)]
+            {
+                syncs = Some(db.wal_syncs());
+            }
             Ok(db.db.write_opt(batch, &opts)?)
         });
         if let Err(error) = written {
@@ -200,7 +205,7 @@ impl Committer {
             return Err(error);
         }
         #[cfg(test)]
-        if db.wal_syncs() > syncs {
+        if db.wal_syncs() > syncs.flatten() {
             st.synced_through = seq;
         }
         st.seq = seq;
@@ -2667,6 +2672,25 @@ mod group_commit_tests {
         let txn = db.begin();
         assert_eq!(txn.get(Cf::Note, b"external").unwrap(), Some(vec![9]));
         assert_eq!(txn.get(Cf::Note, b"older").unwrap(), None);
+    }
+
+    #[test]
+    fn an_external_publish_counts_only_syncs_of_its_own_marker_write() {
+        let (_dir, _res, db) = open();
+        let note = db.cf("note").unwrap();
+        // The publish closure itself syncs the WAL, as a blocking flush might.
+        let seq = db
+            .committer
+            .publish_external(&db, |batch| {
+                let mut sync = rocksdb::WriteOptions::default();
+                sync.set_sync(true);
+                db.db.put_cf_opt(note, b"early", [1], &sync)?;
+                batch.put_cf(note, b"external", [9]);
+                Ok(())
+            })
+            .unwrap();
+        // The marker write must have been synced after the closure's sync.
+        assert_eq!(db.committer.lock().synced_through, seq);
     }
 
     #[test]
