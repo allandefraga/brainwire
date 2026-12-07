@@ -532,7 +532,10 @@ struct StrIndex {
 
 struct InSlot {
     probes: std::sync::atomic::AtomicUsize,
-    index: std::sync::OnceLock<StrIndex>,
+    /// `None` once the budget refused the index: callers keep scanning.
+    index: std::sync::OnceLock<Option<StrIndex>>,
+    /// Index builds attempted (the charge is taken once per build).
+    builds: std::sync::atomic::AtomicUsize,
 }
 
 /// Hash indexes of large `IN $param` lists, shared by every worker of one
@@ -543,7 +546,48 @@ struct InSlot {
 #[derive(Default)]
 pub(super) struct InSets(HashMap<String, InSlot>);
 
+impl StrIndex {
+    /// An optional cache: `None` when the budget does not admit it, and the
+    /// caller scans the list as it would without an index.
+    fn build(items: &[Val], budget: &Budget<'_>) -> Result<Option<StrIndex>, ExecError> {
+        // Head table, chain and slack, per member.
+        if !budget.try_retain_cache(items.len().saturating_mul(48).saturating_add(256), 0)? {
+            return Ok(None);
+        }
+        let hasher = std::collections::hash_map::RandomState::new();
+        let mut head: HashMap<u64, u32> = HashMap::new();
+        let mut next = vec![u32::MAX; items.len()];
+        let mut has_null = false;
+        for (i, item) in items.iter().enumerate() {
+            if i % 8192 == 0 {
+                budget.tick()?;
+            }
+            match item {
+                Val::Str(s) => {
+                    let slot = head.entry(hasher.hash_one(s.as_str())).or_insert(u32::MAX);
+                    next[i] = std::mem::replace(slot, i as u32);
+                }
+                Val::Null => has_null = true,
+                _ => {}
+            }
+        }
+        Ok(Some(StrIndex {
+            hasher,
+            head,
+            next,
+            has_null,
+        }))
+    }
+}
+
 impl InSets {
+    #[cfg(test)]
+    fn builds(&self, name: &str) -> usize {
+        self.0[name]
+            .builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn new(params: &BTreeMap<String, Val>) -> Self {
         InSets(
             params
@@ -553,6 +597,7 @@ impl InSets {
                     let slot = InSlot {
                         probes: Default::default(),
                         index: Default::default(),
+                        builds: Default::default(),
                     };
                     (k.clone(), slot)
                 })
@@ -571,42 +616,35 @@ impl InSets {
         let Some(slot) = self.0.get(name) else {
             return Ok(None);
         };
-        if slot.index.get().is_none() {
-            if slot
-                .probes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                < IN_SET_PROBES
-            {
-                return Ok(None);
-            }
-            // Head table, chain and slack, per member.
-            budget.retain(items.len().saturating_mul(48).saturating_add(256))?;
-            let hasher = std::collections::hash_map::RandomState::new();
-            let mut head: HashMap<u64, u32> = HashMap::new();
-            let mut next = vec![u32::MAX; items.len()];
-            let mut has_null = false;
-            for (i, item) in items.iter().enumerate() {
-                if i % 8192 == 0 {
-                    budget.tick()?;
+        let index = match slot.index.get() {
+            Some(index) => index,
+            None => {
+                if slot
+                    .probes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    < IN_SET_PROBES
+                {
+                    return Ok(None);
                 }
-                match item {
-                    Val::Str(s) => {
-                        let slot = head.entry(hasher.hash_one(s.as_str())).or_insert(u32::MAX);
-                        next[i] = std::mem::replace(slot, i as u32);
-                    }
-                    Val::Null => has_null = true,
-                    _ => {}
+                // One worker builds and charges; the others wait for it.
+                let mut failed = None;
+                let built = slot.index.get_or_init(|| {
+                    slot.builds
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    StrIndex::build(items, budget).unwrap_or_else(|e| {
+                        failed = Some(e);
+                        None
+                    })
+                });
+                if let Some(error) = failed {
+                    return Err(error);
                 }
+                built
             }
-            // A concurrent builder may have won; its index is equivalent.
-            let _ = slot.index.set(StrIndex {
-                hasher,
-                head,
-                next,
-                has_null,
-            });
-        }
-        let index = slot.index.get().expect("index was just built");
+        };
+        let Some(index) = index else {
+            return Ok(None);
+        };
         let mut at = index
             .head
             .get(&index.hasher.hash_one(text))
@@ -1462,5 +1500,77 @@ mod regex_cache_tests {
         .unwrap();
         assert_eq!(output.rows, vec![vec![Out::Value(Value::Int(10000))]]);
         assert_eq!(REGEX_COMPILATIONS.with(|count| count.get()), 1);
+    }
+
+    #[cfg(test)]
+    mod in_index {
+        use super::super::*;
+        use crate::exec::budget::ExecutionLimits;
+
+        fn setup(n: usize) -> (BTreeMap<String, Val>, InSets) {
+            let list = Val::List((0..n).map(|i| Val::Str(format!("m{i}"))).collect());
+            let params = BTreeMap::from([("l".to_string(), list)]);
+            let sets = InSets::new(&params);
+            (params, sets)
+        }
+        fn budget(bytes: usize) -> Budget<'static> {
+            Budget::new(
+                ExecutionLimits {
+                    memory_bytes: bytes,
+                    timeout: None,
+                },
+                None,
+            )
+        }
+        fn probe(
+            sets: &InSets,
+            params: &BTreeMap<String, Val>,
+            b: &Budget<'_>,
+            t: &str,
+        ) -> Option<Val> {
+            let Val::List(items) = &params["l"] else {
+                unreachable!()
+            };
+            sets.contains("l", items, t, b).unwrap()
+        }
+
+        #[test]
+        fn index_is_built_and_charged_once_across_workers() {
+            let (params, sets) = setup(100);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let b = budget(1 << 20);
+                        for _ in 0..200 {
+                            probe(&sets, &params, &b, "m7");
+                        }
+                    });
+                }
+            });
+            assert_eq!(sets.builds("l"), 1);
+            let b = budget(1 << 20);
+            assert!(matches!(
+                probe(&sets, &params, &b, "m7"),
+                Some(Val::Bool(true))
+            ));
+            assert!(matches!(
+                probe(&sets, &params, &b, "zz"),
+                Some(Val::Bool(false))
+            ));
+        }
+
+        #[test]
+        fn a_refused_charge_falls_back_to_scanning_and_is_not_retried() {
+            let (params, sets) = setup(100);
+            let tiny = budget(100);
+            for _ in 0..100 {
+                assert!(probe(&sets, &params, &tiny, "m7").is_none());
+            }
+            assert_eq!(sets.builds("l"), 1);
+            // The refusal is remembered: a roomy budget does not build later.
+            let roomy = budget(1 << 20);
+            assert!(probe(&sets, &params, &roomy, "m7").is_none());
+            assert_eq!(sets.builds("l"), 1);
+        }
     }
 }

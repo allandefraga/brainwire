@@ -199,15 +199,25 @@ fn entity_in_crosses_batches_and_sees_the_transactions_own_writes() {
         tx.run(COUNT, &input).unwrap().rows,
         vec![vec![Out::Value(Value::Int(2500))]]
     );
+    // 'fresh' exists only in the overlay and sorts before every item id.
     let first = tx
         .run(
-            "MATCH (n:Item) WHERE n.entity_id IN $ids RETURN n.entity_id LIMIT 1",
+            "MATCH (n:Item) WHERE n.entity_id IN $ids RETURN n.entity_id ORDER BY n.entity_id LIMIT 1",
             &input,
         )
         .unwrap();
     assert_eq!(
         first.rows,
-        vec![vec![Out::Value(Value::Str("item-0000".into()))]]
+        vec![vec![Out::Value(Value::Str("fresh".into()))]]
+    );
+    // 'item-0007' is deleted in the overlay: asking for it alone finds nothing.
+    let gone = BTreeMap::from([(
+        "ids".into(),
+        Value::List(vec![Value::Str("item-0007".into())]),
+    )]);
+    assert_eq!(
+        tx.run(COUNT, &gone).unwrap().rows,
+        vec![vec![Out::Value(Value::Int(0))]]
     );
 }
 
@@ -271,7 +281,7 @@ fn two_large_parameter_lists_and_a_parallel_scan_agree_with_a_linear_scan() {
 }
 
 #[test]
-fn the_in_index_is_charged_to_the_query_budget() {
+fn the_in_index_is_an_optional_cache_charged_when_the_budget_allows_it() {
     let (_dir, db) = setup(1);
     let ids = Value::List(
         (0..200_000)
@@ -279,26 +289,34 @@ fn the_in_index_is_charged_to_the_query_budget() {
             .collect(),
     );
     let input = BTreeMap::from([("l".into(), ids)]);
-    let probe = |n: u32, memory_bytes: usize| {
-        let query = format!(
+    let query = |n: u32| {
+        format!(
             "UNWIND range(1, {n}) AS i RETURN count(CASE WHEN 'member-0000007' IN $l THEN 1 END)"
-        );
-        execute_with_limits(
-            &db,
-            &query,
-            &input,
-            ExecutionLimits {
-                memory_bytes,
-                timeout: None,
-            },
         )
     };
-    // The parameter alone fits in 52 MiB (a few probes just scan it); the
-    // index built by the 200-probe query does not.
-    assert!(probe(10, 52 << 20).is_ok());
-    assert!(matches!(
-        probe(200, 52 << 20),
-        Err(ExecError::MemoryLimit { .. })
-    ));
-    assert!(probe(200, 256 << 20).is_ok());
+    let count = |n: i64| vec![vec![Out::Value(Value::Int(n))]];
+    let limits = |memory_bytes| ExecutionLimits {
+        memory_bytes,
+        timeout: None,
+    };
+    // A budget that fits the parameter but not the index: the query still
+    // answers, by scanning, exactly as without the index.
+    for n in [10, 200] {
+        let rows = execute_with_limits(&db, &query(n), &input, limits(52 << 20))
+            .unwrap()
+            .rows;
+        assert_eq!(rows, count(n.into()));
+    }
+    // With room, the index is built and charged (48 bytes per member, kept
+    // for the query): the pool peak rises by at least that.
+    let peak = |n: u32| {
+        let pool = Arc::new(QueryMemoryPool::new(1 << 30));
+        let mut tx =
+            QueryTransaction::begin_with_pool(&db, limits(256 << 20), Arc::clone(&pool)).unwrap();
+        assert_eq!(tx.run(&query(n), &input).unwrap().rows, count(n.into()));
+        drop(tx);
+        pool.usage().peak_bytes
+    };
+    let (scan, indexed) = (peak(10), peak(200));
+    assert!(indexed >= scan + 200_000 * 48, "{scan} -> {indexed}");
 }
