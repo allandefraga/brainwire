@@ -107,7 +107,7 @@ pub fn is_s3(path: &str) -> bool {
 }
 
 /// `%XX` escapes decoded (invalid ones kept), so `%70assword` reads as `password`.
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
