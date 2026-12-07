@@ -2,8 +2,8 @@
 
 A hybrid graph is a stored graph with a virtual graph attached to it. Some
 labels live in RocksDB (the entities you curate and write); others stay in
-DuckDB files, a DuckLake catalog or Parquet and Delta files (the facts that
-pile up elsewhere). A
+DuckDB files, a DuckLake catalog, Parquet and Delta files, or a Redshift or
+Databricks warehouse read live (the facts that pile up elsewhere). A
 **link** is a relationship type whose rows are rows of a lake table, with one
 end pointing at a stored node by its `entity_id`. One Cypher statement reads
 both sides.
@@ -11,7 +11,8 @@ both sides.
 This is milestones M1 and part of M2 of the
 [design](design/2026-12-04-hybrid-graphs.md): read-only statements over the
 virtual labels, one attached graph, one link per `MATCH`; aggregates and
-projections pushed into the SQL, results paged by PULL, and `files` sources.
+projections pushed into the SQL, results paged by PULL, `files` sources and
+live [warehouse sources](warehouse-sources.md).
 It is experimental.
 
 ```mermaid
@@ -20,24 +21,29 @@ flowchart LR
   S --> P[planner: split each MATCH by backing]
   P --> ST["stored steps<br/>RocksDB snapshot from BEGIN"]
   P --> R["remote step<br/>SQL fragment"]
-  R -->|"keys of stored nodes<br/>(bind join)"| D[(DuckDB file · directory · DuckLake ·<br/>Parquet/Delta, pinned at first use)]
+  R -->|"keys of stored nodes<br/>(bind join)"| D[(DuckDB file · directory · DuckLake ·<br/>Parquet/Delta · Redshift · Databricks,<br/>pinned at first use)]
   D -->|"rows with the stored key<br/>(virtual anchor)"| PK[primary-key probe + stored ACL]
   PK --> ST
   ST & R --> X["local: WITH, aggregates,<br/>ORDER BY, LIMIT, functions"]
 ```
 
-The attached virtual graph may also read Redshift or Databricks live; the bind
-join's keys then go to the warehouse as `IN` lists (see
-[warehouse sources](warehouse-sources.md#what-is-pushed-to-the-warehouse)).
+When the attached virtual graph reads Redshift or Databricks live, each
+fragment first fetches its tables' scans into DuckDB temp tables (the bind
+join's keys go to the warehouse as `IN` lists, see
+[warehouse sources](warehouse-sources.md#what-is-pushed-to-the-warehouse)), then
+runs on them. Those scans are bounded by the warehouse row cap and byte limit,
+not by the query memory budget, and a paged RUN pages the fragment's result,
+not its scans.
 
 ## Attach
 
 Both graphs must exist first: the stored graph (`brainwire db create`) and the
 virtual graph (`brainwire vgraph create`), of any source kind: a DuckDB file or
-directory, DuckLake, or a `files` source of Parquet and Delta tables, local or
+directory, DuckLake, a `files` source of Parquet and Delta tables, local or
 in `s3://`, `gs://` or `az://` storage (Redshift `UNLOAD` slices and Databricks
-Delta tables are read in place; see [virtual graphs](virtual-graphs.md)). Then
-write a definition:
+Delta tables are read in place; see [virtual graphs](virtual-graphs.md)), or a
+live `redshift` or `databricks` source ([warehouse sources](warehouse-sources.md)).
+Then write a definition:
 
 ```json
 {
@@ -138,8 +144,11 @@ How a `MATCH` runs:
 - `ORDER BY`, `DISTINCT`, `SKIP`, `LIMIT` and the other aggregates run
   locally. A `LIMIT` without `ORDER BY` stops a running fragment early, on
   either side.
-- A query that names only labels and types of the attached graph runs whole
-  on it as one SQL statement, as it would on the virtual graph. Its result is
+- A query runs whole on the attached graph, as one SQL statement as it would on
+  the virtual graph, when every clause is `MATCH`, `UNWIND`, `WITH` or
+  `RETURN`, it names at least one label, every label and relationship type it
+  names belongs to the attached graph (no stored name, no link), every
+  relationship is typed, and it has no pattern predicate. Its result is
   materialized (see Paging below).
 - Without `ORDER BY`, rows come in the order the source returns them, not in
   the order of the rows that drove the join (Cypher promises no order).
@@ -153,7 +162,8 @@ never key values.
 - **Snapshot.** A transaction reads the RocksDB snapshot taken at BEGIN and one
   pinned snapshot of the source, taken the first time a query reads it
   (DuckLake snapshot id; each Delta table's version and each Parquet table's
-  file list; a DuckDB file is fixed until restart). Both hold until
+  file list; a DuckDB file is fixed until restart; a Redshift read-only
+  transaction, or each Databricks table's Delta version). Both hold until
   COMMIT or ROLLBACK, so every RUN reads the same data. They are a pinned pair,
   not one instant: no writer updates both atomically. One exception: the
   Parquet file list is pinned by file name, so a file rewritten in place under
@@ -177,17 +187,20 @@ never key values.
   (`db apply-ontology`, `cypher --ontology`) keeps the attachment failed, and queries
   naming that name fail too, instead of one side winning.
 - **Paging.** A RUN streams by PULL, as on a stored graph, when all of these
-  hold: it names at least one stored label or type, or a link (a query that
-  names only the attached graph runs whole, above); it has one part (no
-  `UNION`); no `WITH` or `RETURN` aggregates, sorts (`ORDER BY`), deduplicates
-  (`DISTINCT`) or uses `SKIP` or `LIMIT`; it does not write; it is not
-  `EXPLAIN` or a catalog procedure. Then RUN answers before the first fragment
-  row, the fragment runs as the client pulls, and memory follows the page, not
-  the result, except that each distinct virtual node or relationship keeps an
-  identity entry (about 200 bytes, charged to the query budget) for the RUN,
-  and the fragment's own id table (about 70 bytes per entity) while it runs.
-  Every other RUN, including every query that names only the attached graph,
-  is materialized within the query memory budget.
+  hold: it does not run whole on the attached graph (above); it has one part
+  (no `UNION`); no `WITH` or `RETURN` aggregates, sorts (`ORDER BY`),
+  deduplicates (`DISTINCT`) or uses `SKIP` or `LIMIT`; it does not write; it is
+  not `EXPLAIN` or a catalog procedure. So, when the rest holds, a query that
+  names no label at all (`UNWIND range(1, 1000000) AS x RETURN x`), one with a
+  stored label, type or link, and an otherwise all-virtual query with a `CALL`
+  clause (other than a catalog procedure) all page. Then RUN answers before the
+  first fragment row, the fragment runs as the client pulls, and memory follows
+  the page, not the result, except that each distinct virtual node or
+  relationship keeps an identity entry (about 200 bytes, charged to the query
+  budget) for the RUN, and the fragment's own id table (about 70 bytes per
+  entity) while it runs.
+  Every other RUN, including every query that runs whole on the attached
+  graph, is materialized within the query memory budget.
 - **Deadlines and cancellation.** In a paged RUN, a client that stops pulling
   pauses the fragment: DuckDB is idle and the source connection and pinned
   snapshot are held, as a stored result holds its snapshot; time spent waiting
@@ -196,8 +209,10 @@ never key values.
   cancellation flag end it, and the source restarts on the same snapshot. A
   materialized RUN is ended by the query and transaction deadlines and the
   cancellation flag; RESET reaches it only after its statement ends (for a
-  query that names only the attached graph, after the whole SQL statement has
-  run).
+  query that runs whole on the attached graph, after the whole SQL statement
+  has run). A warehouse scan a fragment is fetching is cancelled in the
+  warehouse by the same deadlines and flag, and no scan starts once they have
+  fired.
 - A labeled, typed stored-only query on a hybrid graph runs as on a stored
   graph and never pins the source.
 
@@ -219,8 +234,8 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 - `OPTIONAL MATCH` that binds new stored and virtual variables together;
 - non-constant property maps on virtual nodes.
 
-Not built yet: paging of queries that name only the attached graph (they run
-whole and are materialized), writes in a statement that reads a virtual label,
+Not built yet: paging of queries that run whole on the attached graph (they
+are materialized), writes in a statement that reads a virtual label,
 `PROFILE`,
 prefetching the next bind batch while one is joined (measured as not worth it
 yet, see the benchmark README), several attached graphs, row-count estimates

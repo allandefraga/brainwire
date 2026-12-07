@@ -852,9 +852,9 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   the per-query memory limit: a result returning more distinct entities than the
   limit allows fails with the memory error instead of growing the server.
 - Graphs are loaded at server start; the source must be a DuckDB file, a
-  directory of DuckDB files, a DuckLake catalog or Parquet and Delta files
-  (`files`). Iceberg and a live Redshift or Databricks connection are not
-  implemented.
+  directory of DuckDB files, a DuckLake catalog, Parquet and Delta files
+  (`files`), or a live Redshift or Databricks connection
+  ([warehouse sources](warehouse-sources.md)). Iceberg is not implemented.
 - No freshness modes: one snapshot is pinned per Bolt transaction.
 - Only a standalone server loads virtual graphs; cluster and replica nodes do
   not.

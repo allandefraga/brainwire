@@ -38,7 +38,8 @@
   read-only transaction; a Delta version per table on Databricks), ACL on every
   row. Each table reference is a scan with its columns, own-column filters,
   semi-join key lists and `LIMIT` pushed; DuckDB computes the rest. A scan over
-  `server.virtual_warehouse_max_rows` (default 1,000,000) fails with a client
+  `server.virtual_warehouse_max_rows` rows (default 1,000,000) or over
+  `server.virtual_duckdb_memory_mib` downloaded bytes fails with a client
   error. Credentials only from the environment (`PGPASSWORD` or `~/.pgpass`;
   `DATABRICKS_TOKEN` or OAuth M2M). Hybrid graphs can attach such a graph.
   Tested against PostgreSQL 16 and a mock of the Databricks API

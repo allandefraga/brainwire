@@ -177,7 +177,11 @@ rows × row width per scan, outside the query memory budget. Lower
 `server.virtual_duckdb_memory_mib` bytes have been downloaded: on Databricks
 while its Arrow chunks arrive, and the remaining chunks are not fetched; on
 Redshift only once the result has arrived, because the client receives a
-statement's rows whole (bytes are the values' text).
+statement's rows whole (bytes are the values' text). On Databricks the count is
+of the bytes downloaded (the Arrow stream after HTTP decoding): if the Arrow
+chunks are compressed, that is the compressed size, and the rows DuckDB holds
+can be several times larger. This build does not decode Arrow streams with
+compressed buffers (LZ4, ZSTD) and fails on them with an error.
 
 The cap error is a coarse signal to a restricted reader: it tells them that more
 than the cap of rows match their filter, counting rows they cannot see (the scan
