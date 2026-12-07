@@ -27,6 +27,53 @@ pub fn max_rows() -> u64 {
     MAX_ROWS.load(Ordering::Relaxed)
 }
 
+/// The most bytes one scan may read (the server sets it to `virtual_duckdb_memory_mib`): the row
+/// cap alone does not bound a wide table.
+static MAX_BYTES: AtomicU64 = AtomicU64::new(1 << 30);
+
+pub fn set_max_scan_bytes(n: u64) {
+    MAX_BYTES.store(n.max(1), Ordering::Relaxed);
+}
+
+pub(crate) fn max_scan_bytes() -> u64 {
+    MAX_BYTES.load(Ordering::Relaxed)
+}
+
+/// The size of text rows when it exceeds `max` bytes (a value's length, 16 bytes per cell).
+fn over_bytes(rows: &[Vec<Option<String>>], max: u64) -> Option<u64> {
+    let n: u64 = rows
+        .iter()
+        .flatten()
+        .map(|v| 16 + v.as_ref().map_or(0, |s| s.len() as u64))
+        .sum();
+    (n > max).then_some(n)
+}
+
+pub(crate) fn too_many_bytes(table: &str, max: u64) -> VirtualError {
+    wh_err(format!(
+        "a scan of warehouse table \"{table}\" read more than {max} bytes \
+         (server.virtual_duckdb_memory_mib); add a selective filter, or lower \
+         server.virtual_warehouse_max_rows for a wide table"
+    ))
+}
+
+/// IN-list values in the column's own kind, so `1` and `1.0` on an integer column are one value
+/// (and fall in one part of a split list).
+fn normalized(values: &[Value], kind: &ColumnType) -> Vec<Value> {
+    values
+        .iter()
+        .map(|v| match (kind, v) {
+            (ColumnType::Integer, Value::Float(f))
+                if f.fract() == 0.0 && (i64::MIN as f64..i64::MAX as f64).contains(f) =>
+            {
+                Value::Int(*f as i64)
+            }
+            (ColumnType::Float, Value::Int(i)) => Value::Float(*i as f64),
+            (_, v) => v.clone(),
+        })
+        .collect()
+}
+
 /// The `LIMIT` a scan sends: its pushed limit, at most one past the cap.
 fn scan_limit(pushed: Option<u64>, cap: u64) -> u64 {
     // `LIMIT` is a BIGINT on both warehouses; an "unlimited" cap must not wrap to 0.
@@ -218,7 +265,13 @@ impl Remote {
         };
         let limit = scan_limit(scan.limit, max_rows());
         match &self.backend {
-            Backend::Redshift(_) => redshift::select(remote, scan, &scan.preds, limit, true).0,
+            Backend::Redshift(_) => {
+                let widen = self
+                    .describe(&scan.table)
+                    .map(|c| widened(&c))
+                    .unwrap_or_default();
+                redshift::select(remote, scan, &scan.preds, limit, true, &widen).0
+            }
             Backend::Databricks(_) => {
                 let sql =
                     databricks::select(remote, pin.flatten(), scan, &scan.preds, limit, true).0;
@@ -276,6 +329,14 @@ pub struct Session {
 pub(crate) enum Rows {
     Text(Vec<Vec<Option<String>>>),
     Arrow(Vec<duckdb::arrow::record_batch::RecordBatch>),
+}
+
+/// Redshift REAL columns, read as FLOAT8 (see `redshift::select`).
+fn widened(cols: &[RemoteColumn]) -> Vec<String> {
+    cols.iter()
+        .filter(|c| c.duck == "FLOAT")
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 /// The longest IN list split into statements of at most `size` values, each value in one
@@ -410,6 +471,13 @@ impl Session {
         preds.retain(|p| match p {
             Pred::Cmp(c, ..) | Pred::In(c, _) | Pred::Null(c, _) => pushable(c),
         });
+        for p in &mut preds {
+            if let Pred::In(c, values) = p {
+                if let Some(w) = wanted.iter().find(|w| &w.name == c) {
+                    *values = normalized(values, &w.kind);
+                }
+            }
+        }
         let mut dropped = preds.len() < before;
         // An empty IN list (a semi-join partner without rows) matches nothing: nothing to send.
         if preds
@@ -430,7 +498,7 @@ impl Session {
             // predicate, a whole IN list included, stays local rather than split around it.
             let before = preds.len();
             preds.retain(|p| {
-                redshift::select(&name, scan, std::slice::from_ref(p), 1, false).1 == 0
+                redshift::select(&name, scan, std::slice::from_ref(p), 1, false, &[]).1 == 0
             });
             dropped |= preds.len() < before;
         }
@@ -444,6 +512,7 @@ impl Session {
         let split = parts.len() > 1;
         let pushed_limit = scan.limit.filter(|_| !dropped);
         let limit = scan_limit(pushed_limit, cap);
+        let mut read = 0u64;
         for part in parts {
             if let Some(e) = stop.now() {
                 return Err(e);
@@ -456,7 +525,8 @@ impl Session {
                         })?));
                     }
                     let s = session.as_mut().expect("opened above");
-                    let (sql, _) = redshift::select(&name, scan, &part, limit, false);
+                    let widen = widened(&cols);
+                    let (sql, _) = redshift::select(&name, scan, &part, limit, false, &widen);
                     s.query(&sql, stop).inspect_err(|e| {
                         self.broken = Some(format!(
                             "the warehouse transaction ended ({e}); start a new transaction"
@@ -474,10 +544,26 @@ impl Session {
                     };
                     let (sql, params) =
                         databricks::select(&name, version, scan, &part, limit, false);
-                    d.fetch(&sql, params, stop)?
+                    d.fetch(&sql, params, stop, max_scan_bytes().saturating_sub(read))
+                        .map_err(|e| match e {
+                            VirtualError::Warehouse(m) if m.starts_with("bytes:") => {
+                                too_many_bytes(&scan.table, max_scan_bytes())
+                            }
+                            e => e,
+                        })?
                 }
                 _ => unreachable!("session state matches its backend"),
             };
+            // Bytes read, against the per-scan limit: Databricks stops while reading its
+            // Arrow chunks; a Redshift result arrives whole (the client buffers it), so the
+            // check only saves the two DuckDB copies.
+            read += match &rows {
+                Rows::Text(r) => over_bytes(r, 0).unwrap_or(0),
+                Rows::Arrow(b) => b.iter().map(|b| b.get_array_memory_size() as u64).sum(),
+            };
+            if read > max_scan_bytes() {
+                return Err(too_many_bytes(&scan.table, max_scan_bytes()));
+            }
             let only = match (split, part.last()) {
                 (true, Some(Pred::In(c, values))) => Some((c.as_str(), values.as_slice())),
                 _ => None,
@@ -706,6 +792,41 @@ mod tests {
             })
             .collect();
         assert_eq!(all, (0..5).map(Value::Int).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn values_are_normalized_to_the_column_kind_before_deduplication() {
+        // `1` and `1.0` are one value on an integer column (N2).
+        let v = vec![
+            Value::Int(1),
+            Value::Float(1.0),
+            Value::Float(1.5),
+            Value::Int(2),
+        ];
+        assert_eq!(
+            normalized(&v, &ColumnType::Integer),
+            vec![
+                Value::Int(1),
+                Value::Int(1),
+                Value::Float(1.5),
+                Value::Int(2)
+            ]
+        );
+        assert_eq!(
+            normalized(&v, &ColumnType::Float),
+            vec![
+                Value::Float(1.0),
+                Value::Float(1.0),
+                Value::Float(1.5),
+                Value::Float(2.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn text_rows_are_bounded_in_bytes() {
+        assert!(over_bytes(&[vec![Some("abc".into()), None]], 1).is_some());
+        assert!(over_bytes(&[vec![Some("abc".into()), None]], 1 << 20).is_none());
     }
 
     #[test]

@@ -136,23 +136,20 @@ impl Redshift {
     fn connect(&self) -> Result<Client, VirtualError> {
         // PGPASSWORD goes only to the host PGHOST names: a mapping cannot send it elsewhere.
         // A ~/.pgpass line is already bound to its host.
-        let env = std::env::var("PGPASSWORD").ok().filter(|p| !p.is_empty());
-        if env.is_some()
-            && !std::env::var("PGHOST").is_ok_and(|h| h.eq_ignore_ascii_case(&self.host))
-        {
-            return Err(wh_err(format!(
-                "PGPASSWORD is sent only to the host PGHOST names; set PGHOST={} in the \
-                 server's environment, or use a ~/.pgpass line for this host",
-                self.host
-            )));
-        }
+        // PGPASSWORD is used only for the host PGHOST names; otherwise ~/.pgpass decides.
+        let for_host = std::env::var("PGHOST").is_ok_and(|h| h.eq_ignore_ascii_case(&self.host));
+        let env = std::env::var("PGPASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty() && for_host);
         let password = env
             .or_else(|| pgpass(&self.host, self.port, &self.database, &self.user))
             .ok_or_else(|| {
                 wh_err(format!(
-                    "no password for redshift user \"{}\": set PGPASSWORD in the server's \
-                     environment or add a ~/.pgpass line (mode 0600)",
-                    self.user
+                    "no password for redshift user \"{}\" on {h}: set PGHOST={h} and \
+                     PGPASSWORD in the server's environment (PGPASSWORD goes only to the host \
+                     PGHOST names), or add a ~/.pgpass line for it (mode 0600)",
+                    self.user,
+                    h = self.host
                 ))
             })?;
         let mut c = postgres::Config::new();
@@ -179,7 +176,7 @@ impl Redshift {
             let mut client = client;
             client
                 .simple_query(&format!("{SESSION} {sql}"))
-                .map(text_rows)
+                .and_then(text_rows)
         })
         .map_err(pg)
     }
@@ -242,7 +239,13 @@ impl Redshift {
             tls,
         };
         let client = session.client.as_mut().expect("connected");
-        off_runtime(|| client.batch_execute(&format!("{SESSION} {BEGIN}"))).map_err(pg)?;
+        // Two statements: whether the snapshot transaction exists must not depend on how a
+        // server treats the implicit block around a multi-statement string.
+        off_runtime(|| {
+            client.batch_execute(SESSION)?;
+            client.batch_execute(BEGIN)
+        })
+        .map_err(pg)?;
         Ok(session)
     }
 }
@@ -293,6 +296,7 @@ pub(crate) fn select(
     preds: &[Pred],
     limit: u64,
     explain: bool,
+    widen: &[String],
 ) -> (String, usize) {
     let mut n = 0;
     let mut lit = |v: &brainwire_core::value::Value| {
@@ -324,7 +328,16 @@ pub(crate) fn select(
             None => dropped += 1,
         }
     }
-    let cols: Vec<String> = scan.columns.iter().map(|c| quote_ident(c)).collect();
+    // A REAL is read as FLOAT8: a float4 needs 9 digits to round-trip, and Redshift prints 8
+    // whatever `extra_float_digits` says; the widening is exact.
+    let cols: Vec<String> = scan
+        .columns
+        .iter()
+        .map(|c| match widen.contains(c) {
+            true => format!("CAST({q} AS FLOAT8) AS {q}", q = quote_ident(c)),
+            false => quote_ident(c),
+        })
+        .collect();
     let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
     if !conds.is_empty() {
         sql += &format!(" WHERE {}", conds.join(" AND "));
@@ -333,13 +346,18 @@ pub(crate) fn select(
     (sql, dropped)
 }
 
-fn text_rows(messages: Vec<SimpleQueryMessage>) -> Vec<Vec<Option<String>>> {
+type TextRows = Vec<Vec<Option<String>>>;
+
+fn text_rows(messages: Vec<SimpleQueryMessage>) -> Result<TextRows, postgres::Error> {
     messages
         .into_iter()
         .filter_map(|m| match m {
-            SimpleQueryMessage::Row(r) => {
-                Some((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect())
-            }
+            // `try_get`: a value that is not UTF-8 is an error, not a panic.
+            SimpleQueryMessage::Row(r) => Some(
+                (0..r.len())
+                    .map(|i| r.try_get(i).map(|v| v.map(str::to_string)))
+                    .collect(),
+            ),
             _ => None,
         })
         .collect()
@@ -399,7 +417,7 @@ impl Session {
         if let Some(e) = fired {
             return Err(e);
         }
-        Ok(Rows::Text(text_rows(result.map_err(pg)?)))
+        Ok(Rows::Text(text_rows(result.map_err(pg)?).map_err(pg)?))
     }
 }
 
@@ -425,14 +443,20 @@ mod tests {
             Pred::Cmp("name".into(), Op::Eq, Value::Str("a\\b".into())),
             Pred::Null("id".into(), true),
         ];
-        let (sql, dropped) = select("sales.t", &scan, &preds, 11, false);
+        let (sql, dropped) = select("sales.t", &scan, &preds, 11, false, &[]);
         assert_eq!(
             sql,
             "SELECT \"id\", \"name\" FROM \"sales\".\"t\" WHERE \"name\" = 'o''k' AND \
              \"id\" IN (1, 2) AND \"id\" IS NOT NULL LIMIT 11"
         );
         assert_eq!(dropped, 1);
-        let (explain, _) = select("t", &scan, &preds[..1], 5, true);
+        let (widened, _) = select("t", &scan, &[], 5, false, &["name".to_string()]);
+        // A REAL is read as FLOAT8: a float4 needs 9 digits, Redshift prints 8 (I2-R).
+        assert_eq!(
+            widened,
+            "SELECT \"id\", CAST(\"name\" AS FLOAT8) AS \"name\" FROM \"t\" LIMIT 5"
+        );
+        let (explain, _) = select("t", &scan, &preds[..1], 5, true, &[]);
         assert!(explain.contains("\"name\" = $1"), "{explain}");
     }
 

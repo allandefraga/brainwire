@@ -475,13 +475,16 @@ impl Databricks {
         Ok(cell.and_then(|c| c.as_u64().or_else(|| c.as_str()?.parse().ok())))
     }
 
-    /// Runs a scan and reads every chunk of its Arrow result.
+    /// Runs a scan and reads every chunk of its Arrow result, at most `max_bytes` of batches
+    /// (over it: cancelled, and an error starting with `bytes:`).
     pub(crate) fn fetch(
         &self,
         sql: &str,
         params: Vec<J>,
         stop: &Stop,
+        max_bytes: u64,
     ) -> Result<Rows, VirtualError> {
+        let mut read = 0u64;
         let s = self.run(sql, params, "ARROW_STREAM", "EXTERNAL_LINKS", stop)?;
         let chunks = s.body["manifest"]["total_chunk_count"]
             .as_u64()
@@ -542,7 +545,17 @@ impl Databricks {
                         );
                         return Err(e);
                     }
-                    batches.push(b.map_err(|e| src(format!("databricks chunk: {e}")))?);
+                    let b = b.map_err(|e| src(format!("databricks chunk: {e}")))?;
+                    read += b.get_array_memory_size() as u64;
+                    if read > max_bytes {
+                        let _ = self.call(
+                            "POST",
+                            &format!("/api/2.0/sql/statements/{}/cancel", s.id),
+                            None,
+                        );
+                        return Err(wh_err(format!("bytes: more than {max_bytes}")));
+                    }
+                    batches.push(b);
                 }
             }
         }
