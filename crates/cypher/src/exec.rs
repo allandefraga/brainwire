@@ -259,11 +259,14 @@ struct NodeCache(
     std::cell::RefCell<Option<(NodeId, Vec<u8>)>>,
     /// Entity-id lookups an `UNWIND` resolved in batches for the `MATCH`
     /// right after it, per label: `None` is a key known to be absent. Only
-    /// valid while the transaction is unchanged, so it lives for one `UNWIND`
-    /// and is also dropped at every segment boundary.
+    /// valid while the transaction is unchanged, so it lives for one chunk of
+    /// the unwound list and is also dropped at every segment boundary.
     std::cell::RefCell<HashMap<TypeId, HashMap<String, Option<NodeId>>>>,
     /// Stored rows of those nodes, read in batches too, up to a byte cap.
     std::cell::RefCell<HashMap<NodeId, std::rc::Rc<[u8]>>>,
+    /// Budget bytes admitted for the two maps above, as an optional cache;
+    /// given back when they are cleared.
+    std::cell::Cell<usize>,
 );
 
 /// Trusted prepared bytes; the caller must obtain quorum and apply before acknowledgement.

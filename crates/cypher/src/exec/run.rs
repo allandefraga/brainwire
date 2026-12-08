@@ -311,6 +311,7 @@ fn run_part(
         *env.cache.0.borrow_mut() = None;
         env.cache.1.borrow_mut().clear();
         env.cache.2.borrow_mut().clear();
+        env.budget.release(env.cache.3.take());
         let barrier = (start..ops.len()).find(|&i| ops[i].blocking());
         let end = barrier.unwrap_or(ops.len());
         let segment = &ops[start..end];
@@ -427,7 +428,13 @@ pub(super) fn stream(
                         if chunk.is_empty() {
                             return Ok(());
                         }
-                        let prefetched = prefetch_unwind_keys(ctx, rest, &row, *slot, &chunk)?;
+                        let prefetched = match prefetch_unwind_keys(ctx, rest, *slot, &chunk) {
+                            Ok(prefetched) => prefetched,
+                            Err(error) => {
+                                release_unwind_cache(ctx);
+                                return Err(error);
+                            }
+                        };
                         let result: Result<(), Flow> = (|| {
                             for item in chunk {
                                 let _row_scope = ctx.budget.scope();
@@ -439,10 +446,7 @@ pub(super) fn stream(
                             Ok(())
                         })();
                         if prefetched {
-                            if let Some(cache) = ctx.cache {
-                                cache.1.borrow_mut().clear();
-                                cache.2.borrow_mut().clear();
-                            }
+                            release_unwind_cache(ctx);
                         }
                         result?;
                     }
@@ -1508,14 +1512,16 @@ fn cache_node_value(
 }
 
 /// `UNWIND list AS x MATCH (n:Label {entity_id: x})` (or `x.field`): resolve
-/// the list's keys in batches before the per-row loop, so the anchor finds
+/// the chunk's keys in batches before the per-row loop, so the anchor finds
 /// them in the cache instead of doing one point read per row. Reads only; a
 /// miss in the cache falls back to the point read, so the result is the one
-/// the row-by-row path gives. Returns whether it filled the cache.
+/// the row-by-row path gives. The cache is optional, like the `IN` index: its
+/// bytes are admitted with `try_retain_cache`, and when the budget refuses,
+/// the rest of the chunk is simply not cached. Returns whether it may have
+/// filled the cache; the caller then calls `release_unwind_cache`.
 fn prefetch_unwind_keys(
     ctx: &Context<'_, '_>,
     rest: &[Op],
-    row: &Row,
     slot: usize,
     items: &[Val],
 ) -> Result<bool, Flow> {
@@ -1531,10 +1537,12 @@ fn prefetch_unwind_keys(
     let Access::EntityEq(expr) = &node.access else {
         return Ok(false);
     };
-    let var = match expr {
-        Expr::Var(var) => var,
-        Expr::Prop(inner, _) => match inner.as_ref() {
-            Expr::Var(var) => var,
+    // The key of an item: the item itself, or a field of an item that is a map.
+    // Anything else (an error, a node's property) is left to the per-row path.
+    let (var, field) = match expr {
+        Expr::Var(var) => (var, None),
+        Expr::Prop(inner, field) => match inner.as_ref() {
+            Expr::Var(var) => (var, Some(field)),
             _ => return Ok(false),
         },
         _ => return Ok(false),
@@ -1546,21 +1554,31 @@ fn prefetch_unwind_keys(
         return Ok(false);
     };
     let mut keys: Vec<String> = vec![];
-    let mut trial = row.clone();
     for item in items {
         ctx.budget.tick()?;
-        trial[slot] = item.clone();
-        // An evaluation error is left for the per-row path to report.
-        if let Ok(Val::Str(key)) = eval(expr, &trial, ctx) {
-            // The key, its copy in the cache and the hash-map entry.
-            ctx.budget
-                .charge(key.len().saturating_mul(2).saturating_add(128))?;
-            keys.push(key);
+        let value = match (field, item) {
+            (None, item) => Some(item),
+            (Some(field), Val::Map(map)) => map.get(field),
+            _ => None,
+        };
+        if let Some(Val::Str(key)) = value {
+            keys.push(key.clone());
         }
     }
     // Sorted, each key once: the multi-get wants ascending keys anyway.
     keys.sort_unstable();
     keys.dedup();
+    // The key and its copy in the cache, and the hash-map entry.
+    let key_cost = |key: &String| key.len().saturating_mul(2).saturating_add(128);
+    let mut admitted = 0;
+    for key in &keys {
+        if !ctx.budget.try_retain_cache(key_cost(key), 0)? {
+            break;
+        }
+        cache.3.set(cache.3.get().saturating_add(key_cost(key)));
+        admitted += 1;
+    }
+    keys.truncate(admitted);
     for chunk in keys.chunks(BATCH) {
         store::find_typed_entity_ids_keyed::<Flow>(ctx.txn, chunk, ty.id, |i, id| {
             cache
@@ -1572,8 +1590,8 @@ fn prefetch_unwind_keys(
             Ok(())
         })?;
     }
-    // Read the stored rows in batches too, until the byte cap; the rest are
-    // read one by one as before. The cap bounds what a long list can pin.
+    // Read the stored rows in batches too, until the byte cap or the budget
+    // refuses; the rest are read one by one as before.
     let mut ids: Vec<NodeId> = cache.1.borrow().get(&ty.id).map_or(vec![], |m| {
         m.values()
             .flatten()
@@ -1584,23 +1602,37 @@ fn prefetch_unwind_keys(
     });
     ids.retain(|id| !cache.2.borrow().contains_key(id));
     let mut bytes = 0usize;
-    'rows: for chunk in ids.chunks(ROW_BATCH) {
+    let mut full = false;
+    for chunk in ids.chunks(ROW_BATCH) {
         store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut |id, row: Option<&[u8]>| {
-            if let Some(row) = row {
-                bytes += row.len();
-                if bytes > ROW_CACHE_BYTES {
-                    return Ok(());
-                }
-                ctx.budget.charge(row.len().saturating_add(96))?;
-                cache.2.borrow_mut().insert(id, std::rc::Rc::from(row));
+            let Some(row) = row else { return Ok(()) };
+            if full {
+                return Ok(());
             }
+            let cost = row.len().saturating_add(96);
+            bytes += row.len();
+            if bytes > ROW_CACHE_BYTES || !ctx.budget.try_retain_cache(cost, 0)? {
+                full = true;
+                return Ok(());
+            }
+            cache.3.set(cache.3.get().saturating_add(cost));
+            cache.2.borrow_mut().insert(id, std::rc::Rc::from(row));
             Ok(())
         })?;
-        if bytes > ROW_CACHE_BYTES {
-            break 'rows;
+        if full {
+            break;
         }
     }
     Ok(true)
+}
+
+/// Drop what `prefetch_unwind_keys` cached and give its budget back.
+fn release_unwind_cache(ctx: &Context<'_, '_>) {
+    if let Some(cache) = ctx.cache {
+        cache.1.borrow_mut().clear();
+        cache.2.borrow_mut().clear();
+        ctx.budget.release(cache.3.take());
+    }
 }
 
 fn anchor(

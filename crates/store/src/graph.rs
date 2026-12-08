@@ -1193,7 +1193,7 @@ pub fn find_typed_entity_ids<E: From<GraphError> + From<StoreError>>(
 
 /// Like `find_typed_entity_ids`, but reports every input position with the
 /// node it resolves to (`None` for a missing entity), so a caller can keep
-/// the answer per key. Positions come back in no particular order.
+/// the answer per key. Positions come back in encoded-key order.
 pub fn find_typed_entity_ids_keyed<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     entity_ids: &[impl AsRef<str>],

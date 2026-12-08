@@ -249,3 +249,29 @@ fn a_later_unwind_in_one_statement_sees_the_writes_of_an_earlier_one() {
     assert_eq!(a.len(), 2);
     assert!(a.iter().all(|r| r[1] == Out::Value(Value::Bool(true))));
 }
+
+#[test]
+fn where_form_and_a_second_unwind_match_the_control() {
+    let (_dir, db) = setup();
+    let params = list(vec![s(2), s(3), s(4), s(2)]);
+    let pairs = [
+        (
+            "UNWIND $ids AS id MATCH (n:Item) WHERE n.entity_id = id RETURN id, n.entity_id",
+            "UNWIND $ids AS id MATCH (n:Item) WHERE n.entity_id = head([id]) RETURN id, n.entity_id",
+        ),
+        (
+            "UNWIND $ids AS a UNWIND $ids AS b MATCH (n:Item {entity_id: b}) RETURN a, b",
+            "UNWIND $ids AS a UNWIND $ids AS b MATCH (n:Item {entity_id: head([b])}) RETURN a, b",
+        ),
+        (
+            "UNWIND $ids AS a MATCH (n:Item {entity_id: a}) UNWIND $ids AS b MATCH (m:Item {entity_id: b}) RETURN a, b",
+            "UNWIND $ids AS a MATCH (n:Item {entity_id: head([a])}) UNWIND $ids AS b MATCH (m:Item {entity_id: head([b])}) RETURN a, b",
+        ),
+    ];
+    for (fast, slow) in pairs {
+        let a = rows(&mut QueryTransaction::begin(&db).unwrap(), fast, &params);
+        let b = rows(&mut QueryTransaction::begin(&db).unwrap(), slow, &params);
+        assert_eq!(a, b, "{fast}");
+        assert!(!a.unwrap().is_empty());
+    }
+}
