@@ -139,6 +139,16 @@ def checks(driver, label, prop, key):
                   if s.run(f"MATCH (n:{label}) WHERE n.{prop} = $v RETURN count(n) AS c", v=v).single()["c"] == 0]
         print(f"   values that round-trip through a pushed equality: {len(values) - len(missed)}/{len(values)}",
               f"(missed: {missed[:3]})" if missed else "")
+        # An aggregate the warehouse computes, against the same count read row by row (an OR
+        # filter stays local, so its rows are fetched and counted by DuckDB).
+        agg = f"MATCH (n:{label}) RETURN count(n) AS c, count(n.{prop}) AS p"
+        local = (f"MATCH (n:{label}) WHERE n.{prop} IS NULL OR n.{prop} IS NOT NULL "
+                 f"RETURN count(n) AS c, count(n.{prop}) AS p")
+        plan = s.run("EXPLAIN " + agg).single()
+        pushed = [line for line in (plan["sql"] or "").splitlines() if line.startswith("--")]
+        same = s.run(agg).single().data() == s.run(local).single().data()
+        print("   count computed by the warehouse:", any("count(" in line for line in pushed),
+              "| equal to the count of the fetched rows:", same)
         t = time.monotonic()
         try:
             s.run(Query(f"MATCH (n:{label}) RETURN count(n) AS n", timeout=1.0)).consume()
