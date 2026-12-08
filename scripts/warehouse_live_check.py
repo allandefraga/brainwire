@@ -139,23 +139,33 @@ def checks(driver, label, prop, key):
                   if s.run(f"MATCH (n:{label}) WHERE n.{prop} = $v RETURN count(n) AS c", v=v).single()["c"] == 0]
         print(f"   values that round-trip through a pushed equality: {len(values) - len(missed)}/{len(values)}",
               f"(missed: {missed[:3]})" if missed else "")
-        # An aggregate the warehouse computes, against the same count read row by row (an OR
-        # filter stays local, so its rows are fetched and counted by DuckDB).
-        agg = f"MATCH (n:{label}) RETURN count(n) AS c, count(n.{prop}) AS p"
-        local = (f"MATCH (n:{label}) WHERE n.{prop} IS NULL OR n.{prop} IS NOT NULL "
-                 f"RETURN count(n) AS c, count(n.{prop}) AS p")
+        # Aggregates the warehouse computes, against the same ones over the rows DuckDB fetches
+        # (an OR filter keeps the second statement local). Numbers also compare min and max,
+        # where a warehouse's NaN ordering or REAL handling would show.
+        aggs = ["count(n) AS c", f"count(n.{prop}) AS p"]
+        if values and all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+            aggs += [f"sum(n.{prop}) AS s", f"min(n.{prop}) AS lo", f"max(n.{prop}) AS hi"]
+        elif values and all(isinstance(v, float) for v in values):
+            aggs += [f"min(n.{prop}) AS lo", f"max(n.{prop}) AS hi"]
+        agg = f"MATCH (n:{label}) RETURN {', '.join(aggs)}"
+        everything = f"MATCH (n:{label}) WHERE n.{prop} IS NULL OR n.{prop} IS NOT NULL"
+        local = f"{everything} RETURN {', '.join(aggs)}"
         plan = s.run("EXPLAIN " + agg).single()
         pushed = [line for line in (plan["sql"] or "").splitlines() if line.startswith("--")]
-        same = s.run(agg).single().data() == s.run(local).single().data()
-        print("   count computed by the warehouse:", any("count(" in line for line in pushed),
-              "| equal to the count of the fetched rows:", same)
+        try:
+            same = str(s.run(agg).single().data() == s.run(local).single().data())
+        except Exception as e:  # noqa: BLE001 - the local side reads every row
+            same = f"skipped ({type(e).__name__}: the table is over the row cap?)"
+        print(f"   {', '.join(a.split(' AS ')[0] for a in aggs)} computed by the warehouse:",
+              any("bw:a0" in line for line in pushed), "| equal to DuckDB over the fetched rows:", same)
+        # A statement that stays local reads every row: the deadline must cancel that scan.
         t = time.monotonic()
         try:
-            s.run(Query(f"MATCH (n:{label}) RETURN count(n) AS n", timeout=1.0)).consume()
+            s.run(Query(f"{everything} RETURN count(n) AS n", timeout=1.0)).consume()
             outcome = "finished within the deadline"
         except Exception as e:  # noqa: BLE001 - the deadline error is the expected outcome
             outcome = type(e).__name__
-        print(f"   1 s deadline on a full count: {outcome} after {time.monotonic() - t:.2f} s")
+        print(f"   1 s deadline on a full scan: {outcome} after {time.monotonic() - t:.2f} s")
 
 
 if __name__ == "__main__":

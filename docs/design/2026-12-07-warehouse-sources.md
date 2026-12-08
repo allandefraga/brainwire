@@ -167,8 +167,8 @@ Decisions:
   `deny`, `connector_ids` and `sources`, which are JSON text on Redshift;
   evaluating it there means JSON parsing whose NULL and malformed-value cases
   are not provably `ReadVisibility::is_visible`. A restricted reader keeps the
-  M1 path; an unrestricted one (ungoverned graph, or no visibility) gets the
-  pushed aggregate.
+  M1 path on any graph, governed or not; only a reader with no visibility rule
+  gets the pushed aggregate.
 - **Strings stay local.** Grouping, `DISTINCT` and ordering of strings follow
   the warehouse's collation (case-insensitive columns, Redshift's trailing
   blanks). `count(x)` of a string is pushed: NULL-ness has no collation.
@@ -183,6 +183,12 @@ Decisions:
   comparison for most mappings (UUID keys), and the translated statement joins
   three references, not two.
 - **Hybrid fragments** keep M1: their key lists arrive in batches.
+- **Exact filters only.** M1 may push a superset (string equality) because
+  DuckDB re-checks every predicate; a pushed aggregate has no re-check, so its
+  filter must be exact. Besides strings, that excludes an integer literal past
+  2^24 against a float column: DuckDB compares a `REAL` with a `BIGINT` as
+  float4, Redshift as float8, so `weight <> 16777217` keeps a 16777216 row on
+  Redshift and drops it in DuckDB (review I1, a stand-in test).
 
 The planner decides with the columns the warehouse compares like DuckDB
 (`Remote::exact_columns`: not `SUPER`, `json`, `uuid` or a JSON-text list), read

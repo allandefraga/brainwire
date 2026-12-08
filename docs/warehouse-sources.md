@@ -163,13 +163,17 @@ An aggregate over **one** table reference (`MATCH (n:Label) RETURN count(n)`, a
 grouped count, a sum) is computed by the warehouse, and only the grouped rows
 are fetched, when all of this holds:
 
-- no ACL filter applies: the graph is ungoverned or the reader's visibility is
-  unrestricted. For a restricted reader the aggregate runs in DuckDB as before
-  (the ACL rule is list membership over JSON text on Redshift; it is not sent);
-- every `WHERE` condition is pushed exactly: `=`, `<>`, ranges, `IN` (at most
-  10,000 values) and `IS [NOT] NULL` on integer, float and boolean columns, an
-  integer column compared with integers only. A string condition is pushed as a
-  superset, so it keeps the aggregate local;
+- the reader has no visibility rule (an unrestricted reader). A restricted
+  reader keeps the local path on any graph, governed or not: the aggregate runs
+  in DuckDB as before (the ACL rule is list membership over JSON text on
+  Redshift; it is not sent);
+- every `WHERE` condition is pushed exactly, since nothing re-checks it once the
+  aggregate is pushed: `=`, `<>`, ranges, `IN` (at most 10,000 values) and
+  `IS [NOT] NULL` on integer, float and boolean columns; an integer column
+  compared with integers only; a float column compared with an integer only up
+  to 2^24 in magnitude (DuckDB compares a `REAL` with an integer in single
+  precision, Redshift in double). A string condition is pushed as a superset,
+  so it keeps the aggregate local;
 - the aggregates are `count(*)`, `count(x)` (any column), `count(DISTINCT x)`
   of an integer or boolean column, `sum` and `avg` of an integer column
   (`DECIMAL(p,0)` included), `min` and `max` of an integer or float column;
@@ -180,7 +184,9 @@ are fetched, when all of this holds:
 The results are DuckDB's: `sum` is sent as `sum(CAST(x AS DECIMAL(38,0)))`, so
 it never overflows in the warehouse and a sum past `BIGINT` fails with DuckDB's
 own error; `avg` of an integer is that exact sum divided by the count, as a
-`DOUBLE` (a warehouse's own `avg` of integers may truncate); a `REAL` is read
+`DOUBLE` (a warehouse's own `avg` of integers may truncate). DuckDB's own `avg`
+divides in `long double`: on x86-64 a pushed integer `avg` may differ from it
+in the last bit (on AArch64 they are the same). A `REAL` is read
 as `FLOAT8` on Redshift. Everything around the aggregates (`coalesce` of an
 empty sum to 0, arithmetic, `CASE`, `ORDER BY`, `SKIP`/`LIMIT`, `DISTINCT`, a
 `WITH ... WHERE` on them) runs in DuckDB over the grouped rows.
@@ -244,8 +250,9 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
   and an aggregate that stays local, fetch their rows. Full-statement pushdown
   (compiling the whole query to the warehouse's SQL, as Neo4j's Virtual Graph
   does) is the rest of M2 in the design.
-- Pushed float `min`/`max` assume NaN is the greatest value, as in DuckDB,
-  PostgreSQL and Databricks; Redshift's NaN ordering is not verified.
+- Pushed float `min`/`max`, and pushed float ranges (`WHERE n.x > 5`), assume
+  NaN is the greatest value, as in DuckDB, PostgreSQL and Databricks; Redshift's
+  NaN ordering is not verified.
 - One connection per Bolt transaction that reads Redshift; no pool yet.
 - `OPTIONAL MATCH` is a left join of a sub-query, which takes no semi-join: its
   side reads whole tables (capped) even from an anchored node.
@@ -289,6 +296,7 @@ locally, never writes to the warehouse, and never prints secrets.
    host), two reads in one transaction return the same rows (a plumbing check
    only: on a table nobody writes it cannot show a snapshot), a string `<>` is
    not pushed, every value of the property round-trips through a pushed
-   equality (floats and padded strings), a count the warehouse computes equals
-   the count of the rows fetched, and a 1 s deadline on a full count returns or
-   fails within about 2 s.
+   equality (floats and padded strings), the aggregates the warehouse computes
+   (counts, and sum, min and max of a numeric property) equal DuckDB's over the
+   fetched rows (skipped on a table over the row cap), and a 1 s deadline on a
+   full scan returns or fails within about 2 s.
