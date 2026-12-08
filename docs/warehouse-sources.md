@@ -139,11 +139,17 @@ database, user) and shared by every graph of the process.
   connection rolls back and returns to the pool.
 - A connection is closed once it is 30 minutes old, however busy, so a rotated
   password, a removed credential or a changed DNS answer reaches a busy pool too.
-- A server that stops answering does not hold a transaction: the pooled `BEGIN`
-  and the closing `ROLLBACK` are bounded (5 s), a cancelled or timed-out statement
-  that the server does not answer within 1 s is abandoned, and the connection is
-  closed, never pooled. A `BEGIN` that fails this way opens a new connection.
-  TCP keepalive and a 30 s user timeout (Linux) find a dead peer.
+- A server that stops answering does not hold a transaction that already has a
+  pooled connection: the pooled `BEGIN` and the closing `ROLLBACK` are bounded
+  (5 s), and a cancelled or timed-out statement that the server does not answer
+  within 1 s is abandoned. An abandoned connection is never pooled, but it is
+  closed only when the server answers or the connection breaks, so until then it
+  holds one thread and one warehouse session (a dead peer ends it after about
+  30 to 60 s through the TCP user timeout, Linux, and keepalive; a server that
+  acknowledges but never answers, not before the stall ends). A `BEGIN` that
+  fails this way opens a new connection. Opening a new connection is not bounded
+  by the query's deadline or a reset: its TCP connect times out after 15 s, but
+  the login that follows waits for as long as the server stalls.
 - A connection whose statement failed, was cancelled (deadline or reset), or
   that cannot roll back, is closed and never returned. A pooled connection the
   server has closed is dropped when its `BEGIN` fails, and the next one is tried.
