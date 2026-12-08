@@ -1535,6 +1535,35 @@ mod warehouse {
     }
 
     #[test]
+    fn an_entity_id_in_list_becomes_a_key_in_list() {
+        // An integer key: only an integer's canonical text can equal a cast key.
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.entity_id IN ['7', '007', 'x', '8'] RETURN c.name",
+            &[],
+            false,
+        );
+        assert!(scan(&t, "customers").preds.contains(&Pred::In(
+            "customer_id".into(),
+            vec![Value::Int(7), Value::Int(8)]
+        )));
+        // A string key: the strings, a superset that takes no LIMIT.
+        let t = wh(
+            "MATCH (p:Product) WHERE p.entity_id IN $ids RETURN p.name LIMIT 1",
+            &[(
+                "ids",
+                Value::List(vec![Value::Str("a".into()), Value::Str("b".into())]),
+            )],
+            false,
+        );
+        let s = scan(&t, "products");
+        assert!(s.preds.contains(&Pred::In(
+            "sku".into(),
+            vec![Value::Str("a".into()), Value::Str("b".into())]
+        )));
+        assert_eq!(s.limit, None);
+    }
+
+    #[test]
     fn a_hop_records_the_semi_join_and_string_ranges_stay_local() {
         let t = wh(
             "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) WHERE c.segment = 'smb' AND p.name > 'm' \

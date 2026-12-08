@@ -233,14 +233,10 @@ fn is_aggregate_free(e: &SqlExpr) -> bool {
     }
 }
 
-/// A string equality or `IN`: a warehouse may match more rows than DuckDB does (blank-padded
-/// or case-insensitive comparison), never fewer. Pushed as a superset, so never with a `LIMIT`.
-fn widens(p: &Pred) -> bool {
-    match p {
-        Pred::Cmp(_, _, v) => matches!(v, Value::Str(_)),
-        Pred::In(_, vs) => vs.iter().any(|v| matches!(v, Value::Str(_))),
-        Pred::Null(..) => false,
-    }
+/// The integer whose canonical text `text` is (`CAST(n AS VARCHAR)` in DuckDB).
+fn canonical_int(text: &str) -> Option<i64> {
+    let n: i64 = text.parse().ok()?;
+    (n.to_string() == text).then_some(n)
 }
 
 impl Planner<'_> {
@@ -272,7 +268,9 @@ impl Planner<'_> {
     /// compares in float8 everywhere. A REAL (or a float column of unknown width) compares alike
     /// only with values exact in float4: DuckDB compares a REAL with an integer in float4 and
     /// with a float in float8, Redshift with one value in float8 and with an IN list (also sent
-    /// as floats) in float4. Another value could drop rows the local filter keeps.
+    /// as floats) in float4. A pushed aggregate (no local re-check) takes only such values; a
+    /// scan takes any float (see `fits` and `widens`) but an integer only within this rule,
+    /// since past 2^24 the warehouse drops rows DuckDB keeps.
     fn float_value(&self, table: &str, c: &str, v: &Value) -> bool {
         let double = self.doubles.get(table).is_some_and(|d| d.contains(c));
         match v {
@@ -282,11 +280,31 @@ impl Planner<'_> {
         }
     }
 
+    /// A predicate a warehouse may match more rows with than DuckDB does, never fewer: a string
+    /// equality or `IN` (blank-padded or case-insensitive comparison), and an `IN` list over a
+    /// REAL holding a float a float4 does not hold exactly (PostgreSQL casts the list to float4;
+    /// a value equal to a row in float8 is exact in float4, so the cast only adds rows). Pushed
+    /// as a superset, so never with a `LIMIT`, and never under an aggregate (`exact_preds`).
+    fn widens(&self, table: &str, p: &Pred) -> bool {
+        match p {
+            Pred::Cmp(_, _, v) => matches!(v, Value::Str(_)),
+            Pred::In(c, vs) => vs.iter().any(|v| match v {
+                Value::Str(_) => true,
+                Value::Float(_) => !self.float_value(table, c, v),
+                _ => false,
+            }),
+            Pred::Null(..) => false,
+        }
+    }
+
     /// A value a warehouse compares like DuckDB does against column `c` of `kind`.
     fn fits(&self, table: &str, c: &str, kind: ScalarKind, v: &Value, range: bool) -> bool {
         match (kind, v) {
             (ScalarKind::Integer, Value::Int(_)) => true,
             (ScalarKind::Integer, Value::Float(f)) => f.is_finite(),
+            // One float compares in float8 on every engine, and a list of them is at worst a
+            // superset (see `widens`); an integer past 2^24 compares narrower (`float_value`).
+            (ScalarKind::Float, Value::Float(f)) => f.is_finite(),
             (ScalarKind::Float, v) => self.float_value(table, c, v),
             (ScalarKind::Boolean, Value::Bool(_)) => true,
             // String order depends on the warehouse collation: equality only (see `widens`).
@@ -324,6 +342,11 @@ impl Planner<'_> {
             }
             SqlExpr::IsNull(x, not) => Some(Pred::Null(self.own(x, alias, rep)?.into(), *not)),
             SqlExpr::In(x, items) => {
+                if let SqlExpr::Cast(key, ty) = x.as_ref() {
+                    if ty == "VARCHAR" {
+                        return self.entity_in(table, key, items, alias, rep);
+                    }
+                }
                 let c = self.own(x, alias, rep)?;
                 let kind = self.kind(table, c)?;
                 let values = items
@@ -372,13 +395,42 @@ impl Planner<'_> {
         };
         let v = match self.kind(table, c)? {
             ScalarKind::String => Value::Str(text),
-            ScalarKind::Integer => {
-                let n: i64 = text.parse().ok()?;
-                (n.to_string() == text).then_some(Value::Int(n))?
-            }
+            ScalarKind::Integer => Value::Int(canonical_int(&text)?),
             _ => return None,
         };
         Some(Pred::Cmp(c.to_string(), Op::Eq, v))
+    }
+
+    /// `CAST(key AS VARCHAR) IN ('text', ...)` (`entity_id IN $ids`) as an IN on the key, as
+    /// [`Planner::entity_anchor`] does for one value: a string key gets the strings (a superset,
+    /// see `widens`); an integer key the values that are an integer's canonical text, since no
+    /// other text equals a cast integer (the rest could only match locally, and do not).
+    fn entity_in(
+        &self,
+        table: &str,
+        key: &SqlExpr,
+        items: &[SqlExpr],
+        alias: &str,
+        rep: &BTreeSet<String>,
+    ) -> Option<Pred> {
+        let c = self.own(key, alias, rep)?;
+        let texts = items
+            .iter()
+            .map(|i| match self.value(i)? {
+                Value::Str(t) => Some(t),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let values = match self.kind(table, c)? {
+            ScalarKind::String => texts.into_iter().map(Value::Str).collect(),
+            ScalarKind::Integer => texts
+                .iter()
+                .filter_map(|t| canonical_int(t))
+                .map(Value::Int)
+                .collect(),
+            _ => return None,
+        };
+        Some(Pred::In(c.to_string(), values))
     }
 
     fn new_scan(&mut self, table: &str) -> usize {
@@ -562,7 +614,7 @@ impl Planner<'_> {
                     }
                 }
             }
-            let exact = !preds.iter().any(widens);
+            let exact = !preds.iter().any(|p| self.widens(&table, p));
             self.scans[*scan].preds.extend(preds);
             if single && plain && exact && !filtered && left.is_none() && own_scan.is_none() {
                 if let Some(n) = limit {

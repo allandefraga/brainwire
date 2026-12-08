@@ -193,6 +193,13 @@ const CORPUS: &[&str] = &[
     "MATCH (p:Product) WHERE p.weight = 16777217 RETURN p.sku",
     "MATCH (p:Product) WHERE p.weight >= 16777217 RETURN p.sku ORDER BY p.sku",
     "MATCH (p:Product) WHERE p.weight IN [16777217, 5] RETURN p.sku ORDER BY p.sku",
+    // A REAL against decimals: one value compares in float8 everywhere (exact); an IN list is
+    // cast to float4 on PostgreSQL, a superset the local filter trims, so it takes no LIMIT:
+    // float32(1.1) (SKU-01) comes first in the table and would use up the LIMIT.
+    "MATCH (p:Product) WHERE p.weight > 1.1 RETURN p.sku ORDER BY p.sku",
+    "MATCH (p:Product) WHERE p.weight > 1000.5 RETURN p.sku LIMIT 1",
+    "MATCH (p:Product) WHERE p.weight IN [1.1, 2.2] RETURN p.sku ORDER BY p.sku",
+    "MATCH (p:Product) WHERE p.weight IN [1.1, 16777216.0] RETURN p.sku LIMIT 1",
     // A DOUBLE compares in float8 everywhere: any float is pushed.
     "MATCH (c:Customer) WHERE c.score > 0.3 RETURN c.id ORDER BY c.id LIMIT 5",
     "MATCH (c:Customer) WHERE c.score IN [0.1, 0.2, 1.5] RETURN c.id ORDER BY c.id",
@@ -413,50 +420,56 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
 #[test]
 fn a_deadline_cancels_the_remote_statement() {
     let Some(e) = env() else { return };
-    // Redshift: a view that sleeps 50 ms a row (15 s in all).
+    // Redshift: a view that sleeps 50 ms a row (15 s in all). The count is a pushed aggregate;
+    // a string max keeps the second statement a plain scan of the rows.
     let g = e.graph("rs", &e.redshift(), true).unwrap();
-    let mut txn = g.begin(None).unwrap();
-    let started = Instant::now();
-    let mut b = budget_with(
-        Some(Duration::from_millis(500)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let err = txn
-        .run("MATCH (s:Slow) RETURN count(s)", &BTreeMap::new(), &mut b)
-        .map(|_| ())
-        .unwrap_err();
-    assert!(err.to_string().contains("deadline"), "{err}");
-    assert!(
-        started.elapsed() < Duration::from_secs(8),
-        "{:?}",
-        started.elapsed()
-    );
-    let mut pg = e.pg();
-    let mut busy = || {
-        pg.simple_query(
-            "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
-             AND query LIKE '%slow_customers%' AND query NOT LIKE '%pg_stat_activity%'",
-        )
-        .unwrap()
-        .into_iter()
-        .find_map(|m| match m {
-            postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
-            _ => None,
-        })
-        .unwrap()
-    };
-    let mut left = busy();
-    for _ in 0..50 {
-        if left == "0" {
-            break;
+    for q in [
+        "MATCH (s:Slow) RETURN count(s)",
+        "MATCH (s:Slow) RETURN count(s), max(s.name)",
+    ] {
+        let mut txn = g.begin(None).unwrap();
+        let started = Instant::now();
+        let mut b = budget_with(
+            Some(Duration::from_millis(500)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let err = txn
+            .run(q, &BTreeMap::new(), &mut b)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{q}: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{q}: {:?}",
+            started.elapsed()
+        );
+        let mut pg = e.pg();
+        let mut busy = || {
+            pg.simple_query(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+                 AND query LIKE '%slow_customers%' AND query NOT LIKE '%pg_stat_activity%'",
+            )
+            .unwrap()
+            .into_iter()
+            .find_map(|m| match m {
+                postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+                _ => None,
+            })
+            .unwrap()
+        };
+        let mut left = busy();
+        for _ in 0..50 {
+            if left == "0" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            left = busy();
         }
-        std::thread::sleep(Duration::from_millis(100));
-        left = busy();
+        assert_eq!(left, "0", "{q}: the remote statement is still running");
+        // The aborted remote transaction is not silently replaced by a new snapshot.
+        let later = try_run(&mut txn, "MATCH (c:Customer {id: 1}) RETURN c.name").unwrap_err();
+        assert!(later.contains("start a new transaction"), "{q}: {later}");
     }
-    assert_eq!(left, "0", "the remote statement is still running");
-    // The aborted remote transaction is not silently replaced by a new snapshot.
-    let later = try_run(&mut txn, "MATCH (c:Customer {id: 1}) RETURN c.name").unwrap_err();
-    assert!(later.contains("start a new transaction"), "{later}");
 
     // Databricks: a reset (the cancellation flag) cancels the running scan.
     let g = e.graph("dbx", &e.databricks(), false).unwrap();
@@ -1443,8 +1456,9 @@ fn an_aggregate_is_sent_to_the_warehouse() {
     }));
 }
 
-/// A DOUBLE filter goes to the warehouse with any float; a REAL one only with values exact in
-/// float4 (the rest is filtered locally). Rows are compared with the oracle in the corpus.
+/// A DOUBLE filter goes to the warehouse with any float; a REAL one with any float, and with an
+/// integer only up to 2^24 (past it the warehouse would drop rows DuckDB keeps). Rows are
+/// compared with the oracle in the corpus.
 #[test]
 fn double_filters_are_pushed_and_real_ones_only_when_exact() {
     let Some(e) = env() else { return };
@@ -1479,14 +1493,90 @@ fn double_filters_are_pushed_and_real_ones_only_when_exact() {
                 false,
                 format!("{} = ", q("weight")),
             ),
+            // Decimals against a REAL go to a scan (an aggregate keeps them local).
             (
                 "MATCH (p:Product) WHERE p.weight > 1.1 RETURN p.sku",
-                false,
+                true,
                 format!("{} > ", q("weight")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight IN [1.1, 2.2] RETURN p.sku",
+                true,
+                format!("{} IN (", q("weight")),
             ),
         ] {
             let text = scans(cypher);
             assert_eq!(text.contains(&needle), pushed, "{name}: {cypher}\n{text}");
+        }
+    }
+}
+
+/// `entity_id IN $ids` reaches the warehouse as an IN on the key, as the equality anchor does:
+/// an integer key gets the values that are an integer's canonical text (no other text equals a
+/// cast integer), a string key the strings (a superset, re-checked locally). Duplicates, a list
+/// split over statements, and an aggregate over it included.
+#[test]
+fn an_entity_id_in_list_is_pushed_as_a_key_in_list() {
+    let Some(e) = env() else { return };
+    use brainwire_core::value::Value;
+    let text = |v: &[&str]| Value::List(v.iter().map(|s| Value::Str(s.to_string())).collect());
+    let ints = |n: i64, extra: &[&str]| {
+        let mut v: Vec<Value> = (1..=n).map(|i| Value::Str(i.to_string())).collect();
+        v.extend(extra.iter().map(|s| Value::Str(s.to_string())));
+        Value::List(v)
+    };
+    let odd = ["007", "x", "42", "-0", " 5", "+9"];
+    let query = |g: &VirtualGraph, v: Option<&ReadVisibility>, q: &str, ids: &Value| {
+        let params = BTreeMap::from([("ids".to_string(), ids.clone())]);
+        let mut b = budget_with(None, Arc::new(AtomicBool::new(false)));
+        let out = g.begin(v).unwrap().run(q, &params, &mut b);
+        out.unwrap_or_else(|err| panic!("{}: {q}: {err}", g.name()))
+            .rows
+    };
+    let run = |g: &VirtualGraph, v: Option<&ReadVisibility>, q: &str, ids: &Value| {
+        let rows = query(g, v, q, ids);
+        rows.iter().map(|r| format!("{r:?}")).collect::<Vec<_>>()
+    };
+    let cases = [
+        // 10,056 values: one statement of 10,000 and one of the rest.
+        (
+            "MATCH (c:Customer) WHERE c.entity_id IN $ids RETURN c.id ORDER BY c.id",
+            ints(10_050, &odd),
+            ("\"id\" IN (", "array_contains(from_json("),
+            false,
+        ),
+        (
+            "MATCH (c:Customer) WHERE c.entity_id IN $ids RETURN count(c), sum(c.id)",
+            ints(1_000, &odd),
+            ("\"id\" IN (", "array_contains(from_json("),
+            true,
+        ),
+        (
+            "MATCH (p:Product) WHERE p.entity_id IN $ids RETURN p.sku ORDER BY p.sku",
+            text(&["SKU-01", "sku-02", "SKU-03", "SKU-03", "SKU-40"]),
+            ("\"sku\" IN (", "`sku` IN ("),
+            false,
+        ),
+    ];
+    let oracle = e.oracle();
+    for (name, src) in [("rs", e.redshift()), ("dbx", e.databricks())] {
+        let g = e.graph(name, &src, false).unwrap();
+        for (q, ids, (rs, dbx), aggregate) in &cases {
+            let out = query(&g, None, &format!("EXPLAIN {q}"), ids);
+            let Out::Value(Value::Str(explain)) = &out[0][3] else {
+                panic!("{out:?}")
+            };
+            let needle = if name == "rs" { rs } else { dbx };
+            let scan = explain.split("-- bw_scan").nth(1).unwrap_or("");
+            assert!(scan.contains(needle), "{name}: {q}: no pushed IN\n{scan}");
+            assert_eq!(explain.contains("bw:a0"), *aggregate, "{name}: {q}");
+            for v in readers() {
+                let (got, want) = (
+                    run(&g, v.as_ref(), q, ids),
+                    run(&oracle, v.as_ref(), q, ids),
+                );
+                assert_eq!(got, want, "{name} {v:?}: {q}");
+            }
         }
     }
 }
