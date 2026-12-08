@@ -152,10 +152,20 @@ def checks(driver, label, prop, key):
         local = f"{everything} RETURN {', '.join(aggs)}"
         plan = s.run("EXPLAIN " + agg).single()
         pushed = [line for line in (plan["sql"] or "").splitlines() if line.startswith("--")]
+        # A failure of the pushed statement is what this check is for: report it as it is. Only
+        # the local side may be skipped, when the table is over the row cap.
         try:
-            same = str(s.run(agg).single().data() == s.run(local).single().data())
-        except Exception as e:  # noqa: BLE001 - the local side reads every row
-            same = f"skipped ({type(e).__name__}: the table is over the row cap?)"
+            pushed_rows = s.run(agg).single().data()
+        except Exception as e:  # noqa: BLE001 - reported, then the remaining checks run
+            pushed_rows = None
+            same = f"FAILED: the pushed statement: {scrub(str(e))}"
+        if pushed_rows is not None:
+            try:
+                same = str(pushed_rows == s.run(local).single().data())
+            except Exception as e:  # noqa: BLE001 - the local side reads every row
+                same = ("skipped (the local side is over the row cap)"
+                        if "virtual_warehouse_max_rows" in str(e)
+                        else f"FAILED: the local statement: {scrub(str(e))}")
         print(f"   {', '.join(a.split(' AS ')[0] for a in aggs)} computed by the warehouse:",
               any("bw:a0" in line for line in pushed), "| equal to DuckDB over the fetched rows:", same)
         # A statement that stays local reads every row: the deadline must cancel that scan.

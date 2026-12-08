@@ -170,10 +170,13 @@ are fetched, when all of this holds:
 - every `WHERE` condition is pushed exactly, since nothing re-checks it once the
   aggregate is pushed: `=`, `<>`, ranges, `IN` (at most 10,000 values) and
   `IS [NOT] NULL` on integer, float and boolean columns; an integer column
-  compared with integers only; a float column compared with an integer only up
-  to 2^24 in magnitude (DuckDB compares a `REAL` with an integer in single
-  precision, Redshift in double). A string condition is pushed as a superset,
-  so it keeps the aggregate local;
+  compared with integers only; a float column compared only with values a
+  `REAL` holds exactly (integers up to 2^24 in magnitude, floats such as `2.5`,
+  not `1.1`). DuckDB compares a `REAL` with an integer in single precision and
+  with a float in double, while PostgreSQL casts an `IN` list over a `REAL` to
+  single precision; values exact in single precision compare alike either way.
+  This also applies to `DOUBLE` columns, which the planner cannot tell apart. A
+  string condition is pushed as a superset, so it keeps the aggregate local;
 - the aggregates are `count(*)`, `count(x)` (any column), `count(DISTINCT x)`
   of an integer or boolean column, `sum` and `avg` of an integer column
   (`DECIMAL(p,0)` included), `min` and `max` of an integer or float column;
@@ -298,5 +301,6 @@ locally, never writes to the warehouse, and never prints secrets.
    not pushed, every value of the property round-trips through a pushed
    equality (floats and padded strings), the aggregates the warehouse computes
    (counts, and sum, min and max of a numeric property) equal DuckDB's over the
-   fetched rows (skipped on a table over the row cap), and a 1 s deadline on a
-   full scan returns or fails within about 2 s.
+   fetched rows (a failure of the pushed statement is printed as it is; only the
+   local comparison is skipped on a table over the row cap), and a 1 s deadline
+   on a full scan returns or fails within about 2 s.

@@ -185,10 +185,16 @@ Decisions:
 - **Hybrid fragments** keep M1: their key lists arrive in batches.
 - **Exact filters only.** M1 may push a superset (string equality) because
   DuckDB re-checks every predicate; a pushed aggregate has no re-check, so its
-  filter must be exact. Besides strings, that excludes an integer literal past
-  2^24 against a float column: DuckDB compares a `REAL` with a `BIGINT` as
-  float4, Redshift as float8, so `weight <> 16777217` keeps a 16777216 row on
-  Redshift and drops it in DuckDB (review I1, a stand-in test).
+  filter must be exact. Besides strings, that excludes any value a float4
+  does not hold exactly against a float column: DuckDB compares a `REAL` with a
+  `BIGINT` as float4 and with a `DOUBLE` as float8, while PostgreSQL compares a
+  `REAL` with one value as float8 and casts an `IN` list to float4. So
+  `weight <> 16777217` keeps a 16777216 row on Redshift and drops it in DuckDB,
+  and `weight IN [1.1, 2.2]` matches `float32(1.1)` on PostgreSQL and not in
+  DuckDB (review I1 and I1-R, stand-in tests). Values exact in float4 (integers
+  up to 2^24, floats like 2.5) order alike in both precisions and are pushed.
+  `ScalarKind` does not separate REAL from DOUBLE, so DOUBLE columns follow the
+  same rule (conservative).
 
 The planner decides with the columns the warehouse compares like DuckDB
 (`Remote::exact_columns`: not `SUPER`, `json`, `uuid` or a JSON-text list), read
