@@ -335,7 +335,7 @@ fn a_scan_over_the_row_cap_fails_with_a_client_error() {
     let Some(e) = env() else { return };
     brainwire_virtual::warehouse::set_max_rows(50);
     type Rows = Result<Vec<Vec<Out>>, String>;
-    let results: Vec<(Rows, Rows, Rows)> = [e.redshift(), e.databricks()]
+    let results: Vec<(Rows, Rows, Rows, Rows)> = [e.redshift(), e.databricks()]
         .iter()
         .map(|src| {
             let g = e.graph("cap", src, false).unwrap();
@@ -345,16 +345,20 @@ fn a_scan_over_the_row_cap_fails_with_a_client_error() {
                 run("MATCH (c:Customer {id: 3}) RETURN c.name"),
                 // The warehouse counts: one row comes back, under any cap.
                 run("MATCH (c:Customer) RETURN count(c)"),
+                // The cap bounds the grouped rows: 300 groups are over it.
+                run("MATCH (c:Customer) RETURN c.id, count(*)"),
             )
         })
         .collect();
     brainwire_virtual::warehouse::set_max_rows(1_000_000);
-    for (wide, anchored, pushed) in results {
+    for (wide, anchored, pushed, groups) in results {
         let err = wide.unwrap_err();
         assert!(err.contains("virtual_warehouse_max_rows (50)"), "{err}");
         assert!(err.contains("customers"), "{err}");
         assert_eq!(anchored.unwrap().len(), 1);
         assert_eq!(format!("{:?}", pushed.unwrap()), "[[Value(Int(300))]]");
+        let err = groups.unwrap_err();
+        assert!(err.contains("virtual_warehouse_max_rows (50)"), "{err}");
     }
 }
 
@@ -857,33 +861,87 @@ fn a_dropped_databricks_connection_is_retried_once() {
     assert_eq!(dropped(&e), before + 4);
 }
 
-/// Aggregates over one table: the warehouse computes them for an unrestricted reader, DuckDB for
-/// a restricted one; both return the oracle's rows, NULLs, empty inputs, integer avg, DECIMAL and
-/// REAL columns, boolean groups and a sum that overflows only in between included.
-const AGGREGATES: &[&str] = &[
-    "MATCH (c:Customer) RETURN count(c)",
-    "MATCH (c:Customer) RETURN count(*), count(c.nick), count(c.score), sum(c.id), avg(c.id), \
-     min(c.id), max(c.id), min(c.score), max(c.ratio)",
+/// Aggregates over one table: the warehouse computes them for an unrestricted reader (`true`),
+/// DuckDB for a restricted one or for a shape it keeps local (`false`); both return the oracle's
+/// rows, NULLs, empty inputs, integer avg, DECIMAL and REAL columns, boolean groups and a sum that
+/// overflows only in between included.
+const AGGREGATES: &[(&str, bool)] = &[
+    ("MATCH (c:Customer) RETURN count(c)", true),
+    (
+        "MATCH (c:Customer) RETURN count(*), count(c.nick), count(c.score), sum(c.id), avg(c.id), \
+         min(c.id), max(c.id), min(c.score), max(c.ratio)",
+        true,
+    ),
     // Nothing matches: count 0, sum 0, avg and min NULL; with a group key, no row.
-    "MATCH (c:Customer) WHERE c.id > 1000 RETURN count(c), sum(c.id), avg(c.id), min(c.id)",
-    "MATCH (c:Customer) WHERE c.id > 1000 RETURN c.active, count(c)",
-    "MATCH (c:Customer) RETURN c.active AS a, count(*) AS n, sum(c.id) AS s ORDER BY a",
-    "MATCH (c:Customer) WHERE c.id IN [1, 2, 3, 50, 77] AND c.score >= 1 RETURN count(DISTINCT c.id), avg(c.id)",
-    "MATCH (c:Customer) WHERE c.score >= 100 RETURN c.id AS k, count(*) AS n ORDER BY k DESC LIMIT 3",
-    "MATCH (c:Customer) WHERE c.nick IS NULL RETURN count(c), max(c.id)",
-    "MATCH (c:Customer) RETURN count(c) + 1 AS n, CASE WHEN max(c.id) > 10 THEN 'many' ELSE 'few' END AS k",
+    (
+        "MATCH (c:Customer) WHERE c.id > 1000 RETURN count(c), sum(c.id), avg(c.id), min(c.id)",
+        true,
+    ),
+    ("MATCH (c:Customer) WHERE c.id > 1000 RETURN c.active, count(c)", true),
+    (
+        "MATCH (c:Customer) RETURN c.active AS a, count(*) AS n, sum(c.id) AS s ORDER BY a",
+        true,
+    ),
+    (
+        "MATCH (c:Customer) WHERE c.id IN [1, 2, 3, 50, 77] AND c.score >= 1 \
+         RETURN count(DISTINCT c.id), avg(c.id)",
+        true,
+    ),
+    (
+        "MATCH (c:Customer) WHERE c.score >= 100 RETURN c.id AS k, count(*) AS n ORDER BY k DESC LIMIT 3",
+        true,
+    ),
+    ("MATCH (c:Customer) WHERE c.nick IS NULL RETURN count(c), max(c.id)", true),
+    (
+        "MATCH (c:Customer) RETURN count(c) + 1 AS n, CASE WHEN max(c.id) > 10 THEN 'many' ELSE 'few' END AS k",
+        true,
+    ),
     // REAL: min and max read as FLOAT8 on Redshift; a REAL keeps single precision.
-    "MATCH (p:Product) RETURN min(p.weight), max(p.weight), count(p.weight)",
+    (
+        "MATCH (p:Product) RETURN min(p.weight), max(p.weight), count(p.weight)",
+        true,
+    ),
+    // An integer up to 2^24 is exact as a float4 and a float8: every engine compares it alike.
+    ("MATCH (p:Product) WHERE p.weight <> 16777216 RETURN count(p)", true),
+    // Past 2^24, DuckDB compares a REAL with an integer as float4 (16777217 rounds to 16777216)
+    // and Redshift as float8: the warehouse would count the 16777216 row (review I1).
+    ("MATCH (p:Product) WHERE p.weight <> 16777217 RETURN count(p)", false),
+    ("MATCH (p:Product) WHERE p.weight < 16777217 RETURN count(p)", false),
     // DECIMAL(18,0), integer column of another width, boolean group with NULL, NULL-only sums.
-    "MATCH (e:Entry) WHERE e.grp <> 2 RETURN e.grp AS g, sum(e.amount) AS s, avg(e.amount) AS a, \
-     count(e.amount) AS n, sum(e.units) AS u, min(e.units) AS lo, avg(e.units) AS au ORDER BY g",
-    "MATCH (e:Entry) RETURN e.flag AS f, count(*) AS n, max(e.grp) AS m ORDER BY f",
-    "MATCH (e:Entry) WHERE e.grp = 1 RETURN sum(e.amount), count(DISTINCT e.flag)",
-    "MATCH (e:Entry) WHERE e.grp >= 4 RETURN sum(e.amount), avg(e.amount), sum(DISTINCT e.grp)",
-    // Left local: string keys, string DISTINCT and string max.
-    "MATCH (c:Customer) RETURN c.region AS r, count(*) AS n ORDER BY r",
-    "MATCH (c:Customer) RETURN count(DISTINCT c.nick), max(c.nick)",
+    (
+        "MATCH (e:Entry) WHERE e.grp <> 2 RETURN e.grp AS g, sum(e.amount) AS s, avg(e.amount) AS a, \
+         count(e.amount) AS n, sum(e.units) AS u, min(e.units) AS lo, avg(e.units) AS au ORDER BY g",
+        true,
+    ),
+    (
+        "MATCH (e:Entry) RETURN e.flag AS f, count(*) AS n, max(e.grp) AS m ORDER BY f",
+        true,
+    ),
+    (
+        "MATCH (e:Entry) WHERE e.grp = 1 RETURN sum(e.amount), count(DISTINCT e.flag)",
+        true,
+    ),
+    (
+        "MATCH (e:Entry) WHERE e.grp >= 4 RETURN sum(e.amount), avg(e.amount), sum(DISTINCT e.grp)",
+        true,
+    ),
+    // Left local: string keys, string DISTINCT and string max, a string filter.
+    (
+        "MATCH (c:Customer) RETURN c.region AS r, count(*) AS n ORDER BY r",
+        false,
+    ),
+    ("MATCH (c:Customer) RETURN count(DISTINCT c.nick), max(c.nick)", false),
+    ("MATCH (c:Customer) WHERE c.nick = 'ab' RETURN count(c)", false),
 ];
+
+/// The local SQL and pushed statements `EXPLAIN` shows for an unrestricted reader.
+fn explain(g: &VirtualGraph, q: &str) -> String {
+    let out = try_run(&mut g.begin(None).unwrap(), &format!("EXPLAIN {q}")).unwrap();
+    let Out::Value(brainwire_core::value::Value::Str(text)) = &out[0][3] else {
+        panic!("{out:?}")
+    };
+    text.clone()
+}
 
 #[test]
 fn aggregates_return_the_oracle_rows() {
@@ -892,8 +950,14 @@ fn aggregates_return_the_oracle_rows() {
     let mut diffs = vec![];
     for src in [e.redshift(), e.databricks()] {
         let g = e.graph("agg", &src, false).unwrap();
-        for v in readers() {
-            for q in AGGREGATES {
+        for (q, pushed) in AGGREGATES {
+            // The shape went to the warehouse, or stayed local, as intended: the oracle
+            // comparison alone cannot tell the two apart.
+            let text = explain(&g, q);
+            if text.contains("bw:a0") != *pushed {
+                diffs.push(format!("pushed should be {pushed}: {q}\n{text}"));
+            }
+            for v in readers() {
                 let (got, want) = (rows(&g, v.as_ref(), q), rows(&oracle, v.as_ref(), q));
                 if got != want {
                     diffs.push(format!("{v:?}: {q}\n  got  {got:?}\n  want {want:?}"));

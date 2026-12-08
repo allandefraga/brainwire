@@ -36,10 +36,12 @@ def float32(x):
 
 
 def products():
-    for j in range(40):
-        # 1000 + 2**-14 needs 9 digits as a float4; Redshift prints 8 (review I2-R).
-        weight = 1000.00006103515625 if j == 39 else float32(j * 1.1)
-        yield (f"SKU-{j:02}", f"product {j}", ["group:restricted"] if j % 5 == 0 else ["group:all"],
+    for j in range(41):
+        # 1000 + 2**-14 needs 9 digits as a float4; Redshift prints 8 (review I2-R). 2**24: an
+        # integer literal past it compares as a float4 in DuckDB and as a float8 in Redshift.
+        weight = {39: 1000.00006103515625, 40: 16777216.0}.get(j, float32(j * 1.1))
+        restricted = j % 5 == 0 and j != 40
+        yield (f"SKU-{j:02}", f"product {j}", ["group:restricted"] if restricted else ["group:all"],
                weight)
 
 

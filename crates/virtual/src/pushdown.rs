@@ -371,14 +371,17 @@ impl Planner<'_> {
         self.scans.len() - 1
     }
 
-    /// The scan's pushed filter is exact (no superset) and fits one statement: values compare
-    /// like DuckDB's, an integer column only against integers (a float literal would compare
-    /// as NUMERIC on Redshift, as DOUBLE on DuckDB).
+    /// The scan's pushed filter is exact (no superset: nothing re-checks it once the aggregate
+    /// is pushed) and fits one statement. Strings are out (a warehouse may call more strings
+    /// equal); an integer column compares only with integers (a float literal compares as
+    /// NUMERIC on Redshift, as DOUBLE in DuckDB); a float column compares with an integer only up
+    /// to 2^24 in magnitude (DuckDB compares a REAL with an integer as a float4, Redshift as a
+    /// float8: they agree only where the integer is exact in both).
     fn exact_preds(&self, table: &str, exact: &BTreeSet<String>, preds: &[Pred]) -> bool {
         let fits = |c: &str, v: &Value| match (self.kind(table, c), v) {
             (Some(ScalarKind::Integer), Value::Int(_))
             | (Some(ScalarKind::Boolean), Value::Bool(_)) => true,
-            (Some(ScalarKind::Float), Value::Int(_)) => true,
+            (Some(ScalarKind::Float), Value::Int(i)) => i.unsigned_abs() <= 1 << 24,
             (Some(ScalarKind::Float), Value::Float(f)) => f.is_finite(),
             _ => false,
         };

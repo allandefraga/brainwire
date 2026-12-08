@@ -493,6 +493,14 @@ impl Session {
 
     /// Creates the scan's temp table empty, reading nothing.
     pub(crate) fn empty(&mut self, conn: &Connection, scan: &Scan) -> Result<(), VirtualError> {
+        // Only a reader who sees nothing reads empty scans, and its aggregates stay local; an
+        // empty grouped table would turn a count of 0 into no row.
+        if scan.aggregate.is_some() {
+            return Err(wh_err(format!(
+                "internal: the aggregate over warehouse table \"{}\" has no empty form",
+                scan.table
+            )));
+        }
         let cols = self.remote.describe(&scan.table)?;
         let defs: Vec<String> = scan
             .columns
