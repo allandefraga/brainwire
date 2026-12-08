@@ -1189,6 +1189,31 @@ pub fn find_typed_entity_ids<E: From<GraphError> + From<StoreError>>(
     })
 }
 
+/// Like `find_typed_entity_ids`, but reports every input position with the
+/// node it resolves to (`None` for a missing entity), so a caller can keep
+/// the answer per key. Positions come back in no particular order.
+pub fn find_typed_entity_ids_keyed<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    entity_ids: &[impl AsRef<str>],
+    ty: TypeId,
+    mut found: impl FnMut(usize, Option<NodeId>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut keys: Vec<(Vec<u8>, usize)> = entity_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (pk_key(id.as_ref(), ty), i))
+        .collect();
+    keys.sort_unstable();
+    let sorted: Vec<&[u8]> = keys.iter().map(|(k, _)| k.as_slice()).collect();
+    txn.with_multi_get(Cf::Pk, &sorted, true, |i, value| {
+        let id = value
+            .map(node_id_value)
+            .transpose()
+            .map_err(GraphError::from)?;
+        found(keys[i].1, id)
+    })
+}
+
 /// Read many node rows with one batched read. `ids` must ascend. `visit`
 /// gets `None` for an ID with no row in the transaction's view.
 pub fn visit_nodes_by_id<E: From<StoreError>>(

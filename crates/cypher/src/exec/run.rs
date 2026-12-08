@@ -309,6 +309,7 @@ fn run_part(
     loop {
         // Writes between segments may change any cached node.
         *env.cache.0.borrow_mut() = None;
+        env.cache.1.borrow_mut().clear();
         let barrier = (start..ops.len()).find(|&i| ops[i].blocking());
         let end = barrier.unwrap_or(ops.len());
         let segment = &ops[start..end];
@@ -415,14 +416,23 @@ pub(super) fn stream(
             match eval(expr, &row, ctx)? {
                 Val::Null => Ok(()),
                 Val::List(items) => {
-                    for item in items {
-                        let _row_scope = ctx.budget.scope();
-                        let mut next = row.clone();
-                        next[*slot] = item;
-                        ctx.budget.row(&next)?;
-                        stream(ctx, rest, next, emit)?;
+                    let prefetched = prefetch_unwind_keys(ctx, rest, &row, *slot, &items)?;
+                    let result = (|| {
+                        for item in items {
+                            let _row_scope = ctx.budget.scope();
+                            let mut next = row.clone();
+                            next[*slot] = item;
+                            ctx.budget.row(&next)?;
+                            stream(ctx, rest, next, emit)?;
+                        }
+                        Ok(())
+                    })();
+                    if prefetched {
+                        if let Some(cache) = ctx.cache {
+                            cache.1.borrow_mut().clear();
+                        }
                     }
-                    Ok(())
+                    result
                 }
                 other => {
                     let mut next = row;
@@ -1484,6 +1494,72 @@ fn cache_node_value(
     Ok(())
 }
 
+/// `UNWIND list AS x MATCH (n:Label {entity_id: x})` (or `x.field`): resolve
+/// the list's keys in batches before the per-row loop, so the anchor finds
+/// them in the cache instead of doing one point read per row. Reads only; a
+/// miss in the cache falls back to the point read, so the result is the one
+/// the row-by-row path gives. Returns whether it filled the cache.
+fn prefetch_unwind_keys(
+    ctx: &Context<'_, '_>,
+    rest: &[Op],
+    row: &Row,
+    slot: usize,
+    items: &[Val],
+) -> Result<bool, Flow> {
+    const BATCH: usize = 1024;
+    let (Some(cache), Some(Op::Match(plan))) = (ctx.cache, rest.first()) else {
+        return Ok(false);
+    };
+    let Some(StepKind::Anchor(node)) = plan.steps.first().map(|step| &step.kind) else {
+        return Ok(false);
+    };
+    let Access::EntityEq(expr) = &node.access else {
+        return Ok(false);
+    };
+    let var = match expr {
+        Expr::Var(var) => var,
+        Expr::Prop(inner, _) => match inner.as_ref() {
+            Expr::Var(var) => var,
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    if node.bound || items.len() < 2 || ctx.vars.slot(var) != Some(slot) {
+        return Ok(false);
+    }
+    let Some(ty) = node.labels.first().and_then(|l| ctx.catalog.node_type(l)) else {
+        return Ok(false);
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut keys: Vec<String> = vec![];
+    let mut trial = row.clone();
+    for item in items {
+        ctx.budget.tick()?;
+        trial[slot] = item.clone();
+        // An evaluation error is left for the per-row path to report.
+        if let Ok(Val::Str(key)) = eval(expr, &trial, ctx) {
+            if seen.insert(key.clone()) {
+                // The key, its copy in the cache and the hash-map entry.
+                ctx.budget
+                    .charge(key.len().saturating_mul(2).saturating_add(128))?;
+                keys.push(key);
+            }
+        }
+    }
+    for chunk in keys.chunks(BATCH) {
+        store::find_typed_entity_ids_keyed::<Flow>(ctx.txn, chunk, ty.id, |i, id| {
+            cache
+                .1
+                .borrow_mut()
+                .entry(ty.id)
+                .or_default()
+                .insert(chunk[i].clone(), id);
+            Ok(())
+        })?;
+    }
+    Ok(true)
+}
+
 fn anchor(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
@@ -1551,7 +1627,15 @@ fn anchor(
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
                 return Ok(());
             };
-            if let Some(id) = store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)? {
+            let cached = ctx.cache.and_then(|cache| {
+                let by_type = cache.1.borrow();
+                by_type.get(&ty.id)?.get(entity_id.as_str()).copied()
+            });
+            let found = match cached {
+                Some(found) => found,
+                None => store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)?,
+            };
+            if let Some(id) = found {
                 candidate(id, None)?;
             }
             Ok(())

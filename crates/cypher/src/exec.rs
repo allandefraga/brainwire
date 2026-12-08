@@ -21,13 +21,18 @@ mod val;
 mod write;
 
 use crate::{ast::*, parse, ParseError};
-use brainwire_core::{acl::ReadVisibility, ids::NodeId, schema::Catalog, value::Value};
+use brainwire_core::{
+    acl::ReadVisibility,
+    ids::{NodeId, TypeId},
+    schema::Catalog,
+    value::Value,
+};
 use brainwire_store::{
     db::{Database, StoreError},
     graph::GraphError,
     txn::{Cf, Txn, TxnError},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const ASSERT_NODE_STATE: &str = "db.assertNodeState";
 
@@ -250,7 +255,14 @@ struct Context<'a, 'db> {
 
 /// Lets property reads reuse the value a label scan already holds.
 #[derive(Default)]
-struct NodeCache(std::cell::RefCell<Option<(NodeId, Vec<u8>)>>);
+struct NodeCache(
+    std::cell::RefCell<Option<(NodeId, Vec<u8>)>>,
+    /// Entity-id lookups an `UNWIND` resolved in batches for the `MATCH`
+    /// right after it, per label: `None` is a key known to be absent. Only
+    /// valid while the transaction is unchanged, so it lives for one `UNWIND`
+    /// and is also dropped at every segment boundary.
+    std::cell::RefCell<HashMap<TypeId, HashMap<String, Option<NodeId>>>>,
+);
 
 /// Trusted prepared bytes; the caller must obtain quorum and apply before acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq)]
