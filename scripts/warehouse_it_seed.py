@@ -96,6 +96,9 @@ def main(out: Path):
         # correlated with the row, or PostgreSQL runs it once).
         "CREATE VIEW shop.slow_customers AS SELECT c.* FROM shop.customers c,"
         " LATERAL (SELECT pg_sleep(0.05 + c.id * 0)) s;",
+        # A view that fails when read, for the error test (a server error, not a cancel).
+        "CREATE VIEW shop.failing_customers AS SELECT 1 / (c.id - c.id) AS id, c.name"
+        " FROM shop.customers c;",
     ]
     for table, rows in (("customers", customers()), ("products", products()), ("orders", orders())):
         values = ",\n".join("(" + ", ".join(lit(v) for v in r) + ")" for r in rows)

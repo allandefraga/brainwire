@@ -27,6 +27,10 @@ pub fn max_rows() -> u64 {
     MAX_ROWS.load(Ordering::Relaxed)
 }
 
+/// Redshift connection pool settings (`server.virtual_warehouse_pool_*`): idle seconds, and the
+/// most idle connections kept (0 turns the pool off).
+pub use redshift::{close_idle as close_idle_connections, idle_connections, set_pool};
+
 /// The most bytes one scan may read (the server sets it to `virtual_duckdb_memory_mib`): the row
 /// cap alone does not bound a wide table.
 static MAX_BYTES: AtomicU64 = AtomicU64::new(1 << 30);
@@ -405,6 +409,49 @@ impl Session {
         self.remote.explain(scan, pin)
     }
 
+    /// Databricks: pins the tables of all `scans` to their Delta versions at once, one
+    /// `DESCRIBE HISTORY` per unpinned table, in parallel. A table is still pinned once per
+    /// transaction; Redshift pins nothing here.
+    pub(crate) fn pin_all(&mut self, scans: &[Scan], stop: &Stop) -> Result<(), VirtualError> {
+        let (Backend::Databricks(d), State::Databricks(versions)) =
+            (&self.remote.backend, &mut self.state)
+        else {
+            return Ok(());
+        };
+        // A query already stopped (a reset, a spent deadline) sends nothing, as a scan would not.
+        if let Some(e) = stop.now() {
+            return Err(e);
+        }
+        let mut names = BTreeSet::new();
+        for s in scans {
+            let n = self.remote.remote_name(&s.table)?;
+            if !versions.contains_key(n) {
+                names.insert(n.to_string());
+            }
+        }
+        // In chunks of 8 concurrent statements; a chunk with a failure ends the pinning.
+        let names: Vec<String> = names.into_iter().collect();
+        for chunk in names.chunks(8) {
+            let found: Vec<(String, Result<Option<u64>, VirtualError>)> =
+                std::thread::scope(|sc| {
+                    let jobs: Vec<_> = chunk
+                        .iter()
+                        .map(|n| sc.spawn(move || (d.version(n, stop), n.clone())))
+                        .collect();
+                    jobs.into_iter()
+                        .map(|j| {
+                            let (r, n) = j.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                            (n, r)
+                        })
+                        .collect()
+                });
+            for (n, r) in found {
+                versions.insert(n, r?);
+            }
+        }
+        Ok(())
+    }
+
     /// Creates the scan's temp table empty, reading nothing.
     pub(crate) fn empty(&mut self, conn: &Connection, scan: &Scan) -> Result<(), VirtualError> {
         let cols = self.remote.describe(&scan.table)?;
@@ -521,7 +568,7 @@ impl Session {
             let rows = match (&remote.backend, &mut self.state) {
                 (Backend::Redshift(r), State::Redshift(session)) => {
                     if session.is_none() {
-                        *session = Some(Box::new(r.begin().inspect_err(|e| {
+                        *session = Some(Box::new(r.begin(stop).inspect_err(|e| {
                             self.broken = Some(format!("the warehouse session failed: {e}"));
                         })?));
                     }

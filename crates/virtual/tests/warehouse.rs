@@ -736,6 +736,7 @@ fn semi_joins_return_the_oracle_rows() {
 #[test]
 fn a_redshift_graph_opens_and_reads_inside_an_async_runtime() {
     let Some(e) = env() else { return };
+    fresh_pool(60, 8);
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -756,6 +757,7 @@ fn a_redshift_graph_opens_and_reads_inside_an_async_runtime() {
 #[test]
 fn the_redshift_session_and_real_columns_are_read_exactly() {
     let Some(e) = env() else { return };
+    fresh_pool(60, 8);
     let g = e.graph("rs", &e.redshift(), false).unwrap();
     let before = e.pg_log().lines().count();
     let q = "MATCH (p:Product) WHERE p.weight = 1000.0000610351562 RETURN p.sku, p.weight";
@@ -856,4 +858,373 @@ fn a_dropped_databricks_connection_is_retried_once() {
     let g = m2m.unwrap();
     assert_eq!(rows(&g, None, q).len(), 1);
     assert_eq!(dropped(&e), before + 4);
+}
+
+/// Backend process ids Brainwire's Redshift connections hold on the stand-in right now.
+fn brainwire_backends(e: &Env) -> Vec<String> {
+    let mut pids: Vec<String> = e
+        .pg()
+        .simple_query(
+            "SELECT pid FROM pg_stat_activity WHERE application_name = 'brainwire' ORDER BY pid",
+        )
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| match m {
+            postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    pids.sort();
+    pids
+}
+
+/// Waits (up to 5 s) until the stand-in holds `n` Brainwire backends, and returns them.
+fn backends_settle_at(e: &Env, n: usize) -> Vec<String> {
+    let mut got = brainwire_backends(e);
+    for _ in 0..50 {
+        if got.len() == n {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        got = brainwire_backends(e);
+    }
+    got
+}
+
+const POINT: &str = "MATCH (c:Customer {id: 1}) RETURN c.name";
+
+/// The pool is process-wide: start every pool test from an empty one with known settings.
+fn fresh_pool(idle_secs: u64, size: usize) {
+    brainwire_virtual::warehouse::set_pool(idle_secs, size);
+    brainwire_virtual::warehouse::close_idle_connections();
+}
+
+#[test]
+fn a_redshift_connection_is_reused_across_transactions() {
+    let Some(e) = env() else { return };
+    fresh_pool(60, 8);
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    assert_eq!(backends_settle_at(&e, 0).len(), 0);
+    try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    let first = backends_settle_at(&e, 1);
+    assert_eq!(first.len(), 1, "one connection after the first transaction");
+    for _ in 0..3 {
+        try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    }
+    // The same backend served all of them: nothing else connected.
+    assert_eq!(brainwire_backends(&e), first);
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 1);
+    // And the pooled connection is idle outside a transaction (nothing left open to hold a
+    // snapshot or locks on the warehouse).
+    let state = e
+        .pg()
+        .simple_query(&format!(
+            "SELECT state FROM pg_stat_activity WHERE pid = {}",
+            first[0]
+        ))
+        .unwrap()
+        .into_iter()
+        .find_map(|m| match m {
+            postgres::SimpleQueryMessage::Row(r) => r.get(0).map(str::to_string),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(state, "idle", "a pooled connection holds no transaction");
+}
+
+#[test]
+fn a_failed_or_cancelled_session_is_closed_never_pooled() {
+    let Some(e) = env() else { return };
+    fresh_pool(60, 8);
+    let g = e.graph("rs", &e.redshift(), true).unwrap();
+    // A cancelled statement (deadline on the slow view).
+    {
+        let mut txn = g.begin(None).unwrap();
+        let mut b = budget_with(
+            Some(Duration::from_millis(300)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let err = txn
+            .run("MATCH (s:Slow) RETURN count(s)", &BTreeMap::new(), &mut b)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("deadline"), "{err}");
+    }
+    assert_eq!(
+        backends_settle_at(&e, 0).len(),
+        0,
+        "a cancelled session lives on"
+    );
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 0);
+    // The next transaction connects anew and works.
+    assert!(rows(&g, None, POINT)[0].contains("cust-001"));
+    assert_eq!(backends_settle_at(&e, 1).len(), 1);
+}
+
+#[test]
+fn pooled_connections_never_share_a_snapshot() {
+    let Some(e) = env() else { return };
+    fresh_pool(60, 8);
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    let name = |r: Vec<Vec<Out>>| format!("{:?}", r[0][0]);
+    let mut pg = e.pg();
+    // Transaction 1 reads and ends: its connection goes to the pool.
+    assert!(name(try_run(&mut g.begin(None).unwrap(), POINT).unwrap()).contains("cust-001"));
+    pg.batch_execute("UPDATE shop.customers SET name = 'changed' WHERE id = 1")
+        .unwrap();
+    let first = brainwire_backends(&e);
+    assert_eq!(first.len(), 1);
+    // Transaction 2 takes that very connection: it sees the committed row.
+    let mut second = g.begin(None).unwrap();
+    assert!(name(try_run(&mut second, POINT).unwrap()).contains("changed"));
+    assert_eq!(
+        brainwire_backends(&e),
+        first,
+        "transaction 2 did not reuse it"
+    );
+    // While 2 is open and has read, another change commits. 2 keeps its snapshot; transaction 3,
+    // on a connection of its own, sees the change.
+    pg.batch_execute("UPDATE shop.customers SET name = 'changed again' WHERE id = 1")
+        .unwrap();
+    let mut third = g.begin(None).unwrap();
+    let third_sees = name(try_run(&mut third, POINT).unwrap());
+    let second_sees = name(try_run(&mut second, POINT).unwrap());
+    pg.batch_execute("UPDATE shop.customers SET name = 'cust-001' WHERE id = 1")
+        .unwrap();
+    assert!(
+        second_sees.contains("changed") && !second_sees.contains("again"),
+        "{second_sees}"
+    );
+    assert!(third_sees.contains("changed again"), "{third_sees}");
+}
+
+#[test]
+fn idle_connections_are_closed_after_the_idle_time() {
+    let Some(e) = env() else { return };
+    fresh_pool(1, 8);
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    assert_eq!(backends_settle_at(&e, 1).len(), 1);
+    // Closed by the reaper, with no transaction asking.
+    assert_eq!(
+        backends_settle_at(&e, 0).len(),
+        0,
+        "the idle connection stayed open"
+    );
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 0);
+    // The next transaction opens a new one.
+    assert!(rows(&g, None, POINT)[0].contains("cust-001"));
+    fresh_pool(60, 8);
+}
+
+#[test]
+fn the_pool_keeps_at_most_its_size_of_idle_connections() {
+    let Some(e) = env() else { return };
+    fresh_pool(60, 2);
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    // Four concurrent transactions hold four connections.
+    let mut open: Vec<_> = (0..4).map(|_| g.begin(None).unwrap()).collect();
+    for t in &mut open {
+        try_run(t, POINT).unwrap();
+    }
+    assert_eq!(brainwire_backends(&e).len(), 4);
+    drop(open);
+    assert_eq!(backends_settle_at(&e, 2).len(), 2, "two kept, two closed");
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 2);
+    // Size 0: no pool at all.
+    fresh_pool(60, 0);
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    assert_eq!(backends_settle_at(&e, 0).len(), 0);
+    fresh_pool(60, 8);
+}
+
+#[test]
+fn databricks_pins_every_table_of_a_statement_before_its_first_scan() {
+    let Some(e) = env() else { return };
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let before = e.seen().len();
+    let q = "MATCH (c:Customer {id: 7})-[o:ORDERED]->(p:Product) RETURN c.name, p.title";
+    let mut txn = g.begin(None).unwrap();
+    assert_eq!(
+        try_run(&mut txn, q).unwrap().len(),
+        rows(&e.oracle(), None, q).len()
+    );
+    let seen = e.seen();
+    let kinds: Vec<bool> = seen[before..]
+        .iter()
+        .map(|s| s["statement"].as_str().unwrap())
+        .filter(|s| s.contains("DESCRIBE HISTORY") || s.contains("VERSION AS OF"))
+        .map(|s| s.contains("DESCRIBE HISTORY"))
+        .collect();
+    // Three tables: three pins, all before the first scan.
+    assert_eq!(&kinds[..3], &[true, true, true], "{kinds:?}");
+    assert!(kinds[3..].iter().all(|pin| !pin), "{kinds:?}");
+    // A later statement of the transaction pins nothing again.
+    let mark = e.seen().len();
+    try_run(&mut txn, q).unwrap();
+    assert!(e.seen()[mark..].iter().all(|s| !s["statement"]
+        .as_str()
+        .unwrap()
+        .contains("DESCRIBE HISTORY")));
+}
+
+/// Pauses the stand-in's PostgreSQL (its kernel keeps acknowledging TCP, its process answers
+/// nothing: a stalled warehouse) and unpauses on drop, and on its own after `max`.
+struct Paused(Option<std::thread::JoinHandle<()>>, Arc<AtomicBool>);
+
+impl Paused {
+    fn docker(verb: &str) {
+        let c = std::env::var("WH_PG_CONTAINER").unwrap();
+        let ok = std::process::Command::new("docker")
+            .args([verb, &c])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "docker {verb} failed");
+    }
+
+    /// Unpauses after `after` (it is the test's recovery moment), or when dropped.
+    fn new(after: Duration) -> Self {
+        Self::docker("pause");
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        let t = std::thread::spawn(move || {
+            let until = Instant::now() + after;
+            while Instant::now() < until && !flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Paused::docker("unpause");
+        });
+        Self(Some(t), done)
+    }
+
+    fn unpause(mut self) {
+        self.1.store(true, Ordering::Release);
+        self.0.take().unwrap().join().unwrap();
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() {
+            self.1.store(true, Ordering::Release);
+            let _ = t.join();
+        }
+    }
+}
+
+/// A warehouse that stops answering must not hold a Bolt transaction for minutes: the pooled
+/// `BEGIN` honours the deadline, the end-of-transaction `ROLLBACK` is bounded and its connection
+/// closed, and a `BEGIN` with no deadline gives up on the stalled connection and opens another.
+#[test]
+fn a_stalled_warehouse_fails_within_seconds_and_nothing_stalled_is_pooled() {
+    let Some(e) = env() else { return };
+    fresh_pool(60, 8);
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 1);
+
+    // 1. A pooled connection, a stalled server, a 1 s deadline: fails in about 2 s, not never.
+    let pause = Paused::new(Duration::from_secs(20));
+    let mut txn = g.begin(None).unwrap();
+    let started = Instant::now();
+    let mut b = budget_with(
+        Some(Duration::from_secs(1)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let err = txn
+        .run(POINT, &BTreeMap::new(), &mut b)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(txn);
+    pause.unpause();
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 0);
+
+    // 2. A clean transaction ends while the server stalls: the drop returns within seconds
+    // and the connection is not kept.
+    let mut txn = g.begin(None).unwrap();
+    try_run(&mut txn, POINT).unwrap();
+    let pause = Paused::new(Duration::from_secs(20));
+    let started = Instant::now();
+    drop(txn);
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "{:?}",
+        started.elapsed()
+    );
+    pause.unpause();
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 0);
+
+    // 3. No deadline: a pooled connection stalls for a few seconds. The transaction gives up
+    // on it and opens a fresh connection, which works once the server answers again.
+    try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 1);
+    let pause = Paused::new(Duration::from_secs(7));
+    let started = Instant::now();
+    let rows = try_run(&mut g.begin(None).unwrap(), POINT).unwrap();
+    assert!(format!("{rows:?}").contains("cust-001"), "{rows:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(14),
+        "{:?}",
+        started.elapsed()
+    );
+    pause.unpause();
+    fresh_pool(60, 8);
+}
+
+/// A statement the warehouse rejects (a server error, not a cancel) closes its connection too.
+#[test]
+fn a_server_error_closes_the_connection_instead_of_pooling_it() {
+    let Some(e) = env() else { return };
+    fresh_pool(60, 8);
+    let source = format!(
+        r#"{{"kind": "redshift", "host": "127.0.0.1", "port": {}, "database": "postgres",
+           "user": "postgres", "tables": {{"bad": "shop.failing_customers"}}}}"#,
+        e.pg_port
+    );
+    let text = format!(
+        r#"{{"version": "1", "source": {source}, "nodes": [{{"label": "Bad", "table": "bad",
+           "key": ["id"], "properties": {{"name": "name"}}}}], "edges": []}}"#
+    );
+    let g = VirtualGraph::open(
+        "rs_bad",
+        VirtualMapping::from_json(&text).unwrap(),
+        &options(),
+    )
+    .unwrap();
+    let err = try_run(&mut g.begin(None).unwrap(), "MATCH (b:Bad) RETURN count(b)").unwrap_err();
+    assert!(err.contains("division by zero"), "{err}");
+    assert_eq!(
+        backends_settle_at(&e, 0).len(),
+        0,
+        "an errored session lives on"
+    );
+    assert_eq!(brainwire_virtual::warehouse::idle_connections(), 0);
+}
+
+/// One failing pin fails the statement before any scan is sent.
+#[test]
+fn a_failing_databricks_pin_fails_the_statement_before_any_scan() {
+    let Some(e) = env() else { return };
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let q = "MATCH (c:Customer {id: 7})-[o:ORDERED]->(p:Product) RETURN c.name, p.title";
+    let before = e.seen().len();
+    let body = serde_json::json!({"history_error": "[INSUFFICIENT_PERMISSIONS] no access"});
+    e.mock("POST", "/mock/config", Some(&body.to_string()));
+    let r = try_run(&mut g.begin(None).unwrap(), q);
+    e.mock("POST", "/mock/config", Some(r#"{"history_error": ""}"#));
+    assert!(r.unwrap_err().contains("INSUFFICIENT_PERMISSIONS"));
+    let scans = e.seen()[before..]
+        .iter()
+        .filter(|s| s["statement"].as_str().unwrap().contains("VERSION AS OF"))
+        .count();
+    assert_eq!(scans, 0, "a scan was sent after a failed pin");
 }

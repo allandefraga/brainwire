@@ -13,6 +13,13 @@
   the 10,000-id read went from 37.0 to 31.6 ms (load average about 21); with
   the rows returned to a Python client the end-to-end time is the same
   (58 ms), because the client dominates. `MERGE` is unchanged.
+- Warehouse sources: Redshift connections are pooled per (host, port, database,
+  user). A transaction takes an idle connection, begins its snapshot as before
+  and returns the connection after its rollback; a connection that errored or
+  was cancelled is closed. Settings `server.virtual_warehouse_pool_idle_secs`
+  (60) and `server.virtual_warehouse_pool_size` (8; 0 turns the pool off).
+  Databricks pins every table of a statement (`DESCRIBE HISTORY`) in parallel
+  before the first scan.
 
 ## 0.32.0-beta.1 — experimental candidate
 

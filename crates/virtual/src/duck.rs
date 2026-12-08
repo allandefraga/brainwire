@@ -1166,6 +1166,11 @@ impl SourceTxn {
                     .iter()
                     .any(|p| matches!(p, Pred::In(..) | Pred::Cmp(_, Op::Eq, _)))
         };
+        // All the tables' snapshot pins at once, before the first scan reads.
+        self.remote
+            .as_mut()
+            .expect("checked above")
+            .pin_all(scans, stop)?;
         let mut done = vec![false; scans.len()];
         loop {
             let pending: Vec<usize> = (0..scans.len()).filter(|i| !done[*i]).collect();
