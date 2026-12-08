@@ -1534,7 +1534,6 @@ fn prefetch_unwind_keys(
     let Some(ty) = node.labels.first().and_then(|l| ctx.catalog.node_type(l)) else {
         return Ok(false);
     };
-    let mut seen: HashSet<String> = HashSet::new();
     let mut keys: Vec<String> = vec![];
     let mut trial = row.clone();
     for item in items {
@@ -1542,14 +1541,15 @@ fn prefetch_unwind_keys(
         trial[slot] = item.clone();
         // An evaluation error is left for the per-row path to report.
         if let Ok(Val::Str(key)) = eval(expr, &trial, ctx) {
-            if seen.insert(key.clone()) {
-                // The key, its copy in the cache and the hash-map entry.
-                ctx.budget
-                    .charge(key.len().saturating_mul(2).saturating_add(128))?;
-                keys.push(key);
-            }
+            // The key, its copy in the cache and the hash-map entry.
+            ctx.budget
+                .charge(key.len().saturating_mul(2).saturating_add(128))?;
+            keys.push(key);
         }
     }
+    // Sorted, each key once: the multi-get wants ascending keys anyway.
+    keys.sort_unstable();
+    keys.dedup();
     for chunk in keys.chunks(BATCH) {
         store::find_typed_entity_ids_keyed::<Flow>(ctx.txn, chunk, ty.id, |i, id| {
             cache
@@ -1581,7 +1581,7 @@ fn prefetch_unwind_keys(
                     return Ok(());
                 }
                 ctx.budget.charge(row.len().saturating_add(96))?;
-                cache.2.borrow_mut().insert(id, row.to_vec());
+                cache.2.borrow_mut().insert(id, std::rc::Rc::from(row));
             }
             Ok(())
         })?;

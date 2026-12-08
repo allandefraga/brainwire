@@ -41,7 +41,7 @@ fn main() {
     std::fs::create_dir_all(dir).unwrap();
     let db = Database::open(dir, &resources).unwrap();
     let mapping: GraphMapping = serde_json::from_str(
-        r#"{"version":"1","nodes":[{"label":"Customer","properties":["name","score"]}]}"#,
+        r#"{"version":"1","nodes":[{"label":"Customer","properties":["p1","p2","p3","p4","p5"]}]}"#,
     )
     .unwrap();
     let catalog = db.apply_ontology(&mapping).unwrap();
@@ -50,8 +50,14 @@ fn main() {
             let mut txn = db.begin();
             for i in chunk * 10_000..((chunk + 1) * 10_000).min(nodes) {
                 let props = BTreeMap::from([
-                    ("name".to_string(), Value::Str(format!("customer {i}"))),
-                    ("score".to_string(), Value::Int(i as i64)),
+                    ("p1".to_string(), Value::Str(format!("customer {i}"))),
+                    ("p2".to_string(), Value::Int(i as i64)),
+                    (
+                        "p3".to_string(),
+                        Value::Str(["Lisboa", "Porto", "Recife"][i % 3].into()),
+                    ),
+                    ("p4".to_string(), Value::Float(i as f64 / 7.0)),
+                    ("p5".to_string(), Value::Bool(i % 2 == 0)),
                 ]);
                 merge_node(&mut txn, &catalog, "Customer", &key(i), &props).unwrap();
             }
@@ -65,9 +71,9 @@ fn main() {
     };
     let read = |ids: Vec<Value>, batched: bool| -> Duration {
         let q = if batched {
-            "UNWIND $ids AS id MATCH (n:Customer {entity_id: id}) RETURN n.entity_id, n.name, n.score"
+            "UNWIND $ids AS id MATCH (n:Customer {entity_id: id}) RETURN n.entity_id, n.p1, n.p2, n.p3, n.p4, n.p5"
         } else {
-            "UNWIND $ids AS id MATCH (n:Customer {entity_id: head([id])}) RETURN n.entity_id, n.name, n.score"
+            "UNWIND $ids AS id MATCH (n:Customer {entity_id: head([id])}) RETURN n.entity_id, n.p1, n.p2, n.p3, n.p4, n.p5"
         };
         let params = BTreeMap::from([("ids".to_string(), Value::List(ids))]);
         let mut tx = QueryTransaction::begin(&db).unwrap();
@@ -77,6 +83,14 @@ fn main() {
         std::hint::black_box(out.rows.len());
         took
     };
+    if let Ok(secs) = std::env::var("UNWIND_LOOP_SECS") {
+        // For `sample <pid>`: repeat the 10,000-id batched read.
+        let end = Instant::now() + Duration::from_secs(secs.parse().unwrap());
+        while Instant::now() < end {
+            read(step(nodes, 10_000), true);
+        }
+        return;
+    }
     println!("shape; old_ms (control); new_ms (batched)");
     for count in [10_000usize, 1_000, 100, 1] {
         let ids = step(nodes, count);
@@ -98,12 +112,12 @@ fn main() {
             };
             Value::Map(BTreeMap::from([
                 ("entity_id".to_string(), Value::Str(key(i))),
-                ("name".to_string(), Value::Str("merged".into())),
+                ("p1".to_string(), Value::Str("merged".into())),
             ]))
         })
         .collect();
     let params = BTreeMap::from([("rows".to_string(), Value::List(rows))]);
-    let q = "UNWIND $rows AS r MERGE (n:Customer {entity_id: r.entity_id}) SET n.name = r.name";
+    let q = "UNWIND $rows AS r MERGE (n:Customer {entity_id: r.entity_id}) SET n.p1 = r.p1";
     let mut times = vec![];
     for _ in 0..rounds {
         let mut tx = QueryTransaction::begin(&db).unwrap();

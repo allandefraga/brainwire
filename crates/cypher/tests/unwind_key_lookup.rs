@@ -227,3 +227,25 @@ fn row_visibility_still_applies() {
     assert_eq!(a, b);
     assert_eq!(a.len(), 3, "item 4 is hidden, item 8 has no ACL");
 }
+
+#[test]
+fn a_later_unwind_in_one_statement_sees_the_writes_of_an_earlier_one() {
+    let (_dir, db) = setup();
+    let params = list(vec![s(2), s(3), s(4)]);
+    // The first UNWIND ... MATCH writes; the second must read the written rows,
+    // not rows or keys cached for the first.
+    let query = "UNWIND $ids AS id MATCH (n:Item {entity_id: id}) SET n.seen = true \
+         WITH count(*) AS c UNWIND $ids AS id MATCH (n:Item {entity_id: id}) \
+         RETURN id, n.seen";
+    let control = query.replace("{entity_id: id}", "{entity_id: head([id])}");
+    let a = rows(&mut QueryTransaction::begin(&db).unwrap(), query, &params).unwrap();
+    let b = rows(
+        &mut QueryTransaction::begin(&db).unwrap(),
+        &control,
+        &params,
+    )
+    .unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 2);
+    assert!(a.iter().all(|r| r[1] == Out::Value(Value::Bool(true))));
+}

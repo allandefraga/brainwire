@@ -263,7 +263,7 @@ struct NodeCache(
     /// and is also dropped at every segment boundary.
     std::cell::RefCell<HashMap<TypeId, HashMap<String, Option<NodeId>>>>,
     /// Stored rows of those nodes, read in batches too, up to a byte cap.
-    std::cell::RefCell<HashMap<NodeId, Vec<u8>>>,
+    std::cell::RefCell<HashMap<NodeId, std::rc::Rc<[u8]>>>,
 );
 
 /// Trusted prepared bytes; the caller must obtain quorum and apply before acknowledgement.

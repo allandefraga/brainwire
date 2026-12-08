@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use brainwire_core::acl::{AclError, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
 use brainwire_core::codec::{
     decode_row, decode_row_field, encode_row, estimate_row_allocation,
-    estimate_row_field_allocation, Row,
+    estimate_row_field_allocation, locate_row_field, Row,
 };
 use brainwire_core::ids::{EdgeId, EdgeTypeId, IdError, NodeId, TypeId};
 use brainwire_core::keys::{get_bytes, get_u16, get_u64, put_bytes, put_u16, put_u64};
@@ -602,7 +602,9 @@ fn update_node_indexes(
 }
 
 fn pk_prefix(entity_id: &str) -> Vec<u8> {
-    let mut key = Vec::new();
+    // The id, the terminator and the type id; one allocation for any key
+    // without NUL bytes.
+    let mut key = Vec::with_capacity(entity_id.len() + 4);
     put_bytes(&mut key, entity_id.as_bytes());
     key
 }
@@ -1379,12 +1381,12 @@ pub fn decode_node_field_with_control<E: From<StoreError>>(
         control(entity_id.len())?;
         return Ok(Value::Str(entity_id.to_string()));
     }
-    if let Some(estimate) =
-        estimate_row_field_allocation(row, column, name).map_err(StoreError::from)?
-    {
+    let located = locate_row_field(row, column, name).map_err(StoreError::from)?;
+    if let Some(estimate) = located.estimate {
         control(estimate)?;
     }
-    Ok(decode_row_field(row, column, name)
+    Ok(located
+        .decode()
         .map_err(StoreError::from)?
         .unwrap_or(Value::Null))
 }
