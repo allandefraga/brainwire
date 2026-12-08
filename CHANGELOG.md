@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Warehouse sources: Redshift connections are pooled per (host, port, database,
+  user). A transaction takes an idle connection, begins its snapshot as before
+  and returns the connection after its rollback; a connection that errored or
+  was cancelled is closed. Settings `server.virtual_warehouse_pool_idle_secs`
+  (60) and `server.virtual_warehouse_pool_size` (8; 0 turns the pool off).
+  Databricks pins every table of a statement (`DESCRIBE HISTORY`) in parallel
+  before the first scan.
+
 ## 0.32.0-beta.1 — experimental candidate
 
 - Hybrid graphs (M2, part): aggregates over the virtual side (`count`, `sum`,

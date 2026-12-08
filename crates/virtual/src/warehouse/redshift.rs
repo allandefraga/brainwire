@@ -1,15 +1,18 @@
 //! Redshift over the PostgreSQL protocol: simple query only (text results, no extended protocol,
 //! no `COPY`, no binary format), TLS unless the host is loopback, one session per Brainwire
-//! transaction holding its snapshot.
+//! transaction holding its snapshot. Connections are pooled per (host, port, database, user): a
+//! transaction takes an idle one, and returns it after its `ROLLBACK` unless it errored.
 use super::{literal, src, wh_err, Rows, Stop};
 use crate::error::VirtualError;
 use crate::mapping::{is_loopback, SourceSpec};
 use crate::pushdown::{Pred, Scan};
 use crate::sql::quote_ident;
 use postgres::{Client, NoTls, SimpleQueryMessage};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// Values per pushed `IN` list (one statement each); literals keep it far below Redshift's
@@ -25,6 +28,97 @@ const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 /// timestamps with a zone are UTC.
 const SESSION: &str =
     "SET extra_float_digits TO 2; SET datestyle TO 'ISO, MDY'; SET timezone TO 'UTC';";
+
+/// `server.virtual_warehouse_pool_idle_secs`: how long an unused connection stays open.
+static POOL_IDLE_SECS: AtomicU64 = AtomicU64::new(60);
+/// `server.virtual_warehouse_pool_size`: the most idle connections kept (0: no pool).
+static POOL_SIZE: AtomicUsize = AtomicUsize::new(8);
+
+pub fn set_pool(idle_secs: u64, size: usize) {
+    POOL_IDLE_SECS.store(idle_secs, Ordering::Relaxed);
+    POOL_SIZE.store(size, Ordering::Relaxed);
+}
+
+type Key = (String, u16, String, String);
+
+/// A connection between transactions: no transaction open, session settings applied.
+struct Idle {
+    client: Client,
+    tls: Option<MakeRustlsConnect>,
+    since: Instant,
+}
+
+static POOL: LazyLock<Mutex<HashMap<Key, Vec<Idle>>>> = LazyLock::new(Default::default);
+static REAPER: std::sync::Once = std::sync::Once::new();
+
+fn idle_for() -> Duration {
+    Duration::from_secs(POOL_IDLE_SECS.load(Ordering::Relaxed))
+}
+
+/// Closes the idle connections past the idle time (all of them when `force`), off any runtime.
+fn sweep(force: bool) {
+    let limit = idle_for();
+    let dead: Vec<Idle> = {
+        let mut pool = POOL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dead = vec![];
+        for list in pool.values_mut() {
+            let (old, keep) = std::mem::take(list)
+                .into_iter()
+                .partition(|i| force || i.since.elapsed() >= limit);
+            *list = keep;
+            dead.extend(old);
+        }
+        pool.retain(|_, l| !l.is_empty());
+        dead
+    };
+    if !dead.is_empty() {
+        off_runtime(move || drop(dead));
+    }
+}
+
+/// Closes every idle connection (tests, shutdown).
+pub fn close_idle() {
+    sweep(true);
+}
+
+/// Idle connections held now.
+pub fn idle_connections() -> usize {
+    let pool = POOL.lock().unwrap_or_else(|p| p.into_inner());
+    pool.values().map(Vec::len).sum()
+}
+
+fn take_idle(key: &Key) -> Option<Idle> {
+    sweep(false);
+    let mut pool = POOL.lock().unwrap_or_else(|p| p.into_inner());
+    // Most recently used first: the others age out.
+    pool.get_mut(key)?.pop()
+}
+
+fn put_idle(key: Key, idle: Idle) {
+    REAPER.call_once(|| {
+        // ponytail: one thread for the process, sweeping twice a second; a per-entry timer if
+        // idle times in the tens of milliseconds ever matter.
+        let _ = std::thread::Builder::new()
+            .name("bw-wh-pool".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(500));
+                sweep(false);
+            });
+    });
+    let rejected = {
+        let mut pool = POOL.lock().unwrap_or_else(|p| p.into_inner());
+        let held: usize = pool.values().map(Vec::len).sum();
+        if held >= POOL_SIZE.load(Ordering::Relaxed) {
+            Some(idle)
+        } else {
+            pool.entry(key).or_default().push(idle);
+            None
+        }
+    };
+    if let Some(i) = rejected {
+        off_runtime(move || drop(i));
+    }
+}
 
 pub(crate) struct Redshift {
     host: String,
@@ -159,6 +253,7 @@ impl Redshift {
             .user(&self.user)
             .password(password)
             .application_name("brainwire")
+            .keepalives_idle(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(15));
         if is_loopback(&self.host) {
             off_runtime(|| c.connect(NoTls)).map_err(pg)
@@ -228,17 +323,32 @@ impl Redshift {
             .ok_or_else(|| src("redshift: count returned no row"))
     }
 
+    fn key(&self) -> Key {
+        (
+            self.host.clone(),
+            self.port,
+            self.database.clone(),
+            self.user.clone(),
+        )
+    }
+
+    /// A session with its snapshot transaction open: an idle pooled connection, or a new one
+    /// (whose credentials are read now). A pooled connection the server closed fails its `BEGIN`
+    /// and is dropped for the next.
     pub(crate) fn begin(&self) -> Result<Session, VirtualError> {
+        let key = self.key();
+        while let Some(mut idle) = take_idle(&key) {
+            if off_runtime(|| idle.client.batch_execute(BEGIN)).is_ok() {
+                return Ok(Session::new(key, idle.client, idle.tls));
+            }
+            off_runtime(move || drop(idle));
+        }
         let tls = if is_loopback(&self.host) {
             None
         } else {
             Some(tls()?)
         };
-        let mut session = Session {
-            client: Some(self.connect()?),
-            tls,
-        };
-        let client = session.client.as_mut().expect("connected");
+        let mut client = self.connect()?;
         // Two statements: whether the snapshot transaction exists must not depend on how a
         // server treats the implicit block around a multi-statement string.
         off_runtime(|| {
@@ -246,7 +356,7 @@ impl Redshift {
             client.batch_execute(BEGIN)
         })
         .map_err(pg)?;
-        Ok(session)
+        Ok(Session::new(key, client, tls))
     }
 }
 
@@ -377,20 +487,58 @@ pub(crate) struct Session {
     /// `None` only while dropping.
     client: Option<Client>,
     tls: Option<MakeRustlsConnect>,
+    key: Key,
+    /// A statement failed or was cancelled: the connection's state is unknown, so it is closed
+    /// at the end of the transaction, never pooled.
+    dirty: bool,
 }
 
 impl Drop for Session {
+    /// The end of the Bolt transaction: a clean connection rolls back its read-only transaction
+    /// (nothing to commit, and the snapshot must not outlive it) and goes back to the pool;
+    /// anything else is closed. Off any runtime thread, as closing drops the client's runtime.
     fn drop(&mut self) {
-        // Closing the connection drops its runtime: off any runtime thread.
-        if let Some(c) = self.client.take() {
-            off_runtime(move || drop(c));
-        }
+        let Some(mut client) = self.client.take() else {
+            return;
+        };
+        let (tls, key, clean) = (self.tls.take(), self.key.clone(), !self.dirty);
+        off_runtime(move || {
+            let reuse = clean
+                && POOL_SIZE.load(Ordering::Relaxed) > 0
+                && !client.is_closed()
+                && client.batch_execute("ROLLBACK").is_ok();
+            if reuse {
+                put_idle(
+                    key,
+                    Idle {
+                        client,
+                        tls,
+                        since: Instant::now(),
+                    },
+                );
+            }
+        });
     }
 }
 
 impl Session {
+    fn new(key: Key, client: Client, tls: Option<MakeRustlsConnect>) -> Self {
+        Self {
+            client: Some(client),
+            tls,
+            key,
+            dirty: false,
+        }
+    }
+
     /// Runs `sql` in the transaction; a deadline or cancellation cancels it on the server.
     pub(crate) fn query(&mut self, sql: &str, stop: &Stop) -> Result<Rows, VirtualError> {
+        let r = self.run(sql, stop);
+        self.dirty |= r.is_err();
+        r
+    }
+
+    fn run(&mut self, sql: &str, stop: &Stop) -> Result<Rows, VirtualError> {
         let client = self.client.as_mut().expect("open until dropped");
         let token = client.cancel_token();
         let tls = self.tls.clone();

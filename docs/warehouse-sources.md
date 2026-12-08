@@ -105,21 +105,59 @@ are lists of strings. Redshift has no array type, so on Redshift they are a
 
 Each Bolt transaction reads one snapshot.
 
-- **Redshift:** one connection per transaction, opened on its first warehouse
-  read, with `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`. Redshift treats
+- **Redshift:** one connection per transaction, taken from the [pool](#connection-pool)
+  (or opened) on its first warehouse read, with `BEGIN ISOLATION LEVEL REPEATABLE
+  READ READ ONLY`. Redshift treats
   every level as its serializable (or snapshot) isolation and takes the snapshot
   at the transaction's first `SELECT`, so every later read sees the same data.
   A statement cancelled by a deadline or a reset aborts the warehouse
   transaction (Redshift has no savepoints); a later read in the same Bolt
-  transaction then fails instead of silently reading a new snapshot.
+  transaction then fails instead of silently reading a new snapshot. A snapshot
+  belongs to one Bolt transaction: at its end the connection rolls back, and the
+  next transaction begins a new one.
 - **Databricks:** the API has no multi-statement transaction. The first read of
-  a table in a transaction runs `DESCRIBE HISTORY t LIMIT 1`, and every read of
-  it in that transaction is `t VERSION AS OF n`. Only an error meaning "no Delta
+  a table in a transaction runs `DESCRIBE HISTORY t LIMIT 1` (the API has no
+  multi-statement call, so a statement that needs several tables pins them all at
+  once, in parallel, before its first scan), and every read of it in that
+  transaction is `t VERSION AS OF n`. Only an error meaning "no Delta
   history" (a view: `EXPECT_TABLE_NOT_VIEW`, a non-Delta table) makes it read
   the latest state per statement; any other failure fails the read. `EXPLAIN`
   in the transaction shows the pin, or that there is none. Statements are
   submitted with `wait_timeout: 0s` and polled, so a deadline or a reset
   cancels them within one poll interval (at most 1 s).
+
+## Connection pool
+
+Opening a Redshift connection (TCP, TLS, login, session settings) costs about
+100 to 300 ms against a real cluster, so connections are pooled per (host, port,
+database, user) and shared by every graph of the process.
+
+- A transaction takes the most recently used idle connection, or opens one (the
+  password is read from the environment or `~/.pgpass` at that moment, so a
+  rotated password applies to every new connection). It runs `BEGIN ISOLATION
+  LEVEL REPEATABLE READ READ ONLY` as before, and at the transaction's end the
+  connection rolls back and returns to the pool.
+- A connection whose statement failed, was cancelled (deadline or reset), or
+  that cannot roll back, is closed and never returned. A pooled connection the
+  server has closed is dropped when its `BEGIN` fails, and the next one is tried.
+- An idle connection is closed after `server.virtual_warehouse_pool_idle_secs`
+  (default 60; environment `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_IDLE_SECS`).
+  The pool keeps at most `server.virtual_warehouse_pool_size` idle connections
+  (default 8; `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_SIZE`); a connection
+  returned beyond that is closed, and 0 turns the pool off. The size limits
+  idle connections, not concurrent transactions: each open transaction has a
+  connection of its own.
+
+```mermaid
+flowchart LR
+  T[Bolt transaction] -->|first warehouse read| P{idle connection?}
+  P -->|yes| B["BEGIN ... REPEATABLE READ"]
+  P -->|no| N["connect, SET, BEGIN"]
+  N --> Q[reads]
+  B --> Q
+  Q -->|commit or rollback, no error| R["ROLLBACK, back to the pool"]
+  Q -->|error or cancel| X[close]
+```
 
 ## What is pushed to the warehouse
 
@@ -202,7 +240,8 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
 - Scan-level pushdown only: a join or aggregate over large tables fetches their
   rows. Full-statement pushdown (compiling the whole query to the warehouse's
   SQL, as Neo4j's Virtual Graph does) is the planned next step (M2 in the design).
-- One connection per Bolt transaction that reads Redshift; no pool yet.
+- Each Bolt transaction that reads Redshift holds one connection for its whole
+  duration (pooled between transactions, not within one).
 - `OPTIONAL MATCH` is a left join of a sub-query, which takes no semi-join: its
   side reads whole tables (capped) even from an anchored node.
 - Redshift names are matched as written: use the lowercase names Redshift

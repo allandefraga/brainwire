@@ -118,8 +118,8 @@ is in its own part. Nothing is ever written to the warehouse (no temp tables the
 
 The local cache and `vgraph materialize` are refused on warehouse sources (both
 read whole tables; export with `UNLOAD` and map a `files` source). No IAM auth,
-no connection pooling (one connection per Brainwire transaction that reads
-Redshift), no ORDER BY pushdown.
+no ORDER BY pushdown. (Connection pooling for Redshift and parallel snapshot
+pins for Databricks landed after M1: see [warehouse sources](../warehouse-sources.md#connection-pool).)
 
 ## M2: full-statement pushdown
 
