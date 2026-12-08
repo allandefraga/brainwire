@@ -374,15 +374,17 @@ impl Planner<'_> {
     /// The scan's pushed filter is exact (no superset: nothing re-checks it once the aggregate
     /// is pushed) and fits one statement. Strings are out (a warehouse may call more strings
     /// equal); an integer column compares only with integers (a float literal compares as
-    /// NUMERIC on Redshift, as DOUBLE in DuckDB); a float column compares with an integer only up
-    /// to 2^24 in magnitude (DuckDB compares a REAL with an integer as a float4, Redshift as a
-    /// float8: they agree only where the integer is exact in both).
+    /// NUMERIC on Redshift, as DOUBLE in DuckDB); a float column compares only with values exact
+    /// in float4 (an integer up to 2^24 in magnitude, a float that a float4 holds). DuckDB
+    /// compares a REAL with an integer as float4 and with a float as float8; PostgreSQL compares
+    /// a REAL with one value as float8 and casts an IN list to float4. Two float4 values order
+    /// alike in either precision. The planner cannot tell REAL from DOUBLE, so both follow it.
     fn exact_preds(&self, table: &str, exact: &BTreeSet<String>, preds: &[Pred]) -> bool {
         let fits = |c: &str, v: &Value| match (self.kind(table, c), v) {
             (Some(ScalarKind::Integer), Value::Int(_))
             | (Some(ScalarKind::Boolean), Value::Bool(_)) => true,
             (Some(ScalarKind::Float), Value::Int(i)) => i.unsigned_abs() <= 1 << 24,
-            (Some(ScalarKind::Float), Value::Float(f)) => f.is_finite(),
+            (Some(ScalarKind::Float), Value::Float(f)) => f.is_finite() && *f as f32 as f64 == *f,
             _ => false,
         };
         preds.iter().all(|p| match p {

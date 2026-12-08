@@ -907,6 +907,17 @@ const AGGREGATES: &[(&str, bool)] = &[
     // and Redshift as float8: the warehouse would count the 16777216 row (review I1).
     ("MATCH (p:Product) WHERE p.weight <> 16777217 RETURN count(p)", false),
     ("MATCH (p:Product) WHERE p.weight < 16777217 RETURN count(p)", false),
+    // An IN list over a REAL is cast to float4 on PostgreSQL (its common type), and DuckDB
+    // compares it in double: float32(1.1) is matched there and not here (re-review I1-R). A float
+    // not exact in float4 keeps the aggregate local, in a list or a comparison.
+    ("MATCH (p:Product) WHERE p.weight IN [1.1, 2.2] RETURN count(p)", false),
+    ("MATCH (p:Product) WHERE p.weight > 1.1 RETURN count(p)", false),
+    // Floats exact in float4 (and integers up to 2^24) compare alike in either precision.
+    (
+        "MATCH (p:Product) WHERE p.weight IN [2.5, 1000.00006103515625, 16777216.0, 3] \
+         RETURN count(p)",
+        true,
+    ),
     // DECIMAL(18,0), integer column of another width, boolean group with NULL, NULL-only sums.
     (
         "MATCH (e:Entry) WHERE e.grp <> 2 RETURN e.grp AS g, sum(e.amount) AS s, avg(e.amount) AS a, \
