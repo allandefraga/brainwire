@@ -310,6 +310,7 @@ fn run_part(
         // Writes between segments may change any cached node.
         *env.cache.0.borrow_mut() = None;
         env.cache.1.borrow_mut().clear();
+        env.cache.2.borrow_mut().clear();
         let barrier = (start..ops.len()).find(|&i| ops[i].blocking());
         let end = barrier.unwrap_or(ops.len());
         let segment = &ops[start..end];
@@ -430,6 +431,7 @@ pub(super) fn stream(
                     if prefetched {
                         if let Some(cache) = ctx.cache {
                             cache.1.borrow_mut().clear();
+                            cache.2.borrow_mut().clear();
                         }
                     }
                     result
@@ -1507,6 +1509,8 @@ fn prefetch_unwind_keys(
     items: &[Val],
 ) -> Result<bool, Flow> {
     const BATCH: usize = 1024;
+    const ROW_BATCH: usize = 128;
+    const ROW_CACHE_BYTES: usize = 16 << 20;
     let (Some(cache), Some(Op::Match(plan))) = (ctx.cache, rest.first()) else {
         return Ok(false);
     };
@@ -1556,6 +1560,34 @@ fn prefetch_unwind_keys(
                 .insert(chunk[i].clone(), id);
             Ok(())
         })?;
+    }
+    // Read the stored rows in batches too, until the byte cap; the rest are
+    // read one by one as before. The cap bounds what a long list can pin.
+    let mut ids: Vec<NodeId> = cache.1.borrow().get(&ty.id).map_or(vec![], |m| {
+        m.values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    });
+    ids.retain(|id| !cache.2.borrow().contains_key(id));
+    let mut bytes = 0usize;
+    'rows: for chunk in ids.chunks(ROW_BATCH) {
+        store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut |id, row: Option<&[u8]>| {
+            if let Some(row) = row {
+                bytes += row.len();
+                if bytes > ROW_CACHE_BYTES {
+                    return Ok(());
+                }
+                ctx.budget.charge(row.len().saturating_add(96))?;
+                cache.2.borrow_mut().insert(id, row.to_vec());
+            }
+            Ok(())
+        })?;
+        if bytes > ROW_CACHE_BYTES {
+            break 'rows;
+        }
     }
     Ok(true)
 }
@@ -1636,7 +1668,11 @@ fn anchor(
                 None => store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)?,
             };
             if let Some(id) = found {
-                candidate(id, None)?;
+                // The borrow ends before `candidate` runs the rest of the query.
+                let row = ctx
+                    .cache
+                    .and_then(|cache| cache.2.borrow().get(&id).cloned());
+                candidate(id, row.as_deref())?;
             }
             Ok(())
         }

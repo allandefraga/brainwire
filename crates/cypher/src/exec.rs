@@ -262,6 +262,8 @@ struct NodeCache(
     /// valid while the transaction is unchanged, so it lives for one `UNWIND`
     /// and is also dropped at every segment boundary.
     std::cell::RefCell<HashMap<TypeId, HashMap<String, Option<NodeId>>>>,
+    /// Stored rows of those nodes, read in batches too, up to a byte cap.
+    std::cell::RefCell<HashMap<NodeId, Vec<u8>>>,
 );
 
 /// Trusted prepared bytes; the caller must obtain quorum and apply before acknowledgement.
