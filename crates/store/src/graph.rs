@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use brainwire_core::acl::{AclError, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
 use brainwire_core::codec::{
     decode_row, decode_row_field, encode_row, estimate_row_allocation,
-    estimate_row_field_allocation, Row,
+    estimate_row_field_allocation, locate_row_field, Row,
 };
 use brainwire_core::ids::{EdgeId, EdgeTypeId, IdError, NodeId, TypeId};
 use brainwire_core::keys::{get_bytes, get_u16, get_u64, put_bytes, put_u16, put_u64};
@@ -602,7 +602,9 @@ fn update_node_indexes(
 }
 
 fn pk_prefix(entity_id: &str) -> Vec<u8> {
-    let mut key = Vec::new();
+    // The id, the terminator and the type id; one allocation for any key
+    // without NUL bytes.
+    let mut key = Vec::with_capacity(entity_id.len() + 4);
     put_bytes(&mut key, entity_id.as_bytes());
     key
 }
@@ -1189,6 +1191,31 @@ pub fn find_typed_entity_ids<E: From<GraphError> + From<StoreError>>(
     })
 }
 
+/// Like `find_typed_entity_ids`, but reports every input position with the
+/// node it resolves to (`None` for a missing entity), so a caller can keep
+/// the answer per key. Positions come back in encoded-key order.
+pub fn find_typed_entity_ids_keyed<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    entity_ids: &[impl AsRef<str>],
+    ty: TypeId,
+    mut found: impl FnMut(usize, Option<NodeId>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut keys: Vec<(Vec<u8>, usize)> = entity_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (pk_key(id.as_ref(), ty), i))
+        .collect();
+    keys.sort_unstable();
+    let sorted: Vec<&[u8]> = keys.iter().map(|(k, _)| k.as_slice()).collect();
+    txn.with_multi_get(Cf::Pk, &sorted, true, |i, value| {
+        let id = value
+            .map(node_id_value)
+            .transpose()
+            .map_err(GraphError::from)?;
+        found(keys[i].1, id)
+    })
+}
+
 /// Read many node rows with one batched read. `ids` must ascend. `visit`
 /// gets `None` for an ID with no row in the transaction's view.
 pub fn visit_nodes_by_id<E: From<StoreError>>(
@@ -1354,12 +1381,12 @@ pub fn decode_node_field_with_control<E: From<StoreError>>(
         control(entity_id.len())?;
         return Ok(Value::Str(entity_id.to_string()));
     }
-    if let Some(estimate) =
-        estimate_row_field_allocation(row, column, name).map_err(StoreError::from)?
-    {
+    let located = locate_row_field(row, column, name).map_err(StoreError::from)?;
+    if let Some(estimate) = located.estimate {
         control(estimate)?;
     }
-    Ok(decode_row_field(row, column, name)
+    Ok(located
+        .decode()
         .map_err(StoreError::from)?
         .unwrap_or(Value::Null))
 }

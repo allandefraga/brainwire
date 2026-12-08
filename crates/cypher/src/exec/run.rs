@@ -309,6 +309,9 @@ fn run_part(
     loop {
         // Writes between segments may change any cached node.
         *env.cache.0.borrow_mut() = None;
+        env.cache.1.borrow_mut().clear();
+        env.cache.2.borrow_mut().clear();
+        env.budget.release(env.cache.3.take());
         let barrier = (start..ops.len()).find(|&i| ops[i].blocking());
         let end = barrier.unwrap_or(ops.len());
         let segment = &ops[start..end];
@@ -415,14 +418,38 @@ pub(super) fn stream(
             match eval(expr, &row, ctx)? {
                 Val::Null => Ok(()),
                 Val::List(items) => {
-                    for item in items {
-                        let _row_scope = ctx.budget.scope();
-                        let mut next = row.clone();
-                        next[*slot] = item;
-                        ctx.budget.row(&next)?;
-                        stream(ctx, rest, next, emit)?;
+                    // Prefetch one chunk at a time: rows reach the client after
+                    // the first chunk's lookup, not after the whole list's, and
+                    // what a chunk pins is bounded.
+                    const CHUNK: usize = 1024;
+                    let mut items = items.into_iter();
+                    loop {
+                        let chunk: Vec<Val> = items.by_ref().take(CHUNK).collect();
+                        if chunk.is_empty() {
+                            return Ok(());
+                        }
+                        let prefetched = match prefetch_unwind_keys(ctx, rest, *slot, &chunk) {
+                            Ok(prefetched) => prefetched,
+                            Err(error) => {
+                                release_unwind_cache(ctx);
+                                return Err(error);
+                            }
+                        };
+                        let result: Result<(), Flow> = (|| {
+                            for item in chunk {
+                                let _row_scope = ctx.budget.scope();
+                                let mut next = row.clone();
+                                next[*slot] = item;
+                                ctx.budget.row(&next)?;
+                                stream(ctx, rest, next, emit)?;
+                            }
+                            Ok(())
+                        })();
+                        if prefetched {
+                            release_unwind_cache(ctx);
+                        }
+                        result?;
                     }
-                    Ok(())
                 }
                 other => {
                     let mut next = row;
@@ -1484,6 +1511,130 @@ fn cache_node_value(
     Ok(())
 }
 
+/// `UNWIND list AS x MATCH (n:Label {entity_id: x})` (or `x.field`): resolve
+/// the chunk's keys in batches before the per-row loop, so the anchor finds
+/// them in the cache instead of doing one point read per row. Reads only; a
+/// miss in the cache falls back to the point read, so the result is the one
+/// the row-by-row path gives. The cache is optional, like the `IN` index: its
+/// bytes are admitted with `try_retain_cache`, and when the budget refuses,
+/// the rest of the chunk is simply not cached. Returns whether it may have
+/// filled the cache; the caller then calls `release_unwind_cache`.
+fn prefetch_unwind_keys(
+    ctx: &Context<'_, '_>,
+    rest: &[Op],
+    slot: usize,
+    items: &[Val],
+) -> Result<bool, Flow> {
+    const BATCH: usize = 1024;
+    const ROW_BATCH: usize = 128;
+    const ROW_CACHE_BYTES: usize = 16 << 20;
+    let (Some(cache), Some(Op::Match(plan))) = (ctx.cache, rest.first()) else {
+        return Ok(false);
+    };
+    let Some(StepKind::Anchor(node)) = plan.steps.first().map(|step| &step.kind) else {
+        return Ok(false);
+    };
+    let Access::EntityEq(expr) = &node.access else {
+        return Ok(false);
+    };
+    // The key of an item: the item itself, or a field of an item that is a map.
+    // Anything else (an error, a node's property) is left to the per-row path.
+    let (var, field) = match expr {
+        Expr::Var(var) => (var, None),
+        Expr::Prop(inner, field) => match inner.as_ref() {
+            Expr::Var(var) => (var, Some(field)),
+            _ => return Ok(false),
+        },
+        _ => return Ok(false),
+    };
+    if node.bound || items.len() < 2 || ctx.vars.slot(var) != Some(slot) {
+        return Ok(false);
+    }
+    let Some(ty) = node.labels.first().and_then(|l| ctx.catalog.node_type(l)) else {
+        return Ok(false);
+    };
+    let mut keys: Vec<String> = vec![];
+    for item in items {
+        ctx.budget.tick()?;
+        let value = match (field, item) {
+            (None, item) => Some(item),
+            (Some(field), Val::Map(map)) => map.get(field),
+            _ => None,
+        };
+        if let Some(Val::Str(key)) = value {
+            keys.push(key.clone());
+        }
+    }
+    // Sorted, each key once: the multi-get wants ascending keys anyway.
+    keys.sort_unstable();
+    keys.dedup();
+    // The key and its copy in the cache, and the hash-map entry.
+    let key_cost = |key: &String| key.len().saturating_mul(2).saturating_add(128);
+    let mut admitted = 0;
+    for key in &keys {
+        if !ctx.budget.try_retain_cache(key_cost(key), 0)? {
+            break;
+        }
+        cache.3.set(cache.3.get().saturating_add(key_cost(key)));
+        admitted += 1;
+    }
+    keys.truncate(admitted);
+    for chunk in keys.chunks(BATCH) {
+        store::find_typed_entity_ids_keyed::<Flow>(ctx.txn, chunk, ty.id, |i, id| {
+            cache
+                .1
+                .borrow_mut()
+                .entry(ty.id)
+                .or_default()
+                .insert(chunk[i].clone(), id);
+            Ok(())
+        })?;
+    }
+    // Read the stored rows in batches too, until the byte cap or the budget
+    // refuses; the rest are read one by one as before.
+    let mut ids: Vec<NodeId> = cache.1.borrow().get(&ty.id).map_or(vec![], |m| {
+        m.values()
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    });
+    ids.retain(|id| !cache.2.borrow().contains_key(id));
+    let mut bytes = 0usize;
+    let mut full = false;
+    for chunk in ids.chunks(ROW_BATCH) {
+        store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut |id, row: Option<&[u8]>| {
+            let Some(row) = row else { return Ok(()) };
+            if full {
+                return Ok(());
+            }
+            let cost = row.len().saturating_add(96);
+            bytes += row.len();
+            if bytes > ROW_CACHE_BYTES || !ctx.budget.try_retain_cache(cost, 0)? {
+                full = true;
+                return Ok(());
+            }
+            cache.3.set(cache.3.get().saturating_add(cost));
+            cache.2.borrow_mut().insert(id, std::rc::Rc::from(row));
+            Ok(())
+        })?;
+        if full {
+            break;
+        }
+    }
+    Ok(true)
+}
+
+/// Drop what `prefetch_unwind_keys` cached and give its budget back.
+fn release_unwind_cache(ctx: &Context<'_, '_>) {
+    if let Some(cache) = ctx.cache {
+        cache.1.borrow_mut().clear();
+        cache.2.borrow_mut().clear();
+        ctx.budget.release(cache.3.take());
+    }
+}
+
 fn anchor(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
@@ -1551,8 +1702,20 @@ fn anchor(
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
                 return Ok(());
             };
-            if let Some(id) = store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)? {
-                candidate(id, None)?;
+            let cached = ctx.cache.and_then(|cache| {
+                let by_type = cache.1.borrow();
+                by_type.get(&ty.id)?.get(entity_id.as_str()).copied()
+            });
+            let found = match cached {
+                Some(found) => found,
+                None => store::find_typed_entity_id(ctx.txn, &entity_id, ty.id)?,
+            };
+            if let Some(id) = found {
+                // The borrow ends before `candidate` runs the rest of the query.
+                let row = ctx
+                    .cache
+                    .and_then(|cache| cache.2.borrow().get(&id).cloned());
+                candidate(id, row.as_deref())?;
             }
             Ok(())
         }

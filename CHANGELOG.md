@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `UNWIND $list AS x MATCH (n:Label {entity_id: x})` (and `x.field` for a list
+  of maps) resolves the keys, and reads the matched rows, in batches of 1,024
+  through the same multi-get as `WHERE n.entity_id IN $list`; results, order,
+  duplicates, visibility and snapshot behavior are unchanged. The batches are
+  an optional cache charged like the `IN` index: when the query budget
+  refuses it, the rows are read one by one as before, and its charge is
+  released after each batch. Reading one property no longer walks the stored
+  row twice. Measured over Bolt on 1,000,000 nodes, the server-side time of
+  the 10,000-id read went from 37.0 to 31.6 ms (load average about 21); with
+  the rows returned to a Python client the end-to-end time is the same
+  (58 ms), because the client dominates. `MERGE` is unchanged.
+
 ## 0.32.0-beta.1 — experimental candidate
 
 - Hybrid graphs (M2, part): aggregates over the virtual side (`count`, `sum`,

@@ -293,6 +293,77 @@ pub fn estimate_row_field_allocation(
     Ok(found.then_some(total))
 }
 
+/// One pass over a row that finds a field, prices its decoding and remembers
+/// where its values start, so `estimate_row_field_allocation` followed by
+/// `decode_row_field` (two passes over the same bytes) costs one pass plus the
+/// decode. The estimate is the same number the two-call form gives.
+pub struct LocatedField<'a> {
+    /// `estimate_row_field_allocation`'s answer for the same arguments.
+    pub estimate: Option<usize>,
+    column: Option<&'a [u8]>,
+    extra: Option<&'a [u8]>,
+}
+
+pub fn locate_row_field<'a>(
+    bytes: &'a [u8],
+    column: Option<u16>,
+    name: &str,
+) -> Result<LocatedField<'a>, CodecError> {
+    let mut input = bytes;
+    get_varint(&mut input)?;
+    get_varint(&mut input)?;
+    let mut found = None;
+    let mut total = 0usize;
+    for _ in 0..get_varint(&mut input)? {
+        let id = get_varint(&mut input)? as u16;
+        if Some(id) == column {
+            found = Some(input);
+            estimate_add(&mut total, std::mem::size_of::<Value>())?;
+            estimate_value(&mut input, 0, &mut total)?;
+        } else {
+            skip_value(&mut input, 0)?;
+        }
+    }
+    for _ in 0..get_varint(&mut input)? {
+        let len = get_varint(&mut input)? as usize;
+        if input.len() < len {
+            return Err(CodecError::Truncated);
+        }
+        let (key, rest) = input.split_at(len);
+        input = rest;
+        if key == name.as_bytes() {
+            let start = input;
+            estimate_add(&mut total, std::mem::size_of::<Value>())?;
+            estimate_value(&mut input, 0, &mut total)?;
+            return Ok(LocatedField {
+                estimate: Some(total),
+                column: found,
+                extra: Some(start),
+            });
+        }
+        skip_value(&mut input, 0)?;
+    }
+    Ok(LocatedField {
+        estimate: found.map(|_| total),
+        column: found,
+        extra: None,
+    })
+}
+
+impl LocatedField<'_> {
+    /// What `decode_row_field` returns for the same arguments.
+    pub fn decode(&self) -> Result<Option<Value>, CodecError> {
+        let column = match self.column {
+            Some(mut start) => Some(get_value(&mut start)?),
+            None => None,
+        };
+        match self.extra {
+            Some(mut start) => Ok(Some(get_value(&mut start)?)),
+            None => Ok(column),
+        }
+    }
+}
+
 pub fn decode_row(bytes: &[u8]) -> Result<Row, CodecError> {
     let mut input = bytes;
     let schema_version = get_varint(&mut input)? as u32;
@@ -428,6 +499,45 @@ pub fn estimate_row_allocation(bytes: &[u8]) -> Result<usize, CodecError> {
 
 #[cfg(test)]
 mod tests {
+    /// The one-pass lookup answers exactly what the two-call form answers:
+    /// estimate, value and errors, for present, absent, overridden and
+    /// truncated fields.
+    #[test]
+    fn located_field_matches_estimate_then_decode() {
+        use super::*;
+        let mut row = Row::default();
+        row.columns.insert(1, Value::Int(7));
+        row.columns.insert(2, Value::Str("a".repeat(300)));
+        row.columns
+            .insert(3, Value::List(vec![Value::Float(1.5), Value::Null]));
+        row.columns.insert(4, Value::Bool(true));
+        row.extra.insert("x".into(), Value::Str("over".into()));
+        row.extra.insert(
+            "y".into(),
+            Value::Map(BTreeMap::from([("k".into(), Value::Int(1))])),
+        );
+        row.extra.insert("z".into(), Value::Int(-4));
+        let bytes = encode_row(&row);
+        let mut inputs: Vec<Vec<u8>> = vec![bytes.clone()];
+        for cut in 0..bytes.len() {
+            inputs.push(bytes[..cut].to_vec());
+        }
+        for input in &inputs {
+            for column in [None, Some(1), Some(2), Some(3), Some(4), Some(9)] {
+                for name in ["x", "y", "z", "q", "k"] {
+                    let old = estimate_row_field_allocation(input, column, name)
+                        .and_then(|e| Ok((e, decode_row_field(input, column, name)?)));
+                    let new = locate_row_field(input, column, name)
+                        .and_then(|l| Ok((l.estimate, l.decode()?)));
+                    assert_eq!(old.is_ok(), new.is_ok(), "{input:?} {column:?} {name}");
+                    if let (Ok(old), Ok(new)) = (old, new) {
+                        assert_eq!(old, new);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn field_admission_estimates_only_decoded_values_and_override_overlap() {
         use super::*;
