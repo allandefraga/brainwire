@@ -417,24 +417,35 @@ pub(super) fn stream(
             match eval(expr, &row, ctx)? {
                 Val::Null => Ok(()),
                 Val::List(items) => {
-                    let prefetched = prefetch_unwind_keys(ctx, rest, &row, *slot, &items)?;
-                    let result = (|| {
-                        for item in items {
-                            let _row_scope = ctx.budget.scope();
-                            let mut next = row.clone();
-                            next[*slot] = item;
-                            ctx.budget.row(&next)?;
-                            stream(ctx, rest, next, emit)?;
+                    // Prefetch one chunk at a time: rows reach the client after
+                    // the first chunk's lookup, not after the whole list's, and
+                    // what a chunk pins is bounded.
+                    const CHUNK: usize = 1024;
+                    let mut items = items.into_iter();
+                    loop {
+                        let chunk: Vec<Val> = items.by_ref().take(CHUNK).collect();
+                        if chunk.is_empty() {
+                            return Ok(());
                         }
-                        Ok(())
-                    })();
-                    if prefetched {
-                        if let Some(cache) = ctx.cache {
-                            cache.1.borrow_mut().clear();
-                            cache.2.borrow_mut().clear();
+                        let prefetched = prefetch_unwind_keys(ctx, rest, &row, *slot, &chunk)?;
+                        let result: Result<(), Flow> = (|| {
+                            for item in chunk {
+                                let _row_scope = ctx.budget.scope();
+                                let mut next = row.clone();
+                                next[*slot] = item;
+                                ctx.budget.row(&next)?;
+                                stream(ctx, rest, next, emit)?;
+                            }
+                            Ok(())
+                        })();
+                        if prefetched {
+                            if let Some(cache) = ctx.cache {
+                                cache.1.borrow_mut().clear();
+                                cache.2.borrow_mut().clear();
+                            }
                         }
+                        result?;
                     }
-                    result
                 }
                 other => {
                     let mut next = row;
