@@ -752,7 +752,7 @@ fn load(
             format!("CAST({q} AS {})", c.duck)
         }
     };
-    let select: Vec<String> = cols.iter().map(|c| cast(c)).collect();
+    let select: Vec<String> = cols.iter().map(&cast).collect();
     let mut filter = String::new();
     if let Some((col, values)) = only {
         let c = cols

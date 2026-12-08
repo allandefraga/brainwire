@@ -1771,7 +1771,11 @@ mod warehouse {
         for i in 1..=t.binds.len() {
             assert!(t.sql.contains(&format!("${i}")), "${i}: {}", t.sql);
         }
-        assert!(!t.sql.contains(&format!("${}", t.binds.len() + 1)), "{}", t.sql);
+        assert!(
+            !t.sql.contains(&format!("${}", t.binds.len() + 1)),
+            "{}",
+            t.sql
+        );
     }
 
     #[test]
