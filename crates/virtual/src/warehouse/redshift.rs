@@ -11,7 +11,7 @@ use postgres::{Client, NoTls, SimpleQueryMessage};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -46,7 +46,18 @@ struct Idle {
     client: Client,
     tls: Option<MakeRustlsConnect>,
     since: Instant,
+    /// When the connection was opened: it is closed past `MAX_LIFETIME`, however busy.
+    opened: Instant,
 }
+
+/// A connection older than this is closed when it comes back or is taken, so a rotated password,
+/// a removed credential or a changed DNS answer reaches a busy pool too.
+const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// The most a pooled connection's `BEGIN` or a transaction's closing `ROLLBACK` may take.
+const ROUND_TRIP_LIMIT: Duration = Duration::from_secs(5);
+/// How long a statement already cancelled (deadline, reset, limit) may still take to answer
+/// before the connection is abandoned: a stalled server never answers a cancel.
+const CANCEL_GRACE: Duration = Duration::from_secs(1);
 
 static POOL: LazyLock<Mutex<HashMap<Key, Vec<Idle>>>> = LazyLock::new(Default::default);
 static REAPER: std::sync::Once = std::sync::Once::new();
@@ -55,16 +66,17 @@ fn idle_for() -> Duration {
     Duration::from_secs(POOL_IDLE_SECS.load(Ordering::Relaxed))
 }
 
-/// Closes the idle connections past the idle time (all of them when `force`), off any runtime.
+/// Closes the idle connections past the idle time or the lifetime (all when `force`), off any
+/// runtime.
 fn sweep(force: bool) {
     let limit = idle_for();
     let dead: Vec<Idle> = {
         let mut pool = POOL.lock().unwrap_or_else(|p| p.into_inner());
         let mut dead = vec![];
         for list in pool.values_mut() {
-            let (old, keep) = std::mem::take(list)
-                .into_iter()
-                .partition(|i| force || i.since.elapsed() >= limit);
+            let (old, keep) = std::mem::take(list).into_iter().partition(|i| {
+                force || i.since.elapsed() >= limit || i.opened.elapsed() >= MAX_LIFETIME
+            });
             *list = keep;
             dead.extend(old);
         }
@@ -76,7 +88,7 @@ fn sweep(force: bool) {
     }
 }
 
-/// Closes every idle connection (tests, shutdown).
+/// Closes every idle connection (tests).
 pub fn close_idle() {
     sweep(true);
 }
@@ -253,7 +265,13 @@ impl Redshift {
             .user(&self.user)
             .password(password)
             .application_name("brainwire")
+            // Linux: an unacknowledged write (a dead peer) fails in 30 s, and an idle dead peer is
+            // found in about a minute. A peer that acknowledges but never answers is bounded by
+            // `bounded` instead.
+            .tcp_user_timeout(Duration::from_secs(30))
             .keepalives_idle(Duration::from_secs(30))
+            .keepalives_interval(Duration::from_secs(10))
+            .keepalives_retries(3)
             .connect_timeout(Duration::from_secs(15));
         if is_loopback(&self.host) {
             off_runtime(|| c.connect(NoTls)).map_err(pg)
@@ -333,30 +351,109 @@ impl Redshift {
     }
 
     /// A session with its snapshot transaction open: an idle pooled connection, or a new one
-    /// (whose credentials are read now). A pooled connection the server closed fails its `BEGIN`
-    /// and is dropped for the next.
-    pub(crate) fn begin(&self) -> Result<Session, VirtualError> {
+    /// (whose credentials are read now). A pooled connection that fails or does not answer its
+    /// `BEGIN` within `ROUND_TRIP_LIMIT` is closed and the next is tried; `stop` ends the wait.
+    pub(crate) fn begin(&self, stop: &Stop) -> Result<Session, VirtualError> {
         let key = self.key();
-        while let Some(mut idle) = take_idle(&key) {
-            if off_runtime(|| idle.client.batch_execute(BEGIN)).is_ok() {
-                return Ok(Session::new(key, idle.client, idle.tls));
+        while let Some(idle) = take_idle(&key) {
+            let (tls, opened) = (idle.tls.clone(), idle.opened);
+            match bounded(idle.client, &tls, stop, ROUND_TRIP_LIMIT, |c| {
+                c.batch_execute(BEGIN)
+            }) {
+                Ok((client, Ok(()))) => return Ok(Session::new(key, client, tls, opened)),
+                Ok((client, Err(_))) => off_runtime(move || drop(client)),
+                // The query's own stop wins; a slow connection only costs this one.
+                Err(e) if stop.now().is_some() => return Err(e),
+                Err(_) => {}
             }
-            off_runtime(move || drop(idle));
         }
         let tls = if is_loopback(&self.host) {
             None
         } else {
             Some(tls()?)
         };
-        let mut client = self.connect()?;
+        let client = self.connect()?;
         // Two statements: whether the snapshot transaction exists must not depend on how a
         // server treats the implicit block around a multi-statement string.
-        off_runtime(|| {
-            client.batch_execute(SESSION)?;
-            client.batch_execute(BEGIN)
-        })
-        .map_err(pg)?;
-        Ok(Session::new(key, client, tls))
+        let (client, r) = bounded(client, &tls, stop, Duration::from_secs(15), |c| {
+            c.batch_execute(SESSION)?;
+            c.batch_execute(BEGIN)
+        })?;
+        match r {
+            Ok(()) => Ok(Session::new(key, client, tls, Instant::now())),
+            Err(e) => {
+                off_runtime(move || drop(client));
+                Err(pg(e))
+            }
+        }
+    }
+}
+
+/// Runs `f` on `client` on a plain thread and waits for it. `stop` firing cancels the statement
+/// on the server; `limit` elapsing does the same with a timeout error. A call still not back
+/// `CANCEL_GRACE` after that is abandoned: its thread keeps the client and closes it when the
+/// call ends, so the caller never waits on a stalled server. On any error the client is gone.
+fn bounded<T: Send + 'static>(
+    client: Client,
+    tls: &Option<MakeRustlsConnect>,
+    stop: &Stop,
+    limit: Duration,
+    f: impl FnOnce(&mut Client) -> T + Send + 'static,
+) -> Result<(Client, T), VirtualError> {
+    let token = client.cancel_token();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut client = client;
+        let r = f(&mut client);
+        // The caller gave up: close the client here, on a plain thread.
+        let _ = tx.send((client, r));
+    });
+    let started = Instant::now();
+    let mut fired: Option<(VirtualError, Instant)> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok((client, r)) => {
+                return match fired {
+                    None => Ok((client, r)),
+                    Some((e, _)) => {
+                        off_runtime(move || drop(client));
+                        Err(e)
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(src("redshift: the connection thread ended unexpectedly"))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        match fired {
+            None => {
+                let why = stop.now().or_else(|| {
+                    (started.elapsed() >= limit).then(|| {
+                        wh_err(format!(
+                            "redshift did not answer within {} s",
+                            limit.as_secs()
+                        ))
+                    })
+                });
+                if let Some(e) = why {
+                    fired = Some((e, Instant::now()));
+                    let tls = tls.clone();
+                    let token = token.clone();
+                    // A stalled server does not answer a cancel either: not on this thread.
+                    std::thread::spawn(move || {
+                        let _ = match tls {
+                            Some(t) => token.cancel_query(t),
+                            None => token.cancel_query(NoTls),
+                        };
+                    });
+                }
+            }
+            Some((_, at)) if at.elapsed() >= CANCEL_GRACE => {
+                return Err(fired.take().expect("matched").0)
+            }
+            Some(_) => {}
+        }
     }
 }
 
@@ -488,6 +585,7 @@ pub(crate) struct Session {
     client: Option<Client>,
     tls: Option<MakeRustlsConnect>,
     key: Key,
+    opened: Instant,
     /// A statement failed or was cancelled: the connection's state is unknown, so it is closed
     /// at the end of the transaction, never pooled.
     dirty: bool,
@@ -498,74 +596,67 @@ impl Drop for Session {
     /// (nothing to commit, and the snapshot must not outlive it) and goes back to the pool;
     /// anything else is closed. Off any runtime thread, as closing drops the client's runtime.
     fn drop(&mut self) {
-        let Some(mut client) = self.client.take() else {
+        let Some(client) = self.client.take() else {
             return;
         };
-        let (tls, key, clean) = (self.tls.take(), self.key.clone(), !self.dirty);
-        off_runtime(move || {
-            let reuse = clean
-                && POOL_SIZE.load(Ordering::Relaxed) > 0
-                && !client.is_closed()
-                && client.batch_execute("ROLLBACK").is_ok();
-            if reuse {
-                put_idle(
-                    key,
-                    Idle {
-                        client,
-                        tls,
-                        since: Instant::now(),
-                    },
-                );
-            }
+        let (tls, key, opened) = (self.tls.take(), self.key.clone(), self.opened);
+        let reuse = !self.dirty
+            && POOL_SIZE.load(Ordering::Relaxed) > 0
+            && opened.elapsed() < MAX_LIFETIME
+            && !client.is_closed();
+        if !reuse {
+            return off_runtime(move || drop(client));
+        }
+        // Bounded: a server that stalls costs `ROUND_TRIP_LIMIT` and the connection.
+        let stop = Stop {
+            deadline: None,
+            cancel: None,
+        };
+        let rolled = bounded(client, &tls, &stop, ROUND_TRIP_LIMIT, |c| {
+            c.batch_execute("ROLLBACK")
         });
+        match rolled {
+            Ok((client, Ok(()))) => put_idle(
+                key,
+                Idle {
+                    client,
+                    tls,
+                    since: Instant::now(),
+                    opened,
+                },
+            ),
+            Ok((client, Err(_))) => off_runtime(move || drop(client)),
+            Err(_) => {}
+        }
     }
 }
 
 impl Session {
-    fn new(key: Key, client: Client, tls: Option<MakeRustlsConnect>) -> Self {
+    fn new(key: Key, client: Client, tls: Option<MakeRustlsConnect>, opened: Instant) -> Self {
         Self {
             client: Some(client),
             tls,
             key,
+            opened,
             dirty: false,
         }
     }
 
-    /// Runs `sql` in the transaction; a deadline or cancellation cancels it on the server.
+    /// Runs `sql` in the transaction; a deadline or cancellation cancels it on the server, and a
+    /// server that does not answer the cancel is abandoned (its connection with it).
     pub(crate) fn query(&mut self, sql: &str, stop: &Stop) -> Result<Rows, VirtualError> {
-        let r = self.run(sql, stop);
-        self.dirty |= r.is_err();
-        r
-    }
-
-    fn run(&mut self, sql: &str, stop: &Stop) -> Result<Rows, VirtualError> {
-        let client = self.client.as_mut().expect("open until dropped");
-        let token = client.cancel_token();
-        let tls = self.tls.clone();
-        let done = std::sync::atomic::AtomicBool::new(false);
-        let (result, fired) = std::thread::scope(|scope| {
-            let watcher = scope.spawn(|| loop {
-                if done.load(std::sync::atomic::Ordering::Acquire) {
-                    return None;
-                }
-                if let Some(e) = stop.now() {
-                    let _ = match &tls {
-                        Some(t) => token.cancel_query(t.clone()),
-                        None => token.cancel_query(NoTls),
-                    };
-                    return Some(e);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            });
-            let r = scope.spawn(|| client.simple_query(sql)).join();
-            done.store(true, std::sync::atomic::Ordering::Release);
-            (r, watcher.join().ok().flatten())
-        });
-        let result = result.unwrap_or_else(|p| std::panic::resume_unwind(p));
-        if let Some(e) = fired {
-            return Err(e);
-        }
-        Ok(Rows::Text(text_rows(result.map_err(pg)?).map_err(pg)?))
+        // Dirty until it returns normally: a panic or an abandoned call must not leave a pooled
+        // connection with a cancel in flight.
+        let was = std::mem::replace(&mut self.dirty, true);
+        let client = self.client.take().expect("open until dropped");
+        let sql = sql.to_string();
+        let (client, result) = bounded(client, &self.tls, stop, Duration::MAX, move |c| {
+            c.simple_query(&sql)
+        })?;
+        self.client = Some(client);
+        let rows = result.map_err(pg).and_then(|r| text_rows(r).map_err(pg))?;
+        self.dirty = was;
+        Ok(Rows::Text(rows))
     }
 }
 

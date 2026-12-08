@@ -429,20 +429,25 @@ impl Session {
                 names.insert(n.to_string());
             }
         }
-        let found: Vec<(String, Result<Option<u64>, VirtualError>)> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = names
-                .into_iter()
-                .map(|n| sc.spawn(move || (d.version(&n, stop), n)))
-                .collect();
-            jobs.into_iter()
-                .map(|j| {
-                    let (r, n) = j.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-                    (n, r)
-                })
-                .collect()
-        });
-        for (n, r) in found {
-            versions.insert(n, r?);
+        // In chunks of 8 concurrent statements; a chunk with a failure ends the pinning.
+        let names: Vec<String> = names.into_iter().collect();
+        for chunk in names.chunks(8) {
+            let found: Vec<(String, Result<Option<u64>, VirtualError>)> =
+                std::thread::scope(|sc| {
+                    let jobs: Vec<_> = chunk
+                        .iter()
+                        .map(|n| sc.spawn(move || (d.version(n, stop), n.clone())))
+                        .collect();
+                    jobs.into_iter()
+                        .map(|j| {
+                            let (r, n) = j.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                            (n, r)
+                        })
+                        .collect()
+                });
+            for (n, r) in found {
+                versions.insert(n, r?);
+            }
         }
         Ok(())
     }
@@ -563,7 +568,7 @@ impl Session {
             let rows = match (&remote.backend, &mut self.state) {
                 (Backend::Redshift(r), State::Redshift(session)) => {
                     if session.is_none() {
-                        *session = Some(Box::new(r.begin().inspect_err(|e| {
+                        *session = Some(Box::new(r.begin(stop).inspect_err(|e| {
                             self.broken = Some(format!("the warehouse session failed: {e}"));
                         })?));
                     }

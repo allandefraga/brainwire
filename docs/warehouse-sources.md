@@ -118,8 +118,8 @@ Each Bolt transaction reads one snapshot.
 - **Databricks:** the API has no multi-statement transaction. The first read of
   a table in a transaction runs `DESCRIBE HISTORY t LIMIT 1` (the API has no
   multi-statement call, so a statement that needs several tables pins them all at
-  once, in parallel, before its first scan), and every read of it in that
-  transaction is `t VERSION AS OF n`. Only an error meaning "no Delta
+  once, in parallel, before its first scan, even a table a skipped scan then
+  never reads), and every read of it in that transaction is `t VERSION AS OF n`. Only an error meaning "no Delta
   history" (a view: `EXPECT_TABLE_NOT_VIEW`, a non-Delta table) makes it read
   the latest state per statement; any other failure fails the read. `EXPLAIN`
   in the transaction shows the pin, or that there is none. Statements are
@@ -137,14 +137,22 @@ database, user) and shared by every graph of the process.
   rotated password applies to every new connection). It runs `BEGIN ISOLATION
   LEVEL REPEATABLE READ READ ONLY` as before, and at the transaction's end the
   connection rolls back and returns to the pool.
+- A connection is closed once it is 30 minutes old, however busy, so a rotated
+  password, a removed credential or a changed DNS answer reaches a busy pool too.
+- A server that stops answering does not hold a transaction: the pooled `BEGIN`
+  and the closing `ROLLBACK` are bounded (5 s), a cancelled or timed-out statement
+  that the server does not answer within 1 s is abandoned, and the connection is
+  closed, never pooled. A `BEGIN` that fails this way opens a new connection.
+  TCP keepalive and a 30 s user timeout (Linux) find a dead peer.
 - A connection whose statement failed, was cancelled (deadline or reset), or
   that cannot roll back, is closed and never returned. A pooled connection the
   server has closed is dropped when its `BEGIN` fails, and the next one is tried.
 - An idle connection is closed after `server.virtual_warehouse_pool_idle_secs`
   (default 60; environment `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_IDLE_SECS`).
   The pool keeps at most `server.virtual_warehouse_pool_size` idle connections
-  (default 8; `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_SIZE`); a connection
-  returned beyond that is closed, and 0 turns the pool off. The size limits
+  (default 8, **in all across clusters**;
+  `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_SIZE`); a connection returned beyond
+  that is closed, and 0 turns the pool off. The size limits
   idle connections, not concurrent transactions: each open transaction has a
   connection of its own.
 
