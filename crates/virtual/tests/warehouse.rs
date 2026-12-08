@@ -188,6 +188,11 @@ const CORPUS: &[&str] = &[
     // Floats that need 16 or 17 digits, and a REAL column (review I2).
     "MATCH (c:Customer) WHERE c.ratio = 0.3333333333333333 RETURN c.id, c.ratio",
     "MATCH (p:Product) WHERE p.weight > 2.0 RETURN p.sku, p.weight ORDER BY p.sku LIMIT 5",
+    // A REAL against an integer past 2^24: DuckDB compares in float4 (16777217 is 16777216
+    // there), Redshift in float8, so a pushed filter would drop the 16777216 row for good.
+    "MATCH (p:Product) WHERE p.weight = 16777217 RETURN p.sku",
+    "MATCH (p:Product) WHERE p.weight >= 16777217 RETURN p.sku ORDER BY p.sku",
+    "MATCH (p:Product) WHERE p.weight IN [16777217, 5] RETURN p.sku ORDER BY p.sku",
     // TIMESTAMPTZ, read as UTC text and compared (review I3).
     "MATCH (c:Customer) WHERE c.id <= 3 RETURN c.id, c.ratio, c.seen_at ORDER BY c.id",
     "MATCH (c:Customer) WHERE c.seen_at > '2024-01-05' RETURN count(c)",

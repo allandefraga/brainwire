@@ -136,6 +136,10 @@ For each table reference, a `SELECT` of the columns the mapping uses, with:
   locally, and a string equality is never sent with a `LIMIT`;
 - nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns;
+- on a float column, only values a `REAL` holds exactly (integers up to 2^24 in
+  magnitude, floats such as `2.5`): DuckDB compares a `REAL` with an integer in
+  single precision, Redshift in double, so `weight = 16777217` would drop a
+  16777216 row DuckDB keeps. Any other value is filtered locally;
 - an `entity_id` anchor, as an equality on the key;
 - a **semi-join**: once one table of an equality join is fetched, the other is
   restricted to its keys (`IN`), when there are at most 10,000 distinct keys.

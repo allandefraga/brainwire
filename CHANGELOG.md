@@ -16,6 +16,12 @@
   rounds against 0.32.0-beta.1 on a loaded machine), a count went from 793.6
   to 51.8 ms, a count grouped into 100 groups from 508.7 to 74.3 ms, and a sum
   from 578.2 to 45.4 ms.
+- Warehouse sources: a filter on a float column is pushed only with values a
+  `REAL` holds exactly (integers up to 2^24, floats such as 2.5). Before, an
+  integer past 2^24 compared with a `REAL` (`weight = 16777217`, `>=`, `IN`)
+  was evaluated in double precision by Redshift and in single precision by
+  DuckDB, and the scan dropped rows the result should have kept; such a value
+  is now filtered locally.
 
 ## 0.32.0-beta.1 — experimental candidate
 

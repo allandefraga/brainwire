@@ -269,8 +269,14 @@ impl Planner<'_> {
     /// A value a warehouse compares like DuckDB does against a column of `kind`.
     fn fits(kind: ScalarKind, v: &Value, range: bool) -> bool {
         match (kind, v) {
-            (ScalarKind::Integer | ScalarKind::Float, Value::Int(_)) => true,
-            (ScalarKind::Integer | ScalarKind::Float, Value::Float(f)) => f.is_finite(),
+            (ScalarKind::Integer, Value::Int(_)) => true,
+            (ScalarKind::Integer, Value::Float(f)) => f.is_finite(),
+            // DuckDB compares a REAL with an integer in float4 and with a float in float8;
+            // Redshift compares with one value in float8, and an IN list (also sent as floats)
+            // in float4. Only values exact in float4 compare alike everywhere: another one could
+            // drop rows the local filter keeps. DOUBLE columns, not told apart, follow the rule.
+            (ScalarKind::Float, Value::Int(i)) => i.unsigned_abs() <= 1 << 24,
+            (ScalarKind::Float, Value::Float(f)) => f.is_finite() && *f as f32 as f64 == *f,
             (ScalarKind::Boolean, Value::Bool(_)) => true,
             // String order depends on the warehouse collation: equality only (see `widens`).
             (ScalarKind::String, Value::Str(_)) => !range,
