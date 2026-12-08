@@ -148,6 +148,8 @@ struct Planner<'a> {
     /// Per table, the columns the warehouse compares and aggregates like DuckDB; empty: no
     /// aggregate is pushed.
     exact: &'a BTreeMap<String, BTreeSet<String>>,
+    /// Per table, the float columns known to be double precision.
+    doubles: &'a BTreeMap<String, BTreeSet<String>>,
     binds: &'a [Value],
     keys: &'a [Value],
     scans: Vec<Scan>,
@@ -266,17 +268,26 @@ impl Planner<'_> {
         }
     }
 
-    /// A value a warehouse compares like DuckDB does against a column of `kind`.
-    fn fits(kind: ScalarKind, v: &Value, range: bool) -> bool {
+    /// A number compared with float column `c` exactly as DuckDB compares it. A DOUBLE column
+    /// compares in float8 everywhere. A REAL (or a float column of unknown width) compares alike
+    /// only with values exact in float4: DuckDB compares a REAL with an integer in float4 and
+    /// with a float in float8, Redshift with one value in float8 and with an IN list (also sent
+    /// as floats) in float4. Another value could drop rows the local filter keeps.
+    fn float_value(&self, table: &str, c: &str, v: &Value) -> bool {
+        let double = self.doubles.get(table).is_some_and(|d| d.contains(c));
+        match v {
+            Value::Int(i) => double || i.unsigned_abs() <= 1 << 24,
+            Value::Float(f) => f.is_finite() && (double || *f as f32 as f64 == *f),
+            _ => false,
+        }
+    }
+
+    /// A value a warehouse compares like DuckDB does against column `c` of `kind`.
+    fn fits(&self, table: &str, c: &str, kind: ScalarKind, v: &Value, range: bool) -> bool {
         match (kind, v) {
             (ScalarKind::Integer, Value::Int(_)) => true,
             (ScalarKind::Integer, Value::Float(f)) => f.is_finite(),
-            // DuckDB compares a REAL with an integer in float4 and with a float in float8;
-            // Redshift compares with one value in float8, and an IN list (also sent as floats)
-            // in float4. Only values exact in float4 compare alike everywhere: another one could
-            // drop rows the local filter keeps. DOUBLE columns, not told apart, follow the rule.
-            (ScalarKind::Float, Value::Int(i)) => i.unsigned_abs() <= 1 << 24,
-            (ScalarKind::Float, Value::Float(f)) => f.is_finite() && *f as f32 as f64 == *f,
+            (ScalarKind::Float, v) => self.float_value(table, c, v),
             (ScalarKind::Boolean, Value::Bool(_)) => true,
             // String order depends on the warehouse collation: equality only (see `widens`).
             (ScalarKind::String, Value::Str(_)) => !range,
@@ -308,7 +319,7 @@ impl Planner<'_> {
                 if op == Op::Ne && kind == ScalarKind::String {
                     return None;
                 }
-                Self::fits(kind, &v, !matches!(op, Op::Eq | Op::Ne))
+                self.fits(table, c, kind, &v, !matches!(op, Op::Eq | Op::Ne))
                     .then(|| Pred::Cmp(c.to_string(), op, v))
             }
             SqlExpr::IsNull(x, not) => Some(Pred::Null(self.own(x, alias, rep)?.into(), *not)),
@@ -317,15 +328,21 @@ impl Planner<'_> {
                 let kind = self.kind(table, c)?;
                 let values = items
                     .iter()
-                    .map(|i| self.value(i).filter(|v| Self::fits(kind, v, false)))
+                    .map(|i| {
+                        self.value(i)
+                            .filter(|v| self.fits(table, c, kind, v, false))
+                    })
                     .collect::<Option<Vec<_>>>()?;
                 Some(Pred::In(c.to_string(), values))
             }
             SqlExpr::InKeys(x, _) => {
                 let c = self.own(x, alias, rep)?;
                 let kind = self.kind(table, c)?;
-                let ok =
-                    !self.keys.is_empty() && self.keys.iter().all(|v| Self::fits(kind, v, false));
+                let ok = !self.keys.is_empty()
+                    && self
+                        .keys
+                        .iter()
+                        .all(|v| self.fits(table, c, kind, v, false));
                 ok.then(|| Pred::In(c.to_string(), self.keys.to_vec()))
             }
             _ => None,
@@ -380,17 +397,12 @@ impl Planner<'_> {
     /// The scan's pushed filter is exact (no superset: nothing re-checks it once the aggregate
     /// is pushed) and fits one statement. Strings are out (a warehouse may call more strings
     /// equal); an integer column compares only with integers (a float literal compares as
-    /// NUMERIC on Redshift, as DOUBLE in DuckDB); a float column compares only with values exact
-    /// in float4 (an integer up to 2^24 in magnitude, a float that a float4 holds). DuckDB
-    /// compares a REAL with an integer as float4 and with a float as float8; PostgreSQL compares
-    /// a REAL with one value as float8 and casts an IN list to float4. Two float4 values order
-    /// alike in either precision. The planner cannot tell REAL from DOUBLE, so both follow it.
+    /// NUMERIC on Redshift, as DOUBLE in DuckDB); a float column as in [`Planner::float_value`].
     fn exact_preds(&self, table: &str, exact: &BTreeSet<String>, preds: &[Pred]) -> bool {
         let fits = |c: &str, v: &Value| match (self.kind(table, c), v) {
             (Some(ScalarKind::Integer), Value::Int(_))
             | (Some(ScalarKind::Boolean), Value::Bool(_)) => true,
-            (Some(ScalarKind::Float), Value::Int(i)) => i.unsigned_abs() <= 1 << 24,
-            (Some(ScalarKind::Float), Value::Float(f)) => f.is_finite() && *f as f32 as f64 == *f,
+            (Some(ScalarKind::Float), v) => self.float_value(table, c, v),
             _ => false,
         };
         preds.iter().all(|p| match p {
@@ -870,13 +882,16 @@ fn mapped_columns(m: &VirtualMapping, table: &str) -> Vec<String> {
 
 /// Rewrites every reference to a table of `tables` in `q` and returns the scans that fill them.
 /// `keys` are the values of a hybrid fragment's key table.
-/// `exact`: per table, the columns an aggregate may be pushed over (empty: none is pushed).
+/// `exact`: per table, the columns an aggregate may be pushed over (empty: none is pushed);
+/// `doubles`: the float columns known to be double precision (any other is taken as REAL).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     q: &mut SqlQuery,
     m: &VirtualMapping,
     tables: &BTreeSet<String>,
     types: &ColumnTypes,
     exact: &BTreeMap<String, BTreeSet<String>>,
+    doubles: &BTreeMap<String, BTreeSet<String>>,
     binds: &[Value],
     keys: &[Value],
 ) -> Vec<Scan> {
@@ -890,6 +905,7 @@ pub(crate) fn plan(
         tables,
         types,
         exact,
+        doubles,
         binds,
         keys,
         scans: vec![],

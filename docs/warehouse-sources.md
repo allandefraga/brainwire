@@ -136,10 +136,12 @@ For each table reference, a `SELECT` of the columns the mapping uses, with:
   locally, and a string equality is never sent with a `LIMIT`;
 - nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns;
-- on a float column, only values a `REAL` holds exactly (integers up to 2^24 in
-  magnitude, floats such as `2.5`): DuckDB compares a `REAL` with an integer in
-  single precision, Redshift in double, so `weight = 16777217` would drop a
-  16777216 row DuckDB keeps. Any other value is filtered locally;
+- on a `REAL` column (`FLOAT` on Databricks), only values it holds exactly
+  (integers up to 2^24 in magnitude, floats such as `2.5`): DuckDB compares a
+  `REAL` with an integer in single precision, Redshift in double, so
+  `weight = 16777217` would drop a 16777216 row DuckDB keeps. Any other value is
+  filtered locally. A `DOUBLE PRECISION` (`DOUBLE`) column compares in double
+  everywhere and takes any finite value;
 - an `entity_id` anchor, as an equality on the key;
 - a **semi-join**: once one table of an equality join is fetched, the other is
   restricted to its keys (`IN`), when there are at most 10,000 distinct keys.
@@ -174,13 +176,13 @@ are fetched, when all of this holds:
 - every `WHERE` condition is pushed exactly, since nothing re-checks it once the
   aggregate is pushed: `=`, `<>`, ranges, `IN` (at most 10,000 values) and
   `IS [NOT] NULL` on integer, float and boolean columns; an integer column
-  compared with integers only; a float column compared only with values a
-  `REAL` holds exactly (integers up to 2^24 in magnitude, floats such as `2.5`,
-  not `1.1`). DuckDB compares a `REAL` with an integer in single precision and
-  with a float in double, while PostgreSQL casts an `IN` list over a `REAL` to
-  single precision; values exact in single precision compare alike either way.
-  This also applies to `DOUBLE` columns, which the planner cannot tell apart. A
-  string condition is pushed as a superset, so it keeps the aggregate local;
+  compared with integers only; a `REAL` column compared only with values it
+  holds exactly (integers up to 2^24 in magnitude, floats such as `2.5`, not
+  `1.1`), as for any scan. DuckDB compares a `REAL` with an integer in single
+  precision and with a float in double, while PostgreSQL casts an `IN` list over
+  a `REAL` to single precision; values exact in single precision compare alike
+  either way. A `DOUBLE` column takes any finite value. A string condition is
+  pushed as a superset, so it keeps the aggregate local;
 - the aggregates are `count(*)`, `count(x)` (any column), `count(DISTINCT x)`
   of an integer or boolean column, `sum` and `avg` of an integer column
   (`DECIMAL(p,0)` included), `min` and `max` of an integer or float column;

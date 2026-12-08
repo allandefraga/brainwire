@@ -249,6 +249,17 @@ impl Remote {
             .collect())
     }
 
+    /// Float columns of double precision (Redshift `double precision`, Databricks `DOUBLE`),
+    /// as opposed to `REAL` / `FLOAT`.
+    pub fn double_columns(&self, table: &str) -> Result<BTreeSet<String>, VirtualError> {
+        Ok(self
+            .describe(table)?
+            .iter()
+            .filter(|c| c.duck == "DOUBLE")
+            .map(|c| c.name.clone())
+            .collect())
+    }
+
     pub fn remote_columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         Ok(self
             .describe(table)?

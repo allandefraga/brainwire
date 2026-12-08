@@ -193,6 +193,9 @@ const CORPUS: &[&str] = &[
     "MATCH (p:Product) WHERE p.weight = 16777217 RETURN p.sku",
     "MATCH (p:Product) WHERE p.weight >= 16777217 RETURN p.sku ORDER BY p.sku",
     "MATCH (p:Product) WHERE p.weight IN [16777217, 5] RETURN p.sku ORDER BY p.sku",
+    // A DOUBLE compares in float8 everywhere: any float is pushed.
+    "MATCH (c:Customer) WHERE c.score > 0.3 RETURN c.id ORDER BY c.id LIMIT 5",
+    "MATCH (c:Customer) WHERE c.score IN [0.1, 0.2, 1.5] RETURN c.id ORDER BY c.id",
     // TIMESTAMPTZ, read as UTC text and compared (review I3).
     "MATCH (c:Customer) WHERE c.id <= 3 RETURN c.id, c.ratio, c.seen_at ORDER BY c.id",
     "MATCH (c:Customer) WHERE c.seen_at > '2024-01-05' RETURN count(c)",
@@ -923,6 +926,11 @@ const AGGREGATES: &[(&str, bool)] = &[
          RETURN count(p)",
         true,
     ),
+    // A DOUBLE filter with floats no float4 holds: exact in float8, pushed.
+    (
+        "MATCH (c:Customer) WHERE c.score > 0.3 AND c.ratio <= 50.1 RETURN count(c), sum(c.id)",
+        true,
+    ),
     // DECIMAL(18,0), integer column of another width, boolean group with NULL, NULL-only sums.
     (
         "MATCH (e:Entry) WHERE e.grp <> 2 RETURN e.grp AS g, sum(e.amount) AS s, avg(e.amount) AS a, \
@@ -1062,4 +1070,52 @@ fn an_aggregate_is_sent_to_the_warehouse() {
             && s.contains("VERSION AS OF")
             && s.contains("GROUP BY `flag`")
     }));
+}
+
+/// A DOUBLE filter goes to the warehouse with any float; a REAL one only with values exact in
+/// float4 (the rest is filtered locally). Rows are compared with the oracle in the corpus.
+#[test]
+fn double_filters_are_pushed_and_real_ones_only_when_exact() {
+    let Some(e) = env() else { return };
+    for (name, src, quote) in [("rs", e.redshift(), '"'), ("dbx", e.databricks(), '`')] {
+        let q = |c: &str| format!("{quote}{c}{quote}");
+        let g = e.graph(name, &src, false).unwrap();
+        let scans = |cypher: &str| {
+            explain(&g, cypher)
+                .lines()
+                .filter(|l| l.starts_with("-- bw_scan"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (cypher, pushed, needle) in [
+            (
+                "MATCH (c:Customer) WHERE c.score > 0.3 RETURN c.id",
+                true,
+                format!("{} > ", q("score")),
+            ),
+            (
+                "MATCH (c:Customer) WHERE c.score IN [0.1, 0.2] RETURN c.id",
+                true,
+                format!("{} IN (", q("score")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight > 2.5 RETURN p.sku",
+                true,
+                format!("{} > ", q("weight")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight = 16777217 RETURN p.sku",
+                false,
+                format!("{} = ", q("weight")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight > 1.1 RETURN p.sku",
+                false,
+                format!("{} > ", q("weight")),
+            ),
+        ] {
+            let text = scans(cypher);
+            assert_eq!(text.contains(&needle), pushed, "{name}: {cypher}\n{text}");
+        }
+    }
 }

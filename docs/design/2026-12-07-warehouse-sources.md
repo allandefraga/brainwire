@@ -193,8 +193,11 @@ Decisions:
   and `weight IN [1.1, 2.2]` matches `float32(1.1)` on PostgreSQL and not in
   DuckDB (review I1 and I1-R, stand-in tests). Values exact in float4 (integers
   up to 2^24, floats like 2.5) order alike in both precisions and are pushed.
-  `ScalarKind` does not separate REAL from DOUBLE, so DOUBLE columns follow the
-  same rule (conservative).
+  The rule holds for every scan, not only aggregates: a narrower predicate drops
+  rows no local re-check brings back. The described remote type separates the
+  widths (`Remote::double_columns`: Redshift `double precision`, Databricks
+  `DOUBLE`); a DOUBLE column compares in float8 everywhere and keeps any finite
+  value, and a float column of unknown width follows the REAL rule.
 
 The planner decides with the columns the warehouse compares like DuckDB
 (`Remote::exact_columns`: not `SUPER`, `json`, `uuid` or a JSON-text list), read

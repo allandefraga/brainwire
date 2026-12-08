@@ -74,6 +74,10 @@ pub struct TranslateOptions {
     /// DuckDB (not SUPER, json, uuid or a list). An aggregate over one such table, unfiltered by
     /// ACL, is computed by the warehouse; empty: none is.
     pub aggregate_columns: BTreeMap<String, BTreeSet<String>>,
+    /// Warehouse sources: per table, the float columns known to be double precision. Any other
+    /// float column is taken as single precision (REAL), whose filters are pushed only with
+    /// values exact in float4.
+    pub double_columns: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The table of a stored label's pseudo vertex in a hybrid fragment: it has no table; its key
@@ -847,6 +851,7 @@ pub fn translate(
             } else {
                 &options.aggregate_columns
             },
+            &options.double_columns,
             &cx.binds,
             &options.key_values,
         )
