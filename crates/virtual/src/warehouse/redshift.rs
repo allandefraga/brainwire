@@ -537,19 +537,16 @@ pub(crate) fn select(
     }
     // A REAL is read as FLOAT8: a float4 needs 9 digits to round-trip, and Redshift prints 8
     // whatever `extra_float_digits` says; the widening is exact.
-    let cols: Vec<String> = scan
-        .columns
-        .iter()
-        .map(|c| match widen.contains(c) {
-            true => format!("CAST({q} AS FLOAT8) AS {q}", q = quote_ident(c)),
-            false => quote_ident(c),
-        })
-        .collect();
+    let col = |c: &str| match widen.iter().any(|w| w == c) {
+        true => format!("CAST({} AS FLOAT8)", quote_ident(c)),
+        false => quote_ident(c),
+    };
+    let (cols, group) = super::items(scan, &col, &quote_ident);
     let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
     if !conds.is_empty() {
         sql += &format!(" WHERE {}", conds.join(" AND "));
     }
-    sql += &format!(" LIMIT {limit}");
+    sql += &format!("{group} LIMIT {limit}");
     (sql, dropped)
 }
 
@@ -675,6 +672,7 @@ mod tests {
             preds: vec![],
             limit: None,
             joins: vec![],
+            aggregate: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("o'k".into())),

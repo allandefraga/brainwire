@@ -168,7 +168,7 @@ pub(crate) fn select(
             }
         });
     }
-    let cols: Vec<String> = scan.columns.iter().map(|c| quote(c)).collect();
+    let (cols, group) = super::items(scan, &quote, &quote);
     let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
     if let Some(v) = version {
         sql += &format!(" VERSION AS OF {v}");
@@ -176,7 +176,7 @@ pub(crate) fn select(
     if !conds.is_empty() {
         sql += &format!(" WHERE {}", conds.join(" AND "));
     }
-    sql += &format!(" LIMIT {limit}");
+    sql += &format!("{group} LIMIT {limit}");
     (sql, params)
 }
 
@@ -604,6 +604,7 @@ mod tests {
             preds: vec![],
             limit: None,
             joins: vec![],
+            aggregate: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("a\\b'".into())),
@@ -627,6 +628,7 @@ mod tests {
             preds: vec![],
             limit: None,
             joins: vec![],
+            aggregate: None,
         };
         let ids: Vec<Value> = (0..300).map(Value::Int).collect();
         let (sql, params) = select("t", None, &scan, &[Pred::In("id".into(), ids)], 9, false);

@@ -1,7 +1,8 @@
 # Warehouse sources: Redshift and Databricks, read live
 
 Status: **M1 implemented** (2026-12-07; see [warehouse sources](../warehouse-sources.md)).
-M2 is proposed. Builds on [virtual graphs](2026-12-02-virtual-graphs.md) and
+M2: single-table aggregates implemented (2026-12-08, below); full-statement
+pushdown proposed. Builds on [virtual graphs](2026-12-02-virtual-graphs.md) and
 [hybrid graphs](2026-12-04-hybrid-graphs.md).
 
 ## The problem
@@ -133,3 +134,73 @@ predicate form in `duck::visible_sql` already exists; the Rust recheck stays),
 and a cost rule to choose between M1 and M2 per statement. The scan pass of M1
 stays as the fallback for what a dialect cannot express. M2 also lifts the
 row cap for aggregates, since only the result is fetched.
+
+### M2, first slice: single-table aggregates (implemented)
+
+```mermaid
+flowchart LR
+  S["aggregate select over one<br/>warehouse table reference"] --> C{"no ACL filter,<br/>WHERE pushed exactly,<br/>pushable aggregates and keys?"}
+  C -->|yes| A["scan = SELECT keys, aggregates<br/>FROM t WHERE ... GROUP BY keys"]
+  A --> L["local select reads the grouped rows:<br/>aggregate calls become columns bw:a&lt;i&gt;,<br/>WHERE and GROUP BY dropped"]
+  C -->|no| M[M1 scan: rows fetched,<br/>DuckDB aggregates]
+```
+
+The scan pass recognises a select whose only table reference is a warehouse
+table (directly, or through the temporal wrapper CTE without an ACL filter)
+and whose every `WHERE` conjunct went to the scan as an exact predicate. Its
+aggregate calls are replaced by columns of the scan's grouped rows, and the rest
+of the select (wrappers such as `coalesce(CAST(sum AS BIGINT), 0)`, `CASE`,
+`ORDER BY`, `LIMIT`) stays local, so the Cypher semantics are DuckDB's
+unchanged. The warehouse computes only what it computes exactly like DuckDB:
+
+| Cypher | Sent | Local |
+| --- | --- | --- |
+| `count(*)`, `count(x)` | `count(*)`, `count(x)` | the count |
+| `count(DISTINCT x)`, x integer or boolean | `count(DISTINCT x)` | the count |
+| `sum(x)`, x integer | `sum(CAST(x AS DECIMAL(38,0)))`, read as `HUGEINT` | `CAST(.. AS BIGINT)` raises DuckDB's overflow |
+| `avg(x)`, x integer | the sum above and `count(x)` | `CAST(sum AS DOUBLE) / CAST(count AS DOUBLE)` |
+| `min(x)`, `max(x)`, x integer or float | `min(x)`, `max(x)` (REAL as FLOAT8) | the value |
+
+Decisions:
+
+- **ACL: fall back, not push.** The rule is list membership over `allow`,
+  `deny`, `connector_ids` and `sources`, which are JSON text on Redshift;
+  evaluating it there means JSON parsing whose NULL and malformed-value cases
+  are not provably `ReadVisibility::is_visible`. A restricted reader keeps the
+  M1 path on any graph, governed or not; only a reader with no visibility rule
+  gets the pushed aggregate.
+- **Strings stay local.** Grouping, `DISTINCT` and ordering of strings follow
+  the warehouse's collation (case-insensitive columns, Redshift's trailing
+  blanks). `count(x)` of a string is pushed: NULL-ness has no collation.
+- **Float sums stay local.** Their rounding depends on the order of the
+  additions, which differs between engines (and between DuckDB threads).
+- **Integer avg.** DuckDB divides its exact `HUGEINT` sum by the count in
+  `long double`; the local division is in `DOUBLE`. They are the same where
+  `long double` is `double` (AArch64 macOS, where this was measured); on x86-64
+  a result may differ in the last bit.
+- **Joins stay local** in this slice, including the vertex-edge count
+  `MATCH (a:A)-[:R]->(b:B) RETURN count(*)`: its key equality is a string
+  comparison for most mappings (UUID keys), and the translated statement joins
+  three references, not two.
+- **Hybrid fragments** keep M1: their key lists arrive in batches.
+- **Exact filters only.** M1 may push a superset (string equality) because
+  DuckDB re-checks every predicate; a pushed aggregate has no re-check, so its
+  filter must be exact. Besides strings, that excludes any value a float4
+  does not hold exactly against a float column: DuckDB compares a `REAL` with a
+  `BIGINT` as float4 and with a `DOUBLE` as float8, while PostgreSQL compares a
+  `REAL` with one value as float8 and casts an `IN` list to float4. So
+  `weight <> 16777217` keeps a 16777216 row on Redshift and drops it in DuckDB,
+  and `weight IN [1.1, 2.2]` matches `float32(1.1)` on PostgreSQL and not in
+  DuckDB (review I1 and I1-R, stand-in tests). Values exact in float4 (integers
+  up to 2^24, floats like 2.5) order alike in both precisions and are pushed.
+  The rule holds for every scan, not only aggregates: a narrower predicate drops
+  rows no local re-check brings back. The described remote type separates the
+  widths (`Remote::double_columns`: Redshift `double precision`, Databricks
+  `DOUBLE`); a DOUBLE column compares in float8 everywhere and keeps any finite
+  value, and a float column of unknown width follows the REAL rule.
+
+The planner decides with the columns the warehouse compares like DuckDB
+(`Remote::exact_columns`: not `SUPER`, `json`, `uuid` or a JSON-text list), read
+once when the graph opens. The fetch refuses, as an internal error, an
+aggregate scan whose filter would not go whole in one statement, so a planner
+mistake is an error, never a wrong count.

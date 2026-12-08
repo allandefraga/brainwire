@@ -70,6 +70,14 @@ pub struct TranslateOptions {
     pub warehouse: BTreeSet<String>,
     /// The values of a hybrid fragment's key table, pushed to a warehouse as `IN` lists.
     pub key_values: Vec<Value>,
+    /// Warehouse sources: per table, the columns the warehouse compares and aggregates like
+    /// DuckDB (not SUPER, json, uuid or a list). An aggregate over one such table, unfiltered by
+    /// ACL, is computed by the warehouse; empty: none is.
+    pub aggregate_columns: BTreeMap<String, BTreeSet<String>>,
+    /// Warehouse sources: per table, the float columns known to be double precision. Any other
+    /// float column is taken as single precision (REAL), whose filters are pushed only with
+    /// values exact in float4.
+    pub double_columns: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The table of a stored label's pseudo vertex in a hybrid fragment: it has no table; its key
@@ -831,19 +839,31 @@ pub fn translate(
     let scans = if options.warehouse.is_empty() {
         vec![]
     } else {
+        // Under an ACL filter every aggregate stays local (the filter runs in DuckDB).
+        let none = BTreeMap::new();
         crate::pushdown::plan(
             &mut query,
             mapping,
             &options.warehouse,
             &options.column_types,
+            if options.visibility_filter {
+                &none
+            } else {
+                &options.aggregate_columns
+            },
+            &options.double_columns,
             &cx.binds,
             &options.key_values,
         )
     };
-    let sql = render(&query, &cx.binds);
+    let mut binds = cx.binds;
+    if scans.iter().any(|s| s.aggregate.is_some()) {
+        binds = crate::pushdown::compact_binds(&mut query, &binds);
+    }
+    let sql = render(&query, &binds);
     Ok(Translation {
         sql,
-        binds: cx.binds,
+        binds,
         columns,
         scans,
     })

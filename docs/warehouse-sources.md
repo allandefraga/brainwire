@@ -4,7 +4,9 @@ A virtual graph can read Amazon Redshift and Databricks SQL **live**: no export,
 no sync. Each Cypher statement is translated to DuckDB SQL as for any
 [virtual graph](virtual-graphs.md); every reference to a warehouse table
 becomes a remote `SELECT` of what that reference needs, and DuckDB computes the
-rest (joins, aggregates, ordering, the ACL filter). A warehouse graph can also
+rest (joins, ordering, the ACL filter, and the aggregates the warehouse is not
+sent). An aggregate over one table is sent to the warehouse (see
+[Aggregates](#aggregates)). A warehouse graph can also
 be attached to a stored graph in a [hybrid graph](hybrid-graphs.md). It is
 read-only: Brainwire never writes to the warehouse, not even temp tables.
 
@@ -186,6 +188,12 @@ For each table reference, a `SELECT` of the columns the mapping uses, with:
   locally, and a string equality is never sent with a `LIMIT`;
 - nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns;
+- on a `REAL` column (`FLOAT` on Databricks), only values it holds exactly
+  (integers up to 2^24 in magnitude, floats such as `2.5`): DuckDB compares a
+  `REAL` with an integer in single precision, Redshift in double, so
+  `weight = 16777217` would drop a 16777216 row DuckDB keeps. Any other value is
+  filtered locally. A `DOUBLE PRECISION` (`DOUBLE`) column compares in double
+  everywhere and takes any finite value;
 - an `entity_id` anchor, as an equality on the key;
 - a **semi-join**: once one table of an equality join is fetched, the other is
   restricted to its keys (`IN`), when there are at most 10,000 distinct keys.
@@ -207,10 +215,56 @@ Everything else (functions, `STARTS WITH`, string ranges, `OR`, temporal
 comparisons) runs locally: the local statement re-applies every filter, so
 pushdown only reduces what is fetched.
 
+### Aggregates
+
+An aggregate over **one** table reference (`MATCH (n:Label) RETURN count(n)`, a
+grouped count, a sum) is computed by the warehouse, and only the grouped rows
+are fetched, when all of this holds:
+
+- the reader has no visibility rule (an unrestricted reader). A restricted
+  reader keeps the local path on any graph, governed or not: the aggregate runs
+  in DuckDB as before (the ACL rule is list membership over JSON text on
+  Redshift; it is not sent);
+- every `WHERE` condition is pushed exactly, since nothing re-checks it once the
+  aggregate is pushed: `=`, `<>`, ranges, `IN` (at most 10,000 values) and
+  `IS [NOT] NULL` on integer, float and boolean columns; an integer column
+  compared with integers only; a `REAL` column compared only with values it
+  holds exactly (integers up to 2^24 in magnitude, floats such as `2.5`, not
+  `1.1`), as for any scan. DuckDB compares a `REAL` with an integer in single
+  precision and with a float in double, while PostgreSQL casts an `IN` list over
+  a `REAL` to single precision; values exact in single precision compare alike
+  either way. A `DOUBLE` column takes any finite value. A string condition is
+  pushed as a superset, so it keeps the aggregate local;
+- the aggregates are `count(*)`, `count(x)` (any column), `count(DISTINCT x)`
+  of an integer or boolean column, `sum` and `avg` of an integer column
+  (`DECIMAL(p,0)` included), `min` and `max` of an integer or float column;
+  `GROUP BY` keys are plain integer or boolean columns of the table; and the
+  aggregates' arguments are plain columns (not expressions);
+- no column involved is `SUPER`, `json`, `uuid`, a list or a temporal column.
+
+The results are DuckDB's: `sum` is sent as `sum(CAST(x AS DECIMAL(38,0)))`, so
+it never overflows in the warehouse and a sum past `BIGINT` fails with DuckDB's
+own error; `avg` of an integer is that exact sum divided by the count, as a
+`DOUBLE` (a warehouse's own `avg` of integers may truncate). DuckDB's own `avg`
+divides in `long double`: on x86-64 a pushed integer `avg` may differ from it
+in the last bit (on AArch64 they are the same). A `REAL` is read
+as `FLOAT8` on Redshift. Everything around the aggregates (`coalesce` of an
+empty sum to 0, arithmetic, `CASE`, `ORDER BY`, `SKIP`/`LIMIT`, `DISTINCT`, a
+`WITH ... WHERE` on them) runs in DuckDB over the grouped rows.
+
+Kept local on purpose: string `GROUP BY` keys, string `count(DISTINCT)`, string
+`min`/`max` (a warehouse groups and orders strings by its collation:
+case-insensitive columns, trailing blanks), `sum`/`avg` of floats (rounding
+depends on the order of the additions), `collect`, and every join, including a
+vertex table joined to an edge table (`MATCH (a:A)-[:R]->(b:B) RETURN count(*)`),
+whose key equality the warehouse may evaluate by other string rules.
+
 `EXPLAIN` shows the local SQL followed by one line per scan,
 `-- bw_scan_0 <- SELECT ... FROM ... WHERE ...`, values as placeholders. It
 reads nothing from the warehouse, so the semi-join lists, which depend on the
-rows fetched, are not shown.
+rows fetched, are not shown. A pushed aggregate shows as
+`-- bw_scan_0 <- SELECT "flag", count(*) AS "bw:a0" FROM ... GROUP BY "flag"`,
+and the local SQL reads `"bw:a0"` instead of counting.
 
 A reader who sees nothing (`deny_all`) sends no statement at all.
 
@@ -220,8 +274,10 @@ A scan that would return more than `server.virtual_warehouse_max_rows` rows
 (default 1,000,000; environment `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_MAX_ROWS`)
 fails with `Neo.ClientError.Statement.ArgumentError`, naming the table and the
 setting. Add a selective filter (a key, an anchored start), raise the cap, or
-copy the table to files. `MATCH (n:Label) RETURN count(n)` over a large table
-is the typical case: in this version the rows are fetched and counted locally.
+copy the table to files. An aggregate the warehouse computes fetches only its
+grouped rows, so the cap bounds the groups, not the table:
+`MATCH (n:Label) RETURN count(n)` reads one row. An aggregate kept local (a
+restricted reader, a string key, a join) still fetches the rows it reads.
 
 The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
 rows × row width per scan, outside the query memory budget. Lower
@@ -251,9 +307,13 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
 
 ## Limits
 
-- Scan-level pushdown only: a join or aggregate over large tables fetches their
-  rows. Full-statement pushdown (compiling the whole query to the warehouse's
-  SQL, as Neo4j's Virtual Graph does) is the planned next step (M2 in the design).
+- Scan-level pushdown plus single-table aggregates: a join over large tables,
+  and an aggregate that stays local, fetch their rows. Full-statement pushdown
+  (compiling the whole query to the warehouse's SQL, as Neo4j's Virtual Graph
+  does) is the rest of M2 in the design.
+- Pushed float `min`/`max`, and pushed float ranges (`WHERE n.x > 5`), assume
+  NaN is the greatest value, as in DuckDB, PostgreSQL and Databricks; Redshift's
+  NaN ordering is not verified.
 - Each Bolt transaction that reads Redshift holds one connection for its whole
   duration (pooled between transactions, not within one).
 - `OPTIONAL MATCH` is a left join of a sub-query, which takes no semi-join: its
@@ -298,5 +358,8 @@ locally, never writes to the warehouse, and never prints secrets.
    host), two reads in one transaction return the same rows (a plumbing check
    only: on a table nobody writes it cannot show a snapshot), a string `<>` is
    not pushed, every value of the property round-trips through a pushed
-   equality (floats and padded strings), and a 1 s deadline on a full count
-   fails within about 2 s.
+   equality (floats and padded strings), the aggregates the warehouse computes
+   (counts, and sum, min and max of a numeric property) equal DuckDB's over the
+   fetched rows (a failure of the pushed statement is printed as it is; only the
+   local comparison is skipped on a table over the row cap), and a 1 s deadline
+   on a full scan returns or fails within about 2 s.

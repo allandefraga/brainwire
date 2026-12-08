@@ -20,6 +20,27 @@
   (60) and `server.virtual_warehouse_pool_size` (8; 0 turns the pool off).
   Databricks pins every table of a statement (`DESCRIBE HISTORY`) in parallel
   before the first scan.
+- Warehouse sources (M2, first slice): an aggregate over one Redshift or
+  Databricks table (`count`, `count(DISTINCT)` of integers and booleans, `sum`,
+  `avg`, `min`, `max`, grouped by integer or boolean columns, with filters the
+  warehouse evaluates exactly) is computed by the warehouse when no ACL filter
+  applies, and only the grouped rows are fetched: `MATCH (n:Label) RETURN
+  count(n)` reads one row instead of the table, and no longer hits the row cap.
+  Results are DuckDB's (`sum` sent as `DECIMAL(38,0)`, so an overflow fails as
+  before; integer `avg` as sum over count in `DOUBLE`). A restricted reader,
+  string keys, string `DISTINCT`/`min`/`max`, float sums and joins keep the
+  previous path. `EXPLAIN` shows the pushed aggregate.
+  On a 1,000,000-row table of the PostgreSQL stand-in over Bolt (3 interleaved
+  rounds against 0.32.0-beta.1 on a loaded machine), a count went from 793.6
+  to 51.8 ms, a count grouped into 100 groups from 508.7 to 74.3 ms, and a sum
+  from 578.2 to 45.4 ms.
+- Warehouse sources: a filter on a `REAL` (`FLOAT`) column is pushed only with
+  values a `REAL` holds exactly (integers up to 2^24, floats such as 2.5).
+  Before, an integer past 2^24 compared with a `REAL` (`weight = 16777217`,
+  `>=`, `IN`) was evaluated in double precision by Redshift and in single
+  precision by DuckDB, and the scan dropped rows the result should have kept;
+  such a value is now filtered locally. `DOUBLE PRECISION` (`DOUBLE`) columns
+  compare in double everywhere and still push any value.
 
 ## 0.32.0-beta.1 — experimental candidate
 

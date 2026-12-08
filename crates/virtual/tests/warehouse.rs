@@ -36,7 +36,7 @@ fn env() -> Option<Env> {
 }
 
 const TABLES: &str = r#"{"customers": "shop.customers", "products": "shop.products",
-  "orders": "shop.orders", "slow": "shop.slow_customers"}"#;
+  "orders": "shop.orders", "slow": "shop.slow_customers", "entries": "shop.entries"}"#;
 
 fn mapping(source: &str, slow: bool) -> String {
     let slow = if slow {
@@ -54,6 +54,9 @@ fn mapping(source: &str, slow: bool) -> String {
      "acl": {{"allow": "acl_allow"}}}},
     {{"label": "Product", "table": "products", "key": ["sku"],
      "properties": {{"title": "title", "weight": "weight"}},
+     "acl": {{"allow": "acl_allow"}}}},
+    {{"label": "Entry", "table": "entries", "key": ["id"],
+     "properties": {{"amount": "amount", "grp": "grp", "units": "units", "flag": "flag"}},
      "acl": {{"allow": "acl_allow"}}}}{slow}
   ],
   "edges": [
@@ -185,6 +188,14 @@ const CORPUS: &[&str] = &[
     // Floats that need 16 or 17 digits, and a REAL column (review I2).
     "MATCH (c:Customer) WHERE c.ratio = 0.3333333333333333 RETURN c.id, c.ratio",
     "MATCH (p:Product) WHERE p.weight > 2.0 RETURN p.sku, p.weight ORDER BY p.sku LIMIT 5",
+    // A REAL against an integer past 2^24: DuckDB compares in float4 (16777217 is 16777216
+    // there), Redshift in float8, so a pushed filter would drop the 16777216 row for good.
+    "MATCH (p:Product) WHERE p.weight = 16777217 RETURN p.sku",
+    "MATCH (p:Product) WHERE p.weight >= 16777217 RETURN p.sku ORDER BY p.sku",
+    "MATCH (p:Product) WHERE p.weight IN [16777217, 5] RETURN p.sku ORDER BY p.sku",
+    // A DOUBLE compares in float8 everywhere: any float is pushed.
+    "MATCH (c:Customer) WHERE c.score > 0.3 RETURN c.id ORDER BY c.id LIMIT 5",
+    "MATCH (c:Customer) WHERE c.score IN [0.1, 0.2, 1.5] RETURN c.id ORDER BY c.id",
     // TIMESTAMPTZ, read as UTC text and compared (review I3).
     "MATCH (c:Customer) WHERE c.id <= 3 RETURN c.id, c.ratio, c.seen_at ORDER BY c.id",
     "MATCH (c:Customer) WHERE c.seen_at > '2024-01-05' RETURN count(c)",
@@ -324,33 +335,38 @@ fn one_snapshot_per_transaction() {
     assert!(next.contains("changed"), "{next}");
 }
 
+/// A string max stays local (collation), so its scan reads every row.
+const FULL_SCAN: &str = "MATCH (c:Customer) RETURN count(c), max(c.name)";
+
 #[test]
 fn a_scan_over_the_row_cap_fails_with_a_client_error() {
     let Some(e) = env() else { return };
     brainwire_virtual::warehouse::set_max_rows(50);
     type Rows = Result<Vec<Vec<Out>>, String>;
-    let results: Vec<(Rows, Rows)> = [e.redshift(), e.databricks()]
+    let results: Vec<(Rows, Rows, Rows, Rows)> = [e.redshift(), e.databricks()]
         .iter()
         .map(|src| {
             let g = e.graph("cap", src, false).unwrap();
+            let run = |q: &str| try_run(&mut g.begin(None).unwrap(), q);
             (
-                try_run(
-                    &mut g.begin(None).unwrap(),
-                    "MATCH (c:Customer) RETURN count(c)",
-                ),
-                try_run(
-                    &mut g.begin(None).unwrap(),
-                    "MATCH (c:Customer {id: 3}) RETURN c.name",
-                ),
+                run(FULL_SCAN),
+                run("MATCH (c:Customer {id: 3}) RETURN c.name"),
+                // The warehouse counts: one row comes back, under any cap.
+                run("MATCH (c:Customer) RETURN count(c)"),
+                // The cap bounds the grouped rows: 300 groups are over it.
+                run("MATCH (c:Customer) RETURN c.id, count(*)"),
             )
         })
         .collect();
     brainwire_virtual::warehouse::set_max_rows(1_000_000);
-    for (wide, anchored) in results {
+    for (wide, anchored, pushed, groups) in results {
         let err = wide.unwrap_err();
         assert!(err.contains("virtual_warehouse_max_rows (50)"), "{err}");
         assert!(err.contains("customers"), "{err}");
         assert_eq!(anchored.unwrap().len(), 1);
+        assert_eq!(format!("{:?}", pushed.unwrap()), "[[Value(Int(300))]]");
+        let err = groups.unwrap_err();
+        assert!(err.contains("virtual_warehouse_max_rows (50)"), "{err}");
     }
 }
 
@@ -364,10 +380,7 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
         .map(|src| {
             let g = e.graph("bytes", src, false).unwrap();
             (
-                try_run(
-                    &mut g.begin(None).unwrap(),
-                    "MATCH (c:Customer) RETURN count(c)",
-                ),
+                try_run(&mut g.begin(None).unwrap(), FULL_SCAN),
                 try_run(
                     &mut g.begin(None).unwrap(),
                     "MATCH (c:Customer {id: 3}) RETURN c.name",
@@ -382,10 +395,7 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
         .iter()
         .map(|src| {
             let g = e.graph("bytes", src, false).unwrap();
-            try_run(
-                &mut g.begin(None).unwrap(),
-                "MATCH (c:Customer) RETURN count(c)",
-            )
+            try_run(&mut g.begin(None).unwrap(), FULL_SCAN)
         })
         .collect();
     brainwire_virtual::warehouse::set_max_scan_bytes(1 << 30);
@@ -395,7 +405,8 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
         assert_eq!(anchored.unwrap().len(), 1);
     }
     for r in under {
-        assert_eq!(format!("{:?}", r.unwrap()), "[[Value(Int(300))]]");
+        let r = format!("{:?}", r.unwrap());
+        assert!(r.starts_with("[[Value(Int(300)), "), "{r}");
     }
 }
 
@@ -1227,4 +1238,255 @@ fn a_failing_databricks_pin_fails_the_statement_before_any_scan() {
         .filter(|s| s["statement"].as_str().unwrap().contains("VERSION AS OF"))
         .count();
     assert_eq!(scans, 0, "a scan was sent after a failed pin");
+}
+
+/// Aggregates over one table: the warehouse computes them for an unrestricted reader (`true`),
+/// DuckDB for a restricted one or for a shape it keeps local (`false`); both return the oracle's
+/// rows, NULLs, empty inputs, integer avg, DECIMAL and REAL columns, boolean groups and a sum that
+/// overflows only in between included.
+const AGGREGATES: &[(&str, bool)] = &[
+    ("MATCH (c:Customer) RETURN count(c)", true),
+    (
+        "MATCH (c:Customer) RETURN count(*), count(c.nick), count(c.score), sum(c.id), avg(c.id), \
+         min(c.id), max(c.id), min(c.score), max(c.ratio)",
+        true,
+    ),
+    // Nothing matches: count 0, sum 0, avg and min NULL; with a group key, no row.
+    (
+        "MATCH (c:Customer) WHERE c.id > 1000 RETURN count(c), sum(c.id), avg(c.id), min(c.id)",
+        true,
+    ),
+    ("MATCH (c:Customer) WHERE c.id > 1000 RETURN c.active, count(c)", true),
+    (
+        "MATCH (c:Customer) RETURN c.active AS a, count(*) AS n, sum(c.id) AS s ORDER BY a",
+        true,
+    ),
+    (
+        "MATCH (c:Customer) WHERE c.id IN [1, 2, 3, 50, 77] AND c.score >= 1 \
+         RETURN count(DISTINCT c.id), avg(c.id)",
+        true,
+    ),
+    (
+        "MATCH (c:Customer) WHERE c.score >= 100 RETURN c.id AS k, count(*) AS n ORDER BY k DESC LIMIT 3",
+        true,
+    ),
+    ("MATCH (c:Customer) WHERE c.nick IS NULL RETURN count(c), max(c.id)", true),
+    (
+        "MATCH (c:Customer) RETURN count(c) + 1 AS n, CASE WHEN max(c.id) > 10 THEN 'many' ELSE 'few' END AS k",
+        true,
+    ),
+    // REAL: min and max read as FLOAT8 on Redshift; a REAL keeps single precision.
+    (
+        "MATCH (p:Product) RETURN min(p.weight), max(p.weight), count(p.weight)",
+        true,
+    ),
+    // An integer up to 2^24 is exact as a float4 and a float8: every engine compares it alike.
+    ("MATCH (p:Product) WHERE p.weight <> 16777216 RETURN count(p)", true),
+    // Past 2^24, DuckDB compares a REAL with an integer as float4 (16777217 rounds to 16777216)
+    // and Redshift as float8: the warehouse would count the 16777216 row (review I1).
+    ("MATCH (p:Product) WHERE p.weight <> 16777217 RETURN count(p)", false),
+    ("MATCH (p:Product) WHERE p.weight < 16777217 RETURN count(p)", false),
+    // An IN list over a REAL is cast to float4 on PostgreSQL (its common type), and DuckDB
+    // compares it in double: float32(1.1) is matched there and not here (re-review I1-R). A float
+    // not exact in float4 keeps the aggregate local, in a list or a comparison.
+    ("MATCH (p:Product) WHERE p.weight IN [1.1, 2.2] RETURN count(p)", false),
+    ("MATCH (p:Product) WHERE p.weight > 1.1 RETURN count(p)", false),
+    // Floats exact in float4 (and integers up to 2^24) compare alike in either precision.
+    (
+        "MATCH (p:Product) WHERE p.weight IN [2.5, 1000.00006103515625, 16777216.0, 3] \
+         RETURN count(p)",
+        true,
+    ),
+    // A DOUBLE filter with floats no float4 holds: exact in float8, pushed.
+    (
+        "MATCH (c:Customer) WHERE c.score > 0.3 AND c.ratio <= 50.1 RETURN count(c), sum(c.id)",
+        true,
+    ),
+    // DECIMAL(18,0), integer column of another width, boolean group with NULL, NULL-only sums.
+    (
+        "MATCH (e:Entry) WHERE e.grp <> 2 RETURN e.grp AS g, sum(e.amount) AS s, avg(e.amount) AS a, \
+         count(e.amount) AS n, sum(e.units) AS u, min(e.units) AS lo, avg(e.units) AS au ORDER BY g",
+        true,
+    ),
+    (
+        "MATCH (e:Entry) RETURN e.flag AS f, count(*) AS n, max(e.grp) AS m ORDER BY f",
+        true,
+    ),
+    (
+        "MATCH (e:Entry) WHERE e.grp = 1 RETURN sum(e.amount), count(DISTINCT e.flag)",
+        true,
+    ),
+    (
+        "MATCH (e:Entry) WHERE e.grp >= 4 RETURN sum(e.amount), avg(e.amount), sum(DISTINCT e.grp)",
+        true,
+    ),
+    // Left local: string keys, string DISTINCT and string max, a string filter.
+    (
+        "MATCH (c:Customer) RETURN c.region AS r, count(*) AS n ORDER BY r",
+        false,
+    ),
+    ("MATCH (c:Customer) RETURN count(DISTINCT c.nick), max(c.nick)", false),
+    ("MATCH (c:Customer) WHERE c.nick = 'ab' RETURN count(c)", false),
+];
+
+/// The local SQL and pushed statements `EXPLAIN` shows for an unrestricted reader.
+fn explain(g: &VirtualGraph, q: &str) -> String {
+    let out = try_run(&mut g.begin(None).unwrap(), &format!("EXPLAIN {q}")).unwrap();
+    let Out::Value(brainwire_core::value::Value::Str(text)) = &out[0][3] else {
+        panic!("{out:?}")
+    };
+    text.clone()
+}
+
+#[test]
+fn aggregates_return_the_oracle_rows() {
+    let Some(e) = env() else { return };
+    let oracle = e.oracle();
+    let mut diffs = vec![];
+    for src in [e.redshift(), e.databricks()] {
+        let g = e.graph("agg", &src, false).unwrap();
+        for (q, pushed) in AGGREGATES {
+            // The shape went to the warehouse, or stayed local, as intended: the oracle
+            // comparison alone cannot tell the two apart.
+            let text = explain(&g, q);
+            if text.contains("bw:a0") != *pushed {
+                diffs.push(format!("pushed should be {pushed}: {q}\n{text}"));
+            }
+            for v in readers() {
+                let (got, want) = (rows(&g, v.as_ref(), q), rows(&oracle, v.as_ref(), q));
+                if got != want {
+                    diffs.push(format!("{v:?}: {q}\n  got  {got:?}\n  want {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    // Something non-trivial came back.
+    let g = e.graph("agg", &e.redshift(), false).unwrap();
+    assert_eq!(
+        rows(
+            &g,
+            None,
+            "MATCH (e:Entry) WHERE e.grp = 1 RETURN sum(e.amount)"
+        ),
+        [format!("[Value(Int({}))]", i64::MAX)]
+    );
+}
+
+/// A sum past BIGINT fails as it does in DuckDB, never wraps or truncates: the same error and
+/// value (DuckDB names the column it casts, the sum's or the fetched one).
+#[test]
+fn an_aggregate_overflow_fails_like_the_local_one() {
+    let Some(e) = env() else { return };
+    let q = "MATCH (e:Entry) RETURN e.grp AS g, sum(e.amount) AS s ORDER BY g";
+    let head = |m: String| m.split(" when casting").next().unwrap().to_string();
+    let want = head(try_run(&mut e.oracle().begin(None).unwrap(), q).unwrap_err());
+    assert!(want.contains("18000000000000000000"), "{want}");
+    for src in [e.redshift(), e.databricks()] {
+        let g = e.graph("agg", &src, false).unwrap();
+        let got = try_run(&mut g.begin(None).unwrap(), q).unwrap_err();
+        assert_eq!(head(got), want);
+    }
+}
+
+/// The warehouse receives the aggregate itself, and EXPLAIN shows it.
+#[test]
+fn an_aggregate_is_sent_to_the_warehouse() {
+    let Some(e) = env() else { return };
+    let q = "MATCH (e:Entry) WHERE e.grp >= 4 RETURN e.flag, count(*), sum(e.amount)";
+    for (name, src, needle) in [
+        (
+            "rs",
+            e.redshift(),
+            "SELECT \"flag\", count(*) AS \"bw:a0\", sum(CAST(\"amount\" AS DECIMAL(38,0))) AS \"bw:a1\" \
+             FROM \"shop\".\"entries\" WHERE \"id\" IS NOT NULL AND \"grp\" >= $1 GROUP BY \"flag\"",
+        ),
+        (
+            "dbx",
+            e.databricks(),
+            "SELECT `flag`, count(*) AS `bw:a0`, sum(CAST(`amount` AS DECIMAL(38,0))) AS `bw:a1` \
+             FROM `shop`.`entries`",
+        ),
+    ] {
+        let g = e.graph(name, &src, false).unwrap();
+        let out = try_run(&mut g.begin(None).unwrap(), &format!("EXPLAIN {q}")).unwrap();
+        let Out::Value(brainwire_core::value::Value::Str(text)) = &out[0][3] else {
+            panic!("{out:?}")
+        };
+        assert!(text.contains(needle), "{text}");
+        // A restricted reader's aggregate stays local: the scan reads the rows.
+        let v = ReadVisibility {
+            principals: vec!["group:all".into()],
+            ..Default::default()
+        };
+        let out = try_run(&mut g.begin(Some(&v)).unwrap(), &format!("EXPLAIN {q}")).unwrap();
+        assert!(!format!("{out:?}").contains("bw:a0"), "{out:?}");
+    }
+    let g = e.graph("rs", &e.redshift(), false).unwrap();
+    let before = e.pg_log().lines().count();
+    rows(&g, None, q);
+    let log = e.pg_log();
+    assert!(
+        log.lines()
+            .skip(before)
+            .any(|l| l.contains("count(*) AS \"bw:a0\"") && l.contains("GROUP BY \"flag\"")),
+        "no aggregate statement in the PostgreSQL log"
+    );
+    let g = e.graph("dbx", &e.databricks(), false).unwrap();
+    let before = e.seen().len();
+    rows(&g, None, q);
+    assert!(e.seen()[before..].iter().any(|s| {
+        let s = s["statement"].as_str().unwrap();
+        s.contains("count(*) AS `bw:a0`")
+            && s.contains("VERSION AS OF")
+            && s.contains("GROUP BY `flag`")
+    }));
+}
+
+/// A DOUBLE filter goes to the warehouse with any float; a REAL one only with values exact in
+/// float4 (the rest is filtered locally). Rows are compared with the oracle in the corpus.
+#[test]
+fn double_filters_are_pushed_and_real_ones_only_when_exact() {
+    let Some(e) = env() else { return };
+    for (name, src, quote) in [("rs", e.redshift(), '"'), ("dbx", e.databricks(), '`')] {
+        let q = |c: &str| format!("{quote}{c}{quote}");
+        let g = e.graph(name, &src, false).unwrap();
+        let scans = |cypher: &str| {
+            explain(&g, cypher)
+                .lines()
+                .filter(|l| l.starts_with("-- bw_scan"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for (cypher, pushed, needle) in [
+            (
+                "MATCH (c:Customer) WHERE c.score > 0.3 RETURN c.id",
+                true,
+                format!("{} > ", q("score")),
+            ),
+            (
+                "MATCH (c:Customer) WHERE c.score IN [0.1, 0.2] RETURN c.id",
+                true,
+                format!("{} IN (", q("score")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight > 2.5 RETURN p.sku",
+                true,
+                format!("{} > ", q("weight")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight = 16777217 RETURN p.sku",
+                false,
+                format!("{} = ", q("weight")),
+            ),
+            (
+                "MATCH (p:Product) WHERE p.weight > 1.1 RETURN p.sku",
+                false,
+                format!("{} > ", q("weight")),
+            ),
+        ] {
+            let text = scans(cypher);
+            assert_eq!(text.contains(&needle), pushed, "{name}: {cypher}\n{text}");
+        }
+    }
 }
