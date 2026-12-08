@@ -43,6 +43,8 @@ struct Inner {
     property_types: discovery::PropertyTypes,
     /// A warehouse source's tables: every reference to one is a scan (`pushdown`).
     warehouse: BTreeSet<String>,
+    /// Per warehouse table, the columns an aggregate may be pushed over.
+    aggregate_columns: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -78,6 +80,7 @@ impl VirtualGraph {
             crate::warehouse::list_columns(&mapping),
         )?;
         let warehouse = source.warehouse_tables();
+        let mut aggregate_columns = BTreeMap::new();
         let mut column_types = ColumnTypes::new();
         let mut temporal = BTreeMap::new();
         let mut property_types = discovery::PropertyTypes::new();
@@ -93,6 +96,9 @@ impl VirtualGraph {
                 let cols = txn.columns(table).map_err(|e| {
                     VirtualError::Source(format!("graph '{name}': table '{table}': {e}"))
                 })?;
+                if let Some(r) = source.remote().filter(|_| warehouse.contains(table)) {
+                    aggregate_columns.insert(table.clone(), r.exact_columns(table)?);
+                }
                 let dates: BTreeSet<String> = cols
                     .iter()
                     .filter(|(_, t)| *t == ColumnType::Temporal)
@@ -138,6 +144,7 @@ impl VirtualGraph {
                 property_types,
                 cache,
                 warehouse,
+                aggregate_columns,
             }),
         })
     }
@@ -249,6 +256,8 @@ impl VirtualTxn {
             stored_keys: keys,
             warehouse: g.warehouse.clone(),
             key_values,
+            // A hybrid fragment's aggregates stay local (its key lists come in batches).
+            aggregate_columns: BTreeMap::new(),
         }
     }
 
@@ -795,6 +804,7 @@ impl VirtualTxn {
             },
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
             warehouse: g.warehouse.clone(),
+            aggregate_columns: g.aggregate_columns.clone(),
             ..Default::default()
         };
         let t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;

@@ -7,7 +7,7 @@ mod redshift;
 use crate::duck::ColumnType;
 use crate::error::VirtualError;
 use crate::mapping::{SourceSpec, VirtualMapping};
-use crate::pushdown::{Pred, Scan};
+use crate::pushdown::{agg_column, AggFn, Pred, Scan};
 use crate::sql::quote_ident;
 use brainwire_core::value::Value;
 use duckdb::Connection;
@@ -238,6 +238,17 @@ impl Remote {
         Ok(cols)
     }
 
+    /// Columns the warehouse compares and aggregates like DuckDB: not `SUPER`, `json` or `uuid`
+    /// (Redshift), and not a list held as JSON text.
+    pub fn exact_columns(&self, table: &str) -> Result<BTreeSet<String>, VirtualError> {
+        Ok(self
+            .describe(table)?
+            .iter()
+            .filter(|c| c.pushable && !c.json_list)
+            .map(|c| c.name.clone())
+            .collect())
+    }
+
     pub fn remote_columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         Ok(self
             .describe(table)?
@@ -340,6 +351,81 @@ fn widened(cols: &[RemoteColumn]) -> Vec<String> {
         .collect()
 }
 
+/// A scan's select list, and its ` GROUP BY ...` (empty for a plain scan); `col` renders a
+/// column the scan reads, `quote` an output name.
+pub(crate) fn items(
+    scan: &Scan,
+    col: &dyn Fn(&str) -> String,
+    quote: &dyn Fn(&str) -> String,
+) -> (Vec<String>, String) {
+    let Some(a) = &scan.aggregate else {
+        let cols = scan
+            .columns
+            .iter()
+            .map(|c| match col(c) {
+                read if read == quote(c) => read,
+                read => format!("{read} AS {}", quote(c)),
+            })
+            .collect();
+        return (cols, String::new());
+    };
+    let groups: Vec<String> = a.groups.iter().map(|g| col(g)).collect();
+    let mut cols = groups.clone();
+    for (i, x) in a.aggs.iter().enumerate() {
+        cols.push(format!("{} AS {}", x.sql(col), quote(&agg_column(i))));
+    }
+    let group = match groups.is_empty() {
+        true => String::new(),
+        false => format!(" GROUP BY {}", groups.join(", ")),
+    };
+    (cols, group)
+}
+
+/// The columns an aggregate scan fetches: each group column as described, then each aggregate
+/// in the type DuckDB's own aggregate of that column has (a sum of an integer is a `HUGEINT`,
+/// of a `DECIMAL(p,0)` a `DECIMAL(38,0)`; `min` and `max` keep the column's type).
+fn agg_outputs(scan: &Scan, cols: &[RemoteColumn]) -> Result<Vec<RemoteColumn>, VirtualError> {
+    let find = |c: &str| {
+        cols.iter()
+            .find(|r| r.name == c)
+            .cloned()
+            .ok_or_else(|| src(format!("table \"{}\" has no column \"{c}\"", scan.table)))
+    };
+    let Some(a) = &scan.aggregate else {
+        return scan.columns.iter().map(|c| find(c)).collect();
+    };
+    let mut out = a
+        .groups
+        .iter()
+        .map(|g| find(g))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (i, x) in a.aggs.iter().enumerate() {
+        let source = x.column.as_deref().map(find).transpose()?;
+        let duck = match (x.func, &source) {
+            (AggFn::Count, _) => "BIGINT".to_string(),
+            (AggFn::Sum, Some(c)) if c.duck.starts_with("DECIMAL") => "DECIMAL(38,0)".into(),
+            (AggFn::Sum, _) => "HUGEINT".into(),
+            (AggFn::Min | AggFn::Max, Some(c)) => c.duck.clone(),
+            (AggFn::Min | AggFn::Max, None) => return Err(src("min or max of no column")),
+        };
+        out.push(column(&agg_column(i), duck, false, false, false));
+    }
+    Ok(out)
+}
+
+/// The source columns a scan reads (for an aggregate: its group and argument columns).
+fn read_columns(scan: &Scan) -> Vec<&str> {
+    match &scan.aggregate {
+        None => scan.columns.iter().map(String::as_str).collect(),
+        Some(a) => a
+            .groups
+            .iter()
+            .chain(a.aggs.iter().filter_map(|x| x.column.as_ref()))
+            .map(String::as_str)
+            .collect(),
+    }
+}
+
 /// The longest IN list split into statements of at most `size` values, each value in one
 /// statement only (a value in two would fetch its rows twice); another IN list longer than
 /// `size` is dropped (filtered locally).
@@ -436,17 +522,10 @@ impl Session {
         }
         let remote = self.remote.clone();
         let cols = remote.describe(&scan.table)?;
-        let wanted: Vec<&RemoteColumn> = scan
-            .columns
-            .iter()
-            .map(|c| {
-                cols.iter()
-                    .find(|r| &r.name == c)
-                    .ok_or_else(|| src(format!("table \"{}\" has no column \"{c}\"", scan.table)))
-            })
-            .collect::<Result<_, _>>()?;
-        if let Some(c) = wanted
-            .iter()
+        let wanted = agg_outputs(scan, &cols)?;
+        if let Some(c) = read_columns(scan)
+            .into_iter()
+            .filter_map(|n| cols.iter().find(|c| c.name == n))
             .find(|c| matches!(&c.kind, ColumnType::Other(t) if !t.starts_with("DECIMAL")))
         {
             return Err(wh_err(format!(
@@ -467,23 +546,25 @@ impl Session {
         let mut preds = scan.preds.clone();
         preds.extend(extra);
         // A column the warehouse compares by other rules (SUPER, json, uuid) is filtered locally.
-        let pushable = |c: &str| wanted.iter().any(|w| w.name == c && w.pushable);
+        let pushable = |c: &str| cols.iter().any(|w| w.name == c && w.pushable);
         let before = preds.len();
         preds.retain(|p| match p {
             Pred::Cmp(c, ..) | Pred::In(c, _) | Pred::Null(c, _) => pushable(c),
         });
         for p in &mut preds {
             if let Pred::In(c, values) = p {
-                if let Some(w) = wanted.iter().find(|w| &w.name == c) {
+                if let Some(w) = cols.iter().find(|w| &w.name == c) {
                     *values = normalized(values, &w.kind);
                 }
             }
         }
         let mut dropped = preds.len() < before;
         // An empty IN list (a semi-join partner without rows) matches nothing: nothing to send.
-        if preds
-            .iter()
-            .any(|p| matches!(p, Pred::In(_, v) if v.is_empty()))
+        // (An aggregate's filter never has one: it would still return a row of counts.)
+        if scan.aggregate.is_none()
+            && preds
+                .iter()
+                .any(|p| matches!(p, Pred::In(_, v) if v.is_empty()))
         {
             return Ok(0);
         }
@@ -507,6 +588,14 @@ impl Session {
         // A pushed LIMIT is exact only when every predicate went with it: a dropped one (an
         // oversized IN list, a value that cannot be written) leaves rows the local filter drops.
         dropped |= parts.iter().any(|p| p.len() < preds.len());
+        // The planner pushes an aggregate only with a filter that goes whole, in one statement:
+        // anything else would be a wrong count, never a slower one.
+        if scan.aggregate.is_some() && (dropped || parts.len() != 1) {
+            return Err(wh_err(format!(
+                "internal: the aggregate over warehouse table \"{}\" cannot be sent whole",
+                scan.table
+            )));
+        }
         // Several statements: each keeps only the rows whose value is in its own chunk by
         // DuckDB's comparison, so a row a warehouse matches through two chunks (`'a'` and
         // `'A'` under a case-insensitive collation) enters once.
@@ -590,7 +679,7 @@ impl Session {
 fn load(
     conn: &Connection,
     scan: &Scan,
-    cols: &[&RemoteColumn],
+    cols: &[RemoteColumn],
     rows: Rows,
     only: Option<(&str, &[Value])>,
 ) -> Result<u64, VirtualError> {

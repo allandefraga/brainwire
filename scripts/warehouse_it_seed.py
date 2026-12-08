@@ -48,6 +48,21 @@ def orders():
         yield (k, (k * 37) % 300 + 1, f"SKU-{(k * 11) % 40:02}", k % 5 + 1)
 
 
+BIG = 2**63 - 1
+
+
+def entries():
+    # Group 1 sums to exactly 2**63 - 1 through an intermediate overflow of a BIGINT sum; group 2
+    # overflows BIGINT; group 3 has NULL amounts only. units is a DECIMAL(18,0), read as an integer.
+    rows = [(1, BIG, 1, 10, True), (2, 1, 1, 20, False), (3, -1, 1, None, True),
+            (4, 9 * 10**18, 2, 30, None), (5, 9 * 10**18, 2, 40, False),
+            (6, None, 3, 50, True), (7, None, 3, None, None)]
+    for k in range(8, 40):
+        rows.append((k, k * 1000 + 7, 4 + k % 3, k * 3, k % 2 == 0))
+    for r in rows:
+        yield r + (None if r[0] % 9 == 0 else ["group:all"] if r[0] % 4 else ["group:vip"],)
+
+
 def lit(v):
     if v is None:
         return "NULL"
@@ -78,6 +93,9 @@ def main(out: Path):
     con.executemany("INSERT INTO products VALUES (?, ?, ?, ?)", list(products()))
     con.execute("CREATE TABLE orders (order_id BIGINT, customer_id BIGINT, sku VARCHAR, qty BIGINT)")
     con.executemany("INSERT INTO orders VALUES (?, ?, ?, ?)", list(orders()))
+    con.execute("CREATE TABLE entries (id BIGINT, amount BIGINT, grp BIGINT, units DECIMAL(18,0),"
+                " flag BOOLEAN, acl_allow VARCHAR[])")
+    con.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?)", list(entries()))
     con.close()
 
     sql = [
@@ -92,12 +110,15 @@ def main(out: Path):
         "CREATE TABLE shop.products (sku varchar(16), title varchar(64), acl_allow varchar(256),"
         " weight real);",
         "CREATE TABLE shop.orders (order_id bigint, customer_id bigint, sku varchar(16), qty integer);",
+        "CREATE TABLE shop.entries (id bigint, amount bigint, grp integer, units numeric(18,0),"
+        " flag boolean, acl_allow varchar(256));",
         # A table read slowly, for the deadline test: every row sleeps 50 ms (the sleep is
         # correlated with the row, or PostgreSQL runs it once).
         "CREATE VIEW shop.slow_customers AS SELECT c.* FROM shop.customers c,"
         " LATERAL (SELECT pg_sleep(0.05 + c.id * 0)) s;",
     ]
-    for table, rows in (("customers", customers()), ("products", products()), ("orders", orders())):
+    for table, rows in (("customers", customers()), ("products", products()), ("orders", orders()),
+                        ("entries", entries())):
         values = ",\n".join("(" + ", ".join(lit(v) for v in r) + ")" for r in rows)
         sql.append(f"INSERT INTO shop.{table} VALUES\n{values};")
     (out / "pg.sql").write_text("\n".join(sql) + "\n")

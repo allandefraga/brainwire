@@ -1460,7 +1460,7 @@ fn late_fetch_reads_the_pinned_snapshot_and_acl_columns() {
 
 mod warehouse {
     use super::*;
-    use brainwire_virtual::pushdown::{Op, Pred, Scan};
+    use brainwire_virtual::pushdown::{Agg, AggFn, Aggregate, Op, Pred, Scan};
 
     fn wh(q: &str, params: &[(&str, Value)], governed: bool) -> Translation {
         let (text, filter) = if governed {
@@ -1481,6 +1481,11 @@ mod warehouse {
             ]
             .map(String::from)
             .into(),
+            // Every column compares like DuckDB (none is SUPER, json or a list).
+            aggregate_columns: types()
+                .into_iter()
+                .map(|(t, cols)| (t, cols.into_keys().collect()))
+                .collect(),
             ..Default::default()
         };
         let params = params
@@ -1647,5 +1652,132 @@ mod warehouse {
         assert_eq!(s.limit, None);
         assert!(s.columns.contains(&"acl_allow".to_string()));
         assert!(t.sql.contains("bw_visible("), "{}", t.sql);
+    }
+
+    fn agg(func: AggFn, distinct: bool, column: Option<&str>) -> Agg {
+        Agg {
+            func,
+            distinct,
+            column: column.map(String::from),
+        }
+    }
+
+    #[test]
+    fn a_count_over_one_table_is_computed_by_the_warehouse() {
+        let t = wh("MATCH (c:Customer) RETURN count(c) AS n", &[], false);
+        let s = scan(&t, "customers");
+        assert_eq!(
+            s.aggregate,
+            Some(Aggregate {
+                groups: vec![],
+                aggs: vec![agg(AggFn::Count, false, Some("customer_id"))],
+            })
+        );
+        // The local statement reads the one grouped row; nothing is aggregated twice.
+        assert!(t.sql.contains("\"n0\".\"bw:a0\""), "{}", t.sql);
+        assert!(!t.sql.contains("count("), "{}", t.sql);
+        assert_eq!(s.limit, None);
+    }
+
+    #[test]
+    fn an_integer_group_key_groups_in_the_warehouse_and_a_join_stays_local() {
+        let t = wh(
+            "MATCH (c:Customer) RETURN c.customer_id AS k, count(*) AS n, \
+             min(c.customer_id) AS lo ORDER BY n DESC LIMIT 3",
+            &[],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert_eq!(
+            s.aggregate,
+            Some(Aggregate {
+                groups: vec!["customer_id".into()],
+                aggs: vec![
+                    agg(AggFn::Count, false, None),
+                    agg(AggFn::Min, false, Some("customer_id")),
+                ],
+            })
+        );
+        // Ordering and LIMIT apply locally to the grouped rows.
+        assert!(!t.sql.contains("GROUP BY"), "{}", t.sql);
+        assert!(t.sql.contains("ORDER BY"), "{}", t.sql);
+        assert_eq!(s.limit, None);
+        // A join stays local: its keys compare by the warehouse's rules.
+        let t = wh(
+            "MATCH (c:Customer)-[l:BOUGHT]->(p:Product) RETURN count(*)",
+            &[],
+            false,
+        );
+        assert!(t.scans.iter().all(|s| s.aggregate.is_none()), "{}", t.sql);
+    }
+
+    #[test]
+    fn what_a_warehouse_may_compare_differently_stays_local() {
+        for q in [
+            // String grouping, string DISTINCT and string min/max depend on the collation.
+            "MATCH (c:Customer) RETURN c.segment, count(*)",
+            "MATCH (c:Customer) RETURN count(DISTINCT c.name)",
+            "MATCH (c:Customer) RETURN max(c.name)",
+            // A string filter is pushed as a superset.
+            "MATCH (c:Customer) WHERE c.segment = 'smb' RETURN count(c)",
+            // A filter that stays local.
+            "MATCH (c:Customer) WHERE c.name STARTS WITH 'a' RETURN count(c)",
+            // collect, and a node carried with any_value.
+            "MATCH (c:Customer) RETURN collect(c.customer_id)",
+            "MATCH (c:Customer) RETURN c, count(*)",
+            // An expression inside the aggregate or as a group key.
+            "MATCH (c:Customer) RETURN sum(c.customer_id * 2)",
+            "MATCH (c:Customer) RETURN c.customer_id % 3 AS k, count(*)",
+        ] {
+            let t = wh(q, &[], false);
+            assert!(
+                t.scans.iter().all(|s| s.aggregate.is_none()),
+                "{q}: {}",
+                t.sql
+            );
+        }
+    }
+
+    #[test]
+    fn an_integer_filter_goes_with_the_aggregate() {
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.customer_id >= 10 AND c.customer_id IN [11, 12, 30] \
+             RETURN count(c) + 0 AS n, sum(c.customer_id) AS s, avg(c.customer_id) AS a",
+            &[],
+            false,
+        );
+        let s = scan(&t, "customers");
+        assert!(s
+            .preds
+            .contains(&Pred::Cmp("customer_id".into(), Op::Ge, Value::Int(10))));
+        let a = s.aggregate.as_ref().expect("pushed");
+        assert_eq!(
+            a.aggs,
+            vec![
+                agg(AggFn::Count, false, Some("customer_id")),
+                agg(AggFn::Sum, false, Some("customer_id")),
+            ]
+        );
+        // avg is sum / count of the non-null values, as DuckDB's avg of an integer.
+        assert!(
+            t.sql
+                .contains("(CAST(\"n0\".\"bw:a1\" AS DOUBLE) / CAST(\"n0\".\"bw:a0\" AS DOUBLE))"),
+            "{}",
+            t.sql
+        );
+        assert!(!t.sql.contains("WHERE"), "{}", t.sql);
+        // The filter's binds left with it: every remaining value is read, numbered from 1.
+        assert!(!t.binds.is_empty());
+        for i in 1..=t.binds.len() {
+            assert!(t.sql.contains(&format!("${i}")), "${i}: {}", t.sql);
+        }
+        assert!(!t.sql.contains(&format!("${}", t.binds.len() + 1)), "{}", t.sql);
+    }
+
+    #[test]
+    fn under_the_acl_filter_the_aggregate_stays_local() {
+        let t = wh("MATCH (c:Customer) RETURN count(c)", &[], true);
+        assert!(t.scans.iter().all(|s| s.aggregate.is_none()), "{}", t.sql);
+        assert!(t.sql.contains("count("), "{}", t.sql);
     }
 }

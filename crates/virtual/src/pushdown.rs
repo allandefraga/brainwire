@@ -5,6 +5,10 @@
 //! same way, and a `LIMIT` when nothing else can drop rows. The reference is renamed to the
 //! DuckDB temp table the scan fills. The local statement keeps every predicate, so a scan only
 //! narrows what is fetched: a conjunct that cannot be pushed is evaluated locally.
+//!
+//! An aggregate over one table, whose every filter the warehouse evaluates exactly, is computed
+//! by the warehouse instead ([`Aggregate`]): the scan fetches the grouped rows, and the local
+//! statement reads them in place of the table.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brainwire_core::value::Value;
@@ -68,7 +72,66 @@ pub struct Scan {
     /// values of `other` in the rows scan `scan` fetched (an equality join, where a row without
     /// a partner never reaches the result).
     pub joins: Vec<(String, usize, String)>,
+    /// The warehouse computes this aggregate; the scan fetches its grouped rows, not `columns`.
+    pub aggregate: Option<Aggregate>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFn {
+    Count,
+    /// Of an integer column, summed as `DECIMAL(38,0)`: exact, as DuckDB's `HUGEINT` sum.
+    Sum,
+    Min,
+    Max,
+}
+
+/// One aggregate; `column` is `None` for `count(*)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Agg {
+    pub func: AggFn,
+    pub distinct: bool,
+    pub column: Option<String>,
+}
+
+impl Agg {
+    /// The aggregate in a warehouse's SQL; `col` renders a column reference.
+    pub fn sql(&self, col: &dyn Fn(&str) -> String) -> String {
+        let name = match self.func {
+            AggFn::Count => "count",
+            AggFn::Sum => "sum",
+            AggFn::Min => "min",
+            AggFn::Max => "max",
+        };
+        let arg = match (&self.column, self.func) {
+            (None, _) => "*".to_string(),
+            (Some(c), AggFn::Sum) => format!("CAST({} AS DECIMAL(38,0))", col(c)),
+            (Some(c), _) => col(c),
+        };
+        let distinct = if self.distinct { "DISTINCT " } else { "" };
+        format!("{name}({distinct}{arg})")
+    }
+}
+
+/// `GROUP BY groups` with `aggs`: the scan fetches each group column under its own name and
+/// aggregate `i` as [`agg_column`]`(i)`, one row per group (exactly one without groups).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Aggregate {
+    pub groups: Vec<String>,
+    pub aggs: Vec<Agg>,
+}
+
+/// The fetched column of aggregate `i`; a `:` is in no mapped column's name.
+pub fn agg_column(i: usize) -> String {
+    format!("bw:a{i}")
+}
+
+/// The longest IN list an aggregate's filter may hold: one statement on both warehouses.
+const AGG_IN_MAX: usize = 10_000;
+
+/// Aggregate functions the translator emits besides the five it can push (`collect` is `list`;
+/// a grouped node carries its other columns with `any_value`), and `unnest`, which multiplies
+/// rows. Over grouped rows they would see one row per group.
+const OTHER_AGGREGATES: [&str; 3] = ["list", "any_value", "unnest"];
 
 /// What a table reference reads: a warehouse table directly, or a CTE that wraps one
 /// (`SELECT * [REPLACE (bw_iso(c) AS c)] FROM t [WHERE acl]`, read exactly once).
@@ -82,10 +145,15 @@ struct Wrapper {
 struct Planner<'a> {
     tables: &'a BTreeSet<String>,
     types: &'a ColumnTypes,
+    /// Per table, the columns the warehouse compares and aggregates like DuckDB; empty: no
+    /// aggregate is pushed.
+    exact: &'a BTreeMap<String, BTreeSet<String>>,
     binds: &'a [Value],
     keys: &'a [Value],
     scans: Vec<Scan>,
     wrappers: HashMap<String, Wrapper>,
+    /// Wrapper CTEs an aggregate no longer reads (it reads the grouped rows instead).
+    unused: Vec<String>,
 }
 
 const PLACEHOLDER: &str = "\u{0}scan";
@@ -298,8 +366,102 @@ impl Planner<'_> {
             preds: vec![],
             limit: None,
             joins: vec![],
+            aggregate: None,
         });
         self.scans.len() - 1
+    }
+
+    /// The scan's pushed filter is exact (no superset) and fits one statement: values compare
+    /// like DuckDB's, an integer column only against integers (a float literal would compare
+    /// as NUMERIC on Redshift, as DOUBLE on DuckDB).
+    fn exact_preds(&self, table: &str, exact: &BTreeSet<String>, preds: &[Pred]) -> bool {
+        let fits = |c: &str, v: &Value| match (self.kind(table, c), v) {
+            (Some(ScalarKind::Integer), Value::Int(_))
+            | (Some(ScalarKind::Boolean), Value::Bool(_)) => true,
+            (Some(ScalarKind::Float), Value::Int(_)) => true,
+            (Some(ScalarKind::Float), Value::Float(f)) => f.is_finite(),
+            _ => false,
+        };
+        preds.iter().all(|p| match p {
+            Pred::Cmp(c, _, v) => exact.contains(c) && fits(c, v),
+            Pred::In(c, vs) => {
+                exact.contains(c)
+                    && !vs.is_empty()
+                    && vs.len() <= AGG_IN_MAX
+                    && vs.iter().all(|v| fits(c, v))
+            }
+            Pred::Null(c, _) => exact.contains(c),
+        })
+    }
+
+    /// Turns `s`, an aggregate over the one scanned reference `alias` whose filter went whole
+    /// to scan `scan`, into a projection of the scan's grouped rows. Leaves `s` unchanged when
+    /// any part of it is not exactly computable by the warehouse.
+    fn aggregate(&mut self, s: &mut Select, scan: usize, alias: &str, replaced: &BTreeSet<String>) {
+        let table = self.scans[scan].table.clone();
+        let all = self.exact;
+        let Some(exact) = all.get(&table) else {
+            return;
+        };
+        if alias.is_empty()
+            || s.having.is_some()
+            || !self.exact_preds(&table, exact, &self.scans[scan].preds)
+        {
+            return;
+        }
+        // A column of the table that the warehouse reads like DuckDB, of one of `kinds`.
+        let column = |e: &SqlExpr, kinds: &[ScalarKind]| match e {
+            SqlExpr::Column(Some(t), c)
+                if t == alias
+                    && !replaced.contains(c)
+                    && exact.contains(c)
+                    && self.kind(&table, c).is_some_and(|k| kinds.contains(&k)) =>
+            {
+                Some(c.clone())
+            }
+            _ => None,
+        };
+        // String keys group, and strings compare, by the warehouse's collation: not pushed.
+        let mut groups = vec![];
+        for g in &s.group_by {
+            let Some(c) = column(g, &[ScalarKind::Integer, ScalarKind::Boolean]) else {
+                return;
+            };
+            if !groups.contains(&c) {
+                groups.push(c);
+            }
+        }
+        let mut rw = Rewrite {
+            alias,
+            groups: &groups,
+            aggs: vec![],
+            column: &column,
+        };
+        let mut items = s.items.clone();
+        let mut order = s.order.clone();
+        let ok = items.iter_mut().all(|i| match i {
+            SelectItem::Expr(e, _) => rw.expr(e),
+            SelectItem::Star(_) => false,
+        }) && order.iter_mut().all(|(e, _)| rw.expr(e));
+        if !ok || rw.aggs.is_empty() {
+            return;
+        }
+        let aggs = rw.aggs;
+        s.items = items;
+        s.order = order;
+        s.where_ = None;
+        s.group_by.clear();
+        if let Some(from) = &mut s.from {
+            if self.wrappers.contains_key(&from.name) {
+                self.unused.push(std::mem::replace(
+                    &mut from.name,
+                    format!("{PLACEHOLDER}{scan}"),
+                ));
+            }
+        }
+        let sc = &mut self.scans[scan];
+        sc.limit = None;
+        sc.aggregate = Some(Aggregate { groups, aggs });
     }
 
     fn select(&mut self, s: &mut Select, cte: Option<&str>) {
@@ -391,6 +553,14 @@ impl Planner<'_> {
                 self.scans[*scan].limit = None;
             }
         }
+        // An aggregate over one unfiltered reference whose whole WHERE went to its scan (not a
+        // hybrid fragment: its key lists are batched).
+        if let [(scan, alias, replaced, false, None)] = targets.as_slice() {
+            if single && own_scan.is_none() && pushed_where == where_count && self.keys.is_empty() {
+                let (scan, alias, replaced) = (*scan, alias.clone(), replaced.clone());
+                self.aggregate(s, scan, &alias, &replaced);
+            }
+        }
         // Equality joins between two scanned references: the rows of an inner reference
         // restrict the other side (an inner one through WHERE or an inner ON, a left-joined one
         // through its own ON).
@@ -436,6 +606,223 @@ impl Planner<'_> {
     }
 }
 
+/// Replaces the pushable aggregates of an expression by the scan's columns; `false` when the
+/// expression needs anything else of the table's rows.
+struct Rewrite<'r> {
+    alias: &'r str,
+    groups: &'r [String],
+    aggs: Vec<Agg>,
+    column: &'r dyn Fn(&SqlExpr, &[ScalarKind]) -> Option<String>,
+}
+
+impl Rewrite<'_> {
+    fn slot(&mut self, a: Agg) -> SqlExpr {
+        let i = match self.aggs.iter().position(|x| *x == a) {
+            Some(i) => i,
+            None => {
+                self.aggs.push(a);
+                self.aggs.len() - 1
+            }
+        };
+        SqlExpr::Column(Some(self.alias.to_string()), agg_column(i))
+    }
+
+    /// The aggregate `name(distinct args)` as a column of the grouped rows, when the warehouse
+    /// computes it exactly as DuckDB.
+    fn pushed(&mut self, name: &str, distinct: bool, args: &[SqlExpr]) -> Option<SqlExpr> {
+        use ScalarKind::{Boolean, Float, Integer, String as Str};
+        let agg = |func, column| Agg {
+            func,
+            distinct,
+            column,
+        };
+        Some(match (name, args) {
+            ("count", [SqlExpr::Star]) if !distinct => self.slot(agg(AggFn::Count, None)),
+            // NULL-ness does not depend on the collation; distinctness of strings and floats
+            // (case, trailing blanks, -0.0, NaN) may.
+            ("count", [x]) => {
+                let kinds: &[ScalarKind] = if distinct {
+                    &[Integer, Boolean]
+                } else {
+                    &[Integer, Float, Boolean, Str]
+                };
+                let c = (self.column)(x, kinds)?;
+                self.slot(agg(AggFn::Count, Some(c)))
+            }
+            // A float sum depends on the order of the additions: only integers.
+            ("sum", [x]) => {
+                let c = (self.column)(x, &[Integer])?;
+                self.slot(agg(AggFn::Sum, Some(c)))
+            }
+            // DuckDB's avg of an integer is its exact sum over its count, as a DOUBLE (a
+            // warehouse's own avg may truncate to an integer).
+            ("avg", [x]) => {
+                let c = (self.column)(x, &[Integer])?;
+                let sum = self.slot(agg(AggFn::Sum, Some(c.clone())));
+                let n = self.slot(agg(AggFn::Count, Some(c)));
+                let double = |e| SqlExpr::Cast(Box::new(e), "DOUBLE".into());
+                SqlExpr::Bin(BinOp::Div, Box::new(double(sum)), Box::new(double(n)))
+            }
+            // String order is the warehouse's collation: only numbers.
+            ("min" | "max", [x]) => {
+                let c = (self.column)(x, &[Integer, Float])?;
+                let f = if name == "min" {
+                    AggFn::Min
+                } else {
+                    AggFn::Max
+                };
+                self.slot(Agg {
+                    func: f,
+                    distinct: false,
+                    column: Some(c),
+                })
+            }
+            _ => return None,
+        })
+    }
+
+    fn expr(&mut self, e: &mut SqlExpr) -> bool {
+        match e {
+            SqlExpr::Func {
+                name,
+                distinct,
+                args,
+                filter,
+            } => {
+                if matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max") {
+                    if filter.is_some() {
+                        return false;
+                    }
+                    match self.pushed(name, *distinct, args) {
+                        Some(x) => {
+                            *e = x;
+                            true
+                        }
+                        None => false,
+                    }
+                } else {
+                    !OTHER_AGGREGATES.contains(&name.as_str())
+                        && filter.is_none()
+                        && !*distinct
+                        && args.iter_mut().all(|a| self.expr(a))
+                }
+            }
+            // Over grouped rows, only a group column of the table is still there.
+            SqlExpr::Column(Some(t), c) if t == self.alias => self.groups.contains(c),
+            SqlExpr::Column(..)
+            | SqlExpr::Bind(_)
+            | SqlExpr::Null
+            | SqlExpr::Bool(_)
+            | SqlExpr::Star => true,
+            SqlExpr::Bin(_, l, r) => self.expr(l) && self.expr(r),
+            SqlExpr::Not(x)
+            | SqlExpr::Neg(x)
+            | SqlExpr::IsNull(x, _)
+            | SqlExpr::Cast(x, _)
+            | SqlExpr::TryCast(x, _) => self.expr(x),
+            SqlExpr::In(x, l) => self.expr(x) && l.iter_mut().all(|i| self.expr(i)),
+            SqlExpr::InKeys(..) => false,
+            SqlExpr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                operand.as_deref_mut().is_none_or(|o| self.expr(o))
+                    && whens.iter_mut().all(|(w, t)| self.expr(w) && self.expr(t))
+                    && else_.as_deref_mut().is_none_or(|x| self.expr(x))
+            }
+        }
+    }
+}
+
+/// Calls `f` on every bind number in `e`.
+fn binds_in(e: &mut SqlExpr, f: &mut dyn FnMut(&mut usize)) {
+    match e {
+        SqlExpr::Bind(n) => f(n),
+        SqlExpr::Column(..) | SqlExpr::Null | SqlExpr::Bool(_) | SqlExpr::Star => {}
+        SqlExpr::Bin(_, l, r) => {
+            binds_in(l, f);
+            binds_in(r, f);
+        }
+        SqlExpr::Not(x)
+        | SqlExpr::Neg(x)
+        | SqlExpr::IsNull(x, _)
+        | SqlExpr::Cast(x, _)
+        | SqlExpr::TryCast(x, _)
+        | SqlExpr::InKeys(x, _) => binds_in(x, f),
+        SqlExpr::In(x, l) => {
+            binds_in(x, f);
+            l.iter_mut().for_each(|i| binds_in(i, f));
+        }
+        SqlExpr::Func { args, filter, .. } => {
+            args.iter_mut().for_each(|a| binds_in(a, f));
+            if let Some(x) = filter {
+                binds_in(x, f);
+            }
+        }
+        SqlExpr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            for x in operand.iter_mut().chain(else_.iter_mut()) {
+                binds_in(x, f);
+            }
+            for (w, t) in whens {
+                binds_in(w, f);
+                binds_in(t, f);
+            }
+        }
+    }
+}
+
+fn select_binds(s: &mut Select, f: &mut dyn FnMut(&mut usize)) {
+    for i in &mut s.items {
+        match i {
+            SelectItem::Expr(e, _) => binds_in(e, f),
+            SelectItem::Star(r) => r.iter_mut().for_each(|(e, _)| binds_in(e, f)),
+        }
+    }
+    for j in &mut s.joins {
+        binds_in(&mut j.on, f);
+        if let JoinSource::Sub(sub, _) = &mut j.right {
+            select_binds(sub, f);
+        }
+    }
+    let order = s.order.iter_mut().map(|(e, _)| e);
+    for e in s
+        .where_
+        .iter_mut()
+        .chain(&mut s.group_by)
+        .chain(s.having.iter_mut())
+        .chain(order)
+        .chain(s.limit.iter_mut())
+        .chain(s.offset.iter_mut())
+    {
+        binds_in(e, f);
+    }
+}
+
+/// Renumbers the binds `q` still reads to `1..=n` and returns their values: an aggregate the
+/// warehouse computes drops its `WHERE` from the local statement, and DuckDB refuses a
+/// parameter no `$n` reads.
+pub(crate) fn compact_binds(q: &mut SqlQuery, binds: &[Value]) -> Vec<Value> {
+    let mut each = |f: &mut dyn FnMut(&mut usize)| {
+        for (_, selects) in &mut q.with {
+            selects.iter_mut().for_each(|s| select_binds(s, f));
+        }
+        select_binds(&mut q.body, f);
+        q.unions.iter_mut().for_each(|(_, s)| select_binds(s, f));
+    };
+    let mut used = BTreeSet::new();
+    each(&mut |n| {
+        used.insert(*n);
+    });
+    let new: BTreeMap<usize, usize> = used.iter().enumerate().map(|(i, n)| (*n, i + 1)).collect();
+    each(&mut |n| *n = new[n]);
+    used.iter().map(|n| binds[n - 1].clone()).collect()
+}
+
 /// Columns the mapping reads from `table`, in a stable order.
 fn mapped_columns(m: &VirtualMapping, table: &str) -> Vec<String> {
     let mut cols = BTreeSet::new();
@@ -472,11 +859,13 @@ fn mapped_columns(m: &VirtualMapping, table: &str) -> Vec<String> {
 
 /// Rewrites every reference to a table of `tables` in `q` and returns the scans that fill them.
 /// `keys` are the values of a hybrid fragment's key table.
+/// `exact`: per table, the columns an aggregate may be pushed over (empty: none is pushed).
 pub(crate) fn plan(
     q: &mut SqlQuery,
     m: &VirtualMapping,
     tables: &BTreeSet<String>,
     types: &ColumnTypes,
+    exact: &BTreeMap<String, BTreeSet<String>>,
     binds: &[Value],
     keys: &[Value],
 ) -> Vec<Scan> {
@@ -489,10 +878,12 @@ pub(crate) fn plan(
     let mut p = Planner {
         tables,
         types,
+        exact,
         binds,
         keys,
         scans: vec![],
         wrappers: HashMap::new(),
+        unused: vec![],
     };
     for (name, selects) in &q.with {
         let [s] = selects.as_slice() else { continue };
@@ -538,5 +929,7 @@ pub(crate) fn plan(
             replace.retain(|(_, c)| scans[i].columns.contains(c));
         }
     });
+    q.with.retain(|(n, _)| !p.unused.contains(n));
+    q.materialized.retain(|n| !p.unused.contains(n));
     p.scans
 }
