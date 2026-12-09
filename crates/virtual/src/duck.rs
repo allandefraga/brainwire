@@ -1026,7 +1026,12 @@ impl SourceTxn {
     pub fn restart(&mut self) -> Result<(), VirtualError> {
         self.conn
             .execute_batch("ROLLBACK; BEGIN TRANSACTION;")
-            .map_err(classify)
+            .map_err(classify)?;
+        // The rollback dropped the scans' temp tables: their memory charge goes with them.
+        if let Some(session) = self.remote.as_mut() {
+            session.release_scans();
+        }
+        Ok(())
     }
 
     /// Runs statements that return no rows (`CREATE TEMP TABLE … AS …`).

@@ -24,7 +24,8 @@ struct Env {
 
 fn env() -> Option<Env> {
     if std::env::var_os("BRAINWIRE_WAREHOUSE_IT").is_none() {
-        eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set (run scripts/warehouse_it.sh)");
+        // On a line of its own: the script's `^skipped:` check must see it under --nocapture.
+        eprintln!("\nskipped: BRAINWIRE_WAREHOUSE_IT is not set (run scripts/warehouse_it.sh)");
         return None;
     }
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
@@ -877,7 +878,13 @@ fn scan_memory_is_charged_to_the_query_budget_and_released() {
             run(&mut txn, &mut begin(&pool, usize::MAX))
                 .unwrap_or_else(|err| panic!("statement {i}: {err}"));
         }
-        assert!(pool.usage().reserved_bytes > 0, "the table is still held");
+        // The staging table stays resident (DuckDB frees a dropped table at the commit), so
+        // the transaction holds about two thirds of what a scan needs at its peak.
+        let held = pool.usage().reserved_bytes;
+        assert!(
+            held * 10 >= limit * 5,
+            "the table and its staging copy are held: {held} of {limit}"
+        );
         drop(txn);
         assert_eq!(pool.usage().reserved_bytes, 0, "accounting returns to zero");
     }
@@ -1441,6 +1448,50 @@ fn aggregates_return_the_oracle_rows() {
     );
 }
 
+/// A statement that fails after loading some of its scans (the query budget refuses a later one)
+/// gives their charges back when the source transaction restarts, with the transaction still
+/// open: nothing stays reserved, and the same transaction runs the next query.
+#[test]
+fn a_failed_statement_releases_its_scan_charges() {
+    let Some(e) = env() else { return };
+    let many =
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) RETURN count(*), max(c.name), max(p.title)";
+    let small = "MATCH (c:Customer {id: 3}) RETURN c.name";
+    for src in [e.redshift(), e.databricks()] {
+        let g = e.graph("failrel", &src, false).unwrap();
+        let mut failures = 0;
+        let mut limit = 8 << 10;
+        loop {
+            let pool = Arc::new(QueryMemoryPool::new(limit));
+            let mut txn = g.begin(None).unwrap();
+            let mut b = budget_in(&pool);
+            match txn.run(many, &BTreeMap::new(), &mut b) {
+                Ok(_) => break,
+                Err(err) => {
+                    let err = err.to_string();
+                    assert!(err.contains("pool exhausted"), "{err}");
+                    failures += 1;
+                }
+            }
+            // Transaction still open, budget still alive: nothing of the failed scans is held,
+            // and the next (small) query is not refused for their leftovers.
+            drop(b);
+            assert_eq!(pool.usage().reserved_bytes, 0, "limit {limit}");
+            let mut b = budget_in(&pool);
+            assert_eq!(
+                txn.run(small, &BTreeMap::new(), &mut b).unwrap().rows.len(),
+                1
+            );
+            limit += limit / 4;
+        }
+        assert!(failures > 0);
+    }
+}
+
+fn budget_in(pool: &Arc<QueryMemoryPool>) -> ExternalQueryBudget {
+    ExternalQueryBudget::begin(&ExecutionLimits::default(), pool, Arc::default()).unwrap()
+}
+
 /// An integer column compared with a float literal of magnitude 2^53 or more is not pushed: DuckDB
 /// compares in float8 (the integers 2^63-1 and 2^63 are one value), a warehouse may compare
 /// exactly, and the rows it drops are gone for good (review N3). Below 2^53 both agree.
@@ -1466,6 +1517,32 @@ fn a_big_float_literal_on_an_integer_column_is_not_pushed() {
                 "{q}\n{sent}"
             );
             assert_eq!(rows(&g, None, q), rows(&oracle, None, q), "{name}: {q}");
+        }
+        // Not pushed, however it is written: an IN list, the operands reversed, `<>`.
+        for q in [
+            "MATCH (e:Entry) WHERE e.amount IN [9007199254740993.0, 5.0] RETURN e.id ORDER BY e.id",
+            "MATCH (e:Entry) WHERE 9223372036854775807.0 = e.amount RETURN e.id ORDER BY e.id",
+            "MATCH (e:Entry) WHERE e.amount <> 9007199254740992.0 RETURN e.id ORDER BY e.id",
+        ] {
+            let sent = pushed(&g, q);
+            assert!(
+                !sent.contains(&format!("{quote}amount{quote} ")),
+                "{q}\n{sent}"
+            );
+            assert_eq!(rows(&g, None, q), rows(&oracle, None, q), "{name}: {q}");
+        }
+        // The boundary: 2^53 - 1 is exact on both sides and is pushed; 2^53 and -2^53 are not.
+        for (lit, is_pushed) in [
+            ("9007199254740991.0", true),
+            ("-9007199254740991.0", true),
+            ("9007199254740992.0", false),
+            ("-9007199254740992.0", false),
+        ] {
+            let q = format!("MATCH (e:Entry) WHERE e.amount >= {lit} RETURN e.id ORDER BY e.id");
+            let sent = pushed(&g, &q);
+            let found = sent.contains(&format!("{quote}amount{quote} >="));
+            assert_eq!(found, is_pushed, "{q}\n{sent}");
+            assert_eq!(rows(&g, None, &q), rows(&oracle, None, &q), "{name}: {q}");
         }
         let small = "MATCH (e:Entry) WHERE e.amount >= 1000.0 RETURN e.id ORDER BY e.id";
         assert!(pushed(&g, small).contains(&format!("{quote}amount{quote} >=")));

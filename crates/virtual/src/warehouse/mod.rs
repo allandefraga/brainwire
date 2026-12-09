@@ -744,21 +744,25 @@ impl Session {
             if read > max_scan_bytes() {
                 return Err(too_many_bytes(&scan.table, max_scan_bytes()));
             }
-            // The buffered rows and the staging table are transient; the temp table stays until
-            // the next load drops it. Charged before DuckDB copies anything, so a refusal leaves
-            // the transaction with only what it already held.
+            // Three copies of the batch exist while it loads: the buffered rows (freed after the
+            // load), the staging table and the temp table. DuckDB keeps a table dropped inside
+            // an open transaction until it commits, so the staging table is held with the temp
+            // table until the next load's COMMIT. Charged before DuckDB copies anything, so a
+            // refusal leaves the transaction with only what it already held.
             let bytes = match &rows {
                 Rows::Text(r) => over_bytes(r, 0).unwrap_or(0),
                 Rows::Arrow(_, bytes) => *bytes,
             };
-            let loading = reserve(lease, bytes.saturating_mul(2))?;
+            let buffer = reserve(lease, bytes)?;
+            let stage = reserve(lease, bytes)?;
             let table = reserve(lease, bytes)?;
             let only = match (split, part.last()) {
                 (true, Some(Pred::In(c, values))) => Some((c.as_str(), values.as_slice())),
                 _ => None,
             };
             total += load(conn, scan, &wanted, rows, only)?;
-            drop(loading);
+            drop(buffer);
+            self.held.extend(stage);
             self.held.extend(table);
             if total > cap && pushed_limit.is_none_or(|l| l > cap) {
                 return Err(wh_err(format!(

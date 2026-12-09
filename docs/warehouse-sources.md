@@ -297,10 +297,11 @@ The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
 rows × row width per scan. Lower `virtual_warehouse_max_rows` for wide tables.
 The bytes of each fetched batch (the text rows or Arrow batches, by their size
 in memory, with 16 bytes per cell) are also charged to the query's memory budget
-(the `[memory]` budget and its shared pool) before DuckDB copies them: twice
-while they are loaded (the buffer and the staging table), once for the temp
-table they become. The temp table's charge is released when the table is
-dropped, which is when the next statement or bind batch of the transaction loads
+(the `[memory]` budget and its shared pool) before DuckDB copies them: once
+for the buffer while it loads, and once each for the staging table and the temp
+table they become. The staging and temp tables' charge is released when the
+tables are really freed (DuckDB frees a dropped table at the next commit), which
+is when the next statement or bind batch of the transaction loads
 its scans, or when the transaction ends. A scan the budget refuses fails with the
 engine's memory-limit error (`Neo.TransientError.General.MemoryPressure`),
 before the row cap if the budget is smaller. A scan also fails once more than
@@ -350,8 +351,8 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
   stores (it folds unquoted identifiers to lowercase). A three-part name is
   described in the current database only.
 - A Redshift result is buffered whole by the client before it can be charged, and
-  a Databricks stream is charged per scan once it has arrived: the per-scan byte
-  limit (`server.virtual_duckdb_memory_mib`) is what bounds that one buffer.
+  a Databricks result is charged per fetched part (one statement, or one part of a
+  split `IN` list) once it has arrived: the per-scan byte limit (`server.virtual_duckdb_memory_mib`) is what bounds that one buffer.
 - No IAM authentication for Redshift; no Unity Catalog credential vending.
 - Verified against PostgreSQL 16 standing in for Redshift and a local mock of
   the Databricks API (`scripts/warehouse_it.sh`, run in CI), not against a real
