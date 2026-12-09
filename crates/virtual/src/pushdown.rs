@@ -301,7 +301,9 @@ impl Planner<'_> {
     fn fits(&self, table: &str, c: &str, kind: ScalarKind, v: &Value, range: bool) -> bool {
         match (kind, v) {
             (ScalarKind::Integer, Value::Int(_)) => true,
-            (ScalarKind::Integer, Value::Float(f)) => f.is_finite(),
+            // Past 2^53 DuckDB compares in float8 (2^63-1 and 2^63 are one value) and a warehouse
+            // may compare exactly, dropping rows for good.
+            (ScalarKind::Integer, Value::Float(f)) => f.is_finite() && f.abs() < 2f64.powi(53),
             // One float compares in float8 on every engine, and a list of them is at worst a
             // superset (see `widens`); an integer past 2^24 compares narrower (`float_value`).
             (ScalarKind::Float, Value::Float(f)) => f.is_finite(),

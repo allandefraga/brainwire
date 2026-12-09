@@ -27,6 +27,19 @@
   Snapshots and visibility are unchanged: the RocksDB snapshot is taken at
   BEGIN and the source is pinned at its first use. Queries that mix stored and
   virtual names keep their path.
+- Warehouse sources: the bytes a scan buffers (text rows or Arrow batches) and
+  copies into its DuckDB temp table are charged to the query's memory budget
+  and pool, instead of sitting outside it. A scan the budget refuses fails with
+  the engine's memory-limit error, before the row cap if the budget is smaller.
+  The charge for a scan's temp table is released when the table is dropped (the
+  next statement or bind batch of the transaction, or the end of the
+  transaction), so a sequence of bind batches under a budget passes. A query
+  near its memory limit that read a large warehouse scan can now fail with a
+  memory-limit error where 0.33 passed; results are never wrong. The pages
+  `vgraph materialize` copies are not charged to a query budget.
+- Warehouse sources: an integer column compared with a float literal of
+  magnitude 2^53 or more is no longer pushed to the warehouse, which could drop
+  rows DuckDB keeps; the comparison runs locally.
 
 ## 0.33.0-beta.1 — experimental candidate
 

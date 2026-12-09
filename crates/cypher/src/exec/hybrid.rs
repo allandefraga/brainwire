@@ -107,6 +107,9 @@ pub struct FragmentControl<'a> {
     pub charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
     /// Bytes kept until the fragment ends (the attachment's per-entity id table).
     pub keep: &'a dyn Fn(usize) -> Result<(), ExecError>,
+    /// A lease for bytes held until it drops (a warehouse scan's temp table), counted against the
+    /// query's memory allowance and pool.
+    pub lease: &'a dyn Fn(usize) -> Result<QueryOutputLease, ExecError>,
 }
 
 /// Per label or relationship type a fragment reads: the properties its rows must carry (design
@@ -622,12 +625,14 @@ fn control<'a>(
     ctx: &Context<'_, '_>,
     charge: &'a dyn Fn(usize) -> Result<(), ExecError>,
     keep: &'a dyn Fn(usize) -> Result<(), ExecError>,
+    lease: &'a dyn Fn(usize) -> Result<QueryOutputLease, ExecError>,
 ) -> FragmentControl<'a> {
     FragmentControl {
         deadline: SharedDeadline::new(ctx.budget.deadline()),
         cancel: ctx.budget.cancellation(),
         charge,
         keep,
+        lease,
     }
 }
 
@@ -889,6 +894,12 @@ pub(super) fn flush(
 
 /// Charges a fragment row while it is converted, without keeping the charge: what it becomes
 /// is retained by the arena (or the batch), and the rest is gone once the row is.
+fn leaser<'c>(
+    ctx: &'c Context<'_, '_>,
+) -> impl Fn(usize) -> Result<QueryOutputLease, ExecError> + 'c {
+    |bytes| ctx.budget.lease(bytes)
+}
+
 fn transient<'c>(ctx: &'c Context<'_, '_>) -> impl Fn(usize) -> Result<(), ExecError> + 'c {
     |bytes| {
         let _scope = ctx.budget.scope();
@@ -967,7 +978,8 @@ fn join(
     if !buffer.keys.is_empty() {
         let charge = transient(ctx);
         let keep = |bytes| kept.keep(bytes);
-        let control = control(ctx, &charge, &keep);
+        let lease = leaser(ctx);
+        let control = control(ctx, &charge, &keep, &lease);
         let mut attach = run.attach.borrow_mut();
         attach.fragment(
             &remote.query,
@@ -1088,7 +1100,8 @@ fn anchor(
     {
         let charge = transient(ctx);
         let keep = |bytes| kept.keep(bytes);
-        let control = control(ctx, &charge, &keep);
+        let lease = leaser(ctx);
+        let control = control(ctx, &charge, &keep, &lease);
         let mut attach = run.attach.borrow_mut();
         let boundary = remote.boundary.as_ref().map(|b| b.var.as_str());
         attach.fragment(
@@ -2642,11 +2655,13 @@ pub(super) fn run_whole(
         budget.set_cancellation(flag);
     }
     let charge = |bytes: usize| budget.retain(bytes);
+    let lease = |bytes: usize| budget.lease(bytes);
     let control = FragmentControl {
         deadline: SharedDeadline::new(budget.deadline()),
         cancel: budget.cancellation(),
         charge: &charge,
         keep: &charge,
+        lease: &lease,
     };
     let mut output = QueryOutput {
         fields: vec![],
@@ -2691,11 +2706,13 @@ pub(super) fn stream_whole(
         budget.charge(bytes)
     };
     let keep = |bytes: usize| budget.retain(bytes);
+    let lease = |bytes: usize| budget.lease(bytes);
     let control = FragmentControl {
         deadline: SharedDeadline::new(budget.deadline()),
         cancel: budget.cancellation(),
         charge: &charge,
         keep: &keep,
+        lease: &lease,
     };
     let mut sink = |row: Vec<Out>| -> Result<bool, ExecError> {
         let bytes = Budget::output_bytes(&row);

@@ -189,6 +189,9 @@ For each table reference, a `SELECT` of the columns the mapping uses, with:
   locally, and a string equality is never sent with a `LIMIT`;
 - nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns;
+- on an integer column, a float literal only below 2^53 in magnitude: past it DuckDB
+  compares in double (2^63-1 and 2^63 are one value) and a warehouse may compare
+  exactly, dropping rows DuckDB keeps; such a comparison is filtered locally;
 - on a `REAL` column (`FLOAT` on Databricks), an integer only up to 2^24 in
   magnitude: DuckDB compares a `REAL` with an integer in single precision,
   Redshift and Databricks in double, so `weight = 16777217` would drop a
@@ -291,8 +294,17 @@ grouped rows, so the cap bounds the groups, not the table:
 restricted reader, a string key, a join) still fetches the rows it reads.
 
 The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
-rows × row width per scan, outside the query memory budget. Lower
-`virtual_warehouse_max_rows` for wide tables. A scan also fails once more than
+rows × row width per scan. Lower `virtual_warehouse_max_rows` for wide tables.
+The bytes of each fetched batch (the text rows or Arrow batches, by their size
+in memory, with 16 bytes per cell) are also charged to the query's memory budget
+(the `[memory]` budget and its shared pool) before DuckDB copies them: once
+for the buffer while it loads, and once each for the staging table and the temp
+table they become. The staging and temp tables' charge is released when the
+tables are really freed (DuckDB frees a dropped table at the next commit), which
+is when the next statement or bind batch of the transaction loads
+its scans, or when the transaction ends. A scan the budget refuses fails with the
+engine's memory-limit error (`Neo.TransientError.General.MemoryPressure`),
+before the row cap if the budget is smaller. A scan also fails once more than
 `server.virtual_duckdb_memory_mib` bytes have been downloaded: on Databricks
 while its Arrow chunks arrive, and the remaining chunks are not fetched; on
 Redshift only once the result has arrived, because the client receives a
@@ -428,7 +440,9 @@ Limits:
 - Redshift names are matched as written: use the lowercase names Redshift
   stores (it folds unquoted identifiers to lowercase). A three-part name is
   described in the current database only.
-- Memory a scan buffers is not charged to the query budget (see the row cap).
+- A Redshift result is buffered whole by the client before it can be charged, and
+  a Databricks result is charged per fetched part (one statement, or one part of a
+  split `IN` list) once it has arrived: the per-scan byte limit (`server.virtual_duckdb_memory_mib`) is what bounds that one buffer.
 - No IAM authentication for Redshift; no Unity Catalog credential vending.
 - Verified against PostgreSQL 16 standing in for Redshift and a local mock of
   the Databricks API, with Delta versions, history and a change data feed
