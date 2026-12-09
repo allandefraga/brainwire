@@ -1371,7 +1371,16 @@ fn a_cancellation_interrupts_a_running_fragment_and_a_whole_query() {
             &mut |_, _, _| true,
         );
         setter.join().unwrap();
-        assert!(matches!(result, Err(ExecError::TimedOut)), "{q}: {result:?}");
+        // A whole query streams (rule 5): the flag ends it as RESET ends any streamed RUN, quietly
+        // (the session discards it); the materialized one fails with the deadline's error.
+        if q.contains("Customer") {
+            assert!(matches!(result, Err(ExecError::TimedOut)), "{q}: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+                "{q}: {result:?}"
+            );
+        }
         assert!(started.elapsed() < Duration::from_secs(5), "{q}: {:?}", started.elapsed());
     }
 }
@@ -1738,6 +1747,74 @@ mod bolt {
             }
         }
         assert_eq!(n, 7 * 9usize.pow(3));
+    }
+
+    /// A query that reads only the attached graph runs whole, as on a plain virtual graph, and
+    /// pages the same way: RUN answers before the statement ends and a RESET stops it, while
+    /// DuckDB still computes its first row and while it waits on its consumer after a PULL.
+    #[test]
+    fn reset_interrupts_an_all_virtual_run_over_bolt() {
+        use brainwire_bolt::message::{Request, Response};
+        let fx = fixture(Kind::File).unwrap();
+        let mut session = session(&fx);
+        let cross = |n: usize| {
+            (0..n)
+                .map(|i| format!("(x{i}:Order)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        for (orders, pull) in [(12, false), (6, true)] {
+            let started = Instant::now();
+            let reply = session.handle(Request::Run {
+                query: format!(
+                    "MATCH {} RETURN x0.entity_id AS o, x1.status AS s",
+                    cross(orders)
+                ),
+                params: PackValue::Map(vec![]),
+                extra: PackValue::Map(vec![]),
+            });
+            assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+            drop(reply);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "RUN waited for the statement"
+            );
+            if pull {
+                let reply = session.handle(Request::Pull {
+                    extra: PackValue::Map(vec![("n".into(), PackValue::Int(10))]),
+                });
+                let records = reply
+                    .iter()
+                    .filter(|r| matches!(r, Response::Record(_)))
+                    .count();
+                assert_eq!(records, 10, "{reply:?}");
+                drop(reply);
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let reset = Instant::now();
+            let reply = session.handle(Request::Reset);
+            assert!(matches!(reply[0], Response::Success(_)), "{reply:?}");
+            drop(reply);
+            assert!(
+                reset.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                reset.elapsed()
+            );
+        }
+        session.handle(Request::Run {
+            query: "MATCH (o:Order {status:'ok'}) RETURN count(o) AS n".into(),
+            params: PackValue::Map(vec![]),
+            extra: PackValue::Map(vec![]),
+        });
+        let reply = session.handle(Request::Pull {
+            extra: PackValue::Map(vec![]),
+        });
+        assert_eq!(
+            reply[0],
+            Response::Record(vec![PackValue::Int(4)]),
+            "{reply:?}"
+        );
     }
 }
 
@@ -2208,7 +2285,7 @@ fn a_paged_run_charges_what_it_keeps_per_distinct_virtual_node() {
 /// Queries that page (no aggregation, ordering, DISTINCT, SKIP/LIMIT or writes) run through
 /// the lazy path and return the oracle's rows (as a multiset) for the three readers: the
 /// streaming bind join, the virtual anchor, projections and the arena's property drop.
-/// (Queries that read only the attached graph run whole and are materialized.)
+/// (Queries that read only the attached graph run whole: `WHOLE_CORPUS`.)
 const LAZY_CORPUS: &[&str] = &[
     "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o, o.status AS s",
     "MATCH (c:Customer)<-[r:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, o, r",
@@ -2227,13 +2304,22 @@ fn lazy_rows(
     q: &str,
     visibility: Option<ReadVisibility>,
 ) -> (Result<Vec<String>, ExecError>, bool) {
+    lazy_rows_with(fx, q, &BTreeMap::new(), visibility)
+}
+
+fn lazy_rows_with(
+    fx: &Fx,
+    q: &str,
+    params: &BTreeMap<String, Value>,
+    visibility: Option<ReadVisibility>,
+) -> (Result<Vec<String>, ExecError>, bool) {
     use std::sync::atomic::AtomicBool;
     let db = fx.dbs().get("crm").unwrap();
     let mut t = hybrid_txn(fx, &db, visibility, ExecutionLimits::default());
     let mut got = vec![];
     let result = t.run_lazy_leased_with_access(
         q,
-        &BTreeMap::new(),
+        params,
         brainwire_cypher::QueryAccess::UNRESTRICTED,
         &mut |_| true,
         Arc::new(AtomicBool::new(false)),
@@ -2570,4 +2656,123 @@ fn repeated_virtual_nodes_and_relationships_are_charged_once() {
         "{result:?}"
     );
     assert_eq!(n, 2 * 9usize.pow(5));
+}
+
+/// Queries that read only the attached graph (rule 5): run whole, as one SQL statement, they
+/// page like a plain virtual graph's, aggregates, sorts and `DISTINCT` included (DuckDB
+/// computes them; the rows stream).
+const WHOLE_CORPUS: &[&str] = &[
+    "MATCH (o:Order) RETURN o.entity_id AS o, o.status AS s, o.amount AS a",
+    "MATCH (o:Order)-[r:CONTAINS]->(i:Item) RETURN o, r, i",
+    "MATCH (o:Order) WHERE o.amount > 15 RETURN o.status AS s, count(*) AS n ORDER BY s",
+    "MATCH (o:Order)-[:CONTAINS]->(i:Item) RETURN o.entity_id AS o, count(i) AS n ORDER BY o",
+    "MATCH (o:Order) RETURN DISTINCT o.status AS s ORDER BY s",
+    "MATCH (o:Order {status: $st}) RETURN o.entity_id AS o",
+    "MATCH (o:Order) WITH o WHERE o.amount IS NULL OR o.amount < 25 RETURN o.entity_id AS o ORDER BY o SKIP 1 LIMIT 3",
+    "MATCH (p:Payment) RETURN p.entity_id AS p, p.amount AS a",
+];
+
+/// Every all-virtual query pages and returns the oracle's rows (in order when the query
+/// orders them) for the three readers; mixed stored/virtual queries keep their path: the
+/// ordered and aggregating ones are materialized and equal the oracle as before.
+#[test]
+fn all_virtual_queries_page_and_match_the_oracle() {
+    let fx = fixture(Kind::File).unwrap();
+    let params = BTreeMap::from([("st".to_string(), Value::Str("late".into()))]);
+    for (reader, v) in readers() {
+        for q in WHOLE_CORPUS {
+            let want = run(&fx, "oracle", q, &params, v.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let (got, streamed) = lazy_rows_with(&fx, q, &params, v.clone());
+            let got = got.unwrap_or_else(|e| panic!("{reader}: {q}: {e}"));
+            assert!(streamed, "{reader}: {q}: not paged");
+            if q.contains("ORDER BY") {
+                assert_eq!(got, want, "{reader}: {q}");
+            } else {
+                assert_eq!(
+                    sorted(Ok(got)).unwrap(),
+                    sorted(Ok(want)).unwrap(),
+                    "{reader}: {q}"
+                );
+            }
+        }
+        for q in CORPUS
+            .iter()
+            .filter(|q| q.contains("Customer") || q.contains("Account"))
+        {
+            if !q.contains("ORDER BY") {
+                continue;
+            }
+            let (got, streamed) = lazy_rows(&fx, q, v.clone());
+            assert!(
+                !streamed && got.is_ok(),
+                "{reader}: {q}: should stay materialized"
+            );
+            assert_eq!(
+                run(&fx, "crm", q, &BTreeMap::new(), v.clone()).unwrap(),
+                run(&fx, "oracle", q, &BTreeMap::new(), v.clone()).unwrap(),
+                "{reader}: {q}"
+            );
+        }
+    }
+}
+
+/// An all-virtual RUN over 10,000,000 rows of a generated DuckDB file pages within 4 MiB of
+/// query memory, where the materialized RUN fails with the memory limit.
+#[test]
+fn a_ten_million_row_all_virtual_run_pages_within_a_small_memory_limit() {
+    use std::sync::atomic::AtomicBool;
+    const ROWS: usize = 10_000_000;
+    let mut fx = fixture(Kind::File).unwrap();
+    fx.dbs = None;
+    let file = fx
+        .config
+        .server
+        .data_dir
+        .parent()
+        .unwrap()
+        .join("lake.duckdb");
+    duckdb::Connection::open(&file)
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO orders SELECT 'b' || i, NULL, 'bulk', i, NULL FROM range({ROWS}) t(i);"
+        ))
+        .unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    let db = fx.dbs().get("crm").unwrap();
+    let limits = ExecutionLimits {
+        memory_bytes: 4 << 20,
+        ..ExecutionLimits::default()
+    };
+    let q = "MATCH (o:Order {status:'bulk'}) RETURN o.entity_id AS o, o.amount AS a";
+    let mut t = hybrid_txn(&fx, &db, None, limits);
+    assert!(
+        matches!(
+            t.run(q, &BTreeMap::new()),
+            Err(ExecError::MemoryLimit { .. })
+        ),
+        "the materialized result should not fit"
+    );
+    let mut t = hybrid_txn(&fx, &db, None, limits);
+    let (mut n, mut sum) = (0usize, 0i64);
+    let result = t.run_lazy_leased_with_access(
+        q,
+        &BTreeMap::new(),
+        brainwire_cypher::QueryAccess::UNRESTRICTED,
+        &mut |_| true,
+        Arc::new(AtomicBool::new(false)),
+        &mut |row, _, _| {
+            n += 1;
+            if let Out::Value(Value::Int(a)) = row[1] {
+                sum += a;
+            }
+            true
+        },
+    );
+    assert!(
+        matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+        "{result:?}"
+    );
+    assert_eq!(n, ROWS);
+    assert_eq!(sum, (ROWS as i64 - 1) * ROWS as i64 / 2);
 }

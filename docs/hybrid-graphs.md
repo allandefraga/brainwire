@@ -150,8 +150,8 @@ How a `MATCH` runs:
   the virtual graph, when every clause is `MATCH`, `UNWIND`, `WITH` or
   `RETURN`, it names at least one label, every label and relationship type it
   names belongs to the attached graph (no stored name, no link), every
-  relationship is typed, and it has no pattern predicate. Its result is
-  materialized (see Paging below).
+  relationship is typed, and it has no pattern predicate. Its result pages
+  as on a plain virtual graph (see Paging below).
 - Without `ORDER BY`, rows come in the order the source returns them, not in
   the order of the rows that drove the join (Cypher promises no order).
 
@@ -188,9 +188,14 @@ never key values.
   stored label or type added after attach with an attached name
   (`db apply-ontology`, `cypher --ontology`) keeps the attachment failed, and queries
   naming that name fail too, instead of one side winning.
-- **Paging.** A RUN streams by PULL, as on a stored graph, when all of these
-  hold: it does not run whole on the attached graph (above); it has one part
-  (no `UNION`); no `WITH` or `RETURN` aggregates, sorts (`ORDER BY`),
+- **Paging.** A query that runs whole on the attached graph (above) streams by
+  PULL as on a plain virtual graph, whatever it aggregates, sorts or limits
+  (DuckDB computes that inside the statement): RUN answers before the
+  statement's first row, the statement's cursor is read as the client pulls,
+  and memory follows the page, plus about 70 bytes per distinct virtual node or
+  relationship returned whole (the id table), charged to the query budget.
+  Any other RUN streams by PULL, as on a stored graph, when all of these
+  hold: it has one part (no `UNION`); no `WITH` or `RETURN` aggregates, sorts (`ORDER BY`),
   deduplicates (`DISTINCT`) or uses `SKIP` or `LIMIT`; it does not write; it is
   not `EXPLAIN` or a catalog procedure. So, when the rest holds, a query that
   names no label at all (`UNWIND range(1, 1000000) AS x RETURN x`), one with a
@@ -201,8 +206,7 @@ never key values.
   relationship keeps an identity entry (about 200 bytes, charged to the query
   budget) for the RUN, and the fragment's own id table (about 70 bytes per
   entity) while it runs.
-  Every other RUN, including every query that runs whole on the attached
-  graph, is materialized within the query memory budget.
+  Every other RUN is materialized within the query memory budget.
 - **Deadlines and cancellation.** In a paged RUN, a client that stops pulling
   pauses the fragment: DuckDB is idle and the source connection and pinned
   snapshot are held, as a stored result holds its snapshot; time spent waiting
@@ -210,11 +214,9 @@ never key values.
   DISCARD, closing the session, the transaction deadline and the server's
   cancellation flag end it, and the source restarts on the same snapshot. A
   materialized RUN is ended by the query and transaction deadlines and the
-  cancellation flag; RESET reaches it only after its statement ends (for a
-  query that runs whole on the attached graph, after the whole SQL statement
-  has run). A warehouse scan a fragment is fetching is cancelled in the
-  warehouse by the same deadlines and flag, and no scan starts once they have
-  fired.
+  cancellation flag; RESET reaches it only after its statement ends. A
+  warehouse scan a fragment is fetching is cancelled in the warehouse by the
+  same deadlines and flag, and no scan starts once they have fired.
 - A labeled, typed stored-only query on a hybrid graph runs as on a stored
   graph and never pins the source.
 
@@ -236,8 +238,7 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 - `OPTIONAL MATCH` that binds new stored and virtual variables together;
 - non-constant property maps on virtual nodes.
 
-Not built yet: paging of queries that run whole on the attached graph (they
-are materialized), writes in a statement that reads a virtual label,
+Not built yet: writes in a statement that reads a virtual label,
 `PROFILE`,
 prefetching the next bind batch while one is joined (measured as not worth it
 yet, see the benchmark README), several attached graphs, row-count estimates

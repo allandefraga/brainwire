@@ -218,13 +218,17 @@ pub trait Attachments: Send {
         control: &FragmentControl<'_>,
         row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
     ) -> Result<(), ExecError>;
-    /// A query that reads only the attached graph, run whole by its own translator (rule 5).
+    /// A query that reads only the attached graph, run whole by its own translator (rule 5):
+    /// `fields` gets its columns before the source is read (`false` reads nothing), then each
+    /// row goes to `row` until it returns `false`.
     fn whole(
         &mut self,
         query: &Query,
         params: &BTreeMap<String, Value>,
         control: &FragmentControl<'_>,
-    ) -> Result<QueryOutput, ExecError>;
+        fields: &mut dyn FnMut(&[String]) -> bool,
+        row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
+    ) -> Result<(), ExecError>;
     /// Pins the source (when not pinned yet) or says why it cannot be read: called before a
     /// plan with remote operators runs, so a query reading the attached graph fails even when
     /// no fragment would run (a bind join without keys).
@@ -2624,7 +2628,7 @@ fn access_name(a: &Access) -> &'static str {
     }
 }
 
-/// Rule 5: a query that reads only the attached graph runs whole on it.
+/// Rule 5: a query that reads only the attached graph runs whole on it, materialized.
 pub(super) fn run_whole(
     run: &Run,
     query: &Query,
@@ -2644,9 +2648,68 @@ pub(super) fn run_whole(
         charge: &charge,
         keep: &charge,
     };
-    let output = run.attach.borrow_mut().whole(query, params, &control)?;
-    for row in &output.rows {
-        budget.output(row)?;
-    }
+    let mut output = QueryOutput {
+        fields: vec![],
+        rows: vec![],
+    };
+    run.attach.borrow_mut().whole(
+        query,
+        params,
+        &control,
+        &mut |fields| {
+            output.fields = fields.to_vec();
+            true
+        },
+        &mut |row| {
+            budget.output(&row)?;
+            output.rows.push(row);
+            Ok(true)
+        },
+    )?;
     Ok(output)
+}
+
+/// Rule 5 in a lazy RUN: the whole-query statement streams to `rows` as the client pulls, as
+/// on a plain virtual graph. A row is charged while it is converted and leaves with its own
+/// output lease; only the attachment's id table (`keep`) stays charged until the RUN ends.
+/// Time inside `rows` (waiting for PULL) does not count against the deadline.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_whole(
+    run: &Run,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+    limits: ExecutionLimits,
+    reservation: Option<&budget::Reservation>,
+    cancellation: Arc<AtomicBool>,
+    fields: &mut dyn FnMut(&[String]) -> bool,
+    rows: &mut dyn FnMut(Vec<Out>, usize, super::QueryOutputLease) -> bool,
+) -> Result<(), ExecError> {
+    let budget = Budget::new(limits, reservation);
+    budget.set_cancellation(cancellation);
+    let charge = |bytes: usize| {
+        let _scope = budget.scope();
+        budget.charge(bytes)
+    };
+    let keep = |bytes: usize| budget.retain(bytes);
+    let control = FragmentControl {
+        deadline: SharedDeadline::new(budget.deadline()),
+        cancel: budget.cancellation(),
+        charge: &charge,
+        keep: &keep,
+    };
+    let mut sink = |row: Vec<Out>| -> Result<bool, ExecError> {
+        let bytes = Budget::output_bytes(&row);
+        let _scope = budget.scope();
+        budget.charge(bytes)?;
+        let lease = budget.output_lease(bytes)?;
+        control.deadline.pause();
+        let waited = std::time::Instant::now();
+        let more = rows(row, bytes, lease);
+        budget.extend_deadline(waited.elapsed());
+        control.deadline.set(budget.deadline());
+        Ok(more)
+    };
+    run.attach
+        .borrow_mut()
+        .whole(query, params, &control, fields, &mut sink)
 }

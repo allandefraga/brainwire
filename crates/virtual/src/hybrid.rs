@@ -312,7 +312,7 @@ mod runtime {
     use brainwire_cypher::exec::hybrid::{
         AttachedType, Attachments, ColumnKind, FragmentControl, FragmentExplain, Kept,
     };
-    use brainwire_cypher::{ExecError, Out, QueryOutput};
+    use brainwire_cypher::{ExecError, Out};
     use std::borrow::Cow;
     use std::sync::Arc;
 
@@ -665,6 +665,7 @@ mod runtime {
                 params,
                 keys.map(|k| (k, integer)),
                 control,
+                &mut |_| true,
                 &mut |out| match row(out) {
                     Ok(more) => Ok(more),
                     Err(e) => {
@@ -684,7 +685,9 @@ mod runtime {
             query: &Query,
             params: &BTreeMap<String, Value>,
             control: &FragmentControl<'_>,
-        ) -> Result<QueryOutput, ExecError> {
+            fields: &mut dyn FnMut(&[String]) -> bool,
+            row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
+        ) -> Result<(), ExecError> {
             let attached = Arc::clone(&self.attached);
             let graph = attached
                 .graph
@@ -692,22 +695,28 @@ mod runtime {
                 .map_err(|e| unavailable(&attached.name, e))?;
             let mapping = graph.mapping().clone();
             let txn = self.txn()?;
-            let mut rows = vec![];
-            let fields = txn
-                .run_mapped(
-                    &mapping,
-                    &FragmentExtra::default(),
-                    query,
-                    params,
-                    None,
-                    control,
-                    &mut |out| {
-                        rows.push(out);
-                        Ok(true)
-                    },
-                )
-                .map_err(exec)?;
-            Ok(QueryOutput { fields, rows })
+            let mut failed = None;
+            let result = txn.run_mapped(
+                &mapping,
+                &FragmentExtra::default(),
+                query,
+                params,
+                None,
+                control,
+                fields,
+                &mut |out| match row(out) {
+                    Ok(more) => Ok(more),
+                    Err(e) => {
+                        failed = Some(e);
+                        Err(VirtualError::Cancelled)
+                    }
+                },
+            );
+            match (result, failed) {
+                (_, Some(e)) => Err(e),
+                (Ok(_), None) => Ok(()),
+                (Err(e), None) => Err(exec(e)),
+            }
         }
         fn explain(
             &mut self,

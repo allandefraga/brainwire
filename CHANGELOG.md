@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Hybrid graphs: a query that reads only attached (virtual) labels, and so runs
+  whole on the attached graph as one SQL statement, now pages by PULL as it
+  does on a plain virtual graph: RUN answers before the first row, the
+  statement's cursor is read as the client pulls, a Bolt RESET or DISCARD
+  stops it while it runs or waits for the client, and memory follows the page
+  instead of the result (a 10,000,000-row RUN passes within 4 MiB of query
+  memory, where the materialized RUN failed with the memory-limit error).
+  Snapshots and visibility are unchanged: the RocksDB snapshot is taken at
+  BEGIN and the source is pinned at its first use. Queries that mix stored and
+  virtual names keep their path.
+
 ## 0.33.0-beta.1 — experimental candidate
 
 - `UNWIND $list AS x MATCH (n:Label {entity_id: x})` (and `x.field` for a list
