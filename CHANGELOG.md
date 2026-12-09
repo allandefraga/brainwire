@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.33.0-beta.1 — experimental candidate
+
 - `UNWIND $list AS x MATCH (n:Label {entity_id: x})` (and `x.field` for a list
   of maps) resolves the keys 1,024 at a time, and reads the matched rows 128
   per multi-get, through the same path as `WHERE n.entity_id IN $list`;
