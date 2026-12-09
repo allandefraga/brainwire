@@ -83,6 +83,9 @@ pub(super) enum Op {
     },
     /// An island of a hybrid graph's `MATCH`, run on the attached virtual graph.
     Remote(Box<super::hybrid::RemotePlan>),
+    /// A hybrid graph's `MATCH` whose unlabeled nodes or untyped relationships range over
+    /// several backings: one branch per backing, each row through every branch.
+    Alternatives(Box<super::hybrid::AlternativesPlan>),
 }
 
 impl Op {
@@ -318,6 +321,9 @@ pub(super) struct Planner<'c, 'a, 'db> {
     pub(super) hidden: usize,
     /// Node variables bound to virtual nodes (hybrid graphs).
     pub(super) virtual_vars: BTreeSet<String>,
+    /// Node variables bound to a stored node in some rows and a virtual one in others (an
+    /// unlabeled node of [`Op::Alternatives`]); also in `virtual_vars`.
+    pub(super) mixed_vars: BTreeSet<String>,
     /// Remote operators planned so far.
     pub(super) remotes: usize,
     /// Hybrid graphs: the properties each variable name is read for (`None`: read whole).
@@ -453,6 +459,7 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
         vars: Vars::default(),
         hidden: 0,
         virtual_vars: BTreeSet::new(),
+        mixed_vars: BTreeSet::new(),
         remotes: 0,
         needs: if ctx.hybrid.is_some() {
             super::hybrid::needs(query)
@@ -477,6 +484,12 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
     }
     if parts.len() > 1 && parts.iter().any(|p| p.ops.iter().any(Op::is_write)) {
         return Err(unsupported("writes inside UNION"));
+    }
+    // An unlabeled pattern of a writing statement can reach the attached graph too.
+    if planner.remotes > 0 && parts.iter().any(|p| p.ops.iter().any(Op::is_write)) {
+        return Err(super::hybrid::unsupported(
+            "writes in a statement that reads a virtual label",
+        ));
     }
     if planner.remotes > 0 {
         for part in &mut parts {

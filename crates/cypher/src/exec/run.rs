@@ -413,6 +413,7 @@ pub(super) fn stream(
         Op::Remote(remote) => super::hybrid::remote(ctx, remote, rest, row, &mut |row| {
             stream(ctx, rest, row, emit)
         }),
+        Op::Alternatives(alt) => super::hybrid::alternatives(ctx, alt, rest, row, emit),
         Op::Unwind { expr, slot } => {
             let _scope = ctx.budget.scope();
             match eval(expr, &row, ctx)? {

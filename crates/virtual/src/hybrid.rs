@@ -1,5 +1,5 @@
-//! Hybrid graphs (docs/design/2026-12-04-hybrid-graphs.md, M1): a stored graph attaches one
-//! virtual graph, and links join a stored label to a virtual one by key. The definition lives
+//! Hybrid graphs (docs/design/2026-12-04-hybrid-graphs.md): a stored graph attaches one or
+//! more virtual graphs, and links join a stored label to a virtual one by key. The definition lives
 //! in `<data_dir>/.hybrid/<graph>.json`; nothing changes in the stored graph's store.
 use crate::mapping::{Endpoint, MappingError, VertexTable, VirtualMapping};
 use crate::translate::STORED_TABLE;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct HybridDefinition {
     pub version: String,
-    /// The attached virtual graphs (M1: exactly one).
+    /// The attached virtual graphs; their labels and types never share a name.
     pub attach: Vec<String>,
     #[serde(default)]
     pub links: Vec<Link>,
@@ -79,12 +79,12 @@ impl HybridDefinition {
         serde_json::from_str(text).map_err(|e| MappingError(e.to_string()))
     }
 
-    /// Checks the definition against the attached mapping and the stored graph's labels and
-    /// relationship types: one label, one backing; each link has exactly one stored endpoint,
-    /// of one column.
+    /// Checks the definition against the attached mappings (by graph name) and the stored
+    /// graph's labels and relationship types: one label, one backing, across every attached
+    /// graph; each link has exactly one stored endpoint, of one column.
     pub fn validate(
         &self,
-        mapping: &VirtualMapping,
+        mappings: &BTreeMap<String, VirtualMapping>,
         stored_labels: &BTreeSet<String>,
         stored_types: &BTreeSet<String>,
     ) -> Result<(), MappingError> {
@@ -94,31 +94,71 @@ impl HybridDefinition {
                 self.version
             ));
         }
-        let [graph] = self.attach.as_slice() else {
-            return err("attach exactly one virtual graph (M1)");
-        };
-        for v in &mapping.nodes {
-            if stored_labels.contains(&v.label) {
-                return err(format!(
-                    "label {} is both stored and in virtual graph {graph}",
-                    v.label
-                ));
-            }
+        if self.attach.is_empty() {
+            return err("attach at least one virtual graph");
         }
-        for e in &mapping.edges {
-            if stored_types.contains(&e.rel_type) {
-                return err(format!(
-                    "relationship type {} is both stored and in virtual graph {graph}",
-                    e.rel_type
-                ));
+        // Per label and per relationship type, the attached graph that declares it; a name
+        // belongs to one attached graph whatever its kind (and is never both a stored name and
+        // an attached one).
+        let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut types: BTreeMap<&str, &str> = BTreeMap::new();
+        let stored_name = |n: &String| stored_labels.contains(n) || stored_types.contains(n);
+        for (i, graph) in self.attach.iter().enumerate() {
+            if self.attach[..i].contains(graph) {
+                return err(format!("virtual graph {graph} is attached twice"));
+            }
+            let Some(mapping) = mappings.get(graph) else {
+                return err(format!("virtual graph {graph} is not defined"));
+            };
+            for v in &mapping.nodes {
+                if stored_name(&v.label) {
+                    return err(format!(
+                        "label {} is both stored and in virtual graph {graph}",
+                        v.label
+                    ));
+                }
+                if let Some(other) = labels.insert(&v.label, graph) {
+                    return err(format!(
+                        "label {} is in virtual graphs {other} and {graph}",
+                        v.label
+                    ));
+                }
+                if let Some(other) = types.get(v.label.as_str()).filter(|g| **g != graph) {
+                    return err(format!(
+                        "{} is a label in virtual graph {graph} and a relationship type in {other}",
+                        v.label
+                    ));
+                }
+            }
+            for e in &mapping.edges {
+                if stored_name(&e.rel_type) {
+                    return err(format!(
+                        "relationship type {} is both stored and in virtual graph {graph}",
+                        e.rel_type
+                    ));
+                }
+                if let Some(other) = labels.get(e.rel_type.as_str()).filter(|g| **g != graph) {
+                    return err(format!(
+                        "{} is a relationship type in virtual graph {graph} and a label in {other}",
+                        e.rel_type
+                    ));
+                }
+                if let Some(other) = types.insert(&e.rel_type, graph) {
+                    if other != graph {
+                        return err(format!(
+                            "relationship type {} is in virtual graphs {other} and {graph}",
+                            e.rel_type
+                        ));
+                    }
+                }
             }
         }
         let mut seen = BTreeSet::new();
         for l in &self.links {
             ident("link type", &l.rel_type)?;
             if !seen.insert(&l.rel_type)
-                || mapping.edge(&l.rel_type).is_some()
-                || mapping.vertex(&l.rel_type).is_some()
+                || types.contains_key(l.rel_type.as_str())
+                || labels.contains_key(l.rel_type.as_str())
                 || stored_types.contains(&l.rel_type)
                 || stored_labels.contains(&l.rel_type)
             {
@@ -127,12 +167,15 @@ impl HybridDefinition {
                     l.rel_type
                 ));
             }
-            if &l.graph != graph {
+            let Some(mapping) = mappings
+                .get(&l.graph)
+                .filter(|_| self.attach.contains(&l.graph))
+            else {
                 return err(format!(
-                    "link {} names virtual graph {}, not the attached {graph}",
+                    "link {} names virtual graph {}, which is not attached",
                     l.rel_type, l.graph
                 ));
-            }
+            };
             if l.table.is_empty() || l.key.is_empty() {
                 return err(format!("link {} needs a table and a key", l.rel_type));
             }
@@ -184,52 +227,74 @@ impl HybridDefinition {
         Ok(())
     }
 
-    /// Names both the stored catalog and the attachment use (a stored label or type added
+    /// Names both the stored catalog and an attachment use (a stored label or type added
     /// after attach): neither side may win silently.
     pub fn clashes(
         &self,
-        mapping: &VirtualMapping,
+        mappings: &BTreeMap<String, VirtualMapping>,
         stored_labels: &BTreeSet<String>,
         stored_types: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         let stored = |n: &String| stored_labels.contains(n) || stored_types.contains(n);
-        mapping
-            .nodes
+        self.attach
             .iter()
-            .map(|n| &n.label)
-            .chain(mapping.edges.iter().map(|e| &e.rel_type))
+            .filter_map(|g| mappings.get(g))
+            .flat_map(|m| {
+                m.nodes
+                    .iter()
+                    .map(|n| &n.label)
+                    .chain(m.edges.iter().map(|e| &e.rel_type))
+            })
             .chain(self.links.iter().map(|l| &l.rel_type))
             .filter(|n| stored(n))
             .cloned()
             .collect()
     }
 
-    /// The attached mapping plus each link as an edge and each stored endpoint label as a
-    /// pseudo vertex ([`STORED_TABLE`]): what a fragment translates against.
-    pub fn fragment_mapping(&self, mapping: &VirtualMapping) -> VirtualMapping {
-        let mut m = mapping.clone();
-        for l in &self.links {
-            let stored = l.stored(mapping);
-            if m.vertex(&stored.label).is_none() {
-                m.nodes.push(VertexTable {
-                    label: stored.label.clone(),
-                    table: STORED_TABLE.into(),
-                    key: vec!["bw:key".into()],
-                    properties: BTreeMap::new(),
-                    acl: None,
-                });
-            }
-            m.edges.push(crate::mapping::EdgeTable {
-                rel_type: l.rel_type.clone(),
-                table: l.table.clone(),
-                key: l.key.clone(),
-                source: l.source.clone(),
-                target: l.target.clone(),
-                properties: l.properties.clone(),
+    /// Attached graph `graph`'s mapping plus its links as edges and each stored endpoint label
+    /// as a pseudo vertex ([`STORED_TABLE`]): what a fragment translates against. `only`
+    /// keeps the links whose type it holds (all of them when `None`).
+    pub fn fragment_mapping(
+        &self,
+        graph: &str,
+        mapping: &VirtualMapping,
+        only: Option<&BTreeSet<String>>,
+    ) -> VirtualMapping {
+        let links = self
+            .links
+            .iter()
+            .filter(|l| l.graph == graph && only.is_none_or(|o| o.contains(&l.rel_type)));
+        with_links(mapping, links)
+    }
+}
+
+/// `mapping` with `links` as edges, each stored endpoint label a pseudo vertex.
+fn with_links<'l>(
+    mapping: &VirtualMapping,
+    links: impl Iterator<Item = &'l Link>,
+) -> VirtualMapping {
+    let mut m = mapping.clone();
+    for l in links {
+        let stored = l.stored(mapping);
+        if m.vertex(&stored.label).is_none() {
+            m.nodes.push(VertexTable {
+                label: stored.label.clone(),
+                table: STORED_TABLE.into(),
+                key: vec!["bw:key".into()],
+                properties: BTreeMap::new(),
+                acl: None,
             });
         }
-        m
+        m.edges.push(crate::mapping::EdgeTable {
+            rel_type: l.rel_type.clone(),
+            table: l.table.clone(),
+            key: l.key.clone(),
+            source: l.source.clone(),
+            target: l.target.clone(),
+            properties: l.properties.clone(),
+        });
     }
+    m
 }
 
 pub fn definitions_dir(data_dir: &Path) -> PathBuf {
@@ -298,7 +363,7 @@ pub fn remove(data_dir: &Path, name: &str) -> Result<bool, MappingError> {
 }
 
 #[cfg(feature = "duckdb")]
-pub use runtime::{Attached, HybridTxn};
+pub use runtime::{Attached, AttachmentState, HybridTxn, Opener};
 
 #[cfg(feature = "duckdb")]
 mod runtime {
@@ -308,49 +373,122 @@ mod runtime {
     use crate::translate::ScalarKind;
     use brainwire_core::acl::ReadVisibility;
     use brainwire_core::value::Value;
-    use brainwire_cypher::ast::{Clause, Pattern, Query};
+    use brainwire_cypher::ast::{Clause, Query};
     use brainwire_cypher::exec::hybrid::{
         AttachedType, Attachments, ColumnKind, FragmentControl, FragmentExplain, Kept,
     };
     use brainwire_cypher::{ExecError, Out};
     use std::borrow::Cow;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    /// A stored graph's attachment, shared by its transactions. `graph` is the attached
-    /// virtual graph, or why it failed to load: then queries reading it fail with
-    /// `DatabaseUnavailable` and stored-only queries still run.
-    pub struct Attached {
-        pub name: String,
-        graph: Result<VirtualGraph, String>,
-        labels: BTreeSet<String>,
-        types: BTreeMap<String, AttachedType>,
-        fragment: VirtualMapping,
+    /// Opens an attached virtual graph by name: how a part that failed at start is retried.
+    pub type Opener = Arc<dyn Fn(&str) -> Result<VirtualGraph, String> + Send + Sync>;
+
+    /// The first retry of a part that failed to open, and the longest wait between retries.
+    const RETRY_FIRST: Duration = Duration::from_secs(1);
+    const RETRY_MAX: Duration = Duration::from_secs(60);
+
+    /// An attached graph opened, with what its links need.
+    struct Open {
+        graph: VirtualGraph,
         extra: FragmentExtra,
         /// Per link type: whether its stored-key column is an integer.
         integer_keys: BTreeMap<String, bool>,
-        /// The attached names are unknown (the definition or the virtual graph's mapping did not
-        /// load): every label and type the stored catalog lacks counts as attached, so queries
-        /// naming them fail instead of matching nothing.
-        unknown: bool,
-        /// Names the stored catalog took after attach: they count as attached (and fail).
-        clashes: BTreeSet<String>,
     }
 
-    impl Attached {
-        /// `mapping` is the attached graph's mapping (known even when the graph failed to
-        /// open); `graph` the opened graph or the failure.
-        pub fn new(
-            def: &HybridDefinition,
+    impl Open {
+        /// Describes each link table: its stored-key column must be a string or an integer.
+        fn new(
+            links: &[Link],
             mapping: &VirtualMapping,
-            graph: Result<VirtualGraph, String>,
+            graph: VirtualGraph,
         ) -> Result<Self, MappingError> {
-            let name = def.attach[0].clone();
+            let mut extra = FragmentExtra::default();
+            let mut integer_keys = BTreeMap::new();
+            for l in links {
+                let cols = graph.describe(&l.table).map_err(|e| {
+                    MappingError(format!("link {}: table '{}': {e}", l.rel_type, l.table))
+                })?;
+                let stored_col = &l.stored(mapping).columns[0];
+                let kind = cols.iter().find(|(c, _)| c == stored_col).ok_or_else(|| {
+                    MappingError(format!(
+                        "link {}: table '{}' has no column '{stored_col}'",
+                        l.rel_type, l.table
+                    ))
+                })?;
+                // A DATE or TIMESTAMP column would fail a batch on a key that is not one.
+                let integer = match kind.1.scalar_kind() {
+                    _ if kind.1 == crate::duck::ColumnType::Temporal => {
+                        return Err(MappingError(format!(
+                            "link {}: column '{stored_col}' is a date or time; use a string or an integer",
+                            l.rel_type
+                        )))
+                    }
+                    Some(ScalarKind::Integer) => true,
+                    Some(ScalarKind::String) => false,
+                    _ => {
+                        return Err(MappingError(format!(
+                            "link {}: column '{stored_col}' must be a string or an integer",
+                            l.rel_type
+                        )))
+                    }
+                };
+                integer_keys.insert(l.rel_type.clone(), integer);
+                extra.add_table(&l.table, &cols);
+            }
+            Ok(Self {
+                graph,
+                extra,
+                integer_keys,
+            })
+        }
+    }
+
+    enum State {
+        Open(Arc<Open>),
+        /// `retry`: `None` when reopening cannot help (a name clash, an invalid definition).
+        /// `graph`: the graph the server serves already, when only a link table failed.
+        Failed {
+            why: String,
+            retry: Option<Retry>,
+            graph: Option<VirtualGraph>,
+        },
+    }
+
+    /// When a failed part may be reopened, the backoff after the next failed attempt, and
+    /// whether an attempt is running (on its own thread, never a query's).
+    struct Retry {
+        next: Instant,
+        wait: Duration,
+        opening: bool,
+    }
+
+    /// One attached virtual graph.
+    struct Part {
+        name: String,
+        source: &'static str,
+        mapping: VirtualMapping,
+        links: Vec<Link>,
+        labels: BTreeSet<String>,
+        types: BTreeMap<String, AttachedType>,
+        state: Mutex<State>,
+    }
+
+    impl Part {
+        fn new(def: &HybridDefinition, name: &str, mapping: &VirtualMapping, state: State) -> Self {
+            let links: Vec<Link> = def
+                .links
+                .iter()
+                .filter(|l| l.graph == name)
+                .cloned()
+                .collect();
             let mut types: BTreeMap<String, AttachedType> = mapping
                 .edges
                 .iter()
                 .map(|e| (e.rel_type.clone(), AttachedType::Virtual))
                 .collect();
-            for l in &def.links {
+            for l in &links {
                 types.insert(
                     l.rel_type.clone(),
                     AttachedType::Link {
@@ -360,125 +498,255 @@ mod runtime {
                     },
                 );
             }
-            let mut extra = FragmentExtra::default();
-            let mut integer_keys = BTreeMap::new();
-            if let Ok(g) = &graph {
-                for l in &def.links {
-                    let cols = g.describe(&l.table).map_err(|e| {
-                        MappingError(format!("link {}: table '{}': {e}", l.rel_type, l.table))
-                    })?;
-                    let stored_col = &l.stored(mapping).columns[0];
-                    let kind = cols.iter().find(|(c, _)| c == stored_col).ok_or_else(|| {
-                        MappingError(format!(
-                            "link {}: table '{}' has no column '{stored_col}'",
-                            l.rel_type, l.table
-                        ))
-                    })?;
-                    // A DATE or TIMESTAMP column would fail a batch on a key that is not one.
-                    let integer = match kind.1.scalar_kind() {
-                        _ if kind.1 == crate::duck::ColumnType::Temporal => {
-                            return Err(MappingError(format!(
-                                "link {}: column '{stored_col}' is a date or time; use a string or an integer",
-                                l.rel_type
-                            )))
-                        }
-                        Some(ScalarKind::Integer) => true,
-                        Some(ScalarKind::String) => false,
-                        _ => {
-                            return Err(MappingError(format!(
-                                "link {}: column '{stored_col}' must be a string or an integer",
-                                l.rel_type
-                            )))
-                        }
-                    };
-                    integer_keys.insert(l.rel_type.clone(), integer);
-                    extra.add_table(&l.table, &cols);
-                }
-            }
-            Ok(Self {
-                name,
-                graph,
+            Self {
+                name: name.to_string(),
+                source: mapping.source.kind(),
                 labels: mapping.nodes.iter().map(|n| n.label.clone()).collect(),
                 types,
-                fragment: def.fragment_mapping(mapping),
-                extra,
-                integer_keys,
-                unknown: false,
+                mapping: mapping.clone(),
+                links,
+                state: Mutex::new(state),
+            }
+        }
+
+        /// The first attempt may run at the first query; the backoff starts after it fails.
+        fn failed(why: String, retry: bool, graph: Option<VirtualGraph>) -> State {
+            State::Failed {
+                why,
+                retry: retry.then(|| Retry {
+                    next: Instant::now(),
+                    wait: RETRY_FIRST,
+                    opening: false,
+                }),
+                graph,
+            }
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The opened graph, or why it is unavailable (for clients). A part that failed to
+        /// open starts one attempt on a background thread once its wait has passed; the query
+        /// that started it, and every query until it succeeds, fails at once.
+        fn open(self: &Arc<Self>, opener: Option<&Opener>) -> Result<Arc<Open>, String> {
+            let mut state = self.state();
+            let State::Failed { why, retry, graph } = &mut *state else {
+                let State::Open(o) = &*state else {
+                    unreachable!()
+                };
+                return Ok(Arc::clone(o));
+            };
+            let (Some(r), Some(opener)) = (retry.as_mut(), opener) else {
+                return Err(why.clone());
+            };
+            if r.opening {
+                return Err(format!("{why}; retrying now"));
+            }
+            let now = Instant::now();
+            if now < r.next {
+                let secs = r.next.saturating_duration_since(now).as_secs().max(1);
+                return Err(format!("{why}; next retry in {secs}s"));
+            }
+            r.opening = true;
+            let (part, opener, served) = (Arc::clone(self), Arc::clone(opener), graph.clone());
+            let spawned = std::thread::Builder::new()
+                .name(format!("bw-reopen-{}", self.name))
+                .spawn(move || part.attempt(&opener, served));
+            if let Err(e) = spawned {
+                r.opening = false;
+                return Err(format!("{why}; retry not started: {e}"));
+            }
+            Err(format!("{why}; retrying now"))
+        }
+
+        /// One reopening attempt; on failure the next waits from now, doubling up to
+        /// [`RETRY_MAX`].
+        fn attempt(&self, opener: &Opener, served: Option<VirtualGraph>) {
+            let attempt = served
+                .map(Ok)
+                .unwrap_or_else(|| opener(&self.name))
+                .and_then(|graph| {
+                    Open::new(&self.links, &self.mapping, graph).map_err(|e| e.to_string())
+                });
+            let mut state = self.state();
+            match attempt {
+                Ok(open) => {
+                    eprintln!("attached virtual graph {}: opened on retry", self.name);
+                    *state = State::Open(Arc::new(open));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "attached virtual graph {}: retry failed: {error}",
+                        self.name
+                    );
+                    if let State::Failed {
+                        why,
+                        retry: Some(r),
+                        ..
+                    } = &mut *state
+                    {
+                        *why = "the source did not open (see the server log)".into();
+                        r.next = Instant::now() + r.wait;
+                        r.wait = (r.wait * 2).min(RETRY_MAX);
+                        r.opening = false;
+                    }
+                }
+            }
+        }
+
+        /// This graph's mapping plus the links `query` names: an untyped hop or unlabeled node
+        /// never reaches a link or a stored pseudo vertex it does not name.
+        fn fragment_mapping(&self, query: &Query) -> VirtualMapping {
+            let (_, types) = brainwire_cypher::exec::hybrid::names(query);
+            with_links(
+                &self.mapping,
+                self.links.iter().filter(|l| types.contains(&l.rel_type)),
+            )
+        }
+    }
+
+    /// The state of one attached graph, for `hgraph status` and the log.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AttachmentState {
+        pub graph: String,
+        pub source: String,
+        /// `Err`: why queries reading it fail, and whether it is retried.
+        pub state: Result<(), (String, bool)>,
+    }
+
+    /// A stored graph's attachments, shared by its transactions. Each attached graph that
+    /// failed to open makes the queries reading it fail with `DatabaseUnavailable` (stored-only
+    /// queries and the other attached graphs still run) and is retried on later queries.
+    pub struct Attached {
+        parts: Vec<Arc<Part>>,
+        /// The attached names are unknown (the definition or an attached graph's mapping did
+        /// not load): every label and type the stored catalog lacks counts as attached, so
+        /// queries naming them fail instead of matching nothing. `(graph, why)`.
+        unknown: Option<(String, String)>,
+        /// Names the stored catalog took after attach: they count as attached (and fail).
+        clashes: BTreeSet<String>,
+        opener: Option<Opener>,
+    }
+
+    impl Attached {
+        /// `mappings` are the attached graphs' mappings (known even when a graph failed to
+        /// open), `graphs` the opened graphs or each failure. `Err` when a link table of an
+        /// opened graph cannot be described.
+        pub fn new(
+            def: &HybridDefinition,
+            mappings: &BTreeMap<String, VirtualMapping>,
+            mut graphs: BTreeMap<String, Result<VirtualGraph, String>>,
+        ) -> Result<Self, MappingError> {
+            let mut parts = vec![];
+            for name in &def.attach {
+                let mapping = mappings
+                    .get(name)
+                    .ok_or_else(|| MappingError(format!("virtual graph {name} is not defined")))?;
+                let links: Vec<Link> = def
+                    .links
+                    .iter()
+                    .filter(|l| &l.graph == name)
+                    .cloned()
+                    .collect();
+                let state = match graphs.remove(name) {
+                    Some(Ok(graph)) => State::Open(Arc::new(Open::new(&links, mapping, graph)?)),
+                    Some(Err(why)) => Part::failed(why, true, None),
+                    None => {
+                        Part::failed(format!("virtual graph {name} failed to load"), true, None)
+                    }
+                };
+                parts.push(Arc::new(Part::new(def, name, mapping, state)));
+            }
+            Ok(Self {
+                parts,
+                unknown: None,
                 clashes: BTreeSet::new(),
+                opener: None,
             })
         }
 
-        /// An attachment whose names are unknown because its definition (`def` is `None`) or
-        /// the attached graph's mapping did not load; `why` says what failed.
+        /// An attachment whose names are unknown because its definition or an attached graph's
+        /// mapping did not load; `why` says what failed.
         pub fn unavailable(name: &str, why: String) -> Self {
             Self {
-                name: name.to_string(),
-                graph: Err(why),
-                labels: BTreeSet::new(),
-                types: BTreeMap::new(),
-                fragment: VirtualMapping {
-                    version: "1".into(),
-                    source: crate::mapping::SourceSpec::DuckDb {
-                        path: PathBuf::new(),
-                    },
-                    governed: false,
-                    cache: false,
-                    nodes: vec![],
-                    edges: vec![],
-                },
-                extra: FragmentExtra::default(),
-                integer_keys: BTreeMap::new(),
-                unknown: true,
+                parts: vec![],
+                unknown: Some((name.to_string(), why)),
                 clashes: BTreeSet::new(),
+                opener: None,
             }
         }
 
         /// The checks the server runs at start, shared with `hgraph status`: names the
         /// stored catalog also holds, the definition against that catalog (when `stored` is
-        /// given), and the link tables. `Err` carries the failed attachment and the detailed
-        /// reason (for the log or an operator; the attachment's own message is shorter).
+        /// given), and the link tables. `Err` carries the attachment with its failed parts and
+        /// the detailed reason of the first (for the log or an operator; the attachment's own
+        /// message is shorter).
         #[allow(clippy::result_large_err)]
         pub fn checked(
             def: &HybridDefinition,
-            mapping: &VirtualMapping,
-            graph: Result<VirtualGraph, String>,
+            mappings: &BTreeMap<String, VirtualMapping>,
+            mut graphs: BTreeMap<String, Result<VirtualGraph, String>>,
             stored: Option<(&BTreeSet<String>, &BTreeSet<String>)>,
         ) -> Result<Self, (Self, String)> {
-            let attached_name = def.attach.first().cloned().unwrap_or_default();
             let (clashes, invalid) = match stored {
                 Some((labels, types)) => (
-                    def.clashes(mapping, labels, types),
-                    def.validate(mapping, labels, types).err(),
+                    def.clashes(mappings, labels, types),
+                    def.validate(mappings, labels, types).err(),
                 ),
                 None => (BTreeSet::new(), None),
             };
-            let graph = if !clashes.is_empty() {
-                Err(format!(
-                    "{} named both in the stored graph and in {attached_name}; remove the name from one side",
+            let fixed = if !clashes.is_empty() {
+                Some(format!(
+                    "{} named both in the stored graph and in an attached graph; remove the name from one side",
                     clashes.iter().cloned().collect::<Vec<_>>().join(", ")
                 ))
-            } else if let Some(error) = invalid {
-                Err(format!("the hybrid definition is invalid: {error}"))
             } else {
-                graph
+                invalid.map(|e| format!("the hybrid definition is invalid: {e}"))
             };
-            let attached = match Self::new(def, mapping, graph) {
-                Ok(a) => a,
-                Err(error) => {
-                    let why = "a link table cannot be described (see the server log)";
-                    let failed = Self::new(def, mapping, Err(why.into()))
-                        .unwrap_or_else(|e| Self::unavailable(&attached_name, e.to_string()))
-                        .with_clashes(clashes);
-                    return Err((failed, error.to_string()));
+            let mut parts = vec![];
+            let mut first: Option<String> = None;
+            for name in &def.attach {
+                let Some(mapping) = mappings.get(name) else {
+                    let why = format!("virtual graph {name} is not defined");
+                    return Err((Self::unavailable(name, why.clone()), why));
+                };
+                let links: Vec<Link> = def
+                    .links
+                    .iter()
+                    .filter(|l| &l.graph == name)
+                    .cloned()
+                    .collect();
+                let graph = graphs
+                    .remove(name)
+                    .unwrap_or_else(|| Err(format!("virtual graph {name} failed to load")));
+                let state = match (&fixed, graph) {
+                    (Some(why), _) => Part::failed(why.clone(), false, None),
+                    (None, Err(why)) => Part::failed(why, true, None),
+                    (None, Ok(graph)) => match Open::new(&links, mapping, graph.clone()) {
+                        Ok(open) => State::Open(Arc::new(open)),
+                        Err(error) => {
+                            first.get_or_insert(error.to_string());
+                            let why = "a link table cannot be described (see the server log)";
+                            // The retry describes the link tables again on the same graph.
+                            Part::failed(why.into(), true, Some(graph))
+                        }
+                    },
+                };
+                if let State::Failed { why, .. } = &state {
+                    first.get_or_insert_with(|| why.clone());
                 }
+                parts.push(Arc::new(Part::new(def, name, mapping, state)));
             }
-            .with_clashes(clashes);
-            match attached.status() {
-                Ok(()) => Ok(attached),
-                Err(why) => {
-                    let why = why.to_string();
-                    Err((attached, why))
-                }
+            let attached = Self {
+                parts,
+                unknown: None,
+                clashes,
+                opener: None,
+            };
+            match first {
+                None => Ok(attached),
+                Some(why) => Err((attached, why)),
             }
         }
 
@@ -488,39 +756,102 @@ mod runtime {
             self
         }
 
-        /// Whether the attached graph opened; the failure otherwise.
-        pub fn status(&self) -> Result<(), &str> {
-            self.graph.as_ref().map(|_| ()).map_err(|e| e.as_str())
+        /// How an attached graph that failed to open is reopened on a later query.
+        pub fn with_opener(mut self, opener: Opener) -> Self {
+            self.opener = Some(opener);
+            self
         }
 
-        /// A transaction's view: pins the source the first time a query reads it.
-        /// `allowed`: the reader has read access to the attached graph's name.
+        /// The attached graphs' names.
+        pub fn names(&self) -> Vec<String> {
+            match &self.unknown {
+                Some((name, _)) => vec![name.clone()],
+                None => self.parts.iter().map(|p| p.name.clone()).collect(),
+            }
+        }
+
+        /// Whether every attached graph is open; the first failure otherwise.
+        pub fn status(&self) -> Result<(), String> {
+            if let Some((_, why)) = &self.unknown {
+                return Err(why.clone());
+            }
+            match self.states().into_iter().find_map(|s| s.state.err()) {
+                Some((why, _)) => Err(why),
+                None => Ok(()),
+            }
+        }
+
+        /// Each attached graph's state now.
+        pub fn states(&self) -> Vec<AttachmentState> {
+            if let Some((graph, why)) = &self.unknown {
+                return vec![AttachmentState {
+                    graph: graph.clone(),
+                    source: String::new(),
+                    state: Err((why.clone(), false)),
+                }];
+            }
+            self.parts
+                .iter()
+                .map(|p| AttachmentState {
+                    graph: p.name.clone(),
+                    source: p.source.to_string(),
+                    state: match &*p.state() {
+                        State::Open(_) => Ok(()),
+                        State::Failed { why, retry, .. } => Err((why.clone(), retry.is_some())),
+                    },
+                })
+                .collect()
+        }
+
+        /// A transaction's view: pins each source the first time a query reads it.
+        /// `allowed`: the reader has read access to every attached graph's name.
         pub fn begin(
             self: &Arc<Self>,
             visibility: Option<ReadVisibility>,
             allowed: bool,
         ) -> HybridTxn {
+            self.begin_with(visibility, &|_| allowed)
+        }
+
+        /// [`Attached::begin`] with read access decided per attached graph name.
+        pub fn begin_with(
+            self: &Arc<Self>,
+            visibility: Option<ReadVisibility>,
+            allowed: &dyn Fn(&str) -> bool,
+        ) -> HybridTxn {
             HybridTxn {
                 attached: Arc::clone(self),
                 visibility,
-                allowed,
-                txn: None,
+                allowed: self.parts.iter().map(|p| allowed(&p.name)).collect(),
+                txns: self.parts.iter().map(|_| None).collect(),
             }
+        }
+
+        fn part_of(&self, name: &str) -> Option<usize> {
+            self.parts
+                .iter()
+                .position(|p| p.labels.contains(name) || p.types.contains_key(name))
         }
     }
 
     pub struct HybridTxn {
         attached: Arc<Attached>,
         visibility: Option<ReadVisibility>,
-        allowed: bool,
-        /// Pinned at first use, held until the transaction ends.
-        txn: Option<VirtualTxn>,
+        /// Per attached graph: the reader may read it.
+        allowed: Vec<bool>,
+        /// Per attached graph, pinned at first use and held until the transaction ends.
+        txns: Vec<Option<(Arc<Open>, VirtualTxn)>>,
     }
 
-    fn unavailable(graph: &str, why: impl std::fmt::Display) -> ExecError {
+    fn unavailable(graph: &str, source: &str, why: impl std::fmt::Display) -> ExecError {
+        let source = if source.is_empty() {
+            String::new()
+        } else {
+            format!(" ({source} source)")
+        };
         ExecError::External {
             code: "Neo.TransientError.General.DatabaseUnavailable",
-            message: format!("attached virtual graph '{graph}' is unavailable: {why}"),
+            message: format!("attached virtual graph '{graph}'{source} is unavailable: {why}"),
         }
     }
 
@@ -555,84 +886,167 @@ mod runtime {
         Cow::Owned(m)
     }
 
-    /// The link type a fragment reads, if any.
-    fn link_of<'q>(a: &Attached, query: &'q Query) -> Option<&'q str> {
-        query.clauses.iter().find_map(|c| match c {
-            Clause::Match { patterns, .. } => patterns.iter().find_map(|p: &Pattern| {
-                p.hops.iter().find_map(|(r, _)| {
-                    r.types
-                        .iter()
-                        .find(|t| a.integer_keys.contains_key(*t))
-                        .map(|t| t.as_str())
-                })
-            }),
-            _ => None,
-        })
+    /// Whether the stored-key column of the link a fragment reads (if any) is an integer.
+    fn integer_key(open: &Open, query: &Query) -> bool {
+        query
+            .clauses
+            .iter()
+            .filter_map(|c| match c {
+                Clause::Match { patterns, .. } => Some(patterns),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|p| p.hops.iter().flat_map(|(r, _)| r.types.iter()))
+            .find_map(|t| open.integer_keys.get(t).copied())
+            .unwrap_or(false)
     }
 
     impl HybridTxn {
-        fn txn(&mut self) -> Result<&mut VirtualTxn, ExecError> {
-            let a = &self.attached;
-            // The grant first: a reader without it learns nothing about the attachment's state.
-            // An unreadable definition has no graph name to grant.
-            if !self.allowed && !a.unknown {
+        /// Attached graph `g`, pinned: its grant first (a reader without it learns nothing
+        /// about its state), then its state (retried when it failed to open).
+        fn txn(&mut self, g: usize) -> Result<(&Open, &mut VirtualTxn), ExecError> {
+            let a = Arc::clone(&self.attached);
+            if let Some((name, why)) = &a.unknown {
+                // An unreadable definition has no graph name to grant.
+                return Err(unavailable(name, "", why));
+            }
+            let part = a
+                .parts
+                .get(g)
+                .ok_or_else(|| ExecError::Semantic(format!("no attached graph {g}")))?
+                .clone();
+            if !self.allowed[g] {
                 return Err(ExecError::Forbidden(
                     "no read access to the attached virtual graph",
                 ));
             }
-            if a.unknown {
-                return Err(unavailable(
-                    &a.name,
-                    a.graph.as_ref().err().map_or("", |e| e),
-                ));
-            }
-            if self.txn.is_none() {
-                let a = &self.attached;
-                let graph = a.graph.as_ref().map_err(|e| unavailable(&a.name, e))?;
-                let txn = graph
+            if self.txns[g].is_none() {
+                let open = part
+                    .open(a.opener.as_ref())
+                    .map_err(|why| unavailable(&part.name, part.source, why))?;
+                let txn = open
+                    .graph
                     .begin(self.visibility.as_ref())
-                    .map_err(|e| unavailable(&a.name, e))?;
-                self.txn = Some(txn);
+                    .map_err(|e| unavailable(&part.name, part.source, e))?;
+                self.txns[g] = Some((open, txn));
             }
-            Ok(self.txn.as_mut().expect("pinned above"))
+            let (open, txn) = self.txns[g].as_mut().expect("pinned above");
+            Ok((&**open, txn))
+        }
+
+        /// The attached graph a whole query reads: the owner of the first name it names.
+        fn graph_of(&self, query: &Query) -> usize {
+            let (labels, types) = brainwire_cypher::exec::hybrid::names(query);
+            labels
+                .iter()
+                .chain(&types)
+                .find_map(|n| self.attached.part_of(n))
+                .unwrap_or(0)
         }
     }
 
     impl Attachments for HybridTxn {
         fn graph(&self) -> &str {
-            &self.attached.name
+            self.graph_name(0)
+        }
+        fn graphs(&self) -> usize {
+            self.attached.parts.len().max(1)
+        }
+        fn graph_name(&self, graph: usize) -> &str {
+            match (&self.attached.unknown, self.attached.parts.get(graph)) {
+                (Some((name, _)), _) => name,
+                (None, Some(p)) => &p.name,
+                (None, None) => "",
+            }
+        }
+        fn owner(&self, name: &str) -> Option<usize> {
+            if self.attached.unknown.is_some() {
+                return Some(0);
+            }
+            self.attached.part_of(name)
+        }
+        fn link_types(&self) -> Vec<String> {
+            self.attached
+                .parts
+                .iter()
+                .flat_map(|p| p.links.iter().map(|l| l.rel_type.clone()))
+                .collect()
+        }
+        fn names_unknown(&self) -> bool {
+            self.attached.unknown.is_some()
+        }
+        fn readable(&self, graph: usize) -> bool {
+            self.allowed.get(graph).copied().unwrap_or(true)
+        }
+        fn labels(&self, graph: usize) -> Vec<String> {
+            self.attached
+                .parts
+                .get(graph)
+                .map(|p| p.labels.iter().cloned().collect())
+                .unwrap_or_default()
+        }
+        fn virtual_types(&self, graph: usize) -> Vec<String> {
+            let Some(p) = self.attached.parts.get(graph) else {
+                return vec![];
+            };
+            let types: BTreeSet<String> =
+                p.mapping.edges.iter().map(|e| e.rel_type.clone()).collect();
+            types.into_iter().collect()
         }
         fn has_label(&self, label: &str) -> bool {
-            self.attached.unknown || self.attached.labels.contains(label)
+            self.attached.unknown.is_some()
+                || self.attached.parts.iter().any(|p| p.labels.contains(label))
         }
         fn rel_type(&self, rel_type: &str) -> Option<AttachedType> {
-            match self.attached.types.get(rel_type) {
+            match self
+                .attached
+                .parts
+                .iter()
+                .find_map(|p| p.types.get(rel_type))
+            {
                 Some(t) => Some(t.clone()),
-                None => self.attached.unknown.then_some(AttachedType::Virtual),
+                None => self
+                    .attached
+                    .unknown
+                    .is_some()
+                    .then_some(AttachedType::Virtual),
             }
         }
         fn check(&mut self) -> Result<(), ExecError> {
-            self.txn().map(|_| ())
+            for g in 0..self.graphs() {
+                self.txn(g)?;
+            }
+            Ok(())
+        }
+        fn check_graph(&mut self, graph: usize) -> Result<(), ExecError> {
+            self.txn(graph).map(|_| ())
         }
         fn clashes(&self, name: &str) -> bool {
             self.attached.clashes.contains(name)
         }
         fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
-            let a = &self.attached;
-            let Ok(graph) = &a.graph else {
+            let Some(part) = self.attached.part_of(name).map(|g| &self.attached.parts[g]) else {
                 return ColumnKind::Other;
             };
-            let (table, column) = match (a.fragment.vertex(name), a.fragment.edge(name)) {
-                (Some(v), _) => (&v.table, v.properties.get(property)),
-                (None, Some(e)) => (&e.table, e.properties.get(property)),
+            let open = match &*part.state() {
+                State::Open(o) => Arc::clone(o),
+                State::Failed { .. } => return ColumnKind::Other,
+            };
+            let m = &part.mapping;
+            let link = part.links.iter().find(|l| l.rel_type == name);
+            let (table, column) = match (m.vertex(name), m.edge(name), link) {
+                (Some(v), _, _) => (&v.table, v.properties.get(property)),
+                (None, Some(e), _) => (&e.table, e.properties.get(property)),
+                (None, None, Some(l)) => (&l.table, l.properties.get(property)),
                 _ => return ColumnKind::Other,
             };
             let Some(column) = column else {
                 return ColumnKind::Other;
             };
-            match graph
+            match open
+                .graph
                 .column_kind(table, column)
-                .or_else(|| a.extra.column_kind(table, column))
+                .or_else(|| open.extra.column_kind(table, column))
             {
                 Some(ScalarKind::Integer | ScalarKind::Float) => ColumnKind::Number,
                 Some(ScalarKind::String) => ColumnKind::Text,
@@ -642,6 +1056,7 @@ mod runtime {
         }
         fn fragment(
             &mut self,
+            graph: usize,
             query: &Query,
             params: &BTreeMap<String, Value>,
             boundary: Option<&str>,
@@ -650,17 +1065,16 @@ mod runtime {
             control: &FragmentControl<'_>,
             row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
         ) -> Result<(), ExecError> {
-            let attached = Arc::clone(&self.attached);
-            let integer = link_of(&attached, query)
-                .and_then(|t| attached.integer_keys.get(t).copied())
-                .unwrap_or(false);
             let _ = boundary;
-            let txn = self.txn()?;
+            let attached = Arc::clone(&self.attached);
+            let (open, txn) = self.txn(graph)?;
+            let integer = integer_key(open, query);
+            let full = attached.parts[graph].fragment_mapping(query);
+            let mapping = project(&full, projection);
             let mut failed = None;
-            let mapping = project(&attached.fragment, projection);
             let result = txn.run_mapped(
                 &mapping,
-                &attached.extra,
+                &open.extra,
                 query,
                 params,
                 keys.map(|k| (k, integer)),
@@ -688,17 +1102,14 @@ mod runtime {
             fields: &mut dyn FnMut(&[String]) -> bool,
             row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
         ) -> Result<(), ExecError> {
-            let attached = Arc::clone(&self.attached);
-            let graph = attached
-                .graph
-                .as_ref()
-                .map_err(|e| unavailable(&attached.name, e))?;
-            let mapping = graph.mapping().clone();
-            let txn = self.txn()?;
+            let g = self.graph_of(query);
+            let (open, txn) = self.txn(g)?;
+            let mapping = open.graph.mapping().clone();
             let mut failed = None;
             let result = txn.run_mapped(
                 &mapping,
-                &FragmentExtra::default(),
+                // Run whole, single-table aggregates reach the warehouse as on the graph.
+                &FragmentExtra::whole(),
                 query,
                 params,
                 None,
@@ -720,6 +1131,7 @@ mod runtime {
         }
         fn explain(
             &mut self,
+            graph: usize,
             query: &Query,
             params: &BTreeMap<String, Value>,
             _boundary: Option<&str>,
@@ -727,13 +1139,12 @@ mod runtime {
             projection: &Kept,
         ) -> Result<FragmentExplain, ExecError> {
             let attached = Arc::clone(&self.attached);
-            let integer = link_of(&attached, query)
-                .and_then(|t| attached.integer_keys.get(t).copied())
-                .unwrap_or(false);
-            let txn = self.txn()?;
-            let mapping = project(&attached.fragment, projection);
+            let (open, txn) = self.txn(graph)?;
+            let integer = integer_key(open, query);
+            let full = attached.parts[graph].fragment_mapping(query);
+            let mapping = project(&full, projection);
             let (source, snapshot, sql) = txn
-                .explain_mapped(&mapping, &attached.extra, query, params, keyed, integer)
+                .explain_mapped(&mapping, &open.extra, query, params, keyed, integer)
                 .map_err(exec)?;
             Ok(FragmentExplain {
                 source,
@@ -772,19 +1183,93 @@ mod tests {
                 "source":{"label":"Order","columns":["order_id"]},
                 "target":{"label":"Customer","columns":["customer_id"]}}"#,
         );
-        ok.validate(&mapping(), &stored, &none).unwrap();
+        let mappings = |m: VirtualMapping| BTreeMap::from([("lake".to_string(), m)]);
+        ok.validate(&mappings(mapping()), &stored, &none).unwrap();
         assert!(!ok.links[0].stored_is_source(&mapping()));
         let both_virtual = def(
             r#"{"type":"SELF","virtual":"lake","table":"orders","key":["order_id"],
                 "source":{"label":"Order","columns":["order_id"]},
                 "target":{"label":"Order","columns":["order_id"]}}"#,
         );
-        assert!(both_virtual.validate(&mapping(), &stored, &none).is_err());
+        assert!(both_virtual
+            .validate(&mappings(mapping()), &stored, &none)
+            .is_err());
         let collides: BTreeSet<String> = ["Order".to_string(), "Customer".to_string()].into();
-        assert!(ok.validate(&mapping(), &collides, &none).is_err());
-        let fragment = ok.fragment_mapping(&mapping());
+        assert!(ok.validate(&mappings(mapping()), &collides, &none).is_err());
+        let fragment = ok.fragment_mapping("lake", &mapping(), None);
         assert_eq!(fragment.vertex("Customer").unwrap().table, STORED_TABLE);
         assert!(fragment.edge("PLACED_BY").is_some());
+    }
+
+    #[test]
+    fn names_of_several_attached_graphs_never_collide() {
+        let lake = mapping();
+        let desk = VirtualMapping::from_json(
+            r#"{"version":"1","source":{"kind":"duckdb","path":"y.duckdb"},
+                "nodes":[{"label":"Ticket","table":"tickets","key":["ticket_id"]}]}"#,
+        )
+        .unwrap();
+        let dup = VirtualMapping::from_json(
+            r#"{"version":"1","source":{"kind":"duckdb","path":"z.duckdb"},
+                "nodes":[{"label":"Order","table":"o2","key":["id"]}]}"#,
+        )
+        .unwrap();
+        let stored: BTreeSet<String> = ["Customer".to_string()].into();
+        let none = BTreeSet::new();
+        let two = |second: &str| {
+            HybridDefinition::from_json(&format!(
+                r#"{{"version":"1","attach":["lake","{second}"],"links":[
+                    {{"type":"PLACED_BY","virtual":"lake","table":"orders","key":["order_id"],
+                      "source":{{"label":"Order","columns":["order_id"]}},
+                      "target":{{"label":"Customer","columns":["customer_id"]}}}},
+                    {{"type":"FILED_BY","virtual":"{second}","table":"tickets","key":["ticket_id"],
+                      "source":{{"label":"Ticket","columns":["ticket_id"]}},
+                      "target":{{"label":"Customer","columns":["customer_id"]}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let mappings: BTreeMap<String, VirtualMapping> = [
+            ("lake".to_string(), lake.clone()),
+            ("desk".to_string(), desk),
+            ("dup".to_string(), dup),
+        ]
+        .into();
+        two("desk").validate(&mappings, &stored, &none).unwrap();
+        let e = two("dup").validate(&mappings, &stored, &none).unwrap_err();
+        assert!(
+            e.0.contains("label Order is in virtual graphs lake and dup"),
+            "{e:?}"
+        );
+        // A link names an attached graph, and a graph is attached once.
+        let mut stray = two("desk");
+        stray.links[1].graph = "lake".into();
+        assert!(stray.validate(&mappings, &stored, &none).is_err());
+        let mut twice = two("desk");
+        twice.attach.push("lake".into());
+        let e = twice.validate(&mappings, &stored, &none).unwrap_err();
+        assert!(e.0.contains("attached twice"), "{e:?}");
+        // A name is a label in one place and a relationship type in another: refused, in
+        // either direction, also against the stored catalog.
+        let typed = VirtualMapping::from_json(
+            r#"{"version":"1","source":{"kind":"duckdb","path":"w.duckdb"},
+                "nodes":[{"label":"Ticket","table":"tickets","key":["ticket_id"]}],
+                "edges":[{"type":"Order","table":"t2","key":["k"],
+                  "source":{"label":"Ticket","columns":["a"]},"target":{"label":"Ticket","columns":["b"]}}]}"#,
+        )
+        .unwrap();
+        let mut kinds = mappings.clone();
+        kinds.insert("desk".into(), typed);
+        let e = two("desk").validate(&kinds, &stored, &none).unwrap_err();
+        assert!(e.0.contains("Order"), "{e:?}");
+        let stored_type: BTreeSet<String> = ["Ticket".to_string()].into();
+        let e = two("desk")
+            .validate(&mappings, &stored, &stored_type)
+            .unwrap_err();
+        assert!(e.0.contains("Ticket"), "{e:?}");
+        // Each attached graph's fragment mapping carries only its own links.
+        let fragment = two("desk").fragment_mapping("lake", &lake, None);
+        assert!(fragment.edge("PLACED_BY").is_some());
+        assert!(fragment.edge("FILED_BY").is_none());
     }
 
     #[test]

@@ -206,9 +206,19 @@ pub struct FragmentExtra {
     column_types: ColumnTypes,
     temporal: BTreeMap<String, BTreeSet<String>>,
     uncached: BTreeSet<String>,
+    /// A query run whole on the graph: aggregates are pushed to a warehouse as on the graph.
+    whole: bool,
 }
 
 impl FragmentExtra {
+    /// For a query a hybrid graph runs whole on its attached graph.
+    pub fn whole() -> Self {
+        Self {
+            whole: true,
+            ..Self::default()
+        }
+    }
+
     pub fn column_kind(&self, table: &str, column: &str) -> Option<crate::translate::ScalarKind> {
         self.column_types.get(table)?.get(column).copied()
     }
@@ -261,8 +271,13 @@ impl VirtualTxn {
             stored_keys: keys,
             warehouse: g.warehouse.clone(),
             key_values,
-            // A hybrid fragment's aggregates stay local (its key lists come in batches).
-            aggregate_columns: BTreeMap::new(),
+            // A hybrid fragment's aggregates stay local (its key lists come in batches); a
+            // query run whole pushes them as the graph does.
+            aggregate_columns: if extra.whole {
+                g.aggregate_columns.clone()
+            } else {
+                BTreeMap::new()
+            },
             double_columns: g.double_columns.clone(),
         }
     }

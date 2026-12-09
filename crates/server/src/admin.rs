@@ -1027,21 +1027,27 @@ pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Re
         .iter()
         .flat_map(|c| c.edge_types.iter().map(|t| t.name.clone()))
         .collect();
-    let attached = def
-        .attach
-        .first()
-        .ok_or("attach exactly one virtual graph (M1)")?;
-    let mapping = brainwire_virtual::catalog::load_one(&config.server.data_dir, attached)
-        .map_err(|e| e.to_string())?;
-    def.validate(&mapping, &labels, &types)
+    let mut mappings = std::collections::BTreeMap::new();
+    for attached in &def.attach {
+        let mapping = brainwire_virtual::catalog::load_one(&config.server.data_dir, attached)
+            .map_err(|e| e.to_string())?;
+        mappings.insert(attached.clone(), mapping);
+    }
+    def.validate(&mappings, &labels, &types)
         .map_err(|e| e.to_string())?;
     let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
-    let graph = brainwire_virtual::graph::VirtualGraph::open(attached, mapping.clone(), &options)
-        .map_err(|e| format!("virtual graph {attached}: {e}"))?;
-    Attached::new(&def, &mapping, Ok(graph)).map_err(|e| e.to_string())?;
+    let mut graphs = std::collections::BTreeMap::new();
+    for (attached, mapping) in &mappings {
+        let graph =
+            brainwire_virtual::graph::VirtualGraph::open(attached, mapping.clone(), &options)
+                .map_err(|e| format!("virtual graph {attached}: {e}"))?;
+        graphs.insert(attached.clone(), Ok(graph));
+    }
+    Attached::new(&def, &mappings, graphs).map_err(|e| e.to_string())?;
     hybrid::save(&config.server.data_dir, name, &def).map_err(|e| e.to_string())?;
     println!(
-        "graph {name}: attached {attached} with {} link(s){}",
+        "graph {name}: attached {} with {} link(s){}",
+        def.attach.join(", "),
         def.links.len(),
         restart_hint(&config, "load")
     );
@@ -1103,28 +1109,75 @@ pub(crate) fn hgraph_report(
     };
     type Names = std::collections::BTreeSet<String>;
     let stored: Option<(Names, Names)> = stored;
-    let checked = match def.attach.first() {
-        None => Err("the hybrid definition attaches no virtual graph".to_string()),
-        Some(attached) => brainwire_virtual::catalog::load_one(data_dir, attached)
-            .map_err(|e| format!("virtual graph {attached}: {e}"))
-            .and_then(|mapping| {
-                let options = crate::databases::duck_options(config, crate::databases::CLI_SPILL);
+    // Each attached graph's mapping and source, then the checks the server runs at start.
+    let mut mappings = std::collections::BTreeMap::new();
+    let mut graphs = std::collections::BTreeMap::new();
+    let mut fatal = None;
+    if def.attach.is_empty() {
+        fatal = Some("the hybrid definition attaches no virtual graph".to_string());
+    }
+    let options = crate::databases::duck_options(config, crate::databases::CLI_SPILL);
+    for attached in &def.attach {
+        match brainwire_virtual::catalog::load_one(data_dir, attached) {
+            Ok(mapping) => {
                 let graph = brainwire_virtual::graph::VirtualGraph::open(
                     attached,
                     mapping.clone(),
                     &options,
                 )
                 .map_err(|e| format!("virtual graph {attached}: {e}"));
-                Attached::checked(&def, &mapping, graph, stored.as_ref().map(|(l, t)| (l, t)))
-                    .map(|_| ())
-                    .map_err(|(_, why)| why)
-            }),
+                mappings.insert(attached.clone(), mapping);
+                graphs.insert(attached.clone(), graph);
+            }
+            Err(e) => {
+                fatal.get_or_insert(format!("virtual graph {attached}: {e}"));
+            }
+        }
+    }
+    // Per attached graph: open, or why not (the server retries a source that is down).
+    let mut attachments = vec![];
+    let checked = match fatal {
+        Some(why) => Err(why),
+        None => {
+            let details: std::collections::BTreeMap<String, String> = graphs
+                .iter()
+                .filter_map(|(g, r)| r.as_ref().err().map(|e| (g.clone(), e.clone())))
+                .collect();
+            let (attached, result) = match Attached::checked(
+                &def,
+                &mappings,
+                graphs,
+                stored.as_ref().map(|(l, t)| (l, t)),
+            ) {
+                Ok(a) => (a, Ok(())),
+                Err((a, why)) => (a, Err(why)),
+            };
+            for s in attached.states() {
+                let (status, error, retried) = match &s.state {
+                    Ok(()) => ("ok", None, false),
+                    Err((why, retried)) => (
+                        "failed",
+                        Some(redact_secrets(details.get(&s.graph).unwrap_or(why))),
+                        *retried,
+                    ),
+                };
+                attachments.push(serde_json::json!({
+                    "graph": s.graph,
+                    "source": s.source,
+                    "status": status,
+                    "error": error,
+                    "retried_by_server": retried,
+                }));
+            }
+            result
+        }
     };
     let report = serde_json::json!({
         "graph": name,
         "definition": def,
         "status": if checked.is_ok() { "ok" } else { "failed" },
         "error": checked.as_ref().err().map(|e| redact_secrets(e)),
+        "attachments": attachments,
         "stored_catalog": catalog_note,
     });
     Ok((report, checked.is_ok()))
