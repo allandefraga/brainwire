@@ -12,7 +12,13 @@ Control endpoints (tests only): POST /mock/config {"delay_ms": n} keeps new stat
 for n ms, and {"drop": {"/oidc/v1/token": n, "/api/2.0/sql/statements": n}} closes the next n
 connections of that path without a reply (a transport error, as a peer closing a reused
 connection gives); POST /mock/commit {"table": "customers", "sql": "UPDATE {t} SET ...",
-"operation": "WRITE"} writes a new version (the operation is what DESCRIBE HISTORY shows);
+"operation": "WRITE"} writes a new version (the operation is what DESCRIBE HISTORY shows).
+Delta's own change-row shapes for that version: "overwrite": true (every old row a delete and
+every new row an insert, even for a key in both), "moves": [[old_key, new_key]] (an update
+that changed the key: update_preimage of the old row, update_postimage of the new),
+"noop": [key] (an update that changed nothing: identical pre- and postimage), and
+"restamp": true (every earlier version gets a new commit time, as a table replaced and
+written up to past the state's version shows);
 POST /mock/cdf {"table": "shop.customers", "key": "id"} turns the change data feed on for the
 versions after the current one (`table_changes` pairs a key's old and new rows of one version as
 update_preimage / update_postimage); POST /mock/vacuum {"table": ...} drops the change data of
@@ -37,7 +43,7 @@ TOKEN = os.environ.get("MOCK_DATABRICKS_TOKEN", "")
 CLIENT = (os.environ.get("MOCK_DATABRICKS_CLIENT_ID", ""), os.environ.get("MOCK_DATABRICKS_CLIENT_SECRET", ""))
 CHUNK_ROWS = 100
 LOCK = threading.Lock()
-STATE = {"delay_ms": 0, "versions": {}, "history": {}, "cdf": {}, "vacuumed": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
+STATE = {"delay_ms": 0, "versions": {}, "history": {}, "cdf": {}, "vacuumed": {}, "shapes": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
          "dropped": []}
 CON = None
 
@@ -129,12 +135,29 @@ def changes(cur, name, start, end):
         old, new = f'"{schema}"."{t}__v{v - 1}"', f'"{schema}"."{t}__v{v}"'
         k = f'"{key}"'
         at = dict(STATE["history"][name])[v][0]
+        shape = STATE["shapes"].get((name, v), {})
+        meta = f"{v}::BIGINT AS _commit_version, TIMESTAMPTZ '{at}' AS _commit_timestamp"
+        if shape.get("overwrite"):
+            parts.append(f"(SELECT *, 'delete' AS _change_type, {meta} FROM {old} "
+                         f"UNION ALL SELECT *, 'insert', {v}::BIGINT, TIMESTAMPTZ '{at}' FROM {new})")
+            continue
+        lit = lambda x: "'" + str(x).replace("'", "''") + "'"  # noqa: E731
+        moved_old = [lit(a) for a, _ in shape.get("moves", [])] or ["NULL"]
+        moved_new = [lit(b) for _, b in shape.get("moves", [])] or ["NULL"]
+        noop = [lit(x) for x in shape.get("noop", [])] or ["NULL"]
+        parts.append(
+            f"(SELECT *, 'update_preimage' AS _change_type, {meta} FROM {old} "
+            f"WHERE {k} IN ({', '.join(noop)}) UNION ALL "
+            f"SELECT *, 'update_postimage', {v}::BIGINT, TIMESTAMPTZ '{at}' FROM {new} "
+            f"WHERE {k} IN ({', '.join(noop)}))")
         parts.append(
             f"(WITH gone AS (SELECT * FROM {old} EXCEPT ALL SELECT * FROM {new}), "
             f"came AS (SELECT * FROM {new} EXCEPT ALL SELECT * FROM {old}) "
-            f"SELECT *, CASE WHEN {k} IN (SELECT {k} FROM came) THEN 'update_preimage' ELSE 'delete' END "
-            f"AS _change_type, {v}::BIGINT AS _commit_version, TIMESTAMPTZ '{at}' AS _commit_timestamp FROM gone "
-            f"UNION ALL SELECT *, CASE WHEN {k} IN (SELECT {k} FROM gone) THEN 'update_postimage' ELSE 'insert' END, "
+            f"SELECT *, CASE WHEN {k} IN (SELECT {k} FROM came) OR {k} IN ({', '.join(moved_old)}) "
+            f"THEN 'update_preimage' ELSE 'delete' END "
+            f"AS _change_type, {meta} FROM gone "
+            f"UNION ALL SELECT *, CASE WHEN {k} IN (SELECT {k} FROM gone) OR {k} IN ({', '.join(moved_new)}) "
+            f"THEN 'update_postimage' ELSE 'insert' END, "
             f"{v}::BIGINT, TIMESTAMPTZ '{at}' FROM came)")
     cur.execute("CREATE OR REPLACE TEMP VIEW bw_changes AS " + " UNION ALL ".join(parts))
     return "bw_changes"
@@ -258,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/mock/commit":
             req = json.loads(data)
             with LOCK:
-                commit(req["table"], req["sql"], req.get("operation", "WRITE"))
+                commit(req["table"], req["sql"], req.get("operation", "WRITE"), req)
             return self.reply(200, {})
         if path in ("/mock/cdf", "/mock/vacuum"):
             req = json.loads(data)
@@ -334,7 +357,7 @@ def load(path, schema):
     CON.execute("DETACH src")
 
 
-def commit(table, sql, operation="WRITE"):
+def commit(table, sql, operation="WRITE", shape=None):
     """A new Delta version of `table` (`schema.table`, schema `shop` by default): a copy of the
     latest with `sql` applied."""
     schema, t = table.split(".") if "." in table else ("shop", table)
@@ -344,7 +367,11 @@ def commit(table, sql, operation="WRITE"):
     CON.execute(sql.replace("{t}", f'"{schema}"."{t}__v{v + 1}"'))
     CON.execute(f'CREATE OR REPLACE VIEW "{schema}"."{t}" AS SELECT * FROM "{schema}"."{t}__v{v + 1}"')
     STATE["versions"][key] = v + 1
+    shape = shape or {}
+    if shape.get("restamp"):
+        STATE["history"][key] = [(n, (stamp(), op)) for n, (_, op) in STATE["history"][key]]
     STATE["history"][key].append((v + 1, (stamp(), operation)))
+    STATE["shapes"][(key, v + 1)] = {k: shape[k] for k in ("overwrite", "moves", "noop") if k in shape}
 
 
 def main():

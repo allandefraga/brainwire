@@ -137,6 +137,8 @@ def materialize_check(cli):
             print(f"     {name}: {r}")
     wrote = sum(r["upserted"] + r["deleted"] for r in report["tables"].values())
     print("   the run with no change wrote nothing:", wrote == 0)
+    if wrote:
+        raise SystemExit("FAILED: the run with no change wrote rows")
 
 
 def checks(driver, label, prop, key):

@@ -337,7 +337,9 @@ graph TD
   the start of the run (`DESCRIBE HISTORY t LIMIT 1`), and every read of it is
   `VERSION AS OF` that version; a view (no Delta history) is read at its latest
   state. The run records each table's version and that commit's time in its
-  state.
+  state. The pins are taken one table after another (Delta has no snapshot
+  across tables): a writer that commits to two tables between two pins can
+  leave an edge dangling for one run, until the next run reads it back.
 - **Pages, not the row cap.** A table to read whole is copied, only its mapped
   columns, into a DuckDB database file in the run's scratch directory, page by
   page: a Redshift cursor (`DECLARE ... CURSOR`, `FETCH FORWARD 1000`, the
@@ -360,7 +362,9 @@ graph TD
     table was replaced, or its history expired), a commit of the range is not
     one of `WRITE`, `MERGE`, `UPDATE`, `DELETE`, `STREAMING UPDATE`, `COPY INTO`,
     `OPTIMIZE`, `VACUUM START`, `VACUUM END` (a schema change, a replace, a
-    restore, a property change), the feed is not available for the range (not
+    restore, a property change; an overwrite that also replaces the schema is
+    logged as `WRITE` and goes through the feed, which reads every row it
+    rewrote), the feed is not available for the range (not
     enabled from the state's version on, or vacuumed), or a touched key repeats.
   - `hash`: Redshift has no change feed, so each run copies every table and
     compares the key and hash of every row, with the reason in the report. A
@@ -383,6 +387,9 @@ Limits:
   is not supported yet.
 - A Databricks table with the change feed still rewrites its state file each
   run it changed (as the DuckLake feed does).
+- A warehouse returns rows in no fixed order, so for a key that repeats in a
+  table, which row wins can differ between runs (on a DuckDB file it is the
+  last row). Keys should be unique, as for every source.
 - `table_changes`, `DESCRIBE HISTORY` with commit times, and the operation
   names come from the Databricks documentation; the stand-in is a mock. The
   [live check](#try-it-on-your-redshift--databricks) runs a first load and a

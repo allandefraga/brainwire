@@ -414,6 +414,8 @@ thread_local! {
     /// Test hook: runs once, after the run copied its first warehouse table.
     static AFTER_FIRST_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Test hook: the next Databricks feed plan fails after its change rows were read.
+    static FAIL_FEED_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Store writes in batches of one transaction each. The state file stops describing the graph
@@ -1111,7 +1113,27 @@ fn cdf_plan(
                             Err(e) => hash(format!(
                                 "the change data feed of table {name} is not available: {e}"
                             )),
-                            Ok(_) => feed_plan(stxn, i, *t, table, state, CDF)?,
+                            Ok(_) => {
+                                #[cfg(test)]
+                                let injected = FAIL_FEED_PLAN.with(|c| c.replace(false));
+                                #[cfg(not(test))]
+                                let injected = false;
+                                let plan = if injected {
+                                    Err("injected".to_string())
+                                } else {
+                                    feed_plan(stxn, i, *t, table, state, CDF)
+                                };
+                                // As the DuckLake feed: an error aborts at most this table's
+                                // temporary state (earlier tables' committed with the next
+                                // feed read), and the table is hashed.
+                                match plan {
+                                    Ok(plan) => plan,
+                                    Err(e) => {
+                                        stxn.restart().map_err(src_err)?;
+                                        hash(format!("the change feed failed: {e}"))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1852,7 +1874,7 @@ impl Run<'_> {
         if !done.insert(name.to_string()) {
             return Ok(());
         }
-        let dest = format!("{WH_DB}.main.\"{name}\"");
+        let dest = format!("{WH_DB}.main.\"{}\"", name.replace('"', "\"\""));
         self.stxn
             .warehouse_copy(name, &columns[name], &dest)
             .map_err(src_err)?;
@@ -2162,7 +2184,14 @@ impl Run<'_> {
                         Some(format!("bw_rows_{i}"))
                     }
                 }
-                _ => None,
+                // Rows come from the mapped table: on a warehouse, a table without a commit of
+                // its own (an endpoint label moved) has no copy yet.
+                _ => {
+                    if changed > 0 {
+                        self.source(Table::Edge(e))?;
+                    }
+                    None
+                }
             };
             let names = &self.names[&table];
             let ordered = self.ordered;
@@ -4092,5 +4121,172 @@ mod tests {
                 assert_eq!(detect(&r, "Customer"), ("databricks_cdf", None));
             }
         }
+    }
+
+    impl WhFx {
+        /// A change with Delta's own change-row shape on Databricks (`shape`: the mock's
+        /// `overwrite`, `moves`, `noop`, `restamp`); the same SQL elsewhere.
+        fn change_shaped(&self, c: Change, shape: serde_json::Value) {
+            exec(&self.oracle.source, &c.1.replace("{t}", c.0));
+            match self.kind {
+                Wh::Redshift => wh_apply(self.kind, &self.schema, c),
+                Wh::Databricks => {
+                    let mut body = serde_json::json!({
+                        "table": format!("{}.{}", self.schema, c.0), "sql": c.1, "operation": c.3,
+                    });
+                    for (k, v) in shape.as_object().unwrap() {
+                        body[k] = v.clone();
+                    }
+                    mock("/mock/commit", body);
+                }
+            }
+        }
+    }
+
+    /// An edge table with no commit of its own still follows its endpoints: a deleted customer
+    /// leaves its order dangling, and the customer coming back restores it (review C1).
+    #[test]
+    fn warehouse_an_unchanged_edge_table_follows_its_endpoints() {
+        for kind in [Wh::Redshift, Wh::Databricks] {
+            let Some(fx) = wh_fixture(kind) else { return };
+            fx.run("mat");
+            if kind == Wh::Databricks {
+                fx.cdf("customers", "id");
+            }
+            fx.change((
+                "customers",
+                "DELETE FROM {t} WHERE id = 'c1';",
+                None,
+                "DELETE",
+            ));
+            let r = fx.run("mat");
+            assert_eq!(counts(&r, "BOUGHT").3, 2, "{kind:?}");
+            fx.change((
+                "customers",
+                "INSERT INTO {t} VALUES ('c1','Ann','Rio',NULL);",
+                None,
+                "WRITE",
+            ));
+            let r = fx.run("mat");
+            assert_eq!(counts(&r, "BOUGHT").3, 1, "{kind:?}");
+        }
+    }
+
+    /// The change rows real Delta writes: a key changed by an update (pre- and postimage under
+    /// different keys), an overwrite (delete and insert of the same key in one version), and
+    /// an update that changed nothing (identical pre- and postimage). Each equals the oracle
+    /// through the feed (review I2).
+    #[test]
+    fn warehouse_cdf_reads_the_change_shapes_of_delta() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.cdf("bought", "line");
+        let steps: [(Change, serde_json::Value); 4] = [
+            (
+                (
+                    "customers",
+                    "UPDATE {t} SET id = 'c1b' WHERE id = 'c1';",
+                    None,
+                    "UPDATE",
+                ),
+                serde_json::json!({"moves": [["c1", "c1b"]]}),
+            ),
+            (
+                (
+                    "bought",
+                    "UPDATE {t} SET line = 40 WHERE line = 4;",
+                    None,
+                    "MERGE",
+                ),
+                serde_json::json!({"moves": [[4, 40]]}),
+            ),
+            (
+                (
+                    "customers",
+                    "UPDATE {t} SET city = 'Oslo' WHERE id = 'c2';",
+                    None,
+                    "WRITE",
+                ),
+                serde_json::json!({"overwrite": true}),
+            ),
+            (
+                (
+                    "customers",
+                    "UPDATE {t} SET name = name WHERE id = 'c2';",
+                    None,
+                    "UPDATE",
+                ),
+                serde_json::json!({"noop": ["c2"]}),
+            ),
+        ];
+        for (change, shape) in steps {
+            fx.change_shaped(change, shape);
+            let r = fx.run("mat");
+            for table in ["Customer", "BOUGHT"] {
+                assert_eq!(detect(&r, table).0, "databricks_cdf", "{change:?} {table}");
+            }
+        }
+    }
+
+    /// A history whose version has another commit time at a later version (a table replaced
+    /// and written past the state's version), and a commit that is not a row change.
+    #[test]
+    fn warehouse_cdf_hashes_a_rewritten_history_and_a_restore() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.cdf("bought", "line");
+        fx.change_shaped(
+            (
+                "customers",
+                "UPDATE {t} SET name = 'Annie' WHERE id = 'c1';",
+                None,
+                "WRITE",
+            ),
+            serde_json::json!({"restamp": true}),
+        );
+        fx.change((
+            "bought",
+            "UPDATE {t} SET qty = 9 WHERE line = 4;",
+            None,
+            "RESTORE",
+        ));
+        let r = fx.run("mat");
+        assert_eq!(detect(&r, "Customer").0, "hash");
+        let why = reason(&r, "Customer");
+        assert!(why.contains("no longer in its history"), "{why}");
+        assert_eq!(detect(&r, "BOUGHT").0, "hash");
+        assert!(
+            reason(&r, "BOUGHT").contains("RESTORE"),
+            "{}",
+            reason(&r, "BOUGHT")
+        );
+    }
+
+    /// A failure after the feed was read hashes the table with the reason, as the DuckLake
+    /// feed does, instead of failing the run (review I1).
+    #[test]
+    fn warehouse_a_failed_feed_plan_hashes_the_table() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.change((
+            "customers",
+            "UPDATE {t} SET name = 'Annie' WHERE id = 'c1';",
+            None,
+            "UPDATE",
+        ));
+        FAIL_FEED_PLAN.with(|c| c.set(true));
+        let r = fx.run("mat");
+        assert_eq!(detect(&r, "Customer").0, "hash");
+        let why = reason(&r, "Customer");
+        assert!(why.contains("the change feed failed"), "{why}");
     }
 }
