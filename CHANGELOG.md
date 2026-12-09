@@ -3,12 +3,15 @@
 ## Unreleased
 
 - `UNWIND $list AS x MATCH (n:Label {entity_id: x})` (and `x.field` for a list
-  of maps) resolves the keys, and reads the matched rows, in batches of 1,024
-  through the same multi-get as `WHERE n.entity_id IN $list`; results, order,
-  duplicates, visibility and snapshot behavior are unchanged. The batches are
-  an optional cache charged like the `IN` index: when the query budget
-  refuses it, the rows are read one by one as before, and its charge is
-  released after each batch. Reading one property no longer walks the stored
+  of maps) resolves the keys 1,024 at a time, and reads the matched rows 128
+  per multi-get, through the same path as `WHERE n.entity_id IN $list`;
+  results, order, duplicates, visibility and snapshot behavior are unchanged.
+  The batches are an optional cache charged like the `IN` index: when the
+  query budget refuses it, the rows are read one by one as before, and its
+  charge is released after each batch. The cache may use budget headroom that
+  a later charge of the same query needs (on a hybrid graph, the rows of the
+  attached side), so a query close to its memory limit can now fail with a
+  memory-limit error where 0.32 passed; results are never wrong. Reading one property no longer walks the stored
   row twice. Measured over Bolt on 1,000,000 nodes, the server-side time of
   the 10,000-id read went from 37.0 to 31.6 ms (load average about 21); with
   the rows returned to a Python client the end-to-end time is the same
@@ -17,7 +20,13 @@
   user). A transaction takes an idle connection, begins its snapshot as before
   and returns the connection after its rollback; a connection that errored or
   was cancelled is closed. Settings `server.virtual_warehouse_pool_idle_secs`
-  (60) and `server.virtual_warehouse_pool_size` (8; 0 turns the pool off).
+  (60) and `server.virtual_warehouse_pool_size` (8 idle connections across all
+  clusters together; 0 turns the pool off). A connection closes once it is 30
+  minutes old; a pooled `BEGIN` and the closing `ROLLBACK` are bounded at 5 s;
+  a cancelled or timed-out statement the server does not answer within 1 s is
+  abandoned (its thread and warehouse session last until the server answers
+  or the connection breaks); every Redshift connection sets a 30 s TCP user
+  timeout (Linux) and TCP keepalive (30 s idle, 10 s interval, 3 probes).
   Databricks pins every table of a statement (`DESCRIBE HISTORY`) in parallel
   before the first scan.
 - Warehouse sources (M2, first slice): an aggregate over one Redshift or
@@ -27,20 +36,26 @@
   applies, and only the grouped rows are fetched: `MATCH (n:Label) RETURN
   count(n)` reads one row instead of the table, and no longer hits the row cap.
   Results are DuckDB's (`sum` sent as `DECIMAL(38,0)`, so an overflow fails as
-  before; integer `avg` as sum over count in `DOUBLE`). A restricted reader,
+  before; integer `avg` as sum over count in `DOUBLE`, which on x86-64 may
+  differ from DuckDB's own `avg` in the last bit). A restricted reader,
   string keys, string `DISTINCT`/`min`/`max`, float sums and joins keep the
   previous path. `EXPLAIN` shows the pushed aggregate.
   On a 1,000,000-row table of the PostgreSQL stand-in over Bolt (3 interleaved
   rounds against 0.32.0-beta.1 on a loaded machine), a count went from 793.6
   to 51.8 ms, a count grouped into 100 groups from 508.7 to 74.3 ms, and a sum
   from 578.2 to 45.4 ms.
-- Warehouse sources: a filter on a `REAL` (`FLOAT`) column is pushed only with
-  values a `REAL` holds exactly (integers up to 2^24, floats such as 2.5).
-  Before, an integer past 2^24 compared with a `REAL` (`weight = 16777217`,
-  `>=`, `IN`) was evaluated in double precision by Redshift and in single
-  precision by DuckDB, and the scan dropped rows the result should have kept;
-  such a value is now filtered locally. `DOUBLE PRECISION` (`DOUBLE`) columns
-  compare in double everywhere and still push any value.
+- Warehouse sources: a filter comparing a `REAL` (`FLOAT`) column with an
+  integer past 2^24 (`weight = 16777217`, `>=`, `IN`) is no longer pushed.
+  DuckDB compares it in single precision, while Redshift (`=`, `>=`) and
+  Databricks (`IN`, sent as `DOUBLE`) compared in double, so the scan dropped
+  rows the result should have kept; it is now filtered locally. Decimals
+  against a `REAL` are still pushed (an `IN` list of them as a superset,
+  without a `LIMIT`); a pushed aggregate's filter takes only values a `REAL`
+  holds exactly. `DOUBLE PRECISION` (`DOUBLE`) columns push any value.
+- Warehouse sources: `WHERE n.entity_id IN $ids` is pushed as an `IN` on the
+  key (deduplicated, 10,000 values per statement), as `{entity_id: x}` already
+  was; for an integer key, only the values that are an integer's text. Before,
+  the scan read the whole table and failed at the row cap on a large one.
 
 ## 0.32.0-beta.1 — experimental candidate
 

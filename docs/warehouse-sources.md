@@ -16,10 +16,10 @@ This is experimental (beta). It is in builds with the `virtual-duckdb` feature
 ```mermaid
 flowchart LR
   C[Bolt client] --> T[Cypher to DuckDB SQL]
-  T --> P["scan per table reference:<br/>mapped columns, own-column filters,<br/>key IN lists, LIMIT"]
+  T --> P["scan per table reference:<br/>mapped columns, own-column filters,<br/>key IN lists, LIMIT;<br/>or a single-table aggregate<br/>(unrestricted reader)"]
   P -->|"Redshift: PostgreSQL protocol, text<br/>Databricks: SQL API, Arrow"| W[(warehouse)]
-  W -->|rows| S[DuckDB temp table<br/>of the transaction]
-  S --> D["DuckDB: joins, aggregates,<br/>ORDER BY, ACL per row"]
+  W -->|"rows, or grouped rows"| S[DuckDB temp table<br/>of the transaction]
+  S --> D["DuckDB: joins, other aggregates,<br/>ORDER BY, ACL per row"]
   D --> C
 ```
 
@@ -160,7 +160,8 @@ database, user) and shared by every graph of the process.
   The pool keeps at most `server.virtual_warehouse_pool_size` idle connections
   (default 8, **in all across clusters**;
   `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_SIZE`); a connection returned beyond
-  that is closed, and 0 turns the pool off. The size limits
+  that is closed, and 0 turns the pool off. An idle time of 0 closes every idle
+  connection at the next sweep, which in effect turns the pool off too. The size limits
   idle connections, not concurrent transactions: each open transaction has a
   connection of its own.
 
@@ -188,13 +189,18 @@ For each table reference, a `SELECT` of the columns the mapping uses, with:
   locally, and a string equality is never sent with a `LIMIT`;
 - nothing on `SUPER`, `json` or `uuid` columns (they compare by their own rules);
 - `<`, `<=`, `>`, `>=` on numeric and boolean columns;
-- on a `REAL` column (`FLOAT` on Databricks), only values it holds exactly
-  (integers up to 2^24 in magnitude, floats such as `2.5`): DuckDB compares a
-  `REAL` with an integer in single precision, Redshift in double, so
-  `weight = 16777217` would drop a 16777216 row DuckDB keeps. Any other value is
-  filtered locally. A `DOUBLE PRECISION` (`DOUBLE`) column compares in double
-  everywhere and takes any finite value;
-- an `entity_id` anchor, as an equality on the key;
+- on a `REAL` column (`FLOAT` on Databricks), an integer only up to 2^24 in
+  magnitude: DuckDB compares a `REAL` with an integer in single precision,
+  Redshift and Databricks in double, so `weight = 16777217` would drop a
+  16777216 row DuckDB keeps; a larger integer is filtered locally. Decimals are
+  pushed: one compares in double everywhere, and an `IN` list of them, which
+  PostgreSQL casts to single precision, can only match more rows, so it is sent
+  as a superset and never with a `LIMIT`. A `DOUBLE PRECISION` (`DOUBLE`) column
+  compares in double everywhere and takes any finite value;
+- an `entity_id` anchor (`{entity_id: x}`, `entity_id IN $ids`), as an equality
+  or an `IN` on the key: for a string key the strings (a superset, like any
+  string `IN`), for an integer key the values that are an integer's text (`'7'`,
+  not `'007'`), the only ones a key can equal;
 - a **semi-join**: once one table of an equality join is fetched, the other is
   restricted to its keys (`IN`), when there are at most 10,000 distinct keys.
   An anchored hop reads only the edges and nodes around the anchor;
@@ -226,15 +232,16 @@ are fetched, when all of this holds:
   in DuckDB as before (the ACL rule is list membership over JSON text on
   Redshift; it is not sent);
 - every `WHERE` condition is pushed exactly, since nothing re-checks it once the
-  aggregate is pushed: `=`, `<>`, ranges, `IN` (at most 10,000 values) and
-  `IS [NOT] NULL` on integer, float and boolean columns; an integer column
-  compared with integers only; a `REAL` column compared only with values it
-  holds exactly (integers up to 2^24 in magnitude, floats such as `2.5`, not
-  `1.1`), as for any scan. DuckDB compares a `REAL` with an integer in single
-  precision and with a float in double, while PostgreSQL casts an `IN` list over
-  a `REAL` to single precision; values exact in single precision compare alike
-  either way. A `DOUBLE` column takes any finite value. A string condition is
-  pushed as a superset, so it keeps the aggregate local;
+  aggregate is pushed: `=`, `<>`, ranges and `IN` (at most 10,000 values) on
+  integer, float and boolean columns, and `IS [NOT] NULL` on any column the
+  warehouse compares like DuckDB (strings included: NULL has no collation); an
+  integer column compared with integers only; a `REAL` column compared only with
+  values it holds exactly (integers up to 2^24 in magnitude, floats such as
+  `2.5`, not `1.1`), stricter than a scan. DuckDB compares a `REAL` with an
+  integer in single precision and with a float in double, while PostgreSQL
+  casts an `IN` list over a `REAL` to single precision; values exact in single
+  precision compare alike either way. A `DOUBLE` column takes any finite value.
+  A string `=` or `IN` is pushed as a superset, so it keeps the aggregate local;
 - the aggregates are `count(*)`, `count(x)` (any column), `count(DISTINCT x)`
   of an integer or boolean column, `sum` and `avg` of an integer column
   (`DECIMAL(p,0)` included), `min` and `max` of an integer or float column;
@@ -251,6 +258,10 @@ in the last bit (on AArch64 they are the same). A `REAL` is read
 as `FLOAT8` on Redshift. Everything around the aggregates (`coalesce` of an
 empty sum to 0, arithmetic, `CASE`, `ORDER BY`, `SKIP`/`LIMIT`, `DISTINCT`, a
 `WITH ... WHERE` on them) runs in DuckDB over the grouped rows.
+
+A hybrid graph's fragments keep their aggregates in DuckDB, over the rows
+fetched for each batch of stored keys: those keys arrive in batches, so no one
+statement sees the whole input.
 
 Kept local on purpose: string `GROUP BY` keys, string `count(DISTINCT)`, string
 `min`/`max` (a warehouse groups and orders strings by its collation:
@@ -302,11 +313,17 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
 | Freshness | the warehouse now, one snapshot per transaction | the last export |
 | Warehouse compute | every query (a scan per table reference) | only the export |
 | Governance | warehouse grants, views, row filters and masks apply | bypassed (files are read directly) |
-| Large scans and counts | capped; best for anchored reads | fast, any size |
+| Large scans, joins and local aggregates | capped; best for anchored reads (single-table aggregates are pushed and read only their groups) | fast, any size |
 | Cache, `vgraph materialize` | no | yes |
 
 ## Limits
 
+- Column types are read when the graph opens and kept for the life of the
+  process. After a mapped column changes type in the warehouse (a table
+  replaced by a full refresh or a rename, a column dropped and added again),
+  restart the server or drop and create the graph again: until then the old
+  type decides what is pushed (a `DOUBLE` that became a `REAL` would be pushed
+  by the `DOUBLE` rules) and how values are read.
 - Scan-level pushdown plus single-table aggregates: a join over large tables,
   and an aggregate that stays local, fetch their rows. Full-statement pushdown
   (compiling the whole query to the warehouse's SQL, as Neo4j's Virtual Graph

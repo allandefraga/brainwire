@@ -51,7 +51,9 @@ own (not read through `bw_iso`):
   an already fetched scan restricts the next one to its distinct values (`IN`,
   at most 10,000), so an anchored hop reads only the neighbourhood (added during
   M1: without it every hop fetches whole edge tables and hits the cap);
-- `CAST(key AS VARCHAR) = value` (an `entity_id` anchor) as an equality on the key;
+- `CAST(key AS VARCHAR) = value` (an `entity_id` anchor) as an equality on the key,
+  and `CAST(key AS VARCHAR) IN (...)` (`entity_id IN $ids`) as an `IN` on it (for an
+  integer key, only the values that are an integer's canonical text);
 - `LIMIT` (plus `OFFSET`) when the reference is the only table of a select with
   no other filter, grouping, ordering, `DISTINCT` or aggregate, and no ACL filter.
 
@@ -193,8 +195,11 @@ Decisions:
   and `weight IN [1.1, 2.2]` matches `float32(1.1)` on PostgreSQL and not in
   DuckDB (review I1 and I1-R, stand-in tests). Values exact in float4 (integers
   up to 2^24, floats like 2.5) order alike in both precisions and are pushed.
-  The rule holds for every scan, not only aggregates: a narrower predicate drops
-  rows no local re-check brings back. The described remote type separates the
+  A plain scan is re-checked locally, so only a *narrower* warehouse predicate
+  is wrong there: an integer past 2^24 against a REAL (DuckDB float4, Redshift
+  and Databricks float8) stays local on every scan; a decimal is pushed (one
+  value compares in float8 everywhere; an `IN` list is at worst the float4
+  superset, sent without a `LIMIT`). The described remote type separates the
   widths (`Remote::double_columns`: Redshift `double precision`, Databricks
   `DOUBLE`); a DOUBLE column compares in float8 everywhere and keeps any finite
   value, and a float column of unknown width follows the REAL rule.
