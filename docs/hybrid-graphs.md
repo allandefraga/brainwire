@@ -1,6 +1,6 @@
 # Hybrid graphs
 
-A hybrid graph is a stored graph with a virtual graph attached to it. Some
+A hybrid graph is a stored graph with one or more virtual graphs attached to it. Some
 labels live in RocksDB (the entities you curate and write); others stay in
 DuckDB files, a DuckLake catalog, Parquet and Delta files, or a Redshift or
 Databricks warehouse read live (the facts that pile up elsewhere). A
@@ -10,7 +10,7 @@ both sides.
 
 This is milestones M1 and part of M2 of the
 [design](design/2026-12-04-hybrid-graphs.md): read-only statements over the
-virtual labels, one attached graph, one link per `MATCH`; aggregates and
+virtual labels, several attached graphs, one link per `MATCH`; aggregates and
 projections pushed into the SQL, results paged by PULL, `files` sources and
 live [warehouse sources](warehouse-sources.md).
 It is experimental.
@@ -60,6 +60,20 @@ Then write a definition:
 ```
 
 `Order` is a label of the virtual graph `lake`; `Customer` is a stored label.
+Several graphs can be attached, each link naming its own (`"virtual"`):
+
+```json
+{"version": "1", "attach": ["lake", "desk"], "links": [
+  {"type": "PLACED_BY", "virtual": "lake", "table": "orders", "key": ["order_id"],
+   "source": {"label": "Order", "columns": ["order_id"]},
+   "target": {"label": "Customer", "columns": ["customer_id"]}},
+  {"type": "FILED_BY", "virtual": "desk", "table": "tickets", "key": ["ticket_id"],
+   "source": {"label": "Ticket", "columns": ["ticket_id"]},
+   "target": {"label": "Customer", "columns": ["customer_id"]}}]}
+```
+
+A label or relationship type may belong to one attached graph only: `attach`
+refuses a definition where two attached graphs declare the same name.
 The stored end has one column, a string or integer whose text equals the stored
 node's `entity_id`. With the server stopped:
 
@@ -70,23 +84,28 @@ brainwire hgraph detach crm
 ```
 
 `attach` checks the names (a label or type cannot be both stored and virtual,
-every link has exactly one stored end), opens the source and describes the link
-table, then writes `data_dir/.hybrid/crm.json` (directory 0700, file 0600). The
+nor in two attached graphs; every link has exactly one stored end), opens each
+source and describes the link tables, then writes `data_dir/.hybrid/crm.json` (directory 0700, file 0600). The
 server reads it at start. A checkpoint does not carry this file: keep it with
 your backups (`hgraph status` prints it). `hgraph status` also runs the checks
 the server runs at start (names clashing with the stored catalog, the
 definition, the source, the link tables) and exits 1 when the attachment would
 not load; it needs the server stopped to read the stored catalog and says when
-it could not. Detach before downgrading to a version without hybrid graphs,
+it could not. Its `attachments` list gives each attached graph's `status`
+(`ok` or `failed`), the `error`, and `retried_by_server`: a source that is
+down is retried by the server (below); a name clash or an invalid definition
+is not. Detach before downgrading to a version without hybrid graphs,
 which ignores the file.
 
 The offline `brainwire cypher` command reads the stored graph only: on a hybrid
 graph it refuses a query naming a label or type the stored catalog lacks.
 
-Readers need read access to the stored graph to begin, and to the attached
-graph's name to read its labels; without the second grant a query that names a
-virtual label or link is refused with `Forbidden` (before any message names the
-attached graph) and stored-only queries still run. Grants are read at BEGIN.
+Readers need read access to the stored graph to begin, and to each attached
+graph's name to read its labels; without that grant a query that reads the
+attached graph (by name, or through an unlabeled node or untyped relationship)
+is refused with `Forbidden` (before any message names the attached graph), and
+stored-only queries and the other attached graphs still run. Grants are read
+at BEGIN.
 
 ## Query
 
@@ -149,9 +168,28 @@ How a `MATCH` runs:
 - A query runs whole on the attached graph, as one SQL statement as it would on
   the virtual graph, when every clause is `MATCH`, `UNWIND`, `WITH` or
   `RETURN`, it names at least one label, every label and relationship type it
-  names belongs to the attached graph (no stored name, no link), every
+  names belongs to one attached graph (no stored name, no link), every
   relationship is typed, and it has no pattern predicate. Its result is
-  materialized (see Paging below).
+  materialized (see Paging below). On a warehouse source, its single-table
+  aggregates are pushed to the warehouse exactly as on the virtual graph served
+  by itself ([warehouse sources](warehouse-sources.md)): `MATCH (p:Payment)
+  RETURN count(p)` reads one row, not a capped scan.
+- **Unlabeled nodes and untyped relationships** range over every backing: a
+  `MATCH` whose labels and types leave a node's or relationship's backing open
+  (`MATCH (n)`, `MATCH (a)-[r]->(b)`, `MATCH (c:Customer)-[r]-(x)`, types of
+  several backings such as `[:KNOWS|PLACED_BY]`, an undirected link) runs as
+  one branch per consistent backing: the stored graph as today, each attached
+  graph (its own untyped handling, a `UNION ALL` over its tables, within its
+  union limits), and each link (oriented from its stored end). Every row goes
+  through every branch, so `WHERE`, `ORDER BY`, `SKIP`, `LIMIT`, aggregates and
+  visibility apply to all of them together, and an `OPTIONAL MATCH` emits its
+  null row only when no branch matched (it runs its links' fragments per input
+  row). `EXPLAIN` shows the branches under an `Alternatives` operator. One
+  `MATCH` reads one attached graph, and a branch needing two links in one
+  `MATCH` (stored, virtual, stored, such as `(c:Customer)-[]-(m)-[r]-(n)`) is
+  refused. A node such a `MATCH` binds is stored in some rows and virtual in
+  others: it can be returned, filtered and aggregated, but not used again in a
+  later pattern.
 - Without `ORDER BY`, rows come in the order the source returns them, not in
   the order of the rows that drove the join (Cypher promises no order).
 
@@ -178,11 +216,16 @@ never key values.
   computed in the fragment return no nodes, so they rest on the SQL filter
   alone, which runs before the grouping. A link is visible only when both ends
   are. Counts and aggregates are computed after filtering.
-- **Lake down.** If the attached graph fails to load (its source does not open,
+- **Lake down.** If an attached graph fails to load (its source does not open,
   its definition is missing or invalid, or the `.hybrid` file does not parse),
-  the stored graph still serves stored-only queries; queries naming virtual
-  labels or links fail with `Neo.TransientError.General.DatabaseUnavailable`
-  and the server log says why. When the attachment's names are unknown (the
+  the stored graph still serves stored-only queries, and the other attached
+  graphs their queries; queries reading it (by name or through an unlabeled
+  pattern) fail with `Neo.TransientError.General.DatabaseUnavailable`, whose
+  message names the attached graph and its source kind, and the server log
+  says why. A source that did not open, or whose link table could not be
+  described, is retried by a later query: the first retry 1 s after the
+  failure, then waits doubling up to 60 s (queries in between fail at once).
+  Once it opens, queries read it without a restart. When the attachment's names are unknown (the
   definitions did not load), every label or type the stored catalog lacks fails
   that way. At start the definition is checked against the stored catalog: a
   stored label or type added after attach with an attached name
@@ -223,12 +266,14 @@ never key values.
 Refused with `Neo.ClientError.Statement.NotSupported`, message
 `unsupported on a hybrid graph: …`:
 
-- writes in a statement that reads a virtual label, and any write to a virtual
-  label or link (`label Order is virtual (graph lake); write to its source table`);
-- more than one link in a `MATCH`, links without direction, variable-length
+- writes in a statement that reads a virtual label (also through an unlabeled
+  pattern: `MATCH (n) DETACH DELETE n` on a hybrid graph), and any write to a
+  virtual label or link (`label Order is virtual (graph lake); write to its source table`);
+- more than one link in a `MATCH`, variable-length
   relationships or path variables through the virtual part;
-- unlabeled nodes or untyped relationships whose backing is ambiguous, including
-  `MATCH (n)` and `MATCH (c:Customer)-[r]->(x)` on a hybrid graph;
+- an unlabeled or untyped pattern that needs two links in one `MATCH`, a node
+  bound by such a pattern used again in a later pattern, and one `MATCH`
+  reading two attached graphs;
 - `EXISTS` and pattern predicates (`WHERE (c)<-[:PLACED_BY]-()`) whose pattern
   names a virtual label or link, has an untyped relationship, or starts from a
   virtual variable;
@@ -240,7 +285,7 @@ Not built yet: paging of queries that run whole on the attached graph (they
 are materialized), writes in a statement that reads a virtual label,
 `PROFILE`,
 prefetching the next bind batch while one is joined (measured as not worth it
-yet, see the benchmark README), several attached graphs, row-count estimates
+yet, see the benchmark README), row-count estimates
 for choosing the start side, the local cache for link tables (they are read
 from the source, and so is a vertex table that is also a link table),
 `EXPLAIN` of a query run whole on the attached graph (it shows the hybrid plan,

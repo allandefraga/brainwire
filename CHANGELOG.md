@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- Hybrid graphs: unlabeled nodes and untyped relationships work. `MATCH (n)`,
+  `MATCH (a)-[r]->(b)`, `MATCH (c:Customer)-[r]-(x)` and
+  `OPTIONAL MATCH (e)-[r]-(n)` range over the stored labels and types and over
+  every attached graph and link, one branch per backing; filters, `ORDER BY`,
+  `SKIP`, `LIMIT`, aggregates and visibility run over all branches together,
+  so results equal the same data in one stored graph. A pattern that would need
+  two links in one `MATCH` (stored, virtual, stored), a node of such a pattern
+  used again in a later pattern, and a write in the same statement are refused
+  with `NotSupported`.
+- Hybrid graphs: several virtual graphs can be attached to one stored graph
+  (`"attach": ["lake", "desk"]`), each with its own links, grant and pinned
+  snapshot. A label or relationship type declared by two attached graphs is
+  refused at `hgraph attach`. One `MATCH` reads one attached graph.
+- Hybrid graphs: an attached graph whose source is down at server start stays
+  registered; queries reading it fail with `DatabaseUnavailable` naming the
+  graph and its source kind, and a later query reopens it (first retry after
+  1 s, then doubling up to 60 s), without a restart. `hgraph status` lists
+  each attached graph with its state.
+- Hybrid graphs: a query run whole on an attached warehouse graph (for example
+  `MATCH (p:Payment) RETURN count(p)`) pushes its aggregates to the warehouse,
+  as on the virtual graph served by itself, instead of a capped row scan.
+
 ## 0.33.0-beta.1 — experimental candidate
 
 - `UNWIND $list AS x MATCH (n:Label {entity_id: x})` (and `x.field` for a list
