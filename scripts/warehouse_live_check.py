@@ -4,7 +4,9 @@ Run through scripts/warehouse_live_check.sh (see docs/warehouse-sources.md, "Try
 Redshift / Databricks"). Only reads the warehouse: it creates a virtual graph and a tiny stored
 graph in a temporary directory, prints `vgraph status`, three timed queries (a key lookup, a hop,
 a count) and one hybrid query (a stored node linked to your table), each with the statements it
-pushed to the warehouse (EXPLAIN). Credentials come from the environment and are never printed.
+pushed to the warehouse (EXPLAIN), then materializes the table into a local stored graph twice
+(a first load and a run with no change). Credentials come from the environment and are never
+printed.
 
     WH_MAPPING   the mapping (a copy of examples/warehouse/*.json pointed at your table)
     WH_KEY       one key value present in the table
@@ -117,7 +119,24 @@ def main():
     finally:
         server.kill()
         server.wait()
+    materialize_check(cli)
     print(f"\nnothing was written to the warehouse; local files in {root}")
+
+
+def materialize_check(cli):
+    """vgraph materialize from the warehouse, with the server stopped (it opens the target
+    store itself): a first load, then a run with no change, which must write nothing."""
+    print("\n== vgraph materialize (offline)")
+    report = {}
+    for run in ("first load", "no change"):
+        t = time.monotonic()
+        out = cli("vgraph", "materialize", "wh", "--into", "wh_copy")
+        report = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        print(f"   {run}: {time.monotonic() - t:.2f} s, mode {report['mode']}")
+        for name, r in report["tables"].items():
+            print(f"     {name}: {r}")
+    wrote = sum(r["upserted"] + r["deleted"] for r in report["tables"].values())
+    print("   the run with no change wrote nothing:", wrote == 0)
 
 
 def checks(driver, label, prop, key):

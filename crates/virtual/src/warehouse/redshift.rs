@@ -550,7 +550,7 @@ pub(crate) fn select(
     (sql, dropped)
 }
 
-type TextRows = Vec<Vec<Option<String>>>;
+pub(crate) type TextRows = Vec<Vec<Option<String>>>;
 
 fn text_rows(messages: Vec<SimpleQueryMessage>) -> Result<TextRows, postgres::Error> {
     messages
@@ -637,6 +637,37 @@ impl Session {
             opened,
             dirty: false,
         }
+    }
+
+    /// Streams `sql` through a cursor of the transaction (its snapshot), `page` rows per `FETCH`,
+    /// handing each page to `each`: the client holds one page, the leader node the result.
+    /// Returns the rows read.
+    pub(crate) fn pages(
+        &mut self,
+        sql: &str,
+        page: usize,
+        stop: &Stop,
+        each: &mut dyn FnMut(TextRows) -> Result<(), VirtualError>,
+    ) -> Result<u64, VirtualError> {
+        self.query(&format!("DECLARE bw_copy CURSOR FOR {sql}"), stop)?;
+        let mut n = 0;
+        loop {
+            let Rows::Text(rows) =
+                self.query(&format!("FETCH FORWARD {page} FROM bw_copy"), stop)?
+            else {
+                unreachable!("a Redshift query returns text rows")
+            };
+            let len = rows.len();
+            n += len as u64;
+            if len > 0 {
+                each(rows)?;
+            }
+            if len < page {
+                break;
+            }
+        }
+        self.query("CLOSE bw_copy", stop)?;
+        Ok(n)
     }
 
     /// Runs `sql` in the transaction; a deadline or cancellation cancels it on the server, and a

@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// A Delta table's history, newest first: `(version, commit time, operation)`.
+pub type History = Vec<(u64, String, String)>;
+
 /// `server.virtual_warehouse_max_rows`: the most rows one scan may fetch.
 static MAX_ROWS: AtomicU64 = AtomicU64::new(1_000_000);
 
@@ -109,6 +112,14 @@ pub struct Stop<'a> {
 }
 
 impl Stop<'_> {
+    /// Never stops (an offline run).
+    pub fn none() -> Self {
+        Stop {
+            deadline: None,
+            cancel: None,
+        }
+    }
+
     pub(crate) fn now(&self) -> Option<VirtualError> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Some(VirtualError::TimedOut);
@@ -201,6 +212,13 @@ impl Remote {
 
     pub fn tables(&self) -> BTreeSet<String> {
         self.tables.keys().cloned().collect()
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self.backend {
+            Backend::Redshift(_) => "redshift",
+            Backend::Databricks(_) => "databricks",
+        }
     }
 
     fn remote_name(&self, table: &str) -> Result<&str, VirtualError> {
@@ -724,7 +742,9 @@ impl Session {
                 (true, Some(Pred::In(c, values))) => Some((c.as_str(), values.as_slice())),
                 _ => None,
             };
-            total += load(conn, scan, &wanted, rows, only)?;
+            let dest = format!("temp.main.{}", quote_ident(&scan.temp));
+            let stage = format!("{}_stage", scan.temp);
+            total += load(conn, (&scan.table, &dest, &stage), &wanted, rows, only)?;
             if total > cap && pushed_limit.is_none_or(|l| l > cap) {
                 return Err(wh_err(format!(
                     "a scan of warehouse table \"{}\" returned more than \
@@ -739,19 +759,259 @@ impl Session {
     }
 }
 
-/// Appends fetched rows to the scan's temp table through a staging table and DuckDB casts;
-/// `only` keeps the rows whose column value is among the given values (a chunk of an IN list).
-/// Returns the rows received.
+/// Rows per `FETCH` of a materialize copy on Redshift: the documented maximum on a single-node
+/// cluster (`FETCH FORWARD` takes up to 1,000 there).
+const COPY_PAGE: usize = 1000;
+
+/// `sql` without the `LIMIT` the scan builders always append.
+fn unlimited(sql: String) -> String {
+    match sql.rsplit_once(" LIMIT ") {
+        Some((head, _)) => head.to_string(),
+        None => sql,
+    }
+}
+
+/// For `vgraph materialize`: whole tables and change feeds, read at the session's snapshot,
+/// in pages, without the row cap (copying a large table is the point).
+impl Session {
+    /// Databricks: pins each of `tables` (logical names) to its latest Delta version and returns
+    /// `(version, commit time)` per table (`None`: no Delta history, read at its latest state).
+    /// Redshift returns nothing: its snapshot is taken at the first read.
+    pub(crate) fn pin_marks(
+        &mut self,
+        tables: &[String],
+        stop: &Stop,
+    ) -> Result<BTreeMap<String, Option<(u64, String)>>, VirtualError> {
+        let (Backend::Databricks(d), State::Databricks(versions)) =
+            (&self.remote.backend, &mut self.state)
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for t in tables {
+            let name = self.remote.remote_name(t)?;
+            let head = d
+                .history(name, Some(1), stop)?
+                .and_then(|h| h.into_iter().next())
+                .map(|(v, at, _)| (v, at));
+            versions.insert(name.to_string(), head.as_ref().map(|h| h.0));
+            out.insert(t.clone(), head);
+        }
+        Ok(out)
+    }
+
+    /// Databricks: the table's history, newest first (`version, timestamp, operation`); `None`
+    /// without Delta history or on Redshift.
+    pub(crate) fn history(
+        &self,
+        table: &str,
+        stop: &Stop,
+    ) -> Result<Option<crate::warehouse::History>, VirtualError> {
+        match &self.remote.backend {
+            Backend::Databricks(d) => d.history(self.remote.remote_name(table)?, None, stop),
+            Backend::Redshift(_) => Ok(None),
+        }
+    }
+
+    /// `columns` of `table` as described, refusing a type Brainwire does not read.
+    fn copy_columns(
+        &self,
+        table: &str,
+        columns: &[String],
+    ) -> Result<Vec<RemoteColumn>, VirtualError> {
+        let all = self.remote.describe(table)?;
+        columns
+            .iter()
+            .map(|c| {
+                let col = all.iter().find(|r| &r.name == c).ok_or_else(|| {
+                    src(format!("warehouse table \"{table}\" has no column \"{c}\""))
+                })?;
+                if matches!(&col.kind, ColumnType::Other(t) if !t.starts_with("DECIMAL")) {
+                    return Err(wh_err(format!(
+                        "table \"{table}\": column \"{c}\" has a warehouse type Brainwire does \
+                         not read ({:?})",
+                        col.kind
+                    )));
+                }
+                Ok(col.clone())
+            })
+            .collect()
+    }
+
+    /// Streams `sql` (Databricks: with `params`) at the session's snapshot to `each`, one page
+    /// at a time; Redshift opens the snapshot transaction on first use, and a failure there
+    /// breaks the session, as a failed scan does.
+    fn stream(
+        &mut self,
+        sql: &str,
+        params: Vec<serde_json::Value>,
+        stop: &Stop,
+        each: &mut dyn FnMut(Rows) -> Result<(), VirtualError>,
+    ) -> Result<(), VirtualError> {
+        if let Some(why) = &self.broken {
+            return Err(src(why.clone()));
+        }
+        let remote = self.remote.clone();
+        let r = match (&remote.backend, &mut self.state) {
+            (Backend::Redshift(r), State::Redshift(session)) => (|| {
+                if session.is_none() {
+                    *session = Some(Box::new(r.begin(stop)?));
+                }
+                let s = session.as_mut().expect("opened above");
+                s.pages(sql, COPY_PAGE, stop, &mut |rows| {
+                    if over_bytes(&rows, max_scan_bytes()).is_some() {
+                        return Err(wh_err(format!(
+                            "a page of {COPY_PAGE} rows is larger than \
+                             server.virtual_duckdb_memory_mib"
+                        )));
+                    }
+                    each(Rows::Text(rows))
+                })
+                .map(drop)
+            })(),
+            (Backend::Databricks(d), _) => d
+                .fetch_each(sql, params, stop, (max_scan_bytes(), true), &mut |b| {
+                    each(Rows::Arrow(b, 0))
+                })
+                .map(drop),
+            _ => unreachable!("session state matches its backend"),
+        };
+        // A Redshift failure ends the transaction and its snapshot; a Databricks table keeps
+        // its pinned version, so a failed change feed read leaves the session usable.
+        if let (Err(e), Backend::Redshift(_)) = (&r, &remote.backend) {
+            self.broken = Some(format!("the warehouse read failed ({e})"));
+        }
+        r
+    }
+
+    /// Copies `columns` of every row of `table`, at the session's snapshot (Databricks: the
+    /// version `pin_marks` pinned), into `dest` (a relation, rendered; created here), in pages:
+    /// a Redshift cursor of `COPY_PAGE` rows per fetch, a Databricks result chunk. Each page goes
+    /// through a staging table that the caller's autocommit frees. Returns the rows copied.
+    pub(crate) fn copy(
+        &mut self,
+        conn: &Connection,
+        table: &str,
+        columns: &[String],
+        dest: &str,
+        stop: &Stop,
+    ) -> Result<u64, VirtualError> {
+        let cols = self.copy_columns(table, columns)?;
+        let defs: Vec<String> = cols
+            .iter()
+            .map(|c| format!("{} {}", quote_ident(&c.name), c.duck))
+            .collect();
+        conn.execute_batch(&format!(
+            "DROP TABLE IF EXISTS {dest}; CREATE TABLE {dest} ({});",
+            defs.join(", ")
+        ))
+        .map_err(|e| src(e.to_string()))?;
+        let scan = Scan {
+            table: table.into(),
+            temp: String::new(),
+            columns: columns.to_vec(),
+            preds: vec![],
+            limit: None,
+            joins: vec![],
+            aggregate: None,
+        };
+        let name = self.remote.remote_name(table)?.to_string();
+        let (sql, params) = match (&self.remote.backend, &self.state) {
+            (Backend::Redshift(_), _) => {
+                let widen = widened(&self.remote.describe(table)?);
+                (
+                    redshift::select(&name, &scan, &[], 1, false, &widen).0,
+                    vec![],
+                )
+            }
+            (Backend::Databricks(_), State::Databricks(versions)) => {
+                let version = versions.get(&name).copied().flatten();
+                databricks::select(&name, version, &scan, &[], 1, false)
+            }
+            _ => unreachable!("session state matches its backend"),
+        };
+        let mut total = 0;
+        self.stream(&unlimited(sql), params, stop, &mut |rows| {
+            total += load(conn, (table, dest, "bw_copy_stage"), &cols, rows, None)?;
+            Ok(())
+        })?;
+        Ok(total)
+    }
+
+    /// Databricks: the change data feed of `table` from version `from` to `to` (both included),
+    /// its `columns`, into temp table `dest` (created here) with `snapshot_id` (the commit
+    /// version), `rowid` (the row's position in the feed) and `change_type` first, as DuckLake's
+    /// feed has them. Fails when the feed is not available (not enabled for the whole range,
+    /// vacuumed).
+    pub(crate) fn changes(
+        &mut self,
+        conn: &Connection,
+        table: &str,
+        columns: &[String],
+        (from, to): (u64, u64),
+        dest: &str,
+        stop: &Stop,
+    ) -> Result<u64, VirtualError> {
+        if !matches!(self.remote.backend, Backend::Databricks(_)) {
+            return Err(src("only Databricks has a change data feed"));
+        }
+        let mut cols = self.copy_columns(table, columns)?;
+        cols.push(column("_change_type", "VARCHAR".into(), true, false, false));
+        cols.push(column(
+            "_commit_version",
+            "BIGINT".into(),
+            false,
+            false,
+            false,
+        ));
+        let name = self.remote.remote_name(table)?.to_string();
+        let list: Vec<String> = cols.iter().map(|c| databricks::quote(&c.name)).collect();
+        let sql = format!(
+            "SELECT {} FROM table_changes(:p0, :p1, :p2)",
+            list.join(", ")
+        );
+        let params = vec![
+            serde_json::json!({"name": "p0", "value": databricks::qualified(&name), "type": "STRING"}),
+            serde_json::json!({"name": "p1", "value": from.to_string(), "type": "BIGINT"}),
+            serde_json::json!({"name": "p2", "value": to.to_string(), "type": "BIGINT"}),
+        ];
+        let raw = format!("temp.main.{}", quote_ident(&format!("{dest}_raw")));
+        let defs: Vec<String> = cols
+            .iter()
+            .map(|c| format!("{} {}", quote_ident(&c.name), c.duck))
+            .collect();
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TEMP TABLE {raw} ({});",
+            defs.join(", ")
+        ))
+        .map_err(|e| src(e.to_string()))?;
+        let mut total = 0;
+        self.stream(&sql, params, stop, &mut |rows| {
+            total += load(conn, (table, &raw, "bw_copy_stage"), &cols, rows, None)?;
+            Ok(())
+        })?;
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TEMP TABLE {d} AS SELECT \"_commit_version\" AS snapshot_id, \
+             row_number() OVER () AS rowid, \"_change_type\" AS change_type, \
+             * EXCLUDE (\"_change_type\", \"_commit_version\") FROM {raw}; DROP TABLE {raw};",
+            d = quote_ident(dest)
+        ))
+        .map_err(|e| src(e.to_string()))?;
+        Ok(total)
+    }
+}
+
+/// Appends fetched rows of warehouse table `table` to `dest` (a relation, rendered) through
+/// temp table `stage` and DuckDB casts; `only` keeps the rows whose column value is among the
+/// given values (a chunk of an IN list). Returns the rows received.
 fn load(
     conn: &Connection,
-    scan: &Scan,
+    (table, dest, stage): (&str, &str, &str),
     cols: &[RemoteColumn],
     rows: Rows,
     only: Option<(&str, &[Value])>,
 ) -> Result<u64, VirtualError> {
-    let temp = scan.temp.as_str();
     let db = |e: duckdb::Error| src(e.to_string());
-    let stage = format!("{temp}_stage");
     let n;
     match rows {
         Rows::Text(rows) => {
@@ -765,12 +1025,12 @@ fn load(
                 .collect();
             conn.execute_batch(&format!(
                 "CREATE OR REPLACE TEMP TABLE {} ({});",
-                quote_ident(&stage),
+                quote_ident(stage),
                 defs.join(", ")
             ))
             .map_err(db)?;
             let mut app = conn
-                .appender_to_catalog_and_db(&stage, "temp", "main")
+                .appender_to_catalog_and_db(stage, "temp", "main")
                 .map_err(db)?;
             for row in rows {
                 app.append_row(duckdb::appender_params_from_iter(row))
@@ -797,12 +1057,12 @@ fn load(
                 .collect::<Result<Vec<_>, VirtualError>>()?;
             conn.execute_batch(&format!(
                 "CREATE OR REPLACE TEMP TABLE {} ({});",
-                quote_ident(&stage),
+                quote_ident(stage),
                 defs.join(", ")
             ))
             .map_err(db)?;
             let mut app = conn
-                .appender_to_catalog_and_db(&stage, "temp", "main")
+                .appender_to_catalog_and_db(stage, "temp", "main")
                 .map_err(db)?;
             for b in batches {
                 app.append_record_batch(b).map_err(db)?;
@@ -847,17 +1107,15 @@ fn load(
         filter = format!(" WHERE {} IN (SELECT v FROM temp.main.bw_chunk)", cast(c));
     }
     conn.execute_batch(&format!(
-        "INSERT INTO temp.main.{t} SELECT {} FROM temp.main.{s}{filter}; DROP TABLE temp.main.{s};",
+        "INSERT INTO {dest} SELECT {} FROM temp.main.{s}{filter}; DROP TABLE temp.main.{s};",
         select.join(", "),
-        t = quote_ident(temp),
-        s = quote_ident(&stage)
+        s = quote_ident(stage)
     ))
     .map_err(|e| match crate::duck::classify_text(e.to_string()) {
         // DuckDB quotes the value; it may belong to a row the reader cannot see.
         VirtualError::TypeMismatch(_) => VirtualError::TypeMismatch(format!(
-            "a value of warehouse table \"{}\" does not convert to its column's type \
-             (the value is not shown)",
-            scan.table
+            "a value of warehouse table \"{table}\" does not convert to its column's type \
+             (the value is not shown)"
         )),
         e => e,
     })?;

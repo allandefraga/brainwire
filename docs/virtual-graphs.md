@@ -641,7 +641,7 @@ store is then as before the run, and the materialize marker makes the next run
 reconcile.
 
 **Finding the changes.** A first load, `--full` and a reconciling run read every
-row. A later run finds the changed keys one of three ways, named per table in the
+row. A later run finds the changed keys one of four ways, named per table in the
 report as `change_detection`:
 
 ```mermaid
@@ -652,6 +652,9 @@ graph TD
   P -->|yes| U["file_fingerprint: the state is kept, nothing is read"]
   P -->|no| H["hash: key and hash of every row"]
   K -->|Parquet, Delta| H
+  K -->|Redshift| H
+  K -->|Databricks| D["databricks_cdf: table_changes between the state's Delta version and the pinned one"]
+  D -->|"no CDF, vacuumed, schema change or replace, version not the state's, repeated key"| H
   F -->|"catalog change, snapshot or table not the same, mapping or version changed, repeated key"| H
 ```
 
@@ -693,12 +696,23 @@ graph TD
   not fixed by its tables (`USING SAMPLE` without `REPEATABLE`, `LIMIT` without
   `ORDER BY`) is not detected: a skipped run keeps the rows the last hashing run
   read. Not on Windows: there every run hashes.
+- `databricks_cdf`: a Databricks table with the change data feed on reads
+  `table_changes` from the state's pinned Delta version to the run's, and applies
+  it as `ducklake_feed` does ([warehouse sources](warehouse-sources.md#materialize),
+  with the cases that hash instead).
 - `hash`: the key and hash of every source row, compared inside DuckDB (below).
   `--no-feed` forces it for every table. The tests compare the stored graph of both
   ways, every column family, after inserts, updates, deletes, key changes, moved
   and dangling edges, repeated commits, schema changes, compactions, rebuilt and
   expired catalogs, rewritten files and views; that is evidence for those cases,
-  not a proof for every change. A Parquet or Delta source is always hashed.
+  not a proof for every change. A Parquet or Delta source is always hashed, and so
+  is a Redshift source (it has no change feed).
+
+A warehouse source (Redshift, Databricks) reads one snapshot per run (Redshift one
+`REPEATABLE READ READ ONLY` transaction, Databricks every table pinned with
+`VERSION AS OF` at the start) and copies the tables it reads whole into a DuckDB
+file of the run, in pages, before the steps below; the live row cap does not
+apply ([warehouse sources](warehouse-sources.md#materialize)).
 
 An edge table whose own rows did not change is still recomputed when a node label
 at one of its ends gained or lost keys: rows that become dangling are deleted,
@@ -825,8 +839,9 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
 - A table the change feed touched, or whose DuckDB file changed, still rewrites
   its whole state file and joins it with the last one, so that part of a run
   grows with the table, not with the change. A DuckDB file changed by one row is
-  hashed whole. A Parquet or Delta source, and a DuckLake range with a schema
-  change or a compaction, hash every row.
+  hashed whole. A Parquet, Delta or Redshift source, and a DuckLake range with a
+  schema change or a compaction, hash every row; a Redshift run also copies every
+  table it reads through the network.
 - The change feed assumes keys are unique, like the hash comparison: a run that
   sees a touched key repeat hashes that table instead.
 
