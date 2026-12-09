@@ -161,6 +161,10 @@ struct SourceRecord {
     #[serde(default)]
     lake_tables: BTreeMap<String, String>,
     files: BTreeMap<String, Option<String>>,
+    /// A Databricks source: each mapped table's pinned Delta version and its commit time
+    /// (`None`: no Delta history); a table replaced since has another time for that version.
+    #[serde(default)]
+    delta_pins: BTreeMap<String, Option<(u64, String)>>,
     /// The Brainwire and DuckDB versions: another one may convert or hash a row differently,
     /// so a kept state is hashed once after an upgrade.
     #[serde(default)]
@@ -407,6 +411,11 @@ thread_local! {
     static STOP_AFTER_FIRST_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Full rows read from the source, for the tests.
     static FULL_ROWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test hook: runs once, after the run copied its first warehouse table.
+    static AFTER_FIRST_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Test hook: the next Databricks feed plan fails after its change rows were read.
+    static FAIL_FEED_PLAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Store writes in batches of one transaction each. The state file stops describing the graph
@@ -812,6 +821,22 @@ fn graph_state(
 }
 
 const FEED: &str = "ducklake_feed";
+const CDF: &str = "databricks_cdf";
+/// Delta operations that only add, change or remove rows (or rewrite files without changing
+/// them): any other one in a range (a schema change, a replace, a restore) hashes the table.
+const DELTA_ROW_OPS: [&str; 9] = [
+    "WRITE",
+    "MERGE",
+    "UPDATE",
+    "DELETE",
+    "STREAMING UPDATE",
+    "COPY INTO",
+    "OPTIMIZE",
+    "VACUUM START",
+    "VACUUM END",
+];
+/// A mapped warehouse table copied into the run's scratch database.
+const WH_DB: &str = "bw_wh";
 const FILE: &str = "file_fingerprint";
 
 /// Snapshot changes that only add or remove rows; anything else in the range (a table created,
@@ -909,10 +934,10 @@ fn plan(
         }
         SourceSpec::DuckDb { path } => file_plan(stxn, &all, path, &previous.files, &now.files),
         SourceSpec::Files { .. } => Ok(hash("Parquet and Delta tables are always hashed".into())),
-        // Refused before a run starts.
-        SourceSpec::Redshift { .. } | SourceSpec::Databricks { .. } => {
-            Ok(hash("warehouse tables are not materialized".into()))
-        }
+        SourceSpec::Redshift { .. } => Ok(hash(
+            "Redshift has no change feed: every row is hashed".into(),
+        )),
+        SourceSpec::Databricks { .. } => cdf_plan(stxn, &all, state, &previous, now),
     }
 }
 
@@ -1010,50 +1035,208 @@ fn lake_plan(
             prev + 1
         ))
         .map_err(src_err)?;
-        if count(stxn, &format!("SELECT count(*) FROM bw_feed_{i}"))? == 0 {
-            plans.insert(table.clone(), delta(None));
-            continue;
-        }
-        let keys = export::keys_sql_from(stxn, *t, Some(&format!("bw_feed_{i}")), &FEED_COLUMNS)
-            .map_err(src_err)?;
-        // A key's row now: an inserted or updated row of the last snapshot that touched the key.
-        stxn.execute(&format!(
-            "CREATE OR REPLACE TEMP TABLE bw_keys_{i} AS {keys};
-             CREATE OR REPLACE TEMP TABLE bw_cur_{i} AS SELECT * EXCLUDE (bw_last) FROM \
-               (SELECT *, max(snapshot_id) OVER (PARTITION BY key) AS bw_last FROM bw_keys_{i}) \
-               WHERE snapshot_id = bw_last AND change_type IN ('insert', 'update_postimage');
-             CREATE OR REPLACE TEMP TABLE bw_rows_{i} AS \
-               SELECT f.* EXCLUDE (snapshot_id, rowid, change_type) FROM bw_feed_{i} AS f \
-               SEMI JOIN bw_cur_{i} AS c ON f.snapshot_id = c.snapshot_id \
-               AND f.rowid = c.rowid AND f.change_type = c.change_type;"
-        ))
-        .map_err(src_err)?;
-        // Rows per touched key before (the state) and after (before, plus inserted, minus
-        // deleted rows): a repeated key, or a count that disagrees with the row found, means
-        // keys do not identify rows, and only hashing every row is exact.
-        let before = scan_all(state, &state_files(table));
-        let repeated = count(
-            stxn,
-            &format!(
-                "SELECT count(*) FROM (SELECT coalesce(p.n, 0) AS before, \
-                 coalesce(p.n, 0) + f.net AS after, f.key IN (SELECT key FROM bw_cur_{i}) AS now \
-                 FROM (SELECT key, sum(CASE WHEN change_type IN ('insert', 'update_postimage') \
-                 THEN 1 ELSE -1 END) AS net FROM bw_keys_{i} GROUP BY key) AS f \
-                 LEFT JOIN (SELECT key, count(*) AS n FROM {before} \
-                 WHERE key IN (SELECT key FROM bw_keys_{i}) GROUP BY key) AS p USING (key)) \
-                 WHERE before > 1 OR after <> now::INTEGER"
-            ),
-        )?;
-        let plan = if repeated > 0 {
-            Plan::Hash(Some(
-                "a key changed by the feed repeats in the source".into(),
-            ))
-        } else {
-            delta(Some(i))
-        };
+        let plan = feed_plan(stxn, i, *t, table, state, FEED)?;
         plans.insert(table.clone(), plan);
     }
     Ok(Ok(plans))
+}
+
+/// Databricks: each table's change data feed between the state's pinned version and this run's,
+/// in `bw_feed_i` as `lake_plan` has it. A table hashes, with the reason, when it has no Delta
+/// history, the state's version is no longer in its history with the same commit time (the
+/// table was replaced, or its history expired), a commit of the range did more than change rows
+/// (a schema change, a replace, a restore), or the feed is not available (not enabled for the
+/// whole range, vacuumed).
+fn cdf_plan(
+    stxn: &mut SourceTxn,
+    all: &[(String, Table<'_>)],
+    state: &Path,
+    previous: &SourceRecord,
+    now: &SourceRecord,
+) -> Result<BTreeMap<String, Plan>, String> {
+    let columns = warehouse_columns(all);
+    let mut plans = BTreeMap::new();
+    for (i, (table, t)) in all.iter().enumerate() {
+        let name = source_name(*t);
+        let hash = |why: String| Plan::Hash(Some(why));
+        let (Some(Some((pv, pts))), Some(Some((cv, cts)))) =
+            (previous.delta_pins.get(name), now.delta_pins.get(name))
+        else {
+            let why = match now.delta_pins.get(name) {
+                Some(Some(_)) => format!("the state records no Delta version of table {name}"),
+                _ => format!("table {name} has no Delta history (a view or another format)"),
+            };
+            plans.insert(table.clone(), hash(why));
+            continue;
+        };
+        let plan = if cv < pv {
+            hash(format!(
+                "version {cv} of table {name} is older than the state's {pv}"
+            ))
+        } else if cv == pv && cts == pts {
+            Plan::Delta {
+                detect: CDF,
+                feed: None,
+            }
+        } else if let Some((c, _)) = stxn
+            .columns(name)
+            .map_err(src_err)?
+            .iter()
+            .find(|(c, _)| FEED_COLUMNS.contains(&c.as_str()))
+        {
+            hash(format!(
+                "table {name} has a column {c}, a name the change feed uses"
+            ))
+        } else {
+            match stxn.warehouse_history(name) {
+                Err(e) => hash(format!(
+                    "the history of table {name} could not be read: {e}"
+                )),
+                Ok(history) => {
+                    let history = history.unwrap_or_default();
+                    let other = history
+                        .iter()
+                        .filter(|(v, ..)| v > pv && v <= cv)
+                        .find(|(.., op)| !DELTA_ROW_OPS.contains(&op.as_str()));
+                    if !history.iter().any(|(v, at, _)| v == pv && at == pts) {
+                        hash(format!(
+                            "version {pv} of table {name} is no longer in its history with the \
+                             state's commit time (the table was replaced, or its history expired)"
+                        ))
+                    } else if let Some((v, _, op)) = other {
+                        hash(format!(
+                            "version {v} of table {name} is a {op}, not only row changes"
+                        ))
+                    } else {
+                        let feed = format!("bw_feed_{i}");
+                        match stxn.warehouse_changes(name, &columns[name], (pv + 1, *cv), &feed) {
+                            Err(e) => hash(format!(
+                                "the change data feed of table {name} is not available: {e}"
+                            )),
+                            Ok(_) => {
+                                #[cfg(test)]
+                                let injected = FAIL_FEED_PLAN.with(|c| c.replace(false));
+                                #[cfg(not(test))]
+                                let injected = false;
+                                let plan = if injected {
+                                    Err("injected".to_string())
+                                } else {
+                                    feed_plan(stxn, i, *t, table, state, CDF)
+                                };
+                                // As the DuckLake feed: an error aborts at most this table's
+                                // temporary state (earlier tables' committed with the next
+                                // feed read), and the table is hashed.
+                                match plan {
+                                    Ok(plan) => plan,
+                                    Err(e) => {
+                                        stxn.restart().map_err(src_err)?;
+                                        hash(format!("the change feed failed: {e}"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        plans.insert(table.clone(), plan);
+    }
+    Ok(plans)
+}
+
+/// The columns a mapping reads from each warehouse table (a table mapped twice reads both
+/// mappings' columns): keys, properties, ACL columns, edge endpoints.
+fn warehouse_columns(all: &[(String, Table<'_>)]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (_, t) in all {
+        let (key, props, extra): (&[String], _, Vec<&String>) = match t {
+            Table::Vertex(v) => (
+                &v.key,
+                &v.properties,
+                v.acl
+                    .iter()
+                    .flat_map(|a| {
+                        [
+                            Some(&a.allow),
+                            a.deny.as_ref(),
+                            a.connector_ids.as_ref(),
+                            a.source_table.as_ref(),
+                            a.sources.as_ref(),
+                        ]
+                    })
+                    .flatten()
+                    .collect(),
+            ),
+            Table::Edge(e) => (
+                &e.key,
+                &e.properties,
+                e.source.columns.iter().chain(&e.target.columns).collect(),
+            ),
+        };
+        let cols = out.entry(source_name(*t).to_string()).or_default();
+        for c in key.iter().chain(props.values()).chain(extra) {
+            if !cols.contains(c) {
+                cols.push(c.clone());
+            }
+        }
+    }
+    out
+}
+
+/// A table's plan once its change rows are in `bw_feed_i` (`snapshot_id, rowid, change_type`
+/// and the table's columns): the touched keys' rows now in `bw_keys_i`, `bw_cur_i` and
+/// `bw_rows_i`, or hashing when keys do not identify rows.
+fn feed_plan(
+    stxn: &mut SourceTxn,
+    i: usize,
+    t: Table<'_>,
+    table: &str,
+    state: &Path,
+    detect: &'static str,
+) -> Result<Plan, String> {
+    if count(stxn, &format!("SELECT count(*) FROM bw_feed_{i}"))? == 0 {
+        return Ok(Plan::Delta { detect, feed: None });
+    }
+    let keys = export::keys_sql_from(stxn, t, Some(&format!("bw_feed_{i}")), &FEED_COLUMNS)
+        .map_err(src_err)?;
+    // A key's row now: an inserted or updated row of the last snapshot that touched the key.
+    stxn.execute(&format!(
+        "CREATE OR REPLACE TEMP TABLE bw_keys_{i} AS {keys};
+         CREATE OR REPLACE TEMP TABLE bw_cur_{i} AS SELECT * EXCLUDE (bw_last) FROM \
+           (SELECT *, max(snapshot_id) OVER (PARTITION BY key) AS bw_last FROM bw_keys_{i}) \
+           WHERE snapshot_id = bw_last AND change_type IN ('insert', 'update_postimage');
+         CREATE OR REPLACE TEMP TABLE bw_rows_{i} AS \
+           SELECT f.* EXCLUDE (snapshot_id, rowid, change_type) FROM bw_feed_{i} AS f \
+           SEMI JOIN bw_cur_{i} AS c ON f.snapshot_id = c.snapshot_id \
+           AND f.rowid = c.rowid AND f.change_type = c.change_type;"
+    ))
+    .map_err(src_err)?;
+    // Rows per touched key before (the state) and after (before, plus inserted, minus
+    // deleted rows): a repeated key, or a count that disagrees with the row found, means
+    // keys do not identify rows, and only hashing every row is exact.
+    let before = scan_all(state, &state_files(table));
+    let repeated = count(
+        stxn,
+        &format!(
+            "SELECT count(*) FROM (SELECT coalesce(p.n, 0) AS before, \
+             coalesce(p.n, 0) + f.net AS after, f.key IN (SELECT key FROM bw_cur_{i}) AS now \
+             FROM (SELECT key, sum(CASE WHEN change_type IN ('insert', 'update_postimage') \
+             THEN 1 ELSE -1 END) AS net FROM bw_keys_{i} GROUP BY key) AS f \
+             LEFT JOIN (SELECT key, count(*) AS n FROM {before} \
+             WHERE key IN (SELECT key FROM bw_keys_{i}) GROUP BY key) AS p USING (key)) \
+             WHERE before > 1 OR after <> now::INTEGER"
+        ),
+    )?;
+    Ok(if repeated > 0 {
+        Plan::Hash(Some(
+            "a key changed by the feed repeats in the source".into(),
+        ))
+    } else {
+        Plan::Delta {
+            detect,
+            feed: Some(i),
+        }
+    })
 }
 
 /// Databases (files) with a view whose result may not be fixed by the file alone: one that
@@ -1372,22 +1555,28 @@ fn run_once(
     }
     let mapping =
         brainwire_virtual::catalog::load_one(data_dir, virtual_name).map_err(|e| e.to_string())?;
-    if mapping.source.warehouse_tables().is_some() {
-        return Err(format!(
-            "vgraph materialize does not read a {} source: it would copy whole tables through \
-             the warehouse; export them (UNLOAD to Parquet, Delta files) and map a files source",
-            mapping.source.kind()
-        )
-        .into());
-    }
     let files = fingerprints(&mapping.source);
-    let source = DuckSource::open(
+    let source = DuckSource::open_with_lists(
         &mapping.source,
         &crate::databases::duck_options(config, crate::databases::CLI_SPILL),
+        brainwire_virtual::warehouse::list_columns(&mapping),
     )
     .map_err(src_err)?;
-    // One pinned source transaction for the whole run.
+    // One pinned source transaction for the whole run. A warehouse source reads one snapshot
+    // too: Redshift one transaction for the run, Databricks every table at the version pinned
+    // here.
     let mut stxn = source.begin(None).map_err(src_err)?;
+    let warehouse = stxn.warehouse_kind().is_some();
+    let delta_pins = if warehouse {
+        let names: std::collections::BTreeSet<String> = tables(&mapping)
+            .into_iter()
+            .map(|(_, t)| source_name(t).to_string())
+            .collect();
+        let names: Vec<String> = names.into_iter().collect();
+        stxn.warehouse_pins(&names).map_err(src_err)?
+    } else {
+        BTreeMap::new()
+    };
     let (snapshot_mark, lake_tables) = lake_identity(&mut stxn, &mapping)?;
     let duckdb = stxn
         .query(
@@ -1408,6 +1597,7 @@ fn run_once(
         snapshot_mark,
         lake_tables,
         files,
+        delta_pins,
     };
     let ontology = export::ontology(
         &mapping,
@@ -1481,6 +1671,14 @@ fn run_once(
         remove_dir(dir)?;
         create_private_dir(dir)?;
     }
+    if warehouse {
+        // The run's copies of warehouse tables: on disk, not in DuckDB's memory.
+        stxn.execute(&format!(
+            "COMMIT; ATTACH {} AS {WH_DB}; BEGIN TRANSACTION;",
+            lit(&scratch.join("warehouse.duckdb"))
+        ))
+        .map_err(src_err)?;
+    }
     let previous = if reconcile {
         let (dir, work) = (scratch.join("graph"), scratch.join("work"));
         create_private_dir(&dir)?;
@@ -1529,11 +1727,16 @@ fn run_once(
         ordered: !reconcile,
         moved: HashSet::new(),
         reports: BTreeMap::new(),
+        copies: warehouse.then(|| (warehouse_columns(&tables(&mapping)), HashSet::new())),
     };
     run.nodes(&mut writer)?;
     run.edges(&mut writer)?;
     run.delete_nodes(&mut writer)?;
     let reports = run.reports;
+    if warehouse {
+        stxn.execute(&format!("COMMIT; DETACH {WH_DB}; BEGIN TRANSACTION;"))
+            .map_err(src_err)?;
+    }
     drop(stxn);
     remove_dir(&scratch)?;
     // The run's last transaction; its marker also covers the swap below, which is not atomic.
@@ -1632,6 +1835,9 @@ fn changed_rows(
     stxn.execute("DROP TABLE bw_changed").map_err(src_err)
 }
 
+/// A warehouse run's copies: the columns read from each table, and the tables copied so far.
+type Copies = (BTreeMap<String, Vec<String>>, HashSet<String>);
+
 struct Run<'a> {
     stxn: &'a mut SourceTxn,
     mapping: &'a VirtualMapping,
@@ -1652,9 +1858,33 @@ struct Run<'a> {
     moved: HashSet<String>,
     /// By label or relationship type.
     reports: BTreeMap<String, TableReport>,
+    /// A warehouse source: the columns read from each table, and the tables copied so far.
+    copies: Option<Copies>,
 }
 
 impl Run<'_> {
+    /// A warehouse table is read from the run's copy of it, made on its first use at the run's
+    /// snapshot. A table whose plan is the change feed is never copied, unless its edges need
+    /// rows the feed did not touch.
+    fn source(&mut self, t: Table<'_>) -> Result<(), String> {
+        let Some((columns, done)) = self.copies.as_mut() else {
+            return Ok(());
+        };
+        let name = source_name(t);
+        if !done.insert(name.to_string()) {
+            return Ok(());
+        }
+        let dest = format!("{WH_DB}.main.\"{}\"", name.replace('"', "\"\""));
+        self.stxn
+            .warehouse_copy(name, &columns[name], &dest)
+            .map_err(src_err)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_FIRST_COPY.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        Ok(())
+    }
+
     fn current_of(&self, table: &str) -> PathBuf {
         self.next.join(file_of(table))
     }
@@ -1759,6 +1989,9 @@ impl Run<'_> {
                 Plan::Delta { feed: Some(i), .. } => Some(*i),
                 Plan::Hash(_) => None,
             };
+            if feed.is_none() {
+                self.source(Table::Vertex(v))?;
+            }
             let keys = match feed {
                 Some(i) => self.delta_keys(&table, i),
                 None => export::keys_sql(self.stxn, Table::Vertex(v)).map_err(src_err)?,
@@ -1848,6 +2081,9 @@ impl Run<'_> {
         for e in &self.mapping.edges {
             let table = edge_table(&e.rel_type);
             let (sl, tl) = (e.source.label.as_str(), e.target.label.as_str());
+            if matches!(self.plans[&table], Plan::Hash(_)) {
+                self.source(Table::Edge(e))?;
+            }
             // Every keyed row, as the source has them or as the state and the feed give them.
             let (keys, feed) = match &self.plans[&table] {
                 Plan::Hash(_) => (
@@ -1933,6 +2169,7 @@ impl Run<'_> {
                          AND key NOT IN (SELECT key FROM bw_keys_{i}))"
                     );
                     if count(self.stxn, &format!("SELECT count(*) FROM {back}"))? > 0 {
+                        self.source(Table::Edge(e))?;
                         let source = export::rows_sql(self.stxn, Table::Edge(e), None, &back)
                             .map_err(src_err)?;
                         self.stxn
@@ -1947,7 +2184,14 @@ impl Run<'_> {
                         Some(format!("bw_rows_{i}"))
                     }
                 }
-                _ => None,
+                // Rows come from the mapped table: on a warehouse, a table without a commit of
+                // its own (an endpoint label moved) has no copy yet.
+                _ => {
+                    if changed > 0 {
+                        self.source(Table::Edge(e))?;
+                    }
+                    None
+                }
             };
             let names = &self.names[&table];
             let ordered = self.ordered;
@@ -3509,5 +3753,540 @@ mod tests {
             r.tables["Product"].reason
         );
         assert_eq!(counts(&r, "Product"), (1, 0, 2, 0));
+    }
+
+    // Warehouse sources, against the stand-ins of `scripts/warehouse_it.sh`
+    // (`BRAINWIRE_WAREHOUSE_IT`): PostgreSQL for Redshift, the mock for Databricks. Each test
+    // compares with the same data and changes in a DuckDB file (the oracle).
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Wh {
+        Redshift,
+        Databricks,
+    }
+
+    struct WhFx {
+        kind: Wh,
+        schema: String,
+        oracle: Fx,
+        wh: Fx,
+    }
+
+    /// 2,500 more customers: more than one Redshift page and many Databricks chunks.
+    const WH_MORE_DUCK: &str =
+        "INSERT INTO customers SELECT 'x' || i, 'n' || i, NULL, NULL FROM range(2500) r(i);";
+    const WH_MORE_PG: &str =
+        "INSERT INTO {s}.customers SELECT 'x' || i, 'n' || i, NULL, NULL FROM generate_series(0, 2499) i;";
+
+    const WH_SETUP_PG: &str = r#"
+        DROP SCHEMA IF EXISTS {s} CASCADE; CREATE SCHEMA {s};
+        CREATE TABLE {s}.customers(id varchar, name varchar, city varchar, acl varchar);
+        INSERT INTO {s}.customers VALUES ('c1','Ann','Rio','["user:a"]'),
+            ('c2','Bob','Lima','["user:b"]'), ('c3','Cy',NULL,NULL);
+        CREATE TABLE {s}.products(sku varchar, title varchar, acl varchar);
+        INSERT INTO {s}.products VALUES ('p1','Anvil','["user:a"]'), ('p2','Bolt','["user:b"]');
+        CREATE TABLE {s}.bought(line bigint, customer varchar, sku varchar, qty bigint);
+        INSERT INTO {s}.bought VALUES (1,'c1','p1',5), (2,'c2','p1',1), (3,'c2','p2',NULL),
+            (4,NULL,'p1',1);
+    "#;
+
+    fn wh_var(k: &str) -> String {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"))
+    }
+
+    fn wh_sh(cmd: &mut std::process::Command, stdin: &str) {
+        use std::io::Write;
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "{cmd:?}");
+    }
+
+    fn psql(sql: &str) {
+        let container = wh_var("WH_PG_CONTAINER");
+        wh_sh(
+            std::process::Command::new("docker").args([
+                "exec",
+                "-i",
+                &container,
+                "psql",
+                "-q",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ]),
+            sql,
+        );
+    }
+
+    fn mock(path: &str, body: serde_json::Value) {
+        let url = format!("http://{}{path}", wh_var("WH_DATABRICKS_HOST"));
+        wh_sh(
+            std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+            &body.to_string(),
+        );
+    }
+
+    /// The shop (`SETUP` plus 2,500 customers) in a DuckDB file mapped as `shop` (the oracle),
+    /// and the same rows in a warehouse mapped as `shop` in another data directory. `None`
+    /// without the stand-ins.
+    fn wh_fixture(kind: Wh) -> Option<WhFx> {
+        if std::env::var_os("BRAINWIRE_WAREHOUSE_IT").is_none() {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return None;
+        }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let schema = format!(
+            "mat{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let setup = format!("{SETUP}{WH_MORE_DUCK}");
+        let oracle = fixture_of(&setup, MAPPING);
+        let tables = format!(
+            r#"{{"customers":"{schema}.customers","products":"{schema}.products","bought":"{schema}.bought"}}"#
+        );
+        let source = match kind {
+            Wh::Redshift => {
+                psql(&format!("{WH_SETUP_PG}{WH_MORE_PG}").replace("{s}", &schema));
+                format!(
+                    r#"{{"kind":"redshift","host":"127.0.0.1","port":{},"database":"postgres","user":"postgres","tables":{tables}}}"#,
+                    wh_var("PGPORT")
+                )
+            }
+            Wh::Databricks => {
+                mock(
+                    "/mock/load",
+                    serde_json::json!({"path": oracle.source, "schema": schema}),
+                );
+                format!(
+                    r#"{{"kind":"databricks","host":"{}","warehouse_id":"wh1","tables":{tables}}}"#,
+                    wh_var("WH_DATABRICKS_HOST")
+                )
+            }
+        };
+        let mapping = MAPPING.replace(r#"{"kind":"duckdb","path":"PATH"}"#, &source);
+        let wh = fixture_of("CREATE TABLE unused(x INT);", &mapping);
+        // The row cap of live scans does not apply to a materialize copy.
+        let mut wh = wh;
+        wh.config.server.virtual_warehouse_max_rows = 2;
+        Some(WhFx {
+            kind,
+            schema,
+            oracle,
+            wh,
+        })
+    }
+
+    /// Applies `duck` (statements over `{t}`, the table) to the warehouse (`pg` on Redshift
+    /// when its SQL differs), as one commit of `operation` on Databricks.
+    fn wh_apply(kind: Wh, schema: &str, (table, duck, pg, operation): Change) {
+        match kind {
+            Wh::Redshift => {
+                let t = format!("{schema}.{table}");
+                psql(&pg.unwrap_or(duck).replace("{t}", &t));
+            }
+            Wh::Databricks => mock(
+                "/mock/commit",
+                serde_json::json!({
+                    "table": format!("{schema}.{table}"), "sql": duck, "operation": operation,
+                }),
+            ),
+        }
+    }
+
+    /// `(table, DuckDB SQL over {t}, PostgreSQL SQL when it differs, Delta operation)`.
+    type Change = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+    );
+
+    /// The cycle the tests apply: updates, an insert, a delete, an ACL change, an edge moved to
+    /// another customer, an edge deleted and one added.
+    const CYCLE: [Change; 3] = [
+        (
+            "customers",
+            "UPDATE {t} SET name = 'Annie' WHERE id = 'c1'; DELETE FROM {t} WHERE id = 'c3';
+             INSERT INTO {t} VALUES ('c9','Neo','Lima',NULL);
+             UPDATE {t} SET city = 'Recife' WHERE id = 'x7';",
+            None,
+            "MERGE",
+        ),
+        (
+            "bought",
+            "UPDATE {t} SET customer = 'c9' WHERE line = 2; DELETE FROM {t} WHERE line = 1;
+             INSERT INTO {t} VALUES (6,'c2','p2',3);",
+            None,
+            "MERGE",
+        ),
+        (
+            "products",
+            "UPDATE {t} SET acl = ['user:z'] WHERE sku = 'p2';",
+            Some(r#"UPDATE {t} SET acl = '["user:z"]' WHERE sku = 'p2';"#),
+            "UPDATE",
+        ),
+    ];
+
+    impl WhFx {
+        /// Applies a change to the oracle and to the warehouse.
+        fn change(&self, c: Change) {
+            exec(&self.oracle.source, &c.1.replace("{t}", c.0));
+            wh_apply(self.kind, &self.schema, c);
+        }
+
+        fn cycle(&self) {
+            for c in CYCLE {
+                self.change(c);
+            }
+        }
+
+        fn cdf(&self, table: &str, key: &str) {
+            mock(
+                "/mock/cdf",
+                serde_json::json!({"table": format!("{}.{table}", self.schema), "key": key}),
+            );
+        }
+
+        /// Runs both into `target` and checks that they stored the same graph.
+        fn run(&self, target: &str) -> Report {
+            let oracle = run_into(&self.oracle, target, false, 2000).unwrap();
+            let wh = run_into(&self.wh, target, false, 2000)
+                .unwrap_or_else(|e| panic!("{:?}: {e}", self.kind));
+            assert_eq!(
+                graph(&self.wh, target),
+                graph(&self.oracle, target),
+                "{:?}",
+                self.kind
+            );
+            assert_eq!(content(&self.wh, target), content(&self.oracle, target));
+            for table in oracle.tables.keys() {
+                assert_eq!(counts(&wh, table), counts(&oracle, table), "{table}");
+            }
+            wh
+        }
+    }
+
+    #[test]
+    fn warehouse_first_load_and_change_cycle_match_the_oracle() {
+        for kind in [Wh::Redshift, Wh::Databricks] {
+            let Some(fx) = wh_fixture(kind) else { return };
+            let first = fx.run("mat");
+            assert_eq!(first.mode, "bulk");
+            assert_eq!(counts(&first, "Customer").0, 2503);
+            // A change feed for customers and bought; products has none.
+            if kind == Wh::Databricks {
+                fx.cdf("customers", "id");
+                fx.cdf("bought", "line");
+            }
+            fx.cycle();
+            let r = fx.run("mat");
+            assert_eq!(counts(&r, "Customer"), (3, 1, 2500, 0));
+            match kind {
+                Wh::Redshift => {
+                    for t in r.tables.values() {
+                        assert_eq!(t.change_detection, "hash");
+                        assert!(t.reason.as_deref().unwrap().contains("no change feed"));
+                    }
+                }
+                Wh::Databricks => {
+                    assert_eq!(detect(&r, "Customer"), ("databricks_cdf", None));
+                    assert_eq!(detect(&r, "BOUGHT"), ("databricks_cdf", None));
+                    assert_eq!(detect(&r, "Product").0, "hash");
+                    let why = reason(&r, "Product");
+                    assert!(why.contains("change data feed"), "{why}");
+                }
+            }
+            // The same graph as a fresh load of the changed source.
+            run_into(&fx.wh, "fresh", false, 2000).unwrap();
+            assert_eq!(graph(&fx.wh, "fresh"), graph(&fx.wh, "mat"));
+            // Nothing changed: nothing written; Databricks reads no rows at all.
+            let r = fx.run("mat");
+            for t in r.tables.values() {
+                assert_eq!(t.upserted + t.deleted, 0);
+            }
+            if kind == Wh::Databricks {
+                for table in ["Customer", "Product", "BOUGHT"] {
+                    assert_eq!(
+                        detect(&r, table),
+                        ("databricks_cdf", Some("no changes")),
+                        "{table}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn warehouse_cdf_falls_back_to_hashing_with_the_reason() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.cdf("bought", "line");
+        // A vacuumed range, and a commit that changed the schema.
+        fx.change((
+            "customers",
+            "UPDATE {t} SET name = 'Annie' WHERE id = 'c1';",
+            None,
+            "UPDATE",
+        ));
+        mock(
+            "/mock/vacuum",
+            serde_json::json!({"table": format!("{}.customers", fx.schema)}),
+        );
+        fx.change((
+            "bought",
+            "UPDATE {t} SET qty = 9 WHERE line = 4;",
+            None,
+            "ADD COLUMNS",
+        ));
+        let r = fx.run("mat");
+        assert_eq!(detect(&r, "Customer").0, "hash");
+        assert!(
+            reason(&r, "Customer").contains("vacuumed"),
+            "{}",
+            reason(&r, "Customer")
+        );
+        assert_eq!(detect(&r, "BOUGHT").0, "hash");
+        assert!(
+            reason(&r, "BOUGHT").contains("ADD COLUMNS"),
+            "{}",
+            reason(&r, "BOUGHT")
+        );
+        // The feed works again from the state this run wrote.
+        fx.cycle();
+        let r = fx.run("mat");
+        assert_eq!(detect(&r, "Customer"), ("databricks_cdf", None));
+        assert_eq!(detect(&r, "BOUGHT"), ("databricks_cdf", None));
+        // A table replaced (dropped and loaded again at version 0): its pinned version is not
+        // the state's.
+        mock(
+            "/mock/load",
+            serde_json::json!({"path": fx.oracle.source, "schema": fx.schema}),
+        );
+        let r = run_into(&fx.wh, "mat", false, 2000).unwrap();
+        assert_eq!(detect(&r, "Customer").0, "hash");
+        assert!(
+            reason(&r, "Customer").contains("older"),
+            "{}",
+            reason(&r, "Customer")
+        );
+        assert_eq!(graph(&fx.wh, "mat"), graph(&fx.oracle, "mat"));
+    }
+
+    #[test]
+    fn a_warehouse_run_reads_one_snapshot_while_the_source_changes() {
+        for kind in [Wh::Redshift, Wh::Databricks] {
+            let Some(fx) = wh_fixture(kind) else { return };
+            if kind == Wh::Databricks {
+                fx.cdf("customers", "id");
+                fx.cdf("bought", "line");
+            }
+            // The oracle before the change, then the change lands in the warehouse after the run
+            // copied its first table and before it reads the others.
+            run_into(&fx.oracle, "mat", false, 2000).unwrap();
+            let before = graph(&fx.oracle, "mat");
+            let schema = fx.schema.clone();
+            AFTER_FIRST_COPY.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    for c in CYCLE {
+                        wh_apply(kind, &schema, c);
+                    }
+                }))
+            });
+            run_into(&fx.wh, "mat", false, 2000).unwrap();
+            assert!(
+                AFTER_FIRST_COPY.with(|h| h.borrow().is_none()),
+                "the hook ran"
+            );
+            assert_eq!(graph(&fx.wh, "mat"), before, "{kind:?}");
+            // The next run sees the change (through the feed on Databricks).
+            for c in CYCLE {
+                exec(&fx.oracle.source, &c.1.replace("{t}", c.0));
+            }
+            let r = fx.run("mat");
+            if kind == Wh::Databricks {
+                assert_eq!(detect(&r, "Customer"), ("databricks_cdf", None));
+            }
+        }
+    }
+
+    impl WhFx {
+        /// A change with Delta's own change-row shape on Databricks (`shape`: the mock's
+        /// `overwrite`, `moves`, `noop`, `restamp`); the same SQL elsewhere.
+        fn change_shaped(&self, c: Change, shape: serde_json::Value) {
+            exec(&self.oracle.source, &c.1.replace("{t}", c.0));
+            match self.kind {
+                Wh::Redshift => wh_apply(self.kind, &self.schema, c),
+                Wh::Databricks => {
+                    let mut body = serde_json::json!({
+                        "table": format!("{}.{}", self.schema, c.0), "sql": c.1, "operation": c.3,
+                    });
+                    for (k, v) in shape.as_object().unwrap() {
+                        body[k] = v.clone();
+                    }
+                    mock("/mock/commit", body);
+                }
+            }
+        }
+    }
+
+    /// An edge table with no commit of its own still follows its endpoints: a deleted customer
+    /// leaves its order dangling, and the customer coming back restores it (review C1).
+    #[test]
+    fn warehouse_an_unchanged_edge_table_follows_its_endpoints() {
+        for kind in [Wh::Redshift, Wh::Databricks] {
+            let Some(fx) = wh_fixture(kind) else { return };
+            fx.run("mat");
+            if kind == Wh::Databricks {
+                fx.cdf("customers", "id");
+            }
+            fx.change((
+                "customers",
+                "DELETE FROM {t} WHERE id = 'c1';",
+                None,
+                "DELETE",
+            ));
+            let r = fx.run("mat");
+            assert_eq!(counts(&r, "BOUGHT").3, 2, "{kind:?}");
+            fx.change((
+                "customers",
+                "INSERT INTO {t} VALUES ('c1','Ann','Rio',NULL);",
+                None,
+                "WRITE",
+            ));
+            let r = fx.run("mat");
+            assert_eq!(counts(&r, "BOUGHT").3, 1, "{kind:?}");
+        }
+    }
+
+    /// The change rows real Delta writes: a key changed by an update (pre- and postimage under
+    /// different keys), an overwrite (delete and insert of the same key in one version), and
+    /// an update that changed nothing (identical pre- and postimage). Each equals the oracle
+    /// through the feed (review I2).
+    #[test]
+    fn warehouse_cdf_reads_the_change_shapes_of_delta() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.cdf("bought", "line");
+        let steps: [(Change, serde_json::Value); 4] = [
+            (
+                (
+                    "customers",
+                    "UPDATE {t} SET id = 'c1b' WHERE id = 'c1';",
+                    None,
+                    "UPDATE",
+                ),
+                serde_json::json!({"moves": [["c1", "c1b"]]}),
+            ),
+            (
+                (
+                    "bought",
+                    "UPDATE {t} SET line = 40 WHERE line = 4;",
+                    None,
+                    "MERGE",
+                ),
+                serde_json::json!({"moves": [[4, 40]]}),
+            ),
+            (
+                (
+                    "customers",
+                    "UPDATE {t} SET city = 'Oslo' WHERE id = 'c2';",
+                    None,
+                    "WRITE",
+                ),
+                serde_json::json!({"overwrite": true}),
+            ),
+            (
+                (
+                    "customers",
+                    "UPDATE {t} SET name = name WHERE id = 'c2';",
+                    None,
+                    "UPDATE",
+                ),
+                serde_json::json!({"noop": ["c2"]}),
+            ),
+        ];
+        for (change, shape) in steps {
+            fx.change_shaped(change, shape);
+            let r = fx.run("mat");
+            for table in ["Customer", "BOUGHT"] {
+                assert_eq!(detect(&r, table).0, "databricks_cdf", "{change:?} {table}");
+            }
+        }
+    }
+
+    /// A history whose version has another commit time at a later version (a table replaced
+    /// and written past the state's version), and a commit that is not a row change.
+    #[test]
+    fn warehouse_cdf_hashes_a_rewritten_history_and_a_restore() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.cdf("bought", "line");
+        fx.change_shaped(
+            (
+                "customers",
+                "UPDATE {t} SET name = 'Annie' WHERE id = 'c1';",
+                None,
+                "WRITE",
+            ),
+            serde_json::json!({"restamp": true}),
+        );
+        fx.change((
+            "bought",
+            "UPDATE {t} SET qty = 9 WHERE line = 4;",
+            None,
+            "RESTORE",
+        ));
+        let r = fx.run("mat");
+        assert_eq!(detect(&r, "Customer").0, "hash");
+        let why = reason(&r, "Customer");
+        assert!(why.contains("no longer in its history"), "{why}");
+        assert_eq!(detect(&r, "BOUGHT").0, "hash");
+        assert!(
+            reason(&r, "BOUGHT").contains("RESTORE"),
+            "{}",
+            reason(&r, "BOUGHT")
+        );
+    }
+
+    /// A failure after the feed was read hashes the table with the reason, as the DuckLake
+    /// feed does, instead of failing the run (review I1).
+    #[test]
+    fn warehouse_a_failed_feed_plan_hashes_the_table() {
+        let Some(fx) = wh_fixture(Wh::Databricks) else {
+            return;
+        };
+        fx.run("mat");
+        fx.cdf("customers", "id");
+        fx.change((
+            "customers",
+            "UPDATE {t} SET name = 'Annie' WHERE id = 'c1';",
+            None,
+            "UPDATE",
+        ));
+        FAIL_FEED_PLAN.with(|c| c.set(true));
+        let r = fx.run("mat");
+        assert_eq!(detect(&r, "Customer").0, "hash");
+        let why = reason(&r, "Customer");
+        assert!(why.contains("the change feed failed"), "{why}");
     }
 }

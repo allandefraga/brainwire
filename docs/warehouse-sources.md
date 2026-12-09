@@ -47,9 +47,9 @@ Nodes and edges refer to the logical names.
 
 `host` is a host name only (Databricks also takes `host:port`): no scheme, path
 or user info. A password, token or any other secret in the mapping is refused.
-`"cache": true` is refused on a warehouse source, and so is `vgraph
-materialize`: both read whole tables. To cache or materialize, export the
-tables (`UNLOAD` to Parquet, Delta files) and map a `files` source.
+`"cache": true` is refused on a warehouse source (it would read whole tables
+for every snapshot); `vgraph materialize` copies one into a stored graph
+([Materialize](#materialize)).
 
 `vgraph create` describes every table and runs the usual checks (key columns
 unique and non-null, ACL list types, dangling edges) as `count(*)` statements in
@@ -302,9 +302,98 @@ chunks are compressed, that is the compressed size, and the rows DuckDB holds
 can be several times larger. This build does not decode Arrow streams with
 compressed buffers (LZ4, ZSTD) and fails on them with an error.
 
+The cap does not apply to `vgraph materialize`, which reads whole tables in
+pages ([Materialize](#materialize)).
+
 The cap error is a coarse signal to a restricted reader: it tells them that more
 than the cap of rows match their filter, counting rows they cannot see (the scan
 runs before the ACL filter). A reader who sees nothing sends no scan.
+
+## Materialize
+
+`vgraph materialize` fills a stored graph from a warehouse mapping and keeps it
+current, through the same pipeline as every other source
+([virtual graphs, section 11](virtual-graphs.md#11-materialize-into-a-stored-graph)):
+bulk first load, upserts, deletes, dangling edges, the state, the marker and
+the report.
+
+```sh
+brainwire vgraph materialize shop --into shop_copy
+```
+
+```mermaid
+graph TD
+  P["pin the run's snapshot:<br/>Redshift one REPEATABLE READ READ ONLY transaction,<br/>Databricks each table's Delta version"] --> K{change data?}
+  K -->|"Databricks, CDF on, rows only since the state"| F["table_changes(t, state version + 1, pinned version)"]
+  K -->|"Redshift, or no CDF"| C["copy the mapped columns in pages<br/>into a DuckDB file of the run"]
+  F --> M[materialize pipeline: diff, write, state]
+  C --> M
+```
+
+- **One snapshot per run.** Redshift: the run's reads go through one
+  `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY` session (taken from the
+  [pool](#connection-pool) or opened), so every table is read at the
+  snapshot of the first `SELECT`. Databricks: every mapped table is pinned at
+  the start of the run (`DESCRIBE HISTORY t LIMIT 1`), and every read of it is
+  `VERSION AS OF` that version; a view (no Delta history) is read at its latest
+  state. The run records each table's version and that commit's time in its
+  state. The pins are taken one table after another (Delta has no snapshot
+  across tables): a writer that commits to two tables between two pins can
+  leave an edge dangling for one run, until the next run reads it back.
+- **Pages, not the row cap.** A table to read whole is copied, only its mapped
+  columns, into a DuckDB database file in the run's scratch directory, page by
+  page: a Redshift cursor (`DECLARE ... CURSOR`, `FETCH FORWARD 1000`, the
+  maximum a single-node cluster takes), or one Databricks result chunk at a
+  time. The process holds one page; the copy is on disk; the run's DuckDB keeps
+  the limits of every materialize (`server.virtual_duckdb_memory_mib`, spill),
+  and the store side `--bulk-memory`. `server.virtual_warehouse_max_rows` does
+  not apply. A page larger than `server.virtual_duckdb_memory_mib` fails. The
+  copy is removed at the end of the run.
+- **Change detection**, per table in the report (`change_detection`):
+  - `databricks_cdf`: when the table has `delta.enableChangeDataFeed = true`,
+    the run reads `table_changes(t, v + 1, w)` from the state's version `v` to
+    the pinned `w`, only the mapped columns, and applies it as the DuckLake feed
+    does: a touched key's row is the last insert or update postimage, or none.
+    Only the change rows cross the network. A table whose version did not move
+    reads nothing (`"skipped": "no changes"`). It hashes instead, with the
+    reason, when the table has no Delta history (a view), the state has no
+    version for it, the pinned version is older than the state's, the state's
+    version is no longer in the table's history with the same commit time (the
+    table was replaced, or its history expired), a commit of the range is not
+    one of `WRITE`, `MERGE`, `UPDATE`, `DELETE`, `STREAMING UPDATE`, `COPY INTO`,
+    `OPTIMIZE`, `VACUUM START`, `VACUUM END` (a schema change, a replace, a
+    restore, a property change; an overwrite that also replaces the schema is
+    logged as `WRITE` and goes through the feed, which reads every row it
+    rewrote), the feed is not available for the range (not
+    enabled from the state's version on, or vacuumed), or a touched key repeats.
+  - `hash`: Redshift has no change feed, so each run copies every table and
+    compares the key and hash of every row, with the reason in the report. A
+    Databricks table hashes for the reasons above.
+- **First load and `--full`** copy every table, then go through the bulk loader
+  or transactions as for any source.
+
+```json
+{"mode": "transactional", "tables": {"Customer": {"upserted": 3, "deleted": 1, "unchanged": 2500, "dangling": 0, "change_detection": "databricks_cdf"}}, "seconds": 1.2}
+```
+
+Limits:
+
+- A Redshift run holds one transaction (and its snapshot) for as long as it
+  copies, and the cursor's result is materialized on the leader node (Redshift
+  bounds the result set size of cursors by node type). A long copy of a large
+  table keeps old row versions from being vacuumed meanwhile.
+- A Redshift table is copied whole every run, even with nothing changed: the
+  network and warehouse cost of a run grows with the tables. A watermark column
+  is not supported yet.
+- A Databricks table with the change feed still rewrites its state file each
+  run it changed (as the DuckLake feed does).
+- A warehouse returns rows in no fixed order, so for a key that repeats in a
+  table, which row wins can differ between runs (on a DuckDB file it is the
+  last row). Keys should be unique, as for every source.
+- `table_changes`, `DESCRIBE HISTORY` with commit times, and the operation
+  names come from the Databricks documentation; the stand-in is a mock. The
+  [live check](#try-it-on-your-redshift--databricks) runs a first load and a
+  run with no change on your account.
 
 ## How this differs from exporting with UNLOAD
 
@@ -314,7 +403,8 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
 | Warehouse compute | every query (a scan per table reference) | only the export |
 | Governance | warehouse grants, views, row filters and masks apply | bypassed (files are read directly) |
 | Large scans, joins and local aggregates | capped; best for anchored reads (single-table aggregates are pushed and read only their groups) | fast, any size |
-| Cache, `vgraph materialize` | no | yes |
+| Cache | no | yes |
+| `vgraph materialize` | yes ([Materialize](#materialize)); Databricks finds changes through the change data feed, Redshift hashes every row | yes |
 
 ## Limits
 
@@ -341,8 +431,9 @@ runs before the ACL filter). A reader who sees nothing sends no scan.
 - Memory a scan buffers is not charged to the query budget (see the row cap).
 - No IAM authentication for Redshift; no Unity Catalog credential vending.
 - Verified against PostgreSQL 16 standing in for Redshift and a local mock of
-  the Databricks API (`scripts/warehouse_it.sh`, run in CI), not against a real
-  cluster or workspace. Redshift's acceptance of `REPEATABLE READ READ ONLY`,
+  the Databricks API, with Delta versions, history and a change data feed
+  (`scripts/warehouse_it.sh`, run in CI), not against a real cluster or
+  workspace. Redshift's acceptance of `REPEATABLE READ READ ONLY`,
   Databricks' `VERSION AS OF` on every table type, the Arrow types a real
   warehouse sends, and the parameter limit per statement come from vendor
   documentation, not from a run. The kit below checks them on your account.
@@ -379,4 +470,8 @@ locally, never writes to the warehouse, and never prints secrets.
    (counts, and sum, min and max of a numeric property) equal DuckDB's over the
    fetched rows (a failure of the pushed statement is printed as it is; only the
    local comparison is skipped on a table over the row cap), and a 1 s deadline
-   on a full scan returns or fails within about 2 s.
+   on a full scan returns or fails within about 2 s. Last, with the server
+   stopped, it materializes the table into a local stored graph twice: a first
+   load, then a run with no change, which must write nothing (each table's
+   `change_detection` is printed: `databricks_cdf` when the table has the change
+   data feed on).

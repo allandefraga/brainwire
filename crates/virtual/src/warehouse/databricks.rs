@@ -6,6 +6,7 @@ use crate::error::VirtualError;
 use crate::mapping::{is_loopback, SourceSpec};
 use crate::pushdown::{Pred, Scan};
 use brainwire_core::value::Value;
+use duckdb::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,7 @@ pub(crate) fn quote(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
 }
 
-fn qualified(remote: &str) -> String {
+pub(crate) fn qualified(remote: &str) -> String {
     remote.split('.').map(quote).collect::<Vec<_>>().join(".")
 }
 
@@ -477,8 +478,22 @@ impl Databricks {
 
     /// The table's latest Delta version, or `None` when it has no history (a view).
     pub(crate) fn version(&self, remote: &str, stop: &Stop) -> Result<Option<u64>, VirtualError> {
+        Ok(self
+            .history(remote, Some(1), stop)?
+            .and_then(|h| h.first().map(|c| c.0)))
+    }
+
+    /// The table's Delta history, newest first: `(version, timestamp, operation)`, at most
+    /// `limit` commits; `None` when it has no history (a view, a table of another format).
+    pub(crate) fn history(
+        &self,
+        remote: &str,
+        limit: Option<u64>,
+        stop: &Stop,
+    ) -> Result<Option<crate::warehouse::History>, VirtualError> {
+        let limit = limit.map_or(String::new(), |n| format!(" LIMIT {n}"));
         let s = match self.inline(
-            &format!("DESCRIBE HISTORY {} LIMIT 1", qualified(remote)),
+            &format!("DESCRIBE HISTORY {}{limit}", qualified(remote)),
             stop,
         ) {
             Ok(s) => s,
@@ -497,9 +512,26 @@ impl Databricks {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let at = cols.iter().position(|c| c["name"] == "version");
-        let cell = at.map(|i| &s.body["result"]["data_array"][0][i]);
-        Ok(cell.and_then(|c| c.as_u64().or_else(|| c.as_str()?.parse().ok())))
+        let at = |name: &str| cols.iter().position(|c| c["name"] == name);
+        let (v, t, o) = (at("version"), at("timestamp"), at("operation"));
+        let text = |row: &J, i: Option<usize>| -> String {
+            i.map(|i| &row[i])
+                .map(|c| c.as_str().map_or_else(|| c.to_string(), str::to_string))
+                .unwrap_or_default()
+        };
+        let rows = s.body["result"]["data_array"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        Ok(Some(
+            rows.iter()
+                .filter_map(|row| {
+                    let c = &row[v?];
+                    let version = c.as_u64().or_else(|| c.as_str()?.parse().ok())?;
+                    Some((version, text(row, t), text(row, o)))
+                })
+                .collect(),
+        ))
     }
 
     /// Runs a scan and reads every chunk of its Arrow result, at most `max_bytes` of batches
@@ -511,13 +543,38 @@ impl Databricks {
         stop: &Stop,
         max_bytes: u64,
     ) -> Result<Rows, VirtualError> {
+        let mut batches = vec![];
+        let downloaded = self.fetch_each(sql, params, stop, (max_bytes, false), &mut |b| {
+            batches.extend(b);
+            Ok(())
+        })?;
+        Ok(Rows::Arrow(batches, downloaded))
+    }
+
+    /// Runs a statement and hands its Arrow result to `each`, one chunk at a time, so a caller
+    /// that writes each chunk away holds one chunk. At most `max_bytes` are downloaded, in all or
+    /// per chunk when `per_chunk` (over it: cancelled, and an error starting with `bytes:`).
+    /// Returns the bytes downloaded.
+    pub(crate) fn fetch_each(
+        &self,
+        sql: &str,
+        params: Vec<J>,
+        stop: &Stop,
+        (max_bytes, per_chunk): (u64, bool),
+        each: &mut dyn FnMut(Vec<RecordBatch>) -> Result<(), VirtualError>,
+    ) -> Result<u64, VirtualError> {
         let downloaded = Arc::new(AtomicU64::new(0));
         let s = self.run(sql, params, "ARROW_STREAM", "EXTERNAL_LINKS", stop)?;
         let chunks = s.body["manifest"]["total_chunk_count"]
             .as_u64()
             .unwrap_or(0);
-        let mut batches = vec![];
         for i in 0..chunks {
+            let mut batches = vec![];
+            let start = if per_chunk {
+                downloaded.load(Ordering::Relaxed)
+            } else {
+                0
+            };
             if let Some(e) = stop.now() {
                 let _ = self.call(
                     "POST",
@@ -579,14 +636,15 @@ impl Databricks {
                     }
                     let b = b.map_err(|e| src(format!("databricks chunk: {e}")))?;
                     // The remaining chunks are not downloaded (the statement has ended).
-                    if downloaded.load(Ordering::Relaxed) > max_bytes {
+                    if downloaded.load(Ordering::Relaxed) - start > max_bytes {
                         return Err(wh_err(format!("bytes: more than {max_bytes}")));
                     }
                     batches.push(b);
                 }
             }
+            each(batches)?;
         }
-        Ok(Rows::Arrow(batches, downloaded.load(Ordering::Relaxed)))
+        Ok(downloaded.load(Ordering::Relaxed))
     }
 }
 

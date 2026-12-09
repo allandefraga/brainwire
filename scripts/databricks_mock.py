@@ -11,8 +11,19 @@ downloads carry none), answers OAuth M2M token requests, and supports cancel and
 Control endpoints (tests only): POST /mock/config {"delay_ms": n} keeps new statements RUNNING
 for n ms, and {"drop": {"/oidc/v1/token": n, "/api/2.0/sql/statements": n}} closes the next n
 connections of that path without a reply (a transport error, as a peer closing a reused
-connection gives); POST /mock/commit {"table": "customers", "sql": "UPDATE {t} SET ..."} writes a new
-version; GET /mock/state returns the cancelled statement ids and the statements seen.
+connection gives); POST /mock/commit {"table": "customers", "sql": "UPDATE {t} SET ...",
+"operation": "WRITE"} writes a new version (the operation is what DESCRIBE HISTORY shows).
+Delta's own change-row shapes for that version: "overwrite": true (every old row a delete and
+every new row an insert, even for a key in both), "moves": [[old_key, new_key]] (an update
+that changed the key: update_preimage of the old row, update_postimage of the new),
+"noop": [key] (an update that changed nothing: identical pre- and postimage), and
+"restamp": true (every earlier version gets a new commit time, as a table replaced and
+written up to past the state's version shows);
+POST /mock/cdf {"table": "shop.customers", "key": "id"} turns the change data feed on for the
+versions after the current one (`table_changes` pairs a key's old and new rows of one version as
+update_preimage / update_postimage); POST /mock/vacuum {"table": ...} drops the change data of
+every version up to the current one; GET /mock/state returns the cancelled statement ids and the
+statements seen.
 """
 import argparse
 import base64
@@ -32,7 +43,7 @@ TOKEN = os.environ.get("MOCK_DATABRICKS_TOKEN", "")
 CLIENT = (os.environ.get("MOCK_DATABRICKS_CLIENT_ID", ""), os.environ.get("MOCK_DATABRICKS_CLIENT_SECRET", ""))
 CHUNK_ROWS = 100
 LOCK = threading.Lock()
-STATE = {"delay_ms": 0, "versions": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
+STATE = {"delay_ms": 0, "versions": {}, "history": {}, "cdf": {}, "vacuumed": {}, "shapes": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
          "dropped": []}
 CON = None
 
@@ -97,9 +108,64 @@ def param(p):
     return {"BIGINT": int, "INT": int, "DOUBLE": float}.get(t, lambda x: x.lower() == "true" if t == "BOOLEAN" else x)(v)
 
 
+NOW = [0]
+
+
+def stamp():
+    """A commit time no other commit has (a replaced table gets new ones)."""
+    NOW[0] += 1
+    return f"2026-12-09T00:00:00.{NOW[0]:06d}Z"
+
+
+def changes(cur, name, start, end):
+    """`table_changes(name, start, end)` as a view over the version tables: per version, the
+    rows it removed and added; with the table's key, a key in both is an update."""
+    if name not in STATE["cdf"]:
+        raise ValueError(f"[DELTA_MISSING_CHANGE_DATA] change data feed is not enabled on {name}")
+    key, since = STATE["cdf"][name]
+    if start <= since:
+        raise ValueError(f"[DELTA_MISSING_CHANGE_DATA] change data was not recorded for version {start}")
+    if start <= STATE["vacuumed"].get(name, -1):
+        raise ValueError(f"[DELTA_CHANGE_DATA_FILE_NOT_FOUND] change data of version {start} was vacuumed")
+    if end > STATE["versions"][name]:
+        raise ValueError(f"[DELTA_INVALID_CDC_RANGE] version {end} does not exist")
+    schema, t = name.split(".")
+    parts = []
+    for v in range(start, end + 1):
+        old, new = f'"{schema}"."{t}__v{v - 1}"', f'"{schema}"."{t}__v{v}"'
+        k = f'"{key}"'
+        at = dict(STATE["history"][name])[v][0]
+        shape = STATE["shapes"].get((name, v), {})
+        meta = f"{v}::BIGINT AS _commit_version, TIMESTAMPTZ '{at}' AS _commit_timestamp"
+        if shape.get("overwrite"):
+            parts.append(f"(SELECT *, 'delete' AS _change_type, {meta} FROM {old} "
+                         f"UNION ALL SELECT *, 'insert', {v}::BIGINT, TIMESTAMPTZ '{at}' FROM {new})")
+            continue
+        lit = lambda x: "'" + str(x).replace("'", "''") + "'"  # noqa: E731
+        moved_old = [lit(a) for a, _ in shape.get("moves", [])] or ["NULL"]
+        moved_new = [lit(b) for _, b in shape.get("moves", [])] or ["NULL"]
+        noop = [lit(x) for x in shape.get("noop", [])] or ["NULL"]
+        parts.append(
+            f"(SELECT *, 'update_preimage' AS _change_type, {meta} FROM {old} "
+            f"WHERE {k} IN ({', '.join(noop)}) UNION ALL "
+            f"SELECT *, 'update_postimage', {v}::BIGINT, TIMESTAMPTZ '{at}' FROM {new} "
+            f"WHERE {k} IN ({', '.join(noop)}))")
+        parts.append(
+            f"(WITH gone AS (SELECT * FROM {old} EXCEPT ALL SELECT * FROM {new}), "
+            f"came AS (SELECT * FROM {new} EXCEPT ALL SELECT * FROM {old}) "
+            f"SELECT *, CASE WHEN {k} IN (SELECT {k} FROM came) OR {k} IN ({', '.join(moved_old)}) "
+            f"THEN 'update_preimage' ELSE 'delete' END "
+            f"AS _change_type, {meta} FROM gone "
+            f"UNION ALL SELECT *, CASE WHEN {k} IN (SELECT {k} FROM gone) OR {k} IN ({', '.join(moved_new)}) "
+            f"THEN 'update_postimage' ELSE 'insert' END, "
+            f"{v}::BIGINT, TIMESTAMPTZ '{at}' FROM came)")
+    cur.execute("CREATE OR REPLACE TEMP VIEW bw_changes AS " + " UNION ALL ".join(parts))
+    return "bw_changes"
+
+
 def execute(stmt):
     sql = stmt["statement"]
-    m = re.match(r"DESCRIBE HISTORY ((?:`[^`]+`\.)*`[^`]+`) LIMIT 1$", sql)
+    m = re.match(r"DESCRIBE HISTORY ((?:`[^`]+`\.)*`[^`]+`)( LIMIT 1)?$", sql)
     with LOCK:
         cur = CON.cursor()
         if m:
@@ -108,9 +174,15 @@ def execute(stmt):
                 raise ValueError(STATE["history_error"])
             if name not in STATE["versions"]:
                 raise ValueError(f"[EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE] {name} is a view")
-            return pa.table({"version": pa.array([STATE["versions"][name]], pa.int64()),
-                             "operation": pa.array(["WRITE"])})
+            rows = sorted(STATE["history"][name], reverse=True)[:1 if m.group(2) else None]
+            return pa.table({"version": pa.array([v for v, _ in rows], pa.int64()),
+                             "timestamp": pa.array([at for _, (at, _) in rows]),
+                             "operation": pa.array([op for _, (_, op) in rows])})
         params = {p["name"]: param(p) for p in stmt.get("parameters") or []}
+        if "table_changes(:p0, :p1, :p2)" in sql:
+            name = ".".join(params.pop("p0").replace("`", "").split(".")[-2:])
+            view = changes(cur, name, params.pop("p1"), params.pop("p2"))
+            sql = sql.replace("table_changes(:p0, :p1, :p2)", view)
         return cur.execute(to_duckdb(sql), params).to_arrow_table()
 
 
@@ -209,7 +281,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/mock/commit":
             req = json.loads(data)
             with LOCK:
-                commit(req["table"], req["sql"])
+                commit(req["table"], req["sql"], req.get("operation", "WRITE"), req)
+            return self.reply(200, {})
+        if path in ("/mock/cdf", "/mock/vacuum"):
+            req = json.loads(data)
+            with LOCK:
+                name = req["table"] if "." in req["table"] else f"shop.{req['table']}"
+                if path == "/mock/cdf":
+                    STATE["cdf"][name] = (req["key"], STATE["versions"][name])
+                else:
+                    STATE["vacuumed"][name] = STATE["versions"][name]
             return self.reply(200, {})
         if not self.authorized():
             return
@@ -270,10 +351,13 @@ def load(path, schema):
         CON.execute(f'CREATE TABLE "{schema}"."{t}__v0" AS SELECT {star} FROM src."{t}"')
         CON.execute(f'CREATE VIEW "{schema}"."{t}" AS SELECT * FROM "{schema}"."{t}__v0"')
         STATE["versions"][f"{schema}.{t}"] = 0
+        STATE["history"][f"{schema}.{t}"] = [(0, (stamp(), "CREATE TABLE AS SELECT"))]
+        STATE["cdf"].pop(f"{schema}.{t}", None)
+        STATE["vacuumed"].pop(f"{schema}.{t}", None)
     CON.execute("DETACH src")
 
 
-def commit(table, sql):
+def commit(table, sql, operation="WRITE", shape=None):
     """A new Delta version of `table` (`schema.table`, schema `shop` by default): a copy of the
     latest with `sql` applied."""
     schema, t = table.split(".") if "." in table else ("shop", table)
@@ -283,6 +367,11 @@ def commit(table, sql):
     CON.execute(sql.replace("{t}", f'"{schema}"."{t}__v{v + 1}"'))
     CON.execute(f'CREATE OR REPLACE VIEW "{schema}"."{t}" AS SELECT * FROM "{schema}"."{t}__v{v + 1}"')
     STATE["versions"][key] = v + 1
+    shape = shape or {}
+    if shape.get("restamp"):
+        STATE["history"][key] = [(n, (stamp(), op)) for n, (_, op) in STATE["history"][key]]
+    STATE["history"][key].append((v + 1, (stamp(), operation)))
+    STATE["shapes"][(key, v + 1)] = {k: shape[k] for k in ("overwrite", "moves", "noop") if k in shape}
 
 
 def main():

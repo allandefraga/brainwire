@@ -1082,6 +1082,98 @@ impl SourceTxn {
         Ok(())
     }
 
+    /// The warehouse (`redshift`, `databricks`) of a warehouse source; `None` for another.
+    pub fn warehouse_kind(&self) -> Option<&'static str> {
+        self.remote.as_ref().map(|s| s.remote().kind())
+    }
+
+    fn warehouse(&mut self) -> Result<&mut crate::warehouse::Session, VirtualError> {
+        self.remote
+            .as_mut()
+            .ok_or_else(|| src("not a warehouse source"))
+    }
+
+    /// Pins every table of `tables` for the whole transaction (Databricks: its latest Delta
+    /// version, returned with its commit time; `None`: no Delta history). Redshift returns
+    /// nothing: its snapshot is the session's.
+    pub fn warehouse_pins(
+        &mut self,
+        tables: &[String],
+    ) -> Result<BTreeMap<String, Option<(u64, String)>>, VirtualError> {
+        self.warehouse()?
+            .pin_marks(tables, &crate::warehouse::Stop::none())
+    }
+
+    /// Databricks: `table`'s Delta history, newest first (`version, timestamp, operation`).
+    pub fn warehouse_history(
+        &mut self,
+        table: &str,
+    ) -> Result<Option<crate::warehouse::History>, VirtualError> {
+        self.warehouse()?
+            .history(table, &crate::warehouse::Stop::none())
+    }
+
+    /// Runs `f` outside the DuckDB transaction (each statement commits, which frees the
+    /// staging tables a page leaves; a warehouse source's DuckDB transaction pins nothing), then
+    /// opens a new one.
+    fn autocommit<T>(
+        &mut self,
+        f: impl FnOnce(&Connection, &mut crate::warehouse::Session) -> Result<T, VirtualError>,
+    ) -> Result<T, VirtualError> {
+        self.conn.execute_batch("COMMIT").map_err(classify)?;
+        let session = self
+            .remote
+            .as_mut()
+            .ok_or_else(|| src("not a warehouse source"))?;
+        let r = f(&self.conn, session);
+        self.conn
+            .execute_batch("BEGIN TRANSACTION")
+            .map_err(classify)?;
+        r
+    }
+
+    /// Copies `columns` of every row of warehouse table `table` at this transaction's snapshot
+    /// into the table `dest` (rendered; a table of an attached database file, so it is bounded
+    /// by disk, not memory), in pages, and makes `table` a temporary view of it: the
+    /// materialize queries then read it as they read any source table. Returns the rows copied.
+    pub fn warehouse_copy(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        dest: &str,
+    ) -> Result<u64, VirtualError> {
+        let n = self.autocommit(|conn, s| {
+            s.copy(conn, table, columns, dest, &crate::warehouse::Stop::none())
+        })?;
+        self.execute(&format!(
+            "CREATE OR REPLACE TEMP VIEW {} AS SELECT * FROM {dest}",
+            crate::sql::quote_ident(table)
+        ))?;
+        Ok(n)
+    }
+
+    /// Databricks: `table`'s change data feed from version `from` to `to` (both included) into
+    /// temp table `dest`: `snapshot_id`, `rowid`, `change_type` and `columns`, as DuckLake's
+    /// `ducklake_table_changes` has them. Returns the change rows.
+    pub fn warehouse_changes(
+        &mut self,
+        table: &str,
+        columns: &[String],
+        range: (u64, u64),
+        dest: &str,
+    ) -> Result<u64, VirtualError> {
+        self.autocommit(|conn, s| {
+            s.changes(
+                conn,
+                table,
+                columns,
+                range,
+                dest,
+                &crate::warehouse::Stop::none(),
+            )
+        })
+    }
+
     /// Loads a hybrid bind join's keys into this transaction's temporary key table (created on
     /// first use, emptied per batch) through the appender, and returns its name. Binding a long
     /// list is the slow path (docs/design/2026-12-04-hybrid-graphs.md, spike).

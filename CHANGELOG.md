@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `vgraph materialize` reads Redshift and Databricks sources (it refused them).
+  A run reads one snapshot: Redshift one `REPEATABLE READ READ ONLY`
+  transaction for the whole run, Databricks every mapped table pinned with
+  `VERSION AS OF` at the start. Tables are copied, mapped columns only, into a
+  DuckDB file of the run in pages (a Redshift cursor of 1,000 rows per fetch,
+  one Databricks result chunk at a time), without the live row cap, and then go
+  through the usual pipeline (bulk first load, upserts, deletes, dangling edges,
+  state, report). Change detection: `databricks_cdf` reads Delta's change data
+  feed (`table_changes`) between the state's version and the pinned one when
+  the table has it, and hashes with the reason when it has no feed, the range
+  was vacuumed, a commit of the range changed the schema or replaced the table,
+  or the state's version is not in the table's history with the same commit
+  time; Redshift hashes every row. Tested against the PostgreSQL stand-in and
+  the Databricks mock (which gained versions, history and a change data feed);
+  the live check kit materializes your table twice (first load, no change).
+
 ## 0.33.0-beta.1 — experimental candidate
 
 - `UNWIND $list AS x MATCH (n:Label {entity_id: x})` (and `x.field` for a list

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Warehouse sources against stand-ins: PostgreSQL 16 for Redshift (container
 # bw-wh-pg-<pid>, statement logging on) and a mock of the Databricks Statement Execution API
-# (scripts/databricks_mock.py, a local process). Seeds both with synthetic data, runs the Rust
-# tests, checks from the PostgreSQL log that the client only ever used the simple query protocol
+# (scripts/databricks_mock.py, a local process, with Delta versions, history and a change data
+# feed). Seeds both with synthetic data, runs the Rust tests (live reads, hybrid graphs and
+# vgraph materialize), checks from the PostgreSQL log that the client only ever used the simple query protocol
 # (no extended protocol, so no binary results, and no COPY), and removes everything.
 # Needs Docker and Python with duckdb==1.5.5 and pyarrow.
 #
@@ -64,6 +65,10 @@ cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwir
   hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks \
   hybrid_tests::a_warehouse_bind_join hybrid_tests::paged_oracle_ \
   hybrid_tests::warehouse_ --nocapture 2>&1 | tee -a "$LOG"
+# vgraph materialize from both warehouses, in a process of its own: its fixtures set the live
+# row cap to 2 (a copy ignores it), which would fail the live tests above.
+cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
+  materialize::tests::warehouse_ materialize::tests::a_warehouse_ --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
 
 # Only the simple query protocol: the extended protocol logs `execute`, `bind` or `parse`
