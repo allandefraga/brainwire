@@ -307,7 +307,8 @@ impl VirtualTxn {
     /// stored endpoint: up to 64 as binds, more through a temporary key table; `true` converts
     /// them to integers (a key that is not an integer's text matches nothing). The deadline and
     /// the cancellation flag interrupt DuckDB; the source restarts on the same snapshot.
-    /// Returns the field names.
+    /// `fields` gets the field names before the source is read (a lazy RUN answers with them);
+    /// returning `false` reads nothing. Returns the field names.
     #[allow(clippy::too_many_arguments)]
     pub fn run_mapped(
         &mut self,
@@ -317,6 +318,7 @@ impl VirtualTxn {
         params: &BTreeMap<String, Value>,
         keys: Option<(&[String], bool)>,
         control: &FragmentControl<'_>,
+        fields_of: &mut dyn FnMut(&[String]) -> bool,
         row: &mut dyn FnMut(Vec<Out>) -> Result<bool, VirtualError>,
     ) -> Result<Vec<String>, VirtualError> {
         let mut key_values = vec![];
@@ -363,6 +365,9 @@ impl VirtualTxn {
             &self.mapped_options(extra, stored_keys, key_values),
         )
         .map_err(translate_error)?;
+        if !fields_of(&fields(&t)) {
+            return Ok(fields(&t));
+        }
         if !t.scans.is_empty() {
             // A fresh control: no emit has paused its deadline yet.
             let deadline = control.deadline.get();

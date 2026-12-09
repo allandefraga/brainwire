@@ -625,7 +625,7 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         access: QueryAccess,
     ) -> Result<QueryOutput, ExecError> {
-        self.run_authorized(query, params, access, run::execute)
+        self.run_authorized(query, params, access, None, run::execute)
     }
 
     /// `run_with_access`, but a read whose rows hold graph entities answers with a
@@ -638,7 +638,7 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         access: QueryAccess,
     ) -> Result<RunOutput, ExecError> {
-        self.run_authorized(query, params, access, finish_streaming)
+        self.run_authorized(query, params, access, None, finish_streaming)
     }
 
     /// Up to *n* more rows of *stream*, materialized now (entity records and
@@ -743,7 +743,33 @@ impl<'db> QueryTransaction<'db> {
         cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
         rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
     ) -> Result<LazyRun, ExecError> {
-        self.run_authorized(query, params, access, |txn, env, plan| {
+        // Either the whole-query statement or the stored executor streams; one borrows the sinks.
+        let sinks = std::cell::RefCell::new((fields, rows));
+        let mut whole = |run: &hybrid::Run,
+                         query: &Query,
+                         params: &BTreeMap<String, Value>,
+                         limits: ExecutionLimits,
+                         reservation: Option<&budget::Reservation>| {
+            let mut sinks = sinks.borrow_mut();
+            let (fields, rows) = &mut *sinks;
+            let streamed = hybrid::stream_whole(
+                run,
+                query,
+                params,
+                limits,
+                reservation,
+                std::sync::Arc::clone(&cancellation),
+                &mut **fields,
+                &mut **rows,
+            );
+            if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                streamed?;
+            }
+            Ok(LazyRun::Streamed)
+        };
+        self.run_authorized(query, params, access, Some(&mut whole), |txn, env, plan| {
+            let mut sinks = sinks.borrow_mut();
+            let (fields, rows) = &mut *sinks;
             let Some(part) = run::lazy_part(plan) else {
                 return finish_streaming(txn, env, plan)
                     .map(|(output, wrote)| (LazyRun::Output(output), wrote));
@@ -800,6 +826,7 @@ impl<'db> QueryTransaction<'db> {
         query: &str,
         params: &BTreeMap<String, Value>,
         access: QueryAccess,
+        whole: Option<Whole<'_, T>>,
         finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
@@ -824,7 +851,7 @@ impl<'db> QueryTransaction<'db> {
                     self.fail();
                     return Err(error);
                 }
-                self.run_parsed_with(&query, params, source_bytes, explain, finish)
+                self.run_parsed_with(&query, params, source_bytes, explain, whole, finish)
             }
             Err(error) => {
                 self.fail();
@@ -879,7 +906,7 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
     ) -> Result<QueryOutput, ExecError> {
-        self.run_parsed_with(query, params, source_bytes, false, run::execute)
+        self.run_parsed_with(query, params, source_bytes, false, None, run::execute)
     }
 
     fn run_parsed_with<T: FromOutput>(
@@ -888,6 +915,7 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
         explain: bool,
+        whole: Option<Whole<'_, T>>,
         finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
@@ -962,8 +990,10 @@ impl<'db> QueryTransaction<'db> {
         });
         let result = match &run {
             _ if checked.is_err() => Err(checked.expect_err("checked above")),
-            Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
-                hybrid::run_whole(
+            Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => match whole {
+                // A lazy RUN streams the statement as a plain virtual graph does.
+                Some(stream) => stream(r, query, params, limits, self.reservation.as_ref()),
+                None => hybrid::run_whole(
                     r,
                     query,
                     params,
@@ -971,8 +1001,9 @@ impl<'db> QueryTransaction<'db> {
                     self.reservation.as_ref(),
                     self.cancellation.clone(),
                 )
-                .map(|output| (T::from_output(output), false))
+                .map(T::from_output),
             }
+            .map(|output| (output, false)),
             _ => run
                 .as_ref()
                 .map_or(Ok(()), |r| hybrid::check_writes(r, &self.catalog, query))
@@ -1243,7 +1274,7 @@ pub fn run_catalog_query(
         transaction = transaction.with_read_visibility(visibility)?;
     }
     let cancellation = budget.cancellation();
-    transaction.run_authorized(query, params, access, |txn, env, plan| {
+    transaction.run_authorized(query, params, access, None, |txn, env, plan| {
         env.budget.set_cancellation(cancellation);
         run::execute(txn, env, plan)
     })
@@ -1427,6 +1458,15 @@ fn execute_clauses_with<T: FromOutput>(
     };
     finish(txn, &env, &plan)
 }
+
+/// How a lazy RUN streams a query that runs whole on the attached graph (rule 5).
+type Whole<'w, T> = &'w mut dyn FnMut(
+    &hybrid::Run,
+    &Query,
+    &BTreeMap<String, Value>,
+    ExecutionLimits,
+    Option<&budget::Reservation>,
+) -> Result<T, ExecError>;
 
 /// What a RUN answers when it is complete before the stored executor runs (EXPLAIN, a query
 /// run whole on the attached graph).
