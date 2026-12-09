@@ -370,7 +370,7 @@ impl VirtualTxn {
                 deadline,
                 cancel: control.cancel.as_deref(),
             };
-            if let Err(e) = self.txn.load_scans(&t.scans, &stop) {
+            if let Err(e) = self.txn.load_scans(&t.scans, &stop, Some(control.lease)) {
                 self.restart_source();
                 return Err(self.source_error(e, deadline));
             }
@@ -443,7 +443,7 @@ pub(crate) fn property_type(t: &ColumnType) -> Option<ScalarType> {
     })
 }
 
-fn exec(e: ExecError) -> VirtualError {
+pub(crate) fn exec(e: ExecError) -> VirtualError {
     match e {
         ExecError::TimedOut => VirtualError::TimedOut,
         e @ (ExecError::MemoryLimit { .. }
@@ -818,12 +818,13 @@ impl VirtualTxn {
         if !explain {
             if !t.scans.is_empty() {
                 let cancel = budget.cancellation();
+                let lease = |bytes| budget.lease(bytes);
                 let stop = crate::warehouse::Stop {
                     deadline: budget.deadline(),
                     cancel: Some(&cancel),
                 };
                 let deadline = budget.deadline();
-                if let Err(e) = self.txn.load_scans(&t.scans, &stop) {
+                if let Err(e) = self.txn.load_scans(&t.scans, &stop, Some(&lease)) {
                     self.restart_source();
                     return Err(self.source_error(e, deadline));
                 }

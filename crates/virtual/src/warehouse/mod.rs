@@ -10,6 +10,7 @@ use crate::mapping::{SourceSpec, VirtualMapping};
 use crate::pushdown::{agg_column, AggFn, Pred, Scan};
 use crate::sql::quote_ident;
 use brainwire_core::value::Value;
+use brainwire_cypher::exec::QueryOutputLease;
 use duckdb::Connection;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,6 +107,19 @@ pub(crate) struct RemoteColumn {
 pub struct Stop<'a> {
     pub deadline: Option<Instant>,
     pub cancel: Option<&'a AtomicBool>,
+}
+
+/// Reserves bytes from the query's memory budget until the returned lease drops
+/// (`ExternalQueryBudget::lease`). Not `Sync`: it belongs to the query's own thread.
+pub type Lease<'a> = dyn Fn(usize) -> Result<QueryOutputLease, brainwire_cypher::ExecError> + 'a;
+
+/// Reserves `bytes` through `lease`, or fails with the query's memory-limit error; `None` charges
+/// nothing (a caller without a budget).
+fn reserve(lease: Option<&Lease>, bytes: u64) -> Result<Option<QueryOutputLease>, VirtualError> {
+    let n = usize::try_from(bytes).unwrap_or(usize::MAX);
+    lease
+        .map(|lease| lease(n).map_err(crate::graph::exec))
+        .transpose()
 }
 
 impl Stop<'_> {
@@ -280,6 +294,7 @@ impl Remote {
                 Backend::Databricks(_) => State::Databricks(HashMap::new()),
             },
             broken: None,
+            held: Vec::new(),
         }
     }
 
@@ -349,6 +364,9 @@ pub struct Session {
     /// Why later reads must fail: a cancelled or failed remote transaction cannot keep its
     /// snapshot, and silently taking a new one would break one snapshot per transaction.
     broken: Option<String>,
+    /// What the scans' temp tables cost the query's memory budget, until they are dropped (the
+    /// next statement or bind batch loads) or the transaction ends.
+    held: Vec<QueryOutputLease>,
 }
 
 /// Rows a fetch delivers: text (Redshift) or Arrow batches (Databricks).
@@ -494,6 +512,11 @@ impl Session {
         &self.remote
     }
 
+    /// The scans' temp tables are gone: gives their memory back to the query's budget.
+    pub(crate) fn release_scans(&mut self) {
+        self.held.clear();
+    }
+
     pub fn explain(&self, scan: &Scan) -> String {
         let pin = match &self.state {
             State::Databricks(versions) => self
@@ -582,6 +605,7 @@ impl Session {
         scan: &Scan,
         extra: Option<Pred>,
         stop: &Stop,
+        lease: Option<&Lease>,
     ) -> Result<u64, VirtualError> {
         if let Some(why) = &self.broken {
             return Err(src(why.clone()));
@@ -720,11 +744,22 @@ impl Session {
             if read > max_scan_bytes() {
                 return Err(too_many_bytes(&scan.table, max_scan_bytes()));
             }
+            // The buffered rows and the staging table are transient; the temp table stays until
+            // the next load drops it. Charged before DuckDB copies anything, so a refusal leaves
+            // the transaction with only what it already held.
+            let bytes = match &rows {
+                Rows::Text(r) => over_bytes(r, 0).unwrap_or(0),
+                Rows::Arrow(_, bytes) => *bytes,
+            };
+            let loading = reserve(lease, bytes.saturating_mul(2))?;
+            let table = reserve(lease, bytes)?;
             let only = match (split, part.last()) {
                 (true, Some(Pred::In(c, values))) => Some((c.as_str(), values.as_slice())),
                 _ => None,
             };
             total += load(conn, scan, &wanted, rows, only)?;
+            drop(loading);
+            self.held.extend(table);
             if total > cap && pushed_limit.is_none_or(|l| l > cap) {
                 return Err(wh_err(format!(
                     "a scan of warehouse table \"{}\" returned more than \

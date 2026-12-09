@@ -2368,11 +2368,19 @@ fn paged_oracle_warehouse_reset_sends_no_later_scan() {
         let fragment = |cancelled: bool| {
             let mut h = fx.dbs().hybrid("crm").unwrap().begin(None, true);
             let ok = |_: usize| Ok(());
+            let budget = brainwire_cypher::ExternalQueryBudget::begin(
+                &ExecutionLimits::default(),
+                &Arc::new(brainwire_cypher::QueryMemoryPool::new(usize::MAX)),
+                Arc::default(),
+            )
+            .unwrap();
+            let lease = |n: usize| budget.lease(n);
             let control = FragmentControl {
                 deadline: SharedDeadline::new(None),
                 cancel: Some(Arc::new(AtomicBool::new(cancelled))),
                 charge: &ok,
                 keep: &ok,
+                lease: &lease,
             };
             let before = scans();
             let mut n = 0;

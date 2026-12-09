@@ -341,7 +341,11 @@ impl<'a> Budget<'a> {
         *self.cancellation.borrow_mut() = Some(cancellation);
     }
     pub(super) fn output_lease(&self, bytes: usize) -> Result<QueryOutputLease, ExecError> {
-        let bytes = bytes.saturating_mul(2).saturating_add(256);
+        self.lease(bytes.saturating_mul(2).saturating_add(256))
+    }
+    /// Reserves exactly `bytes` from the query's allowance and the pool, kept until the lease
+    /// drops (a warehouse scan's temp table, which outlives the budget's own scope).
+    pub(super) fn lease(&self, bytes: usize) -> Result<QueryOutputLease, ExecError> {
         let reservation = self
             .reservation
             .as_deref()
@@ -763,6 +767,11 @@ impl ExternalQueryBudget {
     /// Moves the deadline by time spent waiting on the consumer; see [`Budget::extend_deadline`].
     pub fn extend_deadline(&self, by: Duration) {
         self.budget.extend_deadline(by)
+    }
+    /// Reserves `bytes` a warehouse scan holds (its buffered rows, or its DuckDB temp table) until
+    /// the lease drops. Like [`Self::retain_output`] it outlives this budget.
+    pub fn lease(&self, bytes: usize) -> Result<QueryOutputLease, ExecError> {
+        self.budget.lease(bytes)
     }
     /// Reserves the materialised result from the same pool and returns the lease that keeps it
     /// reserved. It outlives this budget; the owner of the rows drops it once they are consumed.

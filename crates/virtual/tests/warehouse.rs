@@ -828,6 +828,61 @@ fn repeated_scans_in_one_transaction_keep_duckdb_memory_flat() {
     }
 }
 
+/// The bytes a scan buffers and copies into DuckDB are charged to the query's memory budget
+/// (docs/warehouse-sources.md, Limits): a wide scan under a small query budget fails with the
+/// memory error, not the row cap; the charge is released when the next statement drops the temp
+/// table, so repeated scans under a small pool pass; and nothing stays reserved once the
+/// transaction and the budget are gone.
+#[test]
+fn scan_memory_is_charged_to_the_query_budget_and_released() {
+    let Some(e) = env() else { return };
+    let begin = |pool: &Arc<QueryMemoryPool>, memory_bytes: usize| {
+        ExternalQueryBudget::begin(
+            &ExecutionLimits {
+                memory_bytes,
+                ..ExecutionLimits::default()
+            },
+            pool,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap()
+    };
+    let run = |txn: &mut VirtualTxn, b: &mut ExternalQueryBudget| {
+        txn.run(FULL_SCAN, &BTreeMap::new(), b)
+            .map_err(|err| err.to_string())
+    };
+    for src in [e.redshift(), e.databricks()] {
+        let g = e.graph("scanmem", &src, false).unwrap();
+        // A wide scan under a 4 KiB query budget: the memory error, with the row cap far away.
+        let pool = Arc::new(QueryMemoryPool::new(1 << 30));
+        let err = run(&mut g.begin(None).unwrap(), &mut begin(&pool, 4 << 10)).unwrap_err();
+        assert!(err.contains("query allocation guard exceeded"), "{err}");
+        assert_eq!(pool.usage().reserved_bytes, 0);
+        // The smallest pool a scan fits in (in 10% steps): its rows, the staging copy and the
+        // table, about three times its size.
+        let mut limit = 4 << 10;
+        loop {
+            let pool = Arc::new(QueryMemoryPool::new(limit));
+            match run(&mut g.begin(None).unwrap(), &mut begin(&pool, usize::MAX)) {
+                Ok(_) => break,
+                Err(err) => assert!(err.contains("pool exhausted"), "{err}"),
+            }
+            limit += limit / 10;
+        }
+        // In that pool, many statements of one transaction pass only if each one's table gives
+        // its charge back when the next one drops it (kept, they would need four times a scan).
+        let pool = Arc::new(QueryMemoryPool::new(limit));
+        let mut txn = g.begin(None).unwrap();
+        for i in 0..30 {
+            run(&mut txn, &mut begin(&pool, usize::MAX))
+                .unwrap_or_else(|err| panic!("statement {i}: {err}"));
+        }
+        assert!(pool.usage().reserved_bytes > 0, "the table is still held");
+        drop(txn);
+        assert_eq!(pool.usage().reserved_bytes, 0, "accounting returns to zero");
+    }
+}
+
 /// A connection closed before any response (a peer closing a reused keep-alive connection) is
 /// retried once, for a statement and for the OAuth token request; a second drop fails the read.
 #[test]
@@ -1384,6 +1439,41 @@ fn aggregates_return_the_oracle_rows() {
         ),
         [format!("[Value(Int({}))]", i64::MAX)]
     );
+}
+
+/// An integer column compared with a float literal of magnitude 2^53 or more is not pushed: DuckDB
+/// compares in float8 (the integers 2^63-1 and 2^63 are one value), a warehouse may compare
+/// exactly, and the rows it drops are gone for good (review N3). Below 2^53 both agree.
+#[test]
+fn a_big_float_literal_on_an_integer_column_is_not_pushed() {
+    let Some(e) = env() else { return };
+    let oracle = e.oracle();
+    // The statements sent to the warehouse, without the local SQL before them.
+    let pushed = |g: &VirtualGraph, q: &str| {
+        let text = explain(g, q);
+        text.split("-- bw_scan").skip(1).collect::<String>()
+    };
+    for (name, src, quote) in [("rs", e.redshift(), '"'), ("dbx", e.databricks(), '`')] {
+        let g = e.graph(name, &src, false).unwrap();
+        for q in [
+            "MATCH (e:Entry) WHERE e.amount = 9223372036854775807.0 RETURN e.id ORDER BY e.id",
+            "MATCH (e:Entry) WHERE e.amount >= 9007199254740992.0 RETURN e.id ORDER BY e.id",
+            "MATCH (e:Entry) WHERE e.amount < -9007199254740993.0 RETURN e.id ORDER BY e.id",
+        ] {
+            let sent = pushed(&g, q);
+            assert!(
+                !sent.contains(&format!("{quote}amount{quote} ")),
+                "{q}\n{sent}"
+            );
+            assert_eq!(rows(&g, None, q), rows(&oracle, None, q), "{name}: {q}");
+        }
+        let small = "MATCH (e:Entry) WHERE e.amount >= 1000.0 RETURN e.id ORDER BY e.id";
+        assert!(pushed(&g, small).contains(&format!("{quote}amount{quote} >=")));
+        assert_eq!(rows(&g, None, small), rows(&oracle, None, small), "{name}");
+    }
+    // The first query matches something, or the comparison proves nothing.
+    let q = "MATCH (e:Entry) WHERE e.amount = 9223372036854775807.0 RETURN e.id ORDER BY e.id";
+    assert!(!rows(&oracle, None, q).is_empty());
 }
 
 /// A sum past BIGINT fails as it does in DuckDB, never wraps or truncates: the same error and

@@ -1118,6 +1118,7 @@ impl SourceTxn {
         &mut self,
         scans: &[crate::pushdown::Scan],
         stop: &crate::warehouse::Stop,
+        lease: Option<&crate::warehouse::Lease>,
     ) -> Result<(), VirtualError> {
         use crate::pushdown::{Op, Pred};
         if self.remote.is_none() {
@@ -1153,6 +1154,9 @@ impl SourceTxn {
             .collect();
         sql += "COMMIT; BEGIN TRANSACTION;";
         self.conn.execute_batch(&sql).map_err(classify)?;
+        if let Some(session) = self.remote.as_mut() {
+            session.release_scans();
+        }
         if self.deny_all {
             let session = self.remote.as_mut().expect("checked above");
             for s in scans {
@@ -1205,7 +1209,7 @@ impl SourceTxn {
                 }
             }
             let session = self.remote.as_mut().expect("checked above");
-            session.fetch(&self.conn, s, extra, stop)?;
+            session.fetch(&self.conn, s, extra, stop, lease)?;
             done[i] = true;
         }
         Ok(())
