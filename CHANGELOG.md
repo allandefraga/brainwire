@@ -10,14 +10,18 @@
   so results equal the same data in one stored graph. A pattern that would need
   two links in one `MATCH` (stored, virtual, stored), a node of such a pattern
   used again in a later pattern, and a write in the same statement are refused
-  with `NotSupported`.
+  with `NotSupported`. Untyped patterns range only over the attached graphs the
+  reader may read; with unknown attached names they fail with
+  `DatabaseUnavailable`. `MATCH (n) ... LIMIT n` (no `ORDER BY`) pushes the
+  `LIMIT` to each table's scan, one branch per label.
 - Hybrid graphs: several virtual graphs can be attached to one stored graph
   (`"attach": ["lake", "desk"]`), each with its own links, grant and pinned
-  snapshot. A label or relationship type declared by two attached graphs is
-  refused at `hgraph attach`. One `MATCH` reads one attached graph.
+  snapshot. A name declared by two attached graphs, as a label or a type in
+  either, or used as a stored name, is refused at `hgraph attach`. One `MATCH` reads one attached graph.
 - Hybrid graphs: an attached graph whose source is down at server start stays
   registered; queries reading it fail with `DatabaseUnavailable` naming the
-  graph and its source kind, and a later query reopens it (first retry after
+  graph and its source kind, and it is reopened on a background thread started
+  by a query (queries never wait for it; after a failed attempt the next waits
   1 s, then doubling up to 60 s), without a restart. `hgraph status` lists
   each attached graph with its state.
 - Hybrid graphs: a query run whole on an attached warehouse graph (for example

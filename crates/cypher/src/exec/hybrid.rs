@@ -223,6 +223,22 @@ pub trait Attachments: Send {
         let _ = graph;
         vec![]
     }
+    /// The attached names are unknown (the definition or a mapping did not load): an
+    /// unlabeled or untyped pattern could reach anything, so it fails like the attachment.
+    fn names_unknown(&self) -> bool {
+        false
+    }
+    /// Whether the reader may read attached graph `graph`: unlabeled and untyped patterns
+    /// range only over the graphs it may read.
+    fn readable(&self, graph: usize) -> bool {
+        let _ = graph;
+        true
+    }
+    /// The labels of attached graph `graph`.
+    fn labels(&self, graph: usize) -> Vec<String> {
+        let _ = graph;
+        vec![]
+    }
     /// [`Attachments::check`] for one attached graph.
     fn check_graph(&mut self, graph: usize) -> Result<(), ExecError> {
         let _ = graph;
@@ -405,6 +421,15 @@ impl Run {
     }
     fn link_types(&self) -> Vec<String> {
         self.attach.borrow().link_types()
+    }
+    fn names_unknown(&self) -> bool {
+        self.attach.borrow().names_unknown()
+    }
+    fn readable(&self, graph: usize) -> bool {
+        self.attach.borrow().readable(graph)
+    }
+    fn labels(&self, graph: usize) -> Vec<String> {
+        self.attach.borrow().labels(graph)
     }
     fn virtual_types(&self, graph: usize) -> Vec<String> {
         self.attach.borrow().virtual_types(graph)
@@ -1604,6 +1629,44 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
     ok && any && graphs.len() == 1 && query_predicates(query).is_empty()
 }
 
+/// Lone unlabeled virtual nodes (`MATCH (n)`) as one completion per label of graph `g`: each
+/// branch reads one table, so a `LIMIT` reaches its scan (as on a virtual graph's single
+/// table), and no lone node can reach a link's stored pseudo vertex. Kept unlabeled when the
+/// labels are unknown or too many.
+fn by_label(run: &Run, pats: &[Pattern], cl: &[Classified], g: usize) -> Vec<Vec<Pattern>> {
+    let lone: Vec<usize> = pats
+        .iter()
+        .zip(cl)
+        .enumerate()
+        .filter(|(_, (p, (n, _)))| {
+            p.hops.is_empty() && p.start.labels.is_empty() && n[0] == Some(Back::Virtual)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let labels = run.labels(g);
+    let total = labels
+        .len()
+        .checked_pow(lone.len() as u32)
+        .unwrap_or(usize::MAX);
+    if lone.is_empty() || labels.is_empty() || total > MAX_ALTERNATIVES / 2 {
+        return vec![pats.to_vec()];
+    }
+    let mut out = vec![pats.to_vec()];
+    for i in lone {
+        out = out
+            .into_iter()
+            .flat_map(|p| {
+                labels.iter().map(move |l| {
+                    let mut p = p.clone();
+                    p[i].start.labels = vec![l.clone()];
+                    p
+                })
+            })
+            .collect();
+    }
+    out
+}
+
 /// The attached graph an island's labels and types belong to; `None` when it names none.
 fn island_graph(
     run: &Run,
@@ -1892,9 +1955,13 @@ impl Planner<'_, '_, '_> {
     fn hop_choices(&self, run: &Run, r: &RelPat) -> Vec<Choice> {
         let catalog = self.ctx.catalog;
         let mut out = vec![];
+        // An untyped hop ranges over the attached graphs the reader may read; a typed one
+        // keeps its names (an unreadable one is refused when the branch runs).
+        let readable = |name: &str| run.owner(name).is_none_or(|g| run.readable(g));
         let links: Vec<(String, AttachedType)> = if r.types.is_empty() {
             run.link_types()
                 .into_iter()
+                .filter(|t| readable(t))
                 .filter_map(|t| run.rel_type(&t).map(|k| (t, k)))
                 .collect()
         } else {
@@ -1908,7 +1975,7 @@ impl Planner<'_, '_, '_> {
         };
         if r.types.is_empty() {
             out.push(Choice::Hop(Hop::Stored, vec![]));
-            for g in 0..run.graphs() {
+            for g in (0..run.graphs()).filter(|g| run.readable(*g)) {
                 let types = run.virtual_types(g);
                 if !types.is_empty() {
                     out.push(Choice::Hop(Hop::Virtual, types));
@@ -1969,6 +2036,13 @@ impl Planner<'_, '_, '_> {
         scope: &mut Scope,
     ) -> Result<Vec<Op>, ExecError> {
         let catalog = self.ctx.catalog;
+        // Unknown attached names: the pattern could reach the attachment, so fail as it does.
+        if run.names_unknown() {
+            run.check(&BTreeSet::from([0]))?;
+            return Err(unsupported(
+                "an unlabeled pattern over an unknown attachment",
+            ));
+        }
         // The open elements and what each can be.
         let mut open: Vec<(usize, bool, usize)> = vec![]; // (pattern, is_hop, index)
         let mut choices: Vec<Vec<Choice>> = vec![];
@@ -2050,6 +2124,26 @@ impl Planner<'_, '_, '_> {
                 }
             }
             if self.consistent(&mut pats, &cl) {
+                // Patterns of one MATCH whose virtual part no name ties to a graph could each
+                // be on another attached graph: one MATCH reads one, so refuse rather than
+                // leave the mixed combinations out.
+                let readable = (0..run.graphs()).filter(|g| run.readable(*g)).count();
+                let mut free = 0;
+                let mut named = 0;
+                for (p, c) in pats.iter().zip(&cl) {
+                    let virtual_part = c.0.contains(&Some(Back::Virtual))
+                        || c.1
+                            .iter()
+                            .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })));
+                    match names_graph(std::slice::from_ref(p), std::slice::from_ref(c)) {
+                        Ok(None) if virtual_part => free += 1,
+                        Ok(Some(_)) => named += 1,
+                        _ => {}
+                    }
+                }
+                if readable > 1 && free > 0 && free + named.min(1) > 1 {
+                    return Err(unsupported("one MATCH reading two attached graphs"));
+                }
                 // A completion whose names span two attached graphs matches nothing.
                 if let Ok(named) = names_graph(&pats, &cl) {
                     completions.push((pats, cl, named));
@@ -2065,25 +2159,52 @@ impl Planner<'_, '_, '_> {
             }
             break;
         }
-        // One completion per attached graph when its names do not fix one.
+        // One completion per readable attached graph when its names do not fix one; lone
+        // unlabeled virtual nodes one per label, unless that makes too many branches.
         let mut planned: Vec<(Vec<Pattern>, Vec<Classified>, Option<usize>)> = vec![];
-        for (pats, cl, named) in completions {
-            let virtual_part = cl.iter().any(|(n, h)| {
-                n.contains(&Some(Back::Virtual))
-                    || h.iter()
-                        .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })))
-            });
-            if !virtual_part {
-                planned.push((pats, cl, None));
-                continue;
+        for expand in [true, false] {
+            planned.clear();
+            for (pats, cl, named) in &completions {
+                let virtual_part = cl.iter().any(|(n, h)| {
+                    n.contains(&Some(Back::Virtual))
+                        || h.iter()
+                            .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })))
+                });
+                if !virtual_part {
+                    planned.push((pats.clone(), cl.clone(), None));
+                    continue;
+                }
+                // A virtual hop's types already name their graph; an untyped virtual part does
+                // not. The attached graphs the reader may not read are left out (it sees none
+                // of their rows); a name of one of them is refused when the branch runs.
+                let graphs: Vec<usize> = match named {
+                    Some(g) => vec![*g],
+                    None => (0..run.graphs()).filter(|g| run.readable(*g)).collect(),
+                };
+                let var_length = pats.iter().zip(cl).any(|(p, (_, h))| {
+                    p.hops
+                        .iter()
+                        .zip(h)
+                        .any(|((r, _), h)| r.length.is_some() && h != &Some(Hop::Stored))
+                });
+                if var_length && !graphs.is_empty() {
+                    return Err(unsupported(
+                        "variable-length relationships through a virtual island or a link",
+                    ));
+                }
+                for g in graphs {
+                    let variants = if expand {
+                        by_label(run, pats, cl, g)
+                    } else {
+                        vec![pats.clone()]
+                    };
+                    for pats in variants {
+                        planned.push((pats, cl.clone(), Some(g)));
+                    }
+                }
             }
-            // A virtual hop's types already name their graph; an untyped virtual part does not.
-            let graphs: Vec<usize> = match named {
-                Some(g) => vec![g],
-                None => (0..run.graphs()).collect(),
-            };
-            for g in graphs {
-                planned.push((pats.clone(), cl.clone(), Some(g)));
+            if planned.len() <= MAX_ALTERNATIVES {
+                break;
             }
         }
         if planned.len() > MAX_ALTERNATIVES {
@@ -2878,6 +2999,52 @@ fn conjuncts_of(e: Expr, out: &mut Vec<Expr>) {
 pub(super) fn tune(plan: &mut Plan) {
     for part in &mut plan.parts {
         tune_ops(&mut part.ops, false, false);
+        push_limits(&mut part.ops);
+    }
+}
+
+/// A `LIMIT` without `ORDER BY`, `DISTINCT`, aggregate or `WHERE` right after a fragment that
+/// is the whole of its branch (no stored part, no local filter): the fragment returns at most
+/// that many rows, so a warehouse table's scan carries the `LIMIT` (rule of the virtual graph's
+/// single table). The rows the LIMIT keeps stay any of the matches, as Cypher allows.
+fn push_limits(ops: &mut [Op]) {
+    for i in 0..ops.len().saturating_sub(1) {
+        let (head, tail) = ops.split_at_mut(i + 1);
+        let Some(Op::Project(p)) = tail.first() else {
+            continue;
+        };
+        let plain = p.order.is_empty()
+            && p.aggregate.is_none()
+            && !p.distinct
+            && p.where_.is_none()
+            && p.skip.is_none();
+        let Some(limit) = p.limit.clone().filter(|_| plain) else {
+            continue;
+        };
+        let set = |r: &mut RemotePlan| {
+            if r.bind
+                || r.boundary.is_some()
+                || !r.filter.is_empty()
+                || !r.partial.is_empty()
+                || r.optional
+            {
+                return;
+            }
+            if let Some(Clause::Return(ret)) = r.query.clauses.get_mut(1) {
+                ret.limit = Some(limit.clone());
+            }
+        };
+        match &mut head[i] {
+            Op::Remote(r) => set(r),
+            Op::Alternatives(a) if !a.optional => {
+                for branch in &mut a.branches {
+                    if let [Op::Remote(r)] = branch.as_mut_slice() {
+                        set(r);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 

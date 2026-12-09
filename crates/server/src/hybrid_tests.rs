@@ -788,6 +788,11 @@ const UNTYPED_CORPUS: &[&str] = &[
     "MATCH (a)-[r:PLACED_BY|KNOWS]->(b) RETURN type(r) AS t, a.entity_id AS a, b.entity_id AS b ORDER BY t, a, b",
     "MATCH (c:Customer)<-[r:PLACED_BY]-(o) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
     "MATCH (n) WITH n ORDER BY n.entity_id LIMIT 3 RETURN collect(n.entity_id) AS l",
+    // a LIMIT without ORDER BY over every branch
+    "MATCH (n) WITH n LIMIT 3 RETURN count(*) AS c",
+    "MATCH (n) WHERE n.status IS NULL RETURN count(*) AS c",
+    // a lone unlabeled node beside a link island
+    "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o), (n) RETURN count(*) AS c",
     // a typed link without direction, from either end
     "MATCH (c:Customer)-[r:PLACED_BY]-(o) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
     "MATCH (o:Order)-[:PLACED_BY]-(c) WHERE o.status = 'late' RETURN o.entity_id AS o, c.name AS n ORDER BY o",
@@ -1018,6 +1023,11 @@ fn untyped_patterns_that_cannot_run_are_refused() {
         (
             "MATCH (n) DETACH DELETE n",
             "writes in a statement that reads a virtual label",
+        ),
+        // Refused when planned, before stored rows could stream.
+        (
+            "MATCH (a)-[*1..2]->(b) RETURN a.entity_id AS a LIMIT 1",
+            "variable-length",
         ),
     ] {
         not_supported(run(&fx, "crm", q, &p, None), needle);
@@ -1343,7 +1353,9 @@ fn two_attached_graphs_match_the_oracle() {
     attach_desk(&mut fx);
     let p = corpus_params();
     for (reader, visibility) in readers() {
-        for q in MULTI_CORPUS.iter().chain(UNTYPED_CORPUS).chain(CORPUS) {
+        // A lone unlabeled node beside an island could be on either attached graph.
+        let untyped = UNTYPED_CORPUS.iter().filter(|q| !q.contains(", (n)"));
+        for q in MULTI_CORPUS.iter().chain(untyped).chain(CORPUS) {
             let want = run(&fx, "oracle", q, &p, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
             let got = run(&fx, "crm", q, &p, visibility.clone())
@@ -1357,6 +1369,16 @@ fn two_attached_graphs_match_the_oracle() {
             &fx,
             "crm",
             "MATCH (o:Order), (t:Ticket) RETURN count(*) AS n",
+            &p,
+            None,
+        ),
+        "two attached graphs",
+    );
+    not_supported(
+        run(
+            &fx,
+            "crm",
+            "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o), (n) RETURN count(*) AS c",
             &p,
             None,
         ),
@@ -1382,10 +1404,27 @@ fn each_attached_graph_has_its_own_grant() {
     let p = BTreeMap::new();
     let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
     assert_eq!(begin().run(q, &p).map(rows).unwrap(), ["Int(7)"]);
+    // Untyped patterns range over the stored labels and the granted attached graphs only.
+    assert_eq!(
+        begin()
+            .run("MATCH (n) RETURN count(n) AS n", &p)
+            .map(rows)
+            .unwrap(),
+        ["Int(29)"]
+    );
+    assert_eq!(
+        begin()
+            .run(
+                "MATCH (c:Customer {entity_id:'c1'})-[r]-(x) RETURN count(*) AS n",
+                &p
+            )
+            .map(rows)
+            .unwrap(),
+        ["Int(4)"]
+    );
     for q in [
         "MATCH (t:Ticket) RETURN count(t) AS n",
         "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN count(t) AS n",
-        "MATCH (n) RETURN count(n) AS n",
     ] {
         match begin().run(q, &p) {
             Err(ExecError::Forbidden(_)) => {}
@@ -1445,9 +1484,115 @@ fn a_source_down_at_start_recovers_without_a_restart() {
     );
     // Back: the next query after the retry wait opens it.
     std::fs::rename(&away, &desk).unwrap();
-    std::thread::sleep(Duration::from_millis(2100));
-    assert_eq!(run(&fx, "crm", desk_q, &p, None).unwrap(), ["Int(3)"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(until_answered(&fx, desk_q), ["Int(3)"]);
     assert!(attached.states().iter().all(|s| s.state.is_ok()));
+}
+
+/// Runs `q` on `crm` until it answers (an attached graph reopens on a background thread
+/// started by a failed query), for at most 5 s.
+fn until_answered(fx: &Fx, q: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match run(fx, "crm", q, &BTreeMap::new(), None) {
+            Ok(rows) => return rows,
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("{q}: never recovered: {e}"),
+        }
+    }
+}
+
+/// The retry runs on a background thread: a query never waits for it (it fails at once with
+/// DatabaseUnavailable while the source is down or being reopened), one attempt runs at a
+/// time, and the next one waits for the backoff counted from the end of the failed attempt.
+#[test]
+fn a_retry_never_runs_on_the_query_thread() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let fx = fixture(Kind::File).unwrap();
+    let data = fx.config.server.data_dir.clone();
+    let def = brainwire_virtual::hybrid::load(&data, "crm")
+        .unwrap()
+        .unwrap();
+    let mapping = brainwire_virtual::catalog::load_one(&data, "lake").unwrap();
+    let mappings = BTreeMap::from([("lake".to_string(), mapping.clone())]);
+    let graphs = BTreeMap::from([("lake".to_string(), Err("down".to_string()))]);
+    let (attached, _) = brainwire_virtual::hybrid::Attached::checked(&def, &mappings, graphs, None)
+        .err()
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let up = Arc::new(AtomicBool::new(false));
+    let opener: brainwire_virtual::hybrid::Opener = {
+        let (calls, up) = (Arc::clone(&calls), Arc::clone(&up));
+        let options = crate::databases::duck_options(&fx.config, crate::databases::CLI_SPILL);
+        Arc::new(move |name: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // A slow source: a query waiting for this would take 400 ms.
+            std::thread::sleep(Duration::from_millis(400));
+            if !up.load(Ordering::SeqCst) {
+                return Err("connection refused".into());
+            }
+            brainwire_virtual::graph::VirtualGraph::open(name, mapping.clone(), &options)
+                .map_err(|e| e.to_string())
+        })
+    };
+    let attached = Arc::new(attached.with_opener(opener));
+    let db = fx.dbs().get("crm").unwrap();
+    let p = BTreeMap::new();
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    let run_once = || {
+        let started = Instant::now();
+        let r = QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(attached.begin(None, true)))
+            .run(q, &p)
+            .map(rows);
+        (r, started.elapsed())
+    };
+    let fails_fast = || {
+        let (r, took) = run_once();
+        match r {
+            Err(ExecError::External { code, .. }) => {
+                assert_eq!(code, "Neo.TransientError.General.DatabaseUnavailable")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            took < Duration::from_millis(250),
+            "the query waited {took:?}"
+        );
+    };
+    for _ in 0..5 {
+        fails_fast();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "one attempt at a time");
+    // The attempt fails at about 400 ms; the backoff (1 s) starts then.
+    std::thread::sleep(Duration::from_millis(700));
+    fails_fast();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the backoff starts after the attempt"
+    );
+    up.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(900));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (r, took) = run_once();
+        assert!(
+            took < Duration::from_millis(250),
+            "the query waited {took:?}"
+        );
+        if let Ok(rows) = r {
+            assert_eq!(rows, ["Int(7)"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "never recovered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -1460,7 +1605,6 @@ fn a_lake_down_at_start_recovers_on_a_later_query() {
     fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
     let p = BTreeMap::new();
     let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
-    // Fails, and fails again at once while the retry waits (no new attempt per query).
     for _ in 0..2 {
         match run(&fx, "crm", q, &p, None) {
             Err(ExecError::External { code, message }) => {
@@ -1472,7 +1616,7 @@ fn a_lake_down_at_start_recovers_on_a_later_query() {
     }
     std::fs::rename(&away, &lake).unwrap();
     std::thread::sleep(Duration::from_millis(1100));
-    assert_eq!(run(&fx, "crm", q, &p, None).unwrap(), ["Int(7)"]);
+    assert_eq!(until_answered(&fx, q), ["Int(7)"]);
 }
 
 /// A single-table aggregate over an attached warehouse label runs whole on the attached graph:
@@ -1500,6 +1644,75 @@ fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
             kind == Kind::Redshift,
             &statements[before..]
         );
+        // A restricted reader's aggregate stays local (its ACL filter runs in Rust).
+        let restricted = readers()[1].1.clone();
+        let before = warehouse_statements(kind).len();
+        let got = run(&fx, "crm", q, &p, restricted.clone()).unwrap();
+        assert_eq!(got, run(&fx, "oracle", q, &p, restricted).unwrap());
+        let pushed = warehouse_statements(kind)[before..]
+            .iter()
+            .any(|s| s.to_lowercase().contains("count("));
+        assert!(!pushed, "a restricted aggregate was pushed");
+    }
+}
+
+/// `MATCH (n) ... LIMIT` over an attached warehouse table larger than the row cap answers: the
+/// LIMIT reaches each table's scan, one branch per label. Run alone by `warehouse_it.sh` (the
+/// row cap is process-wide).
+#[test]
+fn capped_untyped_limit_on_a_warehouse_answers() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture_with(kind, |c| c.server.virtual_warehouse_max_rows = 5000) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let schema = fx.schema.clone().unwrap();
+        let var = |k: &str| std::env::var(k).unwrap();
+        if kind == Kind::Redshift {
+            sh(
+                std::process::Command::new("docker").args([
+                    "exec",
+                    "-i",
+                    &var("WH_PG_CONTAINER"),
+                    "psql",
+                    "-q",
+                    "-U",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                ]),
+                &format!(
+                    "INSERT INTO {schema}.orders SELECT 'ox' || i, 'x' || i, 'ok', i, NULL \
+                     FROM generate_series(1, 6000) i;"
+                ),
+            );
+        } else {
+            let body = serde_json::json!({
+                "table": format!("{schema}.orders"),
+                "sql": "INSERT INTO {t} SELECT 'ox' || i, 'x' || i, 'ok', i, NULL FROM range(1, 6001) r(i)",
+            })
+            .to_string();
+            let url = format!("http://{}/mock/commit", var("WH_DATABRICKS_HOST"));
+            sh(
+                std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+                &body,
+            );
+        }
+        let p = BTreeMap::new();
+        for q in [
+            "MATCH (n) RETURN n LIMIT 300",
+            "MATCH (n) WITH n LIMIT 300 RETURN count(*) AS c",
+        ] {
+            let got = run(&fx, "crm", q, &p, None)
+                .unwrap_or_else(|e| panic!("{} {q}: {e}", kind == Kind::Redshift));
+            let n = if q.contains("count") {
+                assert_eq!(got, ["Int(300)"], "{q}");
+                300
+            } else {
+                got.len()
+            };
+            assert_eq!(n, 300, "{q}");
+        }
     }
 }
 
@@ -1614,6 +1827,11 @@ fn reopen_failed(damage: impl FnOnce(&Path)) {
         // A bind join with no keys still names the attached graph.
         "MATCH (c:Customer {entity_id:'missing'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
         "MATCH (o:Order) RETURN count(o) AS n",
+        // Untyped patterns could reach the attached graph: they fail closed too.
+        "MATCH (n) RETURN count(n) AS n",
+        "MATCH (c:Customer)-[r]-(x) RETURN count(*) AS n",
+        "MATCH (a)-[r]->(b) RETURN type(r) AS t, count(*) AS n",
+        "MATCH (c:Customer) OPTIONAL MATCH (c)-[r]-(x) RETURN count(x) AS n",
     ] {
         match run(&fx, "crm", q, &p, None) {
             Err(ExecError::External { code, .. }) => {

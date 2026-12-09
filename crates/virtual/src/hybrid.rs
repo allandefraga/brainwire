@@ -97,9 +97,12 @@ impl HybridDefinition {
         if self.attach.is_empty() {
             return err("attach at least one virtual graph");
         }
-        // Per label and per relationship type, the attached graph that declares it.
+        // Per label and per relationship type, the attached graph that declares it; a name
+        // belongs to one attached graph whatever its kind (and is never both a stored name and
+        // an attached one).
         let mut labels: BTreeMap<&str, &str> = BTreeMap::new();
         let mut types: BTreeMap<&str, &str> = BTreeMap::new();
+        let stored_name = |n: &String| stored_labels.contains(n) || stored_types.contains(n);
         for (i, graph) in self.attach.iter().enumerate() {
             if self.attach[..i].contains(graph) {
                 return err(format!("virtual graph {graph} is attached twice"));
@@ -108,7 +111,7 @@ impl HybridDefinition {
                 return err(format!("virtual graph {graph} is not defined"));
             };
             for v in &mapping.nodes {
-                if stored_labels.contains(&v.label) {
+                if stored_name(&v.label) {
                     return err(format!(
                         "label {} is both stored and in virtual graph {graph}",
                         v.label
@@ -120,11 +123,23 @@ impl HybridDefinition {
                         v.label
                     ));
                 }
+                if let Some(other) = types.get(v.label.as_str()).filter(|g| **g != graph) {
+                    return err(format!(
+                        "{} is a label in virtual graph {graph} and a relationship type in {other}",
+                        v.label
+                    ));
+                }
             }
             for e in &mapping.edges {
-                if stored_types.contains(&e.rel_type) {
+                if stored_name(&e.rel_type) {
                     return err(format!(
                         "relationship type {} is both stored and in virtual graph {graph}",
+                        e.rel_type
+                    ));
+                }
+                if let Some(other) = labels.get(e.rel_type.as_str()).filter(|g| **g != graph) {
+                    return err(format!(
+                        "{} is a relationship type in virtual graph {graph} and a label in {other}",
                         e.rel_type
                     ));
                 }
@@ -432,12 +447,21 @@ mod runtime {
 
     enum State {
         Open(Arc<Open>),
-        /// `retry`: when the next attempt may run and the wait after it (`None`: the failure
-        /// does not go away by reopening, as a name clash or an invalid definition).
+        /// `retry`: `None` when reopening cannot help (a name clash, an invalid definition).
+        /// `graph`: the graph the server serves already, when only a link table failed.
         Failed {
             why: String,
-            retry: Option<(Instant, Duration)>,
+            retry: Option<Retry>,
+            graph: Option<VirtualGraph>,
         },
+    }
+
+    /// When a failed part may be reopened, the backoff after the next failed attempt, and
+    /// whether an attempt is running (on its own thread, never a query's).
+    struct Retry {
+        next: Instant,
+        wait: Duration,
+        opening: bool,
     }
 
     /// One attached virtual graph.
@@ -485,10 +509,16 @@ mod runtime {
             }
         }
 
-        fn failed(why: String, retry: bool) -> State {
+        /// The first attempt may run at the first query; the backoff starts after it fails.
+        fn failed(why: String, retry: bool, graph: Option<VirtualGraph>) -> State {
             State::Failed {
                 why,
-                retry: retry.then(|| (Instant::now() + RETRY_FIRST, RETRY_FIRST)),
+                retry: retry.then(|| Retry {
+                    next: Instant::now(),
+                    wait: RETRY_FIRST,
+                    opening: false,
+                }),
+                graph,
             }
         }
 
@@ -496,59 +526,70 @@ mod runtime {
             self.state.lock().unwrap_or_else(|e| e.into_inner())
         }
 
-        /// The opened graph; a part that failed to open is retried once its wait has passed
-        /// (one query at a time; the others fail at once meanwhile), doubling the wait up to
-        /// [`RETRY_MAX`]. `Err`: why it is unavailable, for clients.
-        fn open(&self, opener: Option<&Opener>) -> Result<Arc<Open>, String> {
-            {
-                let mut state = self.state();
-                match &mut *state {
-                    State::Open(o) => return Ok(Arc::clone(o)),
-                    State::Failed { why, retry } => {
-                        let (Some((next, wait)), Some(_)) = (retry.as_mut(), opener) else {
-                            return Err(why.clone());
-                        };
-                        let now = Instant::now();
-                        if now < *next {
-                            let secs = next.saturating_duration_since(now).as_secs().max(1);
-                            return Err(format!("{why}; next retry in {secs}s"));
-                        }
-                        *next = now + *wait;
-                        *wait = (*wait * 2).min(RETRY_MAX);
-                    }
-                }
+        /// The opened graph, or why it is unavailable (for clients). A part that failed to
+        /// open starts one attempt on a background thread once its wait has passed; the query
+        /// that started it, and every query until it succeeds, fails at once.
+        fn open(self: &Arc<Self>, opener: Option<&Opener>) -> Result<Arc<Open>, String> {
+            let mut state = self.state();
+            let State::Failed { why, retry, graph } = &mut *state else {
+                let State::Open(o) = &*state else {
+                    unreachable!()
+                };
+                return Ok(Arc::clone(o));
+            };
+            let (Some(r), Some(opener)) = (retry.as_mut(), opener) else {
+                return Err(why.clone());
+            };
+            if r.opening {
+                return Err(format!("{why}; retrying now"));
             }
-            let opener = opener.expect("checked above");
-            let attempt = opener(&self.name).and_then(|graph| {
-                Open::new(&self.links, &self.mapping, graph).map_err(|e| e.to_string())
-            });
+            let now = Instant::now();
+            if now < r.next {
+                let secs = r.next.saturating_duration_since(now).as_secs().max(1);
+                return Err(format!("{why}; next retry in {secs}s"));
+            }
+            r.opening = true;
+            let (part, opener, served) = (Arc::clone(self), Arc::clone(opener), graph.clone());
+            let spawned = std::thread::Builder::new()
+                .name(format!("bw-reopen-{}", self.name))
+                .spawn(move || part.attempt(&opener, served));
+            if let Err(e) = spawned {
+                r.opening = false;
+                return Err(format!("{why}; retry not started: {e}"));
+            }
+            Err(format!("{why}; retrying now"))
+        }
+
+        /// One reopening attempt; on failure the next waits from now, doubling up to
+        /// [`RETRY_MAX`].
+        fn attempt(&self, opener: &Opener, served: Option<VirtualGraph>) {
+            let attempt = served
+                .map(Ok)
+                .unwrap_or_else(|| opener(&self.name))
+                .and_then(|graph| {
+                    Open::new(&self.links, &self.mapping, graph).map_err(|e| e.to_string())
+                });
             let mut state = self.state();
             match attempt {
                 Ok(open) => {
                     eprintln!("attached virtual graph {}: opened on retry", self.name);
-                    let open = Arc::new(open);
-                    *state = State::Open(Arc::clone(&open));
-                    Ok(open)
+                    *state = State::Open(Arc::new(open));
                 }
                 Err(error) => {
                     eprintln!(
                         "attached virtual graph {}: retry failed: {error}",
                         self.name
                     );
-                    match &mut *state {
-                        State::Failed {
-                            why,
-                            retry: Some((next, _)),
-                        } => {
-                            *why = "the source did not open (see the server log)".into();
-                            let secs = next
-                                .saturating_duration_since(Instant::now())
-                                .as_secs()
-                                .max(1);
-                            Err(format!("{why}; next retry in {secs}s"))
-                        }
-                        State::Failed { why, .. } => Err(why.clone()),
-                        State::Open(_) => Err("reopened meanwhile".into()),
+                    if let State::Failed {
+                        why,
+                        retry: Some(r),
+                        ..
+                    } = &mut *state
+                    {
+                        *why = "the source did not open (see the server log)".into();
+                        r.next = Instant::now() + r.wait;
+                        r.wait = (r.wait * 2).min(RETRY_MAX);
+                        r.opening = false;
                     }
                 }
             }
@@ -578,7 +619,7 @@ mod runtime {
     /// failed to open makes the queries reading it fail with `DatabaseUnavailable` (stored-only
     /// queries and the other attached graphs still run) and is retried on later queries.
     pub struct Attached {
-        parts: Vec<Part>,
+        parts: Vec<Arc<Part>>,
         /// The attached names are unknown (the definition or an attached graph's mapping did
         /// not load): every label and type the stored catalog lacks counts as attached, so
         /// queries naming them fail instead of matching nothing. `(graph, why)`.
@@ -610,10 +651,12 @@ mod runtime {
                     .collect();
                 let state = match graphs.remove(name) {
                     Some(Ok(graph)) => State::Open(Arc::new(Open::new(&links, mapping, graph)?)),
-                    Some(Err(why)) => Part::failed(why, true),
-                    None => Part::failed(format!("virtual graph {name} failed to load"), true),
+                    Some(Err(why)) => Part::failed(why, true, None),
+                    None => {
+                        Part::failed(format!("virtual graph {name} failed to load"), true, None)
+                    }
                 };
-                parts.push(Part::new(def, name, mapping, state));
+                parts.push(Arc::new(Part::new(def, name, mapping, state)));
             }
             Ok(Self {
                 parts,
@@ -678,21 +721,22 @@ mod runtime {
                     .remove(name)
                     .unwrap_or_else(|| Err(format!("virtual graph {name} failed to load")));
                 let state = match (&fixed, graph) {
-                    (Some(why), _) => Part::failed(why.clone(), false),
-                    (None, Err(why)) => Part::failed(why, true),
-                    (None, Ok(graph)) => match Open::new(&links, mapping, graph) {
+                    (Some(why), _) => Part::failed(why.clone(), false, None),
+                    (None, Err(why)) => Part::failed(why, true, None),
+                    (None, Ok(graph)) => match Open::new(&links, mapping, graph.clone()) {
                         Ok(open) => State::Open(Arc::new(open)),
                         Err(error) => {
                             first.get_or_insert(error.to_string());
                             let why = "a link table cannot be described (see the server log)";
-                            Part::failed(why.into(), true)
+                            // The retry describes the link tables again on the same graph.
+                            Part::failed(why.into(), true, Some(graph))
                         }
                     },
                 };
                 if let State::Failed { why, .. } = &state {
                     first.get_or_insert_with(|| why.clone());
                 }
-                parts.push(Part::new(def, name, mapping, state));
+                parts.push(Arc::new(Part::new(def, name, mapping, state)));
             }
             let attached = Self {
                 parts,
@@ -753,7 +797,7 @@ mod runtime {
                     source: p.source.to_string(),
                     state: match &*p.state() {
                         State::Open(_) => Ok(()),
-                        State::Failed { why, retry } => Err((why.clone(), retry.is_some())),
+                        State::Failed { why, retry, .. } => Err((why.clone(), retry.is_some())),
                     },
                 })
                 .collect()
@@ -869,7 +913,8 @@ mod runtime {
             let part = a
                 .parts
                 .get(g)
-                .ok_or_else(|| ExecError::Semantic(format!("no attached graph {g}")))?;
+                .ok_or_else(|| ExecError::Semantic(format!("no attached graph {g}")))?
+                .clone();
             if !self.allowed[g] {
                 return Err(ExecError::Forbidden(
                     "no read access to the attached virtual graph",
@@ -926,6 +971,19 @@ mod runtime {
                 .iter()
                 .flat_map(|p| p.links.iter().map(|l| l.rel_type.clone()))
                 .collect()
+        }
+        fn names_unknown(&self) -> bool {
+            self.attached.unknown.is_some()
+        }
+        fn readable(&self, graph: usize) -> bool {
+            self.allowed.get(graph).copied().unwrap_or(true)
+        }
+        fn labels(&self, graph: usize) -> Vec<String> {
+            self.attached
+                .parts
+                .get(graph)
+                .map(|p| p.labels.iter().cloned().collect())
+                .unwrap_or_default()
         }
         fn virtual_types(&self, graph: usize) -> Vec<String> {
             let Some(p) = self.attached.parts.get(graph) else {
@@ -1181,6 +1239,24 @@ mod tests {
         twice.attach.push("lake".into());
         let e = twice.validate(&mappings, &stored, &none).unwrap_err();
         assert!(e.0.contains("attached twice"), "{e:?}");
+        // A name is a label in one place and a relationship type in another: refused, in
+        // either direction, also against the stored catalog.
+        let typed = VirtualMapping::from_json(
+            r#"{"version":"1","source":{"kind":"duckdb","path":"w.duckdb"},
+                "nodes":[{"label":"Ticket","table":"tickets","key":["ticket_id"]}],
+                "edges":[{"type":"Order","table":"t2","key":["k"],
+                  "source":{"label":"Ticket","columns":["a"]},"target":{"label":"Ticket","columns":["b"]}}]}"#,
+        )
+        .unwrap();
+        let mut kinds = mappings.clone();
+        kinds.insert("desk".into(), typed);
+        let e = two("desk").validate(&kinds, &stored, &none).unwrap_err();
+        assert!(e.0.contains("Order"), "{e:?}");
+        let stored_type: BTreeSet<String> = ["Ticket".to_string()].into();
+        let e = two("desk")
+            .validate(&mappings, &stored, &stored_type)
+            .unwrap_err();
+        assert!(e.0.contains("Ticket"), "{e:?}");
         // Each attached graph's fragment mapping carries only its own links.
         let fragment = two("desk").fragment_mapping("lake", &lake, None);
         assert!(fragment.edge("PLACED_BY").is_some());

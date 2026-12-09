@@ -101,11 +101,13 @@ The offline `brainwire cypher` command reads the stored graph only: on a hybrid
 graph it refuses a query naming a label or type the stored catalog lacks.
 
 Readers need read access to the stored graph to begin, and to each attached
-graph's name to read its labels; without that grant a query that reads the
-attached graph (by name, or through an unlabeled node or untyped relationship)
-is refused with `Forbidden` (before any message names the attached graph), and
-stored-only queries and the other attached graphs still run. Grants are read
-at BEGIN.
+graph's name to read its labels; without that grant a query that names a
+label, type or link of the attached graph is refused with `Forbidden` (before
+any message names the attached graph). Unlabeled nodes and untyped
+relationships range over the stored graph and the attached graphs the reader
+may read only: for that reader, `MATCH (n)` returns the stored nodes and those
+of its granted attached graphs (it can see no row of the others). Grants are
+read at BEGIN.
 
 ## Query
 
@@ -184,8 +186,19 @@ How a `MATCH` runs:
   through every branch, so `WHERE`, `ORDER BY`, `SKIP`, `LIMIT`, aggregates and
   visibility apply to all of them together, and an `OPTIONAL MATCH` emits its
   null row only when no branch matched (it runs its links' fragments per input
-  row). `EXPLAIN` shows the branches under an `Alternatives` operator. One
-  `MATCH` reads one attached graph, and a branch needing two links in one
+  row). `EXPLAIN` shows the branches under an `Alternatives` operator. A lone
+  unlabeled node (`MATCH (n)`) is one branch per label, so a `LIMIT` with no
+  `ORDER BY`, `DISTINCT`, aggregate or `WHERE` after it, and a filter sent to
+  SQL whole, reaches each table's scan: `MATCH (n) RETURN n LIMIT 300` reads at
+  most 300 rows per table, also on a warehouse table above the row cap. A filter
+  that stays local (`NOT 'Event' IN labels(n)`) keeps the scans whole. One
+  `MATCH` holds at most 64 branches (each link and each label is one): above
+  that the lone node stays one branch over all tables, and an untyped hop with
+  more possible backings is refused. When the attachment's names are unknown
+  (its definition did not load), every unlabeled or untyped pattern fails with
+  `DatabaseUnavailable`, as a named one does. One
+  `MATCH` reads one attached graph (with several attached, patterns of one
+  `MATCH` that no name ties to a graph are refused), and a branch needing two links in one
   `MATCH` (stored, virtual, stored, such as `(c:Customer)-[]-(m)-[r]-(n)`) is
   refused. A node such a `MATCH` binds is stored in some rows and virtual in
   others: it can be returned, filtered and aggregated, but not used again in a
@@ -223,9 +236,11 @@ never key values.
   pattern) fail with `Neo.TransientError.General.DatabaseUnavailable`, whose
   message names the attached graph and its source kind, and the server log
   says why. A source that did not open, or whose link table could not be
-  described, is retried by a later query: the first retry 1 s after the
-  failure, then waits doubling up to 60 s (queries in between fail at once).
-  Once it opens, queries read it without a restart. When the attachment's names are unknown (the
+  described, is reopened on a background thread, started by the first query
+  that reads it; that query and every one until the attempt succeeds fail at
+  once (never waiting for the source). After a failed attempt the next waits
+  1 s, then doubling up to 60 s. Once it opens, queries read it without a
+  restart. When the attachment's names are unknown (the
   definitions did not load), every label or type the stored catalog lacks fails
   that way. At start the definition is checked against the stored catalog: a
   stored label or type added after attach with an attached name
