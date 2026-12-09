@@ -762,15 +762,40 @@ const AGG_CORPUS: &[&str] = &[
     "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) WITH collect(o) AS os RETURN size([x IN os WHERE x.amount > 15]) AS n",
 ];
 
-fn oracle(kind: Kind) {
-    let Some(fx) = fixture(kind) else {
-        eprintln!(
-            "skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR or BRAINWIRE_TEST_FILES_EXTENSION_DIR \
-             (DuckLake, files) or BRAINWIRE_WAREHOUSE_IT (warehouses) is not set"
-        );
-        return;
-    };
-    let params = BTreeMap::from([
+/// Unlabeled nodes and untyped relationships: they range over the stored labels and every
+/// attached one (the shapes a graph explorer sends). Every query has a total `ORDER BY` or one
+/// row.
+const UNTYPED_CORPUS: &[&str] = &[
+    "MATCH (n) RETURN count(n) AS n",
+    "MATCH (n) RETURN labels(n) AS l, n.entity_id AS e ORDER BY e, l",
+    "MATCH (n) RETURN labels(n)[0] AS l, count(*) AS c ORDER BY l",
+    "MATCH (n) WHERE NOT n:Order RETURN n.entity_id AS e ORDER BY e",
+    "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL RETURN n ORDER BY n.entity_id LIMIT 7",
+    "MATCH (n) RETURN n.entity_id AS e ORDER BY e SKIP 3 LIMIT 4",
+    "MATCH (n) WHERE n.amount > 25 RETURN n.entity_id AS e, n.amount AS a ORDER BY e",
+    "MATCH (n {entity_id:'o1'}) RETURN labels(n) AS l, n.status AS s",
+    "MATCH (a)-[r]->(b) RETURN type(r) AS t, a.entity_id AS a, b.entity_id AS b ORDER BY t, a, b",
+    "MATCH (a)-[r]->(b) RETURN type(r) AS t, count(*) AS c ORDER BY t",
+    "MATCH (n)-[r]->(m) RETURN n, m ORDER BY n.entity_id, m.entity_id LIMIT 5",
+    "MATCH (n)-[r]->(m) WHERE n.entity_id IN $ids2 AND m.entity_id IN $ids2 RETURN r, n.entity_id AS src, m.entity_id AS dst ORDER BY src, dst",
+    "MATCH (c:Customer {entity_id:'c1'})-[r]-(n) RETURN type(r) AS t, labels(n) AS l, n.entity_id AS e ORDER BY t, e",
+    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[r]-(n) WHERE NOT n:Event RETURN type(r) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, rel, label",
+    "MATCH (e:Customer {entity_id:'c2'}) WITH e OPTIONAL MATCH (e)-[r]-(n) WHERE NOT n:Event RETURN e.entity_id AS a, type(r) AS r, n.entity_id AS b ORDER BY r, b",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[r]-(n) RETURN c.entity_id AS c, type(r) AS t, n.entity_id AS n ORDER BY c, t, n",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[r]-(n) RETURN c.entity_id AS c, count(n) AS n ORDER BY c",
+    "MATCH (o:Order)-[r]-(x) RETURN type(r) AS t, o.entity_id AS o, x.entity_id AS x ORDER BY t, o, x",
+    "MATCH (a:Account)-[r]-(x) RETURN a.entity_id AS a, type(r) AS t, x.amount AS m ORDER BY a, m",
+    "MATCH (a)-[r:PLACED_BY|KNOWS]->(b) RETURN type(r) AS t, a.entity_id AS a, b.entity_id AS b ORDER BY t, a, b",
+    "MATCH (c:Customer)<-[r:PLACED_BY]-(o) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+    "MATCH (n) WITH n ORDER BY n.entity_id LIMIT 3 RETURN collect(n.entity_id) AS l",
+    // a typed link without direction, from either end
+    "MATCH (c:Customer)-[r:PLACED_BY]-(o) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
+    "MATCH (o:Order)-[:PLACED_BY]-(c) WHERE o.status = 'late' RETURN o.entity_id AS o, c.name AS n ORDER BY o",
+];
+
+/// The parameters the corpora use.
+fn corpus_params() -> BTreeMap<String, Value> {
+    BTreeMap::from([
         (
             "st".to_string(),
             Value::List(vec![Value::Str("late".into())]),
@@ -783,10 +808,29 @@ fn oracle(kind: Kind) {
                     .to_vec(),
             ),
         ),
-    ]);
+        (
+            "ids2".to_string(),
+            Value::List(
+                ["c1", "c2", "c3", "o1", "o3", "1", "p1", "o9", "c5"]
+                    .map(|s| Value::Str(s.into()))
+                    .to_vec(),
+            ),
+        ),
+    ])
+}
+
+fn oracle(kind: Kind) {
+    let Some(fx) = fixture(kind) else {
+        eprintln!(
+            "skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR or BRAINWIRE_TEST_FILES_EXTENSION_DIR \
+             (DuckLake, files) or BRAINWIRE_WAREHOUSE_IT (warehouses) is not set"
+        );
+        return;
+    };
+    let params = corpus_params();
     let mut checked = 0;
     for (reader, visibility) in readers() {
-        for q in CORPUS.iter().chain(AGG_CORPUS) {
+        for q in CORPUS.iter().chain(AGG_CORPUS).chain(UNTYPED_CORPUS) {
             let want = run(&fx, "oracle", q, &params, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
             let got = run(&fx, "crm", q, &params, visibility.clone())
@@ -795,7 +839,10 @@ fn oracle(kind: Kind) {
             checked += 1;
         }
     }
-    assert_eq!(checked, (CORPUS.len() + AGG_CORPUS.len()) * 3);
+    assert_eq!(
+        checked,
+        (CORPUS.len() + AGG_CORPUS.len() + UNTYPED_CORPUS.len()) * 3
+    );
 }
 
 #[test]
@@ -949,17 +996,43 @@ fn writes_that_read_virtual_labels_are_refused() {
 }
 
 #[test]
-fn ambiguous_patterns_are_refused() {
+fn untyped_patterns_that_cannot_run_are_refused() {
     let fx = fixture(Kind::File).unwrap();
-    let e = run(
-        &fx,
-        "crm",
-        "MATCH (n) RETURN count(n)",
-        &BTreeMap::new(),
-        None,
-    )
-    .unwrap_err();
-    assert!(e.to_string().contains("without a label or type"), "{e}");
+    let p = BTreeMap::new();
+    for (q, needle) in [
+        // Stored to virtual and back: two links in one MATCH.
+        (
+            "MATCH (c:Customer {entity_id:'c1'})-[]-(m)-[r]-(n) RETURN count(*) AS n",
+            "more than one link in a MATCH",
+        ),
+        // A node that is stored in some rows and virtual in others, in a later pattern.
+        (
+            "MATCH (n) WITH n MATCH (n)-[r]->(m) RETURN count(*) AS n",
+            "unlabeled pattern used again",
+        ),
+        // Writes may reach the attached graph through an unlabeled node.
+        (
+            "MATCH (n) SET n.flag = true",
+            "writes in a statement that reads a virtual label",
+        ),
+        (
+            "MATCH (n) DETACH DELETE n",
+            "writes in a statement that reads a virtual label",
+        ),
+    ] {
+        not_supported(run(&fx, "crm", q, &p, None), needle);
+    }
+    // Nothing was written.
+    let q = "MATCH (c:Customer) WHERE c.flag IS NULL RETURN count(c) AS n";
+    assert_eq!(run(&fx, "crm", q, &p, None).unwrap(), ["Int(5)"]);
+}
+
+#[test]
+fn explain_shows_the_alternatives_of_an_untyped_pattern() {
+    let fx = fixture(Kind::File).unwrap();
+    let text = explain(&fx, "MATCH (c:Customer {entity_id:'c1'})-[r]-(n) RETURN n");
+    assert!(text.contains("Alternatives"), "{text}");
+    assert!(text.contains("BindJoin"), "{text}");
 }
 
 #[test]
@@ -1168,6 +1241,265 @@ fn a_lake_that_failed_to_load_leaves_stored_queries_working() {
             assert!(message.contains("'lake'"), "{message}");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// A second attached graph, `desk` (tickets filed by customers, a DuckDB file), next to `lake`
+/// on `crm`, each with its own link; the oracle graph gets the same rows stored.
+fn attach_desk(fx: &mut Fx) {
+    fx.dbs = None;
+    let file = fx._dir.path().join("desk.duckdb");
+    duckdb::Connection::open(&file)
+        .unwrap()
+        .execute_batch(DESK_SQL)
+        .unwrap();
+    let mapping = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":true,
+          "nodes":[{{"label":"Ticket","table":"tickets","key":["ticket_id"],
+                     "properties":{{"severity":"severity"}},"acl":{{"allow":"acl_allow"}}}}],
+          "edges":[]}}"#,
+        json(&file)
+    );
+    let data = &fx.config.server.data_dir;
+    brainwire_virtual::catalog::save(
+        data,
+        "desk",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let oracle = dbs.get("oracle").unwrap();
+        let added: brainwire_core::schema::GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Ticket","properties":["ticket_id","severity"]}],
+                "edges":[{"type":"FILED_BY","from":{"label":"Ticket"},"to":{"label":"Customer"},"properties":["ticket_id"]}]}"#,
+        )
+        .unwrap();
+        oracle.apply_ontology(&added).unwrap();
+        for (t, c, sev, acl) in TICKETS {
+            run_stored(
+                &oracle,
+                &format!("CREATE (:Ticket {{entity_id:'{t}', ticket_id:'{t}', severity:{sev}}})"),
+            );
+            if let Some(c) = c {
+                run_stored(
+                    &oracle,
+                    &format!(
+                        "MATCH (t:Ticket {{entity_id:'{t}'}}) MATCH (c:Customer {{entity_id:'{c}'}}) CREATE (t)-[:FILED_BY {{ticket_id:'{t}'}}]->(c)"
+                    ),
+                );
+            }
+            if let Some(call) = acl_call("Ticket", t, *acl) {
+                run_stored(&oracle, &call);
+            }
+        }
+    }
+    let mut def = brainwire_virtual::hybrid::load(data, "crm")
+        .unwrap()
+        .unwrap();
+    def.attach.push("desk".into());
+    def.links.push(
+        serde_json::from_str(
+            r#"{"type":"FILED_BY","virtual":"desk","table":"tickets","key":["ticket_id"],
+                "source":{"label":"Ticket","columns":["ticket_id"]},
+                "target":{"label":"Customer","columns":["customer_id"]}}"#,
+        )
+        .unwrap(),
+    );
+    brainwire_virtual::hybrid::save(data, "crm", &def).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+}
+
+// (ticket, customer, severity, acl)
+const TICKETS: &[(&str, Option<&str>, i64, Acl)] = &[
+    ("t1", Some("c1"), 3, Some(&["alice"])),
+    ("t2", Some("c1"), 1, Some(&["bob"])),
+    ("t3", Some("c3"), 2, None),
+    ("t4", Some("c9"), 5, Some(&["alice"])),
+    ("t5", None, 4, Some(&["alice"])),
+];
+
+const DESK_SQL: &str = "CREATE TABLE tickets(ticket_id varchar, customer_id varchar, severity bigint, acl_allow varchar[]);
+     INSERT INTO tickets VALUES ('t1', 'c1', 3, ['alice']), ('t2', 'c1', 1, ['bob']), ('t3', 'c3', 2, NULL),
+                                ('t4', 'c9', 5, ['alice']), ('t5', NULL, 4, ['alice']);";
+
+/// Two attached graphs on one stored graph, each with its own link: every query (one graph per
+/// MATCH, both in one query, unlabeled over both) equals the same data stored.
+const MULTI_CORPUS: &[&str] = &[
+    "MATCH (t:Ticket)-[:FILED_BY]->(c:Customer) RETURN t.entity_id AS t, c.name AS n ORDER BY t",
+    "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, count(t) AS n, max(t.severity) AS s ORDER BY c",
+    "MATCH (t:Ticket) WHERE t.severity > 2 RETURN t.entity_id AS t ORDER BY t",
+    "MATCH (t:Ticket) RETURN count(t) AS n",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:FILED_BY]-(t:Ticket) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN c.entity_id AS c, count(DISTINCT t) AS t, count(DISTINCT o) AS o ORDER BY c",
+    "MATCH (c:Customer {entity_id:'c1'})-[r]-(n) RETURN type(r) AS t, n.entity_id AS e ORDER BY t, e",
+    "MATCH (n) RETURN labels(n)[0] AS l, count(*) AS c ORDER BY l",
+    "MATCH (a)-[r]->(b) RETURN type(r) AS t, count(*) AS c ORDER BY t",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[r]-(x) RETURN c.entity_id AS c, type(r) AS t, x.entity_id AS x ORDER BY c, t, x",
+];
+
+#[test]
+fn two_attached_graphs_match_the_oracle() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_desk(&mut fx);
+    let p = corpus_params();
+    for (reader, visibility) in readers() {
+        for q in MULTI_CORPUS.iter().chain(UNTYPED_CORPUS).chain(CORPUS) {
+            let want = run(&fx, "oracle", q, &p, visibility.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let got = run(&fx, "crm", q, &p, visibility.clone())
+                .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+            assert_eq!(got, want, "{reader}: {q}");
+        }
+    }
+    // One MATCH reads one attached graph.
+    not_supported(
+        run(
+            &fx,
+            "crm",
+            "MATCH (o:Order), (t:Ticket) RETURN count(*) AS n",
+            &p,
+            None,
+        ),
+        "two attached graphs",
+    );
+}
+
+/// Each attached graph needs its own grant: without the one of `desk`, queries reading it
+/// (also through an unlabeled node) are refused and the rest still run.
+#[test]
+fn each_attached_graph_has_its_own_grant() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_desk(&mut fx);
+    let db = fx.dbs().get("crm").unwrap();
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    let begin = || {
+        QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(
+                attached.begin_with(None, &|graph: &str| graph == "lake"),
+            ))
+    };
+    let p = BTreeMap::new();
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    assert_eq!(begin().run(q, &p).map(rows).unwrap(), ["Int(7)"]);
+    for q in [
+        "MATCH (t:Ticket) RETURN count(t) AS n",
+        "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN count(t) AS n",
+        "MATCH (n) RETURN count(n) AS n",
+    ] {
+        match begin().run(q, &p) {
+            Err(ExecError::Forbidden(_)) => {}
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+}
+
+/// An attached graph whose source is down at start: queries reading it fail with
+/// DatabaseUnavailable naming it (the other attached graph and the stored graph still run),
+/// `hgraph status` says so, and once the source is back a later query opens it, no restart.
+#[test]
+fn a_source_down_at_start_recovers_without_a_restart() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_desk(&mut fx);
+    fx.dbs = None;
+    let desk = fx._dir.path().join("desk.duckdb");
+    let away = fx._dir.path().join("desk.away");
+    std::fs::rename(&desk, &away).unwrap();
+    let (report, ok) = crate::admin::hgraph_report(&fx.config, "crm").unwrap();
+    assert!(!ok, "{report}");
+    let states = report["attachments"].as_array().unwrap();
+    assert_eq!(states.len(), 2, "{report}");
+    assert_eq!(states[0]["graph"], "lake");
+    assert_eq!(states[0]["status"], "ok");
+    assert_eq!(states[1]["graph"], "desk");
+    assert_eq!(states[1]["status"], "failed");
+    assert_eq!(states[1]["retried_by_server"], true);
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    assert!(attached.states()[0].state.is_ok());
+    assert!(attached.states()[1].state.is_err());
+    let p = BTreeMap::new();
+    let desk_q = "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN count(t) AS n";
+    let unavailable = |r: Result<Vec<String>, ExecError>| match r {
+        Err(ExecError::External { code, message }) => {
+            assert_eq!(code, "Neo.TransientError.General.DatabaseUnavailable");
+            assert!(message.contains("'desk' (duckdb source)"), "{message}");
+            assert!(message.contains("retry"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    };
+    unavailable(run(&fx, "crm", desk_q, &p, None));
+    unavailable(run(&fx, "crm", "MATCH (n) RETURN count(n) AS n", &p, None));
+    let lake_q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    assert_eq!(run(&fx, "crm", lake_q, &p, None).unwrap(), ["Int(7)"]);
+    assert_eq!(
+        run(
+            &fx,
+            "crm",
+            "MATCH (c:Customer) RETURN count(c) AS n",
+            &p,
+            None
+        )
+        .unwrap(),
+        ["Int(5)"]
+    );
+    // Back: the next query after the retry wait opens it.
+    std::fs::rename(&away, &desk).unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
+    assert_eq!(run(&fx, "crm", desk_q, &p, None).unwrap(), ["Int(3)"]);
+    assert!(attached.states().iter().all(|s| s.state.is_ok()));
+}
+
+#[test]
+fn a_lake_down_at_start_recovers_on_a_later_query() {
+    let mut fx = fixture(Kind::File).unwrap();
+    fx.dbs = None;
+    let lake = fx._dir.path().join("lake.duckdb");
+    let away = fx._dir.path().join("lake.away");
+    std::fs::rename(&lake, &away).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    let p = BTreeMap::new();
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    // Fails, and fails again at once while the retry waits (no new attempt per query).
+    for _ in 0..2 {
+        match run(&fx, "crm", q, &p, None) {
+            Err(ExecError::External { code, message }) => {
+                assert_eq!(code, "Neo.TransientError.General.DatabaseUnavailable");
+                assert!(message.contains("'lake'"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    std::fs::rename(&away, &lake).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(run(&fx, "crm", q, &p, None).unwrap(), ["Int(7)"]);
+}
+
+/// A single-table aggregate over an attached warehouse label runs whole on the attached graph:
+/// the aggregate reaches the warehouse, as on the graph served by itself.
+#[test]
+fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture(kind) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let p = BTreeMap::new();
+        let q = "MATCH (p:Payment) RETURN count(p) AS n, sum(p.amount) AS s";
+        let before = warehouse_statements(kind).len();
+        let got = run(&fx, "crm", q, &p, None).unwrap();
+        assert_eq!(got, run(&fx, "oracle", q, &p, None).unwrap());
+        let statements = warehouse_statements(kind);
+        let pushed = statements[before..].iter().any(|s| {
+            let s = s.to_lowercase();
+            s.contains("payments") && s.contains("count(") && s.contains("sum(")
+        });
+        assert!(
+            pushed,
+            "not pushed ({}): {:?}",
+            kind == Kind::Redshift,
+            &statements[before..]
+        );
     }
 }
 
@@ -2377,6 +2709,7 @@ fn paged_oracle_warehouse_reset_sends_no_later_scan() {
             let before = scans();
             let mut n = 0;
             let r = h.fragment(
+                0,
                 &query,
                 &BTreeMap::new(),
                 None,

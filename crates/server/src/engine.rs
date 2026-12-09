@@ -542,14 +542,14 @@ fn worker(
                 }
                 #[cfg(feature = "virtual-duckdb")]
                 if let Some(attached) = databases.hybrid(name) {
-                    // The attached graph needs its own read grant; without it, queries reading
+                    // Each attached graph needs its own read grant; without it, queries reading
                     // it are refused and stored-only queries run.
-                    let allowed = graph_access(&access, &attached.name).is_ok();
+                    let allowed = |graph: &str| graph_access(&access, graph).is_ok();
                     let filtered = visibility
                         .clone()
                         .filter(|visibility| !visibility.sees_everything());
-                    transaction =
-                        transaction.with_attachments(Box::new(attached.begin(filtered, allowed)));
+                    transaction = transaction
+                        .with_attachments(Box::new(attached.begin_with(filtered, &allowed)));
                 }
                 if let Some(visibility) = visibility {
                     transaction = match transaction.with_read_visibility(visibility) {

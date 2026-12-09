@@ -956,7 +956,7 @@ impl<'db> QueryTransaction<'db> {
             hybrid::check_predicates(r, &self.catalog, query)?;
             hybrid::check_catalog_change(r, query, params)?;
             if hybrid::touches(r, &self.catalog, query) {
-                r.check()?;
+                hybrid::check_touched(r, &self.catalog, query)?;
             }
             Ok(())
         });
@@ -1375,7 +1375,7 @@ fn execute_clauses_with<T: FromOutput>(
     let remotes = plan
         .parts
         .iter()
-        .any(|p| p.ops.iter().any(|op| matches!(op, plan::Op::Remote(_))));
+        .any(|p| !hybrid::remotes(&p.ops).is_empty());
     if explain {
         let ctx = Context {
             txn,
@@ -1403,7 +1403,7 @@ fn execute_clauses_with<T: FromOutput>(
     // A plan without remote operators runs exactly as on a graph without attachments.
     let hybrid = hybrid.filter(|_| remotes);
     if let Some(run) = hybrid {
-        run.check()?;
+        hybrid::check_plan(run, &plan)?;
         // Fragments watch the session's flag; a stored-only plan keeps today's path.
         if let Some(flag) = cancellation {
             budget.set_cancellation(flag);

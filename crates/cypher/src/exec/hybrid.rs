@@ -194,11 +194,40 @@ pub struct FragmentExplain {
     pub sql: String,
 }
 
-/// The attached virtual graph of a stored graph, as the executor sees it. The implementation
-/// pins its source the first time a fragment runs and keeps it until the transaction ends.
+/// The attached virtual graphs of a stored graph, as the executor sees them, numbered from 0.
+/// The implementation pins each source the first time a fragment runs on it and keeps it until
+/// the transaction ends.
 pub trait Attachments: Send {
-    /// The attached graph's name.
+    /// The first attached graph's name.
     fn graph(&self) -> &str;
+    /// How many graphs are attached.
+    fn graphs(&self) -> usize {
+        1
+    }
+    /// The name of attached graph `graph`.
+    fn graph_name(&self, graph: usize) -> &str {
+        let _ = graph;
+        self.graph()
+    }
+    /// The attached graph a label, relationship type or link belongs to.
+    fn owner(&self, name: &str) -> Option<usize> {
+        (self.has_label(name) || self.rel_type(name).is_some()).then_some(0)
+    }
+    /// Every link type, over all attached graphs.
+    fn link_types(&self) -> Vec<String> {
+        vec![]
+    }
+    /// The relationship types between two virtual labels of attached graph `graph` (not its
+    /// links): what an untyped hop inside that graph ranges over.
+    fn virtual_types(&self, graph: usize) -> Vec<String> {
+        let _ = graph;
+        vec![]
+    }
+    /// [`Attachments::check`] for one attached graph.
+    fn check_graph(&mut self, graph: usize) -> Result<(), ExecError> {
+        let _ = graph;
+        self.check()
+    }
     /// Whether `label` is a label of the attached graph.
     fn has_label(&self, label: &str) -> bool;
     /// A relationship type of the attached graph or one of its links.
@@ -210,6 +239,7 @@ pub trait Attachments: Send {
     #[allow(clippy::too_many_arguments)]
     fn fragment(
         &mut self,
+        graph: usize,
         query: &Query,
         params: &BTreeMap<String, Value>,
         boundary: Option<&str>,
@@ -243,6 +273,7 @@ pub trait Attachments: Send {
     /// The SQL of a fragment, without running it.
     fn explain(
         &mut self,
+        graph: usize,
         query: &Query,
         params: &BTreeMap<String, Value>,
         boundary: Option<&str>,
@@ -320,8 +351,7 @@ impl Run {
     /// Lazy output of `ops`: strip arena properties after each fragment row when it has one
     /// remote operator (no other operator can hold its values).
     pub(super) fn set_lazy(&self, ops: &[Op]) {
-        let remotes = ops.iter().filter(|op| matches!(op, Op::Remote(_))).count();
-        self.strip.set(remotes == 1);
+        self.strip.set(remotes(ops).len() == 1);
     }
     fn strip(&self, ctx: &Context<'_, '_>) {
         if !self.strip.get() {
@@ -353,15 +383,82 @@ impl Run {
     pub(super) fn clashes(&self, name: &str) -> bool {
         self.attach.borrow().clashes(name)
     }
-    pub(super) fn check(&self) -> Result<(), ExecError> {
-        self.attach.borrow_mut().check()
+    /// Pins (or checks) each attached graph in `graphs`.
+    pub(super) fn check(&self, graphs: &BTreeSet<usize>) -> Result<(), ExecError> {
+        let mut attach = self.attach.borrow_mut();
+        for g in graphs {
+            attach.check_graph(*g)?;
+        }
+        Ok(())
     }
     fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
         self.attach.borrow().column_kind(name, property)
     }
-    pub(super) fn graph(&self) -> String {
-        self.attach.borrow().graph().to_string()
+    pub(super) fn graph_name(&self, graph: usize) -> String {
+        self.attach.borrow().graph_name(graph).to_string()
     }
+    pub(super) fn graphs(&self) -> usize {
+        self.attach.borrow().graphs()
+    }
+    pub(super) fn owner(&self, name: &str) -> Option<usize> {
+        self.attach.borrow().owner(name)
+    }
+    fn link_types(&self) -> Vec<String> {
+        self.attach.borrow().link_types()
+    }
+    fn virtual_types(&self, graph: usize) -> Vec<String> {
+        self.attach.borrow().virtual_types(graph)
+    }
+}
+
+/// Every remote operator of `ops`, inside alternatives too.
+pub(super) fn remotes(ops: &[Op]) -> Vec<&RemotePlan> {
+    let mut out = vec![];
+    for op in ops {
+        match op {
+            Op::Remote(r) => out.push(&**r),
+            Op::Alternatives(a) => {
+                for b in &a.branches {
+                    out.extend(remotes(b));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `op` runs a fragment.
+fn has_remote(op: &Op) -> bool {
+    !remotes(std::slice::from_ref(op)).is_empty()
+}
+
+/// Pins every attached graph a plan's remote operators read (a source that is down fails here,
+/// even when no fragment would run).
+pub(super) fn check_plan(run: &Run, plan: &Plan) -> Result<(), ExecError> {
+    let graphs = plan
+        .parts
+        .iter()
+        .flat_map(|p| remotes(&p.ops))
+        .map(|r| r.graph)
+        .collect();
+    run.check(&graphs)
+}
+
+/// Pins every attached graph whose labels or types the query names.
+pub(super) fn check_touched(run: &Run, catalog: &Catalog, query: &Query) -> Result<(), ExecError> {
+    let (labels, types) = names(query);
+    let graphs = labels
+        .iter()
+        .filter(|l| virtual_label(run, catalog, l))
+        .chain(
+            types
+                .iter()
+                .filter(|t| attached_type(run, catalog, t).is_some()),
+        )
+        .filter_map(|n| run.owner(n))
+        .collect();
+    run.check(&graphs)
 }
 
 fn run_of<'a>(ctx: &Context<'a, '_>) -> Result<&'a Run, ExecError> {
@@ -595,6 +692,11 @@ pub(super) struct RemotePlan {
     /// Rule 7: the fragment returns per-key partial aggregates, one entry per local aggregate,
     /// instead of rows; the operator binds them and nothing of the island.
     pub partial: Vec<PartialItem>,
+    /// The attached graph the fragment runs on.
+    pub graph: usize,
+    /// A remote operator follows the [`Op::Alternatives`] this one is a branch of: it must not
+    /// emit while its fragment runs (one source connection, one borrow of the attachments).
+    pub later: bool,
 }
 
 /// One partial aggregate of a fragment: how it folds, the slot it is bound to, how many
@@ -850,15 +952,47 @@ pub(super) fn remote(
         buffer.keys.len() >= limit || buffer.bytes >= ctx.budget.limit() / 16
     };
     if full {
-        return batch(ctx, remote, streams(rest), emit);
+        return batch(ctx, remote, streams(remote, rest), emit);
     }
     Ok(())
 }
 
 /// Whether a remote operator may emit while its fragment runs: no later remote operator in the
 /// segment needs the source connection (or buffers what it emits).
-fn streams(rest: &[Op]) -> bool {
-    !rest.iter().any(|op| matches!(op, Op::Remote(_)))
+fn streams(remote: &RemotePlan, rest: &[Op]) -> bool {
+    !remote.later && !rest.iter().any(has_remote)
+}
+
+/// One row through every branch of an [`Op::Alternatives`]. An `OPTIONAL` one runs each
+/// branch's bind joins for this row at once, so it knows whether any branch matched.
+pub(super) fn alternatives(
+    ctx: &Context<'_, '_>,
+    alt: &AlternativesPlan,
+    rest: &[Op],
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let mut found = false;
+    for branch in &alt.branches {
+        let mut next = |r: Row| {
+            found = true;
+            stream(ctx, rest, r, emit)
+        };
+        stream(ctx, branch, row.clone(), &mut next)?;
+        if alt.optional {
+            // ponytail: one fragment per row and link for an ambiguous OPTIONAL MATCH; batch
+            // across rows (tracking matches per row) if it shows up with many input rows.
+            flush(ctx, branch, &mut next)?;
+        }
+    }
+    if alt.optional && !found {
+        let mut row = row;
+        for slot in &alt.binds {
+            row[*slot] = Val::Null;
+        }
+        stream(ctx, rest, row, emit)?;
+    }
+    Ok(())
 }
 
 /// Runs every buffered bind join of `segment`, in order: a batch can feed a later one.
@@ -871,13 +1005,20 @@ pub(super) fn flush(
         return Ok(());
     };
     for (i, op) in segment.iter().enumerate() {
-        if let Op::Remote(r) = op {
-            if r.bind {
-                let rest = &segment[i + 1..];
+        let rest = &segment[i + 1..];
+        match op {
+            Op::Remote(r) if r.bind => {
                 let mut forward = |row: Row| stream(ctx, rest, row, emit);
-                batch(ctx, r, streams(rest), &mut forward)?;
+                batch(ctx, r, streams(r, rest), &mut forward)?;
                 run.buffers.borrow_mut().remove(&r.id);
             }
+            // An optional one flushed each row's branches already.
+            Op::Alternatives(a) if !a.optional => {
+                for branch in &a.branches {
+                    flush(ctx, branch, &mut |row: Row| stream(ctx, rest, row, emit))?;
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -966,6 +1107,7 @@ fn join(
         let control = control(ctx, &charge, &keep);
         let mut attach = run.attach.borrow_mut();
         attach.fragment(
+            remote.graph,
             &remote.query,
             ctx.params,
             Some(&b.var),
@@ -1055,7 +1197,7 @@ fn anchor(
     let run = run_of(ctx)?;
     let mut found = false;
     let mut stop = false;
-    let streams = streams(rest);
+    let streams = streams(remote, rest);
     let mut pending: Vec<(Option<NodeId>, Vec<Val>)> = vec![];
     let mut pending_partial: Vec<Row> = vec![];
     // The stored endpoint, or `Err(())` when the row does not match.
@@ -1088,6 +1230,7 @@ fn anchor(
         let mut attach = run.attach.borrow_mut();
         let boundary = remote.boundary.as_ref().map(|b| b.var.as_str());
         attach.fragment(
+            remote.graph,
             &remote.query,
             ctx.params,
             boundary,
@@ -1453,8 +1596,41 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
             _ => ok = false,
         }
     }
+    // One attached graph runs it: names of several are the hybrid planner's to refuse.
+    let (labels, types) = names(query);
+    let graphs: BTreeSet<Option<usize>> =
+        labels.iter().chain(&types).map(|n| run.owner(n)).collect();
     // Pattern predicates may name stored labels; leave them to the hybrid planner.
-    ok && any && query_predicates(query).is_empty()
+    ok && any && graphs.len() == 1 && query_predicates(query).is_empty()
+}
+
+/// The attached graph an island's labels and types belong to; `None` when it names none.
+fn island_graph(
+    run: &Run,
+    catalog: &Catalog,
+    island: &[Pattern],
+    boundary: Option<&str>,
+) -> Result<Option<usize>, ExecError> {
+    let mut graph = None;
+    for p in island {
+        let labels = node_pats(p)
+            .filter(|n| n.var.is_none() || n.var.as_deref() != boundary)
+            .flat_map(|n| n.labels.iter())
+            .filter(|l| virtual_label(run, catalog, l));
+        let types = p
+            .hops
+            .iter()
+            .flat_map(|(r, _)| r.types.iter())
+            .filter(|t| attached_type(run, catalog, t).is_some());
+        for name in labels.chain(types) {
+            let Some(g) = run.owner(name) else { continue };
+            if graph.is_some_and(|x| x != g) {
+                return Err(unsupported("one MATCH reading two attached graphs"));
+            }
+            graph = Some(g);
+        }
+    }
+    Ok(graph)
 }
 
 fn node_pats(p: &Pattern) -> impl Iterator<Item = &NodePat> {
@@ -1533,23 +1709,147 @@ fn return_item(expr: Expr, name: &str) -> ReturnItem {
     }
 }
 
+/// One way to back an element of a `MATCH` whose backing its labels and types leave open.
+#[derive(Clone, Debug)]
+enum Choice {
+    Node(Back),
+    /// A hop over these relationship types (empty: every type of the backing).
+    Hop(Hop, Vec<String>),
+}
+
+/// Completions of one ambiguous `MATCH` are bounded: each is one more plan to run per row.
+const MAX_ALTERNATIVES: usize = 64;
+
+/// A `MATCH` whose unlabeled nodes or untyped relationships range over several backings: one
+/// branch per backing (stored, each attached graph, each link). Every input row goes through
+/// every branch; `OPTIONAL` emits its null row only when no branch matched.
+pub(super) struct AlternativesPlan {
+    pub branches: Vec<Vec<Op>>,
+    pub optional: bool,
+    /// Slots the branches bind, set to null on an unmatched `OPTIONAL` row.
+    pub binds: Vec<usize>,
+}
+
 impl Planner<'_, '_, '_> {
-    fn backing_of_label(&self, run: &Run, n: &NodePat, scope: &Scope) -> Option<Back> {
+    fn backing_of_label(
+        &self,
+        run: &Run,
+        n: &NodePat,
+        scope: &Scope,
+    ) -> Result<Option<Back>, ExecError> {
         if let Some(v) = &n.var {
             if scope.contains_key(v) {
-                return Some(if self.virtual_vars.contains(v) {
+                if self.mixed_vars.contains(v) {
+                    return Err(unsupported(format!(
+                        "node {v} of an unlabeled pattern used again in a pattern (give it a label)"
+                    )));
+                }
+                return Ok(Some(if self.virtual_vars.contains(v) {
                     Back::Virtual
                 } else {
                     Back::Stored
-                });
+                }));
             }
         }
-        let first = n.labels.first()?;
-        Some(if virtual_label(run, self.ctx.catalog, first) {
+        let Some(first) = n.labels.first() else {
+            return Ok(None);
+        };
+        Ok(Some(if virtual_label(run, self.ctx.catalog, first) {
             Back::Virtual
         } else {
             Back::Stored
-        })
+        }))
+    }
+
+    /// Each node's and hop's backing in `p`, `None` where labels and types leave it open (an
+    /// unlabeled node, an untyped hop, types of several backings, an undirected link).
+    fn classify(&self, run: &Run, p: &Pattern, scope: &Scope) -> Result<Classified, ExecError> {
+        let mut nodes: Vec<Option<Back>> = node_pats(p)
+            .map(|n| self.backing_of_label(run, n, scope))
+            .collect::<Result<_, _>>()?;
+        let mut hops = vec![];
+        // Typed hops left open: never inferred from their neighbours.
+        let mut typed_open = vec![false; p.hops.len()];
+        for (i, (r, _)) in p.hops.iter().enumerate() {
+            let kinds: Vec<Option<AttachedType>> = r
+                .types
+                .iter()
+                .map(|t| attached_type(run, self.ctx.catalog, t))
+                .collect();
+            let hop = if kinds.is_empty() {
+                None
+            } else if kinds.iter().all(|k| k.is_none()) {
+                Some(Hop::Stored)
+            } else if kinds
+                .iter()
+                .all(|k| matches!(k, Some(AttachedType::Virtual)))
+            {
+                Some(Hop::Virtual)
+            } else if let (
+                [Some(AttachedType::Link {
+                    stored_is_source,
+                    stored_label,
+                    ..
+                })],
+                false,
+            ) = (kinds.as_slice(), r.direction == Direction::Both)
+            {
+                let (left_stored, right_stored) = match r.direction {
+                    Direction::In => (!*stored_is_source, *stored_is_source),
+                    _ => (*stored_is_source, !*stored_is_source),
+                };
+                let side = |s: bool| if s { Back::Stored } else { Back::Virtual };
+                for (index, s) in [(i, left_stored), (i + 1, right_stored)] {
+                    match nodes[index] {
+                        None => nodes[index] = Some(side(s)),
+                        Some(b) if b != side(s) => {
+                            return Err(unsupported(format!(
+                                "link {} between nodes of the wrong backing",
+                                r.types[0]
+                            )))
+                        }
+                        _ => {}
+                    }
+                }
+                Some(Hop::Link {
+                    stored_is_source: *stored_is_source,
+                    stored_label: stored_label.clone(),
+                })
+            } else {
+                // Types of several backings, or an undirected link: one branch per backing.
+                typed_open[i] = true;
+                None
+            };
+            if hop.as_ref().is_some_and(|h| *h != Hop::Stored) && r.length.is_some() {
+                return Err(unsupported(
+                    "variable-length relationships through a virtual island or a link",
+                ));
+            }
+            hops.push(hop);
+        }
+        // Infer untyped hops and unlabeled nodes from their neighbours.
+        for _ in 0..=p.hops.len() {
+            for i in 0..hops.len() {
+                match hops[i] {
+                    Some(Hop::Stored) => {
+                        nodes[i].get_or_insert(Back::Stored);
+                        nodes[i + 1].get_or_insert(Back::Stored);
+                    }
+                    Some(Hop::Virtual) => {
+                        nodes[i].get_or_insert(Back::Virtual);
+                        nodes[i + 1].get_or_insert(Back::Virtual);
+                    }
+                    Some(Hop::Link { .. }) => {}
+                    None if typed_open[i] => {}
+                    None => match (nodes[i], nodes[i + 1]) {
+                        (Some(Back::Stored), Some(Back::Stored)) => hops[i] = Some(Hop::Stored),
+                        (Some(Back::Virtual), Some(Back::Virtual)) => hops[i] = Some(Hop::Virtual),
+                        _ => {}
+                    },
+                }
+            }
+        }
+        Ok((nodes, hops))
     }
 
     /// Splits a `MATCH` touching attached labels into stored patterns and one island, and
@@ -1564,120 +1864,371 @@ impl Planner<'_, '_, '_> {
         let Some(run) = self.ctx.hybrid else {
             return Ok(None);
         };
-        // Classify nodes and hops.
         let mut any_virtual = false;
+        let mut open = false;
         let mut classified: Vec<Classified> = vec![];
         for p in patterns {
-            let mut nodes: Vec<Option<Back>> = node_pats(p)
-                .map(|n| self.backing_of_label(run, n, scope))
-                .collect();
-            let mut hops = vec![];
-            for (i, (r, _)) in p.hops.iter().enumerate() {
-                let kinds: Vec<Option<AttachedType>> = r
-                    .types
-                    .iter()
-                    .map(|t| attached_type(run, self.ctx.catalog, t))
-                    .collect();
-                let hop = if kinds.is_empty() {
-                    None
-                } else if kinds.iter().all(|k| k.is_none()) {
-                    Some(Hop::Stored)
-                } else if kinds
-                    .iter()
-                    .all(|k| matches!(k, Some(AttachedType::Virtual)))
-                {
-                    Some(Hop::Virtual)
-                } else if let [Some(AttachedType::Link {
-                    stored_is_source,
-                    stored_label,
-                    ..
-                })] = kinds.as_slice()
-                {
-                    let (left_stored, right_stored) = match r.direction {
-                        Direction::Out => (*stored_is_source, !*stored_is_source),
-                        Direction::In => (!*stored_is_source, *stored_is_source),
-                        Direction::Both => {
-                            return Err(unsupported("an undirected link"));
-                        }
-                    };
-                    let side = |s: bool| if s { Back::Stored } else { Back::Virtual };
-                    for (index, s) in [(i, left_stored), (i + 1, right_stored)] {
-                        match nodes[index] {
-                            None => nodes[index] = Some(side(s)),
-                            Some(b) if b != side(s) => {
-                                return Err(unsupported(format!(
-                                    "link {} between nodes of the wrong backing",
-                                    r.types[0]
-                                )))
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(Hop::Link {
-                        stored_is_source: *stored_is_source,
-                        stored_label: stored_label.clone(),
-                    })
-                } else {
-                    return Err(unsupported(
-                        "relationship types of different backings in one pattern",
-                    ));
-                };
-                if hop.as_ref().is_some_and(|h| *h != Hop::Stored) && r.length.is_some() {
-                    return Err(unsupported(
-                        "variable-length relationships through a virtual island or a link",
-                    ));
-                }
-                hops.push(hop);
-            }
-            // Infer untyped hops and unlabeled nodes from their neighbours.
-            for _ in 0..=p.hops.len() {
-                for i in 0..hops.len() {
-                    match hops[i] {
-                        Some(Hop::Stored) => {
-                            nodes[i].get_or_insert(Back::Stored);
-                            nodes[i + 1].get_or_insert(Back::Stored);
-                        }
-                        Some(Hop::Virtual) => {
-                            nodes[i].get_or_insert(Back::Virtual);
-                            nodes[i + 1].get_or_insert(Back::Virtual);
-                        }
-                        Some(Hop::Link { .. }) => {}
-                        None => match (nodes[i], nodes[i + 1]) {
-                            (Some(Back::Stored), Some(Back::Stored)) => hops[i] = Some(Hop::Stored),
-                            (Some(Back::Virtual), Some(Back::Virtual)) => {
-                                hops[i] = Some(Hop::Virtual)
-                            }
-                            _ => {}
-                        },
-                    }
-                }
-            }
+            let (nodes, hops) = self.classify(run, p, scope)?;
             any_virtual |= nodes.contains(&Some(Back::Virtual))
                 || hops
                     .iter()
                     .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })));
+            open |= nodes.contains(&None) || hops.contains(&None);
             classified.push((nodes, hops));
         }
+        if open {
+            return self
+                .alternatives(run, optional, patterns, &classified, where_, scope)
+                .map(Some);
+        }
         if !any_virtual {
-            // Nothing attached here; an unlabeled, untyped part could still be virtual.
-            let ambiguous = classified
-                .iter()
-                .any(|(n, h)| n.contains(&None) || h.contains(&None));
-            if ambiguous {
-                return Err(unsupported(
-                    "pattern across backings without a label or type",
-                ));
-            }
             return Ok(None);
         }
-        if classified
+        self.split(optional, patterns, &classified, where_, scope, None)
+            .map(Some)
+    }
+
+    /// The backings an open element can take, given the hop's relationship pattern.
+    fn hop_choices(&self, run: &Run, r: &RelPat) -> Vec<Choice> {
+        let catalog = self.ctx.catalog;
+        let mut out = vec![];
+        let links: Vec<(String, AttachedType)> = if r.types.is_empty() {
+            run.link_types()
+                .into_iter()
+                .filter_map(|t| run.rel_type(&t).map(|k| (t, k)))
+                .collect()
+        } else {
+            r.types
+                .iter()
+                .filter_map(|t| match attached_type(run, catalog, t) {
+                    Some(k @ AttachedType::Link { .. }) => Some((t.clone(), k)),
+                    _ => None,
+                })
+                .collect()
+        };
+        if r.types.is_empty() {
+            out.push(Choice::Hop(Hop::Stored, vec![]));
+            for g in 0..run.graphs() {
+                let types = run.virtual_types(g);
+                if !types.is_empty() {
+                    out.push(Choice::Hop(Hop::Virtual, types));
+                }
+            }
+        } else {
+            let stored: Vec<String> = r
+                .types
+                .iter()
+                .filter(|t| attached_type(run, catalog, t).is_none())
+                .cloned()
+                .collect();
+            if !stored.is_empty() {
+                out.push(Choice::Hop(Hop::Stored, stored));
+            }
+            let mut by_graph: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+            for t in &r.types {
+                if let Some(AttachedType::Virtual) = attached_type(run, catalog, t) {
+                    by_graph
+                        .entry(run.owner(t).unwrap_or(0))
+                        .or_default()
+                        .push(t.clone());
+                }
+            }
+            for (_, types) in by_graph {
+                out.push(Choice::Hop(Hop::Virtual, types));
+            }
+        }
+        for (t, k) in links {
+            if let AttachedType::Link {
+                stored_is_source,
+                stored_label,
+                ..
+            } = k
+            {
+                out.push(Choice::Hop(
+                    Hop::Link {
+                        stored_is_source,
+                        stored_label,
+                    },
+                    vec![t],
+                ));
+            }
+        }
+        out
+    }
+
+    /// Plans an ambiguous `MATCH` as [`Op::Alternatives`]: every consistent completion of its
+    /// open nodes and hops, one attached graph per completion, each planned as an ordinary
+    /// stored or hybrid `MATCH` over the same slots.
+    fn alternatives(
+        &mut self,
+        run: &Run,
+        optional: bool,
+        patterns: &[Pattern],
+        classified: &[Classified],
+        where_: Option<&Expr>,
+        scope: &mut Scope,
+    ) -> Result<Vec<Op>, ExecError> {
+        let catalog = self.ctx.catalog;
+        // The open elements and what each can be.
+        let mut open: Vec<(usize, bool, usize)> = vec![]; // (pattern, is_hop, index)
+        let mut choices: Vec<Vec<Choice>> = vec![];
+        for (pi, (nodes, hops)) in classified.iter().enumerate() {
+            for (ni, n) in nodes.iter().enumerate() {
+                if n.is_none() {
+                    open.push((pi, false, ni));
+                    choices.push(vec![
+                        Choice::Node(Back::Stored),
+                        Choice::Node(Back::Virtual),
+                    ]);
+                }
+            }
+            for (hi, h) in hops.iter().enumerate() {
+                if h.is_none() {
+                    open.push((pi, true, hi));
+                    choices.push(self.hop_choices(run, &patterns[pi].hops[hi].0));
+                }
+            }
+        }
+        // The attached graph a name belongs to; a completion reads one attached graph.
+        let names_graph = |pats: &[Pattern], cl: &[Classified]| -> Result<Option<usize>, ()> {
+            let mut graph = None;
+            let mut see = |name: &str| -> Result<(), ()> {
+                if let Some(g) = run.owner(name) {
+                    if graph.is_some_and(|x| x != g) {
+                        return Err(());
+                    }
+                    graph = Some(g);
+                }
+                Ok(())
+            };
+            for (p, (nodes, hops)) in pats.iter().zip(cl) {
+                for (n, b) in node_pats(p).zip(nodes) {
+                    if *b == Some(Back::Virtual) {
+                        for l in &n.labels {
+                            if virtual_label(run, catalog, l) {
+                                see(l)?;
+                            }
+                        }
+                    }
+                }
+                for ((r, _), h) in p.hops.iter().zip(hops) {
+                    if !matches!(h, Some(Hop::Stored)) {
+                        for t in &r.types {
+                            if attached_type(run, catalog, t).is_some() {
+                                see(t)?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(graph)
+        };
+        let total: usize = choices
             .iter()
-            .any(|(n, h)| n.contains(&None) || h.contains(&None))
-        {
+            .map(|c| c.len().max(1))
+            .try_fold(1usize, |a, n| a.checked_mul(n))
+            .unwrap_or(usize::MAX);
+        if total.saturating_mul(run.graphs()) > MAX_ALTERNATIVES * 16 {
             return Err(unsupported(
-                "pattern across backings without a label or type",
+                "an unlabeled or untyped pattern with too many possible backings",
             ));
         }
+        // Every consistent completion.
+        let mut completions: Vec<(Vec<Pattern>, Vec<Classified>, Option<usize>)> = vec![];
+        let mut pick = vec![0usize; choices.len()];
+        'next: loop {
+            let mut pats: Vec<Pattern> = patterns.to_vec();
+            let mut cl: Vec<Classified> = classified.to_vec();
+            for (k, &(pi, is_hop, i)) in open.iter().enumerate() {
+                match (&choices[k].get(pick[k]), is_hop) {
+                    (Some(Choice::Node(b)), false) => cl[pi].0[i] = Some(*b),
+                    (Some(Choice::Hop(h, types)), true) => {
+                        cl[pi].1[i] = Some(h.clone());
+                        pats[pi].hops[i].0.types = types.clone();
+                    }
+                    _ => {}
+                }
+            }
+            if self.consistent(&mut pats, &cl) {
+                // A completion whose names span two attached graphs matches nothing.
+                if let Ok(named) = names_graph(&pats, &cl) {
+                    completions.push((pats, cl, named));
+                }
+            }
+            // The next combination.
+            for k in 0..pick.len() {
+                pick[k] += 1;
+                if pick[k] < choices[k].len() {
+                    continue 'next;
+                }
+                pick[k] = 0;
+            }
+            break;
+        }
+        // One completion per attached graph when its names do not fix one.
+        let mut planned: Vec<(Vec<Pattern>, Vec<Classified>, Option<usize>)> = vec![];
+        for (pats, cl, named) in completions {
+            let virtual_part = cl.iter().any(|(n, h)| {
+                n.contains(&Some(Back::Virtual))
+                    || h.iter()
+                        .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })))
+            });
+            if !virtual_part {
+                planned.push((pats, cl, None));
+                continue;
+            }
+            // A virtual hop's types already name their graph; an untyped virtual part does not.
+            let graphs: Vec<usize> = match named {
+                Some(g) => vec![g],
+                None => (0..run.graphs()).collect(),
+            };
+            for g in graphs {
+                planned.push((pats.clone(), cl.clone(), Some(g)));
+            }
+        }
+        if planned.len() > MAX_ALTERNATIVES {
+            return Err(unsupported(
+                "an unlabeled or untyped pattern with too many possible backings",
+            ));
+        }
+        // Plan each completion on its own copy of the scope, over the same slots.
+        let before = scope.clone();
+        let virtual_before = self.virtual_vars.clone();
+        let mut branches = vec![];
+        let mut virtual_in: BTreeMap<String, usize> = BTreeMap::new();
+        let mut merged = before.clone();
+        for (pats, cl, graph) in &planned {
+            let mut branch_scope = before.clone();
+            self.virtual_vars = virtual_before.clone();
+            let virtual_part = graph.is_some();
+            let ops = if virtual_part {
+                self.split(false, pats, cl, where_, &mut branch_scope, *graph)?
+            } else {
+                vec![Op::Match(self.match_clause(
+                    false,
+                    pats,
+                    where_,
+                    &mut branch_scope,
+                )?)]
+            };
+            for v in self.virtual_vars.difference(&virtual_before) {
+                *virtual_in.entry(v.clone()).or_default() += 1;
+            }
+            for (k, v) in branch_scope {
+                merged.entry(k).or_insert(v);
+            }
+            branches.push(ops);
+        }
+        self.virtual_vars = virtual_before;
+        for (v, n) in virtual_in {
+            if n < planned.len() {
+                self.mixed_vars.insert(v.clone());
+            }
+            self.virtual_vars.insert(v);
+        }
+        let binds: Vec<usize> = merged
+            .keys()
+            .filter(|k| !before.contains_key(*k) && !k.starts_with(' '))
+            .filter_map(|k| self.vars.slot(k))
+            .collect();
+        merged.retain(|k, _| !k.starts_with(' ') || before.contains_key(k));
+        *scope = merged;
+        if branches.is_empty() {
+            // Nothing can match: an OPTIONAL MATCH still keeps its rows.
+            return Ok(vec![Op::Alternatives(Box::new(AlternativesPlan {
+                branches,
+                optional,
+                binds,
+            }))]);
+        }
+        if branches.len() == 1 && !optional {
+            return Ok(branches.pop().expect("one branch"));
+        }
+        Ok(vec![Op::Alternatives(Box::new(AlternativesPlan {
+            branches,
+            optional,
+            binds,
+        }))])
+    }
+
+    /// Whether a completion's backings agree along every hop; orients the undirected links
+    /// (a link is stored to virtual, so only one orientation can match) and drops a link
+    /// whose labelled ends name other labels (it matches nothing).
+    fn consistent(&self, pats: &mut [Pattern], cl: &[Classified]) -> bool {
+        for (p, (nodes, hops)) in pats.iter_mut().zip(cl) {
+            let labels: Vec<Vec<String>> = node_pats(p).map(|n| n.labels.clone()).collect();
+            for (i, h) in hops.iter().enumerate() {
+                let (l, r) = (nodes[i], nodes[i + 1]);
+                match h {
+                    Some(Hop::Stored) if l != Some(Back::Stored) || r != Some(Back::Stored) => {
+                        return false
+                    }
+                    Some(Hop::Virtual) if l != Some(Back::Virtual) || r != Some(Back::Virtual) => {
+                        return false
+                    }
+                    Some(Hop::Link {
+                        stored_is_source,
+                        stored_label,
+                    }) => {
+                        let left_stored = match (l, r) {
+                            (Some(Back::Stored), Some(Back::Virtual)) => true,
+                            (Some(Back::Virtual), Some(Back::Stored)) => false,
+                            _ => return false,
+                        };
+                        let (stored_at, virtual_at) =
+                            if left_stored { (i, i + 1) } else { (i + 1, i) };
+                        if !labels[stored_at].is_empty()
+                            && !labels[stored_at].contains(stored_label)
+                        {
+                            return false;
+                        }
+                        let rel = &mut p.hops[i].0;
+                        if let (Some(t), false) = (rel.types.first(), labels[virtual_at].is_empty())
+                        {
+                            let virtual_label =
+                                match self.ctx.hybrid.and_then(|run| run.rel_type(t)) {
+                                    Some(AttachedType::Link { virtual_label, .. }) => virtual_label,
+                                    _ => return false,
+                                };
+                            if !labels[virtual_at].contains(&virtual_label) {
+                                return false;
+                            }
+                        }
+                        // Out walks left to right: left is the source.
+                        let want = if left_stored == *stored_is_source {
+                            Direction::Out
+                        } else {
+                            Direction::In
+                        };
+                        match rel.direction {
+                            Direction::Both => rel.direction = want,
+                            d if d != want => return false,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Plans a `MATCH` whose every node and hop has a backing: stored patterns and one island
+    /// on attached graph `graph` (`None`: the graph its names belong to).
+    fn split(
+        &mut self,
+        optional: bool,
+        patterns: &[Pattern],
+        classified: &[Classified],
+        where_: Option<&Expr>,
+        scope: &mut Scope,
+        graph: Option<usize>,
+    ) -> Result<Vec<Op>, ExecError> {
+        let Some(run) = self.ctx.hybrid else {
+            return Err(ExecError::Semantic(
+                "a hybrid MATCH outside a hybrid graph".into(),
+            ));
+        };
         // Split each pattern into stored chains and island chains.
         let mut stored_patterns: Vec<Pattern> = vec![];
         let mut island: Vec<Pattern> = vec![];
@@ -1687,7 +2238,7 @@ impl Planner<'_, '_, '_> {
             this.hidden += 1;
             format!(" {prefix}{}", this.hidden)
         };
-        for (p, (nodes, hops)) in patterns.iter().zip(&classified) {
+        for (p, (nodes, hops)) in patterns.iter().zip(classified) {
             if p.path.is_some()
                 && (nodes.contains(&Some(Back::Virtual))
                     || hops.iter().any(|h| h != &Some(Hop::Stored)))
@@ -1976,6 +2527,9 @@ impl Planner<'_, '_, '_> {
             items.push(return_item(Expr::Var(v.clone()), v));
         }
         let pushed_count = pushed.len();
+        let graph = island_graph(run, self.ctx.catalog, &island, boundary_var.as_deref())?
+            .or(graph)
+            .unwrap_or(0);
         let projection = self.island_projection(&island, boundary_var.as_deref());
         let query = Query {
             clauses: vec![
@@ -2013,6 +2567,8 @@ impl Planner<'_, '_, '_> {
             island: island_vars.iter().map(|(v, _)| v.clone()).collect(),
             projection,
             partial: vec![],
+            graph,
+            later: false,
         };
         let mut ops = vec![];
         match (&boundary, bind) {
@@ -2088,7 +2644,7 @@ impl Planner<'_, '_, '_> {
         if let Some(v) = boundary_var.filter(|v| v.starts_with(' ')) {
             scope.remove(&v);
         }
-        Ok(Some(ops))
+        Ok(ops)
     }
 }
 
@@ -2321,13 +2877,30 @@ fn conjuncts_of(e: Expr, out: &mut Vec<Expr>) {
 /// or aggregation can stop the pipeline; otherwise its first batch is a full one.
 pub(super) fn tune(plan: &mut Plan) {
     for part in &mut plan.parts {
-        for i in 0..part.ops.len() {
-            let stops = part.ops[i + 1..].iter().any(|op| {
+        tune_ops(&mut part.ops, false, false);
+    }
+}
+
+/// [`tune`] over `ops`; `stops` and `later` say what follows them (outside an alternative).
+fn tune_ops(ops: &mut [Op], stops_after: bool, later_after: bool) {
+    for i in 0..ops.len() {
+        let (head, tail) = ops.split_at_mut(i + 1);
+        let stops = stops_after
+            || tail.iter().any(|op| {
                 matches!(op, Op::Project(p) if p.limit.is_some() && p.order.is_empty() && p.aggregate.is_none())
             });
-            if let Op::Remote(r) = &mut part.ops[i] {
+        match &mut head[i] {
+            Op::Remote(r) => {
                 r.first_batch = if stops { FIRST_BATCH } else { BATCH };
+                r.later |= later_after;
             }
+            Op::Alternatives(a) => {
+                let later = later_after || tail.iter().any(has_remote);
+                for branch in &mut a.branches {
+                    tune_ops(branch, stops, later);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2357,7 +2930,7 @@ pub(super) fn check_catalog_change(
         if run.has_label(&new) || run.rel_type(&new).is_some() {
             return Err(unsupported(format!(
                 "{new} is a name of the attached graph {}",
-                run.graph()
+                run.graph_name(run.owner(&new).unwrap_or(0))
             )));
         }
     }
@@ -2385,7 +2958,7 @@ pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Resul
     if !writes || !touches(run, catalog, query) {
         return Ok(());
     }
-    let graph = run.graph();
+    let graph = |name: &str| run.graph_name(run.owner(name).unwrap_or(0));
     for c in &clauses {
         let pats: Vec<&Pattern> = match c {
             Clause::Create(p) => p.iter().collect(),
@@ -2395,7 +2968,7 @@ pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Resul
         for p in pats {
             for n in node_pats(p) {
                 if let Some(l) = n.labels.iter().find(|l| virtual_label(run, catalog, l)) {
-                    return Err(read_only(l, &graph));
+                    return Err(read_only(l, &graph(l)));
                 }
             }
             for (r, _) in &p.hops {
@@ -2404,7 +2977,7 @@ pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Resul
                     .iter()
                     .find(|t| attached_type(run, catalog, t).is_some())
                 {
-                    return Err(read_only(t, &graph));
+                    return Err(read_only(t, &graph(t)));
                 }
             }
         }
@@ -2454,141 +3027,14 @@ pub(super) fn explain(
         *parent = Some(id);
     };
     for part in &plan.parts {
-        for op in &part.ops {
-            match op {
-                Op::Match(m) => {
-                    for step in &m.steps {
-                        let (name, detail) = match &step.kind {
-                            StepKind::Anchor(n) => (
-                                "Anchor",
-                                format!(
-                                    "{}{} {}",
-                                    if n.bound { "bound " } else { "" },
-                                    n.labels.join(":"),
-                                    access_name(&n.access)
-                                ),
-                            ),
-                            StepKind::Expand(_) => ("Expand", String::new()),
-                            StepKind::Path { .. } => ("Path", String::new()),
-                        };
-                        let name = if m.optional {
-                            format!("Optional{name}")
-                        } else {
-                            name.into()
-                        };
-                        push(
-                            &mut rows,
-                            &mut parent,
-                            &name,
-                            "stored",
-                            detail,
-                            Value::Null,
-                            stored_snapshot.clone(),
-                            Value::Null,
-                        );
-                    }
-                }
-                Op::Remote(r) => {
-                    let run = run_of(ctx)?;
-                    let boundary = r.boundary.as_ref().map(|b| b.var.as_str());
-                    let f = run.attach.borrow_mut().explain(
-                        &r.query,
-                        ctx.params,
-                        boundary,
-                        r.bind,
-                        &r.projection,
-                    )?;
-                    let (operator, detail) = if r.bind {
-                        (
-                            "BindJoin",
-                            format!(
-                                "keys {} then {BATCH}, {} pushed, {} local filters{}",
-                                r.first_batch,
-                                r.pushed,
-                                r.filter.len(),
-                                partial_note(r)
-                            ),
-                        )
-                    } else {
-                        (
-                            "VirtualAnchor",
-                            format!(
-                                "{}{} pushed, {} local filters{}",
-                                match &r.boundary {
-                                    Some(b) => format!("probe {} by entity_id, ", b.label),
-                                    None => String::new(),
-                                },
-                                r.pushed,
-                                r.filter.len(),
-                                partial_note(r)
-                            ),
-                        )
-                    };
-                    let operator = if r.optional {
-                        format!("Optional{operator}")
-                    } else {
-                        operator.into()
-                    };
-                    push(
-                        &mut rows,
-                        &mut parent,
-                        &operator,
-                        "pushdown",
-                        detail,
-                        Value::Str(format!("{} ({})", run.graph(), f.source)),
-                        f.snapshot.map_or(Value::Null, |s| Value::Int(s as i64)),
-                        Value::Str(f.sql),
-                    );
-                }
-                Op::Project(p) => {
-                    let what = if p.aggregate.is_some() {
-                        "Aggregate"
-                    } else {
-                        "Project"
-                    };
-                    push(
-                        &mut rows,
-                        &mut parent,
-                        what,
-                        "local",
-                        String::new(),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                    );
-                }
-                Op::Unwind { .. } => push(
-                    &mut rows,
-                    &mut parent,
-                    "Unwind",
-                    "local",
-                    String::new(),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ),
-                Op::Call { name, .. } => push(
-                    &mut rows,
-                    &mut parent,
-                    "Call",
-                    "local",
-                    name.clone(),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ),
-                _ => push(
-                    &mut rows,
-                    &mut parent,
-                    "Write",
-                    "stored",
-                    String::new(),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ),
-            }
-        }
+        explain_ops(
+            ctx,
+            &part.ops,
+            &mut rows,
+            &mut parent,
+            &stored_snapshot,
+            &push,
+        )?;
     }
     Ok(QueryOutput {
         fields: [
@@ -2598,6 +3044,176 @@ pub(super) fn explain(
         .to_vec(),
         rows,
     })
+}
+
+type PushRow =
+    dyn Fn(&mut Vec<Vec<Out>>, &mut Option<i64>, &str, &str, String, Value, Value, Value);
+
+/// The `EXPLAIN` rows of `ops`; an alternative's branches hang below it.
+fn explain_ops(
+    ctx: &Context<'_, '_>,
+    ops: &[Op],
+    rows: &mut Vec<Vec<Out>>,
+    parent: &mut Option<i64>,
+    stored_snapshot: &Value,
+    push: &PushRow,
+) -> Result<(), ExecError> {
+    for op in ops {
+        match op {
+            Op::Match(m) => {
+                for step in &m.steps {
+                    let (name, detail) = match &step.kind {
+                        StepKind::Anchor(n) => (
+                            "Anchor",
+                            format!(
+                                "{}{} {}",
+                                if n.bound { "bound " } else { "" },
+                                n.labels.join(":"),
+                                access_name(&n.access)
+                            ),
+                        ),
+                        StepKind::Expand(_) => ("Expand", String::new()),
+                        StepKind::Path { .. } => ("Path", String::new()),
+                    };
+                    let name = if m.optional {
+                        format!("Optional{name}")
+                    } else {
+                        name.into()
+                    };
+                    push(
+                        rows,
+                        parent,
+                        &name,
+                        "stored",
+                        detail,
+                        Value::Null,
+                        stored_snapshot.clone(),
+                        Value::Null,
+                    );
+                }
+            }
+            Op::Remote(r) => {
+                let run = run_of(ctx)?;
+                let boundary = r.boundary.as_ref().map(|b| b.var.as_str());
+                let f = run.attach.borrow_mut().explain(
+                    r.graph,
+                    &r.query,
+                    ctx.params,
+                    boundary,
+                    r.bind,
+                    &r.projection,
+                )?;
+                let (operator, detail) = if r.bind {
+                    (
+                        "BindJoin",
+                        format!(
+                            "keys {} then {BATCH}, {} pushed, {} local filters{}",
+                            r.first_batch,
+                            r.pushed,
+                            r.filter.len(),
+                            partial_note(r)
+                        ),
+                    )
+                } else {
+                    (
+                        "VirtualAnchor",
+                        format!(
+                            "{}{} pushed, {} local filters{}",
+                            match &r.boundary {
+                                Some(b) => format!("probe {} by entity_id, ", b.label),
+                                None => String::new(),
+                            },
+                            r.pushed,
+                            r.filter.len(),
+                            partial_note(r)
+                        ),
+                    )
+                };
+                let operator = if r.optional {
+                    format!("Optional{operator}")
+                } else {
+                    operator.into()
+                };
+                push(
+                    rows,
+                    parent,
+                    &operator,
+                    "pushdown",
+                    detail,
+                    Value::Str(format!("{} ({})", run.graph_name(r.graph), f.source)),
+                    f.snapshot.map_or(Value::Null, |s| Value::Int(s as i64)),
+                    Value::Str(f.sql),
+                );
+            }
+            Op::Project(p) => {
+                let what = if p.aggregate.is_some() {
+                    "Aggregate"
+                } else {
+                    "Project"
+                };
+                push(
+                    rows,
+                    parent,
+                    what,
+                    "local",
+                    String::new(),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                );
+            }
+            Op::Unwind { .. } => push(
+                rows,
+                parent,
+                "Unwind",
+                "local",
+                String::new(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+            Op::Call { name, .. } => push(
+                rows,
+                parent,
+                "Call",
+                "local",
+                name.clone(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+            Op::Alternatives(a) => {
+                let optional = if a.optional { "Optional" } else { "" };
+                push(
+                    rows,
+                    parent,
+                    &format!("{optional}Alternatives"),
+                    "local",
+                    format!("{} branches", a.branches.len()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                );
+                let own = *parent;
+                for branch in &a.branches {
+                    *parent = own;
+                    explain_ops(ctx, branch, rows, parent, stored_snapshot, push)?;
+                }
+                *parent = own;
+            }
+            _ => push(
+                rows,
+                parent,
+                "Write",
+                "stored",
+                String::new(),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
+        }
+    }
+    Ok(())
 }
 
 fn partial_note(r: &RemotePlan) -> String {
