@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.34.0-beta.1 — experimental candidate
+
 - `vgraph materialize` reads Redshift and Databricks sources (it refused them).
   A run reads one snapshot: Redshift one `REPEATABLE READ READ ONLY`
   transaction for the whole run, Databricks every mapped table pinned with
