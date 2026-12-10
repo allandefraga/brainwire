@@ -675,3 +675,18 @@ fn fabric_reads_a_onelake_delta_table_pinned_per_transaction() {
     let _ = g.begin(None).unwrap();
     assert_eq!(tokens(), kept);
 }
+
+/// An `az://` table of a `files` source: the azure extension takes the credential-chain
+/// secret the source sets up (it once refused its options, so no `az://` source opened).
+#[test]
+fn files_on_azure_set_up_their_credential_chain() {
+    let Some(l) = lake() else { return };
+    let json = r#"{"version":"1","source":{"kind":"files","tables":{
+  "o":{"format":"delta","path":"az://wsdemo/lh.Lakehouse/Tables/dbo/orders"}}},
+ "nodes":[{"label":"O","table":"o","key":["order_id"]}]}"#;
+    let m = VirtualMapping::from_json(json).unwrap();
+    if let Err(e) = VirtualGraph::open("az", m, &l.options()) {
+        let e = e.to_string();
+        assert!(!e.contains("Binder Error"), "{e}");
+    }
+}

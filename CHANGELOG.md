@@ -19,6 +19,8 @@
   (`delta`, `httpfs`, `aws`, `azure`, `ducklake`, `sqlite_scanner`,
   `postgres_scanner`) and points `virtual_duckdb_extension_dir` at them:
   nothing is mounted or fetched at run time.
+- Fix: a `files` source with an `az://` or `abfss://` table did not open (its
+  credential-chain secret passed options the azure extension refuses).
 - `unity` and `databricks` sources may omit `schema` and name every table
   `schema.table`. A relationship table may be keyed by its two end columns
   (tested: identity is the pair, stable across transactions, unique at

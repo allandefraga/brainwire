@@ -493,10 +493,7 @@ fn files_setup(
     if any(&["az", "azure", "abfss"]) {
         ext.push("azure");
         if chain {
-            secrets.push(
-                "CREATE SECRET (TYPE azure, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
-                    .into(),
-            );
+            secrets.push("CREATE SECRET (TYPE azure, PROVIDER credential_chain);".into());
         }
     }
     if ext.is_empty() {
