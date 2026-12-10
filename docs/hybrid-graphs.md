@@ -197,7 +197,8 @@ How a `MATCH` runs:
   whose test is false is not run, and a true one leaves the rest of the
   filter. `MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS
   NULL RETURN n LIMIT 300` therefore sends `n.__schema_marker IS NULL` to SQL
-  (a property the mapping does not have is null there) and the `LIMIT` with it.
+  (a property the mapping does not have is null there, so the test is simply
+  true, also on a warehouse) and the `LIMIT` with it.
   Anything else that stays local (arithmetic, functions, a comparison with
   another variable) keeps that branch's `LIMIT` local and its scan whole. One
   `MATCH` holds at most 64 branches (each link and each label is one): above

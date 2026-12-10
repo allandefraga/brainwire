@@ -1925,7 +1925,8 @@ fn capped_platform_limit_on_a_warehouse_answers() {
     capped_limit(&[
         "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL RETURN n LIMIT 300",
         "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL WITH n LIMIT 300 RETURN count(*) AS c",
-        "MATCH (n) WHERE n:Order AND n.status = 'ok' RETURN n LIMIT 300",
+        // A string equality stays local on a warehouse (its collation may match more rows).
+        "MATCH (n) WHERE n:Order AND n.amount > 100 RETURN n LIMIT 300",
     ]);
 }
 

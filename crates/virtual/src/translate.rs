@@ -2649,12 +2649,13 @@ impl<'a> Cx<'a> {
                     return Ok(Tx::sql(e, Ty::Known(ScalarKind::Boolean), false));
                 }
                 let a = self.expr(a)?;
-                let e = self.sx(a.e);
-                Ok(Tx::sql(
-                    SqlExpr::IsNull(bx(e), *negated),
-                    Ty::Known(ScalarKind::Boolean),
-                    false,
-                ))
+                let e = match self.sx(a.e) {
+                    // An unmapped property is NULL: the test is a constant a warehouse scan
+                    // need not carry (so its LIMIT can still be pushed).
+                    SqlExpr::Null => SqlExpr::Bool(!*negated),
+                    e => SqlExpr::IsNull(bx(e), *negated),
+                };
+                Ok(Tx::sql(e, Ty::Known(ScalarKind::Boolean), false))
             }
             Expr::In(a, list) => {
                 if let Some((label, first)) = self.label_list(list)? {
