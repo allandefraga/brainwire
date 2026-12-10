@@ -567,7 +567,11 @@ fn sum_of_no_rows_is_zero() {
         "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN sum(b.quantity) AS s, avg(b.quantity) AS a, min(b.quantity), max(b.quantity)",
         &[],
     );
-    assert!(t.sql.contains("coalesce(CAST(sum("), "{}", t.sql);
+    assert!(
+        t.sql.contains("coalesce(CASE") && t.sql.contains("CAST(sum("),
+        "{}",
+        t.sql
+    );
     assert!(t.sql.contains("avg("), "{}", t.sql);
     assert!(!t.sql.contains("GROUP BY"), "{}", t.sql);
 }

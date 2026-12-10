@@ -320,6 +320,41 @@ impl VScalar for UtcText {
     }
 }
 
+/// `bw_float_text(x)`: a double as the stored engine's `toString` writes it (Java's
+/// `Double.toString`), where DuckDB writes `1e+20`, `nan` and `inf`.
+struct FloatText;
+
+impl VScalar for FloatText {
+    type State = ();
+
+    fn invoke(
+        _: &Self::State,
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let n = input.len();
+        let column = input.flat_vector(0);
+        // SAFETY: the signature is DOUBLE; the slice covers `n` rows.
+        let values = unsafe { column.as_slice_with_len::<f64>(n) };
+        let mut out = output.flat_vector();
+        for (row, v) in values.iter().enumerate() {
+            if column.row_is_null(row as u64) {
+                out.set_null(row);
+            } else {
+                out.insert(row, brainwire_cypher::float_text(*v).as_str());
+            }
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        vec![ScalarFunctionSignature::exact(
+            vec![LogicalTypeId::Double.into()],
+            LogicalTypeId::Varchar.into(),
+        )]
+    }
+}
+
 pub struct DuckSource {
     base: Mutex<Connection>,
     registry: Registry,
@@ -358,6 +393,7 @@ pub(crate) fn classify_text(m: String) -> VirtualError {
         || is("Divide by Zero Error:")
         // `error('/ by zero')`, written by the translator for an integer division.
         || is("Invalid Input Error: / by zero")
+        || is("Invalid Input Error: integer overflow in sum")
     {
         VirtualError::Arithmetic(m)
     } else if is("Invalid Input Error: Cannot execute statement of type")
@@ -838,6 +874,8 @@ impl DuckSource {
         conn.register_scalar_function_with_state::<VisibleWith>("bw_visible_with", &registry)
             .map_err(src)?;
         conn.register_scalar_function::<IsoText>("bw_iso")
+            .map_err(src)?;
+        conn.register_scalar_function::<FloatText>("bw_float_text")
             .map_err(src)?;
         conn.register_scalar_function::<UtcText>("bw_utc")
             .map_err(src)?;

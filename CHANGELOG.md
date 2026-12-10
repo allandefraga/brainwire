@@ -7,9 +7,15 @@
   type share it with each other and with stored edges (timelines: many
   `HAD_EVENT` links beside stored `HAD_EVENT`); reads see all, writes the
   stored ones (B10).
-- Virtual graphs: integer `% 0` fails with `/ by zero`, as does the stored
-  engine (it was NULL); `NaN = NaN` is false and `NaN <> NaN` true, also in
-  `IN`.
+- Integer division and modulo by zero fail with
+  `Neo.ClientError.Statement.ArithmeticError` (`/ by zero`) on stored and
+  virtual graphs (stored was a SemanticError, virtual `% 0` was NULL);
+  `MIN % -1` is 0, as in Neo4j.
+- `toString` of a float is Java's `Double.toString` on both engines
+  (`toString(1e20)` is `1.0E20`).
+- Virtual graphs: `NaN = NaN` is false and `NaN <> NaN` true, also in `IN`;
+  NaN values group together in `DISTINCT` and aggregation keys. `sum` over an
+  unsigned column is an integer, with an overflow error instead of a cast one.
 - Virtual graphs: `ORDER BY` can use a RETURN alias inside an expression
   (`RETURN o AS x ORDER BY x.amount`).
 - Virtual graphs: a non-boolean `WHERE` is a type error, and a `CASE` whose

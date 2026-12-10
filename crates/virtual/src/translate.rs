@@ -2534,30 +2534,11 @@ impl<'a> Cx<'a> {
                 let a = self.arg(args, 0)?;
                 let (n, ty) = (a.nullable, a.ty);
                 let e = self.sx(a.e);
-                let text = SqlExpr::Cast(bx(e.clone()), "VARCHAR".into());
-                // DuckDB writes `nan`, `inf` and `-inf`; Cypher writes the Java spelling.
+                // DuckDB writes `1e+20`, `nan` and `inf`; Cypher writes Java's spelling.
                 let text = if ty == k(Float) {
-                    let (nan, pos, neg) = (
-                        self.bind(Value::Str("NaN".into())),
-                        self.bind(Value::Str("Infinity".into())),
-                        self.bind(Value::Str("-Infinity".into())),
-                    );
-                    let zero = self.bind(Value::Float(0.0));
-                    let sign = SqlExpr::Case {
-                        operand: None,
-                        whens: vec![(bin(BinOp::Gt, e.clone(), zero), pos)],
-                        else_: Some(bx(neg)),
-                    };
-                    SqlExpr::Case {
-                        operand: None,
-                        whens: vec![
-                            (call("isnan", vec![e.clone()]), nan),
-                            (call("isinf", vec![e]), sign),
-                        ],
-                        else_: Some(bx(text)),
-                    }
+                    call("bw_float_text", vec![e])
                 } else {
-                    text
+                    SqlExpr::Cast(bx(e), "VARCHAR".into())
                 };
                 Ok(Tx::sql(text, k(Str), n))
             }
@@ -2827,7 +2808,23 @@ impl<'a> Cx<'a> {
                 };
                 let mut s = agg("sum", x);
                 if ty == int {
-                    s = SqlExpr::Cast(bx(s), "BIGINT".into());
+                    // DuckDB sums integers (unsigned ones too) as HUGEINT: out of the BIGINT
+                    // range is the stored engine's overflow error, not a cast error.
+                    let (lo, hi, msg) = (
+                        self.bind(Value::Int(i64::MIN)),
+                        self.bind(Value::Int(i64::MAX)),
+                        self.bind(Value::Str("integer overflow in sum".into())),
+                    );
+                    let out = bin(
+                        BinOp::Or,
+                        bin(BinOp::Lt, s.clone(), lo),
+                        bin(BinOp::Gt, s.clone(), hi),
+                    );
+                    s = SqlExpr::Case {
+                        operand: None,
+                        whens: vec![(out, call("error", vec![msg]))],
+                        else_: Some(bx(SqlExpr::Cast(bx(s), "BIGINT".into()))),
+                    };
                 }
                 let zero = self.bind(zero);
                 Tx::sql(call("coalesce", vec![s, zero]), out, false)
@@ -2888,14 +2885,21 @@ impl<'a> Cx<'a> {
                     bin(BinOp::Eq, r.clone(), zero),
                     SqlExpr::IsNull(bx(l.clone()), true),
                 );
+                let mut whens = vec![(by_zero, call("error", vec![msg]))];
                 let op = if op == ArithOp::Div {
                     BinOp::IntDiv
                 } else {
+                    // As Java (Neo4j): `x % -1` is 0, also for the minimum (DuckDB overflows).
+                    let minus_one = self.bind(Value::Int(-1));
+                    whens.push((
+                        bin(BinOp::Eq, r.clone(), minus_one),
+                        bin(BinOp::Mul, l.clone(), self.bind(Value::Int(0))),
+                    ));
                     BinOp::Mod
                 };
                 SqlExpr::Case {
                     operand: None,
-                    whens: vec![(by_zero, call("error", vec![msg]))],
+                    whens,
                     else_: Some(bx(bin(op, l, r))),
                 }
             }

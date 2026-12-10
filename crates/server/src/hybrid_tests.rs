@@ -1030,11 +1030,19 @@ fn oracle(kind: Kind) {
 fn virtual_arithmetic_nan_and_order_by_alias_match_stored() {
     let fx = fixture(Kind::File).unwrap();
     let p = BTreeMap::new();
+    // A NaN for the larger orders, the amount otherwise.
+    let x = "WITH CASE WHEN o.amount > 20 THEN toFloat('NaN') ELSE toFloat(o.amount) END AS x";
     for q in [
         "MATCH (o:Order) RETURN o.entity_id AS o, o.amount % 0 AS m ORDER BY o",
         "MATCH (o:Order) RETURN o.entity_id AS o, o.amount / 0 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, (o.amount - o.amount - 9223372036854775807 - 1) % -1 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, (o.amount - o.amount - 9223372036854775807 - 1) / -1 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, toString(toFloat(o.amount) * 1e20) AS a, toString(toFloat(o.amount) / 1e5) AS b ORDER BY o",
         "MATCH (o:Order) WITH o, toFloat('NaN') AS nan RETURN o.entity_id AS o, nan = nan AS eq, nan <> nan AS ne, nan IN [nan] AS i, nan IN [1.0, null] AS n, nan < 1.0 AS lt ORDER BY o LIMIT 2",
         "MATCH (o:Order) WITH toFloat(o.amount) * toFloat('NaN') AS x RETURN x = x AS eq, count(*) AS n",
+        &format!("MATCH (o:Order) {x} RETURN x AS x, count(*) AS n ORDER BY toString(x)"),
+        &format!("MATCH (o:Order) {x} RETURN count(DISTINCT x) AS d, count(x) AS n"),
+        &format!("MATCH (o:Order) {x} WITH DISTINCT x RETURN toString(x) AS t ORDER BY t"),
         "MATCH (o:Order) RETURN o AS x ORDER BY x.amount DESC, x.entity_id LIMIT 3",
         "MATCH (o:Order) RETURN o.status AS s, count(*) AS n ORDER BY -n, s",
         "MATCH (o:Order) RETURN o.entity_id AS e, o.amount AS a ORDER BY a * -1, e",
@@ -1043,10 +1051,19 @@ fn virtual_arithmetic_nan_and_order_by_alias_match_stored() {
         let got = run(&fx, "crm", q, &p, None);
         match (got, want) {
             (Ok(g), Ok(w)) => assert_eq!(g, w, "{q}"),
-            (Err(ExecError::External { code, message }), Err(ExecError::Semantic(w))) => {
-                // The message is the stored one; the code is ArithmeticError (as for `/ 0`).
-                assert!(message.contains(&w), "{q}: {message} / {w}");
-                assert_eq!(code, "Neo.ClientError.Statement.ArithmeticError", "{q}");
+            (
+                Err(ExecError::External { code, message }),
+                Err(ExecError::External {
+                    code: want_code,
+                    message: want_message,
+                }),
+            ) => {
+                assert!(message.contains(&want_message), "{q}: {message} / {want_message}");
+                assert_eq!(code, want_code, "{q}");
+            }
+            (Err(ExecError::External { code, .. }), Err(ExecError::Semantic(w))) => {
+                // An overflow: the stored engine's is a semantic error.
+                assert!(w.contains("overflow"), "{q}: {code} / {w}");
             }
             (g, w) => panic!("{q}: hybrid {g:?}, stored {w:?}"),
         }

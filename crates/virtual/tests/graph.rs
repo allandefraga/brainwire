@@ -2058,6 +2058,48 @@ fn integer_division_is_exact_and_fails_on_a_zero_divisor() {
     assert!(e.to_string().contains("/ by zero"), "{e}");
 }
 
+/// Neo4j's integer and float edges: `MIN % -1` is 0, `toString` is Java's, and a sum over an
+/// unsigned column is an integer that fails on overflow instead of wrapping.
+#[test]
+fn neo4j_numeric_edges_and_unsigned_sums() {
+    let d = tempfile::tempdir().unwrap();
+    let setup =
+        "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR, n UBIGINT);
+        INSERT INTO customers VALUES (-9223372036854775808,'a','s',1), (7,'b','s',2);
+        CREATE TABLE products(sku VARCHAR, name VARCHAR);
+        CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+        CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR);";
+    let g = graph_in(d.path(), setup, &mapping_json(false, r#","n":"n""#));
+    assert_eq!(
+        rows(
+            &g,
+            "MATCH (c:Customer) RETURN c.customer_id % -1 AS m, toString(toFloat(c.n) * 1e20) AS t ORDER BY c.n"
+        ),
+        vec![vec![int(0), st("1.0E20")], vec![int(0), st("2.0E20")]]
+    );
+    assert_eq!(
+        rows(&g, "MATCH (c:Customer) RETURN sum(c.n) AS s"),
+        vec![vec![int(3)]]
+    );
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (c:Customer) RETURN c.customer_id / -1 AS m",
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(e, VirtualError::Arithmetic(_)), "{e:?}");
+    let big = tempfile::tempdir().unwrap();
+    let setup = setup.replace("1), (7,'b','s',2)", "18446744073709551615), (7,'b','s',2)");
+    let g = graph_in(big.path(), &setup, &mapping_json(false, r#","n":"n""#));
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (c:Customer) RETURN sum(c.n) AS s",
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(e, VirtualError::Arithmetic(_)), "{e:?}");
+}
+
 #[test]
 fn to_integer_of_text_truncates_like_the_stored_engine() {
     let d = tempfile::tempdir().unwrap();

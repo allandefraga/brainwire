@@ -11,6 +11,7 @@ mod budget;
 mod eval;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
+pub use eval::float_text;
 mod graph;
 pub mod hybrid;
 mod parallel;

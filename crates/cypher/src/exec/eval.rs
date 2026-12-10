@@ -103,6 +103,14 @@ pub(super) fn constant(expr: &Expr, ctx: &Context<'_, '_>) -> Result<Value, Exec
     eval(expr, &[], ctx)?.into_value()
 }
 
+/// Neo4j's error for an integer division or modulo by zero.
+fn by_zero() -> ExecError {
+    ExecError::External {
+        code: "Neo.ClientError.Statement.ArithmeticError",
+        message: "/ by zero".into(),
+    }
+}
+
 pub(super) fn predicate(
     expr: &Expr,
     row: &[Val],
@@ -746,10 +754,10 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
             ArithOp::Add => Val::Int(a.checked_add(b).ok_or_else(overflow)?),
             ArithOp::Sub => Val::Int(a.checked_sub(b).ok_or_else(overflow)?),
             ArithOp::Mul => Val::Int(a.checked_mul(b).ok_or_else(overflow)?),
-            ArithOp::Div if b == 0 => return Err(semantic("/ by zero")),
+            ArithOp::Div | ArithOp::Mod if b == 0 => return Err(by_zero()),
             ArithOp::Div => Val::Int(a.checked_div(b).ok_or_else(overflow)?),
-            ArithOp::Mod if b == 0 => return Err(semantic("/ by zero")),
-            ArithOp::Mod => Val::Int(a.checked_rem(b).ok_or_else(overflow)?),
+            // As Java (Neo4j): `i64::MIN % -1` is 0, not an overflow.
+            ArithOp::Mod => Val::Int(a.wrapping_rem(b)),
             ArithOp::Pow => Val::Float((a as f64).powf(b as f64)),
         },
         (op, a, b) => {
@@ -783,15 +791,47 @@ fn text(v: &Val) -> Result<String, ExecError> {
     })
 }
 
-fn float_text(f: f64) -> String {
-    // Rust prints `inf`; Cypher (and Neo4j) print the Java spelling.
+/// A float as Java's `Double.toString` (Neo4j's `toString`): shortest round-trip digits,
+/// `1.0E20` / `1.0E-4` outside `[1e-3, 1e7)`, at least one fraction digit otherwise.
+pub fn float_text(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
     }
-    if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
-        format!("{f:.1}")
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    let a = f.abs();
+    if a == 0.0 || (1e-3..1e7).contains(&a) {
+        let t = f.to_string();
+        return if t.contains('.') { t } else { t + ".0" };
+    }
+    // Rust's `{:e}` is `1e20` / `1.5e-5`: Java writes the mantissa with a fraction digit.
+    let t = format!("{f:e}");
+    let (m, e) = t.split_once('e').unwrap_or((&t, "0"));
+    let m = if m.contains('.') {
+        m.to_string()
     } else {
-        f.to_string()
+        format!("{m}.0")
+    };
+    format!("{m}E{e}")
+}
+
+#[cfg(test)]
+#[test]
+fn float_text_is_java_double_to_string() {
+    for (f, want) in [
+        (1e20, "1.0E20"),
+        (1e7, "1.0E7"),
+        (1234567.0, "1234567.0"),
+        (1.5, "1.5"),
+        (-0.0, "-0.0"),
+        (0.001, "0.001"),
+        (0.0001, "1.0E-4"),
+        (-1.25e-5, "-1.25E-5"),
+        (123456789.0, "1.23456789E8"),
+        (f64::NAN, "NaN"),
+    ] {
+        assert_eq!(float_text(f), want);
     }
 }
 
