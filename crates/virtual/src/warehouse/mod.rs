@@ -1187,6 +1187,13 @@ fn arrow_type(t: &duckdb::arrow::datatypes::DataType) -> Result<String, VirtualE
     })
 }
 
+/// The DuckDB column type of a warehouse type with no mapping: text, with the warehouse's own
+/// type name in a comment. Every `*` and `/` goes, so no name can close the comment early
+/// (removing `*/` once leaves one behind in `**//`).
+pub(crate) fn unmapped_type(name: &str) -> String {
+    format!("VARCHAR /* {} */", name.replace(['*', '/'], ""))
+}
+
 /// A value as a SQL literal both dialects read the same way; `None` when it cannot be written
 /// safely (the predicate then stays local).
 pub(crate) fn literal(v: &Value) -> Option<String> {
@@ -1205,6 +1212,16 @@ pub(crate) fn literal(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unmapped_type_name_cannot_close_its_comment() {
+        for name in ["a**//b; DROP TABLE x; --", "*/", "**//", "/**/"] {
+            let t = unmapped_type(name);
+            assert!(t.starts_with("VARCHAR /* ") && t.ends_with(" */"), "{t}");
+            let inner = &t["VARCHAR /* ".len()..t.len() - " */".len()];
+            assert!(!inner.contains("*/") && !inner.contains("/*"), "{t}");
+        }
+    }
 
     #[test]
     fn literals_refuse_what_a_dialect_could_read_differently() {

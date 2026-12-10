@@ -205,7 +205,7 @@ fn duck_type(c: &J) -> (String, bool) {
         }
         "STRING" | "CHAR" | "VARCHAR" => return ("VARCHAR".into(), true),
         "ARRAY" if text == "ARRAY<STRING>" => "VARCHAR[]",
-        _ => return (format!("VARCHAR /* {} */", text.replace("*/", "")), false),
+        _ => return (super::unmapped_type(&text), false),
     };
     (t.into(), false)
 }
@@ -701,6 +701,10 @@ mod tests {
     #[test]
     fn types_keep_precision_and_refuse_an_unknown_scale() {
         let c = |v: serde_json::Value| duck_type(&v);
+        assert_eq!(
+            c(json!({"type_name": "INTERVAL", "type_text": "a**//b"})).0,
+            "VARCHAR /* AB */"
+        );
         assert_eq!(c(json!({"type_name": "FLOAT"})).0, "FLOAT");
         assert_eq!(c(json!({"type_name": "DOUBLE"})).0, "DOUBLE");
         assert!(c(json!({"type_name": "DECIMAL"}))

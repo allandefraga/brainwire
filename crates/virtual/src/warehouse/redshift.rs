@@ -482,7 +482,7 @@ fn duck_type(ty: &str, precision: Option<u32>, scale: Option<u32>) -> (String, b
         }
         "character varying" | "character" | "text" | "\"char\"" | "name" | "super" | "json"
         | "jsonb" | "uuid" | "bpchar" => return ("VARCHAR".into(), true),
-        other => return (format!("VARCHAR /* {} */", other.replace("*/", "")), false),
+        other => return (super::unmapped_type(&other), false),
     };
     (t.into(), false)
 }
@@ -739,6 +739,9 @@ mod tests {
         assert!(duck_type("time without time zone", None, None)
             .0
             .starts_with("VARCHAR /*"));
+        // A type name cannot close the comment that carries it.
+        let t = duck_type("a**//b", None, None).0;
+        assert_eq!(t, "VARCHAR /* ab */");
         // An unknown scale is refused, not rounded to an integer (review M2).
         assert!(duck_type("numeric", None, None).0.starts_with("VARCHAR /*"));
         // REAL keeps its single precision, as the DuckDB-file path reads FLOAT (review I2).
