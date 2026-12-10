@@ -2256,3 +2256,38 @@ fn a_visible_constant_label_reads_as_unrestricted() {
     let hidden = sql(Some(&vis(&["user:b"], None)), q);
     assert!(!hidden.contains("\"customers\""), "{hidden}");
 }
+
+/// A relationship table with no single unique column, keyed by its two end columns
+/// (ONLINE-API.md, relationship tables without a single-column key).
+#[test]
+fn an_edge_keyed_by_its_two_end_columns() {
+    let d = tempfile::tempdir().unwrap();
+    let setup = "
+CREATE TABLE people(pid BIGINT, name VARCHAR);
+INSERT INTO people VALUES (1,'Ana'), (2,'Bo'), (3,'Cy');
+CREATE TABLE knows(from_id BIGINT, to_id BIGINT, since BIGINT);
+INSERT INTO knows VALUES (1,2,2020), (1,3,2021), (2,3,2022), (3,1,2023);";
+    let json = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},
+ "nodes":[{"label":"Person","table":"people","key":["pid"],"properties":{"name":"name"}}],
+ "edges":[{"type":"KNOWS","table":"knows","key":["from_id","to_id"],
+   "source":{"label":"Person","columns":["from_id"]},
+   "target":{"label":"Person","columns":["to_id"]},
+   "properties":{"since":"since"}}]}"#;
+    let g = graph_in(d.path(), setup, json);
+    let q = "MATCH (a:Person)-[r:KNOWS]->(b:Person) RETURN elementId(r) AS id, a.name, b.name, r.since ORDER BY id";
+    let first = rows(&g, q);
+    assert_eq!(first.len(), 4);
+    let ids: std::collections::BTreeSet<String> =
+        first.iter().map(|r| format!("{:?}", r[0])).collect();
+    assert_eq!(ids.len(), 4, "one identity per pair: {first:?}");
+    // The same identities in another transaction, and a lookup by one of them.
+    assert_eq!(rows(&g, q), first);
+    let Out::Value(Value::Str(id)) = &first[0][0] else {
+        panic!("{first:?}")
+    };
+    let one = rows(
+        &g,
+        &format!("MATCH ()-[r:KNOWS]->() WHERE elementId(r) = '{id}' RETURN r.since"),
+    );
+    assert_eq!(one.len(), 1);
+}

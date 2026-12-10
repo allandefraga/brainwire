@@ -581,7 +581,7 @@ fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
     unity((&key, &secret), 310);
     let json = format!(
         r#"{{"version":"1","governed":true,"source":{{"kind":"unity","host":"{host}","catalog":"main",
-  "schema":"crm","tables":{{"items":"items"}},"region":"us-east-1",{s3}}},
+  "tables":{{"items":"crm.items"}},"region":"us-east-1",{s3}}},
  "nodes":[{{"label":"Item","table":"items","key":["id"],
    "properties":{{"v":"v","p":"p","extra":"extra"}},"acl":{{"allow":"acl_allow"}}}}]}}"#,
         host = var("LAKE_DATABRICKS_HOST"),

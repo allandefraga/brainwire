@@ -87,7 +87,10 @@ pub enum SourceSpec {
         /// The workspace, `host` or `https://host` (plain `http://` only for a loopback host).
         host: String,
         catalog: String,
-        schema: String,
+        /// The default schema of one-part names; without it every table is `schema.table`
+        /// (or `catalog.schema.table`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schema: Option<String>,
         /// Logical name -> `table`, `schema.table` or `catalog.schema.table`.
         tables: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,8 +278,16 @@ fn check_warehouse(spec: &SourceSpec, cache: bool) -> Result<(), MappingError> {
             s3,
         } => {
             unity_host(host)?;
-            for v in [catalog, schema] {
+            for v in std::iter::once(catalog).chain(schema) {
                 ident("unity catalog or schema", v)?;
+            }
+            if schema.is_none() {
+                if let Some((name, t)) = tables.iter().find(|(_, t)| !t.contains('.')) {
+                    return err(format!(
+                        "unity table {name:?} is {t:?}: without a source `schema` each table \
+                         is `schema.table`"
+                    ));
+                }
             }
             if let Some(r) = region {
                 if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -1467,5 +1478,31 @@ mod tests {
         assert!(is_loopback("127.0.0.1:8080") && is_loopback("127.1.2.3"));
         assert!(!is_loopback("127.attacker.example") && !is_loopback("127.0.0.1.example.com"));
         assert!(!is_loopback("localhost.example") && !is_loopback("127.example:8080"));
+    }
+
+    /// One connector spans several schemas: no source `schema`, every table `schema.table`.
+    #[test]
+    fn unity_and_databricks_take_schema_qualified_tables_without_a_schema() {
+        let m = |source: &str, table: &str| {
+            VirtualMapping::from_json(&format!(
+                r#"{{"version":"1","source":{source},
+                 "nodes":[{{"label":"O","table":"{table}","key":["id"]}}]}}"#
+            ))
+            .and_then(|m| m.validate().map(|_| m))
+        };
+        let unity = |t: &str| {
+            format!(
+                r#"{{"kind":"unity","host":"h.example.com","catalog":"main","tables":{{"o":"{t}"}}}}"#
+            )
+        };
+        let dbx = |t: &str| {
+            format!(
+                r#"{{"kind":"databricks","host":"h.example.com","warehouse_id":"w","catalog":"main","tables":{{"o":"{t}"}}}}"#
+            )
+        };
+        assert!(m(&unity("crm.orders"), "o").is_ok());
+        assert!(m(&dbx("crm.orders"), "o").is_ok());
+        let e = m(&unity("orders"), "o").unwrap_err().to_string();
+        assert!(e.contains("schema.table"), "{e}");
     }
 }

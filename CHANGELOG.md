@@ -19,6 +19,10 @@
   (`delta`, `httpfs`, `aws`, `azure`, `ducklake`, `sqlite_scanner`,
   `postgres_scanner`) and points `virtual_duckdb_extension_dir` at them:
   nothing is mounted or fetched at run time.
+- `unity` and `databricks` sources may omit `schema` and name every table
+  `schema.table`. A relationship table may be keyed by its two end columns
+  (tested: identity is the pair, stable across transactions, unique at
+  `create`).
 - DuckLake: `snapshot` defaults to `latest`; `setCredentials` takes the
   catalog password and the S3 keys.
 

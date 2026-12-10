@@ -117,7 +117,9 @@ At open Brainwire asks Unity Catalog for each table's storage location
 for temporary credentials (`POST /api/2.1/unity-catalog/temporary-table-credentials`,
 operation `READ`) when the current ones are missing or expire within 5 minutes,
 then reads the table as a `files` Delta table pinned at its latest version.
-Credentials as for `databricks`; the principal needs `EXTERNAL USE SCHEMA` and
+`schema` is optional, for `unity` and `databricks` alike: without it every
+table is `schema.table`, so one source spans several schemas. Credentials as
+for `databricks`; the principal needs `EXTERNAL USE SCHEMA` and
 `SELECT`. Only S3 locations (and local paths) are read; Azure and GCS locations
 are refused. `region` and `s3` (as in a `files` source) are optional.
 

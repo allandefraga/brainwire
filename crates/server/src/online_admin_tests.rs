@@ -392,7 +392,7 @@ fn warehouse_online_credentials_per_graph_and_after_a_restart() {
     );
     let dbx = |h: &str| {
         format!(
-            r#"{{"version":"1","source":{{"kind":"databricks","host":"{h}","warehouse_id":"wh1","schema":"hyb",
+            r#"{{"version":"1","source":{{"kind":"databricks","host":"{h}","warehouse_id":"wh1",
   "tables":{{"orders":"{schema}.orders"}}}},
  "nodes":[{{"label":"Order","table":"orders","key":["order_id"],"properties":{{"status":"status"}}}}]}}"#
         )

@@ -82,7 +82,14 @@ impl Vended {
                 let mut vended = vec![];
                 for (name, remote) in tables {
                     let full = match remote.split('.').count() {
-                        1 => format!("{catalog}.{schema}.{remote}"),
+                        1 => match schema {
+                            Some(schema) => format!("{catalog}.{schema}.{remote}"),
+                            None => {
+                                return Err(err(format!(
+                                    "unity table {remote} needs a schema: `schema.table`"
+                                )))
+                            }
+                        },
                         2 => format!("{catalog}.{remote}"),
                         _ => remote.clone(),
                     };

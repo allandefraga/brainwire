@@ -126,3 +126,26 @@ fn check_accepts_composite_keys() {
     );
     assert!(msg(check_source(&m, &s)).contains("null"));
 }
+
+#[test]
+fn check_refuses_a_repeated_pair_on_an_edge_keyed_by_its_ends() {
+    let d = tempfile::tempdir().unwrap();
+    let json = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},
+     "nodes":[{"label":"P","table":"p","key":["id"]}],
+     "edges":[{"type":"K","table":"k","key":["a","b"],
+       "source":{"label":"P","columns":["a"]},"target":{"label":"P","columns":["b"]}}]}"#;
+    let setup = "CREATE OR REPLACE TABLE p(id INTEGER); INSERT INTO p VALUES (1),(2),(3);
+                 CREATE OR REPLACE TABLE k(a INTEGER, b INTEGER);";
+    let (m, s) = open(
+        d.path(),
+        &format!("{setup} INSERT INTO k VALUES (1,2),(2,1),(1,3);"),
+        json,
+    );
+    assert_eq!(check_source(&m, &s).unwrap().rows["k"], 3);
+    let (m, s) = open(
+        d.path(),
+        &format!("{setup} INSERT INTO k VALUES (1,2),(1,2);"),
+        json,
+    );
+    assert!(msg(check_source(&m, &s)).contains("duplicate"));
+}
