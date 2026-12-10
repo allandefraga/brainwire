@@ -42,6 +42,13 @@ ONE_HOP = (
 )
 ONE_HOP_EXPECTED = ["Ana", "Ben"]
 MOUNT = "/work"
+# The DuckDB extensions the -virtual image bundles (Dockerfile), read with no network.
+BUNDLED = ("delta", "httpfs", "aws", "azure", "ducklake", "sqlite_scanner", "postgres_scanner")
+DELTA_MAPPING = {
+    "version": "1",
+    "source": {"kind": "files", "tables": {"people": {"format": "delta", "path": f"{MOUNT}/delta/people"}}},
+    "nodes": [{"label": "Person", "table": "people", "key": ["id"], "properties": {"name": "name"}}],
+}
 
 
 def mapping(kind):
@@ -101,6 +108,32 @@ def write_data(root):
         # One database file for the single-file variant, one per table for the directory.
         load(root / "shop.duckdb", "main", single, label, rows)
         load(root / "export" / f"{per_file}.duckdb", "graph", per_file, label, rows)
+    # A Delta table (one commit written to the protocol by hand) for the bundled `delta`.
+    table = root / "delta" / "people"
+    (table / "_delta_log").mkdir(parents=True)
+    con = duckdb.connect()
+    con.execute("CREATE TABLE people (id BIGINT, name VARCHAR)")
+    con.executemany("INSERT INTO people VALUES (?, ?)", PEOPLE)
+    con.execute(f"COPY people TO '{table}/part-0.parquet' (FORMAT parquet)")
+    con.close()
+    schema = {"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": True, "metadata": {}},
+        {"name": "name", "type": "string", "nullable": True, "metadata": {}}]}
+    log = [{"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}},
+           {"metaData": {"id": "00000000-0000-4000-8000-000000000001",
+                         "format": {"provider": "parquet", "options": {}},
+                         "schemaString": json.dumps(schema), "partitionColumns": [],
+                         "configuration": {}, "createdTime": 0}},
+           {"add": {"path": "part-0.parquet", "partitionValues": {},
+                    "size": (table / "part-0.parquet").stat().st_size,
+                    "modificationTime": 0, "dataChange": True}}]
+    (table / "_delta_log" / f"{0:020}.json").write_text("".join(json.dumps(l) + "\n" for l in log))
+    for p in (root / "delta", table, table / "_delta_log"):
+        p.chmod(0o755)
+    for p in (table / "part-0.parquet", table / "_delta_log" / f"{0:020}.json"):
+        p.chmod(0o644)
+    (root / "delta.json").write_text(json.dumps(DELTA_MAPPING))
+    (root / "delta.json").chmod(0o644)
     for name, kind in (("file", "file"), ("dir", "dir")):
         path = root / f"{name}.json"
         path.write_text(json.dumps(mapping(kind)))
@@ -175,6 +208,15 @@ def run(image):
                 assert report["tables"][label]["upserted"] == n, report
             assert report["tables"]["WORKS_AT"]["upserted"] == len(WORKS_AT), report
             assert all(t["dangling"] == 0 for t in report["tables"].values()), report
+        # The bundled extensions, loaded with no network: a Delta table through `delta`.
+        arch = docker("image", "inspect", image, "--format", "{{.Architecture}}").stdout.strip()
+        ext = f"/opt/brainwire/duckdb-extensions/v1.5.5/linux_{arch}"
+        docker("run", "--rm", "--entrypoint", "/bin/sh", image, "-c",
+               " && ".join(f"test -s {ext}/{e}.duckdb_extension" for e in BUNDLED))
+        docker("run", "--rm", "--network", "none", *mounts, *ENV, image,
+               "vgraph", "create", "v_delta", "--mapping", f"{MOUNT}/delta.json")
+        report = json.loads(cli("vgraph", "materialize", "v_delta", "--into", "s_delta"))
+        assert report["tables"]["Person"]["upserted"] == len(PEOPLE), report
         docker("run", "--detach", "--rm", "--name", container, *mounts, *ENV,
                "--publish", "127.0.0.1::7687", "--memory", "2g",
                "--env", "BRAINWIRE_SERVER_DEFAULT_DATABASE=main",

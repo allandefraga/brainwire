@@ -22,6 +22,23 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p brainwire-server ${FEATURES:+--features "$FEATURES"} && \
     cp target/release/brainwire /src/brainwire
 
+# The DuckDB extensions a virtual-graph source loads (files: delta, httpfs, aws, azure;
+# ducklake: ducklake, sqlite_scanner, postgres_scanner), fetched at build time only: the server
+# never downloads one at run time. Empty without `virtual-duckdb`. DuckDB verifies each file's
+# signature when it loads it.
+FROM rust:1.98.1-bookworm AS duckdb-extensions
+ARG FEATURES=""
+ARG TARGETARCH
+# The DuckDB the `duckdb` crate bundles (Cargo.lock: duckdb 1.10505.0 is DuckDB 1.5.5).
+ARG DUCKDB_VERSION=1.5.5
+RUN mkdir -p /ext && case ",$FEATURES," in *,virtual-duckdb,*) \
+      dir="/ext/v$DUCKDB_VERSION/linux_$TARGETARCH" && mkdir -p "$dir" && \
+      for e in delta httpfs aws azure ducklake sqlite_scanner postgres_scanner; do \
+        curl -fsSL --retry 3 "https://extensions.duckdb.org/v$DUCKDB_VERSION/linux_$TARGETARCH/$e.duckdb_extension.gz" \
+          | gunzip > "$dir/$e.duckdb_extension" || exit 1; \
+      done ;; \
+    esac
+
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -32,10 +49,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mkdir /data && chown brainwire:brainwire /data
 
 COPY --from=builder /src/brainwire /usr/local/bin/brainwire
+COPY --from=duckdb-extensions /ext /opt/brainwire/duckdb-extensions
 COPY LICENSE /usr/share/licenses/brainwire/LICENSE
 COPY crates/core/tests/fixtures/graph_mapping.json /opt/brainwire/example-schema.json
 
 ENV BRAINWIRE_SERVER_DATA_DIR=/data \
+    BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR=/opt/brainwire/duckdb-extensions \
     BRAINWIRE_SERVER_LISTEN=0.0.0.0:7687
 EXPOSE 7687
 USER brainwire

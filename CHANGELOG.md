@@ -14,7 +14,11 @@
   credential vending (S3), credentials refreshed before expiry, no SQL
   warehouse.
 - Source kind `fabric`: OneLake Delta tables with a service-principal Entra
-  token. Untested against OneLake (needs DuckDB's `azure` extension).
+  token, pinned per transaction. Tested against Azurite, not yet OneLake.
+- The `-virtual` image bundles the DuckDB extensions virtual sources load
+  (`delta`, `httpfs`, `aws`, `azure`, `ducklake`, `sqlite_scanner`,
+  `postgres_scanner`) and points `virtual_duckdb_extension_dir` at them:
+  nothing is mounted or fetched at run time.
 - DuckLake: `snapshot` defaults to `latest`; `setCredentials` takes the
   catalog password and the S3 keys.
 

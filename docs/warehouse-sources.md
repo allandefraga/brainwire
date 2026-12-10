@@ -138,8 +138,8 @@ A table `schema.table` is read at
 `https://storage.azure.com/` with the service principal's client credentials
 (`setCredentials`, or `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
 `AZURE_CLIENT_SECRET`) and gets a new one 5 minutes before it expires. Needs
-the DuckDB `azure` extension, which DuckDB 1.5.5 does not ship: not yet tested
-against OneLake.
+the DuckDB `azure` extension (bundled in the `-virtual` image). Tested against
+Azurite (`scripts/lake_it.sh`), not yet against OneLake itself.
 
 ## Types
 

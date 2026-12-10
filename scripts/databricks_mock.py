@@ -32,6 +32,11 @@ tables; GET /api/2.1/unity-catalog/tables/<full_name> describes one and POST
 counts the vending calls ("vended"). {"host_tokens": {"localhost:<port>": token}} in
 /mock/config makes requests addressed to that Host need that token instead of the default one
 (two workspaces with two tokens on one stand-in).
+
+Microsoft Entra client credentials (the `fabric` kind, with AZURE_AUTHORITY_HOST pointed here):
+POST /<tenant>/oauth2/v2.0/token answers a service principal whose secret is "entra" in
+/mock/config ({"entra": {"secret": s, "ttl_s": n}}) with a token for https://storage.azure.com/
+valid n seconds; /mock/state counts them ("entra_tokens").
 """
 import argparse
 import base64
@@ -41,6 +46,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -52,7 +58,8 @@ CLIENT = (os.environ.get("MOCK_DATABRICKS_CLIENT_ID", ""), os.environ.get("MOCK_
 CHUNK_ROWS = 100
 LOCK = threading.Lock()
 STATE = {"delay_ms": 0, "versions": {}, "history": {}, "cdf": {}, "vacuumed": {}, "shapes": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
-         "dropped": [], "host_tokens": {}, "unity": {"tables": {}, "keys": ["", ""], "ttl_s": 3600}, "vended": 0}
+         "dropped": [], "host_tokens": {}, "unity": {"tables": {}, "keys": ["", ""], "ttl_s": 3600}, "vended": 0,
+         "entra": {"secret": "", "ttl_s": 3600}, "entra_tokens": 0}
 CON = None
 
 
@@ -282,6 +289,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/mock/config":
             STATE.update(json.loads(data))
             return self.reply(200, {})
+        if re.match(r"/[^/]+/oauth2/v2\.0/token$", path):
+            form = dict(urllib.parse.parse_qsl(data.decode()))
+            e = STATE["entra"]
+            if (form.get("grant_type") != "client_credentials" or not e["secret"]
+                    or form.get("client_secret") != e["secret"]
+                    or form.get("scope") != "https://storage.azure.com/.default"):
+                return self.reply(401, {"error": "invalid_client"})
+            with LOCK:
+                STATE["entra_tokens"] += 1
+            return self.reply(200, {"access_token": f"entra-{uuid.uuid4()}", "token_type": "Bearer",
+                                    "expires_in": e["ttl_s"]})
         if path == "/mock/unity":
             STATE["unity"].update(json.loads(data))
             return self.reply(200, {})
@@ -344,7 +362,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path
         if path == "/mock/state":
             return self.reply(200, {"cancelled": STATE["cancelled"], "seen": STATE["seen"],
-                                    "dropped": STATE["dropped"], "vended": STATE["vended"]})
+                                    "dropped": STATE["dropped"], "vended": STATE["vended"],
+                                    "entra_tokens": STATE["entra_tokens"]})
         m = re.match(r"/mock/chunks/([^/]+)/(\d+)$", path)
         if m:
             if self.headers.get("Authorization"):

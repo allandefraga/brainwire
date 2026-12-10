@@ -22,6 +22,16 @@ pub(crate) const MARGIN: Duration = Duration::from_secs(5 * 60);
 const STORAGE_SCOPE: &str = "https://storage.azure.com/.default";
 const ONELAKE: &str = "onelake.dfs.fabric.microsoft.com";
 
+/// TEST ONLY (scripts/lake_it.sh): an Azure Storage connection string, for Azurite. When set,
+/// a `fabric` source reads `az://<workspace>/<item>/Tables/...` through it instead of OneLake
+/// (Azurite has no DFS endpoint and takes no bearer token over plain HTTP). The Entra token
+/// is still fetched and refreshed, but storage does not check it.
+const TEST_ONELAKE: &str = "BRAINWIRE_TEST_ONELAKE_CONNECTION_STRING";
+
+fn test_onelake() -> Option<String> {
+    std::env::var(TEST_ONELAKE).ok().filter(|v| !v.is_empty())
+}
+
 fn err(m: impl Into<String>) -> VirtualError {
     VirtualError::Warehouse(m.into())
 }
@@ -138,7 +148,13 @@ impl Vended {
                 let files = tables
                     .iter()
                     .map(|(name, remote)| {
-                        let path = onelake_path(workspace, item, remote);
+                        let path = match test_onelake() {
+                            Some(_) => format!(
+                                "az://{workspace}/{item}/Tables/{}",
+                                remote.replace('.', "/")
+                            ),
+                            None => onelake_path(workspace, item, remote),
+                        };
                         (
                             name.clone(),
                             FileTable {
@@ -226,6 +242,17 @@ impl Vended {
             }
             Provider::Fabric { token, workspace } => {
                 let (access, valid) = token.fetch()?;
+                if let Some(test) = test_onelake() {
+                    return Ok((
+                        Some(format!(
+                            "CREATE OR REPLACE SECRET bw_vend_0 (TYPE azure, CONNECTION_STRING {}, \
+                             SCOPE {});",
+                            quote(&test),
+                            quote(&format!("az://{workspace}/"))
+                        )),
+                        valid,
+                    ));
+                }
                 Ok((
                     Some(format!(
                         "CREATE OR REPLACE SECRET bw_vend_0 (TYPE azure, PROVIDER access_token, \

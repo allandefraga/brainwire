@@ -4,6 +4,7 @@
     python scripts/lake_it_seed.py append-parquet  # one more slice file in redshift/grow/
     python scripts/lake_it_seed.py append-delta    # one more commit on dbx/grow
     python scripts/lake_it_seed.py append-ducklake # one more snapshot of lk.grow
+    python scripts/lake_it_seed.py append-onelake  # one more commit on the Azurite orders table
 
 The `grow` tables hold a single id column and one row (id 1) after `seed`; every append adds
 the next id, so a test that appends reads its own table and the others keep fixed contents.
@@ -215,6 +216,63 @@ def append_ducklake():
     c.execute(f"INSERT INTO lk.grow VALUES ({n})")
 
 
+# ------------------------------------------------- a OneLake-shaped Delta table on Azurite
+# AZURITE_BLOB (http://127.0.0.1:10000/devstoreaccount1) and ONELAKE_LOCAL (a local mirror the
+# commits are written to, then uploaded) come from scripts/lake_it.sh. Azurite's account and
+# key are its public development defaults.
+AZ_ACCOUNT = "devstoreaccount1"
+AZ_KEY = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+ONELAKE_TABLE = "wsdemo/lh.Lakehouse/Tables/dbo/orders"
+
+
+def az_put(path, body=b"", query="", headers=None):
+    """A Blob service PUT signed with the account key (Shared Key, path-style emulator URL)."""
+    import base64, hashlib, hmac, urllib.request
+    from email.utils import formatdate
+    h = {"x-ms-date": formatdate(usegmt=True), "x-ms-version": "2021-08-06", **(headers or {})}
+    canon = "".join(f"{k}:{v}\n" for k, v in sorted(h.items()))
+    resource = f"/{AZ_ACCOUNT}/{AZ_ACCOUNT}/{path}" + ("\n" + query.replace("=", ":") if query else "")
+    length = str(len(body)) if body else ""
+    sign = f"PUT\n\n\n{length}\n\napplication/octet-stream\n\n\n\n\n\n\n" + canon + resource
+    sig = base64.b64encode(hmac.new(base64.b64decode(AZ_KEY), sign.encode(), hashlib.sha256).digest())
+    url = os.environ["AZURITE_BLOB"] + "/" + path + ("?" + query if query else "")
+    req = urllib.request.Request(url, data=body, method="PUT", headers={
+        **h, "Authorization": f"SharedKey {AZ_ACCOUNT}:{sig.decode()}",
+        "Content-Length": str(len(body)), "Content-Type": "application/octet-stream"})
+    try:
+        urllib.request.urlopen(req)
+    except urllib.error.HTTPError as e:
+        if e.code != 409:  # the container exists
+            raise
+
+
+def upload_onelake():
+    local = os.environ["ONELAKE_LOCAL"]
+    for root, _, files in os.walk(local):
+        for f in files:
+            full = os.path.join(root, f)
+            with open(full, "rb") as fh:
+                az_put(f"{ONELAKE_TABLE}/{os.path.relpath(full, local)}", fh.read(),
+                       headers={"x-ms-blob-type": "BlockBlob"})
+
+
+def onelake_rows(ids):
+    return pa.table({"order_id": pa.array(ids, pa.int64()),
+                     "status": pa.array([f"s{i}" for i in ids], pa.string())})
+
+
+def seed_onelake():
+    az_put("wsdemo", query="restype=container")
+    write_deltalake(os.environ["ONELAKE_LOCAL"], onelake_rows([1, 2]))
+    upload_onelake()
+
+
+def append_onelake():
+    dt = DeltaTable(os.environ["ONELAKE_LOCAL"])
+    write_deltalake(os.environ["ONELAKE_LOCAL"], onelake_rows([dt.version() + 3]), mode="append")
+    upload_onelake()
+
+
 def main():
     cmd = sys.argv[1]
     if cmd == "seed":
@@ -226,9 +284,11 @@ def main():
         seed_delta()
         seed_ducklake()
         seed_grow()
+        if os.environ.get("AZURITE_BLOB"):
+            seed_onelake()
     else:
         {"append-parquet": append_parquet, "append-delta": append_delta,
-         "append-ducklake": append_ducklake}[cmd]()
+         "append-ducklake": append_ducklake, "append-onelake": append_onelake}[cmd]()
 
 
 if __name__ == "__main__":

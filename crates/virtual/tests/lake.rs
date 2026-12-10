@@ -622,3 +622,56 @@ fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
     assert!(!error.contains("key-not-this-one"), "{error}");
     unity((&key, &secret), 3600);
 }
+
+/// Kind `fabric` against Azurite: the OneLake layout, the Entra token fetched and refreshed
+/// (from the Databricks stand-in), the Delta version pinned per transaction. TEST ONLY:
+/// `BRAINWIRE_TEST_ONELAKE_CONNECTION_STRING` points the reads at Azurite's Blob endpoint with
+/// its account key (Azurite has no DFS endpoint and takes no bearer token over HTTP), so the
+/// token itself is not what storage checks here.
+#[test]
+fn fabric_reads_a_onelake_delta_table_pinned_per_transaction() {
+    use brainwire_virtual::credentials::Credentials;
+    let Some(l) = lake() else { return };
+    assert!(
+        std::env::var_os("BRAINWIRE_TEST_ONELAKE_CONNECTION_STRING").is_some(),
+        "scripts/lake_it.sh sets the Azurite stand-in"
+    );
+    let entra = |secret: &str, ttl: u64| {
+        mock(
+            "/mock/config",
+            Some(&serde_json::json!({"entra": {"secret": secret, "ttl_s": ttl}}).to_string()),
+        );
+    };
+    let tokens = || mock("/mock/state", None)["entra_tokens"].as_i64().unwrap();
+    let json = r#"{"version":"1","source":{"kind":"fabric","workspace":"wsdemo",
+  "item":"lh.Lakehouse","tables":{"orders":"dbo.orders"}},
+ "nodes":[{"label":"Order","table":"orders","key":["order_id"],"properties":{"status":"status"}}]}"#;
+    let sp = |secret: &str| Credentials::Entra {
+        tenant_id: "tenant-1".into(),
+        client_id: "app-1".into(),
+        client_secret: secret.into(),
+    };
+    // Valid for 1 s: inside the refresh margin at once, so every transaction gets a new token.
+    entra("sp-secret", 1);
+    // A wrong secret gets no token: nothing is read.
+    if let Ok(g) = with_credentials(&l, json, sp("sp-wrong")) {
+        assert!(g.begin(None).is_err());
+    }
+    let g = with_credentials(&l, json, sp("sp-secret")).unwrap();
+    let before = tokens();
+    let mut old = g.begin(None).unwrap();
+    assert_eq!(count(&mut old, "Order"), 2);
+    assert_eq!(tokens(), before + 1);
+    // A commit after `old` began: `old` keeps its version, a new transaction sees the row.
+    l.append("append-onelake");
+    let mut new = g.begin(None).unwrap();
+    assert_eq!(count(&mut new, "Order"), 3);
+    assert_eq!(count(&mut old, "Order"), 2);
+    assert_eq!(tokens(), before + 2);
+    // A token valid for an hour is kept.
+    entra("sp-secret", 3600);
+    let _ = g.begin(None).unwrap();
+    let kept = tokens();
+    let _ = g.begin(None).unwrap();
+    assert_eq!(tokens(), kept);
+}

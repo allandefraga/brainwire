@@ -36,8 +36,10 @@ cargo build --release -p brainwire-server --features virtual-duckdb --bins
 Or use the published `-virtual` image, `ghcr.io/<owner>/brainwire:<tag>-virtual`
 (the `<tag>` is a release tag, for example one starting with `v0.29`). It is the release built with this
 feature: virtual graphs and `vgraph materialize` on top of the plain image, with
-DuckDB 1.5.5 bundled. It bundles no DuckDB extensions, so a DuckLake source
-still needs an extension directory mounted and set (below). The plain `<tag>`
+DuckDB 1.5.5 bundled, and the extensions its sources load (`delta`, `httpfs`,
+`aws`, `azure`, `ducklake`, `sqlite_scanner`, `postgres_scanner`) in
+`/opt/brainwire/duckdb-extensions`, the image's default extension directory:
+fetched when the image is built, never at run time. The plain `<tag>`
 image is unchanged and has neither. Or build the image yourself:
 
 ```sh

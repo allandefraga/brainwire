@@ -298,12 +298,12 @@ jobs:
       - name: Install Python dependencies and DuckLake extensions
         run: |
           python -m pip install neo4j==5.28.4 duckdb==1.5.5
-          python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL ducklake; INSTALL sqlite; INSTALL delta; INSTALL httpfs; INSTALL aws; INSTALL postgres_scanner; LOAD ducklake; LOAD sqlite; LOAD delta; LOAD httpfs; LOAD aws; LOAD postgres_scanner')"
+          python -c "import duckdb; c = duckdb.connect(); c.execute('INSTALL ducklake; INSTALL sqlite; INSTALL delta; INSTALL httpfs; INSTALL aws; INSTALL azure; INSTALL postgres_scanner; LOAD ducklake; LOAD sqlite; LOAD delta; LOAD httpfs; LOAD aws; LOAD azure; LOAD postgres_scanner')"
           # The Rust crate bundles the same DuckDB, so these extensions load in both.
           echo "BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$HOME/.duckdb/extensions" >> "$GITHUB_ENV"
           echo "BRAINWIRE_TEST_FILES_EXTENSION_DIR=$HOME/.duckdb/extensions" >> "$GITHUB_ENV"
           # Fail here, not in a skipped test, if the files are not where the Rust side looks.
-          for f in ducklake sqlite_scanner postgres_scanner delta httpfs aws; do
+          for f in ducklake sqlite_scanner postgres_scanner delta httpfs aws azure; do
             test -f "$HOME"/.duckdb/extensions/v1.5.5/linux_amd64/$f.duckdb_extension
           done
 
