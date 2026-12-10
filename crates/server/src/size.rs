@@ -156,7 +156,11 @@ mod tests {
     fn displayed_sizes_parse_back() {
         for bytes in [0, 1, 123, 1 << 10, 1536 << 20, 10 << 30, u64::MAX] {
             let shown = ByteSize(bytes).to_string();
-            assert_eq!(shown.parse::<ByteSize>().unwrap(), ByteSize(bytes), "{shown}");
+            assert_eq!(
+                shown.parse::<ByteSize>().unwrap(),
+                ByteSize(bytes),
+                "{shown}"
+            );
         }
     }
 
