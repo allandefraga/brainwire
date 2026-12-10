@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.35.0-beta.1 — experimental candidate
+
 - Fixes found by probing the Cypher engine and virtual graphs:
   - Virtual: a STRUCT, MAP or UNION source value panicked; it is now an
     "unsupported source value" error.
