@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Fixes found by probing the Cypher engine and virtual graphs:
+  - Virtual: a STRUCT, MAP or UNION source value panicked; it is now an
+    "unsupported source value" error.
+  - Virtual: `RETURN 1 AS a, 2 AS a` is refused (duplicate column name), as on
+    the stored engine.
+  - `toString` of NaN and infinities reads `NaN`, `Infinity`, `-Infinity` on
+    both engines (the stored one printed `inf`).
+  - Virtual: integer `/` is exact above 2^53 and `x / 0` fails with "/ by
+    zero"; `toInteger('7.9')` truncates to 7 and `'0x10'`, `'1_0'` give null.
+  - Virtual: `abs`, unary minus, `sum` and `avg` of a known string give a short
+    semantic error instead of a DuckDB binder message.
+  - Virtual: a warehouse type name can no longer close the `/* ... */` comment
+    early in the mapped column type.
+  - Thousands of prefix `NOT`, `-` or `+` no longer overflow the parser's
+    stack; they hit the nesting cap.
+  - `REMOVE c:Label` of the node's own label is refused instead of silently
+    doing nothing.
+  - String literals join `\uD83D\uDE00` surrogate pairs; ``` `` ``` inside a
+    backtick-quoted name is one backtick.
+  - Server: a size printed as `123 B` is accepted back by the parser.
+
 ## 0.34.0-beta.1 — experimental candidate
 
 - `vgraph materialize` reads Redshift and Databricks sources (it refused them).
