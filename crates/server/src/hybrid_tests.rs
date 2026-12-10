@@ -796,6 +796,40 @@ const UNTYPED_CORPUS: &[&str] = &[
     // a typed link without direction, from either end
     "MATCH (c:Customer)-[r:PLACED_BY]-(o) RETURN c.entity_id AS c, o.entity_id AS o ORDER BY c, o",
     "MATCH (o:Order)-[:PLACED_BY]-(c) WHERE o.status = 'late' RETURN o.entity_id AS o, c.name AS n ORDER BY o",
+    // label tests decided per branch: the LIMIT reaches each table's fragment
+    "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL WITH n LIMIT 300 RETURN count(*) AS c",
+    "MATCH (n) WHERE NOT 'Order' IN labels(n) AND n.__schema_marker IS NULL RETURN n.entity_id AS e ORDER BY e",
+    "MATCH (n) WHERE 'Order' IN labels(n) RETURN n.entity_id AS e ORDER BY e",
+    "MATCH (n) WHERE n:Order OR n:Item WITH n LIMIT 300 RETURN count(*) AS c",
+    "MATCH (n) WHERE NOT n:Order AND n.status IS NULL RETURN count(*) AS c",
+    "MATCH (n) WHERE n:Payment AND n.amount > 6 RETURN n.entity_id AS e ORDER BY e",
+];
+
+/// Two hops that cross links: stored to virtual to stored, virtual to stored to virtual, and
+/// untyped hops over every backing (the platform's neighbourhood shapes). Every query has a
+/// total `ORDER BY` or one row.
+const TWO_HOP_CORPUS: &[&str] = &[
+    // the neighbour two-hop summary
+    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WHERE NOT m:Event AND NOT n:Event AND n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label",
+    "MATCH (e:Customer {entity_id:'c2'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WHERE NOT m:Event AND NOT n:Event AND n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label",
+    // depth=extended, the two-hop branch
+    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:Event AND NOT neighbor:Event AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b ORDER BY a.entity_id, b.entity_id, type(r) LIMIT 50",
+    "MATCH (e:Account {entity_id:'1'}) WITH e MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE neighbor <> e RETURN mid.entity_id AS a, type(r2) AS r, neighbor.entity_id AS b ORDER BY a, b",
+    // virtual to stored to virtual, typed (relationship uniqueness keeps o1 <> o2)
+    "MATCH (o1:Order)-[:PLACED_BY]->(c)<-[:PLACED_BY]-(o2:Order) RETURN o1.entity_id AS a, c.entity_id AS c, o2.entity_id AS b ORDER BY a, b",
+    "MATCH (p1:Payment)-[:PAID_FROM]->(a)<-[:PAID_FROM]-(p2) RETURN p1.entity_id AS a, p2.entity_id AS b ORDER BY a, b",
+    "MATCH (o:Order {entity_id:'o1'})-[]-(c)-[]-(x) RETURN labels(c)[0] AS l, x.entity_id AS x ORDER BY l, x",
+    "MATCH (c:Customer {entity_id:'c1'}) WITH c MATCH (o:Order)-[:PLACED_BY]->(c)<-[:PLACED_BY]-(o2) RETURN o.entity_id AS a, o2.entity_id AS b ORDER BY a, b",
+    // stored to virtual to stored: one order has one customer, so nothing
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:PLACED_BY]->(b:Customer) RETURN count(*) AS n",
+    "MATCH (a:Customer {entity_id:'c1'})-[]-(o)-[]-(b:Customer) RETURN o.entity_id AS o, b.entity_id AS b ORDER BY o, b",
+    // stored to virtual to virtual, and stored to stored to virtual
+    "MATCH (c:Customer {entity_id:'c1'})-[]-(o)-[]-(i:Item) RETURN o.entity_id AS o, i.sku AS s ORDER BY o, s",
+    "MATCH (c:Customer {entity_id:'c1'})-[:KNOWS]-(d)-[]-(x) RETURN d.entity_id AS d, x.entity_id AS x ORDER BY d, x",
+    // an OPTIONAL two-hop over every backing
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[]-(m)-[r]-(n) WHERE n <> c RETURN c.entity_id AS c, count(n) AS n ORDER BY c",
+    // the LIMIT stops every branch
+    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WITH n LIMIT 2 RETURN count(*) AS c",
 ];
 
 /// The parameters the corpora use.
@@ -835,7 +869,12 @@ fn oracle(kind: Kind) {
     let params = corpus_params();
     let mut checked = 0;
     for (reader, visibility) in readers() {
-        for q in CORPUS.iter().chain(AGG_CORPUS).chain(UNTYPED_CORPUS) {
+        for q in CORPUS
+            .iter()
+            .chain(AGG_CORPUS)
+            .chain(UNTYPED_CORPUS)
+            .chain(TWO_HOP_CORPUS)
+        {
             let want = run(&fx, "oracle", q, &params, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
             let got = run(&fx, "crm", q, &params, visibility.clone())
@@ -846,7 +885,7 @@ fn oracle(kind: Kind) {
     }
     assert_eq!(
         checked,
-        (CORPUS.len() + AGG_CORPUS.len() + UNTYPED_CORPUS.len()) * 3
+        (CORPUS.len() + AGG_CORPUS.len() + UNTYPED_CORPUS.len() + TWO_HOP_CORPUS.len()) * 3
     );
 }
 
@@ -1005,10 +1044,19 @@ fn untyped_patterns_that_cannot_run_are_refused() {
     let fx = fixture(Kind::File).unwrap();
     let p = BTreeMap::new();
     for (q, needle) in [
-        // Stored to virtual and back: two links in one MATCH.
+        // Three links in one MATCH (two are fine).
         (
-            "MATCH (c:Customer {entity_id:'c1'})-[]-(m)-[r]-(n) RETURN count(*) AS n",
-            "more than one link in a MATCH",
+            "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:PLACED_BY]->(b)<-[:PLACED_BY]-(o2) RETURN count(*) AS n",
+            "more than two links in a MATCH",
+        ),
+        (
+            "MATCH (a:Customer {entity_id:'c1'})-[]-(m)-[]-(n)-[]-(x) RETURN count(*) AS n",
+            "more than two links in a MATCH",
+        ),
+        // Too many backings for one MATCH.
+        (
+            "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e) RETURN count(*) AS n",
+            "too many possible backings",
         ),
         // A node that is stored in some rows and virtual in others, in a later pattern.
         (
@@ -1043,6 +1091,170 @@ fn explain_shows_the_alternatives_of_an_untyped_pattern() {
     let text = explain(&fx, "MATCH (c:Customer {entity_id:'c1'})-[r]-(n) RETURN n");
     assert!(text.contains("Alternatives"), "{text}");
     assert!(text.contains("BindJoin"), "{text}");
+}
+
+/// The platform's explorer query: the label test is decided per branch, so each attached
+/// label's fragment carries the LIMIT and no local filter; a filter that is not decidable keeps
+/// the LIMIT local.
+#[test]
+fn platform_limit_queries_push_the_limit_and_match_the_oracle() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::new();
+    for q in [
+        "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL RETURN n LIMIT 300",
+        "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL WITH n LIMIT 300 RETURN n",
+    ] {
+        for (reader, v) in readers() {
+            let want = sorted(run(&fx, "oracle", q, &p, v.clone())).unwrap();
+            assert_eq!(sorted(run(&fx, "crm", q, &p, v)).unwrap(), want, "{reader}: {q}");
+        }
+        let text = explain(&fx, q);
+        let fragments = anchors(&text);
+        assert_eq!(fragments.len(), 3, "{text}");
+        for f in fragments {
+            assert!(f.contains(", 0 local filters") && f.contains("LIMIT"), "{f}");
+        }
+    }
+    // A branch whose label fails the test is not run at all.
+    let text = explain(&fx, "MATCH (n) WHERE NOT n:Order RETURN n LIMIT 5");
+    let fragments = anchors(&text);
+    assert_eq!(fragments.len(), 2, "{text}");
+    assert!(
+        fragments
+            .iter()
+            .all(|f| f.contains("LIMIT") && !f.contains("orders")),
+        "{text}"
+    );
+    // Arithmetic stays local, and so does the LIMIT.
+    let text = explain(&fx, "MATCH (n) WHERE n.amount * 2 > 1 RETURN n LIMIT 5");
+    let fragments = anchors(&text);
+    assert_eq!(fragments.len(), 3, "{text}");
+    for f in fragments {
+        assert!(
+            f.contains(", 1 local filters") && !f.contains("LIMIT"),
+            "{f}"
+        );
+    }
+}
+
+/// The `VirtualAnchor` rows of an `EXPLAIN`.
+fn anchors(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|l| l.contains("VirtualAnchor"))
+        .collect()
+}
+
+/// A second link on orders, `BILLED_TO` another customer: stored to virtual to stored with two
+/// different stored ends.
+fn add_billing(fx: &mut Fx) {
+    fx.dbs = None;
+    let file = fx._dir.path().join("lake.duckdb");
+    duckdb::Connection::open(&file)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE orders ADD COLUMN billed_to VARCHAR;
+             UPDATE orders SET billed_to = CASE order_id WHEN 'o1' THEN 'c2' WHEN 'o2' THEN 'c1'
+               WHEN 'o3' THEN 'c1' WHEN 'o5' THEN 'c9' WHEN 'o9' THEN 'c3' ELSE NULL END;",
+        )
+        .unwrap();
+    let data = &fx.config.server.data_dir;
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let oracle = dbs.get("oracle").unwrap();
+        let added: brainwire_core::schema::GraphMapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[],
+                "edges":[{"type":"BILLED_TO","from":{"label":"Order"},"to":{"label":"Customer"},"properties":["order_id"]}]}"#,
+        )
+        .unwrap();
+        oracle.apply_ontology(&added).unwrap();
+        for (o, c) in [("o1", "c2"), ("o2", "c1"), ("o3", "c1"), ("o9", "c3")] {
+            run_stored(
+                &oracle,
+                &format!(
+                    "MATCH (o:Order {{entity_id:'{o}'}}) MATCH (c:Customer {{entity_id:'{c}'}}) CREATE (o)-[:BILLED_TO {{order_id:'{o}'}}]->(c)"
+                ),
+            );
+        }
+    }
+    let mut def = brainwire_virtual::hybrid::load(data, "crm")
+        .unwrap()
+        .unwrap();
+    def.links.push(
+        serde_json::from_str(
+            r#"{"type":"BILLED_TO","virtual":"lake","table":"orders","key":["order_id"],
+                "source":{"label":"Order","columns":["order_id"]},
+                "target":{"label":"Customer","columns":["billed_to"]}}"#,
+        )
+        .unwrap(),
+    );
+    brainwire_virtual::hybrid::save(data, "crm", &def).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+}
+
+const BILLING_CORPUS: &[&str] = &[
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o:Order)-[:BILLED_TO]->(b:Customer) RETURN a.entity_id AS a, o.entity_id AS o, b.entity_id AS b ORDER BY o",
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b) WHERE a <> b RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (a:Customer {entity_id:'c1'}) WITH a MATCH (a)-[]-(o)-[]-(b:Customer) RETURN o.entity_id AS o, b.entity_id AS b ORDER BY o, b",
+    // the bound end is used as the bind join's key, whichever side it is on
+    "MATCH (b:Customer {entity_id:'c1'}) WITH b MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b) RETURN a.entity_id AS a, o.entity_id AS o ORDER BY o",
+    "MATCH (a:Customer {entity_id:'c1'}), (b:Customer {entity_id:'c2'}) MATCH (a)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b) RETURN o.entity_id AS o",
+    "MATCH (a:Customer {entity_id:'c1'}), (b:Customer {entity_id:'c2'}) MATCH (a)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b)-[:KNOWS]-(k) WHERE k.segment = 'retail' RETURN o.entity_id AS o, k.entity_id AS k ORDER BY o, k",
+    // a stored chain after the second stored end
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b)-[:KNOWS]-(k) RETURN o.entity_id AS o, b.entity_id AS b, k.entity_id AS k ORDER BY o, k",
+    // a virtual anchor with two stored ends
+    "MATCH (o:Order {status:'late'})-[:BILLED_TO]->(b), (o)-[:PLACED_BY]->(a) RETURN o.entity_id AS o, a.entity_id AS a, b.name AS n ORDER BY o",
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b {segment:'smb'}) RETURN o.entity_id AS o ORDER BY o",
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(a) RETURN a.entity_id AS a, o.entity_id AS o ORDER BY o",
+    // OPTIONAL, typed and untyped
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o:Order)-[:BILLED_TO]->(b:Customer) RETURN c.entity_id AS c, o.entity_id AS o, b.entity_id AS b ORDER BY c, o",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:PLACED_BY]-(o)-[]->(b:Customer) RETURN c.entity_id AS c, o.entity_id AS o, b.entity_id AS b ORDER BY c, o, b",
+    // aggregates: a missing second end drops the row before counting
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b) RETURN a.entity_id AS a, count(*) AS n ORDER BY a",
+    "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b) RETURN b.entity_id AS b, count(o) AS n ORDER BY b",
+    // both links returned, with their stored ends
+    "MATCH (a:Customer {entity_id:'c1'})<-[r1:PLACED_BY]-(o)-[r2:BILLED_TO]->(b) RETURN r1, r2, startNode(r2).entity_id AS s, endNode(r2).entity_id AS e ORDER BY s",
+];
+
+#[test]
+fn two_links_through_one_virtual_node_match_the_oracle() {
+    let mut fx = fixture(Kind::File).unwrap();
+    add_billing(&mut fx);
+    let p = corpus_params();
+    for (reader, visibility) in readers() {
+        for q in BILLING_CORPUS
+            .iter()
+            .chain(TWO_HOP_CORPUS)
+            .chain(UNTYPED_CORPUS)
+        {
+            let want = run(&fx, "oracle", q, &p, visibility.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let got = run(&fx, "crm", q, &p, visibility.clone())
+                .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+            assert_eq!(got, want, "{reader}: {q}");
+        }
+    }
+    // The platform's depth=extended query, whole (a UNION of LIMITed branches).
+    let q = "MATCH (e:Customer {entity_id: $entity_id}) WITH e
+             OPTIONAL MATCH (e)-[r]-(neighbor) WHERE NOT neighbor:Event
+             RETURN e AS a, r AS r, neighbor AS b LIMIT $limit
+             UNION
+             MATCH (e:Customer {entity_id: $entity_id}) WITH e
+             MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:Event AND NOT neighbor:Event AND neighbor <> e
+             RETURN mid AS a, r2 AS r, neighbor AS b LIMIT $limit";
+    for id in ["c1", "c2", "c3"] {
+        let p = BTreeMap::from([
+            ("entity_id".to_string(), Value::Str(id.into())),
+            ("limit".to_string(), Value::Int(1000)),
+        ]);
+        for (reader, v) in readers() {
+            let want = sorted(run(&fx, "oracle", q, &p, v.clone())).unwrap();
+            assert_eq!(
+                sorted(run(&fx, "crm", q, &p, v)).unwrap(),
+                want,
+                "{reader}: {id}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1345,6 +1557,11 @@ const MULTI_CORPUS: &[&str] = &[
     "MATCH (n) RETURN labels(n)[0] AS l, count(*) AS c ORDER BY l",
     "MATCH (a)-[r]->(b) RETURN type(r) AS t, count(*) AS c ORDER BY t",
     "MATCH (c:Customer) OPTIONAL MATCH (c)<-[r]-(x) RETURN c.entity_id AS c, type(r) AS t, x.entity_id AS x ORDER BY c, t, x",
+    // virtual to stored to virtual across the two attached graphs
+    "MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket) RETURN o.entity_id AS o, c.entity_id AS c, t.entity_id AS t ORDER BY o, t",
+    "MATCH (t:Ticket {entity_id:'t1'})-[]-(c)-[]-(x) RETURN labels(x)[0] AS l, x.entity_id AS x ORDER BY l, x",
+    "MATCH (c:Customer {entity_id:'c1'}) WITH c MATCH (t:Ticket)-[]-(c)-[]-(x) RETURN t.entity_id AS t, x.entity_id AS x ORDER BY t, x",
+    "MATCH (c:Customer) OPTIONAL MATCH (o:Order)-[]-(c)-[]-(t:Ticket) RETURN c.entity_id AS c, o.entity_id AS o, t.entity_id AS t ORDER BY c, o, t",
 ];
 
 #[test]
@@ -1355,7 +1572,12 @@ fn two_attached_graphs_match_the_oracle() {
     for (reader, visibility) in readers() {
         // A lone unlabeled node beside an island could be on either attached graph.
         let untyped = UNTYPED_CORPUS.iter().filter(|q| !q.contains(", (n)"));
-        for q in MULTI_CORPUS.iter().chain(untyped).chain(CORPUS) {
+        for q in MULTI_CORPUS
+            .iter()
+            .chain(untyped)
+            .chain(CORPUS)
+            .chain(TWO_HOP_CORPUS)
+        {
             let want = run(&fx, "oracle", q, &p, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
             let got = run(&fx, "crm", q, &p, visibility.clone())
@@ -1363,6 +1585,17 @@ fn two_attached_graphs_match_the_oracle() {
             assert_eq!(got, want, "{reader}: {q}");
         }
     }
+    // Typed, an OPTIONAL MATCH cannot be cut between the two graphs.
+    not_supported(
+        run(
+            &fx,
+            "crm",
+            "MATCH (c:Customer) OPTIONAL MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket) RETURN count(*) AS n",
+            &p,
+            None,
+        ),
+        "OPTIONAL MATCH through links of two attached graphs",
+    );
     // One MATCH reads one attached graph.
     not_supported(
         run(
@@ -1422,7 +1655,19 @@ fn each_attached_graph_has_its_own_grant() {
             .unwrap(),
         ["Int(4)"]
     );
+    // Two hops through the stored customer: its tickets (o1, c1, t1/t2) are left out too.
+    assert_eq!(
+        begin()
+            .run(
+                "MATCH (o:Order {entity_id:'o1'})-[]-(c)-[]-(x) RETURN count(*) AS n",
+                &p
+            )
+            .map(rows)
+            .unwrap(),
+        ["Int(3)"]
+    );
     for q in [
+        "MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket) RETURN count(*) AS n",
         "MATCH (t:Ticket) RETURN count(t) AS n",
         "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN count(t) AS n",
     ] {
@@ -1666,6 +1911,27 @@ fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
 /// row cap is process-wide).
 #[test]
 fn capped_untyped_limit_on_a_warehouse_answers() {
+    capped_limit(&[
+        "MATCH (n) RETURN n LIMIT 300",
+        "MATCH (n) WITH n LIMIT 300 RETURN count(*) AS c",
+    ]);
+}
+
+/// The platform's explorer query over a warehouse table larger than the row cap: its label
+/// test is decided per branch, so the LIMIT still reaches each table's scan. Run alone by
+/// `warehouse_it.sh` (the row cap is process-wide).
+#[test]
+fn capped_platform_limit_on_a_warehouse_answers() {
+    capped_limit(&[
+        "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL RETURN n LIMIT 300",
+        "MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS NULL WITH n LIMIT 300 RETURN count(*) AS c",
+        "MATCH (n) WHERE n:Order AND n.status = 'ok' RETURN n LIMIT 300",
+    ]);
+}
+
+/// Runs `queries` (each returns 300 rows, or one `count` of 300) on each warehouse with a row
+/// cap of 5000 and 6000 more orders: they answer only when the LIMIT reaches the scan.
+fn capped_limit(queries: &[&str]) {
     for kind in [Kind::Redshift, Kind::Databricks] {
         let Some(fx) = fixture_with(kind, |c| c.server.virtual_warehouse_max_rows = 5000) else {
             eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
@@ -1704,10 +1970,7 @@ fn capped_untyped_limit_on_a_warehouse_answers() {
             );
         }
         let p = BTreeMap::new();
-        for q in [
-            "MATCH (n) RETURN n LIMIT 300",
-            "MATCH (n) WITH n LIMIT 300 RETURN count(*) AS c",
-        ] {
+        for q in queries {
             let got = run(&fx, "crm", q, &p, None)
                 .unwrap_or_else(|e| panic!("{} {q}: {e}", kind == Kind::Redshift));
             let n = if q.contains("count") {
@@ -1837,6 +2100,9 @@ fn reopen_failed(damage: impl FnOnce(&Path)) {
         "MATCH (c:Customer)-[r]-(x) RETURN count(*) AS n",
         "MATCH (a)-[r]->(b) RETURN type(r) AS t, count(*) AS n",
         "MATCH (c:Customer) OPTIONAL MATCH (c)-[r]-(x) RETURN count(x) AS n",
+        // Two hops through links, typed and untyped.
+        "MATCH (o1:Order)-[:PLACED_BY]->(c)<-[:PLACED_BY]-(o2:Order) RETURN count(*) AS n",
+        "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) RETURN count(*) AS n",
     ] {
         match run(&fx, "crm", q, &p, None) {
             Err(ExecError::External { code, .. }) => {
