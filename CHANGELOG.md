@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.36.0-beta.1 — experimental candidate
+
 - Virtual graphs: table-level ACL. Each `acl` field of a label may be a
   constant, `{"const": [...]}`, mixed with column fields. When every field is a
   constant, the reader's visibility is decided once per label: a hidden label
