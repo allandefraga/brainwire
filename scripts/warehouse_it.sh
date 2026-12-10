@@ -69,9 +69,9 @@ cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwir
 # row cap to 2 (a copy ignores it), which would fail the live tests above.
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
   materialize::tests::warehouse_ materialize::tests::a_warehouse_ --nocapture 2>&1 | tee -a "$LOG"
-# The row cap is process-wide: this test runs alone.
+# The row cap is process-wide: these tests (all with the same cap) run in a process of their own.
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
-  engine::hybrid_tests::capped_untyped_limit_on_a_warehouse_answers --exact --nocapture 2>&1 | tee -a "$LOG"
+  engine::hybrid_tests::capped_ --nocapture 2>&1 | tee -a "$LOG"
 ! grep -q '^skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
 
 # Only the simple query protocol: the extended protocol logs `execute`, `bind` or `parse`

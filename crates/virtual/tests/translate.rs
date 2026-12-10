@@ -1616,6 +1616,19 @@ mod warehouse {
             false,
         );
         assert_eq!(scan(&t, "customers").limit, None);
+        // An unmapped property is null: the test is constant and the LIMIT still goes.
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.__schema_marker IS NULL RETURN c LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, Some(5), "{}", t.sql);
+        let t = wh(
+            "MATCH (c:Customer) WHERE c.__schema_marker IS NOT NULL RETURN c LIMIT 5",
+            &[],
+            false,
+        );
+        assert_eq!(scan(&t, "customers").limit, None, "{}", t.sql);
     }
 
     #[test]

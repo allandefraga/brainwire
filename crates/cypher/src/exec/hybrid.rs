@@ -3,7 +3,9 @@
 //!
 //! The planner splits each `MATCH` into stored patterns (planned as today) and one virtual
 //! island, which becomes an [`Op::Remote`]: a fragment the attachment runs as SQL. An island
-//! reaches the stored side through at most one link, whose stored endpoint is the boundary.
+//! reaches the stored side through at most two links: the first link's stored endpoint is the
+//! boundary, a second one's (stored, virtual, stored) is probed by key per fragment row. Two
+//! links of two attached graphs (virtual, stored, virtual) cut the `MATCH` at the stored node.
 //! A bind join sends the boundary keys of buffered rows in batches; a virtual anchor runs the
 //! fragment first and probes the stored primary key per row. Virtual nodes and relationships
 //! live in a per-RUN arena: `NodeId`s of partition 511 and relationships of type
@@ -713,9 +715,12 @@ pub(super) struct RemotePlan {
     pub bind: bool,
     /// Per returned island variable: its slot (`None`: hidden, only rechecked).
     pub outputs: Vec<Option<usize>>,
-    /// The link's relationship variable index in `outputs`, and whether the stored endpoint
-    /// is its source.
-    pub link: Option<(usize, bool)>,
+    /// Per link relationship variable: its index in `outputs`, whether the stored endpoint is
+    /// its source, and whether that endpoint is the [`Extra`] end (else the boundary).
+    pub links: Vec<(usize, bool, bool)>,
+    /// A second link's stored end (stored, virtual, stored): its key is the fragment's second
+    /// column, probed per row.
+    pub extra: Option<Extra>,
     pub optional: bool,
     /// Slots this operator binds; `OPTIONAL MATCH` sets them to null on no match.
     pub binds: Vec<usize>,
@@ -748,6 +753,12 @@ pub(super) struct PartialItem {
     pub slot: usize,
     pub columns: usize,
     pub star: bool,
+}
+
+pub(super) struct Extra {
+    pub end: Boundary,
+    /// Bound by an earlier clause: the probed node must be that one.
+    pub bound: bool,
 }
 
 pub(super) struct Boundary {
@@ -801,13 +812,35 @@ fn split_key(remote: &RemotePlan, mut row: Vec<Out>) -> (Option<String>, Vec<Out
     }
 }
 
-/// Interns a fragment row's nodes and relationships; `stored` is the boundary's stored node,
-/// the link's stored endpoint.
+/// The other stored end of a fragment row (its next column, when the operator has one),
+/// probed by key: `None` drops the row (no such stored node, or the reader cannot see it).
+/// Whether it is the node an earlier clause bound is [`bind`]'s check.
+fn extra_end(
+    ctx: &Context<'_, '_>,
+    remote: &RemotePlan,
+    outs: &mut Vec<Out>,
+) -> Result<Option<Option<NodeId>>, ExecError> {
+    let Some(x) = &remote.extra else {
+        return Ok(Some(None));
+    };
+    if outs.is_empty() {
+        return Ok(None);
+    }
+    Ok(match outs.remove(0) {
+        Out::Value(Value::Str(k)) => probe(ctx, &x.end.label, &k)?.map(Some),
+        _ => None,
+    })
+}
+
+/// Interns a fragment row's nodes and relationships; `stored` is the boundary's stored node and
+/// `extra` the other stored end, the links' stored endpoints. The other end, when there is one,
+/// is the last value.
 fn convert(
     ctx: &Context<'_, '_>,
     remote: &RemotePlan,
     outs: Vec<Out>,
     stored: Option<NodeId>,
+    extra: Option<NodeId>,
 ) -> Result<Vec<Val>, ExecError> {
     let run = run_of(ctx)?;
     let mut arena = run.arena.borrow_mut();
@@ -824,9 +857,15 @@ fn convert(
     }
     for (i, o) in outs.into_iter().enumerate() {
         if let Out::Relationship(r) = o {
+            let link = remote.links.iter().find(|(index, ..)| *index == i);
             let end = |element: &Option<String>, stored_side: bool| -> Result<NodeId, ExecError> {
                 if stored_side {
-                    return stored
+                    let node = if link.is_some_and(|l| l.2) {
+                        extra
+                    } else {
+                        stored
+                    };
+                    return node
                         .ok_or_else(|| ExecError::Semantic("link without its stored node".into()));
                 }
                 element
@@ -836,9 +875,8 @@ fn convert(
                         ExecError::Semantic("virtual endpoint not in the fragment".into())
                     })
             };
-            let link = remote.link.filter(|(index, _)| *index == i);
-            let start = end(&r.start_element_id, link.is_some_and(|(_, s)| s))?;
-            let finish = end(&r.end_element_id, link.is_some_and(|(_, s)| !s))?;
+            let start = end(&r.start_element_id, link.is_some_and(|l| l.1))?;
+            let finish = end(&r.end_element_id, link.is_some_and(|l| !l.1))?;
             let (rel, bytes) = arena.rel(r, start, finish);
             charged += bytes;
             values[i] = Val::Rel(rel);
@@ -849,6 +887,7 @@ fn convert(
     }
     drop(arena);
     ctx.budget.retain(charged)?;
+    values.extend(extra.map(Val::Node));
     Ok(values)
 }
 
@@ -857,11 +896,19 @@ fn bind(
     ctx: &Context<'_, '_>,
     remote: &RemotePlan,
     mut row: Row,
-    values: Vec<Val>,
+    mut values: Vec<Val>,
     stored: Option<NodeId>,
 ) -> Result<Option<Row>, ExecError> {
     if let (Some(b), Some(id)) = (&remote.boundary, stored) {
         row[b.slot] = Val::Node(id);
+    }
+    if let Some(x) = &remote.extra {
+        let end = values.pop().unwrap_or(Val::Null);
+        if !x.bound {
+            row[x.end.slot] = end;
+        } else if row[x.end.slot] != end {
+            return Ok(None);
+        }
     }
     for (slot, value) in remote.outputs.iter().zip(values) {
         if let Some(slot) = slot {
@@ -1166,9 +1213,12 @@ fn join(
             &control,
             &mut |out| {
                 ctx.budget.tick()?;
-                let (key, outs) = split_key(remote, out);
+                let (key, mut outs) = split_key(remote, out);
                 let Some(key) = key else { return Ok(true) };
                 let Some((id, rows)) = by_key.get(key.as_str()) else {
+                    return Ok(true);
+                };
+                let Some(extra) = extra_end(ctx, remote, &mut outs)? else {
                     return Ok(true);
                 };
                 if !remote.partial.is_empty() {
@@ -1177,7 +1227,7 @@ fn join(
                     matched.entry(key).or_default().push(values);
                     return Ok(true);
                 }
-                let values = convert(ctx, remote, outs, Some(*id))?;
+                let values = convert(ctx, remote, outs, Some(*id), extra)?;
                 if !streams {
                     ctx.budget.retain(Budget::row_bytes(&values))?;
                     matched.entry(key).or_default().push(values);
@@ -1290,8 +1340,11 @@ fn anchor(
             &control,
             &mut |out| {
                 ctx.budget.tick()?;
-                let (key, outs) = split_key(remote, out);
+                let (key, mut outs) = split_key(remote, out);
                 let Ok(stored) = resolve(key)? else {
+                    return Ok(true);
+                };
+                let Some(extra) = extra_end(ctx, remote, &mut outs)? else {
                     return Ok(true);
                 };
                 if !remote.partial.is_empty() {
@@ -1304,7 +1357,7 @@ fn anchor(
                     }
                     return emitted(paused(&control, ctx, || emit(next)), &mut stop);
                 }
-                let values = convert(ctx, remote, outs, stored)?;
+                let values = convert(ctx, remote, outs, stored, extra)?;
                 if !streams {
                     pending.push((stored, values));
                     return Ok(true);
@@ -1876,6 +1929,92 @@ fn and_all(mut list: Vec<Expr>) -> Option<Expr> {
     )
 }
 
+/// The label of each virtual node variable of `patterns` that names exactly one attached label:
+/// its table carries that label only (one table, one label), so `labels(v)` is `[label]`.
+fn known_labels(
+    run: &Run,
+    catalog: &Catalog,
+    patterns: &[Pattern],
+    classified: &[Classified],
+) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (p, (nodes, _)) in patterns.iter().zip(classified) {
+        for (n, b) in node_pats(p).zip(nodes) {
+            let (Some(v), Some(Back::Virtual)) = (&n.var, b) else {
+                continue;
+            };
+            let label = match n.labels.as_slice() {
+                [l] if virtual_label(run, catalog, l) => Some(l.clone()),
+                [] => continue,
+                _ => None,
+            };
+            let entry = out.entry(v.clone()).or_insert(label.clone());
+            if *entry != label {
+                *entry = None;
+            }
+        }
+    }
+    out.into_iter()
+        .filter_map(|(v, l)| l.map(|l| (v, l)))
+        .collect()
+}
+
+/// `e` with each label test of a `known` variable (`v:X`, `'X' IN labels(v)`) replaced by its
+/// value, then `NOT`, `AND` and `OR` over those values simplified. Only values certain for
+/// every row of the branch are folded; everything else stays as written.
+fn fold_labels(e: &Expr, known: &BTreeMap<String, String>) -> Expr {
+    let lit = |b: bool| Expr::Literal(Value::Bool(b));
+    let label_of = |a: &Expr| match a {
+        Expr::Var(v) => known.get(v),
+        _ => None,
+    };
+    let as_bool = |e: &Expr| match e {
+        Expr::Literal(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    match e {
+        Expr::HasLabels(a, labels) => match label_of(a) {
+            Some(l) => lit(labels.iter().all(|x| x == l)),
+            None => e.clone(),
+        },
+        Expr::In(a, b) => match (a.as_ref(), b.as_ref()) {
+            (
+                Expr::Literal(Value::Str(s)),
+                Expr::Call {
+                    name,
+                    distinct: false,
+                    args,
+                },
+            ) if name == "labels" && args.len() == 1 => match label_of(&args[0]) {
+                Some(l) => lit(s == l),
+                None => e.clone(),
+            },
+            _ => e.clone(),
+        },
+        Expr::Not(a) => {
+            let a = fold_labels(a, known);
+            match as_bool(&a) {
+                Some(b) => lit(!b),
+                None => Expr::Not(Box::new(a)),
+            }
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            let and = matches!(e, Expr::And(..));
+            let (a, b) = (fold_labels(a, known), fold_labels(b, known));
+            // false AND x is false, true OR x is true (also when x is null); the neutral
+            // value leaves the other side.
+            match (as_bool(&a), as_bool(&b)) {
+                (Some(v), _) | (_, Some(v)) if v != and => lit(v),
+                (Some(_), _) => b,
+                (_, Some(_)) => a,
+                _ if and => Expr::And(Box::new(a), Box::new(b)),
+                _ => Expr::Or(Box::new(a), Box::new(b)),
+            }
+        }
+        _ => e.clone(),
+    }
+}
+
 fn return_item(expr: Expr, name: &str) -> ReturnItem {
     ReturnItem {
         expr,
@@ -1894,6 +2033,10 @@ enum Choice {
 
 /// Completions of one ambiguous `MATCH` are bounded: each is one more plan to run per row.
 const MAX_ALTERNATIVES: usize = 64;
+
+/// The "attached graph" of a completion that reads two, through a stored node between their
+/// links ([`cross_cut`]): each part names its own.
+const SPANS: usize = usize::MAX;
 
 /// A `MATCH` whose unlabeled nodes or untyped relationships range over several backings: one
 /// branch per backing (stored, each attached graph, each link). Every input row goes through
@@ -2257,13 +2400,16 @@ impl Planner<'_, '_, '_> {
                     return Err(unsupported("one MATCH reading two attached graphs"));
                 }
                 // A completion whose names span two attached graphs matches nothing when one
-                // island holds both; across islands it matches, and one MATCH reads one graph.
+                // island holds both. Across islands it matches: a stored node between links of
+                // the two graphs joins them (cut there when planned, each part on one graph);
+                // otherwise one MATCH reads one graph.
                 match names_graph(&pats, &cl) {
                     Ok(named) => completions.push((pats, cl, named)),
-                    Err(()) if !island_spans(run, catalog, &pats, &cl) => {
-                        return Err(unsupported("one MATCH reading two attached graphs"));
+                    Err(()) if island_spans(run, catalog, &pats, &cl) => {}
+                    Err(()) if cuts_into_one_graph_each(run, &pats, &cl, names_graph) => {
+                        completions.push((pats, cl, Some(SPANS)))
                     }
-                    Err(()) => {}
+                    Err(()) => return Err(unsupported("one MATCH reading two attached graphs")),
                 }
             }
             // The next combination.
@@ -2349,17 +2495,26 @@ impl Planner<'_, '_, '_> {
                     &mut branch_scope,
                 )?)]
             };
-            for v in self.virtual_vars.difference(&virtual_before) {
-                *virtual_in.entry(v.clone()).or_default() += 1;
-            }
             for (k, v) in branch_scope {
                 merged.entry(k).or_insert(v);
+            }
+            // A branch whose label tests fail for its labels matches nothing.
+            let never = virtual_part
+                && where_.is_some_and(|w| {
+                    let known = known_labels(run, catalog, pats, cl);
+                    matches!(fold_labels(w, &known), Expr::Literal(Value::Bool(false)))
+                });
+            if never {
+                continue;
+            }
+            for v in self.virtual_vars.difference(&virtual_before) {
+                *virtual_in.entry(v.clone()).or_default() += 1;
             }
             branches.push(ops);
         }
         self.virtual_vars = virtual_before;
         for (v, n) in virtual_in {
-            if n < planned.len() {
+            if n < branches.len() {
                 self.mixed_vars.insert(v.clone());
             }
             self.virtual_vars.insert(v);
@@ -2467,11 +2622,17 @@ impl Planner<'_, '_, '_> {
                 "a hybrid MATCH outside a hybrid graph".into(),
             ));
         };
+        if let Some((pi, i)) = cross_cut(run, patterns, classified) {
+            return self.split_at(optional, patterns, classified, (pi, i), where_, scope);
+        }
         // Split each pattern into stored chains and island chains.
         let mut stored_patterns: Vec<Pattern> = vec![];
         let mut island: Vec<Pattern> = vec![];
-        let mut boundary: Option<(NodePat, String)> = None; // (stored pattern node, var)
-        let mut link_rel: Option<(Option<String>, bool)> = None;
+        // The links' stored ends (stored pattern node, var): at most two distinct nodes.
+        let mut bounds: Vec<(NodePat, String)> = vec![];
+        // Per link: its relationship variable, whether the stored end is its source, and the
+        // stored end's variable.
+        let mut link_rels: Vec<(Option<String>, bool, String)> = vec![];
         let name = |this: &mut Self, prefix: &str| {
             this.hidden += 1;
             format!(" {prefix}{}", this.hidden)
@@ -2491,8 +2652,8 @@ impl Planner<'_, '_, '_> {
                     stored_label,
                 }) = h
                 {
-                    if boundary.is_some() {
-                        return Err(unsupported("more than one link in a MATCH"));
+                    if link_rels.len() == 2 {
+                        return Err(unsupported("more than two links in a MATCH"));
                     }
                     let stored_index = if nodes[i] == Some(Back::Stored) {
                         i
@@ -2510,8 +2671,14 @@ impl Planner<'_, '_, '_> {
                     if n.labels.len() != 1 {
                         return Err(unsupported("a link endpoint without its stored label"));
                     }
-                    boundary = Some((n, var));
-                    link_rel = Some((p.hops[i].0.var.clone(), *stored_is_source));
+                    match bounds.iter().find(|(_, v)| *v == var) {
+                        Some((b, _)) if b.labels != n.labels => {
+                            return Err(unsupported("a stored node linked under two labels"))
+                        }
+                        Some(_) => {}
+                        None => bounds.push((n, var.clone())),
+                    }
+                    link_rels.push((p.hops[i].0.var.clone(), *stored_is_source, var));
                 }
             }
             // Stored chains: maximal runs of stored hops; lone stored nodes stay as patterns.
@@ -2575,8 +2742,23 @@ impl Planner<'_, '_, '_> {
                         .map(|h| (p.hops[h].0.clone(), chain_nodes[h - start + 1].clone()))
                         .collect(),
                 };
-                // The translator joins the stored endpoint through the link: put it last.
-                if nodes[start] == Some(Back::Stored) {
+                // The translator reaches a stored endpoint through its link only: a chain never
+                // starts on one. Stored at both ends: two patterns from the first virtual node.
+                if nodes[start] == Some(Back::Stored) && nodes[end] == Some(Back::Stored) {
+                    let k = (start..=end)
+                        .position(|i| nodes[i] == Some(Back::Virtual))
+                        .expect("a link reaches a virtual node");
+                    island.push(reversed(&Pattern {
+                        path: None,
+                        start: chain.start.clone(),
+                        hops: chain.hops[..k].to_vec(),
+                    }));
+                    chain = Pattern {
+                        path: None,
+                        start: chain_nodes[k].clone(),
+                        hops: chain.hops[k..].to_vec(),
+                    };
+                } else if nodes[start] == Some(Back::Stored) {
                     chain = reversed(&chain);
                 }
                 island.push(chain);
@@ -2596,13 +2778,40 @@ impl Planner<'_, '_, '_> {
                 }
             }
         }
-        // Island variables: virtual nodes and relationships (not the boundary).
+        // Two stored ends: the boundary (the bind join's key, or the probed one) is the end
+        // bound earlier or anchored by properties; the other is probed by key per fragment row.
+        if let [(a, va), (b, vb)] = bounds.as_slice() {
+            let rank = |n: &NodePat, v: &String| (scope.contains_key(v), !n.props.is_empty());
+            if rank(b, vb) > rank(a, va) {
+                bounds.swap(0, 1);
+            }
+        }
+        let extra = bounds.get(1).cloned();
+        let boundary = bounds.into_iter().next();
         let boundary_var = boundary.as_ref().map(|(_, v)| v.clone());
+        let extra_var = extra.as_ref().map(|(_, v)| v.clone());
+        let extra_bound = extra_var.as_ref().is_some_and(|v| scope.contains_key(v));
+        // Stored patterns that read the other end run once the fragment bound it; its lone
+        // label pattern is the probe itself.
+        let mut late_patterns = vec![];
+        if let Some((n, v)) = &extra {
+            let reads = |p: &Pattern| node_pats(p).any(|x| x.var.as_ref() == Some(v));
+            stored_patterns.retain(|p| {
+                !(p.hops.is_empty()
+                    && reads(p)
+                    && p.start.props.is_empty()
+                    && p.start.labels == n.labels)
+            });
+            (late_patterns, stored_patterns) = stored_patterns.into_iter().partition(reads);
+        }
+        // Island variables: virtual nodes and relationships (not the stored ends).
         let mut island_vars: Vec<(String, Kind)> = vec![];
         for p in &island {
             for n in node_pats(p) {
                 if let Some(v) = &n.var {
-                    if Some(v) != boundary_var.as_ref() && !island_vars.iter().any(|(x, _)| x == v)
+                    if Some(v) != boundary_var.as_ref()
+                        && Some(v) != extra_var.as_ref()
+                        && !island_vars.iter().any(|(x, _)| x == v)
                     {
                         if scope.contains_key(v) {
                             return Err(unsupported(format!(
@@ -2648,7 +2857,10 @@ impl Planner<'_, '_, '_> {
         // Stored pattern variables enter the scope through `match_clause` below; check the
         // WHERE against the full scope first.
         let mut full = scope.clone();
-        for p in &stored_patterns {
+        if let Some(v) = &extra_var {
+            full.entry(v.clone()).or_insert(Kind::Node);
+        }
+        for p in stored_patterns.iter().chain(&late_patterns) {
             for n in node_pats(p) {
                 if let Some(v) = &n.var {
                     full.entry(v.clone()).or_insert(Kind::Node);
@@ -2670,7 +2882,11 @@ impl Planner<'_, '_, '_> {
         let mut conjunct_list = vec![];
         if let Some(predicate) = where_ {
             self.predicate(predicate, &full)?;
-            conjuncts_of(predicate.clone(), &mut conjunct_list);
+            // Label tests of single-label virtual nodes are decided here: what is left may be
+            // pushable, and a fragment with no local filter can carry a LIMIT.
+            let known = known_labels(run, self.ctx.catalog, patterns, classified);
+            conjuncts_of(fold_labels(predicate, &known), &mut conjunct_list);
+            conjunct_list.retain(|c| !matches!(c, Expr::Literal(Value::Bool(true))));
         }
         let island_set: BTreeSet<String> = island_vars.iter().map(|(v, _)| v.clone()).collect();
         let mut pushed = vec![];
@@ -2684,6 +2900,33 @@ impl Planner<'_, '_, '_> {
                 local.push(c);
             }
         }
+        // Variables bound only after the fragment: the other stored end and what the stored
+        // patterns reading it add.
+        let mut late: BTreeSet<String> = BTreeSet::new();
+        if let Some(v) = &extra_var {
+            if !extra_bound {
+                late.insert(v.clone());
+            }
+            let early: BTreeSet<&String> = stored_patterns
+                .iter()
+                .flat_map(|p| {
+                    node_pats(p)
+                        .filter_map(|n| n.var.as_ref())
+                        .chain(p.hops.iter().filter_map(|(r, _)| r.var.as_ref()))
+                })
+                .collect();
+            for p in &late_patterns {
+                let vars = node_pats(p)
+                    .filter_map(|n| n.var.as_ref())
+                    .chain(p.hops.iter().filter_map(|(r, _)| r.var.as_ref()))
+                    .chain(p.path.as_ref());
+                for v in vars {
+                    if !before.contains_key(v) && !early.contains(v) {
+                        late.insert(v.clone());
+                    }
+                }
+            }
+        }
         // Rule 4: the start side.
         let bound_before = boundary_var
             .as_ref()
@@ -2694,8 +2937,10 @@ impl Planner<'_, '_, '_> {
             Some(_) => {
                 // The trial sees the WHERE conjuncts on stored variables, so an anchor written
                 // as `WHERE c.entity_id = $k` counts like `{entity_id: $k}`.
-                let stored_names: BTreeSet<&String> =
-                    full.keys().filter(|k| !island_set.contains(*k)).collect();
+                let stored_names: BTreeSet<&String> = full
+                    .keys()
+                    .filter(|k| !island_set.contains(*k) && !late.contains(*k))
+                    .collect();
                 let stored_only: Vec<Expr> = local
                     .iter()
                     .filter(|c| {
@@ -2723,7 +2968,7 @@ impl Planner<'_, '_, '_> {
         // OPTIONAL MATCH: the island is optional for rows whose stored side is already bound;
         // new stored variables would need the whole pattern optional at once.
         if optional
-            && !stored_patterns.iter().all(|p| {
+            && !stored_patterns.iter().chain(&late_patterns).all(|p| {
                 p.hops.is_empty()
                     && p.start.props.is_empty()
                     && p.start.var.as_ref().is_some_and(|v| before.contains_key(v))
@@ -2735,6 +2980,7 @@ impl Planner<'_, '_, '_> {
         }
         if optional {
             stored_patterns.clear();
+            late_patterns.clear();
         }
         // The fragment query.
         let mut items = vec![];
@@ -2744,8 +2990,14 @@ impl Planner<'_, '_, '_> {
                 "bw_key",
             ));
         }
+        if let Some(v) = &extra_var {
+            items.push(return_item(
+                Expr::Prop(Box::new(Expr::Var(v.clone())), "entity_id".into()),
+                "bw_key2",
+            ));
+        }
         let mut outputs = vec![];
-        let mut link = None;
+        let mut links = vec![];
         let mut binds = vec![];
         for (v, _) in &island_vars {
             let slot = if v.starts_with(' ') {
@@ -2753,9 +3005,13 @@ impl Planner<'_, '_, '_> {
             } else {
                 Some(self.vars.add(v))
             };
-            if let Some((Some(rv), stored_is_source)) = &link_rel {
-                if rv == v {
-                    link = Some((outputs.len(), *stored_is_source));
+            for (rv, stored_is_source, end) in &link_rels {
+                if rv.as_ref() == Some(v) {
+                    links.push((
+                        outputs.len(),
+                        *stored_is_source,
+                        Some(end) == extra_var.as_ref(),
+                    ));
                 }
             }
             if let Some(s) = slot {
@@ -2768,7 +3024,8 @@ impl Planner<'_, '_, '_> {
         let graph = island_graph(run, self.ctx.catalog, &island, boundary_var.as_deref())?
             .or(graph)
             .unwrap_or(0);
-        let projection = self.island_projection(&island, boundary_var.as_deref());
+        let ends: BTreeSet<String> = boundary_var.iter().chain(&extra_var).cloned().collect();
+        let projection = self.island_projection(&island, &ends);
         let query = Query {
             clauses: vec![
                 Clause::Match {
@@ -2796,7 +3053,8 @@ impl Planner<'_, '_, '_> {
             boundary: None,
             bind,
             outputs,
-            link,
+            links,
+            extra: None,
             optional,
             binds,
             filter: vec![],
@@ -2808,14 +3066,31 @@ impl Planner<'_, '_, '_> {
             graph,
             later: false,
         };
+        // The other stored end: probed by key per fragment row, compared when bound earlier.
+        if let Some((n, var)) = &extra {
+            let slot = self.vars.add(var);
+            if !extra_bound {
+                remote.binds.push(slot);
+                scope.insert(var.clone(), Kind::Node);
+            }
+            remote.extra = Some(Extra {
+                end: Boundary {
+                    slot,
+                    var: var.clone(),
+                    label: n.labels[0].clone(),
+                },
+                bound: extra_bound,
+            });
+        }
         let mut ops = vec![];
         match (&boundary, bind) {
             (Some((_, var)), true) => {
                 // Stored first, then the bind join; conjuncts on stored variables only run in
-                // the stored match, the rest after the island is bound.
+                // the stored match, the rest after the island is bound (and after the stored
+                // patterns reading the other end, when there are some).
                 let stored_names: BTreeSet<String> = full
                     .keys()
-                    .filter(|k| !island_set.contains(*k))
+                    .filter(|k| !island_set.contains(*k) && !late.contains(*k))
                     .cloned()
                     .collect();
                 let (stored_only, rest): (Vec<Expr>, Vec<Expr>) =
@@ -2840,8 +3115,18 @@ impl Planner<'_, '_, '_> {
                     var: var.clone(),
                     label: boundary.as_ref().expect("checked").0.labels[0].clone(),
                 });
-                remote.filter.extend(rest);
-                ops.push(Op::Remote(Box::new(remote)));
+                if late_patterns.is_empty() {
+                    remote.filter.extend(rest);
+                    ops.push(Op::Remote(Box::new(remote)));
+                } else {
+                    ops.push(Op::Remote(Box::new(remote)));
+                    ops.push(Op::Match(self.match_clause(
+                        false,
+                        &late_patterns,
+                        and_all(rest).as_ref(),
+                        scope,
+                    )?));
+                }
             }
             (Some((n, var)), false) => {
                 // Virtual anchor: the fragment first, the boundary probed by key, then the
@@ -2855,6 +3140,7 @@ impl Planner<'_, '_, '_> {
                 remote.binds.push(slot);
                 scope.insert(var.clone(), Kind::Node);
                 ops.push(Op::Remote(Box::new(remote)));
+                stored_patterns.extend(late_patterns);
                 ops.push(Op::Match(self.match_clause(
                     false,
                     &stored_patterns,
@@ -2879,19 +3165,149 @@ impl Planner<'_, '_, '_> {
                 }
             }
         }
-        if let Some(v) = boundary_var.filter(|v| v.starts_with(' ')) {
-            scope.remove(&v);
+        for v in boundary_var.iter().chain(&extra_var) {
+            if v.starts_with(' ') {
+                scope.remove(v);
+            }
         }
         Ok(ops)
     }
 }
 
+/// A stored node between links of two attached graphs (virtual, stored, virtual): `(pattern,
+/// node)`. One fragment reads one attached graph, so the `MATCH` is cut there.
+fn cross_cut(run: &Run, patterns: &[Pattern], classified: &[Classified]) -> Option<(usize, usize)> {
+    let owner = |r: &RelPat| r.types.first().and_then(|t| run.owner(t));
+    for (pi, (p, (nodes, hops))) in patterns.iter().zip(classified).enumerate() {
+        for i in 1..hops.len() {
+            let links = matches!(hops[i - 1], Some(Hop::Link { .. }))
+                && matches!(hops[i], Some(Hop::Link { .. }));
+            if links
+                && nodes[i] == Some(Back::Stored)
+                && owner(&p.hops[i - 1].0) != owner(&p.hops[i].0)
+            {
+                return Some((pi, i));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `patterns` cut at their [`cross_cut`] leave each part naming at most one attached
+/// graph ([`Planner::split_at`] plans the parts as two `MATCH`es).
+fn cuts_into_one_graph_each(
+    run: &Run,
+    patterns: &[Pattern],
+    classified: &[Classified],
+    names_graph: impl Fn(&[Pattern], &[Classified]) -> Result<Option<usize>, ()>,
+) -> bool {
+    let Some((pi, i)) = cross_cut(run, patterns, classified) else {
+        return false;
+    };
+    let p = &patterns[pi];
+    let (nodes, hops) = &classified[pi];
+    let mut first = patterns.to_vec();
+    first[pi].hops.truncate(i);
+    let mut first_cl = classified.to_vec();
+    first_cl[pi] = (nodes[..=i].to_vec(), hops[..i].to_vec());
+    let tail = Pattern {
+        path: None,
+        start: p.hops[i - 1].1.clone(),
+        hops: p.hops[i..].to_vec(),
+    };
+    let tail_cl = (nodes[i..].to_vec(), hops[i..].to_vec());
+    names_graph(&first, &first_cl).is_ok()
+        && names_graph(std::slice::from_ref(&tail), std::slice::from_ref(&tail_cl)).is_ok()
+}
+
 impl Planner<'_, '_, '_> {
+    /// Plans a `MATCH` cut at stored node `i` of pattern `pi` ([`cross_cut`]): the part up to
+    /// the node, then the rest as a bind join from it. Relationships of the two parts are of
+    /// different attached graphs (the rest has no stored one), so they never repeat.
+    fn split_at(
+        &mut self,
+        optional: bool,
+        patterns: &[Pattern],
+        classified: &[Classified],
+        (pi, i): (usize, usize),
+        where_: Option<&Expr>,
+        scope: &mut Scope,
+    ) -> Result<Vec<Op>, ExecError> {
+        if optional {
+            return Err(unsupported(
+                "OPTIONAL MATCH through links of two attached graphs",
+            ));
+        }
+        let p = &patterns[pi];
+        if p.path.is_some() {
+            return Err(unsupported("a path variable through a virtual island"));
+        }
+        let mut middle = p.hops[i - 1].1.clone();
+        let hidden = middle.var.is_none();
+        if hidden {
+            self.hidden += 1;
+            middle.var = Some(format!(" bwc{}", self.hidden));
+        }
+        let var = middle.var.clone().expect("named above");
+        let mut head_hops = p.hops[..i].to_vec();
+        head_hops[i - 1].1 = middle.clone();
+        let tail = Pattern {
+            path: None,
+            start: middle,
+            hops: p.hops[i..].to_vec(),
+        };
+        let (nodes, hops) = &classified[pi];
+        let mut first = patterns.to_vec();
+        first[pi] = Pattern {
+            path: None,
+            start: p.start.clone(),
+            hops: head_hops,
+        };
+        let mut first_cl = classified.to_vec();
+        first_cl[pi] = (nodes[..=i].to_vec(), hops[..i].to_vec());
+        let rest_cl = vec![(nodes[i..].to_vec(), hops[i..].to_vec())];
+        // Conjuncts reading the rest's variables wait for it.
+        let mut later_vars = BTreeSet::new();
+        for n in node_pats(&tail).skip(1) {
+            later_vars.extend(n.var.clone());
+        }
+        later_vars.extend(tail.hops.iter().filter_map(|(r, _)| r.var.clone()));
+        let mut conjuncts = vec![];
+        if let Some(w) = where_ {
+            conjuncts_of(w.clone(), &mut conjuncts);
+        }
+        let (rest_where, first_where): (Vec<Expr>, Vec<Expr>) =
+            conjuncts.into_iter().partition(|c| reads(c, &later_vars));
+        let mut ops = self.split(
+            false,
+            &first,
+            &first_cl,
+            and_all(first_where).as_ref(),
+            scope,
+            None,
+        )?;
+        if hidden {
+            scope.insert(var.clone(), Kind::Node);
+        }
+        ops.extend(self.split(
+            false,
+            std::slice::from_ref(&tail),
+            &rest_cl,
+            and_all(rest_where).as_ref(),
+            scope,
+            None,
+        )?);
+        if hidden {
+            scope.remove(&var);
+        }
+        Ok(ops)
+    }
+
     /// Per label and type of an island, the properties its fragment must return: what the
     /// query reads of each variable, plus the island's own pattern properties (they filter in
     /// SQL). Nothing is trimmed when a node has no label or a hop no type (its table is the
     /// translator's to infer), or for a label read whole anywhere in the island.
-    fn island_projection(&self, island: &[Pattern], boundary: Option<&str>) -> Kept {
+    fn island_projection(&self, island: &[Pattern], ends: &BTreeSet<String>) -> Kept {
         let mut keep: Kept = BTreeMap::new();
         let mut whole = BTreeSet::new();
         let mut add = |names: &[String], var: Option<&String>, props: &[(String, Expr)]| {
@@ -2909,7 +3325,7 @@ impl Planner<'_, '_, '_> {
         };
         for p in island {
             for n in node_pats(p) {
-                if n.var.is_some() && n.var.as_deref() == boundary {
+                if n.var.as_ref().is_some_and(|v| ends.contains(v)) {
                     continue;
                 }
                 if n.labels.len() != 1 {
@@ -2953,7 +3369,11 @@ impl Planner<'_, '_, '_> {
             let Some(agg) = &mut p.aggregate else {
                 continue;
             };
-            if !r.filter.is_empty() || r.boundary.is_none() || !r.partial.is_empty() {
+            if !r.filter.is_empty()
+                || r.boundary.is_none()
+                || r.extra.is_some()
+                || !r.partial.is_empty()
+            {
                 continue;
             }
             if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
@@ -2986,7 +3406,7 @@ impl Planner<'_, '_, '_> {
             };
             projection.items.truncate(1);
             r.outputs.clear();
-            r.link = None;
+            r.links.clear();
             for (spec, (kind, exprs)) in agg.aggs.iter_mut().zip(items) {
                 self.hidden += 1;
                 let name = format!(" bwp{}", self.hidden);

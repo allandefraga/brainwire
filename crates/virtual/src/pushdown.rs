@@ -166,6 +166,8 @@ fn conjuncts(e: &SqlExpr, out: &mut Vec<SqlExpr>) {
             conjuncts(l, out);
             conjuncts(r, out);
         }
+        // Always true: nothing to push, and nothing kept local.
+        SqlExpr::Bool(true) => {}
         e => out.push(e.clone()),
     }
 }

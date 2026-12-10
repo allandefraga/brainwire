@@ -373,7 +373,7 @@ mod runtime {
     use crate::translate::ScalarKind;
     use brainwire_core::acl::ReadVisibility;
     use brainwire_core::value::Value;
-    use brainwire_cypher::ast::{Clause, Query};
+    use brainwire_cypher::ast::{Clause, NodePat, Query};
     use brainwire_cypher::exec::hybrid::{
         AttachedType, Attachments, ColumnKind, FragmentControl, FragmentExplain, Kept,
     };
@@ -890,7 +890,9 @@ mod runtime {
     }
 
     /// Whether the stored-key column of the link a fragment reads (if any) is an integer.
-    fn integer_key(open: &Open, query: &Query) -> bool {
+    /// Whether the link reaching the stored endpoint `boundary` (any link when `None`) keys
+    /// it by an integer column.
+    fn integer_key(open: &Open, query: &Query, boundary: Option<&str>) -> bool {
         query
             .clauses
             .iter()
@@ -899,7 +901,18 @@ mod runtime {
                 _ => None,
             })
             .flatten()
-            .flat_map(|p| p.hops.iter().flat_map(|(r, _)| r.types.iter()))
+            .flat_map(|p| {
+                let nodes: Vec<&NodePat> = std::iter::once(&p.start)
+                    .chain(p.hops.iter().map(|(_, n)| n))
+                    .collect();
+                p.hops.iter().enumerate().filter_map(move |(i, (r, _))| {
+                    let ends = [nodes[i], nodes[i + 1]];
+                    boundary
+                        .is_none_or(|b| ends.iter().any(|n| n.var.as_deref() == Some(b)))
+                        .then_some(r)
+                })
+            })
+            .flat_map(|r| r.types.iter())
             .find_map(|t| open.integer_keys.get(t).copied())
             .unwrap_or(false)
     }
@@ -1068,10 +1081,9 @@ mod runtime {
             control: &FragmentControl<'_>,
             row: &mut dyn FnMut(Vec<Out>) -> Result<bool, ExecError>,
         ) -> Result<(), ExecError> {
-            let _ = boundary;
             let attached = Arc::clone(&self.attached);
             let (open, txn) = self.txn(graph)?;
-            let integer = integer_key(open, query);
+            let integer = integer_key(open, query, boundary);
             let full = attached.parts[graph].fragment_mapping(query);
             let mapping = project(&full, projection);
             let mut failed = None;
@@ -1080,7 +1092,7 @@ mod runtime {
                 &open.extra,
                 query,
                 params,
-                keys.map(|k| (k, integer)),
+                keys.map(|k| (k, integer, boundary)),
                 control,
                 &mut |_| true,
                 &mut |out| match row(out) {
@@ -1137,17 +1149,24 @@ mod runtime {
             graph: usize,
             query: &Query,
             params: &BTreeMap<String, Value>,
-            _boundary: Option<&str>,
+            boundary: Option<&str>,
             keyed: bool,
             projection: &Kept,
         ) -> Result<FragmentExplain, ExecError> {
             let attached = Arc::clone(&self.attached);
             let (open, txn) = self.txn(graph)?;
-            let integer = integer_key(open, query);
+            let integer = integer_key(open, query, boundary);
             let full = attached.parts[graph].fragment_mapping(query);
             let mapping = project(&full, projection);
             let (source, snapshot, sql) = txn
-                .explain_mapped(&mapping, &open.extra, query, params, keyed, integer)
+                .explain_mapped(
+                    &mapping,
+                    &open.extra,
+                    query,
+                    params,
+                    boundary.filter(|_| keyed),
+                    integer,
+                )
                 .map_err(exec)?;
             Ok(FragmentExplain {
                 source,

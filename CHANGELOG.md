@@ -32,6 +32,21 @@
 - Hybrid graphs: a retry of an attached graph whose opener panics counts as a
   failed attempt and is retried after the backoff; the graph stayed
   "retrying now" until a restart.
+- Hybrid graphs: a label test on an unlabeled node (`NOT 'Event' IN labels(n)`,
+  `n:Order`, and `NOT`/`AND`/`OR` over them) is decided per attached label
+  when the query is planned, since a virtual node has exactly its table's
+  label. A label whose test is false is not read at all, and what is left of
+  the filter can go to SQL, so `MATCH (n) WHERE NOT 'Event' IN labels(n) AND
+  n.__schema_marker IS NULL RETURN n LIMIT 300` (and its `WITH n LIMIT 300`
+  form) sends the `LIMIT` to each table's scan instead of scanning whole
+  tables, also on a warehouse table above the row cap.
+- Hybrid graphs: a `MATCH` may cross two links. Stored, virtual, stored
+  (`(a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b)`) runs as one fragment
+  whose second stored end is looked up by key per row; virtual, stored,
+  virtual runs as one fragment on one attached graph, or is cut at the stored
+  node when the links belong to two attached graphs. Untyped two-hop patterns,
+  such as the neighbourhood `MATCH (e)-[]-(m)-[r2]-(n)`, answer instead of
+  failing with "more than one link in a MATCH". A third link is refused.
 
 ## 0.34.0-beta.1 — experimental candidate
 
