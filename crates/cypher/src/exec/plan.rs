@@ -766,6 +766,15 @@ impl Planner<'_, '_, '_> {
                     });
                 }
                 Clause::Set(items) | Clause::Remove(items) => {
+                    // REMOVE shares SET's label item, which accepts the node's own label as a
+                    // no-op; for REMOVE that would report a removal that never happens.
+                    if matches!(clause, Clause::Remove(_))
+                        && items.iter().any(|i| matches!(i, SetItem::Labels { .. }))
+                    {
+                        return Err(ExecError::Unsupported(
+                            "a node's label is fixed when it is created".into(),
+                        ));
+                    }
                     let items = self.set_items(items, &scope)?;
                     if !fuse_set_into_merge(&mut ops, &items, &self.vars) {
                         ops.push(Op::Set(items));
