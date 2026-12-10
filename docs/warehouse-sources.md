@@ -57,7 +57,27 @@ the warehouse.
 
 ## Credentials
 
-Only from the server's environment, never in the mapping or the logs.
+Never in the mapping, on disk or in the logs. A running server takes them per
+virtual graph with `CALL dbms.vgraph.setCredentials(name, {...})` (see
+[Online administration](hybrid-graphs.md#online-administration)), held in memory
+only; otherwise from the server's environment, as below.
+
+| Kind | `setCredentials` map |
+| --- | --- |
+| `redshift` | `{user, password}` |
+| `databricks`, `unity` | `{token}` or `{client_id, client_secret}`, sent only to that graph's `host`: two graphs may read two workspaces |
+| `fabric` | `{tenant_id, client_id, client_secret}` |
+| `files` on S3 | `{access_key_id, secret_access_key, session_token?}` |
+| `ducklake` | `{pg_password, s3_access_key_id, s3_secret_access_key}` (each part optional) |
+
+Online credentials are tried before the environment's and kept only once the
+source opens with them. After a restart they are gone: a graph whose source
+needs credentials and does not open from the environment has status
+`credentials_required`, and a query on it fails with
+`Neo.TransientError.Database.DatabaseUnavailable`, "credentials required for
+virtual graph <name>".
+
+Without online credentials:
 
 | Warehouse | How |
 | --- | --- |
@@ -81,6 +101,45 @@ host is `localhost` or a literal loopback address (`127.0.0.1`); Databricks is
 HTTPS under the same rule. A DNS name is never treated as loopback. A rejected
 login fails with a client error that names the variable to check, never its
 value.
+
+## Unity Catalog without a SQL warehouse
+
+Kind `unity` reads a Databricks table's Delta files in place, with no SQL
+warehouse running:
+
+```json
+{"kind": "unity", "host": "adb-1234567890123456.7.azuredatabricks.net",
+ "catalog": "main", "schema": "crm", "tables": {"orders": "orders"}}
+```
+
+At open Brainwire asks Unity Catalog for each table's storage location
+(`GET /api/2.1/unity-catalog/tables/<full_name>`); each transaction first asks
+for temporary credentials (`POST /api/2.1/unity-catalog/temporary-table-credentials`,
+operation `READ`) when the current ones are missing or expire within 5 minutes,
+then reads the table as a `files` Delta table pinned at its latest version.
+Credentials as for `databricks`; the principal needs `EXTERNAL USE SCHEMA` and
+`SELECT`. Only S3 locations (and local paths) are read; Azure and GCS locations
+are refused. `region` and `s3` (as in a `files` source) are optional.
+
+## Microsoft Fabric OneLake
+
+Kind `fabric` reads the Delta tables of a lakehouse or warehouse from OneLake,
+with no SQL endpoint:
+
+```json
+{"kind": "fabric", "workspace": "sales", "item": "crm.Lakehouse",
+ "tables": {"orders": "dbo.orders", "people": "people"}}
+```
+
+A table `schema.table` is read at
+`abfss://<workspace>@onelake.dfs.fabric.microsoft.com/<item>/Tables/<schema>/<table>`
+(`<item>/Tables/<table>` without a schema), pinned per transaction like a
+`files` Delta table. Brainwire gets an Entra token for
+`https://storage.azure.com/` with the service principal's client credentials
+(`setCredentials`, or `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+`AZURE_CLIENT_SECRET`) and gets a new one 5 minutes before it expires. Needs
+the DuckDB `azure` extension, which DuckDB 1.5.5 does not ship: not yet tested
+against OneLake.
 
 ## Types
 

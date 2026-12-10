@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Online administration: `dbms.vgraph.create/drop/list/setCredentials` and
+  `db.hybrid.attach/detach/status` change virtual graphs and attachments on a
+  running server (instance admins only), through the same checks as the CLI.
+  Running transactions keep what they began with.
+- Warehouse and lake sources take credentials per virtual graph with
+  `setCredentials`, in memory only: two Databricks workspaces with two tokens.
+  After a restart such a graph reports `credentials_required` until they are
+  set again; the environment and `~/.pgpass` still work.
+- Source kind `unity`: Databricks tables read in place through Unity Catalog
+  credential vending (S3), credentials refreshed before expiry, no SQL
+  warehouse.
+- Source kind `fabric`: OneLake Delta tables with a service-principal Entra
+  token. Untested against OneLake (needs DuckDB's `azure` extension).
+- DuckLake: `snapshot` defaults to `latest`; `setCredentials` takes the
+  catalog password and the S3 keys.
+
 ## 0.37.0-beta.1 — experimental candidate
 
 - Hybrid graphs: a property link (`stored_key`) is accepted when the property has

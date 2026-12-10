@@ -153,6 +153,28 @@ may read only: for that reader, `MATCH (n)` returns the stored nodes and those
 of its granted attached graphs (it can see no row of the others). Grants are
 read at BEGIN.
 
+## Online administration
+
+A running server creates, replaces and drops virtual graphs, and attaches and
+detaches them, without a restart. Instance admins only (or a server without
+authentication); others get `Neo.ClientError.Security.Forbidden`. Each is one
+`CALL`, optionally with `YIELD`:
+
+| Call | Does | Yields |
+| --- | --- | --- |
+| `dbms.vgraph.create(name, mappingJson, {replace: true}?)` | the checks of `vgraph create`, then stores and serves it; `replace` replaces an existing one, and the graphs attaching it read the new one | `name, status` |
+| `dbms.vgraph.drop(name)` | refused while a stored graph attaches it | `name` |
+| `dbms.vgraph.list()` | every definition | `name, kind, status, credentials` |
+| `dbms.vgraph.setCredentials(name, map)` | in-memory credentials ([shapes](warehouse-sources.md#credentials)) | `name, status` |
+| `db.hybrid.attach(definitionJson)` | the checks of `hgraph attach`, on the session's graph; replaces its attachment set | `graph, attached` |
+| `db.hybrid.detach(vgraphName)` | removes one attached graph and its links | `graph, attached` |
+| `db.hybrid.status()` | each attached graph as served now | `graph, vgraph, status, detail` |
+
+`status` is `ok`, `credentials_required` or `failed`; `credentials` is
+`present`, `required` or `not_needed`. Definitions are written to the data
+directory, so a restart loads them; credentials never are. A running
+transaction keeps the graphs it began with; the next one sees the change.
+
 ## Query
 
 ```cypher
