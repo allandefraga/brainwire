@@ -1814,3 +1814,20 @@ mod warehouse {
         assert!(t.sql.contains("count("), "{}", t.sql);
     }
 }
+
+#[test]
+fn return_refuses_clashing_column_names_like_the_stored_engine() {
+    for q in [
+        "MATCH (c:Customer) RETURN 1 AS a, 2 AS a",
+        "MATCH (c:Customer) RETURN c.name AS x, c.segment AS x",
+    ] {
+        match run(q, &[]) {
+            Err(TranslateError::Semantic(m)) => {
+                assert!(m.contains("duplicate column name"), "{q}: {m}")
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+    // An identical repeat is allowed, as in the stored engine.
+    ok("MATCH (c:Customer) RETURN c.name, c.name", &[]);
+}

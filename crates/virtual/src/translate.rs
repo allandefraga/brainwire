@@ -2854,6 +2854,13 @@ impl<'a> Cx<'a> {
             if let Some((n, ..)) = fields.iter().find(|(n, ..)| !seen.insert(n.as_str())) {
                 return semantic(format!("multiple WITH items are named {n}"));
             }
+        } else {
+            // As the stored engine: RETURN may repeat an identical column, never a clashing one.
+            for (i, (n, e, _)) in fields.iter().enumerate() {
+                if fields[..i].iter().any(|(m, f, _)| m == n && f != e) {
+                    return semantic(format!("duplicate column name {n}"));
+                }
+            }
         }
         let grouping = fields.iter().any(|(_, e, _)| e.has_aggregate());
         self.agg_allowed = true;
