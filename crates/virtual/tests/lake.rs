@@ -531,8 +531,7 @@ fn files_on_s3_read_with_online_keys_before_the_environment() {
             &mut g.begin(None).unwrap(),
             "MATCH (i:Item) RETURN i.entity_id",
         )
-        .err()
-        .expect("wrong S3 keys must fail the read"),
+        .expect_err("wrong S3 keys must fail the read"),
     };
     assert!(!failed.contains("key-not-this-one"), "{failed}");
 }
@@ -612,8 +611,7 @@ fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
             &mut g.begin(None).unwrap(),
             "MATCH (i:Item) RETURN i.entity_id",
         )
-        .err()
-        .expect("the vended keys must be the ones used"),
+        .expect_err("the vended keys must be the ones used"),
     };
     assert!(!error.contains("key-not-this-one"), "{error}");
     unity((&key, &secret), 3600);

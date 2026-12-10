@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.38.0-beta.2 — experimental candidate
+
+- Same as 0.38.0-beta.1, whose release stopped on two lint errors in a test
+  before publishing anything.
+
 ## 0.38.0-beta.1 — experimental candidate
 
 - Online administration: `dbms.vgraph.create/drop/list/setCredentials` and
