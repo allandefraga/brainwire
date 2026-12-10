@@ -58,9 +58,11 @@ impl FromStr for ByteSize {
             return Ok(ByteSize(value));
         }
 
+        // `B` is what `Display` writes for a size no binary unit divides.
         BINARY_UNITS
             .iter()
             .chain(DECIMAL_UNITS.iter())
+            .chain([("B", 1)].iter())
             .find(|(name, _)| unit.eq_ignore_ascii_case(name))
             .and_then(|(_, multiplier)| value.checked_mul(*multiplier))
             .map(ByteSize)
@@ -148,6 +150,14 @@ mod tests {
         assert_eq!(ByteSize(10 << 30).to_string(), "10 GiB");
         assert_eq!(ByteSize(1536 << 20).to_string(), "1536 MiB");
         assert_eq!(ByteSize(123).to_string(), "123 B");
+    }
+
+    #[test]
+    fn displayed_sizes_parse_back() {
+        for bytes in [0, 1, 123, 1 << 10, 1536 << 20, 10 << 30, u64::MAX] {
+            let shown = ByteSize(bytes).to_string();
+            assert_eq!(shown.parse::<ByteSize>().unwrap(), ByteSize(bytes), "{shown}");
+        }
     }
 
     #[test]
