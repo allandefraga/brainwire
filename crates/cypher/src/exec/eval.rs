@@ -748,7 +748,7 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
             ArithOp::Mul => Val::Int(a.checked_mul(b).ok_or_else(overflow)?),
             ArithOp::Div if b == 0 => return Err(semantic("/ by zero")),
             ArithOp::Div => Val::Int(a.checked_div(b).ok_or_else(overflow)?),
-            ArithOp::Mod if b == 0 => return Err(semantic("% by zero")),
+            ArithOp::Mod if b == 0 => return Err(semantic("/ by zero")),
             ArithOp::Mod => Val::Int(a.checked_rem(b).ok_or_else(overflow)?),
             ArithOp::Pow => Val::Float((a as f64).powf(b as f64)),
         },

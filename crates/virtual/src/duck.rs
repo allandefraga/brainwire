@@ -245,6 +245,81 @@ impl VScalar for IsoText {
     }
 }
 
+/// `bw_utc(VARCHAR | BIGINT | DOUBLE | DATE | TIMESTAMP[_S|_MS|_NS] | TIMESTAMPTZ)`: a link's
+/// `datetime_utc` property ([`crate::instant`]); NULL when the value is not an instant.
+struct UtcText;
+
+impl VScalar for UtcText {
+    type State = ();
+
+    fn invoke(
+        _: &Self::State,
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::instant;
+        let n = input.len();
+        let column = input.flat_vector(0);
+        let id = column.logical_type().id();
+        let mut out = output.flat_vector();
+        for row in 0..n {
+            if column.row_is_null(row as u64) {
+                out.set_null(row);
+                continue;
+            }
+            let micros = |unit: i128| {
+                // SAFETY: every TIMESTAMP is 64-bit; the slice covers `n` rows.
+                let v = unsafe { column.as_slice_with_len::<i64>(n)[row] };
+                instant::from_micros(i128::from(v) * unit / 1_000)
+            };
+            // SAFETY (each arm): the slice has the column's type and covers `n` rows.
+            let text = match id {
+                LogicalTypeId::Varchar => {
+                    let mut v = unsafe { column.as_slice_with_len::<duckdb_string_t>(n)[row] };
+                    instant::from_text(&DuckString::new(&mut v).as_str())
+                }
+                LogicalTypeId::Bigint => {
+                    instant::from_epoch(unsafe { column.as_slice_with_len::<i64>(n)[row] }.into())
+                }
+                LogicalTypeId::Double => {
+                    instant::from_float(unsafe { column.as_slice_with_len::<f64>(n)[row] })
+                }
+                LogicalTypeId::Date => {
+                    let days = unsafe { column.as_slice_with_len::<i32>(n)[row] };
+                    instant::from_micros(i128::from(days) * 86_400_000_000)
+                }
+                LogicalTypeId::Timestamp | LogicalTypeId::TimestampTZ => micros(1_000),
+                LogicalTypeId::TimestampS => micros(1_000_000_000),
+                LogicalTypeId::TimestampMs => micros(1_000_000),
+                LogicalTypeId::TimestampNs => micros(1),
+                other => return Err(format!("bw_utc: unexpected type {other:?}").into()),
+            };
+            match text {
+                Some(t) => out.insert(row, t.as_str()),
+                None => out.set_null(row),
+            }
+        }
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        [
+            LogicalTypeId::Varchar,
+            LogicalTypeId::Bigint,
+            LogicalTypeId::Double,
+            LogicalTypeId::Date,
+            LogicalTypeId::Timestamp,
+            LogicalTypeId::TimestampS,
+            LogicalTypeId::TimestampMs,
+            LogicalTypeId::TimestampNs,
+            LogicalTypeId::TimestampTZ,
+        ]
+        .into_iter()
+        .map(|t| ScalarFunctionSignature::exact(vec![t.into()], LogicalTypeId::Varchar.into()))
+        .collect()
+    }
+}
+
 pub struct DuckSource {
     base: Mutex<Connection>,
     registry: Registry,
@@ -763,6 +838,8 @@ impl DuckSource {
         conn.register_scalar_function_with_state::<VisibleWith>("bw_visible_with", &registry)
             .map_err(src)?;
         conn.register_scalar_function::<IsoText>("bw_iso")
+            .map_err(src)?;
+        conn.register_scalar_function::<UtcText>("bw_utc")
             .map_err(src)?;
         Ok(Self {
             base: Mutex::new(conn),

@@ -528,6 +528,44 @@ impl AclColumns {
     }
 }
 
+/// A hybrid link's computed property, written in an edge table's `properties` as a column
+/// name no table has (mapping identifiers have no `:`): a constant, or a column read as
+/// `datetime_utc` text ([`crate::instant`]).
+pub enum Computed<'a> {
+    Const(serde_json::Value),
+    Utc(&'a str),
+}
+
+const CONST_COLUMN: &str = "bw:const:";
+const UTC_COLUMN: &str = "bw:utc:";
+
+/// The mapped column of a link constant.
+pub fn const_column(v: &serde_json::Value) -> String {
+    format!("{CONST_COLUMN}{v}")
+}
+
+/// The mapped column of a link's `datetime_utc` property over `column`.
+pub fn utc_column(column: &str) -> String {
+    format!("{UTC_COLUMN}{column}")
+}
+
+/// What a mapped column computes; `None` for a plain column.
+pub fn computed(c: &str) -> Option<Computed<'_>> {
+    if let Some(v) = c.strip_prefix(CONST_COLUMN) {
+        return serde_json::from_str(v).ok().map(Computed::Const);
+    }
+    c.strip_prefix(UTC_COLUMN).map(Computed::Utc)
+}
+
+/// The table column a mapped column reads: none for a constant.
+pub fn source_column(c: &str) -> Option<&str> {
+    match computed(c) {
+        Some(Computed::Const(_)) => None,
+        Some(Computed::Utc(c)) => Some(c),
+        None => Some(c),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EdgeTable {

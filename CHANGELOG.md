@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Hybrid graphs: link `constants` and typed `properties` (`datetime_utc`, the
+  instant as the memory worker's UTC text). Links with constants or a repeated
+  type share it with each other and with stored edges (timelines: many
+  `HAD_EVENT` links beside stored `HAD_EVENT`); reads see all, writes the
+  stored ones (B10).
+- Virtual graphs: integer `% 0` fails with `/ by zero`, as does the stored
+  engine (it was NULL); `NaN = NaN` is false and `NaN <> NaN` true, also in
+  `IN`.
+- Virtual graphs: `ORDER BY` can use a RETURN alias inside an expression
+  (`RETURN o AS x ORDER BY x.amount`).
+- Virtual graphs: a non-boolean `WHERE` is a type error, and a `CASE` whose
+  branches have different types is refused, instead of a DuckDB cast error.
+- Virtual graphs: two stored graphs attaching the same virtual graph share one
+  cache directory: one builder at a time under a file lock, readers attach only
+  whole published snapshots (they used to wipe each other's files).
+
 ## 0.37.0-beta.1 — experimental candidate
 
 - Hybrid graphs: a property link (`stored_key`) is accepted when the property has
