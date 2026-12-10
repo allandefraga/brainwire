@@ -55,6 +55,9 @@ impl Op {
 pub enum Pred {
     Cmp(String, Op, Value),
     In(String, Vec<Value>),
+    /// `f(column) IN (...)`: a hybrid link's stored-end key, `f` its normalizer's functions
+    /// (`trim`, `lower`), innermost first.
+    InNorm(String, Vec<String>, Vec<Value>),
     /// `true`: `IS NOT NULL`.
     Null(String, bool),
 }
@@ -254,6 +257,34 @@ impl Planner<'_> {
         self.types.get(table)?.get(column).copied()
     }
 
+    /// `f(column)` of a link's normalized stored-end key, `f` only `trim` and `lower`: the
+    /// column and the functions, innermost first.
+    fn normed<'e>(
+        &self,
+        e: &'e SqlExpr,
+        alias: &str,
+        replaced: &BTreeSet<String>,
+    ) -> Option<(&'e str, Vec<String>)> {
+        let mut functions = vec![];
+        let mut x = e;
+        while let SqlExpr::Func {
+            name,
+            distinct: false,
+            args,
+            filter: None,
+        } = x
+        {
+            if !matches!(name.as_str(), "trim" | "lower") || args.len() != 1 {
+                return None;
+            }
+            functions.push(name.clone());
+            x = &args[0];
+        }
+        functions.reverse();
+        let c = self.own(x, alias, replaced)?;
+        (!functions.is_empty()).then_some((c, functions))
+    }
+
     /// `column` of `alias` (or unqualified when the reference has no alias), not rewritten.
     fn own<'e>(&self, e: &'e SqlExpr, alias: &str, replaced: &BTreeSet<String>) -> Option<&'e str> {
         match e {
@@ -295,6 +326,8 @@ impl Planner<'_> {
                 Value::Float(_) => !self.float_value(table, c, v),
                 _ => false,
             }),
+            // Strings, and the warehouse's own lower and trim.
+            Pred::InNorm(..) => true,
             Pred::Null(..) => false,
         }
     }
@@ -351,6 +384,14 @@ impl Planner<'_> {
                         return self.entity_in(table, key, items, alias, rep);
                     }
                 }
+                if let Some((c, functions)) = self.normed(x, alias, rep) {
+                    let values = items
+                        .iter()
+                        .map(|i| self.value(i).filter(|v| matches!(v, Value::Str(_))))
+                        .collect::<Option<Vec<_>>>()?;
+                    return (self.kind(table, c)? == ScalarKind::String)
+                        .then(|| Pred::InNorm(c.to_string(), functions, values));
+                }
                 let c = self.own(x, alias, rep)?;
                 let kind = self.kind(table, c)?;
                 let values = items
@@ -363,6 +404,12 @@ impl Planner<'_> {
                 Some(Pred::In(c.to_string(), values))
             }
             SqlExpr::InKeys(x, _) => {
+                if let Some((c, functions)) = self.normed(x, alias, rep) {
+                    let ok = !self.keys.is_empty()
+                        && self.kind(table, c)? == ScalarKind::String
+                        && self.keys.iter().all(|v| matches!(v, Value::Str(_)));
+                    return ok.then(|| Pred::InNorm(c.to_string(), functions, self.keys.to_vec()));
+                }
                 let c = self.own(x, alias, rep)?;
                 let kind = self.kind(table, c)?;
                 let ok = !self.keys.is_empty()
@@ -469,6 +516,8 @@ impl Planner<'_> {
                     && vs.len() <= AGG_IN_MAX
                     && vs.iter().all(|v| fits(c, v))
             }
+            // A warehouse's lower and trim are not DuckDB's: never under an aggregate.
+            Pred::InNorm(..) => false,
             Pred::Null(c, _) => exact.contains(c),
         })
     }

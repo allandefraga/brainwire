@@ -2,7 +2,7 @@
 //! no `COPY`, no binary format), TLS unless the host is loopback, one session per Brainwire
 //! transaction holding its snapshot. Connections are pooled per (host, port, database, user): a
 //! transaction takes an idle one, and returns it after its `ROLLBACK` unless it errored.
-use super::{literal, src, wh_err, Rows, Stop};
+use super::{literal, src, wh_err, wrapped, Rows, Stop};
 use crate::error::VirtualError;
 use crate::mapping::{is_loopback, SourceSpec};
 use crate::pushdown::{Pred, Scan};
@@ -524,6 +524,11 @@ pub(crate) fn select(
                 .map(&mut lit)
                 .collect::<Option<Vec<_>>>()
                 .map(|l| format!("{} IN ({})", quote_ident(c), l.join(", "))),
+            Pred::InNorm(c, f, vs) => vs
+                .iter()
+                .map(&mut lit)
+                .collect::<Option<Vec<_>>>()
+                .map(|l| format!("{} IN ({})", wrapped(f, &quote_ident(c)), l.join(", "))),
             Pred::Null(c, not) => Some(format!(
                 "{} IS {}NULL",
                 quote_ident(c),

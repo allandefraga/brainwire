@@ -20,7 +20,8 @@ pub struct HybridDefinition {
 }
 
 /// A relationship type whose rows are rows of a table of the attached graph, one endpoint of
-/// which is a stored label: that endpoint's one column holds the stored node's `entity_id`.
+/// which is a stored label: that endpoint's one column holds the stored node's `entity_id`, or
+/// the value of its `stored_key` property.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Link {
@@ -34,9 +35,55 @@ pub struct Link {
     pub target: Endpoint,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    /// How the stored end is matched: by this indexed property of the stored label, the
+    /// column normalized first. `None`: by `entity_id`, as is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_key: Option<StoredKey>,
+}
+
+/// A link's stored end matched by a property of the stored label: a stored node is the end of
+/// a row when its property's text equals the row's column, normalized (an edge to each such
+/// node; a NULL column or a node without the property, none).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredKey {
+    pub property: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normalize: Vec<Normalizer>,
+}
+
+/// A function applied to the warehouse column before it is compared with the stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Normalizer {
+    /// Spaces removed at both ends (as SQL `trim`).
+    Trim,
+    Lower,
+}
+
+impl StoredKey {
+    /// The SQL functions to apply, innermost first (`trim` before `lower`).
+    pub fn functions(&self) -> Vec<String> {
+        let mut n = self.normalize.clone();
+        n.sort();
+        n.iter()
+            .map(|f| match f {
+                Normalizer::Trim => "trim".to_string(),
+                Normalizer::Lower => "lower".to_string(),
+            })
+            .collect()
+    }
 }
 
 impl Link {
+    /// The stored property the stored end is matched by; `None`: `entity_id`.
+    pub fn stored_property(&self) -> Option<&str> {
+        self.stored_key
+            .as_ref()
+            .map(|k| k.property.as_str())
+            .filter(|p| *p != "entity_id")
+    }
+
     /// The stored endpoint is the source (`true`) or the target, given the attached mapping.
     pub fn stored_is_source(&self, mapping: &VirtualMapping) -> bool {
         mapping.vertex(&self.source.label).is_none()
@@ -219,8 +266,87 @@ impl HybridDefinition {
             }
             if l.stored(mapping).columns.len() != 1 {
                 return err(format!(
-                    "link {}: the stored endpoint is one column (its entity_id)",
+                    "link {}: the stored endpoint is one column (its entity_id or stored_key property)",
                     l.rel_type
+                ));
+            }
+            if let Some(k) = &l.stored_key {
+                ident("stored_key property", &k.property)?;
+                let distinct: BTreeSet<_> = k.normalize.iter().collect();
+                if distinct.len() != k.normalize.len() {
+                    return err(format!("link {}: a normalizer is listed twice", l.rel_type));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks each link's `stored_key` against the stored catalog (`node_type` by label): the
+    /// property exists on the stored label (exactly; a name that differs only in case is
+    /// refused, and named), it has an online index (each row's lookup uses it), and a
+    /// normalizer is only on a text property. Attach runs it; a query whose index went away
+    /// fails instead of scanning.
+    pub fn validate_stored_keys(
+        &self,
+        mappings: &BTreeMap<String, VirtualMapping>,
+        node_type: &dyn Fn(&str) -> Option<brainwire_core::schema::NodeType>,
+    ) -> Result<(), MappingError> {
+        use brainwire_core::schema::ScalarType;
+        for l in &self.links {
+            let (Some(k), Some(mapping)) = (&l.stored_key, mappings.get(&l.graph)) else {
+                continue;
+            };
+            let label = &l.stored(mapping).label;
+            let Some(ty) = node_type(label) else {
+                return err(format!(
+                    "link {}: stored label {label} does not exist",
+                    l.rel_type
+                ));
+            };
+            if k.property == "entity_id" {
+                continue;
+            }
+            let Some(column) = ty.columns.iter().find(|c| c.name == k.property) else {
+                let near: Vec<&str> = ty
+                    .columns
+                    .iter()
+                    .filter(|c| c.name.eq_ignore_ascii_case(&k.property))
+                    .map(|c| c.name.as_str())
+                    .collect();
+                return err(match near.as_slice() {
+                    [] => format!(
+                        "link {}: stored label {label} has no property {}",
+                        l.rel_type, k.property
+                    ),
+                    [one] => format!(
+                        "link {}: stored label {label} has no property {} (did you mean {one}?)",
+                        l.rel_type, k.property
+                    ),
+                    many => format!(
+                        "link {}: property {} of stored label {label} is ambiguous ({})",
+                        l.rel_type,
+                        k.property,
+                        many.join(", ")
+                    ),
+                });
+            };
+            if !k.normalize.is_empty()
+                && column
+                    .property_type
+                    .is_some_and(|t| t != ScalarType::String)
+            {
+                return err(format!(
+                    "link {}: a normalizer needs a string property; {label}.{} is {}",
+                    l.rel_type,
+                    k.property,
+                    column.property_type.map_or("", |t| t.name())
+                ));
+            }
+            if !ty.index_online(&k.property) {
+                return err(format!(
+                    "link {}: {label}.{} has no online index; create one first \
+                     (CREATE INDEX FOR (n:{label}) ON (n.{}), or the ontology's indexed_fields)",
+                    l.rel_type, k.property, k.property
                 ));
             }
         }
@@ -434,6 +560,16 @@ mod runtime {
                         )))
                     }
                 };
+                let functions = l.stored_key.as_ref().map(StoredKey::functions);
+                if let Some(f) = functions.filter(|f| !f.is_empty()) {
+                    if integer {
+                        return Err(MappingError(format!(
+                            "link {}: a normalizer needs a text column; '{stored_col}' is an integer",
+                            l.rel_type
+                        )));
+                    }
+                    extra.add_normalizer(&l.rel_type, f);
+                }
                 integer_keys.insert(l.rel_type.clone(), integer);
                 extra.add_table(&l.table, &cols);
             }
@@ -495,6 +631,7 @@ mod runtime {
                         stored_label: l.stored(mapping).label.clone(),
                         virtual_label: l.virtual_end(mapping).label.clone(),
                         stored_is_source: l.stored_is_source(mapping),
+                        stored_key: l.stored_property().map(str::to_string),
                     },
                 );
             }
@@ -1292,6 +1429,104 @@ mod tests {
         let fragment = two("desk").fragment_mapping("lake", &lake, None);
         assert!(fragment.edge("PLACED_BY").is_some());
         assert!(fragment.edge("FILED_BY").is_none());
+    }
+
+    #[test]
+    fn a_link_by_property_is_checked_against_the_stored_catalog() {
+        let link = |key: &str| {
+            def(&format!(
+                r#"{{"type":"PLACED_BY","virtual":"lake","table":"orders","key":["order_id"],
+                    "source":{{"label":"Order","columns":["order_id"]}},
+                    "target":{{"label":"Customer","columns":["email"]}}{key}}}"#
+            ))
+        };
+        let mappings = BTreeMap::from([("lake".to_string(), mapping())]);
+        let customer: brainwire_core::schema::NodeType = serde_json::from_str(
+            r#"{"id":1,"label":"Customer","identifiers":[],"display_color":null,
+                "columns":[{"id":1,"name":"email","property_type":"string"},
+                           {"id":2,"name":"ext"},
+                           {"id":3,"name":"code","property_type":"integer"},
+                           {"id":4,"name":"Mail"},{"id":5,"name":"MAIL"},
+                           {"id":6,"name":"phone","property_type":"string"}],
+                "indexed":["email","ext","code","phone"],"populating":["phone"]}"#,
+        )
+        .unwrap();
+        let types = |label: &str| (label == "Customer").then(|| customer.clone());
+        let check = |key: &str| {
+            let d = link(key);
+            d.validate(
+                &mappings,
+                &["Customer".to_string()].into(),
+                &BTreeSet::new(),
+            )
+            .and_then(|()| d.validate_stored_keys(&mappings, &types))
+            .map_err(|e| e.0)
+        };
+        // entity_id (no stored_key, or named), and indexed properties, with or without a
+        // normalizer on a string (or untyped) property.
+        check("").unwrap();
+        check(r#","stored_key":{"property":"entity_id"}"#).unwrap();
+        check(r#","stored_key":{"property":"email","normalize":["lower","trim"]}"#).unwrap();
+        check(r#","stored_key":{"property":"ext","normalize":["trim"]}"#).unwrap();
+        check(r#","stored_key":{"property":"code"}"#).unwrap();
+        let refused = |key: &str, needle: &str| {
+            let e = check(key).unwrap_err();
+            assert!(e.contains(needle), "{key}: {e}");
+        };
+        refused(
+            r#","stored_key":{"property":"nope"}"#,
+            "has no property nope",
+        );
+        refused(
+            r#","stored_key":{"property":"EMAIL"}"#,
+            "has no property EMAIL (did you mean email?)",
+        );
+        refused(
+            r#","stored_key":{"property":"mail"}"#,
+            "is ambiguous (Mail, MAIL)",
+        );
+        refused(
+            r#","stored_key":{"property":"code","normalize":["lower"]}"#,
+            "a normalizer needs a string property",
+        );
+        refused(r#","stored_key":{"property":"phone"}"#, "no online index");
+        refused(
+            r#","stored_key":{"property":"email","normalize":["lower","lower"]}"#,
+            "listed twice",
+        );
+        refused(
+            r#","stored_key":{"property":"e-mail"}"#,
+            "must be an identifier",
+        );
+        // An unknown normalizer, or field, does not parse.
+        for bad in [
+            r#","stored_key":{"property":"email","normalize":["upper"]}"#,
+            r#","stored_key":{"property":"email","case":"lower"}"#,
+        ] {
+            assert!(HybridDefinition::from_json(&format!(
+                r#"{{"version":"1","attach":["lake"],"links":[{{"type":"T","virtual":"lake",
+                    "table":"orders","key":["order_id"],
+                    "source":{{"label":"Order","columns":["order_id"]}},
+                    "target":{{"label":"Customer","columns":["email"]}}{bad}}}]}}"#
+            ))
+            .is_err());
+        }
+        // The stored label must exist in the catalog.
+        let none = |_: &str| None;
+        let d = link(r#","stored_key":{"property":"email"}"#);
+        let e = d.validate_stored_keys(&mappings, &none).unwrap_err();
+        assert!(
+            e.0.contains("stored label Customer does not exist"),
+            "{e:?}"
+        );
+        // Functions, innermost first, whatever the order written.
+        let k: StoredKey =
+            serde_json::from_str(r#"{"property":"email","normalize":["lower","trim"]}"#).unwrap();
+        assert_eq!(k.functions(), ["trim", "lower"]);
+        // A definition without stored_key serializes as before.
+        assert!(!serde_json::to_string(&link(""))
+            .unwrap()
+            .contains("stored_key"));
     }
 
     #[test]

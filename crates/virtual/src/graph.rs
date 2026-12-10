@@ -208,6 +208,8 @@ pub struct FragmentExtra {
     uncached: BTreeSet<String>,
     /// A query run whole on the graph: aggregates are pushed to a warehouse as on the graph.
     whole: bool,
+    /// Per link type: the SQL functions its stored-end column goes through (`stored_key`).
+    normalize: BTreeMap<String, Vec<String>>,
 }
 
 impl FragmentExtra {
@@ -221,6 +223,10 @@ impl FragmentExtra {
 
     pub fn column_kind(&self, table: &str, column: &str) -> Option<crate::translate::ScalarKind> {
         self.column_types.get(table)?.get(column).copied()
+    }
+
+    pub fn add_normalizer(&mut self, rel_type: &str, functions: Vec<String>) {
+        self.normalize.insert(rel_type.to_string(), functions);
     }
 
     pub fn add_table(&mut self, table: &str, cols: &[(String, ColumnType)]) {
@@ -281,6 +287,7 @@ impl VirtualTxn {
                 BTreeMap::new()
             },
             double_columns: g.double_columns.clone(),
+            normalize: extra.normalize.clone(),
         }
     }
 

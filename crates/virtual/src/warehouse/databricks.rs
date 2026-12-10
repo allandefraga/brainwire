@@ -147,22 +147,27 @@ pub(crate) fn select(
         format!(":{name}")
     };
     let mut conds: Vec<String> = vec![];
+    // The compared column: through a link's normalizer (`lower(trim(c))`) for a normalized IN.
+    let key = |p: &Pred, c: &str| match p {
+        Pred::InNorm(_, f, _) => super::wrapped(f, &quote(c)),
+        _ => quote(c),
+    };
     for x in preds {
         conds.push(match x {
             // Only scalar values; the pushdown pass never produces others.
             Pred::Cmp(_, _, Value::List(_) | Value::Map(_) | Value::Null) => continue,
             Pred::Cmp(c, op, v) => format!("{} {} {}", quote(c), op.sql(), add(typed(v))),
-            Pred::In(c, vs) if vs.len() > PARAMS_IN => {
+            Pred::In(c, vs) | Pred::InNorm(c, _, vs) if vs.len() > PARAMS_IN => {
                 let (ty, list) = json_list(vs);
                 let p = add(("STRING", list));
                 format!(
                     "array_contains(from_json({p}, 'array<{ty}>'), {})",
-                    quote(c)
+                    key(x, c)
                 )
             }
-            Pred::In(c, vs) => {
+            Pred::In(c, vs) | Pred::InNorm(c, _, vs) => {
                 let items: Vec<String> = vs.iter().map(|v| add(typed(v))).collect();
-                format!("{} IN ({})", quote(c), items.join(", "))
+                format!("{} IN ({})", key(x, c), items.join(", "))
             }
             Pred::Null(c, not) => {
                 format!("{} IS {}NULL", quote(c), if *not { "NOT " } else { "" })

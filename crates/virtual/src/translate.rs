@@ -81,6 +81,9 @@ pub struct TranslateOptions {
     /// float column is taken as single precision (REAL), whose filters are pushed only with
     /// values exact in float4.
     pub double_columns: BTreeMap<String, BTreeSet<String>>,
+    /// Hybrid graphs: per link type, the functions its stored-end column goes through before
+    /// it is compared with stored values (`lower`, `trim`), innermost first.
+    pub normalize: BTreeMap<String, Vec<String>>,
 }
 
 /// The table of a stored label's pseudo vertex in a hybrid fragment: it has no table; its key
@@ -747,6 +750,20 @@ struct Cx<'a> {
     /// Quantifier variables bound to the one label of `labels(n)` (`any(l IN labels(n) WHERE
     /// …)`): a constant, or a union's label column; innermost last.
     consts: Vec<(String, E)>,
+    /// Per link alias whose stored end is matched normalized: the functions (`lower`, `trim`).
+    stored_norm: BTreeMap<String, &'a [String]>,
+}
+
+/// The edge a node is reached through: its alias, its columns for that end, and the functions
+/// a link's stored-end column goes through (`stored_key`).
+type LinkCols<'s, 'a> = (&'s str, &'s [String], Option<&'a [String]>);
+
+/// `e` through `functions`, innermost first.
+fn normalized(e: SqlExpr, functions: Option<&[String]>) -> SqlExpr {
+    functions
+        .unwrap_or_default()
+        .iter()
+        .fold(e, |e, f| call(f, vec![e]))
 }
 
 fn table_column(name: &str, t: Tbl, with_acl: bool) -> OutputColumn {
@@ -814,6 +831,7 @@ pub fn translate(
         agg_allowed: false,
         in_agg: false,
         consts: vec![],
+        stored_norm: BTreeMap::new(),
     };
     let (body, columns) = cx.branch(&query.clauses)?;
     let mut unions = vec![];
@@ -1821,8 +1839,12 @@ impl<'a> Cx<'a> {
 
     fn pattern(&mut self, p: &Pattern, nodes: &[&'a VertexTable], hops: &[Hop<'a>]) -> Res<()> {
         let mut cur = self.node(&p.start, nodes[0], None)?;
-        for (((rel, to), h), v) in p.hops.iter().zip(hops).zip(&nodes[1..]) {
+        for (i, (((rel, to), h), v)) in p.hops.iter().zip(hops).zip(&nodes[1..]).enumerate() {
             let e = h.edge;
+            // A link's stored-end column, normalized when its `stored_key` says so.
+            let norm = self.opts.normalize.get(&e.rel_type).map(Vec::as_slice);
+            let near_norm = norm.filter(|_| nodes[i].table == STORED_TABLE);
+            let far_norm = norm.filter(|_| v.table == STORED_TABLE);
             let (n, f) = (h.near(), h.far());
             let ralias = self.alias("r");
             let (ncols, fcols, edges) = if h.both {
@@ -1848,7 +1870,13 @@ impl<'a> Cx<'a> {
                 ncols
                     .iter()
                     .zip(&cur)
-                    .map(|(ec, kc)| bin(BinOp::Eq, col(&ralias, ec), kc.clone()))
+                    .map(|(ec, kc)| {
+                        bin(
+                            BinOp::Eq,
+                            normalized(col(&ralias, ec), near_norm),
+                            kc.clone(),
+                        )
+                    })
                     .collect(),
             );
             self.joins.push(Join {
@@ -1897,7 +1925,7 @@ impl<'a> Cx<'a> {
                 let c = self.sx(c.e);
                 self.wh.push(c);
             }
-            cur = self.node(to, v, Some((&ralias, &fcols)))?;
+            cur = self.node(to, v, Some((&ralias, &fcols, far_norm)))?;
         }
         Ok(())
     }
@@ -1908,7 +1936,7 @@ impl<'a> Cx<'a> {
         &mut self,
         np: &NodePat,
         v: &'a VertexTable,
-        link: Option<(&str, &[String])>,
+        link: Option<LinkCols<'_, 'a>>,
     ) -> Res<Vec<SqlExpr>> {
         let bound = np
             .var
@@ -1917,12 +1945,13 @@ impl<'a> Cx<'a> {
             .map(|(_, v)| v.clone());
         let (alias, carried) = match bound {
             Some(Var::Node { alias, carried, .. }) => {
-                if let Some((ea, cols)) = link {
+                if let Some((ea, cols, norm)) = link {
+                    let bound = self.stored_norm.get(&alias).copied();
                     for (kc, ec) in v.key.iter().zip(cols) {
                         self.wh.push(bin(
                             BinOp::Eq,
-                            vcol(&alias, carried.as_ref(), kc),
-                            col(ea, ec),
+                            normalized(vcol(&alias, carried.as_ref(), kc), bound),
+                            normalized(col(ea, ec), norm),
                         ));
                     }
                 }
@@ -1936,9 +1965,12 @@ impl<'a> Cx<'a> {
                 ))
             }
             None if v.table == STORED_TABLE => {
-                let Some((ea, cols)) = link else {
+                let Some((ea, cols, norm)) = link else {
                     return unsup("a stored node outside a link");
                 };
+                if let Some(f) = norm {
+                    self.stored_norm.insert(ea.to_string(), f);
+                }
                 let carried: Carried =
                     std::rc::Rc::new(v.key.iter().cloned().zip(cols.iter().cloned()).collect());
                 for c in cols {
@@ -1952,11 +1984,12 @@ impl<'a> Cx<'a> {
                 match self.opts.stored_keys.as_ref().filter(|_| keyed) {
                     Some(StoredKeys::Binds(keys)) => {
                         let list = keys.iter().map(|k| self.bind(k.clone())).collect();
-                        self.wh.push(SqlExpr::In(bx(col(ea, &cols[0])), list));
+                        let key = normalized(col(ea, &cols[0]), norm);
+                        self.wh.push(SqlExpr::In(bx(key), list));
                     }
                     Some(StoredKeys::Table(t)) => {
-                        self.wh
-                            .push(SqlExpr::InKeys(bx(col(ea, &cols[0])), t.clone()));
+                        let key = normalized(col(ea, &cols[0]), norm);
+                        self.wh.push(SqlExpr::InKeys(bx(key), t.clone()));
                     }
                     None => {}
                 }
@@ -1979,7 +2012,7 @@ impl<'a> Cx<'a> {
                     self.from = Some(t);
                 } else {
                     let on = match link {
-                        Some((ea, cols)) => fold(
+                        Some((ea, cols, _)) => fold(
                             BinOp::And,
                             true,
                             v.key
@@ -2029,9 +2062,10 @@ impl<'a> Cx<'a> {
             let c = self.sx(c.e);
             self.wh.push(c);
         }
+        let norm = self.stored_norm.get(&alias).copied();
         Ok(v.key
             .iter()
-            .map(|k| vcol(&alias, carried.as_ref(), k))
+            .map(|k| normalized(vcol(&alias, carried.as_ref(), k), norm))
             .collect())
     }
 
@@ -2077,7 +2111,18 @@ impl<'a> Cx<'a> {
             }
         };
         if name == "entity_id" {
-            let keys = key.iter().map(|k| vcol(alias, carried, k)).collect();
+            // A link's stored end matched by a normalized property: its key is the normalized
+            // column (an edge alias, so no virtual node shares the entry).
+            let stored = matches!(var, Var::Node { v, .. } if v.table == STORED_TABLE);
+            let norm = self
+                .stored_norm
+                .get(alias.as_str())
+                .copied()
+                .filter(|_| stored);
+            let keys = key
+                .iter()
+                .map(|k| normalized(vcol(alias, carried, k), norm))
+                .collect();
             return Ok(Tx::sql(entity_id_sql(keys), string, true));
         }
         Ok(
