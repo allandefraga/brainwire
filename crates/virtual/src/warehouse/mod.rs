@@ -679,9 +679,11 @@ impl Session {
         let pushable = |c: &str| cols.iter().any(|w| w.name == c && w.pushable);
         let before = preds.len();
         preds.retain(|p| match p {
-            Pred::Cmp(c, ..) | Pred::In(c, _) | Pred::InNorm(c, ..) | Pred::Null(c, _) => {
-                pushable(c)
-            }
+            Pred::Cmp(c, ..)
+            | Pred::In(c, _)
+            | Pred::InNorm(c, ..)
+            | Pred::Null(c, _)
+            | Pred::NotNan(c) => pushable(c),
         });
         for p in &mut preds {
             if let Pred::In(c, values) = p {

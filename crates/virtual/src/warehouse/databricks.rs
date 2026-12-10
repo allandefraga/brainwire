@@ -173,6 +173,7 @@ pub(crate) fn select(
             Pred::Null(c, not) => {
                 format!("{} IS {}NULL", quote(c), if *not { "NOT " } else { "" })
             }
+            Pred::NotNan(c) => format!("NOT isnan({})", quote(c)),
         });
     }
     let (cols, group) = super::items(scan, &quote, &quote);

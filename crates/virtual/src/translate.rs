@@ -306,6 +306,17 @@ fn with_aliases(e: &Expr, aliases: &[(&str, &Expr)]) -> Expr {
     }
 }
 
+/// The conjuncts of `e` (itself when it is no `AND`).
+fn and_parts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match e {
+        Expr::And(a, b) => {
+            and_parts(a, out);
+            and_parts(b, out);
+        }
+        _ => out.push(e),
+    }
+}
+
 /// The stored engine's name of a value type.
 fn kind_name(k: ScalarKind) -> &'static str {
     match k {
@@ -1236,8 +1247,21 @@ impl<'a> Cx<'a> {
     }
 
     fn filter(&mut self, where_: Option<&Expr>) -> Res<()> {
-        if let Some(w) = where_ {
-            let t = self.expr(w)?;
+        let Some(w) = where_ else { return Ok(()) };
+        // Each conjunct on its own: where false and null both drop the row, a float comparison
+        // keeps the plain form a source can take.
+        let mut parts = vec![];
+        and_parts(w, &mut parts);
+        for c in parts {
+            let t = match c {
+                Expr::Cmp(a, op, b)
+                    if self.entity_var(a)?.is_none() && self.entity_var(b)?.is_none() =>
+                {
+                    let (a, b) = (self.expr(a)?, self.expr(b)?);
+                    self.compare(*op, a, b, true)
+                }
+                _ => self.expr(c)?,
+            };
             // As the stored engine: a WHERE is a boolean or null (DuckDB would cast or fail).
             if let Ty::Known(k) = t.ty {
                 if k != ScalarKind::Boolean {
@@ -2348,6 +2372,11 @@ impl<'a> Cx<'a> {
     }
 
     fn cmp(&mut self, op: CmpOp, a: Tx, b: Tx) -> Tx {
+        self.compare(op, a, b, false)
+    }
+
+    /// `filter`: a WHERE conjunct, where false stands for null.
+    fn compare(&mut self, op: CmpOp, a: Tx, b: Tx, filter: bool) -> Tx {
         if a.ty == Ty::Null || b.ty == Ty::Null {
             return Tx::null();
         }
@@ -2373,36 +2402,53 @@ impl<'a> Cx<'a> {
             t.ty == Ty::Known(ScalarKind::Float)
                 && !matches!(&t.e, E::Val(Value::Float(f)) if !f.is_nan())
         };
-        let nan_side = match (may_nan(&a), may_nan(&b)) {
-            _ if !(number(a.ty) && number(b.ty)) => None,
-            (true, _) => Some(true),
-            (_, true) => Some(false),
-            _ => None,
-        };
+        let (na, nb) = (may_nan(&a), may_nan(&b));
+        let plain = !(number(a.ty) && number(b.ty))
+            || !(na || nb)
+            // NaN against a number that is not NaN: DuckDB is already right (unequal).
+            || (matches!(op, CmpOp::Eq | CmpOp::Ne) && !(na && nb));
         let (l, r) = (self.sx(a.e), self.sx(b.e));
-        let Some(left) = nan_side else {
+        if plain {
             return Tx::boolean(bin(o, l, r));
-        };
+        }
         // NaN equals nothing, itself included, and orders against nothing: null, as in the
         // stored engine (DuckDB takes it as equal to itself and above every number). A null
-        // operand still gives null. Equality stays a conjunct a source can still use.
-        let (f, other) = if left { (&l, &r) } else { (&r, &l) };
-        let isnan = call("isnan", vec![f.clone()]);
-        let other_null = SqlExpr::IsNull(bx(other.clone()), false);
+        // operand still gives null. The comparison stays a conjunct a source can still use.
+        let isnan = |x: &SqlExpr| call("isnan", vec![x.clone()]);
+        let mut nans = vec![];
+        if na {
+            nans.push(isnan(&l));
+        }
+        if nb {
+            nans.push(isnan(&r));
+        }
+        let not_nans: Vec<SqlExpr> = nans.iter().map(|n| SqlExpr::Not(bx(n.clone()))).collect();
+        let any_nan = fold(BinOp::Or, false, nans);
         Tx::boolean(match op {
+            // Both sides may be NaN: only NaN against NaN differs.
             CmpOp::Eq => bin(
                 BinOp::And,
                 bin(o, l.clone(), r.clone()),
-                bin(BinOp::Or, SqlExpr::Not(bx(isnan)), other_null),
+                bin(
+                    BinOp::Or,
+                    SqlExpr::Not(bx(isnan(&l))),
+                    SqlExpr::IsNull(bx(r), false),
+                ),
             ),
             CmpOp::Ne => bin(
                 BinOp::Or,
                 bin(o, l.clone(), r.clone()),
-                bin(BinOp::And, isnan, SqlExpr::IsNull(bx(other.clone()), true)),
+                bin(BinOp::And, isnan(&l), SqlExpr::IsNull(bx(r), true)),
+            ),
+            // In a filter (false drops the row as null does), a conjunct a source can take.
+            _ if filter => fold(
+                BinOp::And,
+                true,
+                std::iter::once(bin(o, l, r)).chain(not_nans).collect(),
             ),
             _ => SqlExpr::Case {
                 operand: None,
-                whens: vec![(isnan, SqlExpr::Null)],
+                whens: vec![(any_nan, SqlExpr::Null)],
                 else_: Some(bx(bin(o, l, r))),
             },
         })
@@ -3055,6 +3101,9 @@ impl<'a> Cx<'a> {
                     return Ok(Tx::boolean(self.null_or(vec![a], SqlExpr::Bool(false))));
                 }
                 let float = a.ty == Ty::Known(ScalarKind::Float);
+                let literals = kept
+                    .iter()
+                    .all(|i| matches!(&i.e, E::Val(v) if !matches!(v, Value::Null)));
                 let x = self.sx(a.e);
                 let l: Vec<SqlExpr> = kept.into_iter().map(|i| self.sx(i.e)).collect();
                 if !float {
@@ -3067,11 +3116,15 @@ impl<'a> Cx<'a> {
                     whens: vec![(fold(BinOp::Or, false, nulls.collect()), SqlExpr::Null)],
                     else_: Some(bx(SqlExpr::Bool(false))),
                 };
-                Ok(Tx::boolean(SqlExpr::Case {
-                    operand: None,
-                    whens: vec![(call("isnan", vec![x.clone()]), nan)],
-                    else_: Some(bx(SqlExpr::In(bx(x), l))),
-                }))
+                // A conjunct with the plain IN, so a source can still take it.
+                let not_nan = SqlExpr::Not(bx(call("isnan", vec![x.clone()])));
+                // Without a null item, just `NOT isnan(x)`: a source can take it.
+                let rest = if literals {
+                    not_nan
+                } else {
+                    bin(BinOp::Or, not_nan, nan)
+                };
+                Ok(Tx::boolean(bin(BinOp::And, SqlExpr::In(bx(x), l), rest)))
             }
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
                 let op = match e {

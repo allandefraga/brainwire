@@ -71,13 +71,15 @@ fn restart(fx: &mut Fx) -> Arc<Databases> {
 
 const ORDERS: &str = "MATCH (o:Order) RETURN count(o) AS n";
 
-/// A DuckDB file with `n` orders (`o1`..) and no payments, and the lake mapping over it (the
-/// labels the fixture's links name).
+/// A DuckDB file with `n` orders (`o1`..), no payments and no order events, and the lake
+/// mapping over it (the labels and link tables the fixture's links name).
 fn small_lake(dir: &Path, name: &str, n: usize) -> String {
     let file = dir.join(format!("{name}.duckdb"));
     let mut sql = "CREATE TABLE orders(order_id VARCHAR, customer_id VARCHAR, status VARCHAR, \
                    amount BIGINT, acl_allow VARCHAR[]);
-                   CREATE TABLE payments(payment_id VARCHAR, account_id BIGINT);"
+                   CREATE TABLE payments(payment_id VARCHAR, account_id BIGINT);
+                   CREATE TABLE order_events(order_id VARCHAR, customer_id VARCHAR, \
+                   placed_at VARCHAR, shipped_at VARCHAR);"
         .to_string();
     for i in 1..=n {
         sql += &format!("INSERT INTO orders VALUES ('o{i}', 'c1', 'ok', {i}, NULL);");

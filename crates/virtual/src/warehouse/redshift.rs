@@ -559,6 +559,8 @@ pub(crate) fn select(
                 quote_ident(c),
                 if *not { "NOT " } else { "" }
             )),
+            // PostgreSQL's NaN equals itself (and only itself).
+            Pred::NotNan(c) => Some(format!("{} <> 'NaN'::float8", quote_ident(c))),
         };
         match c {
             Some(c) => conds.push(c),

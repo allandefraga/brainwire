@@ -60,6 +60,9 @@ pub enum Pred {
     InNorm(String, Vec<String>, Vec<Value>),
     /// `true`: `IS NOT NULL`.
     Null(String, bool),
+    /// `NOT isnan(column)` of a float column: the stored engine's NaN, which compares with
+    /// nothing, beside a pushed comparison.
+    NotNan(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -329,7 +332,7 @@ impl Planner<'_> {
             }),
             // Strings, and the warehouse's own lower and trim.
             Pred::InNorm(..) => true,
-            Pred::Null(..) => false,
+            Pred::Null(..) | Pred::NotNan(_) => false,
         }
     }
 
@@ -379,6 +382,13 @@ impl Planner<'_> {
                     .then(|| Pred::Cmp(c.to_string(), op, v))
             }
             SqlExpr::IsNull(x, not) => Some(Pred::Null(self.own(x, alias, rep)?.into(), *not)),
+            SqlExpr::Not(x) => match x.as_ref() {
+                SqlExpr::Func { name, args, .. } if name == "isnan" && args.len() == 1 => {
+                    let c = self.own(&args[0], alias, rep)?;
+                    (self.kind(table, c)? == ScalarKind::Float).then(|| Pred::NotNan(c.into()))
+                }
+                _ => None,
+            },
             SqlExpr::In(x, items) => {
                 if let SqlExpr::Cast(key, ty) = x.as_ref() {
                     if ty == "VARCHAR" {
@@ -519,7 +529,7 @@ impl Planner<'_> {
             }
             // A warehouse's lower and trim are not DuckDB's: never under an aggregate.
             Pred::InNorm(..) => false,
-            Pred::Null(c, _) => exact.contains(c),
+            Pred::Null(c, _) | Pred::NotNan(c) => exact.contains(c),
         })
     }
 

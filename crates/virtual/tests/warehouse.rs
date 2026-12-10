@@ -1553,15 +1553,15 @@ fn a_big_float_literal_on_an_integer_column_is_not_pushed() {
     assert!(!rows(&oracle, None, q).is_empty());
 }
 
-/// A sum past BIGINT fails as it does in DuckDB, never wraps or truncates: the same error and
-/// value (DuckDB names the column it casts, the sum's or the fetched one).
+/// A sum past BIGINT fails as it does locally, never wraps or truncates: the stored engine's
+/// overflow error.
 #[test]
 fn an_aggregate_overflow_fails_like_the_local_one() {
     let Some(e) = env() else { return };
     let q = "MATCH (e:Entry) RETURN e.grp AS g, sum(e.amount) AS s ORDER BY g";
     let head = |m: String| m.split(" when casting").next().unwrap().to_string();
     let want = head(try_run(&mut e.oracle().begin(None).unwrap(), q).unwrap_err());
-    assert!(want.contains("18000000000000000000"), "{want}");
+    assert!(want.contains("integer overflow in sum"), "{want}");
     for src in [e.redshift(), e.databricks()] {
         let g = e.graph("agg", &src, false).unwrap();
         let got = try_run(&mut g.begin(None).unwrap(), q).unwrap_err();
