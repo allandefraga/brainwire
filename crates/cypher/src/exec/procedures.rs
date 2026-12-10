@@ -682,9 +682,17 @@ pub(super) fn run(
     ) {
         let mut names = BTreeSet::new();
         match name {
-            "db.labels" => names.extend(ctx.catalog.node_types.iter().map(|t| t.label.clone())),
+            "db.labels" => {
+                names.extend(ctx.catalog.node_types.iter().map(|t| t.label.clone()));
+                if let Some(run) = ctx.hybrid {
+                    names.extend(run.readable_names(true));
+                }
+            }
             "db.relationshipTypes" => {
-                names.extend(ctx.catalog.edge_types.iter().map(|t| t.name.clone()))
+                names.extend(ctx.catalog.edge_types.iter().map(|t| t.name.clone()));
+                if let Some(run) = ctx.hybrid {
+                    names.extend(run.readable_names(false));
+                }
             }
             _ => {
                 names.insert("entity_id".to_string());

@@ -444,6 +444,20 @@ impl Run {
     fn virtual_types(&self, graph: usize) -> Vec<String> {
         self.attach.borrow().virtual_types(graph)
     }
+    /// The labels (`labels`), or relationship and link types, of the attached graphs the
+    /// reader may read: an unreadable graph's names never reach it.
+    pub(super) fn readable_names(&self, labels: bool) -> Vec<String> {
+        let graphs = (0..self.graphs()).filter(|g| self.readable(*g));
+        if labels {
+            return graphs.flat_map(|g| self.labels(g)).collect();
+        }
+        let links = self.link_types().into_iter();
+        let links = links.filter(|t| self.owner(t).is_some_and(|g| self.readable(g)));
+        graphs
+            .flat_map(|g| self.virtual_types(g))
+            .chain(links)
+            .collect()
+    }
 }
 
 /// Every remote operator of `ops`, inside alternatives too.

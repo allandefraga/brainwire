@@ -1379,6 +1379,11 @@ fn execute_clauses_with<T: FromOutput>(
     let calls_procedure = clauses
         .clone()
         .any(|clause| matches!(clause, Clause::Call { .. }));
+    // `db.labels()` / `db.relationshipTypes()` also list the readable attached graphs' names.
+    let lists_names = clauses.clone().any(|clause| {
+        matches!(clause, Clause::Call { name, .. }
+            if name == "db.labels" || name == "db.relationshipTypes")
+    });
     // Ordinary allow-all reads skip ACL decoding while retaining the write guard above.
     let visibility = visibility.filter(|policy| !policy.sees_everything() || calls_procedure);
     let budget = Budget::new(limits, reservation);
@@ -1432,7 +1437,7 @@ fn execute_clauses_with<T: FromOutput>(
         ));
     }
     // A plan without remote operators runs exactly as on a graph without attachments.
-    let hybrid = hybrid.filter(|_| remotes);
+    let hybrid = hybrid.filter(|_| remotes || lists_names);
     if let Some(run) = hybrid {
         hybrid::check_plan(run, &plan)?;
         // Fragments watch the session's flag; a stored-only plan keeps today's path.
