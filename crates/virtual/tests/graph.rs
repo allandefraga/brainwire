@@ -1985,3 +1985,30 @@ fn nested_source_values_are_refused_not_panicked_on() {
         );
     }
 }
+
+#[test]
+fn to_string_spells_float_specials_as_cypher_does() {
+    let setup = "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR, score DOUBLE);
+        INSERT INTO customers VALUES (1,'a','s','NaN'), (2,'b','s','Infinity'), (3,'c','s','-Infinity'),
+            (4,'d','s',1.0), (5,'e','s',NULL);
+        CREATE TABLE products(sku VARCHAR, name VARCHAR);
+        CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+        CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR);";
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), setup, &mapping_json(false, r#","score":"score""#));
+    let out = rows(
+        &g,
+        "MATCH (c:Customer) RETURN toString(c.score) ORDER BY c.customer_id",
+    );
+    let null = Out::Value(Value::Null);
+    assert_eq!(
+        out,
+        vec![
+            vec![st("NaN")],
+            vec![st("Infinity")],
+            vec![st("-Infinity")],
+            vec![st("1.0")],
+            vec![null],
+        ]
+    );
+}

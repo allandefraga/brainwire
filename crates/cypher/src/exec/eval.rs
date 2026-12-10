@@ -784,6 +784,10 @@ fn text(v: &Val) -> Result<String, ExecError> {
 }
 
 fn float_text(f: f64) -> String {
+    // Rust prints `inf`; Cypher (and Neo4j) print the Java spelling.
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
     if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e16 {
         format!("{f:.1}")
     } else {

@@ -2236,9 +2236,34 @@ impl<'a> Cx<'a> {
             }
             "tostring" => {
                 let a = self.arg(args, 0)?;
-                let n = a.nullable;
+                let (n, ty) = (a.nullable, a.ty);
                 let e = self.sx(a.e);
-                Ok(Tx::sql(SqlExpr::Cast(bx(e), "VARCHAR".into()), k(Str), n))
+                let text = SqlExpr::Cast(bx(e.clone()), "VARCHAR".into());
+                // DuckDB writes `nan`, `inf` and `-inf`; Cypher writes the Java spelling.
+                let text = if ty == k(Float) {
+                    let (nan, pos, neg) = (
+                        self.bind(Value::Str("NaN".into())),
+                        self.bind(Value::Str("Infinity".into())),
+                        self.bind(Value::Str("-Infinity".into())),
+                    );
+                    let zero = self.bind(Value::Float(0.0));
+                    let sign = SqlExpr::Case {
+                        operand: None,
+                        whens: vec![(bin(BinOp::Gt, e.clone(), zero), pos)],
+                        else_: Some(bx(neg)),
+                    };
+                    SqlExpr::Case {
+                        operand: None,
+                        whens: vec![
+                            (call("isnan", vec![e.clone()]), nan),
+                            (call("isinf", vec![e]), sign),
+                        ],
+                        else_: Some(bx(text)),
+                    }
+                } else {
+                    text
+                };
+                Ok(Tx::sql(text, k(Str), n))
             }
             "tointeger" => {
                 let a = self.arg(args, 0)?;
