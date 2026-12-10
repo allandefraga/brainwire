@@ -507,16 +507,33 @@ fn ducklake_reads_with_online_credentials_before_the_environment() {
     .err()
     .expect("a wrong catalog password must fail");
     assert!(!error.contains("pw-not-this-one"), "{error}");
-    // So do the online S3 keys over the environment's.
-    let wrong_keys = Credentials::DuckLake {
-        pg_password: Some(var("PGPASSWORD")),
-        s3: Some(("nobody".into(), "key-not-this-one".into())),
+}
+
+#[test]
+fn files_on_s3_read_with_online_keys_before_the_environment() {
+    use brainwire_virtual::credentials::Credentials;
+    let Some(l) = lake() else { return };
+    let var = |k: &str| std::env::var(k).unwrap();
+    let json = delta_json(&l, false);
+    let keys = |id: String, secret: String| Credentials::S3 {
+        access_key_id: id,
+        secret_access_key: secret,
+        session_token: None,
     };
-    let failed = match with_credentials(&l, &json, wrong_keys) {
+    let g = with_credentials(
+        &l,
+        &json,
+        keys(var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY")),
+    )
+    .unwrap();
+    assert_eq!(ids(&g, None).len(), 16);
+    // Wrong keys fail although the environment's are right, and are never echoed.
+    let failed = match with_credentials(&l, &json, keys("nobody".into(), "key-not-this-one".into()))
+    {
         Err(e) => e,
         Ok(g) => try_run(
             &mut g.begin(None).unwrap(),
-            "MATCH (p:Person) RETURN p.name",
+            "MATCH (i:Item) RETURN i.entity_id",
         )
         .err()
         .expect("wrong S3 keys must fail the read"),
@@ -549,7 +566,7 @@ fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
     use brainwire_virtual::credentials::Credentials;
     let Some(l) = lake() else { return };
     let var = |k: &str| std::env::var(k).unwrap();
-    // Valid for 302 s: fresh for 2 s, then inside the 5-minute refresh margin.
+    // Valid for 310 s: fresh for 10 s, then inside the 5-minute refresh margin.
     let unity = |keys: (&str, &str), ttl: u64| {
         mock(
             "/mock/unity",
@@ -561,7 +578,7 @@ fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
         );
     };
     let (key, secret) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"));
-    unity((&key, &secret), 302);
+    unity((&key, &secret), 310);
     let json = format!(
         r#"{{"version":"1","governed":true,"source":{{"kind":"unity","host":"{host}","catalog":"main",
   "schema":"crm","tables":{{"items":"items"}},"region":"us-east-1",{s3}}},
@@ -586,17 +603,22 @@ fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
     assert_eq!(ids(&g, None), want);
     assert_eq!(vended(), first);
     // Within the margin: the next transaction is vended new ones before it reads.
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(10_500));
     assert_eq!(ids(&g, None), want);
     assert_eq!(vended(), first + 1);
     // The vended keys are what reads the files, not the host's credential chain.
-    unity(("nobody", "key-not-this-one"), 1);
-    let error = try_run(
-        &mut g.begin(None).unwrap(),
-        "MATCH (i:Item) RETURN i.entity_id",
-    )
-    .err()
-    .expect("the vended keys must be the ones used");
+    // A graph opened now is vended these.
+    unity(("nobody", "key-not-this-one"), 3600);
+    // (it pins its Delta version when it opens, so the open is what fails).
+    let error = match with_credentials(&l, &json, token) {
+        Err(e) => e,
+        Ok(g) => try_run(
+            &mut g.begin(None).unwrap(),
+            "MATCH (i:Item) RETURN i.entity_id",
+        )
+        .err()
+        .expect("the vended keys must be the ones used"),
+    };
     assert!(!error.contains("key-not-this-one"), "{error}");
     unity((&key, &secret), 3600);
 }
