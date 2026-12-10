@@ -190,19 +190,43 @@ How a `MATCH` runs:
   unlabeled node (`MATCH (n)`) is one branch per label, so a `LIMIT` with no
   `ORDER BY`, `DISTINCT`, aggregate or `WHERE` after it, and a filter sent to
   SQL whole, reaches each table's scan: `MATCH (n) RETURN n LIMIT 300` reads at
-  most 300 rows per table, also on a warehouse table above the row cap. A filter
-  that stays local (`NOT 'Event' IN labels(n)`) keeps the scans whole. One
+  most 300 rows per table, also on a warehouse table above the row cap. A
+  virtual node of one label has exactly that label (one table, one label), so
+  in its branch a label test on it (`n:Order`, `'Event' IN labels(n)`, and
+  `NOT`, `AND`, `OR` over them) is decided when the query is planned: a branch
+  whose test is false is not run, and a true one leaves the rest of the
+  filter. `MATCH (n) WHERE NOT 'Event' IN labels(n) AND n.__schema_marker IS
+  NULL RETURN n LIMIT 300` therefore sends `n.__schema_marker IS NULL` to SQL
+  (a property the mapping does not have is null there) and the `LIMIT` with it.
+  Anything else that stays local (arithmetic, functions, a comparison with
+  another variable) keeps that branch's `LIMIT` local and its scan whole. One
   `MATCH` holds at most 64 branches (each link and each label is one): above
   that the lone node stays one branch over all tables, and an untyped hop with
   more possible backings is refused. When the attachment's names are unknown
   (its definition did not load), every unlabeled or untyped pattern fails with
   `DatabaseUnavailable`, as a named one does. One
   `MATCH` reads one attached graph (with several attached, patterns of one
-  `MATCH` that no name ties to a graph are refused), and a branch needing two links in one
-  `MATCH` (stored, virtual, stored, such as `(c:Customer)-[]-(m)-[r]-(n)`) is
-  refused. A node such a `MATCH` binds is stored in some rows and virtual in
-  others: it can be returned, filtered and aggregated, but not used again in a
-  later pattern.
+  `MATCH` that no name ties to a graph are refused). A node such a `MATCH` binds
+  is stored in some rows and virtual in others: it can be returned, filtered
+  and aggregated, but not used again in a later pattern.
+- **Two links in one `MATCH`.** A pattern may cross two links, typed or
+  untyped, so the two-hop neighbourhood `MATCH (e:Customer {entity_id: $id})
+  WITH e MATCH (e)-[]-(m)-[r2]-(n)` answers whatever backs `m` and `n`:
+  - stored, virtual, stored (`(a:Customer)<-[:PLACED_BY]-(o)-[:BILLED_TO]->(b)`):
+    one fragment reads both links; the end bound earlier (or anchored by its
+    properties) is the bind join's key, and the other end's key comes back
+    with each row and is looked up in the stored graph (a missing or invisible
+    node drops the row, as a probed boundary does). Stored patterns that read
+    that other end run after the fragment.
+  - virtual, stored, virtual (`(o1:Order)-[:PLACED_BY]->(c)<-[:PLACED_BY]-(o2)`):
+    one fragment when both links belong to one attached graph; across two
+    attached graphs (`(o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket)`)
+    the `MATCH` is cut at the stored node: the first part, then a bind join
+    from it into the other graph.
+  Relationship uniqueness holds as in one `MATCH` (two links of one type never
+  bind the same relationship). Untyped two-hop patterns count against the 64
+  branches above, each attached graph needs its grant, and an attached graph
+  that is down fails the query. A third link in one `MATCH` is refused.
 - Without `ORDER BY`, rows come in the order the source returns them, not in
   the order of the rows that drove the join (Cypher promises no order).
 
@@ -286,11 +310,14 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 - writes in a statement that reads a virtual label (also through an unlabeled
   pattern: `MATCH (n) DETACH DELETE n` on a hybrid graph), and any write to a
   virtual label or link (`label Order is virtual (graph lake); write to its source table`);
-- more than one link in a `MATCH`, variable-length
-  relationships or path variables through the virtual part;
-- an unlabeled or untyped pattern that needs two links in one `MATCH`, a node
-  bound by such a pattern used again in a later pattern, and one `MATCH`
-  reading two attached graphs;
+- more than two links in a `MATCH` (also in one branch of an unlabeled or
+  untyped pattern), variable-length relationships or path variables through
+  the virtual part;
+- a node bound by an unlabeled or untyped pattern used again in a later
+  pattern, and one `MATCH` reading two attached graphs other than through a
+  stored node between two links;
+- an `OPTIONAL MATCH` through links of two attached graphs (the untyped form,
+  `OPTIONAL MATCH (c)-[]-(m)-[]-(n)`, answers);
 - `EXISTS` and pattern predicates (`WHERE (c)<-[:PLACED_BY]-()`) whose pattern
   names a virtual label or link, has an untyped relationship, or starts from a
   virtual variable;
