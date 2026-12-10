@@ -282,7 +282,7 @@ impl HybridDefinition {
     }
 
     /// Checks each link's `stored_key` against the stored catalog (`node_type` by label): the
-    /// property exists on the stored label (exactly; a name that differs only in case is
+    /// property is declared on the stored label or has an online index (exactly; a name that differs only in case is
     /// refused, and named), it has an online index (each row's lookup uses it), and a
     /// normalizer is only on a text property. Attach runs it; a query whose index went away
     /// fails instead of scanning.
@@ -307,6 +307,11 @@ impl HybridDefinition {
                 continue;
             }
             let Some(column) = ty.columns.iter().find(|c| c.name == k.property) else {
+                // Written without being declared (`db.createLabel`): an online index on
+                // (label, property) is enough. Its type is unknown, so a normalizer passes.
+                if ty.index_online(&k.property) {
+                    continue;
+                }
                 let near: Vec<&str> = ty
                     .columns
                     .iter()

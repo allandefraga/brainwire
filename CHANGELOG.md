@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Hybrid graphs: a property link (`stored_key`) is accepted when the property has
+  an online index on the stored label, even if the label never declared it
+  (a graph built with `db.createLabel` and written with undeclared
+  properties). Attach used to refuse it with "has no property" (BW-1).
+
 ## 0.36.0-beta.1 — experimental candidate
 
 - Virtual graphs: table-level ACL. Each `acl` field of a label may be a

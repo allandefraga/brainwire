@@ -4478,6 +4478,84 @@ fn property_links_need_a_text_column_and_an_index() {
     }
 }
 
+/// BW-1: a label made with `db.createLabel` and written with undeclared properties still
+/// takes a property link when the property has an online index; without one it is refused.
+#[test]
+fn property_link_accepts_an_undeclared_indexed_property() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_help(&mut fx, Kind::File);
+    fx.dbs = None;
+    let data = fx.config.server.data_dir.clone();
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let crm = dbs.get("crm").unwrap();
+        run_stored(&crm, "CALL db.createLabel('Acct')");
+        run_stored(
+            &crm,
+            "CREATE (:Acct {entity_id:'a1', mail:'ana@x.com', phone:'1'})",
+        );
+        run_stored(
+            &crm,
+            "CREATE (:Acct {entity_id:'a2', mail:'bo@x.com', phone:'2'})",
+        );
+        run_stored(&crm, "CREATE INDEX FOR (n:Acct) ON (n.mail)");
+        crm.build_pending_indexes().unwrap();
+    }
+    let mut def = brainwire_virtual::hybrid::load(&data, "crm")
+        .unwrap()
+        .unwrap();
+    let link = |key: &str| {
+        serde_json::from_str(&format!(
+            r#"{{"type":"FILED_UNDECL","virtual":"help","table":"tickets","key":["ticket_id"],
+            "source":{{"label":"Ticket","columns":["ticket_id"]}},
+            "target":{{"label":"Acct","columns":["email"]}},"stored_key":{key}}}"#
+        ))
+        .unwrap()
+    };
+    let mappings: BTreeMap<String, brainwire_virtual::mapping::VirtualMapping> = ["lake", "help"]
+        .iter()
+        .map(|g| {
+            (
+                g.to_string(),
+                brainwire_virtual::catalog::load_one(&data, g).unwrap(),
+            )
+        })
+        .collect();
+    let catalog = {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        dbs.get("crm").unwrap().catalog().unwrap().unwrap()
+    };
+    let types = |label: &str| catalog.node_type(label).cloned();
+    // No index: refused, and named.
+    let mut bad = def.clone();
+    bad.links.push(link(r#"{"property":"phone"}"#));
+    let e = bad.validate_stored_keys(&mappings, &types).unwrap_err();
+    assert!(e.0.contains("Acct has no property phone"), "{e:?}");
+    // Indexed: accepted, with the normalizer, and a query through the link answers.
+    def.links
+        .push(link(r#"{"property":"mail","normalize":["lower","trim"]}"#));
+    def.validate_stored_keys(&mappings, &types).unwrap();
+    brainwire_virtual::hybrid::save(&data, "crm", &def).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    assert!(fx.dbs().hybrid("crm").unwrap().status().is_ok());
+    assert_eq!(
+        run(
+            &fx,
+            "crm",
+            "MATCH (t:Ticket)-[:FILED_UNDECL]->(a:Acct) RETURN t.entity_id AS t, a.entity_id AS a ORDER BY t, a",
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap(),
+        [
+            "Str(\"h1\") | Str(\"a1\")",
+            "Str(\"h2\") | Str(\"a2\")",
+            "Str(\"h3\") | Str(\"a2\")",
+            "Str(\"h7\") | Str(\"a1\")",
+        ]
+    );
+}
+
 /// The normalized key list is pushed to the warehouse whole: `LOWER(TRIM(email)) IN (...)`.
 #[test]
 fn warehouse_property_link_pushes_the_normalized_key_list() {
