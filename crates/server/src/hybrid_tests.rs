@@ -60,7 +60,7 @@ fn pg_sql(schema: &str) -> String {
             json(*acl)
         );
     }
-    sql
+    sql + &events_sql(&format!("{schema}."), "varchar")
 }
 
 /// Runs a command of the warehouse fixtures, failing the test on error.
@@ -116,6 +116,84 @@ const ITEMS: &[(&str, &str, &str, Option<&[&str]>)] = &[
     ("i4", "o5", "C", Some(&["alice"])),
     ("i5", "o2", "A", Some(&["alice"])),
 ];
+
+// Timeline sources (B10): (order, customer, placed_at, shipped_at) as written in the lake,
+// read by two HAD_EVENT links, and each instant as the memory-worker writes it (`None`: the row
+// has no event).
+type EventRow = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+const EVENTS: &[EventRow] = &[
+    (
+        "o1",
+        "c1",
+        Some("2026-08-31T09:00:00Z"),
+        Some("2026-09-02 10:00:00+02:00"),
+        Some("2026-08-31T09:00:00+00:00"),
+        Some("2026-09-02T08:00:00+00:00"),
+    ),
+    (
+        "o2",
+        "c1",
+        Some("2026-08-31 11:30:00+02:00"),
+        None,
+        Some("2026-08-31T09:30:00+00:00"),
+        None,
+    ),
+    (
+        "o3",
+        "c2",
+        Some("2026-09-01T10:00:00"),
+        Some("soon"),
+        Some("2026-09-01T10:00:00+00:00"),
+        None,
+    ),
+    (
+        "o4",
+        "c3",
+        Some("2026-09-02"),
+        Some("1788339600"),
+        Some("2026-09-02T00:00:00+00:00"),
+        Some("2026-09-02T09:00:00+00:00"),
+    ),
+    (
+        "o5",
+        "c4",
+        Some("1788253200000"),
+        None,
+        Some("2026-09-01T09:00:00+00:00"),
+        None,
+    ),
+    ("o6", "c9", Some("2026-09-05"), None, None, None),
+    ("o7", "c2", None, None, None, None),
+    (
+        "o9",
+        "c5",
+        Some("2026-09-03T00:00:00.5Z"),
+        Some("20260904"),
+        Some("2026-09-03T00:00:00.500000+00:00"),
+        Some("2026-09-04T00:00:00+00:00"),
+    ),
+];
+
+fn events_sql(prefix: &str, ty: &str) -> String {
+    let mut sql = format!(
+        "CREATE TABLE {prefix}order_events(order_id {ty}, customer_id {ty}, placed_at {ty}, shipped_at {ty});"
+    );
+    for (o, c, placed, shipped, ..) in EVENTS {
+        sql += &format!(
+            "INSERT INTO {prefix}order_events VALUES ('{o}', '{c}', {}, {});",
+            sql_opt(*placed, true),
+            sql_opt(*shipped, true)
+        );
+    }
+    sql
+}
 
 // Stored accounts keyed by integer text: (account, acl).
 const ACCOUNTS: &[(&str, Acl)] = &[
@@ -184,7 +262,7 @@ fn lake_sql(prefix: &str) -> String {
             sql_list(*acl)
         );
     }
-    sql
+    sql + &events_sql(prefix, "VARCHAR")
 }
 
 struct Fx {
@@ -229,10 +307,12 @@ fn write_files(root: &Path) -> duckdb::Connection {
     c.execute_batch(&format!(
         "COPY (SELECT * FROM payments WHERE payment_id <= 'p3') TO '{}' (FORMAT parquet);
          COPY (SELECT * FROM payments WHERE payment_id > 'p3') TO '{}' (FORMAT parquet);
-         COPY items TO '{}' (FORMAT parquet, PARTITION_BY (sku));",
+         COPY items TO '{}' (FORMAT parquet, PARTITION_BY (sku));
+         COPY order_events TO '{}' (FORMAT parquet);",
         payments.join("0000_part_00.parquet").display(),
         payments.join("0001_part_00.parquet").display(),
-        root.join("items").display()
+        root.join("items").display(),
+        root.join("order_events.parquet").display()
     ))
     .unwrap();
     c
@@ -320,10 +400,12 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
                     r#"{{"kind":"files","tables":{{
                         "orders":{{"format":"delta","path":{}}},
                         "payments":{{"format":"parquet","path":{}}},
-                        "items":{{"format":"parquet","path":{}}}}}}}"#,
+                        "items":{{"format":"parquet","path":{}}},
+                        "order_events":{{"format":"parquet","path":{}}}}}}}"#,
                     json(&root.join("orders")),
                     json(&root.join("payments")),
-                    json(&root.join("items"))
+                    json(&root.join("items")),
+                    json(&root.join("order_events.parquet"))
                 ),
                 |t: &str| t.to_string(),
             )
@@ -361,7 +443,7 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
             let tables = format!(
-                r#"{{"orders":"{schema}.orders","items":"{schema}.items","payments":"{schema}.payments"}}"#
+                r#"{{"orders":"{schema}.orders","items":"{schema}.items","payments":"{schema}.payments","order_events":"{schema}.order_events"}}"#
             );
             fixture_schema = Some(schema.clone());
             let source = if kind == Kind::Redshift {
@@ -461,7 +543,8 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
             serde_json::from_str(json).unwrap()
         };
         let customer = r#"{"label":"Customer","properties":["name","segment","flag"]}"#;
-        let knows = r#"{"type":"KNOWS","from":{"label":"Customer"},"to":{"label":"Customer"}}"#;
+        let knows = r#"{"type":"KNOWS","from":{"label":"Customer"},"to":{"label":"Customer"}},
+            {"type":"HAD_EVENT","from":{"label":"Customer"},"to":{"label":"Customer"},"properties":["event_type","at"],"merge_key_fields":["event_type"]}"#;
         let account = r#"{"label":"Account","properties":[]}"#;
         crm.apply_ontology(&ontology(&format!(
             r#"{{"version":"1","nodes":[{customer},{account}],"edges":[{knows}]}}"#
@@ -476,7 +559,8 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
               "edges":[{knows},
                        {{"type":"PAID_FROM","from":{{"label":"Payment"}},"to":{{"label":"Account"}},"properties":["payment_id"]}},
                        {{"type":"PLACED_BY","from":{{"label":"Order"}},"to":{{"label":"Customer"}},"properties":["order_id"]}},
-                       {{"type":"CONTAINS","from":{{"label":"Order"}},"to":{{"label":"Item"}},"properties":["item_id"]}}]}}"#
+                       {{"type":"CONTAINS","from":{{"label":"Order"}},"to":{{"label":"Item"}},"properties":["item_id"]}},
+                       {{"type":"HAD_EVENT","from":{{"label":"Customer"}},"to":{{"label":"Order"}},"properties":["event_type","at","importance","summary_fields"],"merge_key_fields":["event_type"]}}]}}"#
             )))
             .unwrap();
         for (c, n, s, acl) in CUSTOMERS {
@@ -514,11 +598,15 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
                 run_stored(&oracle, &call);
             }
         }
-        // A stored relationship: c1 knows c2 and c3.
+        // A stored relationship: c1 knows c2 and c3. A stored timeline edge beside the links.
         for g in [&crm, &oracle] {
             run_stored(
                 g,
                 "MATCH (a:Customer {entity_id:'c1'}), (b:Customer) WHERE b.entity_id IN ['c2','c3'] CREATE (a)-[:KNOWS]->(b)",
+            );
+            run_stored(
+                g,
+                "MATCH (a:Customer {entity_id:'c1'}), (b:Customer {entity_id:'c3'}) MERGE (a)-[r:HAD_EVENT {event_type:'referred'}]->(b) SET r.at = '2026-08-30T12:00:00+00:00'",
             );
         }
         for (o, c, s, a, acl) in ORDERS {
@@ -541,6 +629,18 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
                 run_stored(&oracle, &call);
             }
         }
+        // The HAD_EVENT edges the memory-worker would write for the two timelines.
+        for (o, c, _, _, placed, shipped) in EVENTS {
+            for (event, at) in [("order_placed", placed), ("order_shipped", shipped)] {
+                let Some(at) = at else { continue };
+                run_stored(
+                    &oracle,
+                    &format!(
+                        "MATCH (c:Customer {{entity_id:'{c}'}}) MATCH (o:Order {{entity_id:'{o}'}}) MERGE (c)-[r:HAD_EVENT {{event_type:'{event}'}}]->(o) SET r.at = '{at}', r.importance = 0.6, r.summary_fields = 'status'"
+                    ),
+                );
+            }
+        }
         for (i, o, s, acl) in ITEMS {
             run_stored(
                 &oracle,
@@ -560,9 +660,20 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
               "target":{{"label":"Customer","columns":["customer_id"]}}}},
             {{"type":"PAID_FROM","virtual":"lake","table":"{pay}","key":["payment_id"],
               "source":{{"label":"Payment","columns":["payment_id"]}},
-              "target":{{"label":"Account","columns":["account_id"]}}}}]}}"#,
+              "target":{{"label":"Account","columns":["account_id"]}}}},
+            {{"type":"HAD_EVENT","virtual":"lake","table":"{ev}","key":["order_id"],
+              "source":{{"label":"Customer","columns":["customer_id"]}},
+              "target":{{"label":"Order","columns":["order_id"]}},
+              "constants":{{"event_type":"order_placed","importance":0.6,"summary_fields":"status"}},
+              "properties":{{"at":{{"column":"placed_at","type":"datetime_utc"}}}}}},
+            {{"type":"HAD_EVENT","virtual":"lake","table":"{ev}","key":["order_id"],
+              "source":{{"label":"Customer","columns":["customer_id"]}},
+              "target":{{"label":"Order","columns":["order_id"]}},
+              "constants":{{"event_type":"order_shipped","importance":0.6,"summary_fields":"status"}},
+              "properties":{{"at":{{"column":"shipped_at","type":"datetime_utc"}}}}}}]}}"#,
         o = table("orders"),
-        pay = table("payments")
+        pay = table("payments"),
+        ev = table("order_events")
     ))
     .unwrap();
     brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
@@ -813,7 +924,7 @@ const TWO_HOP_CORPUS: &[&str] = &[
     "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WHERE NOT m:Event AND NOT n:Event AND n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label",
     "MATCH (e:Customer {entity_id:'c2'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WHERE NOT m:Event AND NOT n:Event AND n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, labels(n)[0] AS label, count(*) AS c ORDER BY c DESC, via, rel, label",
     // depth=extended, the two-hop branch
-    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:Event AND NOT neighbor:Event AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b ORDER BY a.entity_id, b.entity_id, type(r) LIMIT 50",
+    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:Event AND NOT neighbor:Event AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b ORDER BY a.entity_id, b.entity_id, type(r), r.event_type, r.at LIMIT 50",
     "MATCH (e:Account {entity_id:'1'}) WITH e MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE neighbor <> e RETURN mid.entity_id AS a, type(r2) AS r, neighbor.entity_id AS b ORDER BY a, b",
     // virtual to stored to virtual, typed (relationship uniqueness keeps o1 <> o2)
     "MATCH (o1:Order)-[:PLACED_BY]->(c)<-[:PLACED_BY]-(o2:Order) RETURN o1.entity_id AS a, c.entity_id AS c, o2.entity_id AS b ORDER BY a, b",
@@ -832,12 +943,30 @@ const TWO_HOP_CORPUS: &[&str] = &[
     "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WITH n LIMIT 2 RETURN count(*) AS c",
 ];
 
+/// Timelines (B10): the platform's HAD_EVENT reads over two links and a stored edge. Every
+/// query has a total `ORDER BY` or one row.
+const TIMELINE_CORPUS: &[&str] = &[
+    "MATCH (c:Customer {entity_id:'c1'})-[r:HAD_EVENT]->(x) RETURN r.event_type AS t, r.at AS at, r.importance AS i, r.summary_fields AS s, labels(x) AS l, x.entity_id AS e ORDER BY at, t, e",
+    "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) WHERE r.event_type = 'order_shipped' RETURN c.entity_id AS c, o.entity_id AS o, r.at AS at ORDER BY c, o",
+    "MATCH (c:Customer)-[r:HAD_EVENT]->(x) WHERE r.at >= '2026-09-01' AND r.at < $until RETURN c.entity_id AS c, r.event_type AS t, r.at AS at ORDER BY at, c, t",
+    "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) RETURN r, o.status AS s ORDER BY r.at, r.event_type",
+    "MATCH (c:Customer)-[r:HAD_EVENT]->() RETURN type(r) AS t, r.event_type AS e, count(*) AS n ORDER BY t, e",
+    "MATCH (c:Customer {entity_id:'c2'})-[r]->(x) RETURN type(r) AS t, r.event_type AS e, x.entity_id AS x ORDER BY t, e, x",
+    "MATCH (o:Order)<-[r:HAD_EVENT]-(c:Customer) WHERE o.status = 'late' AND r.event_type IN ['order_placed'] RETURN o.entity_id AS o, r.at AS at ORDER BY o",
+    "MATCH (c:Customer)-[r:HAD_EVENT {event_type:'order_placed'}]->(o:Order) RETURN count(r) AS n, min(r.at) AS first, max(r.at) AS last",
+    "MATCH (e:Customer {entity_id:'c1'}) OPTIONAL MATCH (e)-[r:HAD_EVENT]->(ev) WHERE r.event_type <> 'referred' RETURN e.entity_id AS e, r.event_type AS t, ev.entity_id AS x ORDER BY t, x",
+];
+
 /// The parameters the corpora use.
 fn corpus_params() -> BTreeMap<String, Value> {
     BTreeMap::from([
         (
             "st".to_string(),
             Value::List(vec![Value::Str("late".into())]),
+        ),
+        (
+            "until".to_string(),
+            Value::Str("2026-09-03T00:00:00.5+00:00".into()),
         ),
         (
             "ids".to_string(),
@@ -874,6 +1003,7 @@ fn oracle(kind: Kind) {
             .chain(AGG_CORPUS)
             .chain(UNTYPED_CORPUS)
             .chain(TWO_HOP_CORPUS)
+            .chain(TIMELINE_CORPUS)
         {
             let want = run(&fx, "oracle", q, &params, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
@@ -885,8 +1015,59 @@ fn oracle(kind: Kind) {
     }
     assert_eq!(
         checked,
-        (CORPUS.len() + AGG_CORPUS.len() + UNTYPED_CORPUS.len() + TWO_HOP_CORPUS.len()) * 3
+        (CORPUS.len()
+            + AGG_CORPUS.len()
+            + UNTYPED_CORPUS.len()
+            + TWO_HOP_CORPUS.len()
+            + TIMELINE_CORPUS.len())
+            * 3
     );
+}
+
+/// Virtual and stored agree on `% 0`, NaN equality and an ORDER BY over a RETURN alias: same
+/// rows, or the same error.
+#[test]
+fn virtual_arithmetic_nan_and_order_by_alias_match_stored() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::new();
+    // A NaN for the larger orders, the amount otherwise.
+    let x = "WITH CASE WHEN o.amount > 20 THEN toFloat('NaN') ELSE toFloat(o.amount) END AS x";
+    for q in [
+        "MATCH (o:Order) RETURN o.entity_id AS o, o.amount % 0 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, o.amount / 0 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, (o.amount - o.amount - 9223372036854775807 - 1) % -1 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, (o.amount - o.amount - 9223372036854775807 - 1) / -1 AS m ORDER BY o",
+        "MATCH (o:Order) RETURN o.entity_id AS o, toString(toFloat(o.amount) * 1e20) AS a, toString(toFloat(o.amount) / 1e5) AS b ORDER BY o",
+        "MATCH (o:Order) WITH o, toFloat('NaN') AS nan RETURN o.entity_id AS o, nan = nan AS eq, nan <> nan AS ne, nan IN [nan] AS i, nan IN [1.0, null] AS n, nan < 1.0 AS lt ORDER BY o LIMIT 2",
+        "MATCH (o:Order) WITH toFloat(o.amount) * toFloat('NaN') AS x RETURN x = x AS eq, count(*) AS n",
+        &format!("MATCH (o:Order) {x} RETURN x AS x, count(*) AS n ORDER BY toString(x)"),
+        &format!("MATCH (o:Order) {x} RETURN count(DISTINCT x) AS d, count(x) AS n"),
+        &format!("MATCH (o:Order) {x} WITH DISTINCT x RETURN toString(x) AS t ORDER BY t"),
+        "MATCH (o:Order) RETURN o AS x ORDER BY x.amount DESC, x.entity_id LIMIT 3",
+        "MATCH (o:Order) RETURN o.status AS s, count(*) AS n ORDER BY -n, s",
+        "MATCH (o:Order) RETURN o.entity_id AS e, o.amount AS a ORDER BY a * -1, e",
+    ] {
+        let want = run(&fx, "oracle", q, &p, None);
+        let got = run(&fx, "crm", q, &p, None);
+        match (got, want) {
+            (Ok(g), Ok(w)) => assert_eq!(g, w, "{q}"),
+            (
+                Err(ExecError::External { code, message }),
+                Err(ExecError::External {
+                    code: want_code,
+                    message: want_message,
+                }),
+            ) => {
+                assert!(message.contains(&want_message), "{q}: {message} / {want_message}");
+                assert_eq!(code, want_code, "{q}");
+            }
+            (Err(ExecError::External { code, .. }), Err(ExecError::Semantic(w))) => {
+                // An overflow: the stored engine's is a semantic error.
+                assert!(w.contains("overflow"), "{q}: {code} / {w}");
+            }
+            (g, w) => panic!("{q}: hybrid {g:?}, stored {w:?}"),
+        }
+    }
 }
 
 #[test]
@@ -1049,9 +1230,10 @@ fn untyped_patterns_that_cannot_run_are_refused() {
             "MATCH (a:Customer)<-[:PLACED_BY]-(o)-[:PLACED_BY]->(b)<-[:PLACED_BY]-(o2) RETURN count(*) AS n",
             "more than two links in a MATCH",
         ),
+        // (With the timeline links, its untyped hops have too many backings first.)
         (
             "MATCH (a:Customer {entity_id:'c1'})-[]-(m)-[]-(n)-[]-(x) RETURN count(*) AS n",
-            "more than two links in a MATCH",
+            "too many possible backings",
         ),
         // Too many backings for one MATCH.
         (
@@ -1698,7 +1880,8 @@ fn each_attached_graph_has_its_own_grant() {
             )
             .map(rows)
             .unwrap(),
-        ["Int(4)"]
+        // KNOWS x2, PLACED_BY x2, and HAD_EVENT: one stored, three from the links.
+        ["Int(8)"]
     );
     // Two hops through the stored customer: its tickets (o1, c1, t1/t2) are left out too.
     assert_eq!(
@@ -1709,7 +1892,8 @@ fn each_attached_graph_has_its_own_grant() {
             )
             .map(rows)
             .unwrap(),
-        ["Int(3)"]
+        // o1 reaches c1 three ways (PLACED_BY, two HAD_EVENT), each to c1's 7 other edges.
+        ["Int(21)"]
     );
     for q in [
         "MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket) RETURN count(*) AS n",

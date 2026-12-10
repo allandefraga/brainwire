@@ -127,6 +127,34 @@ the stored label instead, with `stored_key`:
   warehouse that lowercases a non-ASCII letter differently from DuckDB can
   leave a row out.
 
+### Link properties and shared types (timelines)
+
+A link's relationship carries columns as properties, and constants. A
+`datetime_utc` property is the column's instant as UTC text
+(`2026-09-02T08:00:00+00:00`, with `.ffffff` when it has a fraction), the same
+text the memory worker writes on a stored `HAD_EVENT`:
+
+```json
+{"type": "HAD_EVENT", "virtual": "lake", "table": "orders", "key": ["order_id"],
+ "source": {"label": "Customer", "columns": ["customer_id"]},
+ "target": {"label": "Order", "columns": ["order_id"]},
+ "constants": {"event_type": "order_placed", "importance": 0.6},
+ "properties": {"at": {"column": "placed_at", "type": "datetime_utc"},
+                "channel": "channel"}}
+```
+
+- Text without a zone is UTC; a date or an 8-digit `YYYYMMDD` is midnight; a
+  number, or text of 9 digits or more, is an epoch (seconds below 10^11,
+  milliseconds from there). A row whose instant is NULL or not an instant has
+  no relationship, as the worker writes no edge for it.
+- A constant is a string, number or boolean; filters on it and on a
+  `datetime_utc` property are sent to the source.
+- A link with `constants`, or whose `type` other links share, has a **shared
+  type**: any number of links may use it, and so may the stored graph. A
+  read-only query naming `HAD_EVENT` reads the stored edges and every such
+  link, and `type(r)` is `HAD_EVENT`. A statement that writes sees the stored
+  edges only. Pattern predicates naming a shared type are refused.
+
 `attach` checks the names (a label or type cannot be both stored and virtual,
 nor in two attached graphs; every link has exactly one stored end), opens each
 source and describes the link tables, then writes `data_dir/.hybrid/crm.json` (directory 0700, file 0600). The

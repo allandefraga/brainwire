@@ -33,12 +33,62 @@ pub struct Link {
     pub key: Vec<String>,
     pub source: Endpoint,
     pub target: Endpoint,
+    /// Property name to column, or to a typed column (`datetime_utc`).
     #[serde(default)]
-    pub properties: BTreeMap<String, String>,
+    pub properties: BTreeMap<String, LinkProperty>,
+    /// Properties with the same value on every relationship (a string, number or boolean).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constants: BTreeMap<String, serde_json::Value>,
+    /// The type queries name when `rel_type` is an internal name: a shared type, one that
+    /// several links (or stored relationships) have ([`HybridDefinition::from_json`]).
+    #[serde(skip)]
+    pub public: Option<String>,
     /// How the stored end is matched: by this indexed property of the stored label, the
     /// column normalized first. `None`: by `entity_id`, as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_key: Option<StoredKey>,
+}
+
+/// A link property: a column as it is, or a typed column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LinkProperty {
+    Column(String),
+    Typed(TypedColumn),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypedColumn {
+    pub column: String,
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<PropertyType>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PropertyType {
+    /// An instant as ISO-8601 UTC text ([`crate::instant`]).
+    #[serde(rename = "datetime_utc")]
+    DatetimeUtc,
+}
+
+impl LinkProperty {
+    pub fn column(&self) -> &str {
+        match self {
+            Self::Column(c) | Self::Typed(TypedColumn { column: c, .. }) => c,
+        }
+    }
+
+    /// The column the fragment mapping reads (`mapping::computed` for a typed one).
+    fn mapped(&self) -> String {
+        match self {
+            Self::Typed(TypedColumn {
+                column,
+                kind: Some(PropertyType::DatetimeUtc),
+            }) => crate::mapping::utc_column(column),
+            _ => self.column().to_string(),
+        }
+    }
 }
 
 /// A link's stored end matched by a property of the stored label: a stored node is the end of
@@ -76,6 +126,32 @@ impl StoredKey {
 }
 
 impl Link {
+    /// The type queries name: the shared type, or `rel_type`.
+    pub fn public_type(&self) -> &str {
+        self.public.as_deref().unwrap_or(&self.rel_type)
+    }
+
+    /// Property name to the fragment mapping's column: typed and constant ones computed.
+    fn mapped_properties(&self) -> BTreeMap<String, String> {
+        let mut out: BTreeMap<String, String> = self
+            .properties
+            .iter()
+            .map(|(p, c)| (p.clone(), c.mapped()))
+            .collect();
+        for (p, v) in &self.constants {
+            out.insert(p.clone(), crate::mapping::const_column(v));
+        }
+        // A shared type's relationship carries what a stored one does: its key columns are its
+        // identity, not properties (a NULL constant stops them being added as such).
+        if self.public.is_some() {
+            for k in &self.key {
+                out.entry(k.clone())
+                    .or_insert_with(|| crate::mapping::const_column(&serde_json::Value::Null));
+            }
+        }
+        out
+    }
+
     /// The stored property the stored end is matched by; `None`: `entity_id`.
     pub fn stored_property(&self) -> Option<&str> {
         self.stored_key
@@ -122,8 +198,36 @@ fn ident(what: &str, s: &str) -> Result<(), MappingError> {
 }
 
 impl HybridDefinition {
+    /// Parses a definition. A link type that several links have, or a link with
+    /// `constants` (a timeline link), is shared: it may also be a stored type, and each such
+    /// link gets an internal name, `<type>__<n>`, while queries and results use the type.
     pub fn from_json(text: &str) -> Result<Self, MappingError> {
-        serde_json::from_str(text).map_err(|e| MappingError(e.to_string()))
+        let mut def: Self = serde_json::from_str(text).map_err(|e| MappingError(e.to_string()))?;
+        let mut count: BTreeMap<String, usize> = BTreeMap::new();
+        for l in &def.links {
+            *count.entry(l.rel_type.clone()).or_default() += 1;
+        }
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for l in &mut def.links {
+            if count[&l.rel_type] > 1 || !l.constants.is_empty() {
+                let n = seen.entry(l.rel_type.clone()).or_default();
+                *n += 1;
+                let internal = format!("{}__{n}", l.rel_type);
+                l.public = Some(std::mem::replace(&mut l.rel_type, internal));
+            }
+        }
+        Ok(def)
+    }
+
+    /// The definition as written: shared link types under their own name.
+    pub fn public(&self) -> Self {
+        let mut def = self.clone();
+        for l in &mut def.links {
+            if let Some(p) = l.public.take() {
+                l.rel_type = p;
+            }
+        }
+        def
     }
 
     /// Checks the definition against the attached mappings (by graph name) and the stored
@@ -231,7 +335,8 @@ impl HybridDefinition {
                 .iter()
                 .chain(&l.source.columns)
                 .chain(&l.target.columns)
-                .chain(l.properties.values())
+                .map(String::as_str)
+                .chain(l.properties.values().map(LinkProperty::column))
             {
                 if c.is_empty() {
                     return err(format!("link {} has an empty column name", l.rel_type));
@@ -239,6 +344,34 @@ impl HybridDefinition {
             }
             for p in l.properties.keys() {
                 ident("property", p)?;
+            }
+            for (p, v) in &l.constants {
+                ident("constant", p)?;
+                if l.properties.contains_key(p) {
+                    return err(format!(
+                        "link {}: {p} is both a property and a constant",
+                        l.public_type()
+                    ));
+                }
+                if !(v.is_string() || v.is_number() || v.is_boolean()) {
+                    return err(format!(
+                        "link {}: constant {p} must be a string, a number or a boolean",
+                        l.public_type()
+                    ));
+                }
+            }
+            if let Some(p) = &l.public {
+                ident("link type", p)?;
+                if types.contains_key(p.as_str())
+                    || labels.contains_key(p.as_str())
+                    || stored_labels.contains(p)
+                    || self
+                        .links
+                        .iter()
+                        .any(|o| o.public.is_none() && &o.rel_type == p)
+                {
+                    return err(format!("link type {p} collides with another name"));
+                }
             }
             let virtual_ends = [&l.source, &l.target]
                 .iter()
@@ -422,7 +555,7 @@ fn with_links<'l>(
             key: l.key.clone(),
             source: l.source.clone(),
             target: l.target.clone(),
-            properties: l.properties.clone(),
+            properties: l.mapped_properties(),
         });
     }
     m
@@ -455,7 +588,7 @@ pub fn save(data_dir: &Path, name: &str, def: &HybridDefinition) -> Result<(), M
     let target = path_of(data_dir, name)?;
     let dir = definitions_dir(data_dir);
     fs::create_dir_all(&dir).map_err(io)?;
-    let json = serde_json::to_vec_pretty(def).map_err(|e| MappingError(e.to_string()))?;
+    let json = serde_json::to_vec_pretty(&def.public()).map_err(|e| MappingError(e.to_string()))?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let mut open = fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
@@ -541,6 +674,32 @@ mod runtime {
                 let cols = graph.describe(&l.table).map_err(|e| {
                     MappingError(format!("link {}: table '{}': {e}", l.rel_type, l.table))
                 })?;
+                for (p, prop) in &l.properties {
+                    let LinkProperty::Typed(TypedColumn {
+                        column,
+                        kind: Some(PropertyType::DatetimeUtc),
+                    }) = prop
+                    else {
+                        continue;
+                    };
+                    use crate::duck::ColumnType as T;
+                    match cols.iter().find(|(c, _)| c == column).map(|(_, t)| t) {
+                        Some(T::Integer | T::Float | T::String | T::Temporal) => {}
+                        Some(_) => {
+                            return Err(MappingError(format!(
+                                "link {}: property {p} is datetime_utc; column '{column}' must be text, a number, a date or a timestamp",
+                                l.public_type()
+                            )))
+                        }
+                        None => {
+                            return Err(MappingError(format!(
+                                "link {}: table '{}' has no column '{column}'",
+                                l.public_type(),
+                                l.table
+                            )))
+                        }
+                    }
+                }
                 let stored_col = &l.stored(mapping).columns[0];
                 let kind = cols.iter().find(|(c, _)| c == stored_col).ok_or_else(|| {
                     MappingError(format!(
@@ -1036,7 +1195,14 @@ mod runtime {
         }
         for e in &mut m.edges {
             if let Some(keep) = projection.get(&e.rel_type) {
-                e.properties.retain(|p, _| keep.contains(p));
+                // A `datetime_utc` property also decides which rows are relationships.
+                e.properties.retain(|p, c| {
+                    keep.contains(p)
+                        || matches!(
+                            crate::mapping::computed(c),
+                            Some(crate::mapping::Computed::Utc(_))
+                        )
+                });
             }
         }
         Cow::Owned(m)
@@ -1141,6 +1307,15 @@ mod runtime {
                 .flat_map(|p| p.links.iter().map(|l| l.rel_type.clone()))
                 .collect()
         }
+        fn shared_types(&self) -> BTreeMap<String, Vec<String>> {
+            let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for l in self.attached.parts.iter().flat_map(|p| &p.links) {
+                if let Some(p) = &l.public {
+                    out.entry(p.clone()).or_default().push(l.rel_type.clone());
+                }
+            }
+            out
+        }
         fn names_unknown(&self) -> bool {
             self.attached.unknown.is_some()
         }
@@ -1206,7 +1381,13 @@ mod runtime {
             let (table, column) = match (m.vertex(name), m.edge(name), link) {
                 (Some(v), _, _) => (&v.table, v.properties.get(property)),
                 (None, Some(e), _) => (&e.table, e.properties.get(property)),
-                (None, None, Some(l)) => (&l.table, l.properties.get(property)),
+                (None, None, Some(l)) => (
+                    &l.table,
+                    match l.properties.get(property) {
+                        Some(LinkProperty::Column(c)) => Some(c),
+                        _ => None,
+                    },
+                ),
                 _ => return ColumnKind::Other,
             };
             let Some(column) = column else {
@@ -1374,6 +1555,47 @@ mod tests {
         let fragment = ok.fragment_mapping("lake", &mapping(), None);
         assert_eq!(fragment.vertex("Customer").unwrap().table, STORED_TABLE);
         assert!(fragment.edge("PLACED_BY").is_some());
+    }
+
+    /// Timeline links share their type with each other and with a stored type; the written
+    /// definition keeps the public names.
+    #[test]
+    fn links_with_constants_share_their_type() {
+        let stored: BTreeSet<String> = ["Customer".to_string()].into();
+        let types: BTreeSet<String> = ["HAD_EVENT".to_string()].into();
+        let link = |event: &str, extra: &str| {
+            format!(
+                r#"{{"type":"HAD_EVENT","virtual":"lake","table":"orders","key":["order_id"],
+                    "source":{{"label":"Customer","columns":["customer_id"]}},
+                    "target":{{"label":"Order","columns":["order_id"]}},
+                    "constants":{{"event_type":"{event}"{extra}}},
+                    "properties":{{"at":{{"column":"placed_at","type":"datetime_utc"}}}}}}"#
+            )
+        };
+        let d = def(&format!("{},{}", link("placed", ""), link("shipped", "")));
+        let mappings = BTreeMap::from([("lake".to_string(), mapping())]);
+        d.validate(&mappings, &stored, &types).unwrap();
+        let names: Vec<_> = d
+            .links
+            .iter()
+            .map(|l| (l.rel_type.as_str(), l.public_type()))
+            .collect();
+        assert_eq!(
+            names,
+            [("HAD_EVENT__1", "HAD_EVENT"), ("HAD_EVENT__2", "HAD_EVENT")]
+        );
+        let written = serde_json::to_string(&d.public()).unwrap();
+        assert!(
+            !written.contains("__") && written.contains("datetime_utc"),
+            "{written}"
+        );
+        // A constant may not repeat a property, nor be a list.
+        for bad in [link("x", r#","at":"y""#), link("x", r#","k":[1]"#)] {
+            assert!(
+                def(&bad).validate(&mappings, &stored, &types).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

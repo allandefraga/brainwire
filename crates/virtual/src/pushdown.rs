@@ -972,8 +972,12 @@ fn mapped_columns(m: &VirtualMapping, table: &str) -> Vec<String> {
                 .iter()
                 .chain(&e.source.columns)
                 .chain(&e.target.columns)
-                .chain(e.properties.values())
-                .cloned(),
+                .cloned()
+                .chain(
+                    e.properties
+                        .values()
+                        .filter_map(|c| crate::mapping::source_column(c).map(str::to_string)),
+                ),
         );
     }
     cols.into_iter().collect()

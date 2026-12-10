@@ -910,10 +910,9 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
 - No freshness modes: one snapshot is pinned per Bolt transaction.
 - Only a standalone server loads virtual graphs; cluster and replica nodes do
   not.
-- Arithmetic follows DuckDB in three places: integer division goes through a
-  float, so results beyond 2^53 lose precision; integer division by zero is an
-  error and modulo by zero is null, where Cypher raises an error for both; and
-  `toInteger` of a string rounds (`'1.9'` becomes 2) where Cypher truncates.
+- Integer arithmetic follows Neo4j: division and modulo by zero fail with
+  `ArithmeticError` (`/ by zero`), `x % -1` is 0 even for the minimum integer,
+  and a `sum` over any integer column (unsigned included) fails on overflow.
 - `RETURN DISTINCT` with `ORDER BY` on something not returned (for example
   `RETURN DISTINCT c ORDER BY c.name`) is refused; order by a returned value.
 - `vgraph create` does not check that an edge's endpoint columns have the same

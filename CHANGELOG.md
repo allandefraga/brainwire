@@ -27,6 +27,27 @@
   `create`).
 - DuckLake: `snapshot` defaults to `latest`; `setCredentials` takes the
   catalog password and the S3 keys.
+- Hybrid graphs: link `constants` and typed `properties` (`datetime_utc`, the
+  instant as the memory worker's UTC text). Links with constants or a repeated
+  type share it with each other and with stored edges (timelines: many
+  `HAD_EVENT` links beside stored `HAD_EVENT`); reads see all, writes the
+  stored ones (B10).
+- Integer division and modulo by zero fail with
+  `Neo.ClientError.Statement.ArithmeticError` (`/ by zero`) on stored and
+  virtual graphs (stored was a SemanticError, virtual `% 0` was NULL);
+  `MIN % -1` is 0, as in Neo4j.
+- `toString` of a float is Java's `Double.toString` on both engines
+  (`toString(1e20)` is `1.0E20`).
+- Virtual graphs: `NaN = NaN` is false and `NaN <> NaN` true, also in `IN`;
+  NaN values group together in `DISTINCT` and aggregation keys. `sum` over an
+  unsigned column is an integer, with an overflow error instead of a cast one.
+- Virtual graphs: `ORDER BY` can use a RETURN alias inside an expression
+  (`RETURN o AS x ORDER BY x.amount`).
+- Virtual graphs: a non-boolean `WHERE` is a type error, and a `CASE` whose
+  branches have different types is refused, instead of a DuckDB cast error.
+- Virtual graphs: two stored graphs attaching the same virtual graph share one
+  cache directory: one builder at a time under a file lock, readers attach only
+  whole published snapshots (they used to wipe each other's files).
 
 ## 0.37.0-beta.1 — experimental candidate
 

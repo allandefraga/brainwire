@@ -224,6 +224,12 @@ pub trait Attachments: Send {
     fn link_types(&self) -> Vec<String> {
         vec![]
     }
+    /// Shared link types (a type several links, or stored relationships, have) to the
+    /// internal names of their links. A read-only query naming one reads all of them and the
+    /// stored type; its relationships report the shared type.
+    fn shared_types(&self) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::new()
+    }
     /// The relationship types between two virtual labels of attached graph `graph` (not its
     /// links): what an untyped hop inside that graph ranges over.
     fn virtual_types(&self, graph: usize) -> Vec<String> {
@@ -364,11 +370,19 @@ pub(super) struct Run {
     /// pipeline nothing holds its virtual values, so their properties are dropped (identity
     /// stays, as a virtual graph's interner keeps it) and memory follows the page.
     strip: std::cell::Cell<bool>,
+    /// Internal link name to the shared type it reports ([`Attachments::shared_types`]).
+    public: HashMap<String, String>,
 }
 
 impl Run {
     pub(super) fn new(attach: Box<dyn Attachments>) -> Self {
+        let public = attach
+            .shared_types()
+            .into_iter()
+            .flat_map(|(p, names)| names.into_iter().map(move |n| (n, p.clone())))
+            .collect();
         Self {
+            public,
             attach: RefCell::new(attach),
             arena: RefCell::default(),
             buffers: RefCell::default(),
@@ -454,7 +468,9 @@ impl Run {
             return graphs.flat_map(|g| self.labels(g)).collect();
         }
         let links = self.link_types().into_iter();
-        let links = links.filter(|t| self.owner(t).is_some_and(|g| self.readable(g)));
+        let links = links
+            .filter(|t| self.owner(t).is_some_and(|g| self.readable(g)))
+            .map(|t| self.public.get(&t).cloned().unwrap_or(t));
         graphs
             .flat_map(|g| self.virtual_types(g))
             .chain(links)
@@ -928,6 +944,9 @@ fn convert(
                     let node = if *stored_is_source { start } else { finish };
                     r.element_id = format!("{}@{}", r.element_id, node.element_id());
                 }
+            }
+            if let Some(p) = run.public.get(&r.rel_type) {
+                r.rel_type = p.clone();
             }
             let (rel, bytes) = arena.rel(r, start, finish);
             charged += bytes;
@@ -1695,9 +1714,9 @@ fn virtual_pattern(run: &Run, catalog: &Catalog, p: &Pattern) -> bool {
     node_pats(p).any(|n| n.labels.iter().any(|l| virtual_label(run, catalog, l)))
         || p.hops.iter().any(|(r, _)| {
             r.types.is_empty()
-                || r.types
-                    .iter()
-                    .any(|t| attached_type(run, catalog, t).is_some())
+                || r.types.iter().any(|t| {
+                    attached_type(run, catalog, t).is_some() || run.public.values().any(|p| p == t)
+                })
         })
 }
 
@@ -1741,6 +1760,60 @@ impl Planner<'_, '_, '_> {
         }
         Ok(())
     }
+}
+
+/// `query` with each shared link type a `MATCH` names widened to its links' internal names
+/// (the stored type stays); `None` when nothing changes. A query that writes is left as it is:
+/// it reads and writes the stored relationships of a shared type only.
+pub(super) fn expand_shared(run: &Run, query: &Query) -> Option<Query> {
+    if run.public.is_empty() {
+        return None;
+    }
+    let shared = run.attach.borrow().shared_types();
+    let parts = || {
+        query
+            .clauses
+            .iter()
+            .chain(query.unions.iter().flat_map(|(_, c)| c))
+    };
+    let writes = parts().any(|c| {
+        matches!(
+            c,
+            Clause::Create(_)
+                | Clause::Merge { .. }
+                | Clause::Set(_)
+                | Clause::Remove(_)
+                | Clause::Delete { .. }
+        )
+    });
+    let names = |p: &Pattern| {
+        p.hops
+            .iter()
+            .any(|(r, _)| r.types.iter().any(|t| shared.contains_key(t)))
+    };
+    let touched =
+        parts().any(|c| matches!(c, Clause::Match { patterns, .. } if patterns.iter().any(names)));
+    if writes || !touched {
+        return None;
+    }
+    let mut q = query.clone();
+    for c in q
+        .clauses
+        .iter_mut()
+        .chain(q.unions.iter_mut().flat_map(|(_, c)| c))
+    {
+        if let Clause::Match { patterns, .. } = c {
+            for (r, _) in patterns.iter_mut().flat_map(|p| p.hops.iter_mut()) {
+                let mut types = vec![];
+                for t in &r.types {
+                    types.push(t.clone());
+                    types.extend(shared.get(t).into_iter().flatten().cloned());
+                }
+                r.types = types;
+            }
+        }
+    }
+    Some(q)
 }
 
 /// Every node label and relationship type a query names, in its patterns and pattern

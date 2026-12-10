@@ -26,7 +26,7 @@ use brainwire_cypher::ast::{
 };
 
 use crate::expand::{combinations, Combo, Hop, MAX_UNION_TABLE_REFS, TOO_MANY};
-use crate::mapping::{AclColumns, EdgeTable, VertexTable, VirtualMapping};
+use crate::mapping::{computed, AclColumns, Computed, EdgeTable, VertexTable, VirtualMapping};
 use crate::sql::{
     render, BinOp, Join, JoinKind, JoinSource, Select, SelectItem, SqlExpr, SqlQuery, TableRef,
 };
@@ -259,6 +259,64 @@ impl Tx {
     }
 }
 
+/// `e` with each variable named in `aliases` replaced by its expression (one level: the
+/// replacement is not searched again). Variables bound by a comprehension are left alone by
+/// leaving those constructs as they are; the virtual path does not translate them anyway.
+fn with_aliases(e: &Expr, aliases: &[(&str, &Expr)]) -> Expr {
+    let w = |x: &Expr| Box::new(with_aliases(x, aliases));
+    match e {
+        Expr::Var(v) => aliases
+            .iter()
+            .find(|(n, _)| n == v)
+            .map_or_else(|| e.clone(), |(_, x)| (*x).clone()),
+        Expr::Prop(x, k) => Expr::Prop(w(x), k.clone()),
+        Expr::Call {
+            name,
+            distinct,
+            args,
+        } => Expr::Call {
+            name: name.clone(),
+            distinct: *distinct,
+            args: args.iter().map(|a| with_aliases(a, aliases)).collect(),
+        },
+        Expr::List(xs) => Expr::List(xs.iter().map(|a| with_aliases(a, aliases)).collect()),
+        Expr::Cmp(a, op, b) => Expr::Cmp(w(a), *op, w(b)),
+        Expr::Arith(a, op, b) => Expr::Arith(w(a), *op, w(b)),
+        Expr::Text(a, op, b) => Expr::Text(w(a), *op, w(b)),
+        Expr::Neg(x) => Expr::Neg(w(x)),
+        Expr::Not(x) => Expr::Not(w(x)),
+        Expr::IsNull(x, b) => Expr::IsNull(w(x), *b),
+        Expr::In(a, b) => Expr::In(w(a), w(b)),
+        Expr::And(a, b) => Expr::And(w(a), w(b)),
+        Expr::Or(a, b) => Expr::Or(w(a), w(b)),
+        Expr::Xor(a, b) => Expr::Xor(w(a), w(b)),
+        Expr::Case {
+            operand,
+            whens,
+            otherwise,
+        } => Expr::Case {
+            operand: operand.as_deref().map(w),
+            whens: whens
+                .iter()
+                .map(|(a, b)| (with_aliases(a, aliases), with_aliases(b, aliases)))
+                .collect(),
+            otherwise: otherwise.as_deref().map(w),
+        },
+        _ => e.clone(),
+    }
+}
+
+/// The stored engine's name of a value type.
+fn kind_name(k: ScalarKind) -> &'static str {
+    match k {
+        ScalarKind::Boolean => "boolean",
+        ScalarKind::Integer => "integer",
+        ScalarKind::Float => "float",
+        ScalarKind::String => "string",
+        ScalarKind::StringList => "list",
+    }
+}
+
 fn numeric(k: ScalarKind) -> bool {
     matches!(k, ScalarKind::Integer | ScalarKind::Float)
 }
@@ -370,12 +428,44 @@ fn row_acl(v: &VertexTable) -> Option<&AclColumns> {
 /// `OPTIONAL MATCH` sub-select.
 type Carried = std::rc::Rc<BTreeMap<String, String>>;
 
-/// Column `c` of a variable: `alias.c`, or the positional column it was carried as.
+/// Column `c` of a variable: `alias.c`, or the positional column it was carried as. A link's
+/// computed column (`mapping::computed`) is its expression over the row.
 fn vcol(alias: &str, carried: Option<&Carried>, c: &str) -> SqlExpr {
     match carried.and_then(|m| m.get(c)) {
         Some(name) => col(alias, name),
-        None => col(alias, c),
+        None => match computed(c) {
+            Some(Computed::Const(v)) => const_sql(&v),
+            Some(Computed::Utc(inner)) => call("bw_utc", vec![col(alias, inner)]),
+            None => col(alias, c),
+        },
     }
+}
+
+/// A link constant (a string, number or boolean) as SQL.
+fn const_sql(v: &serde_json::Value) -> SqlExpr {
+    match v {
+        serde_json::Value::Bool(b) => SqlExpr::Bool(*b),
+        serde_json::Value::String(t) => SqlExpr::Text(t.clone()),
+        serde_json::Value::Number(n) if n.is_i64() => {
+            SqlExpr::Cast(bx(SqlExpr::Text(n.to_string())), "BIGINT".into())
+        }
+        serde_json::Value::Number(n) => {
+            SqlExpr::Cast(bx(SqlExpr::Text(n.to_string())), "DOUBLE".into())
+        }
+        _ => SqlExpr::Null,
+    }
+}
+
+/// The kind of a computed column; `None` for a plain one.
+fn computed_kind(c: &str) -> Option<ScalarKind> {
+    Some(match computed(c)? {
+        Computed::Utc(_) => ScalarKind::String,
+        Computed::Const(serde_json::Value::Bool(_)) => ScalarKind::Boolean,
+        Computed::Const(serde_json::Value::String(_)) => ScalarKind::String,
+        Computed::Const(serde_json::Value::Number(n)) if n.is_i64() => ScalarKind::Integer,
+        Computed::Const(serde_json::Value::Number(_)) => ScalarKind::Float,
+        Computed::Const(_) => return None,
+    })
 }
 
 /// `NULL` when `first` (a key column) is NULL, i.e. the variable is an unmatched `OPTIONAL
@@ -1091,9 +1181,7 @@ impl<'a> Cx<'a> {
                     vec![SelectItem::Star(vec![])],
                     Some(match t {
                         Tbl::V(v) => self.vertex_ref(v, &x),
-                        Tbl::E(e) => {
-                            self.source_ref(&e.table, cache_edge_table(e, false), &x, None)
-                        }
+                        Tbl::E(e) => self.edge_ref(e, cache_edge_table(e, false), &x),
                     }),
                 )
             };
@@ -1150,6 +1238,12 @@ impl<'a> Cx<'a> {
     fn filter(&mut self, where_: Option<&Expr>) -> Res<()> {
         if let Some(w) = where_ {
             let t = self.expr(w)?;
+            // As the stored engine: a WHERE is a boolean or null (DuckDB would cast or fail).
+            if let Ty::Known(k) = t.ty {
+                if k != ScalarKind::Boolean {
+                    return semantic(format!("expected boolean or null, found {}", kind_name(k)));
+                }
+            }
             let e = self.sx(t.e);
             self.wh.push(e);
         }
@@ -1440,6 +1534,27 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// An edge table reference. A link with `datetime_utc` properties keeps the rows where each
+    /// is an instant: a row without one is no relationship, as a stored timeline writes none.
+    fn edge_ref(&mut self, e: &EdgeTable, cached: String, alias: &str) -> TableRef {
+        let instants: Vec<SqlExpr> = e
+            .properties
+            .values()
+            .filter_map(|c| match computed(c) {
+                Some(Computed::Utc(inner)) => Some(SqlExpr::IsNull(
+                    bx(call(
+                        "bw_utc",
+                        vec![SqlExpr::Column(None, inner.to_string())],
+                    )),
+                    true,
+                )),
+                _ => None,
+            })
+            .collect();
+        let filter = (!instants.is_empty()).then(|| fold(BinOp::And, true, instants));
+        self.source_ref(&e.table, cached, alias, filter)
+    }
+
     /// A vertex table reference. Under the filter it keeps only visible rows, so every join,
     /// `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge survives only
     /// when both endpoints are visible.
@@ -1484,6 +1599,9 @@ impl<'a> Cx<'a> {
     }
 
     fn column_ty(&self, table: &str, column: &str) -> Ty {
+        if let Some(k) = computed_kind(column) {
+            return Ty::Known(k);
+        }
         self.opts
             .column_types
             .get(table)
@@ -1865,7 +1983,7 @@ impl<'a> Cx<'a> {
     /// stored; no mapped column can take these names (a `:` is not an identifier character). A self-loop is one row, like the stored graph returns it. The two orientations
     /// are the rows of the table paired with 0 and 1 (`UNNEST`), then filtered.
     fn symmetric_edge(&mut self, e: &'a EdgeTable) -> String {
-        let table = self.source_ref(&e.table, cache_edge_table(e, false), "", None);
+        let table = self.edge_ref(e, cache_edge_table(e, false), "");
         let ints = [0, 1].map(|i| SqlExpr::Cast(bx(self.bind(Value::Int(i))), "BIGINT".into()));
         let both = self.cte("x");
         let items = vec![
@@ -1937,7 +2055,7 @@ impl<'a> Cx<'a> {
             } else {
                 // The copy sorted by the endpoint the join reads: its row groups prune.
                 let cached = cache_edge_table(e, std::ptr::eq(n, &e.target));
-                let t = self.source_ref(&e.table, cached, &ralias, None);
+                let t = self.edge_ref(e, cached, &ralias);
                 (n.columns.clone(), f.columns.clone(), t)
             };
             let on = fold(
@@ -2249,8 +2367,45 @@ impl<'a> Cx<'a> {
             CmpOp::Gt => BinOp::Gt,
             CmpOp::Ge => BinOp::Ge,
         };
+        let number = |t: Ty| matches!(t, Ty::Known(k) if numeric(k));
+        // A side that may be NaN: a float that is not a literal number.
+        let may_nan = |t: &Tx| {
+            t.ty == Ty::Known(ScalarKind::Float)
+                && !matches!(&t.e, E::Val(Value::Float(f)) if !f.is_nan())
+        };
+        let nan_side = match (may_nan(&a), may_nan(&b)) {
+            _ if !(number(a.ty) && number(b.ty)) => None,
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        };
         let (l, r) = (self.sx(a.e), self.sx(b.e));
-        Tx::boolean(bin(o, l, r))
+        let Some(left) = nan_side else {
+            return Tx::boolean(bin(o, l, r));
+        };
+        // NaN equals nothing, itself included, and orders against nothing: null, as in the
+        // stored engine (DuckDB takes it as equal to itself and above every number). A null
+        // operand still gives null. Equality stays a conjunct a source can still use.
+        let (f, other) = if left { (&l, &r) } else { (&r, &l) };
+        let isnan = call("isnan", vec![f.clone()]);
+        let other_null = SqlExpr::IsNull(bx(other.clone()), false);
+        Tx::boolean(match op {
+            CmpOp::Eq => bin(
+                BinOp::And,
+                bin(o, l.clone(), r.clone()),
+                bin(BinOp::Or, SqlExpr::Not(bx(isnan)), other_null),
+            ),
+            CmpOp::Ne => bin(
+                BinOp::Or,
+                bin(o, l.clone(), r.clone()),
+                bin(BinOp::And, isnan, SqlExpr::IsNull(bx(other.clone()), true)),
+            ),
+            _ => SqlExpr::Case {
+                operand: None,
+                whens: vec![(isnan, SqlExpr::Null)],
+                else_: Some(bx(bin(o, l, r))),
+            },
+        })
     }
 
     fn arg(&mut self, args: &[Expr], i: usize) -> Res<Tx> {
@@ -2379,30 +2534,11 @@ impl<'a> Cx<'a> {
                 let a = self.arg(args, 0)?;
                 let (n, ty) = (a.nullable, a.ty);
                 let e = self.sx(a.e);
-                let text = SqlExpr::Cast(bx(e.clone()), "VARCHAR".into());
-                // DuckDB writes `nan`, `inf` and `-inf`; Cypher writes the Java spelling.
+                // DuckDB writes `1e+20`, `nan` and `inf`; Cypher writes Java's spelling.
                 let text = if ty == k(Float) {
-                    let (nan, pos, neg) = (
-                        self.bind(Value::Str("NaN".into())),
-                        self.bind(Value::Str("Infinity".into())),
-                        self.bind(Value::Str("-Infinity".into())),
-                    );
-                    let zero = self.bind(Value::Float(0.0));
-                    let sign = SqlExpr::Case {
-                        operand: None,
-                        whens: vec![(bin(BinOp::Gt, e.clone(), zero), pos)],
-                        else_: Some(bx(neg)),
-                    };
-                    SqlExpr::Case {
-                        operand: None,
-                        whens: vec![
-                            (call("isnan", vec![e.clone()]), nan),
-                            (call("isinf", vec![e]), sign),
-                        ],
-                        else_: Some(bx(text)),
-                    }
+                    call("bw_float_text", vec![e])
                 } else {
-                    text
+                    SqlExpr::Cast(bx(e), "VARCHAR".into())
                 };
                 Ok(Tx::sql(text, k(Str), n))
             }
@@ -2672,7 +2808,23 @@ impl<'a> Cx<'a> {
                 };
                 let mut s = agg("sum", x);
                 if ty == int {
-                    s = SqlExpr::Cast(bx(s), "BIGINT".into());
+                    // DuckDB sums integers (unsigned ones too) as HUGEINT: out of the BIGINT
+                    // range is the stored engine's overflow error, not a cast error.
+                    let (lo, hi, msg) = (
+                        self.bind(Value::Int(i64::MIN)),
+                        self.bind(Value::Int(i64::MAX)),
+                        self.bind(Value::Str("integer overflow in sum".into())),
+                    );
+                    let out = bin(
+                        BinOp::Or,
+                        bin(BinOp::Lt, s.clone(), lo),
+                        bin(BinOp::Gt, s.clone(), hi),
+                    );
+                    s = SqlExpr::Case {
+                        operand: None,
+                        whens: vec![(out, call("error", vec![msg]))],
+                        else_: Some(bx(SqlExpr::Cast(bx(s), "BIGINT".into()))),
+                    };
                 }
                 let zero = self.bind(zero);
                 Tx::sql(call("coalesce", vec![s, zero]), out, false)
@@ -2720,11 +2872,10 @@ impl<'a> Cx<'a> {
             ArithOp::Add => bin(BinOp::Add, l, r),
             ArithOp::Sub => bin(BinOp::Sub, l, r),
             ArithOp::Mul => bin(BinOp::Mul, l, r),
-            ArithOp::Mod => bin(BinOp::Mod, l, r),
             // Integer division truncates in Cypher; DuckDB's `/` is a float division that
             // loses the low bits of an integer above 2^53, so use `//`. It answers NULL for a
-            // zero divisor, where Cypher fails.
-            ArithOp::Div if is_int => {
+            // zero divisor (`%` too), where Cypher fails.
+            ArithOp::Div | ArithOp::Mod if is_int => {
                 let (zero, msg) = (
                     self.bind(Value::Int(0)),
                     self.bind(Value::Str("/ by zero".into())),
@@ -2734,12 +2885,25 @@ impl<'a> Cx<'a> {
                     bin(BinOp::Eq, r.clone(), zero),
                     SqlExpr::IsNull(bx(l.clone()), true),
                 );
+                let mut whens = vec![(by_zero, call("error", vec![msg]))];
+                let op = if op == ArithOp::Div {
+                    BinOp::IntDiv
+                } else {
+                    // As Java (Neo4j): `x % -1` is 0, also for the minimum (DuckDB overflows).
+                    let minus_one = self.bind(Value::Int(-1));
+                    whens.push((
+                        bin(BinOp::Eq, r.clone(), minus_one),
+                        bin(BinOp::Mul, l.clone(), self.bind(Value::Int(0))),
+                    ));
+                    BinOp::Mod
+                };
                 SqlExpr::Case {
                     operand: None,
-                    whens: vec![(by_zero, call("error", vec![msg]))],
-                    else_: Some(bx(bin(BinOp::IntDiv, l, r))),
+                    whens,
+                    else_: Some(bx(bin(op, l, r))),
                 }
             }
+            ArithOp::Mod => bin(BinOp::Mod, l, r),
             ArithOp::Div => bin(BinOp::Div, l, r),
             ArithOp::Pow => return Ok(Tx::sql(call("pow", vec![l, r]), Ty::Known(Float), n)),
         };
@@ -2890,9 +3054,24 @@ impl<'a> Cx<'a> {
                 if kept.is_empty() {
                     return Ok(Tx::boolean(self.null_or(vec![a], SqlExpr::Bool(false))));
                 }
+                let float = a.ty == Ty::Known(ScalarKind::Float);
                 let x = self.sx(a.e);
-                let l = kept.into_iter().map(|i| self.sx(i.e)).collect();
-                Ok(Tx::boolean(SqlExpr::In(bx(x), l)))
+                let l: Vec<SqlExpr> = kept.into_iter().map(|i| self.sx(i.e)).collect();
+                if !float {
+                    return Ok(Tx::boolean(SqlExpr::In(bx(x), l)));
+                }
+                // NaN is in no list: false, or null when the list holds a null.
+                let nulls = l.iter().map(|i| SqlExpr::IsNull(bx(i.clone()), false));
+                let nan = SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(fold(BinOp::Or, false, nulls.collect()), SqlExpr::Null)],
+                    else_: Some(bx(SqlExpr::Bool(false))),
+                };
+                Ok(Tx::boolean(SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(call("isnan", vec![x.clone()]), nan)],
+                    else_: Some(bx(SqlExpr::In(bx(x), l))),
+                }))
             }
             Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
                 let op = match e {
@@ -2981,6 +3160,17 @@ impl<'a> Cx<'a> {
                     Some(f) if known.all(|t| t == f) => *f,
                     _ => Ty::Unknown,
                 };
+                // SQL gives a CASE one type: DuckDB would cast one branch to the other's (or
+                // fail), where Cypher keeps each value's own.
+                let mut kinds = tys.iter().filter_map(|t| match t {
+                    Ty::Known(k) => Some(*k),
+                    _ => None,
+                });
+                if let Some(first) = kinds.next() {
+                    if kinds.any(|k| k != first) {
+                        return unsup("CASE whose branches have different types");
+                    }
+                }
                 Ok(Tx::sql(
                     SqlExpr::Case {
                         operand: None,
@@ -3109,13 +3299,21 @@ impl<'a> Cx<'a> {
             }
         }
         let mut order = vec![];
+        // A RETURN alias inside an ORDER BY expression stands for its item, as in the stored
+        // engine (`RETURN o AS x ORDER BY x.amount`, `RETURN count(*) AS n ORDER BY -n`).
+        let aliases: Vec<(&str, &Expr)> = fields
+            .iter()
+            .filter(|(_, _, a)| a.is_some())
+            .map(|(n, e, _)| (n.as_str(), e))
+            .collect();
         for s in &p.order {
+            let expr = with_aliases(&s.expr, &aliases);
             let hit = fields
                 .iter()
                 .zip(&scalar_alias)
                 .find_map(|((_, e, alias), sa)| {
                     let by_alias = matches!(&s.expr, Expr::Var(v) if alias.as_deref() == Some(v));
-                    sa.clone().filter(|_| by_alias || *e == s.expr)
+                    sa.clone().filter(|_| by_alias || *e == expr)
                 });
             let e = match hit {
                 Some(a) => SqlExpr::Column(None, a),
@@ -3125,7 +3323,7 @@ impl<'a> Cx<'a> {
                     )
                 }
                 None => {
-                    let t = self.expr(&s.expr)?;
+                    let t = self.expr(&expr)?;
                     // Ordering by a constant (a literal, a parameter, a property no table has) is
                     // a no-op in Cypher, and DuckDB refuses a bare constant sort key. Literals and
                     // parameters are still unbound values here, so dropping one leaves no bind.

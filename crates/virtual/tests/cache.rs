@@ -243,15 +243,10 @@ fn cache_flag_is_a_boolean_and_off_by_default() {
 }
 
 fn cache_files(root: &Path) -> usize {
+    // Each published snapshot is a directory holding its file.
     std::fs::read_dir(root.join("people"))
         .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|x| x == "duckdb")
-        })
+        .filter(|e| e.as_ref().unwrap().path().join("cache.duckdb").exists())
         .count()
 }
 

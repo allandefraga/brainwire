@@ -11,6 +11,7 @@ mod budget;
 mod eval;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
+pub use eval::float_text;
 mod graph;
 pub mod hybrid;
 mod parallel;
@@ -978,6 +979,8 @@ impl<'db> QueryTransaction<'db> {
             );
         }
         let run = self.attachments.take().map(hybrid::Run::new);
+        let expanded = run.as_ref().and_then(|r| hybrid::expand_shared(r, query));
+        let query = expanded.as_ref().unwrap_or(query);
         // Refusals first, then the attached graph's grant and availability: a reader without
         // the grant learns nothing about it, and a query naming it never matches nothing.
         let checked = run.as_ref().map_or(Ok(()), |r| {

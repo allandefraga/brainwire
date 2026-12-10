@@ -1252,7 +1252,7 @@ pub(crate) fn hgraph_report(
     };
     let report = serde_json::json!({
         "graph": name,
-        "definition": def,
+        "definition": def.public(),
         "status": if checked.is_ok() { "ok" } else { "failed" },
         "error": checked.as_ref().err().map(|e| redact_secrets(e)),
         "attachments": attachments,

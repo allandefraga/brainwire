@@ -16,6 +16,7 @@ pub mod export;
 #[cfg(feature = "duckdb")]
 pub mod graph;
 pub mod hybrid;
+pub mod instant;
 pub mod mapping;
 pub mod pushdown;
 pub(crate) mod sql;
