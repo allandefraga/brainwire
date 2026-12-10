@@ -2140,6 +2140,17 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// As `want_string`, for the numeric functions: DuckDB would answer with a binder error
+    /// that lists its candidate functions and quotes the generated SQL.
+    fn want_number(name: &str, t: &Tx) -> Res<()> {
+        match t.ty {
+            Ty::Known(k) if !numeric(k) => {
+                semantic(format!("{name} does not accept a non-numeric argument"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn function(&mut self, name: &str, args: &[Expr]) -> Res<Tx> {
         if AGGREGATES.contains(&name) {
             return unsup("aggregate function");
@@ -2218,6 +2229,7 @@ impl<'a> Cx<'a> {
             }
             "abs" => {
                 let a = self.arg(args, 0)?;
+                Self::want_number(name, &a)?;
                 let (ty, n) = (a.ty, a.nullable);
                 let e = self.sx(a.e);
                 Ok(Tx::sql(call("abs", vec![e]), ty, n))
@@ -2516,6 +2528,9 @@ impl<'a> Cx<'a> {
             }
         }
         let a = self.arg(args, 0)?;
+        if matches!(name, "sum" | "avg") {
+            Self::want_number(name, &a)?;
+        }
         let (ty, x) = (a.ty, self.sx(a.e));
         Ok(match name {
             "count" => Tx::sql(agg("count", x), int, false),
@@ -2676,6 +2691,7 @@ impl<'a> Cx<'a> {
             }
             Expr::Neg(a) => {
                 let a = self.expr(a)?;
+                Self::want_number("unary minus", &a)?;
                 let (ty, n) = (a.ty, a.nullable);
                 let e = self.sx(a.e);
                 Ok(Tx::sql(SqlExpr::Neg(bx(e)), ty, n))

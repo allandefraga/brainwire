@@ -1831,3 +1831,25 @@ fn return_refuses_clashing_column_names_like_the_stored_engine() {
     // An identical repeat is allowed, as in the stored engine.
     ok("MATCH (c:Customer) RETURN c.name, c.name", &[]);
 }
+
+#[test]
+fn numeric_functions_refuse_a_known_non_number() {
+    for q in [
+        "MATCH (c:Customer) RETURN abs(c.name)",
+        "MATCH (c:Customer) RETURN -c.name",
+        "MATCH (c:Customer) RETURN sum(c.name)",
+        "MATCH (c:Customer) RETURN avg(c.name)",
+        "MATCH (c:Customer) RETURN abs('a')",
+    ] {
+        match run(q, &[]) {
+            Err(TranslateError::Semantic(m)) => {
+                assert!(m.contains("does not accept a non-numeric"), "{q}: {m}")
+            }
+            other => panic!("{q}: {:?}", other.map(|t| t.sql)),
+        }
+    }
+    ok(
+        "MATCH (c:Customer) RETURN abs(c.customer_id), -c.customer_id, sum(c.customer_id), avg(c.customer_id), abs(null), sum(null)",
+        &[],
+    );
+}
