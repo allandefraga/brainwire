@@ -376,21 +376,22 @@ impl<'a> Lexer<'a> {
                     Some((_, 'b')) => value.push('\u{8}'),
                     Some((_, 'f')) => value.push('\u{c}'),
                     Some((_, 'u')) => {
-                        let mut code = 0u32;
-                        for _ in 0..4 {
-                            let digit =
-                                self.bump()
-                                    .and_then(|(_, c)| c.to_digit(16))
-                                    .ok_or_else(|| ParseError {
-                                        message: "invalid \\u escape".into(),
-                                        offset: bs,
-                                    })?;
-                            code = code * 16 + digit;
-                        }
-                        value.push(char::from_u32(code).ok_or_else(|| ParseError {
+                        let invalid = || ParseError {
                             message: "invalid \\u escape".into(),
                             offset: bs,
-                        })?);
+                        };
+                        let mut code = self.hex4().ok_or_else(invalid)?;
+                        // A UTF-16 surrogate pair (`\uD83D\uDE00`) is one code point.
+                        if (0xD800..0xDC00).contains(&code) {
+                            let low = (self.bump().map(|(_, c)| c) == Some('\\')
+                                && self.bump().map(|(_, c)| c) == Some('u'))
+                            .then(|| self.hex4())
+                            .flatten()
+                            .filter(|low| (0xDC00..0xE000).contains(low))
+                            .ok_or_else(invalid)?;
+                            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                        }
+                        value.push(char::from_u32(code).ok_or_else(invalid)?);
                     }
                     Some((_, other)) => {
                         return Err(ParseError {
@@ -404,6 +405,13 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Four hex digits as a number.
+    fn hex4(&mut self) -> Option<u32> {
+        (0..4).try_fold(0u32, |code, _| {
+            Some(code * 16 + self.bump()?.1.to_digit(16)?)
+        })
+    }
+
     fn scan_quoted_ident(&mut self, start: usize) -> Result<Spanned, ParseError> {
         self.bump(); // opening backtick
         let mut value = String::new();
@@ -414,6 +422,11 @@ impl<'a> Lexer<'a> {
                         message: "unterminated identifier".into(),
                         offset: start,
                     });
+                }
+                // A doubled backtick is one literal backtick inside the name.
+                Some((_, '`')) if matches!(self.peek(), Some((_, '`'))) => {
+                    self.bump();
+                    value.push('`');
                 }
                 Some((i, '`')) => {
                     return Ok(Spanned {
@@ -551,6 +564,41 @@ mod tests {
         }
         assert!(tokenize("1e308").is_ok());
     }
+    #[test]
+    fn unicode_escapes_join_surrogate_pairs_and_reject_lone_halves() {
+        let text = |source: &str| match tokenize(source).unwrap().remove(0).tok {
+            Tok::Str(s) => s,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text(r"'\uD83D\uDE00'"), "\u{1F600}");
+        assert_eq!(text(r"'a\u00e9\uD83D\uDE00b'"), "a\u{e9}\u{1F600}b");
+        for lone in [
+            r"'\uD800'",
+            r"'\uDC00'",
+            r"'\uD83D'",
+            r"'\uD83Dx'",
+            r"'\uD83D\u0041'",
+            r"'\uD83D\uD83D'",
+        ] {
+            assert!(tokenize(lone).is_err(), "{lone}");
+        }
+    }
+
+    #[test]
+    fn a_doubled_backtick_is_one_backtick_in_a_quoted_identifier() {
+        let toks = tokenize("`a``b` `` ```x`").unwrap();
+        let names: Vec<_> = toks
+            .iter()
+            .filter_map(|t| match &t.tok {
+                Tok::QuotedIdent(s) => Some(s.as_str()),
+                Tok::Eof => None,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["a`b", "", "`x"]);
+        assert!(tokenize("`a``").is_err());
+    }
+
     #[test]
     fn permits_negative_minimum_magnitude_for_parser_to_resolve() {
         for source in ["-9223372036854775808", "- 0009223372036854775808"] {
