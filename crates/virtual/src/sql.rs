@@ -79,6 +79,8 @@ pub(crate) enum BinOp {
     Sub,
     Mul,
     Div,
+    /// DuckDB's `//`: integer division, truncating, exact for every `BIGINT`.
+    IntDiv,
     Mod,
     Concat,
 }
@@ -298,6 +300,7 @@ impl Renderer {
                     BinOp::Sub => "-",
                     BinOp::Mul => "*",
                     BinOp::Div => "/",
+                    BinOp::IntDiv => "//",
                     BinOp::Mod => "%",
                     BinOp::Concat => "||",
                     BinOp::Xor => unreachable!(),

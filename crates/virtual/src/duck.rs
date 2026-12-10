@@ -279,7 +279,11 @@ pub(crate) fn classify_text(m: String) -> VirtualError {
         VirtualError::SourceMemory(m.lines().next().unwrap_or_default().to_string())
     } else if is("Conversion Error:") {
         VirtualError::TypeMismatch(m)
-    } else if is("Out of Range Error:") || is("Divide by Zero Error:") {
+    } else if is("Out of Range Error:")
+        || is("Divide by Zero Error:")
+        // `error('/ by zero')`, written by the translator for an integer division.
+        || is("Invalid Input Error: / by zero")
+    {
         VirtualError::Arithmetic(m)
     } else if is("Invalid Input Error: Cannot execute statement of type")
         && m.contains("read-only mode")

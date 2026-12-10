@@ -2269,6 +2269,31 @@ impl<'a> Cx<'a> {
                 let a = self.arg(args, 0)?;
                 let ty = a.ty;
                 let e = self.sx(a.e);
+                if ty == k(Str) {
+                    // As the stored engine: integer text is an integer, other decimal text
+                    // truncates. DuckDB would round '7.9' to 8 and accept '0x10' and '1_0'.
+                    let int_text = self.bind(Value::Str(r"^\s*[+-]?[0-9]+\s*$".into()));
+                    let num_text = self.bind(Value::Str(
+                        r"^\s*[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?\s*$".into(),
+                    ));
+                    let to = |x: SqlExpr| SqlExpr::TryCast(bx(x), "BIGINT".into());
+                    let float = SqlExpr::TryCast(bx(e.clone()), "DOUBLE".into());
+                    let e = SqlExpr::Case {
+                        operand: None,
+                        whens: vec![
+                            (
+                                call("regexp_matches", vec![e.clone(), int_text]),
+                                to(e.clone()),
+                            ),
+                            (
+                                call("regexp_matches", vec![e, num_text]),
+                                to(call("trunc", vec![float])),
+                            ),
+                        ],
+                        else_: None,
+                    };
+                    return Ok(Tx::sql(e, k(Integer), true));
+                }
                 // Cypher truncates a float; DuckDB would round.
                 let e = if ty == k(Float) {
                     call("trunc", vec![e])
@@ -2552,11 +2577,25 @@ impl<'a> Cx<'a> {
             ArithOp::Sub => bin(BinOp::Sub, l, r),
             ArithOp::Mul => bin(BinOp::Mul, l, r),
             ArithOp::Mod => bin(BinOp::Mod, l, r),
-            // Integer division truncates in Cypher; DuckDB's `/` is a float division.
-            ArithOp::Div if is_int => SqlExpr::Cast(
-                bx(call("trunc", vec![bin(BinOp::Div, l, r)])),
-                "BIGINT".into(),
-            ),
+            // Integer division truncates in Cypher; DuckDB's `/` is a float division that
+            // loses the low bits of an integer above 2^53, so use `//`. It answers NULL for a
+            // zero divisor, where Cypher fails.
+            ArithOp::Div if is_int => {
+                let (zero, msg) = (
+                    self.bind(Value::Int(0)),
+                    self.bind(Value::Str("/ by zero".into())),
+                );
+                let by_zero = bin(
+                    BinOp::And,
+                    bin(BinOp::Eq, r.clone(), zero),
+                    SqlExpr::IsNull(bx(l.clone()), true),
+                );
+                SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(by_zero, call("error", vec![msg]))],
+                    else_: Some(bx(bin(BinOp::IntDiv, l, r))),
+                }
+            }
             ArithOp::Div => bin(BinOp::Div, l, r),
             ArithOp::Pow => return Ok(Tx::sql(call("pow", vec![l, r]), Ty::Known(Float), n)),
         };

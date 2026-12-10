@@ -2012,3 +2012,78 @@ fn to_string_spells_float_specials_as_cypher_does() {
         ]
     );
 }
+
+fn graph_with_customers(dir: &Path, rows: &str) -> VirtualGraph {
+    let setup = format!(
+        "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR, n BIGINT);
+        INSERT INTO customers VALUES {rows};
+        CREATE TABLE products(sku VARCHAR, name VARCHAR);
+        CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+        CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR);"
+    );
+    graph_in(dir, &setup, &mapping_json(false, r#","n":"n""#))
+}
+
+#[test]
+fn integer_division_is_exact_and_fails_on_a_zero_divisor() {
+    let d = tempfile::tempdir().unwrap();
+    // 2^53 + 1 is not a double: a float division rounds it.
+    let g = graph_with_customers(
+        d.path(),
+        "(9007199254740993,'a','s',NULL), (7,'b','s',NULL), (-7,'c','s',NULL)",
+    );
+    assert_eq!(
+        rows(
+            &g,
+            "MATCH (c:Customer) RETURN c.customer_id / 1, c.customer_id / 2 ORDER BY c.customer_id"
+        ),
+        vec![
+            vec![int(-7), int(-3)],
+            vec![int(7), int(3)],
+            vec![int(9_007_199_254_740_993), int(4_503_599_627_370_496)],
+        ]
+    );
+    // A null operand stays null, even over a zero divisor.
+    assert_eq!(
+        rows(&g, "MATCH (c:Customer) RETURN c.n / 0 LIMIT 1"),
+        vec![vec![Out::Value(Value::Null)]]
+    );
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (c:Customer) RETURN c.customer_id / (c.customer_id - c.customer_id)",
+        &[],
+    )
+    .unwrap_err();
+    assert!(matches!(e, VirtualError::Arithmetic(_)), "{e:?}");
+    assert!(e.to_string().contains("/ by zero"), "{e}");
+}
+
+#[test]
+fn to_integer_of_text_truncates_like_the_stored_engine() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_with_customers(
+        d.path(),
+        "(1,'7.9','s',NULL), (2,'-7.9','s',NULL), (3,'0x10','s',NULL), (4,'1_0','s',NULL),
+         (5,' 12 ','s',NULL), (6,'1e2','s',NULL), (7,'abc','s',NULL), (8,'9223372036854775807','s',NULL),
+         (9,'inf','s',NULL), (10,'9223372036854775808','s',NULL)",
+    );
+    let null = Out::Value(Value::Null);
+    assert_eq!(
+        rows(
+            &g,
+            "MATCH (c:Customer) RETURN toInteger(c.name) ORDER BY c.customer_id"
+        ),
+        vec![
+            vec![int(7)],
+            vec![int(-7)],
+            vec![null.clone()],
+            vec![null.clone()],
+            vec![int(12)],
+            vec![int(100)],
+            vec![null.clone()],
+            vec![int(i64::MAX)],
+            vec![null.clone()],
+            vec![null],
+        ]
+    );
+}
