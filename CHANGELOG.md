@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.37.0-beta.1 — experimental candidate
+
 - Hybrid graphs: a property link (`stored_key`) is accepted when the property has
   an online index on the stored label, even if the label never declared it
   (a graph built with `db.createLabel` and written with undeclared
