@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Hybrid graphs: a link can match its stored end by an indexed property of the
+  stored label instead of `entity_id` (`"stored_key": {"property": "email",
+  "normalize": ["lower", "trim"]}`), with the warehouse column normalized
+  before the comparison. A value shared by several stored nodes gives an edge
+  to each; a NULL gives none. `hgraph attach` refuses an unknown or ambiguous
+  property, one without an online index, and a normalizer on a non-text type.
+  Both directions use the index and the bind join's batches; the normalized key
+  list is pushed to Redshift and Databricks as `LOWER(TRIM(col)) IN (...)`.
+
 ## 0.35.0-beta.1 — experimental candidate
 
 - Fixes found by probing the Cypher engine and virtual graphs:
