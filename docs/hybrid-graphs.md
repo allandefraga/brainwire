@@ -290,7 +290,8 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
   relationships or path variables through the virtual part;
 - an unlabeled or untyped pattern that needs two links in one `MATCH`, a node
   bound by such a pattern used again in a later pattern, and one `MATCH`
-  reading two attached graphs;
+  reading two attached graphs (also when only its untyped parts could, as in
+  `MATCH (a)-[r]->(b), (t:Ticket)` with `lake` and `desk` attached);
 - `EXISTS` and pattern predicates (`WHERE (c)<-[:PLACED_BY]-()`) whose pattern
   names a virtual label or link, has an untyped relationship, or starts from a
   virtual variable;
