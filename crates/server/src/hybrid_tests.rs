@@ -4027,3 +4027,478 @@ fn a_ten_million_row_all_virtual_run_pages_within_a_small_memory_limit() {
     assert_eq!(n, ROWS);
     assert_eq!(sum, (ROWS as i64 - 1) * ROWS as i64 / 2);
 }
+
+// ---- links by a stored property ------------------------------------------------------------
+
+// (customer, email, external_id): the stored side keeps identifiers lower case and trimmed.
+// `c6` is new (acl alice); bo@x.com is three customers' email (c2, c3, c6).
+const CUSTOMER_KEYS: &[(&str, Option<&str>, &str)] = &[
+    ("c1", Some("ana@x.com"), "E1"),
+    ("c2", Some("bo@x.com"), "E2"),
+    ("c3", Some("bo@x.com"), "E3"),
+    ("c4", None, "E4"),
+    ("c5", Some("ed@x.com"), "E5"),
+    ("c6", Some("bo@x.com"), "E6"),
+];
+// (ticket, email as the warehouse holds it, external ref, severity, acl)
+type HelpRow = (
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    i64,
+    Acl,
+);
+const HELP_TICKETS: &[HelpRow] = &[
+    ("h1", Some(" Ana@X.com "), Some("E2"), 3, Some(&["alice"])),
+    ("h2", Some("BO@x.com"), Some("E1"), 1, Some(&["alice"])),
+    ("h3", Some("bo@x.com  "), None, 2, Some(&["bob"])),
+    ("h4", None, Some("E3"), 4, Some(&["alice"])),
+    ("h5", Some("zed@x.com"), Some("E9"), 5, Some(&["alice"])),
+    (
+        "h6",
+        Some("ED@x.com"),
+        Some("E5"),
+        2,
+        Some(&["alice", "bob"]),
+    ),
+    // No normalizer on ABOUT: 'e4' is not E4.
+    ("h7", Some("ana@x.com"), Some("e4"), 1, None),
+    // Blank once trimmed: no customer has an empty email.
+    ("h8", Some("   "), Some("E6"), 3, Some(&["alice"])),
+];
+
+/// The help desk's tickets as SQL: a DuckDB table (`pg` false) or a PostgreSQL one in schema
+/// `schema` (ACL lists as JSON text, as on Redshift).
+fn help_sql(schema: &str, pg: bool) -> String {
+    let q = |s: Option<&str>| s.map_or("NULL".into(), |s| format!("'{s}'"));
+    let acl = |a: Acl| match (a, pg) {
+        (None, _) => "NULL".to_string(),
+        (Some(l), true) => format!("'{}'", serde_json::to_string(l).unwrap()),
+        (Some(l), false) => sql_list(Some(l)),
+    };
+    let (prefix, list) = if pg {
+        (
+            format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema};"),
+            "varchar",
+        )
+    } else {
+        (String::new(), "varchar[]")
+    };
+    let t = if pg {
+        format!("{schema}.tickets")
+    } else {
+        "tickets".into()
+    };
+    let mut sql = format!(
+        "{prefix} CREATE TABLE {t}(ticket_id varchar, email varchar, ref varchar, severity bigint, acl_allow {list});"
+    );
+    for (id, email, r, sev, a) in HELP_TICKETS {
+        sql += &format!(
+            "INSERT INTO {t} VALUES ('{id}', {}, {}, {sev}, {});",
+            q(*email),
+            q(*r),
+            acl(*a)
+        );
+    }
+    sql
+}
+
+/// A second attached graph, `help` (tickets, a DuckDB file or a table of the Redshift
+/// stand-in), whose links reach the stored customers by property: `FILED_BY` by `email`,
+/// normalized (lower, trim), `ABOUT` by `external_id` as is. The customers get both
+/// properties (indexed), and `c6`; the oracle gets the same rows stored, with an edge to every
+/// customer whose property equals the normalized value.
+fn attach_help(fx: &mut Fx, kind: Kind) {
+    fx.dbs = None;
+    let source = match kind {
+        Kind::Redshift => {
+            let schema = format!("{}h", fx.schema.as_deref().expect("a warehouse fixture"));
+            sh(
+                std::process::Command::new("docker").args([
+                    "exec",
+                    "-i",
+                    &std::env::var("WH_PG_CONTAINER").unwrap(),
+                    "psql",
+                    "-q",
+                    "-U",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                ]),
+                &help_sql(&schema, true),
+            );
+            format!(
+                r#"{{"kind":"redshift","host":"127.0.0.1","port":{},"database":"postgres","user":"postgres","tables":{{"tickets":"{schema}.tickets"}}}}"#,
+                std::env::var("PGPORT").unwrap()
+            )
+        }
+        _ => {
+            let file = fx._dir.path().join("help.duckdb");
+            duckdb::Connection::open(&file)
+                .unwrap()
+                .execute_batch(&help_sql("", false))
+                .unwrap();
+            format!(r#"{{"kind":"duckdb","path":{}}}"#, json(&file))
+        }
+    };
+    let mapping = format!(
+        r#"{{"version":"1","source":{source},"governed":true,
+          "nodes":[{{"label":"Ticket","table":"tickets","key":["ticket_id"],
+                     "properties":{{"severity":"severity"}},"acl":{{"allow":"acl_allow"}}}}],
+          "edges":[]}}"#
+    );
+    let data = &fx.config.server.data_dir;
+    brainwire_virtual::catalog::save(
+        data,
+        "help",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    let norm = |s: &str| s.trim_matches(' ').to_lowercase();
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let customer = r#"{"label":"Customer","properties":["name","segment","flag","email","external_id"],
+                           "indexed_fields":["email","external_id"]}"#;
+        let crm = dbs.get("crm").unwrap();
+        let oracle = dbs.get("oracle").unwrap();
+        let ontology = |json: &str| -> brainwire_core::schema::GraphMapping {
+            serde_json::from_str(json).unwrap()
+        };
+        crm.apply_ontology(&ontology(&format!(
+            r#"{{"version":"1","nodes":[{customer}],"edges":[]}}"#
+        )))
+        .unwrap();
+        oracle
+            .apply_ontology(&ontology(&format!(
+                r#"{{"version":"1","nodes":[{customer},{{"label":"Ticket","properties":["ticket_id","severity"]}}],
+                "edges":[{{"type":"FILED_BY","from":{{"label":"Ticket"}},"to":{{"label":"Customer"}},"properties":["ticket_id"]}},
+                         {{"type":"ABOUT","from":{{"label":"Ticket"}},"to":{{"label":"Customer"}},"properties":["ticket_id"]}}]}}"#
+            )))
+            .unwrap();
+        for g in [&crm, &oracle] {
+            run_stored(
+                g,
+                "CREATE (:Customer {entity_id:'c6', name:'Fe', segment:'smb'})",
+            );
+            run_stored(g, &acl_call("Customer", "c6", Some(&["alice"])).unwrap());
+            for (c, email, ext) in CUSTOMER_KEYS {
+                let email = email.map_or(String::new(), |e| format!(", c.email = '{e}'"));
+                run_stored(
+                    g,
+                    &format!(
+                        "MATCH (c:Customer {{entity_id:'{c}'}}) SET c.external_id = '{ext}'{email}"
+                    ),
+                );
+            }
+        }
+        for (t, email, r, sev, acl) in HELP_TICKETS {
+            run_stored(
+                &oracle,
+                &format!("CREATE (:Ticket {{entity_id:'{t}', ticket_id:'{t}', severity:{sev}}})"),
+            );
+            let edge = |ty: &str, c: &str| {
+                format!(
+                    "MATCH (t:Ticket {{entity_id:'{t}'}}) MATCH (c:Customer {{entity_id:'{c}'}}) CREATE (t)-[:{ty} {{ticket_id:'{t}'}}]->(c)"
+                )
+            };
+            for (c, e, ext) in CUSTOMER_KEYS {
+                if email.is_some_and(|m| Some(norm(m).as_str()) == *e) {
+                    run_stored(&oracle, &edge("FILED_BY", c));
+                }
+                if *r == Some(*ext) {
+                    run_stored(&oracle, &edge("ABOUT", c));
+                }
+            }
+            if let Some(call) = acl_call("Ticket", t, *acl) {
+                run_stored(&oracle, &call);
+            }
+        }
+    }
+    let mut def = brainwire_virtual::hybrid::load(data, "crm")
+        .unwrap()
+        .unwrap();
+    def.attach.push("help".into());
+    for link in [
+        r#"{"type":"FILED_BY","virtual":"help","table":"tickets","key":["ticket_id"],
+            "source":{"label":"Ticket","columns":["ticket_id"]},
+            "target":{"label":"Customer","columns":["email"]},
+            "stored_key":{"property":"email","normalize":["lower","trim"]}}"#,
+        r#"{"type":"ABOUT","virtual":"help","table":"tickets","key":["ticket_id"],
+            "source":{"label":"Ticket","columns":["ticket_id"]},
+            "target":{"label":"Customer","columns":["ref"]},
+            "stored_key":{"property":"external_id"}}"#,
+    ] {
+        def.links.push(serde_json::from_str(link).unwrap());
+    }
+    brainwire_virtual::hybrid::save(data, "crm", &def).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    assert!(attached.status().is_ok(), "{:?}", attached.states());
+}
+
+/// Links by a stored property. Every query has a total `ORDER BY` or one row.
+const PROPERTY_LINK_CORPUS: &[&str] = &[
+    // lake first and stored first, both directions
+    "MATCH (t:Ticket)-[:FILED_BY]->(c:Customer) RETURN t.entity_id AS t, c.entity_id AS c ORDER BY t, c",
+    "MATCH (t:Ticket)-[:FILED_BY]->(c:Customer) WHERE t.severity >= 2 RETURN t.entity_id AS t, c.name AS n ORDER BY t, n",
+    "MATCH (c:Customer {entity_id:'c2'})<-[:FILED_BY]-(t) RETURN t.entity_id AS t ORDER BY t",
+    "MATCH (c:Customer {email:'bo@x.com'})<-[r:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, r.ticket_id AS r ORDER BY c, r",
+    // one key, several stored nodes in one batch
+    "MATCH (c:Customer) WHERE c.entity_id IN ['c2','c3','c6','c4'] MATCH (c)<-[:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, t.entity_id AS t ORDER BY c, t",
+    "MATCH (t:Ticket)-[:ABOUT]->(c:Customer) RETURN t.entity_id AS t, c.entity_id AS c ORDER BY t",
+    "MATCH (t:Ticket)-[:ABOUT]->(c:Customer) WHERE t.severity > 1 RETURN t.entity_id AS t, c.entity_id AS c ORDER BY t",
+    // aggregates (pushed partials and the row path)
+    "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, count(t) AS n, max(t.severity) AS m, sum(t.severity) AS s ORDER BY c",
+    "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN c.email AS e, count(t) AS n, count(DISTINCT t) AS d ORDER BY e",
+    "MATCH (t:Ticket)-[:FILED_BY]->(c:Customer) WHERE t.severity > 1 RETURN c.entity_id AS c, count(t) AS n ORDER BY c",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)<-[:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, count(t) AS n, count(*) AS r ORDER BY c",
+    "MATCH (c:Customer)<-[r:FILED_BY]-(t:Ticket) RETURN count(DISTINCT r) AS n, count(r) AS m, count(DISTINCT t) AS d",
+    // one relationship per stored node: its element id names the node
+    "MATCH (c:Customer)<-[r:FILED_BY]-(t:Ticket) RETURN count(DISTINCT elementId(r)) AS n",
+    "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) WHERE c.segment = 'retail' RETURN count(*) AS n",
+    // whole relationships and their ends
+    "MATCH (t:Ticket {entity_id:'h2'})-[r:FILED_BY]->(c) RETURN r, c.entity_id AS c, startNode(r).entity_id AS s, endNode(r).entity_id AS e ORDER BY c",
+    // two links in one MATCH: stored, virtual, stored (two keys), and virtual, stored, virtual
+    "MATCH (a:Customer)<-[:FILED_BY]-(t:Ticket)-[:ABOUT]->(b:Customer) RETURN a.entity_id AS a, t.entity_id AS t, b.entity_id AS b ORDER BY t, a, b",
+    "MATCH (b:Customer {external_id:'E1'}) WITH b MATCH (a:Customer)<-[:FILED_BY]-(t)-[:ABOUT]->(b) RETURN a.entity_id AS a, t.entity_id AS t ORDER BY a",
+    "MATCH (t1:Ticket)-[:FILED_BY]->(c)<-[:FILED_BY]-(t2:Ticket) RETURN t1.entity_id AS a, c.entity_id AS c, t2.entity_id AS b ORDER BY a, c, b",
+    "MATCH (t1:Ticket)-[:FILED_BY]->(c)<-[:ABOUT]-(t2:Ticket) RETURN t1.entity_id AS a, c.entity_id AS c, t2.entity_id AS b ORDER BY a, c, b",
+    // across the two attached graphs: cut at the customer
+    "MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket) RETURN o.entity_id AS o, c.entity_id AS c, t.entity_id AS t ORDER BY o, c, t",
+    // untyped, label folding, a per-branch LIMIT
+    "MATCH (c:Customer {entity_id:'c2'})-[r]-(n) RETURN type(r) AS t, n.entity_id AS e ORDER BY t, e",
+    "MATCH (e:Customer {entity_id:'c1'}) WITH e MATCH (e)-[]-(m)-[r2]-(n) WHERE n <> e RETURN labels(m)[0] AS via, type(r2) AS rel, n.entity_id AS n ORDER BY via, rel, n",
+    "MATCH (n) WHERE NOT n:Order AND n.severity > 1 RETURN n.entity_id AS e ORDER BY e",
+    "MATCH (c:Customer {entity_id:'c2'})-[r]-(n) WITH n LIMIT 2 RETURN count(*) AS c",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[r:FILED_BY|ABOUT]-(t) RETURN c.entity_id AS c, type(r) AS r, t.entity_id AS t ORDER BY c, r, t",
+];
+
+fn property_links(kind: Kind) {
+    let Some(mut fx) = fixture(kind) else {
+        eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+        return;
+    };
+    attach_help(&mut fx, kind);
+    let p = BTreeMap::new();
+    for (reader, visibility) in readers() {
+        for q in PROPERTY_LINK_CORPUS {
+            let want = run(&fx, "oracle", q, &p, visibility.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let got = run(&fx, "crm", q, &p, visibility.clone())
+                .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+            assert_eq!(got, want, "{reader}: {q}");
+        }
+    }
+    // The oracle is not vacuous: the duplicated email fans out, the normalizer matches.
+    assert_eq!(
+        run(&fx, "crm", PROPERTY_LINK_CORPUS[0], &p, None).unwrap(),
+        [
+            "Str(\"h1\") | Str(\"c1\")",
+            "Str(\"h2\") | Str(\"c2\")",
+            "Str(\"h2\") | Str(\"c3\")",
+            "Str(\"h2\") | Str(\"c6\")",
+            "Str(\"h3\") | Str(\"c2\")",
+            "Str(\"h3\") | Str(\"c3\")",
+            "Str(\"h3\") | Str(\"c6\")",
+            "Str(\"h6\") | Str(\"c5\")",
+            "Str(\"h7\") | Str(\"c1\")",
+        ]
+    );
+    // Paged: the same rows, streamed.
+    for (reader, v) in readers() {
+        for q in [
+            "MATCH (t:Ticket)-[:FILED_BY]->(c:Customer) RETURN t.entity_id AS t, c.entity_id AS c",
+            "MATCH (c:Customer)<-[r:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, r.ticket_id AS r",
+            "MATCH (a:Customer)<-[:FILED_BY]-(t:Ticket)-[:ABOUT]->(b:Customer) RETURN a.entity_id AS a, b.entity_id AS b",
+        ] {
+            let want = sorted(run(&fx, "oracle", q, &p, v.clone())).unwrap();
+            let (got, streamed) = lazy_rows(&fx, q, v.clone());
+            assert!(streamed, "{reader}: {q}: not paged");
+            assert_eq!(sorted(got).unwrap(), want, "{reader}: {q}");
+        }
+    }
+}
+
+#[test]
+fn property_links_match_the_oracle() {
+    property_links(Kind::File);
+}
+
+/// The warehouse stand-in: mixed-case, padded emails in Redshift, normalized there (the key
+/// list goes as `lower(trim(email)) IN (...)`).
+#[test]
+fn warehouse_property_links_match_the_oracle() {
+    property_links(Kind::Redshift);
+}
+
+/// One MATCH reading two attached graphs in separate parts stays refused; each attached graph
+/// keeps its own grant; a source down fails the property link's queries, not the rest.
+#[test]
+fn property_links_keep_the_grants_the_refusals_and_fail_closed() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_help(&mut fx, Kind::File);
+    let p = BTreeMap::new();
+    not_supported(
+        run(
+            &fx,
+            "crm",
+            "MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket), (t2:Ticket) RETURN count(*) AS n",
+            &p,
+            None,
+        ),
+        "one MATCH reading two attached graphs",
+    );
+    let db = fx.dbs().get("crm").unwrap();
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    let lake_only = || {
+        QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(
+                attached.begin_with(None, &|graph: &str| graph == "lake"),
+            ))
+    };
+    match lake_only().run(
+        "MATCH (c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN count(t) AS n",
+        &p,
+    ) {
+        Err(ExecError::Forbidden(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    // Untyped: the ungranted graph's links are left out, not refused.
+    assert_eq!(
+        lake_only()
+            .run(
+                "MATCH (c:Customer {entity_id:'c2'})-[r]-(x) RETURN count(*) AS n",
+                &p
+            )
+            .map(rows)
+            .unwrap(),
+        run(
+            &fx,
+            "crm",
+            "MATCH (c:Customer {entity_id:'c2'})-[r]-(x) WHERE NOT type(r) IN ['FILED_BY','ABOUT'] RETURN count(*) AS n",
+            &p,
+            None
+        )
+        .unwrap()
+    );
+    drop(attached);
+    drop(db);
+    // The help desk down: its queries fail, stored and lake queries still answer.
+    fx.dbs = None;
+    let help = fx._dir.path().join("help.duckdb");
+    std::fs::rename(&help, fx._dir.path().join("help.away")).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    for q in [
+        "MATCH (c:Customer {entity_id:'c2'})<-[:FILED_BY]-(t) RETURN count(t) AS n",
+        "MATCH (t:Ticket)-[:ABOUT]->(c:Customer) RETURN count(*) AS n",
+        "MATCH (c:Customer {entity_id:'c2'})-[r]-(x) RETURN count(*) AS n",
+    ] {
+        match run(&fx, "crm", q, &p, None) {
+            Err(ExecError::External { code, message }) => {
+                assert_eq!(
+                    code, "Neo.TransientError.General.DatabaseUnavailable",
+                    "{q}"
+                );
+                assert!(message.contains("'help'"), "{message}");
+            }
+            other => panic!("{q}: {other:?}"),
+        }
+    }
+    let lake_q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    assert_eq!(run(&fx, "crm", lake_q, &p, None).unwrap(), ["Int(7)"]);
+}
+
+/// What attach refuses that only the source or the stored graph knows: a normalizer on an
+/// integer column (the link table's description), a property without an online index (the
+/// stored catalog; a definition written past attach fails the query instead of scanning).
+#[test]
+fn property_links_need_a_text_column_and_an_index() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_help(&mut fx, Kind::File);
+    let data = fx.config.server.data_dir.clone();
+    let def = brainwire_virtual::hybrid::load(&data, "crm")
+        .unwrap()
+        .unwrap();
+    let mappings: BTreeMap<String, brainwire_virtual::mapping::VirtualMapping> = ["lake", "help"]
+        .iter()
+        .map(|g| {
+            (
+                g.to_string(),
+                brainwire_virtual::catalog::load_one(&data, g).unwrap(),
+            )
+        })
+        .collect();
+    let db = fx.dbs().get("crm").unwrap();
+    let catalog = db.catalog().unwrap().unwrap();
+    let types = |label: &str| catalog.node_type(label).cloned();
+    def.validate_stored_keys(&mappings, &types).unwrap();
+    // `name` is a Customer property without an index.
+    let mut unindexed = def.clone();
+    unindexed.links.last_mut().unwrap().stored_key =
+        Some(serde_json::from_str(r#"{"property":"name"}"#).unwrap());
+    let e = unindexed
+        .validate_stored_keys(&mappings, &types)
+        .unwrap_err();
+    assert!(e.0.contains("Customer.name has no online index"), "{e:?}");
+    // payments.account_id is an integer column.
+    let mut integer = def.clone();
+    let paid = integer
+        .links
+        .iter_mut()
+        .find(|l| l.rel_type == "PAID_FROM")
+        .unwrap();
+    paid.stored_key =
+        Some(serde_json::from_str(r#"{"property":"entity_id","normalize":["trim"]}"#).unwrap());
+    let graphs = mappings
+        .keys()
+        .map(|g| (g.clone(), Ok((*fx.dbs().virtual_graph(g).unwrap()).clone())))
+        .collect();
+    let e = brainwire_virtual::hybrid::Attached::new(&integer, &mappings, graphs)
+        .err()
+        .expect("refused");
+    assert!(e.0.contains("a normalizer needs a text column"), "{e:?}");
+    // Written past attach: the lookup by the unindexed property fails, never scans.
+    drop(db);
+    fx.dbs = None;
+    brainwire_virtual::hybrid::save(&data, "crm", &unindexed).unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    match run(
+        &fx,
+        "crm",
+        "MATCH (t:Ticket)-[:ABOUT]->(c:Customer) WHERE t.severity > 1 RETURN count(*) AS n",
+        &BTreeMap::new(),
+        None,
+    ) {
+        Err(ExecError::External { code, message }) => {
+            assert_eq!(code, "Neo.ClientError.Schema.IndexNotFound");
+            assert!(message.contains("Customer.name"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The normalized key list is pushed to the warehouse whole: `LOWER(TRIM(email)) IN (...)`.
+#[test]
+fn warehouse_property_link_pushes_the_normalized_key_list() {
+    let Some(mut fx) = fixture(Kind::Redshift) else {
+        eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+        return;
+    };
+    attach_help(&mut fx, Kind::Redshift);
+    let q = "MATCH (c:Customer) WHERE c.entity_id IN ['c1','c2'] MATCH (c)<-[:FILED_BY]-(t:Ticket) RETURN c.entity_id AS c, t.entity_id AS t ORDER BY c, t";
+    let text = explain(&fx, q);
+    let pushed = text
+        .split("\\n")
+        .any(|l| l.starts_with("-- bw_scan_") && l.contains(r#"LOWER(TRIM(\"email\")) IN ("#));
+    assert!(pushed, "{text}");
+    assert_eq!(
+        run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
+        [
+            "Str(\"c1\") | Str(\"h1\")",
+            "Str(\"c1\") | Str(\"h7\")",
+            "Str(\"c2\") | Str(\"h2\")",
+            "Str(\"c2\") | Str(\"h3\")",
+        ]
+    );
+}

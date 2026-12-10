@@ -53,6 +53,8 @@ pub enum AttachedType {
         virtual_label: String,
         /// The stored label is the relationship's source.
         stored_is_source: bool,
+        /// The stored end's property the link's column matches (indexed); `None`: `entity_id`.
+        stored_key: Option<String>,
     },
 }
 
@@ -780,6 +782,9 @@ pub(super) struct Boundary {
     /// The variable's name inside the fragment query.
     pub var: String,
     pub label: String,
+    /// The stored property the link matches (`None`: `entity_id`): a key names every
+    /// visible node of the label whose property has that text.
+    pub key: Option<String>,
 }
 
 fn control<'a>(
@@ -827,23 +832,42 @@ fn split_key(remote: &RemotePlan, mut row: Vec<Out>) -> (Option<String>, Vec<Out
 }
 
 /// The other stored end of a fragment row (its next column, when the operator has one),
-/// probed by key: `None` drops the row (no such stored node, or the reader cannot see it).
-/// Whether it is the node an earlier clause bound is [`bind`]'s check.
+/// probed by key: each node it names (several for a link by property); none drops the row (no
+/// such stored node, or the reader cannot see it). `[None]` when the operator has no other
+/// end. Whether it is the node an earlier clause bound is [`bind`]'s check.
 fn extra_end(
     ctx: &Context<'_, '_>,
     remote: &RemotePlan,
     outs: &mut Vec<Out>,
-) -> Result<Option<Option<NodeId>>, ExecError> {
+) -> Result<Vec<Option<NodeId>>, ExecError> {
     let Some(x) = &remote.extra else {
-        return Ok(Some(None));
+        return Ok(vec![None]);
     };
     if outs.is_empty() {
-        return Ok(None);
+        return Ok(vec![]);
     }
     Ok(match outs.remove(0) {
-        Out::Value(Value::Str(k)) => probe(ctx, &x.end.label, &k)?.map(Some),
-        _ => None,
+        Out::Value(Value::Str(k)) => probe(ctx, &x.end, &k)?.into_iter().map(Some).collect(),
+        _ => vec![],
     })
+}
+
+/// Each (stored node, other end) pair of a fragment row with the row's values: moved into the
+/// last pair, cloned for the others (a link by property can name several nodes per key).
+fn each_pair<T: Copy>(
+    pairs: &[T],
+    outs: Vec<Out>,
+    mut f: impl FnMut(T, Vec<Out>) -> Result<bool, ExecError>,
+) -> Result<bool, ExecError> {
+    let Some((last, rest)) = pairs.split_last() else {
+        return Ok(true);
+    };
+    for p in rest {
+        if !f(*p, outs.clone())? {
+            return Ok(false);
+        }
+    }
+    f(*last, outs)
 }
 
 /// Interns a fragment row's nodes and relationships; `stored` is the boundary's stored node and
@@ -891,6 +915,20 @@ fn convert(
             };
             let start = end(&r.start_element_id, link.is_some_and(|l| l.1))?;
             let finish = end(&r.end_element_id, link.is_some_and(|l| !l.1))?;
+            let mut r = r;
+            // A link by property: one row is an edge to each stored node with the value, so
+            // the stored node is part of the relationship's identity.
+            if let Some((_, stored_is_source, is_extra)) = link {
+                let end = if *is_extra {
+                    remote.extra.as_ref().map(|x| &x.end)
+                } else {
+                    remote.boundary.as_ref()
+                };
+                if end.is_some_and(|b| b.key.is_some()) {
+                    let node = if *stored_is_source { start } else { finish };
+                    r.element_id = format!("{}@{}", r.element_id, node.element_id());
+                }
+            }
             let (rel, bytes) = arena.rel(r, start, finish);
             charged += bytes;
             values[i] = Val::Rel(rel);
@@ -986,21 +1024,62 @@ fn bind_partial(remote: &RemotePlan, mut row: Row, values: &[Val], stored: Optio
     row
 }
 
-/// The stored node a virtual anchor's key names, if it exists and is visible.
-fn probe(ctx: &Context<'_, '_>, label: &str, key: &str) -> Result<Option<NodeId>, ExecError> {
-    let Some(ty) = ctx.catalog.node_type(label) else {
-        return Ok(None);
+/// The stored nodes a fragment row's key names: the one with that `entity_id`, or (a link by
+/// property) every node of the label whose indexed property has that text; those visible.
+fn probe(ctx: &Context<'_, '_>, b: &Boundary, key: &str) -> Result<Vec<NodeId>, ExecError> {
+    let Some(ty) = ctx.catalog.node_type(&b.label) else {
+        return Ok(vec![]);
     };
-    let Some(id) = store::find_typed_entity_id(ctx.txn, key, ty.id)? else {
-        return Ok(None);
-    };
-    if ctx.visibility.is_some() && !graph::visible(ctx, id)? {
-        return Ok(None);
+    let mut ids = vec![];
+    match &b.key {
+        None => ids.extend(store::find_typed_entity_id(ctx.txn, key, ty.id)?),
+        Some(property) => {
+            // Compared as text, as the bind join sends it: an integer property matches its
+            // canonical text too.
+            let mut values = vec![Value::Str(key.to_string())];
+            values.extend(
+                key.parse::<i64>()
+                    .ok()
+                    .filter(|n| n.to_string() == key)
+                    .map(Value::Int),
+            );
+            for value in values {
+                let ready = store::visit_by_indexed_property::<ExecError>(
+                    ctx.txn,
+                    ty,
+                    property,
+                    &value,
+                    |id| {
+                        ids.push(id);
+                        Ok(())
+                    },
+                )?;
+                if !ready {
+                    return Err(ExecError::External {
+                        code: "Neo.ClientError.Schema.IndexNotFound",
+                        message: format!(
+                            "a link matches {}.{property}, which has no online index (create one, or wait until it is online)",
+                            b.label
+                        ),
+                    });
+                }
+            }
+        }
     }
-    Ok(Some(id))
+    if ctx.visibility.is_some() {
+        let mut visible = Vec::with_capacity(ids.len());
+        for id in ids {
+            if graph::visible(ctx, id)? {
+                visible.push(id);
+            }
+        }
+        ids = visible;
+    }
+    Ok(ids)
 }
 
-/// The boundary's key in a bind join's input row: a stored node of the link's label.
+/// The boundary's key in a bind join's input row: a stored node of the link's label, by its
+/// `entity_id` or the link's property (as text; none when it has no such property).
 fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<String>, ExecError> {
     let Val::Node(id) = &row[b.slot] else {
         return Ok(None);
@@ -1008,8 +1087,10 @@ fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<St
     if is_virtual(*id) || *graph::label_of(ctx, *id)? != *b.label {
         return Ok(None);
     }
-    Ok(match graph::node_property(ctx, *id, "entity_id")? {
+    let property = b.key.as_deref().unwrap_or("entity_id");
+    Ok(match graph::node_property(ctx, *id, property)? {
         Value::Str(k) => Some(k),
+        Value::Int(n) if b.key.is_some() => Some(n.to_string()),
         _ => None,
     })
 }
@@ -1195,18 +1276,23 @@ fn join(
         .boundary
         .as_ref()
         .expect("a bind join has a boundary");
-    // Buffered rows by key (in input order), with the key's stored node.
-    let mut by_key: HashMap<&str, (NodeId, Vec<usize>)> = HashMap::new();
+    // Buffered rows by key (in input order), per stored node: a link by property can key
+    // several nodes alike.
+    let mut by_key: HashMap<&str, Vec<(NodeId, Vec<usize>)>> = HashMap::new();
     for (i, (row, key)) in buffer.rows.iter().enumerate() {
         if let (Some(k), Val::Node(id)) = (key, &row[b.slot]) {
-            by_key.entry(k.as_str()).or_insert((*id, vec![])).1.push(i);
+            let nodes = by_key.entry(k.as_str()).or_default();
+            match nodes.iter_mut().find(|(n, _)| n == id) {
+                Some((_, rows)) => rows.push(i),
+                None => nodes.push((*id, vec![i])),
+            }
         }
     }
     let streams = streams && remote.partial.is_empty();
     let mut found = vec![false; buffer.rows.len()];
     let mut stop = false;
-    // Collected fragment rows by key, in fragment order (when not streaming).
-    let mut matched: HashMap<String, Vec<Vec<Val>>> = HashMap::new();
+    // Collected fragment rows by key and stored node, in fragment order (when not streaming).
+    let mut matched: HashMap<(String, NodeId), Vec<Vec<Val>>> = HashMap::new();
     let kept = KeptBytes {
         ctx,
         bytes: Default::default(),
@@ -1229,35 +1315,50 @@ fn join(
                 ctx.budget.tick()?;
                 let (key, mut outs) = split_key(remote, out);
                 let Some(key) = key else { return Ok(true) };
-                let Some((id, rows)) = by_key.get(key.as_str()) else {
+                let Some(nodes) = by_key.get(key.as_str()) else {
                     return Ok(true);
                 };
-                let Some(extra) = extra_end(ctx, remote, &mut outs)? else {
+                let extras = extra_end(ctx, remote, &mut outs)?;
+                if extras.is_empty() {
                     return Ok(true);
-                };
+                }
                 if !remote.partial.is_empty() {
                     let values = partials(remote, outs)?;
-                    ctx.budget.retain(Budget::row_bytes(&values))?;
-                    matched.entry(key).or_default().push(values);
+                    for (id, _) in nodes {
+                        ctx.budget.retain(Budget::row_bytes(&values))?;
+                        matched
+                            .entry((key.clone(), *id))
+                            .or_default()
+                            .push(values.clone());
+                    }
                     return Ok(true);
                 }
-                let values = convert(ctx, remote, outs, Some(*id), extra)?;
-                if !streams {
-                    ctx.budget.retain(Budget::row_bytes(&values))?;
-                    matched.entry(key).or_default().push(values);
-                    return Ok(true);
-                }
-                for &i in rows {
-                    let row = buffer.rows[i].0.clone();
-                    if let Some(next) = bind(ctx, remote, row, values.clone(), Some(*id))? {
-                        found[i] = true;
-                        if !emitted(paused(&control, ctx, || emit(next)), &mut stop)? {
-                            return Ok(false);
+                let pairs: Vec<(usize, Option<NodeId>)> = (0..nodes.len())
+                    .flat_map(|n| extras.iter().map(move |x| (n, *x)))
+                    .collect();
+                let more = each_pair(&pairs, outs, |(n, extra), outs| {
+                    let (id, rows) = &nodes[n];
+                    let values = convert(ctx, remote, outs, Some(*id), extra)?;
+                    if !streams {
+                        ctx.budget.retain(Budget::row_bytes(&values))?;
+                        matched.entry((key.clone(), *id)).or_default().push(values);
+                        return Ok(true);
+                    }
+                    for &i in rows {
+                        let row = buffer.rows[i].0.clone();
+                        if let Some(next) = bind(ctx, remote, row, values.clone(), Some(*id))? {
+                            found[i] = true;
+                            if !emitted(paused(&control, ctx, || emit(next)), &mut stop)? {
+                                return Ok(false);
+                            }
                         }
                     }
+                    Ok(true)
+                })?;
+                if streams {
+                    run.strip(ctx);
                 }
-                run.strip(ctx);
-                Ok(true)
+                Ok(more)
             },
         )?;
     }
@@ -1266,7 +1367,10 @@ fn join(
         return Err(Flow::Stop);
     }
     for (i, (row, key)) in buffer.rows.iter().enumerate() {
-        let values = key.as_ref().and_then(|k| matched.get(k));
+        let values = match (key, &row[b.slot]) {
+            (Some(k), Val::Node(id)) => matched.get(&(k.clone(), *id)),
+            _ => None,
+        };
         if !remote.partial.is_empty() {
             match values.and_then(|v| v.first()) {
                 Some(values) => emit(bind_partial(remote, row.clone(), values, None))?,
@@ -1314,12 +1418,12 @@ fn anchor(
     let streams = streams(remote, rest);
     let mut pending: Vec<(Option<NodeId>, Vec<Val>)> = vec![];
     let mut pending_partial: Vec<Row> = vec![];
-    // The stored endpoint, or `Err(())` when the row does not match.
-    let resolve = |key: Option<String>| -> Result<Result<Option<NodeId>, ()>, ExecError> {
+    // The stored endpoints (several for a link by property); none: the row does not match.
+    let resolve = |key: Option<String>| -> Result<Vec<Option<NodeId>>, ExecError> {
         Ok(match (&remote.boundary, key) {
-            (Some(b), Some(k)) => probe(ctx, &b.label, &k)?.map(Some).ok_or(()),
-            (Some(_), None) => Err(()),
-            (None, _) => Ok(None),
+            (Some(b), Some(k)) => probe(ctx, b, &k)?.into_iter().map(Some).collect(),
+            (Some(_), None) => vec![],
+            (None, _) => vec![None],
         })
     };
     let each = |stored: Option<NodeId>,
@@ -1355,32 +1459,45 @@ fn anchor(
             &mut |out| {
                 ctx.budget.tick()?;
                 let (key, mut outs) = split_key(remote, out);
-                let Ok(stored) = resolve(key)? else {
+                let stored = resolve(key)?;
+                if stored.is_empty() {
                     return Ok(true);
-                };
-                let Some(extra) = extra_end(ctx, remote, &mut outs)? else {
+                }
+                let extras = extra_end(ctx, remote, &mut outs)?;
+                if extras.is_empty() {
                     return Ok(true);
-                };
+                }
                 if !remote.partial.is_empty() {
                     let values = partials(remote, outs)?;
-                    let next = bind_partial(remote, row.clone(), &values, stored);
-                    found = true;
-                    if !streams {
-                        pending_partial.push(next);
-                        return Ok(true);
+                    for s in stored {
+                        let next = bind_partial(remote, row.clone(), &values, s);
+                        found = true;
+                        if !streams {
+                            pending_partial.push(next);
+                        } else if !emitted(paused(&control, ctx, || emit(next)), &mut stop)? {
+                            return Ok(false);
+                        }
                     }
-                    return emitted(paused(&control, ctx, || emit(next)), &mut stop);
-                }
-                let values = convert(ctx, remote, outs, stored, extra)?;
-                if !streams {
-                    pending.push((stored, values));
                     return Ok(true);
                 }
-                let more = emitted(
-                    paused(&control, ctx, || each(stored, values, &mut found, emit)),
-                    &mut stop,
-                )?;
-                run.strip(ctx);
+                let pairs: Vec<(Option<NodeId>, Option<NodeId>)> = stored
+                    .iter()
+                    .flat_map(|s| extras.iter().map(move |x| (*s, *x)))
+                    .collect();
+                let more = each_pair(&pairs, outs, |(s, extra), outs| {
+                    let values = convert(ctx, remote, outs, s, extra)?;
+                    if !streams {
+                        pending.push((s, values));
+                        return Ok(true);
+                    }
+                    emitted(
+                        paused(&control, ctx, || each(s, values, &mut found, emit)),
+                        &mut stop,
+                    )
+                })?;
+                if streams {
+                    run.strip(ctx);
+                }
                 Ok(more)
             },
         )?;
@@ -2647,6 +2764,8 @@ impl Planner<'_, '_, '_> {
         // Per link: its relationship variable, whether the stored end is its source, and the
         // stored end's variable.
         let mut link_rels: Vec<(Option<String>, bool, String)> = vec![];
+        // Per stored end: the property its links match (`None`: `entity_id`).
+        let mut end_keys: BTreeMap<String, Option<String>> = BTreeMap::new();
         let name = |this: &mut Self, prefix: &str| {
             this.hidden += 1;
             format!(" {prefix}{}", this.hidden)
@@ -2691,6 +2810,17 @@ impl Planner<'_, '_, '_> {
                         }
                         Some(_) => {}
                         None => bounds.push((n, var.clone())),
+                    }
+                    let key = link_key(run, &p.hops[i].0);
+                    if end_keys
+                        .insert(var.clone(), key.clone())
+                        .is_some_and(|k| k != key)
+                    {
+                        // One fragment compares both links' columns: they must key it alike
+                        // (a path through it is cut there instead).
+                        return Err(unsupported(
+                            "a stored node reached by two links that match different properties",
+                        ));
                     }
                     link_rels.push((p.hops[i].0.var.clone(), *stored_is_source, var));
                 }
@@ -3092,6 +3222,7 @@ impl Planner<'_, '_, '_> {
                     slot,
                     var: var.clone(),
                     label: n.labels[0].clone(),
+                    key: end_keys.get(var).cloned().flatten(),
                 },
                 bound: extra_bound,
             });
@@ -3128,6 +3259,7 @@ impl Planner<'_, '_, '_> {
                     slot,
                     var: var.clone(),
                     label: boundary.as_ref().expect("checked").0.labels[0].clone(),
+                    key: end_keys.get(var).cloned().flatten(),
                 });
                 if late_patterns.is_empty() {
                     remote.filter.extend(rest);
@@ -3150,6 +3282,7 @@ impl Planner<'_, '_, '_> {
                     slot,
                     var: var.clone(),
                     label: n.labels[0].clone(),
+                    key: end_keys.get(var).cloned().flatten(),
                 });
                 remote.binds.push(slot);
                 scope.insert(var.clone(), Kind::Node);
@@ -3196,15 +3329,24 @@ fn cross_cut(run: &Run, patterns: &[Pattern], classified: &[Classified]) -> Opti
         for i in 1..hops.len() {
             let links = matches!(hops[i - 1], Some(Hop::Link { .. }))
                 && matches!(hops[i], Some(Hop::Link { .. }));
+            let (a, b) = (&p.hops[i - 1].0, &p.hops[i].0);
             if links
                 && nodes[i] == Some(Back::Stored)
-                && owner(&p.hops[i - 1].0) != owner(&p.hops[i].0)
+                && (owner(a) != owner(b) || link_key(run, a) != link_key(run, b))
             {
                 return Some((pi, i));
             }
         }
     }
     None
+}
+
+/// The stored property a link hop matches its stored end by (`None`: `entity_id`).
+fn link_key(run: &Run, r: &RelPat) -> Option<String> {
+    match r.types.first().and_then(|t| run.rel_type(t)) {
+        Some(AttachedType::Link { stored_key, .. }) => stored_key,
+        _ => None,
+    }
 }
 
 /// Whether `patterns` cut at their [`cross_cut`] leave each part naming at most one attached
@@ -3391,6 +3533,22 @@ impl Planner<'_, '_, '_> {
                 continue;
             }
             if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
+                continue;
+            }
+            // A link by property is one relationship per stored node with the key: its
+            // fragment knows the row, not the node, so a DISTINCT over it stays local.
+            let by_property = r.boundary.as_ref().is_some_and(|b| b.key.is_some());
+            let link_vars: BTreeSet<String> = r
+                .links
+                .iter()
+                .filter_map(|(i, ..)| r.island.get(*i).cloned())
+                .collect();
+            if by_property
+                && agg
+                    .aggs
+                    .iter()
+                    .any(|s| s.distinct && s.arg.as_ref().is_some_and(|a| reads(a, &link_vars)))
+            {
                 continue;
             }
             let items = {
@@ -3838,7 +3996,11 @@ fn explain_ops(
                         format!(
                             "{}{} pushed, {} local filters{}",
                             match &r.boundary {
-                                Some(b) => format!("probe {} by entity_id, ", b.label),
+                                Some(b) => format!(
+                                    "probe {} by {}, ",
+                                    b.label,
+                                    b.key.as_deref().unwrap_or("entity_id")
+                                ),
                                 None => String::new(),
                             },
                             r.pushed,

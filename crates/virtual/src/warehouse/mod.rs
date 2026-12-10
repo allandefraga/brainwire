@@ -479,45 +479,68 @@ fn read_columns(scan: &Scan) -> Vec<&str> {
 fn chunks(preds: &[Pred], size: usize) -> Vec<Vec<Pred>> {
     let preds: Vec<Pred> = preds
         .iter()
-        .map(|p| match p {
-            Pred::In(c, v) => {
+        .map(|p| match in_list(p) {
+            Some(v) => {
                 let mut seen = std::collections::HashSet::new();
                 let unique = v
                     .iter()
                     .filter(|x| seen.insert(format!("{x:?}")))
                     .cloned()
                     .collect();
-                Pred::In(c.clone(), unique)
+                with_list(p, unique)
             }
-            p => p.clone(),
+            None => p.clone(),
         })
         .collect();
     let big = preds
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| match p {
-            Pred::In(_, v) => Some((i, v.len())),
-            _ => None,
-        })
+        .filter_map(|(i, p)| in_list(p).map(|v| (i, v.len())))
         .max_by_key(|(_, n)| *n)
         .filter(|(_, n)| *n > size)
         .map(|(i, _)| i);
     let rest: Vec<Pred> = preds
         .iter()
         .enumerate()
-        .filter(|(i, p)| Some(*i) != big && !matches!(p, Pred::In(_, v) if v.len() > size))
+        .filter(|(i, p)| Some(*i) != big && in_list(p).is_none_or(|v| v.len() <= size))
         .map(|(_, p)| p.clone())
         .collect();
     match big.map(|i| &preds[i]) {
-        Some(Pred::In(c, values)) => values
+        Some(p) => in_list(p)
+            .expect("an IN list")
             .chunks(size)
             .map(|part| {
-                let mut p = rest.clone();
-                p.push(Pred::In(c.clone(), part.to_vec()));
-                p
+                let mut ps = rest.clone();
+                ps.push(with_list(p, part.to_vec()));
+                ps
             })
             .collect(),
-        _ => vec![rest],
+        None => vec![rest],
+    }
+}
+
+/// `column` (quoted) through `functions`, innermost first: `lower(trim("email"))`. Both
+/// warehouses spell `lower` and `trim` (spaces at both ends) as DuckDB does.
+pub(crate) fn wrapped(functions: &[String], column: &str) -> String {
+    functions.iter().fold(column.to_string(), |e, f| {
+        format!("{}({e})", f.to_uppercase())
+    })
+}
+
+/// The values of an `IN` predicate, plain or normalized.
+fn in_list(p: &Pred) -> Option<&Vec<Value>> {
+    match p {
+        Pred::In(_, v) | Pred::InNorm(_, _, v) => Some(v),
+        _ => None,
+    }
+}
+
+/// `p`, an `IN` predicate, with `values` instead.
+fn with_list(p: &Pred, values: Vec<Value>) -> Pred {
+    match p {
+        Pred::InNorm(c, f, _) => Pred::InNorm(c.clone(), f.clone(), values),
+        Pred::In(c, _) => Pred::In(c.clone(), values),
+        p => p.clone(),
     }
 }
 
@@ -653,7 +676,9 @@ impl Session {
         let pushable = |c: &str| cols.iter().any(|w| w.name == c && w.pushable);
         let before = preds.len();
         preds.retain(|p| match p {
-            Pred::Cmp(c, ..) | Pred::In(c, _) | Pred::Null(c, _) => pushable(c),
+            Pred::Cmp(c, ..) | Pred::In(c, _) | Pred::InNorm(c, ..) | Pred::Null(c, _) => {
+                pushable(c)
+            }
         });
         for p in &mut preds {
             if let Pred::In(c, values) = p {
@@ -668,7 +693,7 @@ impl Session {
         if scan.aggregate.is_none()
             && preds
                 .iter()
-                .any(|p| matches!(p, Pred::In(_, v) if v.is_empty()))
+                .any(|p| in_list(p).is_some_and(|v| v.is_empty()))
         {
             return Ok(0);
         }
@@ -771,7 +796,10 @@ impl Session {
             let stage_hold = reserve(lease, bytes)?;
             let table_hold = reserve(lease, bytes)?;
             let only = match (split, part.last()) {
-                (true, Some(Pred::In(c, values))) => Some((c.as_str(), values.as_slice())),
+                (true, Some(Pred::In(c, values))) => Some((c.as_str(), &[][..], values.as_slice())),
+                (true, Some(Pred::InNorm(c, f, values))) => {
+                    Some((c.as_str(), f.as_slice(), values.as_slice()))
+                }
                 _ => None,
             };
             let dest = format!("temp.main.{}", quote_ident(&scan.temp));
@@ -1037,14 +1065,15 @@ impl Session {
 }
 
 /// Appends fetched rows of warehouse table `table` to `dest` (a relation, rendered) through
-/// temp table `stage` and DuckDB casts; `only` keeps the rows whose column value is among the
-/// given values (a chunk of an IN list). Returns the rows received.
+/// temp table `stage` and DuckDB casts; `only` keeps the rows whose column value, through the
+/// functions (a normalizer), is among the given values (a chunk of an IN list). Returns the
+/// rows received.
 fn load(
     conn: &Connection,
     (table, dest, stage): (&str, &str, &str),
     cols: &[RemoteColumn],
     rows: Rows,
-    only: Option<(&str, &[Value])>,
+    only: Option<(&str, &[String], &[Value])>,
 ) -> Result<u64, VirtualError> {
     let db = |e: duckdb::Error| src(e.to_string());
     let n;
@@ -1115,7 +1144,7 @@ fn load(
     };
     let select: Vec<String> = cols.iter().map(&cast).collect();
     let mut filter = String::new();
-    if let Some((col, values)) = only {
+    if let Some((col, functions, values)) = only {
         let c = cols
             .iter()
             .find(|c| c.name == col)
@@ -1139,7 +1168,8 @@ fn load(
             .map_err(db)?;
         }
         app.flush().map_err(db)?;
-        filter = format!(" WHERE {} IN (SELECT v FROM temp.main.bw_chunk)", cast(c));
+        let key = functions.iter().fold(cast(c), |e, f| format!("{f}({e})"));
+        filter = format!(" WHERE {key} IN (SELECT v FROM temp.main.bw_chunk)");
     }
     conn.execute_batch(&format!(
         "INSERT INTO {dest} SELECT {} FROM temp.main.{s}{filter}; DROP TABLE temp.main.{s};",

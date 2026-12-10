@@ -1035,6 +1035,10 @@ pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Re
     }
     def.validate(&mappings, &labels, &types)
         .map_err(|e| e.to_string())?;
+    def.validate_stored_keys(&mappings, &|label| {
+        catalog.as_ref().and_then(|c| c.node_type(label)).cloned()
+    })
+    .map_err(|e| e.to_string())?;
     let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
     let mut graphs = std::collections::BTreeMap::new();
     for (attached, mapping) in &mappings {

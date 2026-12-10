@@ -5,7 +5,8 @@ labels live in RocksDB (the entities you curate and write); others stay in
 DuckDB files, a DuckLake catalog, Parquet and Delta files, or a Redshift or
 Databricks warehouse read live (the facts that pile up elsewhere). A
 **link** is a relationship type whose rows are rows of a lake table, with one
-end pointing at a stored node by its `entity_id`. One Cypher statement reads
+end pointing at a stored node by its `entity_id` or by an indexed property
+([links by property](#links-by-property)). One Cypher statement reads
 both sides.
 
 This is milestones M1 and part of M2 of the
@@ -75,13 +76,56 @@ Several graphs can be attached, each link naming its own (`"virtual"`):
 A label or relationship type may belong to one attached graph only: `attach`
 refuses a definition where two attached graphs declare the same name.
 The stored end has one column, a string or integer whose text equals the stored
-node's `entity_id`. With the server stopped:
+node's `entity_id`, or the value of a stored property (below). With the server
+stopped:
 
 ```sh
 brainwire hgraph attach crm --definition crm-hybrid.json
 brainwire hgraph status crm --json
 brainwire hgraph detach crm
 ```
+
+### Links by property
+
+When no warehouse column holds the stored `entity_id` (it is generated, or
+adopted by entity resolution), match the stored end by an indexed property of
+the stored label instead, with `stored_key`:
+
+```json
+{"type": "FILED_BY", "virtual": "desk", "table": "tickets", "key": ["ticket_id"],
+ "source": {"label": "Ticket", "columns": ["ticket_id"]},
+ "target": {"label": "Customer", "columns": ["customer_email"]},
+ "stored_key": {"property": "email", "normalize": ["lower", "trim"]}}
+```
+
+- A row's stored end is **every** visible `Customer` whose `email` has the
+  text of the row's `customer_email`, as in a join: two customers with the same
+  email give the row two relationships (each relationship's element id carries
+  its stored node). A NULL column, or a customer without the property, gives
+  none. Values compare as text; an integer property matches its canonical text.
+- `normalize` (optional) applies `trim` (spaces at both ends) and `lower` to
+  the **warehouse** column before it is compared; the stored value is used as
+  it is, so store it normalized. The column must be text.
+- The property must have an online index on the stored label (`CREATE INDEX
+  FOR (c:Customer) ON (c.email)`, or the ontology's `indexed_fields`):
+  `attach` refuses it otherwise, and a query whose index went away fails
+  with `Neo.ClientError.Schema.IndexNotFound` instead of scanning. `attach` also
+  refuses an unknown label or property (naming the property that differs only
+  in case, or the several that do), a normalizer listed twice, and a
+  normalizer on a non-string property or a non-text column.
+- Stored first, the bound customers' `email` values go to the source as the
+  key list (`lower(trim(customer_email)) IN (...)`, to a warehouse as well);
+  lake first, each row's normalized value is looked up in the index. Batches,
+  ACL (a relationship is visible when both ends are), grants, two links per
+  `MATCH`, paging and a source that is down behave as for `entity_id` links.
+- One fragment compares the columns of two links that meet at one stored node
+  (virtual, stored, virtual): when the links match different properties, the
+  `MATCH` is cut at that node as across two attached graphs (a path), and
+  refused when the two links are in separate patterns.
+- A warehouse applies its own `LOWER` and `TRIM` to the pushed key list, and
+  DuckDB applies its own to the rows that come back. For ASCII they agree; a
+  warehouse that lowercases a non-ASCII letter differently from DuckDB can
+  leave a row out.
 
 `attach` checks the names (a label or type cannot be both stored and virtual,
 nor in two attached graphs; every link has exactly one stored end), opens each
