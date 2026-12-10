@@ -687,6 +687,9 @@ fn files_on_azure_set_up_their_credential_chain() {
     let m = VirtualMapping::from_json(json).unwrap();
     if let Err(e) = VirtualGraph::open("az", m, &l.options()) {
         let e = e.to_string();
-        assert!(!e.contains("Binder Error"), "{e}");
+        assert!(
+            !e.contains("Binder Error") && !e.contains("not found"),
+            "{e}"
+        );
     }
 }

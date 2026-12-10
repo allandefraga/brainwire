@@ -84,6 +84,15 @@ unset AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET
 export BRAINWIRE_LAKE_IT=required LAKE_PY="$PY"
 export BRAINWIRE_TEST_FILES_EXTENSION_DIR=${BRAINWIRE_TEST_FILES_EXTENSION_DIR:-$HOME/.duckdb/extensions}
 export BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$BRAINWIRE_TEST_FILES_EXTENSION_DIR
+# Fail here, not in a test, when an extension is missing (`azure` is the one usually absent).
+EXT_PLATFORM=$("$PY" -c 'import duckdb; print(duckdb.connect().execute("PRAGMA platform").fetchone()[0])')
+for f in delta httpfs aws azure ducklake postgres_scanner; do
+  [ -f "$BRAINWIRE_TEST_FILES_EXTENSION_DIR/v1.5.5/$EXT_PLATFORM/$f.duckdb_extension" ] || {
+    echo "missing DuckDB extension $f in $BRAINWIRE_TEST_FILES_EXTENSION_DIR; install it with" \
+      "duckdb 1.5.5: SET extension_directory='<dir>'; INSTALL $f" >&2
+    exit 1
+  }
+done
 LOG=$(mktemp)
 # A skipped test passes silently in cargo's summary: fail the run if any test skipped.
 cargo test -p brainwire-virtual --features duckdb --locked --test lake -- --test-threads=1 --nocapture 2>&1 | tee "$LOG"
