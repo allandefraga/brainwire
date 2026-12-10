@@ -152,7 +152,8 @@ Azurite (`scripts/lake_it.sh`), not yet against OneLake itself.
 | BOOLEAN | boolean |
 | VARCHAR, CHAR, TEXT; STRING | string |
 | DECIMAL(p, 0) | integer (usable as a key) |
-| DECIMAL(p, s) with s > 0, or with no declared scale (an unconstrained `numeric`) | **refused** when returned or read; cast it in a view |
+| DECIMAL(p, s) with s > 0 | float, the double nearest the exact value (precision limit in [virtual graphs](virtual-graphs.md)) |
+| DECIMAL with no declared scale (an unconstrained `numeric`) | **refused** when returned or read; cast it in a view |
 | DATE, TIMESTAMP, TIMESTAMPTZ; DATE, TIMESTAMP_NTZ, TIMESTAMP | ISO-8601 text, as everywhere; a TIMESTAMPTZ (Redshift) or TIMESTAMP (Databricks) is UTC with a `Z` suffix, as a DuckDB `TIMESTAMPTZ` column reads (Redshift sessions set `timezone = 'UTC'` and `datestyle = 'ISO, MDY'`) |
 | SUPER, JSON (Redshift) | string (the JSON text) |
 | ARRAY&lt;STRING&gt; (Databricks) | list of strings |

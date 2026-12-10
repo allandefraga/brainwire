@@ -231,7 +231,7 @@ graph LR
   | TIMESTAMP, TIMESTAMPTZ | timestamp, microseconds | ISO-8601 text (`2024-03-03T12:00:00.5`); UNLOAD writes no zone for TIMESTAMPTZ, so it is read as written |
   | DATE | date | ISO-8601 text |
   | REAL, DOUBLE PRECISION | float | float |
-  | DECIMAL(p, s) with s > 0 | decimal | **refused** with `unsupported source value` when the column is mapped; cast it in the UNLOAD query (`amount::float8`, or `amount::varchar`) |
+  | DECIMAL(p, s) with s > 0 | decimal | float, the double nearest the exact decimal (see below) |
   | DECIMAL(p, 0) | decimal | integer (usable as a key) |
   | SUPER | JSON text (string) | string |
 
@@ -321,7 +321,12 @@ CREATE PROPERTY GRAPH shop
 
 Rules: key columns must be integer, string, boolean, date or timestamp;
 decimals are accepted only with scale 0. Each edge-table row is one
-relationship. Dates and timestamps are ISO-8601 strings everywhere, as in a
+relationship. A `DECIMAL(p, s)` with `s > 0`, in any source, reads as a float:
+the stored engine has no decimal type. The value is the double nearest the
+exact decimal, so up to 15 significant digits come back unchanged and wider
+values round (`DECIMAL(38, 2)` past `9999999999999.99`); `sum` and `avg` run
+in DuckDB on the exact decimals before that rounding. Cast to text in the
+source when every digit matters. Dates and timestamps are ISO-8601 strings everywhere, as in a
 stored graph: comparisons, `STARTS WITH`, `toLower`, keys and `entity_id` all
 see the text a query returns (`2024-03-05`, `2024-03-05T01:02:03.5`; a
 `TIMESTAMPTZ` is UTC with a `Z` suffix, `2024-03-04T23:02:03Z`).
@@ -451,11 +456,19 @@ See [node ACL](node-acl.md).
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
 | `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | Other aggregates (for example `stdev`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
 | `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
-| `toLower`, `toUpper`, `trim`, `ltrim`, `rtrim`, `replace`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`, `substring`) |
+| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
 Each node has exactly one label, so `labels(n)` is a one-element list.
+
+The string functions count characters (code points) as the stored engine does,
+and a negative `substring`, `left` or `right` bound fails with the same
+semantic error. A date or timestamp column reads as ISO-8601 text, so
+`substring(o.placed_at, 0, 7)` is its month (`2024-03`) and `left(o.placed_at,
+10)` its day. There are no temporal functions (`date()`, `datetime()`,
+truncation, `.year`): the stored engine has none either. A WHERE conjunct that
+calls one of these functions is evaluated locally, never in a warehouse.
 
 A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
 `unsupported on a virtual graph: <construct>`, where the construct is one of:

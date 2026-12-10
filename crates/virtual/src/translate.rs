@@ -374,6 +374,15 @@ pub(crate) fn call(name: &str, args: Vec<SqlExpr>) -> SqlExpr {
     }
 }
 
+/// The stored engine's message for a negative `substring`, `left` or `right` bound.
+fn bounds_message(name: &str) -> String {
+    if name == "substring" {
+        "substring bounds must be nonnegative".into()
+    } else {
+        format!("{name} length must be nonnegative")
+    }
+}
+
 fn fold(op: BinOp, empty: bool, parts: Vec<SqlExpr>) -> SqlExpr {
     parts
         .into_iter()
@@ -2488,10 +2497,14 @@ impl<'a> Cx<'a> {
         use ScalarKind::{Float, Integer, String as Str, StringList};
         let k = |s| Ty::Known(s);
         match name {
-            "tolower" | "toupper" => {
+            "tolower" | "toupper" | "lower" | "upper" => {
                 let a = self.arg(args, 0)?;
                 Self::want_string(name, &a)?;
-                let f = if name == "tolower" { "lower" } else { "upper" };
+                let f = if matches!(name, "tolower" | "lower") {
+                    "lower"
+                } else {
+                    "upper"
+                };
                 let n = a.nullable;
                 let e = self.sx(a.e);
                 Ok(Tx::sql(call(f, vec![e]), k(Str), n))
@@ -2536,6 +2549,94 @@ impl<'a> Cx<'a> {
                     else_: Some(bx(call("replace", vec![a, from, to]))),
                 };
                 Ok(Tx::sql(e, k(Str), n))
+            }
+            // In characters (code points), 0-based, as the stored engine. A null argument gives
+            // null before the bounds are checked; DuckDB refuses offsets past 2^32, so they
+            // are clamped to the length.
+            "substring" | "left" | "right" => {
+                let (min, max) = if name == "substring" { (2, 3) } else { (2, 2) };
+                if !(min..=max).contains(&args.len()) {
+                    return semantic(format!("{name}() takes {min} to {max} arguments"));
+                }
+                let a = self.arg(args, 0)?;
+                Self::want_string(name, &a)?;
+                let mut ints = vec![];
+                for i in 1..args.len() {
+                    let t = self.arg(args, i)?;
+                    if matches!(t.ty, Ty::Known(k) if k != Integer) {
+                        return semantic(format!("{name} does not accept a non-integer argument"));
+                    }
+                    ints.push(t);
+                }
+                let n = a.nullable || ints.iter().any(|t| t.nullable);
+                let s = self.sx(a.e);
+                let ints: Vec<SqlExpr> = ints.into_iter().map(|t| self.sx(t.e)).collect();
+                // `least` skips a null, so a null string's length counts as 0.
+                let zero = self.bind(Value::Int(0));
+                let len = call(
+                    "coalesce",
+                    vec![call("length", vec![s.clone()]), zero.clone()],
+                );
+                let clamp = |x: &SqlExpr| call("least", vec![x.clone(), len.clone()]);
+                let body = match name {
+                    "substring" => {
+                        let one = self.bind(Value::Int(1));
+                        let mut a = vec![s.clone(), bin(BinOp::Add, clamp(&ints[0]), one)];
+                        a.extend(ints.get(1).map(clamp));
+                        call("substring", a)
+                    }
+                    f => call(f, vec![s.clone(), clamp(&ints[0])]),
+                };
+                let present = std::iter::once(&s)
+                    .chain(&ints)
+                    .map(|x| SqlExpr::IsNull(bx(x.clone()), true));
+                let negative = ints.iter().map(|x| bin(BinOp::Lt, x.clone(), zero.clone()));
+                let bad = bin(
+                    BinOp::And,
+                    fold(BinOp::And, true, present.collect()),
+                    fold(BinOp::Or, false, negative.collect()),
+                );
+                // `least` also skips a null bound: give its null first.
+                let absent = ints.iter().map(|x| SqlExpr::IsNull(bx(x.clone()), false));
+                let absent = fold(BinOp::Or, false, absent.collect());
+                let msg = self.bind(Value::Str(bounds_message(name)));
+                let e = SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(bad, call("error", vec![msg])), (absent, SqlExpr::Null)],
+                    else_: Some(bx(body)),
+                };
+                Ok(Tx::sql(e, k(Str), n))
+            }
+            // An empty separator splits into characters; the empty string then has none.
+            // DuckDB's string_split keeps the text whole for a null separator: null here.
+            "split" => {
+                if args.len() != 2 {
+                    return semantic("split() takes two arguments".into());
+                }
+                let (a, sep) = (self.arg(args, 0)?, self.arg(args, 1)?);
+                for t in [&a, &sep] {
+                    Self::want_string(name, t)?;
+                }
+                let n = a.nullable || sep.nullable;
+                let (a, sep) = (self.sx(a.e), self.sx(sep.e));
+                let empty = self.bind(Value::Str(String::new()));
+                let none = SqlExpr::Cast(bx(call("list_value", vec![])), "VARCHAR[]".into());
+                let e = SqlExpr::Case {
+                    operand: None,
+                    whens: vec![
+                        (SqlExpr::IsNull(bx(sep.clone()), false), SqlExpr::Null),
+                        (
+                            bin(
+                                BinOp::And,
+                                bin(BinOp::Eq, a.clone(), empty.clone()),
+                                bin(BinOp::Eq, sep.clone(), empty),
+                            ),
+                            none,
+                        ),
+                    ],
+                    else_: Some(bx(call("string_split", vec![a, sep]))),
+                };
+                Ok(Tx::sql(e, k(StringList), n))
             }
             "size" => {
                 if let Some((_, first)) = args

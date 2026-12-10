@@ -5,6 +5,7 @@ stand-in of Redshift, where list columns are JSON text.
     python scripts/warehouse_it_seed.py <dir>   # writes <dir>/oracle.duckdb and <dir>/pg.sql
 """
 import datetime
+import decimal
 import json
 import struct
 import sys
@@ -55,14 +56,16 @@ BIG = 2**63 - 1
 
 def entries():
     # Group 1 sums to exactly 2**63 - 1 through an intermediate overflow of a BIGINT sum; group 2
-    # overflows BIGINT; group 3 has NULL amounts only. units is a DECIMAL(18,0), read as an integer.
+    # overflows BIGINT; group 3 has NULL amounts only. units is a DECIMAL(18,0), read as an integer;
+    # price a DECIMAL(12,2), read as a float.
     rows = [(1, BIG, 1, 10, True), (2, 1, 1, 20, False), (3, -1, 1, None, True),
             (4, 9 * 10**18, 2, 30, None), (5, 9 * 10**18, 2, 40, False),
             (6, None, 3, 50, True), (7, None, 3, None, None)]
     for k in range(8, 40):
         rows.append((k, k * 1000 + 7, 4 + k % 3, k * 3, k % 2 == 0))
     for r in rows:
-        yield r + (None if r[0] % 9 == 0 else ["group:all"] if r[0] % 4 else ["group:vip"],)
+        price = None if r[0] == 7 else decimal.Decimal(r[0] * 37 % 1000 - 300) / 100
+        yield r + (price, None if r[0] % 9 == 0 else ["group:all"] if r[0] % 4 else ["group:vip"])
 
 
 def lit(v):
@@ -70,8 +73,8 @@ def lit(v):
         return "NULL"
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
-    if isinstance(v, (int, float)):
-        return repr(v)
+    if isinstance(v, (int, float, decimal.Decimal)):
+        return str(v) if isinstance(v, decimal.Decimal) else repr(v)
     if isinstance(v, datetime.datetime):
         return f"TIMESTAMPTZ '{v.isoformat(sep=' ')}'"
     if isinstance(v, datetime.date):
@@ -96,8 +99,8 @@ def main(out: Path):
     con.execute("CREATE TABLE orders (order_id BIGINT, customer_id BIGINT, sku VARCHAR, qty BIGINT)")
     con.executemany("INSERT INTO orders VALUES (?, ?, ?, ?)", list(orders()))
     con.execute("CREATE TABLE entries (id BIGINT, amount BIGINT, grp BIGINT, units DECIMAL(18,0),"
-                " flag BOOLEAN, acl_allow VARCHAR[])")
-    con.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?)", list(entries()))
+                " flag BOOLEAN, price DECIMAL(12,2), acl_allow VARCHAR[])")
+    con.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?, ?)", list(entries()))
     con.close()
 
     sql = [
@@ -113,7 +116,7 @@ def main(out: Path):
         " weight real);",
         "CREATE TABLE shop.orders (order_id bigint, customer_id bigint, sku varchar(16), qty integer);",
         "CREATE TABLE shop.entries (id bigint, amount bigint, grp integer, units numeric(18,0),"
-        " flag boolean, acl_allow varchar(256));",
+        " flag boolean, price numeric(12,2), acl_allow varchar(256));",
         # A table read slowly, for the deadline test: every row sleeps 50 ms (the sleep is
         # correlated with the row, or PostgreSQL runs it once).
         "CREATE VIEW shop.slow_customers AS SELECT c.* FROM shop.customers c,"

@@ -285,12 +285,15 @@ impl Remote {
     }
 
     /// Float columns of double precision (Redshift `double precision`, Databricks `DOUBLE`),
-    /// as opposed to `REAL` / `FLOAT`.
+    /// as opposed to `REAL` / `FLOAT`. A decimal with a scale compares with a float in double
+    /// precision, in the warehouse as in DuckDB.
     pub fn double_columns(&self, table: &str) -> Result<BTreeSet<String>, VirtualError> {
         Ok(self
             .describe(table)?
             .iter()
-            .filter(|c| c.duck == "DOUBLE")
+            .filter(|c| {
+                c.duck == "DOUBLE" || (c.duck.starts_with("DECIMAL") && c.kind == ColumnType::Float)
+            })
             .map(|c| c.name.clone())
             .collect())
     }

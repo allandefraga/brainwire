@@ -79,8 +79,11 @@ impl ColumnType {
             | "TIMESTAMP_MS"
             | "TIMESTAMP_NS" => Self::Temporal,
             "VARCHAR[]" => Self::StringList,
+            // DECIMAL(p,0) is an integer; with a scale, a float: the stored engine has no
+            // decimal type.
             _ => match t.strip_prefix("DECIMAL(").and_then(|r| r.strip_suffix(')')) {
                 Some(args) if args.rsplit(',').next().map(str::trim) == Some("0") => Self::Integer,
+                Some(_) => Self::Float,
                 _ => Self::Other(ty.to_string()),
             },
         }
@@ -399,6 +402,12 @@ pub(crate) fn classify_text(m: String) -> VirtualError {
         || is("Invalid Input Error: integer overflow in sum")
     {
         VirtualError::Arithmetic(m)
+    } else if let Some(r) = m
+        .strip_prefix("Invalid Input Error: ")
+        .filter(|r| r.ends_with(" must be nonnegative"))
+    {
+        // `error(...)`, written by the translator for a negative substring/left/right bound.
+        VirtualError::Semantic(r.to_string())
     } else if is("Invalid Input Error: Cannot execute statement of type")
         && m.contains("read-only mode")
     {
@@ -1190,6 +1199,12 @@ fn convert(v: DValue, utc: bool) -> Result<Value, VirtualError> {
         DValue::Float(f) => Value::Float(f.into()),
         DValue::Double(f) => Value::Float(f),
         DValue::Decimal(d) if d.scale() == 0 => int(d.value())?,
+        // The nearest float to the exact decimal (parsing rounds correctly).
+        DValue::Decimal(d) => Value::Float(
+            format!("{}e-{}", d.value(), d.scale())
+                .parse()
+                .map_err(|_| src("decimal out of range"))?,
+        ),
         DValue::Text(s) | DValue::Enum(s) => Value::Str(s),
         DValue::Date32(d) => Value::Str(iso_date(d.into())),
         DValue::Timestamp(u, t) => Value::Str(iso_timestamp(u, t, utc)),

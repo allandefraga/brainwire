@@ -1,5 +1,6 @@
-//! `trim`, `ltrim`, `rtrim` and `replace` on a virtual graph return what the stored engine
-//! returns for the same values, including NULL, the empty string and Unicode whitespace.
+//! `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `toLower` and
+//! `toUpper` on a virtual graph return what the stored engine returns for the same values,
+//! including NULL, the empty string, Unicode whitespace and multi-byte characters.
 #![cfg(feature = "duckdb")]
 use brainwire_core::schema::GraphMapping;
 use brainwire_core::value::Value;
@@ -42,7 +43,8 @@ fn string_functions_match_the_stored_engine() {
     db.apply_ontology(&schema).unwrap();
     for (id, s, t) in ROWS {
         let mut params = BTreeMap::from([("id".to_string(), Value::Str(id.to_string()))]);
-        let mut props = "entity_id: $id".to_string();
+        // A timestamp column reads as ISO-8601 text: the stored graph holds that text.
+        let mut props = "entity_id: $id, d: '2024-03-05T12:30:00'".to_string();
         for (key, value) in [("s", s), ("t", t)] {
             if let Some(v) = value {
                 props += &format!(", {key}: ${key}");
@@ -54,11 +56,11 @@ fn string_functions_match_the_stored_engine() {
     // Virtual side: the same rows in a DuckDB table.
     let path = dir.path().join("items.duckdb");
     let c = duckdb::Connection::open(&path).unwrap();
-    c.execute_batch("CREATE TABLE items(id VARCHAR, s VARCHAR, t VARCHAR);")
+    c.execute_batch("CREATE TABLE items(id VARCHAR, s VARCHAR, t VARCHAR, d TIMESTAMP);")
         .unwrap();
     for (id, s, t) in ROWS {
         c.execute_batch(&format!(
-            "INSERT INTO items VALUES ('{id}', {}, {});",
+            "INSERT INTO items VALUES ('{id}', {}, {}, '2024-03-05 12:30:00');",
             text(*s),
             text(*t)
         ))
@@ -67,7 +69,7 @@ fn string_functions_match_the_stored_engine() {
     drop(c);
     let mapping = VirtualMapping::from_json(&format!(
         r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":false,
- "nodes":[{{"label":"Item","table":"items","key":["id"],"properties":{{"s":"s","t":"t"}}}}],"edges":[]}}"#,
+ "nodes":[{{"label":"Item","table":"items","key":["id"],"properties":{{"s":"s","t":"t","d":"d"}}}}],"edges":[]}}"#,
         serde_json::to_string(&path.display().to_string()).unwrap()
     ))
     .unwrap();
@@ -87,6 +89,9 @@ fn string_functions_match_the_stored_engine() {
         BTreeMap::from([
             ("f".to_string(), Value::Str(from.into())),
             ("r".to_string(), Value::Str(to.into())),
+            ("i".to_string(), Value::Int(2)),
+            ("big".to_string(), Value::Int(i64::MAX)),
+            ("neg".to_string(), Value::Int(-1)),
         ])
     };
     let cases = [
@@ -101,6 +106,30 @@ fn string_functions_match_the_stored_engine() {
         ("replace(n.s, $f, n.t)", params("b", "")),
         ("replace(n.s, n.t, $r)", params("", "+")),
         ("replace(n.s, n.t, n.t)", params("", "")),
+        ("substring(n.s, 1)", params("", "")),
+        ("substring(n.s, 0, 3)", params("", "")),
+        ("substring(n.s, $i, 2)", params("", "")),
+        ("substring(n.s, $big, $big)", params("", "")),
+        ("substring(n.s, 1, size(n.t))", params("", "")),
+        ("left(n.s, 2)", params("", "")),
+        ("right(n.s, $i)", params("", "")),
+        ("left(n.s, $big)", params("", "")),
+        ("right(n.s, 0)", params("", "")),
+        ("split(n.s, ' ')", params("", "")),
+        ("split(n.s, n.t)", params("", "")),
+        ("split(n.s, $f)", params("", "")),
+        ("toUpper(n.s)", params("", "")),
+        ("lower(n.s)", params("", "")),
+        // Month and day grains of a timestamp, as the semantic layer compiles them.
+        ("n.d", params("", "")),
+        ("substring(n.d, 0, 7)", params("", "")),
+        ("left(n.d, 10)", params("", "")),
+        ("split(left(n.d, 10), '-')", params("", "")),
+        // A null string gives null before a negative bound is checked.
+        (
+            "CASE WHEN n.s IS NULL THEN substring(n.s, $neg) END",
+            params("", ""),
+        ),
     ];
     for (expr, params) in cases {
         let query = format!("MATCH (n:Item) RETURN n.entity_id AS id, {expr} AS r ORDER BY id");
@@ -112,7 +141,10 @@ fn string_functions_match_the_stored_engine() {
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let virtual_rows = txn.run(&query, &params, &mut budget).unwrap().rows;
+        let virtual_rows = txn
+            .run(&query, &params, &mut budget)
+            .unwrap_or_else(|e| panic!("{expr}: {e:?}"))
+            .rows;
         assert_eq!(stored.len(), ROWS.len());
         let value = |rows: &[Vec<Out>]| -> Vec<Out> { rows.iter().map(|r| r[1].clone()).collect() };
         assert_eq!(
@@ -120,5 +152,28 @@ fn string_functions_match_the_stored_engine() {
             value(&stored),
             "{expr} with {params:?}"
         );
+    }
+    // A negative bound fails on both sides, as a literal or from a parameter.
+    for expr in [
+        "substring(n.s, -1)",
+        "substring(n.s, 0, $neg)",
+        "left(n.s, $neg)",
+    ] {
+        let query = format!("MATCH (n:Item) WHERE n.s IS NOT NULL RETURN {expr}");
+        let params = params("", "");
+        let stored = execute(&db, &query, &params).unwrap_err().to_string();
+        let mut txn = graph.begin(None).unwrap();
+        let mut budget = ExternalQueryBudget::begin(
+            &ExecutionLimits::default(),
+            &Arc::new(QueryMemoryPool::new(1 << 30)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let got = txn
+            .run(&query, &params, &mut budget)
+            .unwrap_err()
+            .to_string();
+        assert!(stored.contains("must be nonnegative"), "{stored}");
+        assert!(got.contains("must be nonnegative"), "{expr}: {got}");
     }
 }

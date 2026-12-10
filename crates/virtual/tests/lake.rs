@@ -222,25 +222,21 @@ fn redshift_unload_files_are_read_in_place() {
     );
 }
 
+/// A DECIMAL(18,2) reads as a float, as the stored engine has no decimal type.
 #[test]
-fn redshift_decimal_with_a_scale_is_refused_not_misread() {
+fn redshift_decimal_with_a_scale_reads_as_a_float() {
     let Some(l) = lake() else { return };
     let props = format!(r#"{ORDER_PROPS},"amount":"amount""#);
     let g = l.graph("rs", &redshift_json(&l, false, &props), None);
-    let e = try_run(
+    let got = try_run(
         &mut g.begin(None).unwrap(),
-        "MATCH (o:Order) RETURN o.amount",
+        "MATCH (o:Order) RETURN o.amount ORDER BY o.amount",
     )
-    .unwrap_err();
-    assert!(e.contains("unsupported source value"), "{e}");
-    // The error names the type, never a cell: no row data in errors or logs.
-    assert!(
-        e.contains("Decimal") && !e.contains("0.25") && !e.contains("1.50"),
-        "{e}"
-    );
-    // A DECIMAL column that is not mapped does not matter.
-    let g = l.graph("rs", &redshift_json(&l, false, ORDER_PROPS), None);
-    assert_eq!(count(&mut g.begin(None).unwrap(), "Order"), 6);
+    .unwrap();
+    let want: Vec<Vec<Out>> = (1..=6)
+        .map(|i| vec![Out::Value(Value::Float(f64::from(i) / 4.0))])
+        .collect();
+    assert_eq!(got, want);
 }
 
 #[test]

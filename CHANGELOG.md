@@ -48,6 +48,12 @@
 - Virtual graphs: two stored graphs attaching the same virtual graph share one
   cache directory: one builder at a time under a file lock, readers attach only
   whole published snapshots (they used to wipe each other's files).
+- Virtual graphs: `substring`, `left`, `right`, `split`, `lower` and `upper`,
+  with the stored engine's results (characters, nulls, negative-bound error).
+  A timestamp column is ISO text, so `substring(x, 0, 7)` is its month.
+- Virtual graphs: a `DECIMAL(p, s)` with `s > 0` (Redshift, Databricks, files)
+  reads as the nearest float instead of being refused; the stored engine has
+  no decimal type, so values past 15 significant digits round.
 
 ## 0.37.0-beta.1 — experimental candidate
 

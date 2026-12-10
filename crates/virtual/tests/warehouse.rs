@@ -57,7 +57,8 @@ fn mapping(source: &str, slow: bool) -> String {
      "properties": {{"title": "title", "weight": "weight"}},
      "acl": {{"allow": "acl_allow"}}}},
     {{"label": "Entry", "table": "entries", "key": ["id"],
-     "properties": {{"amount": "amount", "grp": "grp", "units": "units", "flag": "flag"}},
+     "properties": {{"amount": "amount", "grp": "grp", "units": "units", "flag": "flag",
+                     "price": "price"}},
      "acl": {{"allow": "acl_allow"}}}}{slow}
   ],
   "edges": [
@@ -1446,6 +1447,30 @@ fn aggregates_return_the_oracle_rows() {
         ),
         [format!("[Value(Int({}))]", i64::MAX)]
     );
+}
+
+/// A DECIMAL with a scale reads as a float (the stored engine has no decimal type), the same
+/// from Redshift, Databricks and a DuckDB file: values, a filter and aggregates.
+#[test]
+fn decimals_with_a_scale_read_as_floats() {
+    let Some(e) = env() else { return };
+    let oracle = e.oracle();
+    let queries = [
+        "MATCH (e:Entry) RETURN e.id AS i, e.price AS p ORDER BY i",
+        "MATCH (e:Entry) WHERE e.price > 0.1 AND e.price <= 5.5 RETURN count(e), min(e.price)",
+        "MATCH (e:Entry) WHERE e.price = 0.7 OR e.price IN [-2.63, 1.5] RETURN e.id ORDER BY e.id",
+        "MATCH (e:Entry) RETURN e.grp AS g, sum(e.price) AS s, max(e.price) AS m, \
+         avg(e.price) AS a ORDER BY g",
+        "MATCH (e:Entry) RETURN toString(e.price) AS t, e.price * 2 AS d ORDER BY e.id LIMIT 3",
+    ];
+    for src in [e.redshift(), e.databricks()] {
+        let g = e.graph("dec", &src, false).unwrap();
+        for q in queries {
+            assert_eq!(rows(&g, None, q), rows(&oracle, None, q), "{q}");
+        }
+    }
+    let first = rows(&oracle, None, "MATCH (e:Entry {id: 1}) RETURN e.price");
+    assert_eq!(first, ["[Value(Float(-2.63))]"]);
 }
 
 /// A statement that fails after loading some of its scans (the query budget refuses a later one)
