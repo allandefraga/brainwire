@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Hybrid graphs: one `MATCH` whose untyped patterns could land on two attached
+  graphs in separate parts (`MATCH (a)-[r]->(b), (t:Ticket)`, or two untyped
+  hops from one stored node) is refused as "one MATCH reading two attached
+  graphs"; it silently left out the rows that combine the two graphs.
+- Hybrid graphs: a lazy RUN of `MATCH (n) RETURN n` (one fragment per attached
+  label) drops each streamed node's properties again, so it streams within a
+  small memory limit instead of failing with the memory-limit error.
+- Hybrid graphs: a retry of an attached graph whose opener panics counts as a
+  failed attempt and is retried after the backoff; the graph stayed
+  "retrying now" until a restart.
+
 ## 0.34.0-beta.1 — experimental candidate
 
 - `vgraph materialize` reads Redshift and Databricks sources (it refused them).

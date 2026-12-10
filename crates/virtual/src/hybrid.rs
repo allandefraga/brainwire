@@ -560,15 +560,18 @@ mod runtime {
             Err(format!("{why}; retrying now"))
         }
 
-        /// One reopening attempt; on failure the next waits from now, doubling up to
-        /// [`RETRY_MAX`].
+        /// One reopening attempt; on failure (a panic included, or `opening` would never clear)
+        /// the next waits from now, doubling up to [`RETRY_MAX`].
         fn attempt(&self, opener: &Opener, served: Option<VirtualGraph>) {
-            let attempt = served
-                .map(Ok)
-                .unwrap_or_else(|| opener(&self.name))
-                .and_then(|graph| {
-                    Open::new(&self.links, &self.mapping, graph).map_err(|e| e.to_string())
-                });
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                served
+                    .map(Ok)
+                    .unwrap_or_else(|| opener(&self.name))
+                    .and_then(|graph| {
+                        Open::new(&self.links, &self.mapping, graph).map_err(|e| e.to_string())
+                    })
+            }))
+            .unwrap_or_else(|_| Err("the attempt panicked".into()));
             let mut state = self.state();
             match attempt {
                 Ok(open) => {

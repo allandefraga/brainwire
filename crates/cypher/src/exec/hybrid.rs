@@ -371,10 +371,11 @@ impl Run {
             strip: std::cell::Cell::new(false),
         }
     }
-    /// Lazy output of `ops`: strip arena properties after each fragment row when it has one
-    /// remote operator (no other operator can hold its values).
+    /// Lazy output of `ops`: strip arena properties after each fragment row when no remote
+    /// operator feeds another (which could hold its values). Sibling branches of an
+    /// alternative (`MATCH (n)`, one per label) never feed each other.
     pub(super) fn set_lazy(&self, ops: &[Op]) {
-        self.strip.set(remotes(ops).len() == 1);
+        self.strip.set(!remotes(ops).is_empty() && !chained(ops));
     }
     fn strip(&self, ctx: &Context<'_, '_>) {
         if !self.strip.get() {
@@ -463,6 +464,14 @@ pub(super) fn remotes(ops: &[Op]) -> Vec<&RemotePlan> {
 /// Whether `op` runs a fragment.
 fn has_remote(op: &Op) -> bool {
     !remotes(std::slice::from_ref(op)).is_empty()
+}
+
+/// Whether a remote operator of `ops` runs before another on the same rows.
+fn chained(ops: &[Op]) -> bool {
+    ops.iter().enumerate().any(|(i, op)| {
+        (has_remote(op) && ops[i + 1..].iter().any(has_remote))
+            || matches!(op, Op::Alternatives(a) if a.branches.iter().any(|b| chained(b)))
+    })
 }
 
 /// Pins every attached graph a plan's remote operators read (a source that is down fails here,
@@ -1646,6 +1655,92 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
     ok && any && graphs.len() == 1 && query_predicates(query).is_empty()
 }
 
+/// Whether one island of a completion (virtual nodes joined by virtual hops, a link with its
+/// virtual end, one node per variable) names two attached graphs: it matches nothing. Names
+/// of two graphs in separate islands do match (a product, two links of one stored node).
+fn island_spans(run: &Run, catalog: &Catalog, pats: &[Pattern], cl: &[Classified]) -> bool {
+    // Union-find over elements; each root keeps the attached graph its island names.
+    struct Islands {
+        parent: Vec<usize>,
+        graph: Vec<Option<usize>>,
+        spans: bool,
+    }
+    impl Islands {
+        fn root(&self, mut i: usize) -> usize {
+            while self.parent[i] != i {
+                i = self.parent[i];
+            }
+            i
+        }
+        fn join(&mut self, a: usize, b: usize) {
+            let (a, b) = (self.root(a), self.root(b));
+            if a != b {
+                self.spans |=
+                    matches!((self.graph[a], self.graph[b]), (Some(x), Some(y)) if x != y);
+                self.graph[a] = self.graph[a].or(self.graph[b]);
+                self.parent[b] = a;
+            }
+        }
+        fn element(&mut self, graphs: impl Iterator<Item = Option<usize>>) -> usize {
+            let i = self.parent.len();
+            self.parent.push(i);
+            self.graph.push(None);
+            for g in graphs {
+                let j = self.parent.len();
+                self.parent.push(j);
+                self.graph.push(g);
+                self.join(i, j);
+            }
+            i
+        }
+    }
+    let mut is = Islands {
+        parent: vec![],
+        graph: vec![],
+        spans: false,
+    };
+    let mut by_var: BTreeMap<&str, usize> = BTreeMap::new();
+    for (p, (nodes, hops)) in pats.iter().zip(cl) {
+        let mut ids: Vec<Option<usize>> = vec![];
+        for (n, b) in node_pats(p).zip(nodes) {
+            if *b != Some(Back::Virtual) {
+                ids.push(None);
+                continue;
+            }
+            let id = is.element(
+                n.labels
+                    .iter()
+                    .filter(|l| virtual_label(run, catalog, l))
+                    .map(|l| run.owner(l)),
+            );
+            if let Some(v) = &n.var {
+                match by_var.get(v.as_str()) {
+                    Some(&other) => is.join(other, id),
+                    None => {
+                        by_var.insert(v, id);
+                    }
+                }
+            }
+            ids.push(Some(id));
+        }
+        for (i, ((r, _), h)) in p.hops.iter().zip(hops).enumerate() {
+            if matches!(h, None | Some(Hop::Stored)) {
+                continue;
+            }
+            let id = is.element(
+                r.types
+                    .iter()
+                    .filter(|t| attached_type(run, catalog, t).is_some())
+                    .map(|t| run.owner(t)),
+            );
+            for end in [ids[i], ids[i + 1]].into_iter().flatten() {
+                is.join(id, end);
+            }
+        }
+    }
+    is.spans
+}
+
 /// Lone unlabeled virtual nodes (`MATCH (n)`) as one completion per label of graph `g`: each
 /// branch reads one table, so a `LIMIT` reaches its scan (as on a virtual graph's single
 /// table), and no lone node can reach a link's stored pseudo vertex. Kept unlabeled when the
@@ -2161,9 +2256,14 @@ impl Planner<'_, '_, '_> {
                 if readable > 1 && free > 0 && free + named.min(1) > 1 {
                     return Err(unsupported("one MATCH reading two attached graphs"));
                 }
-                // A completion whose names span two attached graphs matches nothing.
-                if let Ok(named) = names_graph(&pats, &cl) {
-                    completions.push((pats, cl, named));
+                // A completion whose names span two attached graphs matches nothing when one
+                // island holds both; across islands it matches, and one MATCH reads one graph.
+                match names_graph(&pats, &cl) {
+                    Ok(named) => completions.push((pats, cl, named)),
+                    Err(()) if !island_spans(run, catalog, &pats, &cl) => {
+                        return Err(unsupported("one MATCH reading two attached graphs"));
+                    }
+                    Err(()) => {}
                 }
             }
             // The next combination.

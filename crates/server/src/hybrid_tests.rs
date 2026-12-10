@@ -1386,6 +1386,40 @@ fn two_attached_graphs_match_the_oracle() {
     );
 }
 
+/// Patterns of one MATCH whose untyped parts land on two attached graphs in separate islands
+/// match rows (a cartesian product, or two links from one stored node): the hybrid answers
+/// as the oracle or refuses, never leaves those combinations out.
+#[test]
+fn cross_graph_islands_of_one_match_are_never_dropped() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_desk(&mut fx);
+    let p = BTreeMap::new();
+    for q in [
+        "MATCH (a)-[r]->(b), (t:Ticket) RETURN count(*) AS n",
+        "MATCH (t:Ticket), (a)-[r]->(b) RETURN count(*) AS n",
+        "MATCH (o:Order), (a)-[r]-(b) RETURN count(*) AS n",
+        "MATCH (c:Customer {entity_id:'c1'}) MATCH (c)-[r]-(x), (c)-[s]-(y) RETURN count(*) AS n",
+        "MATCH (c:Customer {entity_id:'c1'})-[r]-(x), (c)-[s]-(y) RETURN count(*) AS n",
+        // One island over two graphs matches nothing: answered, not refused.
+        "MATCH (t:Ticket)-[r]-(x) RETURN count(*) AS n",
+        "MATCH (o:Order)-[r]->(x) RETURN count(*) AS n",
+    ] {
+        let want = run(&fx, "oracle", q, &p, None).unwrap();
+        match run(&fx, "crm", q, &p, None) {
+            Ok(got) => assert_eq!(got, want, "{q}"),
+            Err(ExecError::External {
+                code: "Neo.ClientError.Statement.NotSupported",
+                message,
+            }) => {
+                // Only patterns in separate islands may be refused.
+                assert!(q.contains(", ("), "{q}: refused: {message}");
+                eprintln!("{q}: refused: {message}");
+            }
+            Err(e) => panic!("{q}: {e}"),
+        }
+    }
+}
+
 /// Each attached graph needs its own grant: without the one of `desk`, queries reading it
 /// (also through an unlabeled node) are refused and the rest still run.
 #[test]
@@ -1595,6 +1629,57 @@ fn a_retry_never_runs_on_the_query_thread() {
             break;
         }
         assert!(Instant::now() < deadline, "never recovered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// An opener that panics is a failed attempt: the part is retried after the backoff, never
+/// left "retrying now" until a restart.
+#[test]
+fn a_panicking_retry_is_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fx = fixture(Kind::File).unwrap();
+    let data = fx.config.server.data_dir.clone();
+    let def = brainwire_virtual::hybrid::load(&data, "crm")
+        .unwrap()
+        .unwrap();
+    let mapping = brainwire_virtual::catalog::load_one(&data, "lake").unwrap();
+    let mappings = BTreeMap::from([("lake".to_string(), mapping.clone())]);
+    let graphs = BTreeMap::from([("lake".to_string(), Err("down".to_string()))]);
+    let (attached, _) = brainwire_virtual::hybrid::Attached::checked(&def, &mappings, graphs, None)
+        .err()
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let opener: brainwire_virtual::hybrid::Opener = {
+        let calls = Arc::clone(&calls);
+        let options = crate::databases::duck_options(&fx.config, crate::databases::CLI_SPILL);
+        Arc::new(move |name: &str| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("test: the source driver panics");
+            }
+            brainwire_virtual::graph::VirtualGraph::open(name, mapping.clone(), &options)
+                .map_err(|e| e.to_string())
+        })
+    };
+    let attached = Arc::new(attached.with_opener(opener));
+    let db = fx.dbs().get("crm").unwrap();
+    let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(attached.begin(None, true)))
+            .run(q, &BTreeMap::new())
+            .map(rows);
+        if let Ok(rows) = r {
+            assert_eq!(rows, ["Int(7)"]);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never retried after a panic: {r:?}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -3119,6 +3204,78 @@ fn a_lazy_all_virtual_scan_keeps_only_its_matches() {
         other => panic!("{other:?}"),
     };
     assert_eq!(n, 100);
+}
+
+/// `MATCH (n) RETURN n` over an attached graph of several labels is one fragment per label;
+/// a lazy RUN still drops each streamed node's properties, so it streams in a memory limit
+/// far below what the properties of every node take.
+#[test]
+fn a_lazy_untyped_scan_over_several_labels_streams_within_a_small_memory_limit() {
+    use std::sync::atomic::AtomicBool;
+    let (dir, dbs) = keyed_fixture(
+        3,
+        "SELECT 'o' || i AS order_id, 'c' || (i % 3) AS customer_id, i AS amount,
+                repeat('x', 2000) AS note, ['alice'] AS acl_allow FROM range(4000) t(i)",
+    );
+    drop(dbs);
+    let file = dir.path().join("lake.duckdb");
+    duckdb::Connection::open(&file)
+        .unwrap()
+        .execute_batch("CREATE TABLE sales AS SELECT * FROM orders;")
+        .unwrap();
+    let mut config = crate::config::Config::default();
+    config.server.data_dir = dir.path().join("data");
+    config.memory.cache = crate::size::ByteSize(64 << 20);
+    config.memory.memtables = crate::size::ByteSize(16 << 20);
+    let node = |label: &str, table: &str| {
+        format!(
+            r#"{{"label":"{label}","table":"{table}","key":["order_id"],
+                "properties":{{"amount":"amount","note":"note"}},"acl":{{"allow":"acl_allow"}}}}"#
+        )
+    };
+    let mapping = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":true,"nodes":[{},{}]}}"#,
+        json(&file),
+        node("Order", "orders"),
+        node("Sale", "sales")
+    );
+    brainwire_virtual::catalog::remove(&config.server.data_dir, "lake").unwrap();
+    brainwire_virtual::catalog::save(
+        &config.server.data_dir,
+        "lake",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    let dbs = Databases::open_all(&config).unwrap();
+    let db = dbs.get("crm").unwrap();
+    let attached = dbs.hybrid("crm").unwrap();
+    let limits = ExecutionLimits {
+        memory_bytes: 6 << 20,
+        ..ExecutionLimits::default()
+    };
+    let mut t = QueryTransaction::begin_with_limits(&db, limits)
+        .unwrap()
+        .with_attachments(Box::new(attached.begin(None, true)));
+    let (mut n, mut whole) = (0usize, true);
+    let result = t.run_lazy_leased_with_access(
+        "MATCH (n) RETURN n",
+        &BTreeMap::new(),
+        brainwire_cypher::QueryAccess::UNRESTRICTED,
+        &mut |_| true,
+        Arc::new(AtomicBool::new(false)),
+        &mut |row, _, _| {
+            n += 1;
+            whole &= matches!(&row[0], Out::Node(node)
+                if node.label == "Customer" || node.props.contains_key("note"));
+            true
+        },
+    );
+    assert!(
+        matches!(result, Ok(brainwire_cypher::LazyRun::Streamed)),
+        "{result:?}"
+    );
+    assert_eq!(n, 8003);
+    assert!(whole, "a streamed node lost its properties");
 }
 
 /// Pushed aggregates accept and refuse the types the row path does: over a text column of
