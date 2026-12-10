@@ -28,7 +28,7 @@ fn err(m: impl Into<String>) -> VirtualError {
 
 enum Provider {
     Unity {
-        api: Databricks,
+        api: Box<Databricks>,
         /// Per table, in `tables` order: its Unity table id and storage location (`None`: a
         /// local location, read with no secret).
         tables: Vec<(String, Option<String>)>,
@@ -40,6 +40,9 @@ enum Provider {
         workspace: String,
     },
 }
+
+/// A vended source and its tables, read as `files` Delta tables.
+type Opened = (Vended, BTreeMap<String, FileTable>);
 
 pub(crate) struct Vended {
     provider: Provider,
@@ -53,7 +56,7 @@ impl Vended {
     pub(crate) fn open(
         spec: &SourceSpec,
         credentials: Option<&Credentials>,
-    ) -> Result<Option<(Self, BTreeMap<String, FileTable>)>, VirtualError> {
+    ) -> Result<Option<Opened>, VirtualError> {
         let (provider, files, secrets) = match spec {
             SourceSpec::Unity {
                 host,
@@ -117,7 +120,7 @@ impl Vended {
                 let n = vended.len();
                 (
                     Provider::Unity {
-                        api,
+                        api: Box::new(api),
                         tables: vended,
                         region: region.clone(),
                         s3: s3.clone(),
