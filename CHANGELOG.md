@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.38.0-beta.1 — experimental candidate
+
 - Online administration: `dbms.vgraph.create/drop/list/setCredentials` and
   `db.hybrid.attach/detach/status` change virtual graphs and attachments on a
   running server (instance admins only), through the same checks as the CLI.
