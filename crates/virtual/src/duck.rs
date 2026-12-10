@@ -973,7 +973,13 @@ fn convert(v: DValue, utc: bool) -> Result<Value, VirtualError> {
         ),
         // The type only: a cell's value does not belong in an error.
         other => {
-            let t = format!("{:?}", other.data_type());
+            // `Value::data_type` is `todo!()` for these nested kinds: a panic on a query.
+            let t = match &other {
+                DValue::Struct(_) => "Struct".to_string(),
+                DValue::Map(_) => "Map".to_string(),
+                DValue::Union(..) => "Union".to_string(),
+                v => format!("{:?}", v.data_type()),
+            };
             return Err(src(format!("unsupported source value of type {t}")));
         }
     })

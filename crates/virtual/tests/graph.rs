@@ -1957,3 +1957,31 @@ fn fulltext_is_refused_on_virtual_graphs() {
         );
     }
 }
+
+#[test]
+fn nested_source_values_are_refused_not_panicked_on() {
+    // duckdb-rs `Value::data_type` is `todo!()` for STRUCT, MAP and UNION values.
+    let setup = "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, segment VARCHAR,
+        st STRUCT(a INT), m MAP(VARCHAR, INT), u UNION(i INT, s VARCHAR), ls STRUCT(a INT)[]);
+        INSERT INTO customers VALUES (1, 'Ana', 'smb', {'a': 1}, MAP {'k': 1}, union_value(i := 1), [{'a': 1}]);
+        CREATE TABLE products(sku VARCHAR, name VARCHAR);
+        CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+        CREATE TABLE regions(country VARCHAR, code BIGINT, title VARCHAR);";
+    let mapping = mapping_json(false, r#","st":"st","m":"m","u":"u","ls":"ls""#);
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), setup, &mapping);
+    for (column, kind) in [
+        ("st", "Struct"),
+        ("m", "Map"),
+        ("u", "Union"),
+        ("ls", "Struct"),
+    ] {
+        let q = format!("MATCH (c:Customer) RETURN c.{column}");
+        let e = go(&mut g.begin(None).unwrap(), &q, &[]).unwrap_err();
+        let msg = e.to_string();
+        assert!(
+            msg.contains("unsupported source value") && msg.contains(kind),
+            "{column}: {msg}"
+        );
+    }
+}
