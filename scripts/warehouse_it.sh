@@ -64,7 +64,7 @@ cargo test -p brainwire-virtual --features duckdb --locked --test warehouse -- -
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
   hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks \
   hybrid_tests::a_warehouse_bind_join hybrid_tests::paged_oracle_ \
-  hybrid_tests::warehouse_ --nocapture 2>&1 | tee -a "$LOG"
+  hybrid_tests::warehouse_ online_admin_tests::warehouse_ --nocapture 2>&1 | tee -a "$LOG"
 # vgraph materialize from both warehouses, in a process of its own: its fixtures set the live
 # row cap to 2 (a copy ignores it), which would fail the live tests above.
 cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \

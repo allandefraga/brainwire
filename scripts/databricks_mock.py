@@ -408,13 +408,14 @@ def commit(table, sql, operation="WRITE", shape=None):
 def main():
     global CON
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", required=True)
+    ap.add_argument("--source", help="a DuckDB file whose tables become schema `shop`")
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--port-file")
     a = ap.parse_args()
     CON = duckdb.connect()
     CON.execute("SET GLOBAL TimeZone = 'UTC'")
-    load(a.source, "shop")
+    if a.source:
+        load(a.source, "shop")
     # Parallel tests open many connections at once; the default backlog of 5 resets some.
     ThreadingHTTPServer.request_queue_size = 256
     server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)

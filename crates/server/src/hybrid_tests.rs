@@ -4580,3 +4580,6 @@ fn warehouse_property_link_pushes_the_normalized_key_list() {
         ]
     );
 }
+
+#[path = "online_admin_tests.rs"]
+mod online_admin_tests;

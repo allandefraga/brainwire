@@ -2,6 +2,7 @@
 # Virtual graphs against an S3-compatible store and a Postgres DuckLake catalog.
 #
 # Starts MinIO (bw-lake-minio-<pid>) and Postgres (bw-lake-pg-<pid>), seeds them with synthetic data,
+# runs the Databricks stand-in (scripts/databricks_mock.py) for Unity Catalog credential vending,
 # runs the lake tests and one hybrid-graph case, and removes the containers. Needs Docker, Python
 # with pyarrow, deltalake and duckdb==1.5.5, and DuckDB 1.5.5 extensions (delta httpfs aws ducklake
 # postgres_scanner) in ~/.duckdb/extensions (or BRAINWIRE_TEST_FILES_EXTENSION_DIR).
@@ -22,9 +23,16 @@ export PGUSER=postgres PGPASSWORD=bwlakepg PGHOST=127.0.0.1
 # Per-run names, so a run beside another one (or CI on a shared host) never removes its containers.
 MINIO=bw-lake-minio-$$
 PG=bw-lake-pg-$$
-cleanup() { docker rm -f "$MINIO" "$PG" >/dev/null 2>&1 || true; }
+WORK=
+MOCK_PID=
+cleanup() {
+  [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
+  docker rm -f "$MINIO" "$PG" >/dev/null 2>&1 || true
+  [ -n "$WORK" ] && rm -rf "$WORK" || true
+}
 trap cleanup EXIT
 cleanup
+WORK=$(mktemp -d)
 
 docker run -d --name "$MINIO" -m 512m -p 127.0.0.1::9000 \
   -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
@@ -49,6 +57,13 @@ for i in $(seq 1 30); do
 done
 
 "$PY" scripts/lake_it_seed.py seed
+# Unity Catalog: a throwaway token, sent only to this loopback stand-in.
+export MOCK_DATABRICKS_TOKEN="dapi-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
+unset DATABRICKS_TOKEN DATABRICKS_HOST DATABRICKS_CLIENT_ID DATABRICKS_CLIENT_SECRET
+"$PY" scripts/databricks_mock.py --port-file "$WORK/port" &
+MOCK_PID=$!
+for i in $(seq 1 30); do [ -s "$WORK/port" ] && break; sleep 1; done
+export LAKE_DATABRICKS_HOST=127.0.0.1:$(cat "$WORK/port")
 
 export BRAINWIRE_LAKE_IT=required LAKE_PY="$PY"
 export BRAINWIRE_TEST_FILES_EXTENSION_DIR=${BRAINWIRE_TEST_FILES_EXTENSION_DIR:-$HOME/.duckdb/extensions}

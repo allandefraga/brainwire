@@ -465,3 +465,138 @@ fn delta_version_is_pinned_per_transaction() {
     assert_eq!(count(&mut t, "Grow"), before);
     assert_eq!(count(&mut g.begin(None).unwrap(), "Grow"), before + 1);
 }
+
+// ------------------------------------------------- online credentials (setCredentials)
+
+fn with_credentials(
+    l: &Lake,
+    json: &str,
+    credentials: brainwire_virtual::credentials::Credentials,
+) -> Result<VirtualGraph, String> {
+    let mut m = VirtualMapping::from_json(json).unwrap();
+    m.credentials = Some(credentials);
+    VirtualGraph::open("online", m, &l.options()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn ducklake_reads_with_online_credentials_before_the_environment() {
+    use brainwire_virtual::credentials::Credentials;
+    let Some(l) = lake() else { return };
+    let json = ducklake_json(&l, "people", "Person", r#""latest""#, false);
+    let var = |k: &str| std::env::var(k).unwrap();
+    let keys = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"));
+    let g = with_credentials(
+        &l,
+        &json,
+        Credentials::DuckLake {
+            pg_password: Some(var("PGPASSWORD")),
+            s3: Some(keys.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(count(&mut g.begin(None).unwrap(), "Person"), 3);
+    // The online password wins over PGPASSWORD (which is right), and is never echoed.
+    let error = with_credentials(
+        &l,
+        &json,
+        Credentials::DuckLake {
+            pg_password: Some("pw-not-this-one".into()),
+            s3: Some(keys),
+        },
+    )
+    .err()
+    .expect("a wrong catalog password must fail");
+    assert!(!error.contains("pw-not-this-one"), "{error}");
+    // So do the online S3 keys over the environment's.
+    let wrong_keys = Credentials::DuckLake {
+        pg_password: Some(var("PGPASSWORD")),
+        s3: Some(("nobody".into(), "key-not-this-one".into())),
+    };
+    let failed = match with_credentials(&l, &json, wrong_keys) {
+        Err(e) => e,
+        Ok(g) => try_run(
+            &mut g.begin(None).unwrap(),
+            "MATCH (p:Person) RETURN p.name",
+        )
+        .err()
+        .expect("wrong S3 keys must fail the read"),
+    };
+    assert!(!failed.contains("key-not-this-one"), "{failed}");
+}
+
+/// The Databricks stand-in of `scripts/databricks_mock.py`, which `scripts/lake_it.sh` runs.
+fn mock(path: &str, body: Option<&str>) -> serde_json::Value {
+    let url = format!(
+        "http://{}{path}",
+        std::env::var("LAKE_DATABRICKS_HOST").expect("LAKE_DATABRICKS_HOST must be set")
+    );
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-fsS", &url]);
+    if let Some(b) = body {
+        cmd.args(["--data-binary", b]);
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{path}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn vended() -> i64 {
+    mock("/mock/state", None)["vended"].as_i64().unwrap()
+}
+
+#[test]
+fn unity_vends_table_credentials_and_refreshes_them_before_expiry() {
+    use brainwire_virtual::credentials::Credentials;
+    let Some(l) = lake() else { return };
+    let var = |k: &str| std::env::var(k).unwrap();
+    // Valid for 302 s: fresh for 2 s, then inside the 5-minute refresh margin.
+    let unity = |keys: (&str, &str), ttl: u64| {
+        mock(
+            "/mock/unity",
+            Some(
+                &serde_json::json!({"tables": {"main.crm.items": "s3://lake/dbx/items"},
+                    "keys": [keys.0, keys.1], "ttl_s": ttl})
+                .to_string(),
+            ),
+        );
+    };
+    let (key, secret) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"));
+    unity((&key, &secret), 302);
+    let json = format!(
+        r#"{{"version":"1","governed":true,"source":{{"kind":"unity","host":"{host}","catalog":"main",
+  "schema":"crm","tables":{{"items":"items"}},"region":"us-east-1",{s3}}},
+ "nodes":[{{"label":"Item","table":"items","key":["id"],
+   "properties":{{"v":"v","p":"p","extra":"extra"}},"acl":{{"allow":"acl_allow"}}}}]}}"#,
+        host = var("LAKE_DATABRICKS_HOST"),
+        s3 = l.s3()
+    );
+    let token = Credentials::DatabricksToken(var("MOCK_DATABRICKS_TOKEN"));
+    // A wrong token is refused by the workspace.
+    assert!(
+        with_credentials(&l, &json, Credentials::DatabricksToken("dapi-wrong".into())).is_err()
+    );
+    let g = with_credentials(&l, &json, token.clone()).unwrap();
+    let mut want: Vec<i64> = vec![0, 3, 4, 200];
+    want.extend(100..112);
+    want.sort();
+    assert_eq!(ids(&g, None), want);
+    let first = vended();
+    assert!(first > 0);
+    // Still valid: no new credentials.
+    assert_eq!(ids(&g, None), want);
+    assert_eq!(vended(), first);
+    // Within the margin: the next transaction is vended new ones before it reads.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(ids(&g, None), want);
+    assert_eq!(vended(), first + 1);
+    // The vended keys are what reads the files, not the host's credential chain.
+    unity(("nobody", "key-not-this-one"), 1);
+    let error = try_run(
+        &mut g.begin(None).unwrap(),
+        "MATCH (i:Item) RETURN i.entity_id",
+    )
+    .err()
+    .expect("the vended keys must be the ones used");
+    assert!(!error.contains("key-not-this-one"), "{error}");
+    unity((&key, &secret), 3600);
+}
