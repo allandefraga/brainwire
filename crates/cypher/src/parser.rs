@@ -1065,7 +1065,9 @@ impl<'a> Parser<'a> {
         if self.check_keyword("NOT") {
             let offset = self.current_span().0;
             self.advance();
-            let inner = self.parse_not()?;
+            // The depth of a finished subtree is checked on the way back up, too late for a
+            // prefix chain: count the recursion itself.
+            let inner = self.with_nesting(|p| p.parse_not())?;
             self.wrap(&[inner.depth], offset, Expr::Not(Box::new(inner.expr)))
         } else {
             self.parse_cmp()
@@ -1226,14 +1228,14 @@ impl<'a> Parser<'a> {
                         self.parse_postfix(ParsedExpr::leaf(Expr::Literal(Value::Float(-f))))
                     }
                     _ => {
-                        let inner = self.parse_unary()?;
+                        let inner = self.with_nesting(|p| p.parse_unary())?;
                         self.wrap(&[inner.depth], start, Expr::Neg(Box::new(inner.expr)))
                     }
                 }
             }
             Tok::Plus => {
                 self.advance();
-                self.parse_unary()
+                self.with_nesting(|p| p.parse_unary())
             }
             _ => {
                 let atom = self.parse_atom()?;
@@ -2080,6 +2082,18 @@ mod tests {
         let nested_in_count = format!("RETURN count({}1{})", "(".repeat(65), ")".repeat(65));
         let e = parse(&nested_in_count).unwrap_err();
         assert_eq!(e.message, "nested deeper than 64 levels");
+    }
+
+    #[test]
+    fn prefix_operator_chains_are_capped_instead_of_overflowing_the_stack() {
+        // Each prefix operator recurses before the finished-subtree depth is checked.
+        for op in ["- ", "NOT ", "+ ", "- +"] {
+            let query = format!("RETURN {}x", op.repeat(20_000));
+            let e = parse(&query).unwrap_err();
+            assert_eq!(e.message, "nested deeper than 64 levels", "{op:?}");
+        }
+        let ok = format!("RETURN {}x", "NOT ".repeat(60));
+        assert!(parse(&ok).is_ok());
     }
 
     #[test]
