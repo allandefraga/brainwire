@@ -482,7 +482,7 @@ fn duck_type(ty: &str, precision: Option<u32>, scale: Option<u32>) -> (String, b
         }
         "character varying" | "character" | "text" | "\"char\"" | "name" | "super" | "json"
         | "jsonb" | "uuid" | "bpchar" => return ("VARCHAR".into(), true),
-        other => return (super::unmapped_type(&other), false),
+        other => return (super::unmapped_type(other), false),
     };
     (t.into(), false)
 }
