@@ -750,14 +750,15 @@ pub(crate) fn checked_mapping(
         brainwire_virtual::warehouse::list_columns(&parsed),
         credentials,
     );
-    let source = match opened {
-        Ok(source) => source,
+    // A warehouse logs in on its first statement: the open or the check may be what fails.
+    let checked = opened.and_then(|source| check::check_source(&parsed, &source));
+    let report = match checked {
+        Ok(report) => report,
         Err(_) if defer && credentials.is_none() && parsed.source.needs_credentials() => {
             return Ok((parsed, None));
         }
         Err(e) => return Err(e.to_string()),
     };
-    let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
     Ok((parsed, Some(report)))
 }
 

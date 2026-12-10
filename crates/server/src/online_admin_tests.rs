@@ -57,7 +57,10 @@ fn restart(fx: &mut Fx) -> Arc<Databases> {
     let old = fx.dbs.take().unwrap();
     let start = Instant::now();
     while Arc::strong_count(&old) > 1 {
-        assert!(start.elapsed() < Duration::from_secs(10), "an engine kept the registry");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "an engine kept the registry"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(old);

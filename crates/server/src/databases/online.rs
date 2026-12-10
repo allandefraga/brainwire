@@ -342,6 +342,16 @@ impl Databases {
         let mapping = brainwire_virtual::catalog::load_one(&self.data_dir, name)
             .map_err(|e| e.to_string())?;
         let given = credentials::parse(mapping.source.kind(), values)?;
+        // Kept only if the source opens and checks with them (a warehouse logs in on its first
+        // statement, so opening alone proves nothing).
+        brainwire_virtual::duck::DuckSource::open_with(
+            &mapping.source,
+            &serving.0,
+            brainwire_virtual::warehouse::list_columns(&mapping),
+            Some(&given),
+        )
+        .and_then(|source| brainwire_virtual::check::check_source(&mapping, &source))
+        .map_err(|e| format!("virtual graph {name}: the credentials did not open it: {e}"))?;
         let trial: Creds = Arc::new(RwLock::new(BTreeMap::from([(
             name.to_string(),
             given.clone(),
