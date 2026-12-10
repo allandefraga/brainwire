@@ -6,17 +6,24 @@
 //! transaction reads (its `cache_token`); otherwise it reads the source and a rebuild for its
 //! token is requested. One build runs per graph at a time; a request during a build is kept
 //! (the latest only) and runs after it. Across graphs, builds take turns through one gate.
+//!
+//! Every instance of a graph in the process (two stored graphs that reopen the same attached
+//! graph each open one) shares its directory, [`Store`]: one builder at a time under the gate
+//! and an exclusive file lock, each build published as a snapshot directory renamed into place
+//! whole, and an instance asking for a token another one published attaches that snapshot
+//! instead of building it again. A snapshot is removed when no instance uses it.
 use crate::duck::{open_build, quote, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{AclColumns, VirtualMapping};
 use crate::sql::quote_ident as ident;
 use crate::translate::{cache_edge_table, cache_node_table};
 use duckdb::Connection;
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// After a failed build, how long the same token waits before it is built again.
@@ -27,19 +34,88 @@ const BACKOFF: Duration = Duration::from_secs(30);
 // ponytail: one global gate; a semaphore of N if builds queue for too long.
 static BUILD_GATE: Mutex<()> = Mutex::new(());
 
+/// A published build: a directory holding `cache.duckdb`, renamed into place once complete, so a
+/// reader never sees a partial file. Removed when the last instance attaching it lets it go.
+struct Snapshot {
+    dir: PathBuf,
+}
+
+impl Snapshot {
+    fn file(&self) -> PathBuf {
+        self.dir.join("cache.duckdb")
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A graph's cache directory, shared by its instances in the process.
+struct Store {
+    dir: PathBuf,
+    /// The live snapshots, by token.
+    published: Mutex<HashMap<String, Weak<Snapshot>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+/// The stores in use, by directory: the first instance empties the directory (derived data),
+/// later ones share it.
+static STORES: Mutex<Vec<(PathBuf, Weak<Store>)>> = Mutex::new(Vec::new());
+
+impl Store {
+    fn open(dir: PathBuf) -> std::io::Result<Arc<Self>> {
+        let mut stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+        stores.retain(|(_, s)| s.strong_count() > 0);
+        if let Some(s) = stores
+            .iter()
+            .find(|(d, _)| *d == dir)
+            .and_then(|(_, s)| s.upgrade())
+        {
+            return Ok(s);
+        }
+        crate::discovery::private_dir(&dir)?;
+        let store = Arc::new(Self {
+            dir: dir.clone(),
+            published: Mutex::default(),
+            next: Default::default(),
+        });
+        stores.push((dir, Arc::downgrade(&store)));
+        Ok(store)
+    }
+
+    fn find(&self, token: &str) -> Option<Arc<Snapshot>> {
+        let published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        published.get(token).and_then(Weak::upgrade)
+    }
+
+    fn publish(&self, token: &str, work: tempfile::TempDir) -> std::io::Result<Arc<Snapshot>> {
+        let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = self.dir.join(format!("snap-{n}"));
+        std::fs::rename(work.keep(), &dir)?;
+        let snap = Arc::new(Snapshot { dir });
+        let mut published = self.published.lock().unwrap_or_else(|e| e.into_inner());
+        published.retain(|_, s| s.strong_count() > 0);
+        published.insert(token.to_string(), Arc::downgrade(&snap));
+        Ok(snap)
+    }
+}
+
 /// The serving instance's side of the cache: the connection that attaches and detaches
 /// generations, and the generations whose `DETACH` failed (retried on each swap and when the
 /// last reference goes, at shutdown).
 struct Attached {
     serving: Mutex<Connection>,
-    stale: Mutex<Vec<(String, PathBuf)>>,
+    stale: Mutex<Vec<(String, Arc<Snapshot>)>>,
     #[cfg(test)]
     fail_detach: std::sync::atomic::AtomicBool,
 }
 
 impl Attached {
-    /// Detaches `alias` and deletes its file; `false` (logged) when DuckDB refuses.
-    fn detach(&self, alias: &str, file: &Path) -> bool {
+    /// Detaches `alias`; `false` (logged) when DuckDB refuses. Its snapshot goes when the
+    /// caller drops it, unless another instance still attaches it.
+    fn detach(&self, alias: &str) -> bool {
         #[cfg(test)]
         if self.fail_detach.swap(false, Ordering::SeqCst) {
             return false;
@@ -51,10 +127,7 @@ impl Attached {
             Err(_) => Err("serving connection poisoned".into()),
         };
         match detached {
-            Ok(()) => {
-                let _ = std::fs::remove_file(file);
-                true
-            }
+            Ok(()) => true,
             Err(e) => {
                 eprintln!("virtual graph cache {alias}: detach failed, retried later: {e}");
                 false
@@ -62,10 +135,10 @@ impl Attached {
         }
     }
 
-    fn release(&self, alias: String, file: PathBuf) {
-        if !self.detach(&alias, &file) {
+    fn release(&self, alias: String, snapshot: Arc<Snapshot>) {
+        if !self.detach(&alias) {
             if let Ok(mut stale) = self.stale.lock() {
-                stale.push((alias, file));
+                stale.push((alias, snapshot));
             }
         }
     }
@@ -74,7 +147,7 @@ impl Attached {
         let Ok(mut stale) = self.stale.lock() else {
             return;
         };
-        stale.retain(|(alias, file)| !self.detach(alias, file));
+        stale.retain(|(alias, _)| !self.detach(alias));
     }
 }
 
@@ -89,16 +162,16 @@ impl Drop for Attached {
 pub struct Generation {
     pub(crate) alias: String,
     token: String,
-    file: PathBuf,
+    snapshot: Option<Arc<Snapshot>>,
     attached: Arc<Attached>,
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
-        self.attached.release(
-            std::mem::take(&mut self.alias),
-            std::mem::take(&mut self.file),
-        );
+        if let Some(snapshot) = self.snapshot.take() {
+            self.attached
+                .release(std::mem::take(&mut self.alias), snapshot);
+        }
     }
 }
 
@@ -130,7 +203,7 @@ impl State {
 
 struct Shared {
     graph: String,
-    dir: PathBuf,
+    store: Arc<Store>,
     mapping: VirtualMapping,
     options: DuckOptions,
     attached: Arc<Attached>,
@@ -155,7 +228,8 @@ struct Shared {
 pub(crate) struct Cache(Arc<Shared>);
 
 impl Cache {
-    /// The cache of `graph` under `root/<graph>`, emptied first (the cache is derived data).
+    /// The cache of `graph` under `root/<graph>`, emptied first (the cache is derived data)
+    /// unless another instance of the graph uses it.
     pub fn new(
         graph: &str,
         root: &Path,
@@ -175,11 +249,11 @@ impl Cache {
         backoff: Duration,
     ) -> Result<Self, VirtualError> {
         let dir = root.join(graph);
-        crate::discovery::private_dir(&dir)
+        let store = Store::open(dir.clone())
             .map_err(|e| VirtualError::Source(format!("cache {}: {e}", dir.display())))?;
         Ok(Self(Arc::new(Shared {
             graph: graph.into(),
-            dir,
+            store,
             mapping: mapping.clone(),
             options: options.clone(),
             attached: Arc::new(Attached {
@@ -366,14 +440,46 @@ fn build(shared: &Shared, request: &Request, id: u64) -> Result<Generation, Virt
     }
     let io = |e: std::io::Error| VirtualError::Source(e.to_string());
     let alias = format!("bwcache_{id}");
-    let file = shared.dir.join(format!("{alias}.duckdb"));
-    // A private (0700) directory for the file DuckDB writes and its WAL, removed on return: no
-    // one else can read the file while it is built, before it is 0600 and renamed into place.
+    let store = &shared.store;
+    // One builder per directory across processes too; readers never take it.
+    let lock = std::fs::File::create(store.dir.join(".lock")).map_err(io)?;
+    lock.lock().map_err(io)?;
+    // Another instance built this token while this one waited: attach its snapshot.
+    let snapshot = match store.find(&request.token) {
+        Some(s) => s,
+        None => build_snapshot(shared, request)?,
+    };
+    drop(lock);
+    let attached = shared
+        .attached
+        .serving
+        .lock()
+        .map_err(|_| VirtualError::Source("serving connection poisoned".into()))?
+        .execute_batch(&format!(
+            "ATTACH {} AS {alias} (READ_ONLY);",
+            quote(&snapshot.file().to_string_lossy())
+        ));
+    if let Err(e) = attached {
+        return Err(VirtualError::Source(e.to_string()));
+    }
+    Ok(Generation {
+        alias,
+        token: request.token.clone(),
+        snapshot: Some(snapshot),
+        attached: Arc::clone(&shared.attached),
+    })
+}
+
+/// Builds `request` in a private work directory and publishes it whole.
+fn build_snapshot(shared: &Shared, request: &Request) -> Result<Arc<Snapshot>, VirtualError> {
+    let io = |e: std::io::Error| VirtualError::Source(e.to_string());
+    // A private (0700) directory for the file DuckDB writes and its WAL: no one else can read
+    // the file while it is built, before it is 0600 and the directory is renamed into place.
     let work = tempfile::Builder::new()
         .prefix("build-")
-        .tempdir_in(&shared.dir)
+        .tempdir_in(&shared.store.dir)
         .map_err(io)?;
-    let tmp = work.path().join(format!("{alias}.duckdb"));
+    let tmp = work.path().join("cache.duckdb");
     let (conn, spill) = open_build(&shared.mapping.source, &shared.options, request.snapshot)?;
     // A `files` source reads the same Delta versions and Parquet files as the transaction.
     let mut sql = request.pins.concat();
@@ -402,26 +508,10 @@ fn build(shared: &Shared, request: &Request, id: u64) -> Result<Generation, Virt
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
     }
-    std::fs::rename(&tmp, &file).map_err(io)?;
-    let attached = shared
-        .attached
-        .serving
-        .lock()
-        .map_err(|_| VirtualError::Source("serving connection poisoned".into()))?
-        .execute_batch(&format!(
-            "ATTACH {} AS {alias} (READ_ONLY);",
-            quote(&file.to_string_lossy())
-        ));
-    if let Err(e) = attached {
-        let _ = std::fs::remove_file(&file);
-        return Err(VirtualError::Source(e.to_string()));
-    }
-    Ok(Generation {
-        alias,
-        token: request.token.clone(),
-        file,
-        attached: Arc::clone(&shared.attached),
-    })
+    // Only the build's own files may be published.
+    let wal = work.path().join("cache.duckdb.wal");
+    let _ = std::fs::remove_file(wal);
+    shared.store.publish(&request.token, work).map_err(io)
 }
 
 #[cfg(test)]
@@ -435,6 +525,7 @@ mod tests {
         source: DuckSource,
         cache: Cache,
         files: usize,
+        mapping: VirtualMapping,
     }
 
     impl Fixture {
@@ -462,6 +553,7 @@ mod tests {
                 source,
                 cache,
                 files: 0,
+                mapping,
             };
             f.add();
             f
@@ -479,6 +571,15 @@ mod tests {
             ))
             .unwrap();
             self.files += 1;
+        }
+
+        /// Another instance of the same graph over the same cache directory, as a second
+        /// stored graph reopening the attached graph opens.
+        fn twin(&self) -> (DuckSource, Cache) {
+            let source = DuckSource::open(&self.mapping.source, &options()).unwrap();
+            let root = self.dir.path().join("cache");
+            let cache = Cache::new("g", &root, &self.mapping, &options(), &source).unwrap();
+            (source, cache)
         }
 
         fn txn(&self) -> SourceTxn {
@@ -505,14 +606,16 @@ mod tests {
         }
 
         fn cache_files(&self) -> usize {
-            std::fs::read_dir(self.dir.path().join("cache/g"))
-                .unwrap()
-                .filter(|e| {
-                    let p = e.as_ref().unwrap().path();
-                    p.extension().is_some_and(|x| x == "duckdb")
-                })
-                .count()
+            snapshots(self.dir.path())
         }
+    }
+
+    /// The published snapshots (each a directory with its file) under `root/cache/g`.
+    fn snapshots(root: &Path) -> usize {
+        std::fs::read_dir(root.join("cache/g"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().join("cache.duckdb").exists())
+            .count()
     }
 
     fn options() -> DuckOptions {
@@ -603,6 +706,58 @@ mod tests {
         assert!(a.cache.lookup(&ta).is_some() && b.cache.lookup(&tb).is_some());
     }
 
+    /// Two instances of one graph (two stored graphs attaching it) share the directory: neither
+    /// empties nor overwrites the other's snapshot, one build serves both, and a snapshot stays
+    /// until the last instance using it lets it go.
+    #[test]
+    fn two_instances_share_one_cache_directory() {
+        let f = Fixture::new(Duration::ZERO);
+        let (source, twin) = f.twin();
+        let wait = |c: &Cache, t: &SourceTxn| {
+            let start = Instant::now();
+            loop {
+                if let Some(g) = c.lookup(t) {
+                    return g;
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "never built");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (ta, tb) = (f.txn(), source.begin(None).unwrap());
+        assert_eq!(ta.cache_token(), tb.cache_token());
+        let (ca, cb) = (&f.cache, &twin);
+        let (ga, gb, tb) = std::thread::scope(|s| {
+            let a = s.spawn(move || wait(ca, &ta));
+            let b = s.spawn(move || (wait(cb, &tb), tb));
+            let (gb, tb) = b.join().unwrap();
+            (a.join().unwrap(), gb, tb)
+        });
+        assert_eq!(f.cache_files(), 1);
+        let rows = |c: &Cache, g: &Generation| -> i64 {
+            c.0.attached
+                .serving
+                .lock()
+                .unwrap()
+                .query_row(
+                    &format!(
+                        "SELECT count(*) FROM {}.main.{}",
+                        g.alias,
+                        ident(&copies(&f.mapping)[0].0)
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!((rows(&f.cache, &ga), rows(&twin, &gb)), (1, 1));
+        // The twin goes away: the first instance still reads the snapshot.
+        drop(gb);
+        drop(tb);
+        drop(twin);
+        assert_eq!(f.cache_files(), 1);
+        assert_eq!(rows(&f.cache, &ga), 1);
+    }
+
     #[test]
     fn a_refused_detach_is_retried_on_the_next_swap_and_at_shutdown() {
         let mut f = Fixture::new(Duration::ZERO);
@@ -638,16 +793,6 @@ mod tests {
         drop(t);
         let Fixture { cache, dir, .. } = f;
         drop(cache);
-        let left = std::fs::read_dir(dir.path().join("cache/g"))
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|x| x == "duckdb")
-            })
-            .count();
-        assert_eq!(left, 0);
+        assert_eq!(snapshots(dir.path()), 0);
     }
 }
