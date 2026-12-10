@@ -1,0 +1,287 @@
+//! `dbms.vgraph.*` and `db.hybrid.*`: online administration of virtual graphs and attachments
+//! (docs/hybrid-graphs.md, Online administration). The server runs them, not the Cypher engine:
+//! only one `CALL`, optionally with `YIELD`, is accepted, by instance admins (or an
+//! unprotected development server). A change takes effect at once, whatever the transaction
+//! does next; running transactions keep the graphs they began with.
+use super::{error, forbidden};
+use brainwire_bolt::auth::AccessContext;
+use brainwire_bolt::packstream::PackValue;
+use brainwire_bolt::session::{EngineError, QueryResult};
+use brainwire_core::value::Value;
+use brainwire_cypher::ast::{Clause, Expr};
+use std::collections::BTreeMap;
+
+use crate::databases::Databases;
+
+const PROCEDURES: [(&str, &[&str]); 7] = [
+    ("dbms.vgraph.create", &["name", "status"]),
+    ("dbms.vgraph.drop", &["name"]),
+    (
+        "dbms.vgraph.list",
+        &["name", "kind", "status", "credentials"],
+    ),
+    ("dbms.vgraph.setCredentials", &["name", "status"]),
+    ("db.hybrid.attach", &["graph", "attached"]),
+    ("db.hybrid.detach", &["graph", "attached"]),
+    ("db.hybrid.status", &["graph", "vgraph", "status", "detail"]),
+];
+
+fn failed(message: impl Into<String>) -> EngineError {
+    error("Neo.ClientError.Procedure.ProcedureCallFailed", message)
+}
+
+fn argument(message: impl Into<String>) -> EngineError {
+    error("Neo.ClientError.Statement.ArgumentError", message)
+}
+
+/// A literal, a parameter, or a map or list of them.
+fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineError> {
+    match e {
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Param(p) => params.get(p).cloned().ok_or_else(|| {
+            error(
+                "Neo.ClientError.Statement.ParameterMissing",
+                format!("parameter ${p} is missing"),
+            )
+        }),
+        Expr::Map(items) => items
+            .iter()
+            .map(|(k, e)| Ok((k.clone(), value(e, params)?)))
+            .collect::<Result<_, _>>()
+            .map(Value::Map),
+        Expr::List(items) => items
+            .iter()
+            .map(|e| value(e, params))
+            .collect::<Result<_, _>>()
+            .map(Value::List),
+        _ => Err(argument(
+            "administrative procedures take literals and parameters only",
+        )),
+    }
+}
+
+fn text(v: &Value, what: &str) -> Result<String, EngineError> {
+    match v {
+        Value::Str(s) => Ok(s.clone()),
+        _ => Err(argument(format!("{what} must be a string"))),
+    }
+}
+
+fn strings(v: &Value, what: &str) -> Result<BTreeMap<String, String>, EngineError> {
+    let Value::Map(m) = v else {
+        return Err(argument(format!("{what} must be a map")));
+    };
+    m.iter()
+        .map(|(k, v)| match v {
+            Value::Str(s) => Ok((k.clone(), s.clone())),
+            // The value is never quoted: it may be a secret.
+            _ => Err(argument(format!("{what}.{k} must be a string"))),
+        })
+        .collect()
+}
+
+fn s(v: impl Into<String>) -> PackValue {
+    PackValue::String(v.into())
+}
+
+fn names(v: Vec<String>) -> PackValue {
+    PackValue::List(v.into_iter().map(PackValue::String).collect())
+}
+
+/// `None` when `query` calls none of these procedures; otherwise its result. `graph` is the
+/// session's database (`db.hybrid.*` act on it).
+pub(super) fn call(
+    query: &str,
+    params: &BTreeMap<String, Value>,
+    access: &AccessContext,
+    databases: &Databases,
+    graph: &str,
+) -> Option<Result<QueryResult, EngineError>> {
+    // Only gates the parse; the syntax tree decides.
+    if !query.contains("dbms.vgraph.") && !query.contains("db.hybrid.") {
+        return None;
+    }
+    let parsed = brainwire_cypher::parse(query).ok()?;
+    let clauses = || {
+        parsed
+            .clauses
+            .iter()
+            .chain(parsed.unions.iter().flat_map(|(_, part)| part))
+    };
+    let (name, columns) = clauses().find_map(|c| match c {
+        Clause::Call { name, .. } => PROCEDURES.iter().find(|(p, _)| p == name).copied(),
+        _ => None,
+    })?;
+    Some(run(
+        &parsed, name, columns, params, access, databases, graph,
+    ))
+}
+
+fn run(
+    parsed: &brainwire_cypher::ast::Query,
+    name: &str,
+    columns: &[&str],
+    params: &BTreeMap<String, Value>,
+    access: &AccessContext,
+    databases: &Databases,
+    graph: &str,
+) -> Result<QueryResult, EngineError> {
+    let admin = match access {
+        AccessContext::Unrestricted => true,
+        AccessContext::Authenticated(p) => p.instance_admin,
+        AccessContext::Unauthenticated => false,
+    };
+    if !admin {
+        return Err(forbidden());
+    }
+    let [Clause::Call {
+        args,
+        yields,
+        where_: None,
+        ..
+    }] = parsed.clauses.as_slice()
+    else {
+        return Err(error(
+            "Neo.ClientError.Statement.NotSupported",
+            format!("{name} must be one CALL, optionally with YIELD; no RETURN, WHERE or UNION"),
+        ));
+    };
+    if !parsed.unions.is_empty() {
+        return Err(error(
+            "Neo.ClientError.Statement.NotSupported",
+            format!("{name} cannot be part of a UNION"),
+        ));
+    }
+    let args: Vec<Value> = args
+        .iter()
+        .map(|a| value(a, params))
+        .collect::<Result<_, _>>()?;
+    let arity = |range: std::ops::RangeInclusive<usize>| {
+        if range.contains(&args.len()) {
+            Ok(())
+        } else {
+            Err(argument(format!(
+                "{name} takes {} argument(s), got {}",
+                if range.start() == range.end() {
+                    range.start().to_string()
+                } else {
+                    format!("{} to {}", range.start(), range.end())
+                },
+                args.len()
+            )))
+        }
+    };
+    let rows: Vec<Vec<PackValue>> = match name {
+        "dbms.vgraph.create" => {
+            arity(2..=3)?;
+            let vgraph = text(&args[0], "name")?;
+            let mapping = text(&args[1], "mapping (a JSON string)")?;
+            let mut replace = false;
+            match args.get(2) {
+                None | Some(Value::Null) => {}
+                Some(Value::Map(options)) => {
+                    for (k, v) in options {
+                        match (k.as_str(), v) {
+                            ("replace", Value::Bool(b)) => replace = *b,
+                            _ => {
+                                return Err(argument(format!(
+                                    "unknown option {k:?}; the options are {{replace: boolean}}"
+                                )))
+                            }
+                        }
+                    }
+                }
+                Some(_) => return Err(argument("options must be a map")),
+            }
+            let status = databases
+                .vgraph_create(&vgraph, &mapping, replace)
+                .map_err(failed)?;
+            vec![vec![s(vgraph), s(status)]]
+        }
+        "dbms.vgraph.drop" => {
+            arity(1..=1)?;
+            let vgraph = text(&args[0], "name")?;
+            databases.vgraph_drop(&vgraph).map_err(failed)?;
+            vec![vec![s(vgraph)]]
+        }
+        "dbms.vgraph.list" => {
+            arity(0..=0)?;
+            databases
+                .vgraph_list()
+                .map_err(failed)?
+                .into_iter()
+                .map(|r| vec![s(r.name), s(r.kind), s(r.status), s(r.credentials)])
+                .collect()
+        }
+        "dbms.vgraph.setCredentials" => {
+            arity(2..=2)?;
+            let vgraph = text(&args[0], "name")?;
+            let credentials = strings(&args[1], "credentials")?;
+            let status = databases
+                .vgraph_set_credentials(&vgraph, &credentials)
+                .map_err(failed)?;
+            vec![vec![s(vgraph), s(status)]]
+        }
+        "db.hybrid.attach" => {
+            arity(1..=1)?;
+            let definition = text(&args[0], "definition (a JSON string)")?;
+            let attached = databases
+                .hybrid_attach(graph, &definition)
+                .map_err(failed)?;
+            vec![vec![s(graph), names(attached)]]
+        }
+        "db.hybrid.detach" => {
+            arity(1..=1)?;
+            let vgraph = text(&args[0], "vgraphName")?;
+            let attached = databases.hybrid_detach(graph, &vgraph).map_err(failed)?;
+            vec![vec![s(graph), names(attached)]]
+        }
+        _ => {
+            arity(0..=0)?;
+            databases
+                .hybrid_status(graph)
+                .into_iter()
+                .map(|r| {
+                    vec![
+                        s(graph),
+                        s(r.vgraph),
+                        s(r.status),
+                        r.detail.map_or(PackValue::Null, PackValue::String),
+                    ]
+                })
+                .collect()
+        }
+    };
+    // YIELD picks and renames columns; without it every column is returned.
+    let picks: Vec<(usize, String)> = if yields.is_empty() {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, c.to_string()))
+            .collect()
+    } else {
+        yields
+            .iter()
+            .map(|y| {
+                columns
+                    .iter()
+                    .position(|c| *c == y.field)
+                    .map(|i| (i, y.alias.clone()))
+                    .ok_or_else(|| {
+                        error(
+                            "Neo.ClientError.Statement.SyntaxError",
+                            format!("{name} yields {}; not {:?}", columns.join(", "), y.field),
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?
+    };
+    Ok(QueryResult {
+        fields: picks.iter().map(|(_, f)| f.clone()).collect(),
+        rows: rows
+            .into_iter()
+            .map(|row| picks.iter().map(|(i, _)| row[*i].clone()).collect())
+            .collect(),
+        memory: None,
+    })
+}

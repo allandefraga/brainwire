@@ -37,6 +37,20 @@ pub fn exists(data_dir: &Path, name: &str) -> bool {
 }
 
 pub fn save(data_dir: &Path, name: &str, mapping: &VirtualMapping) -> Result<(), MappingError> {
+    write(data_dir, name, mapping, false)
+}
+
+/// Writes the definition whether or not one exists (`dbms.vgraph.create` with `replace`).
+pub fn replace(data_dir: &Path, name: &str, mapping: &VirtualMapping) -> Result<(), MappingError> {
+    write(data_dir, name, mapping, true)
+}
+
+fn write(
+    data_dir: &Path,
+    name: &str,
+    mapping: &VirtualMapping,
+    replace: bool,
+) -> Result<(), MappingError> {
     let target = path_of(data_dir, name)?;
     mapping.validate()?;
     let dir = definitions_dir(data_dir);
@@ -55,6 +69,10 @@ pub fn save(data_dir: &Path, name: &str, mapping: &VirtualMapping) -> Result<(),
     let mut f = open.open(&tmp).map_err(io)?;
     f.write_all(&json).map_err(io)?;
     f.sync_all().map_err(io)?;
+    if replace {
+        fs::rename(&tmp, &target).map_err(io)?;
+        return fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(io);
+    }
     // A hard link fails if the target exists, so an existing definition is never replaced.
     let linked = fs::hard_link(&tmp, &target);
     let _ = fs::remove_file(&tmp);

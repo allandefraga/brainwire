@@ -24,6 +24,14 @@ versions after the current one (`table_changes` pairs a key's old and new rows o
 update_preimage / update_postimage); POST /mock/vacuum {"table": ...} drops the change data of
 every version up to the current one; GET /mock/state returns the cancelled statement ids and the
 statements seen.
+
+Unity Catalog credential vending (the `unity` kind): POST /mock/unity {"tables": {"main.crm.orders":
+"s3://lake/dbx/items"}, "keys": [access_key_id, secret_access_key], "ttl_s": n} registers Delta
+tables; GET /api/2.1/unity-catalog/tables/<full_name> describes one and POST
+/api/2.1/unity-catalog/temporary-table-credentials vends the keys for n seconds. /mock/state
+counts the vending calls ("vended"). {"host_tokens": {"localhost:<port>": token}} in
+/mock/config makes requests addressed to that Host need that token instead of the default one
+(two workspaces with two tokens on one stand-in).
 """
 import argparse
 import base64
@@ -44,7 +52,7 @@ CLIENT = (os.environ.get("MOCK_DATABRICKS_CLIENT_ID", ""), os.environ.get("MOCK_
 CHUNK_ROWS = 100
 LOCK = threading.Lock()
 STATE = {"delay_ms": 0, "versions": {}, "history": {}, "cdf": {}, "vacuumed": {}, "shapes": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
-         "dropped": []}
+         "dropped": [], "host_tokens": {}, "unity": {"tables": {}, "keys": ["", ""], "ttl_s": 3600}, "vended": 0}
 CON = None
 
 
@@ -207,7 +215,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n else b""
 
     def authorized(self):
-        if self.headers.get("Authorization") == f"Bearer {TOKEN}":
+        want = STATE["host_tokens"].get(self.headers.get("Host", ""), TOKEN)
+        if self.headers.get("Authorization") == f"Bearer {want}":
             return True
         self.reply(401, {"error_code": "UNAUTHENTICATED", "message": "Invalid access token."})
         return False
@@ -273,6 +282,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/mock/config":
             STATE.update(json.loads(data))
             return self.reply(200, {})
+        if path == "/mock/unity":
+            STATE["unity"].update(json.loads(data))
+            return self.reply(200, {})
         if path == "/mock/load":
             req = json.loads(data)
             with LOCK:
@@ -310,6 +322,17 @@ class Handler(BaseHTTPRequestHandler):
             if wait and STATE["statements"][sid]["ready_at"] <= time.time():
                 return self.reply(200, self.status(sid))
             return self.reply(200, {"statement_id": sid, "status": {"state": "PENDING"}})
+        if path == "/api/2.1/unity-catalog/temporary-table-credentials":
+            req = json.loads(data)
+            u = STATE["unity"]
+            if req.get("operation") != "READ" or req.get("table_id") not in u["tables"]:
+                return self.reply(404, {"error_code": "TABLE_DOES_NOT_EXIST"})
+            with LOCK:
+                STATE["vended"] += 1
+            key, secret = u["keys"]
+            return self.reply(200, {"aws_temp_credentials": {"access_key_id": key, "secret_access_key": secret,
+                                                             "session_token": ""},
+                                    "expiration_time": int((time.time() + u["ttl_s"]) * 1000)})
         m = re.match(r"/api/2.0/sql/statements/([^/]+)/cancel$", path)
         if m and m.group(1) in STATE["statements"]:
             STATE["statements"][m.group(1)]["state"] = "CANCELED"
@@ -321,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path
         if path == "/mock/state":
             return self.reply(200, {"cancelled": STATE["cancelled"], "seen": STATE["seen"],
-                                    "dropped": STATE["dropped"]})
+                                    "dropped": STATE["dropped"], "vended": STATE["vended"]})
         m = re.match(r"/mock/chunks/([^/]+)/(\d+)$", path)
         if m:
             if self.headers.get("Authorization"):
@@ -330,6 +353,14 @@ class Handler(BaseHTTPRequestHandler):
                               "application/vnd.apache.arrow.stream")
         if not self.authorized():
             return
+        m = re.match(r"/api/2.1/unity-catalog/tables/([^/?]+)$", path)
+        if m:
+            location = STATE["unity"]["tables"].get(m.group(1))
+            if location is None:
+                return self.reply(404, {"error_code": "TABLE_DOES_NOT_EXIST"})
+            # The table id is the name here; the real API returns a UUID.
+            return self.reply(200, {"full_name": m.group(1), "table_id": m.group(1),
+                                    "storage_location": location, "data_source_format": "DELTA"})
         m = re.match(r"/api/2.0/sql/statements/([^/]+)/result/chunks/(\d+)$", path)
         if m:
             return self.reply(200, {"external_links": self.links(m.group(1), int(m.group(2)))})

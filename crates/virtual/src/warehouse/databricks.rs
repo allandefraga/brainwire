@@ -2,6 +2,7 @@
 //! cancel on deadline or reset, every value a named parameter, each table pinned to its Delta
 //! version on first use in a transaction.
 use super::{src, wh_err, Rows, Stop};
+use crate::credentials::Credentials;
 use crate::error::VirtualError;
 use crate::mapping::{is_loopback, SourceSpec};
 use crate::pushdown::{Pred, Scan};
@@ -225,7 +226,10 @@ const NO_HISTORY: [&str; 4] = [
 ];
 
 impl Databricks {
-    pub(crate) fn new(spec: &SourceSpec) -> Result<Self, VirtualError> {
+    pub(crate) fn new(
+        spec: &SourceSpec,
+        credentials: Option<&Credentials>,
+    ) -> Result<Self, VirtualError> {
         let SourceSpec::Databricks {
             host,
             warehouse_id,
@@ -236,41 +240,68 @@ impl Databricks {
         else {
             unreachable!("a databricks spec")
         };
-        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let auth =
-            match (
-                env("DATABRICKS_TOKEN"),
-                env("DATABRICKS_CLIENT_ID"),
-                env("DATABRICKS_CLIENT_SECRET"),
-            ) {
-                (Some(t), ..) => Auth::Token(t),
-                (None, Some(id), Some(secret)) => Auth::Client {
-                    id,
-                    secret,
-                    token: Mutex::new(None),
-                },
-                _ => return Err(wh_err(
-                    "no Databricks credentials: set DATABRICKS_TOKEN, or DATABRICKS_CLIENT_ID and \
-                     DATABRICKS_CLIENT_SECRET (OAuth M2M), in the server's environment",
-                )),
-            };
-        // The credentials go only to the workspace DATABRICKS_HOST names: a mapping cannot
-        // send them elsewhere.
-        let named = env("DATABRICKS_HOST").map(|h| {
-            let h = h.trim_end_matches('/');
-            h.strip_prefix("https://")
-                .or_else(|| h.strip_prefix("http://"))
-                .unwrap_or(h)
-                .to_ascii_lowercase()
-        });
-        if named.as_deref() != Some(host.to_ascii_lowercase().as_str()) {
-            return Err(wh_err(format!(
-                "Databricks credentials are sent only to the workspace DATABRICKS_HOST names; set \
-                 DATABRICKS_HOST=https://{host} in the server's environment"
-            )));
-        }
         // Plain HTTP only for a loopback address (a local test double); TLS everywhere else.
         let scheme = if is_loopback(host) { "http" } else { "https" };
+        let mut client = Self::api(scheme, host, credentials)?;
+        client.warehouse_id = warehouse_id.clone();
+        client.catalog = catalog.clone();
+        client.schema = schema.clone();
+        Ok(client)
+    }
+
+    /// A client of the workspace REST API (`scheme://host`), without a SQL warehouse: what Unity
+    /// Catalog credential vending calls. Online credentials are this graph's own, bound to its
+    /// host; without them the environment's are used, and only for the host DATABRICKS_HOST
+    /// names, so a mapping cannot send them elsewhere.
+    pub(crate) fn api(
+        scheme: &str,
+        host: &str,
+        credentials: Option<&Credentials>,
+    ) -> Result<Self, VirtualError> {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let auth = match credentials {
+            Some(Credentials::DatabricksToken(t)) => Auth::Token(t.clone()),
+            Some(Credentials::DatabricksClient { id, secret }) => Auth::Client {
+                id: id.clone(),
+                secret: secret.clone(),
+                token: Mutex::new(None),
+            },
+            Some(_) => return Err(wh_err("these credentials are not for a databricks source")),
+            None => {
+                let auth = match (
+                    env("DATABRICKS_TOKEN"),
+                    env("DATABRICKS_CLIENT_ID"),
+                    env("DATABRICKS_CLIENT_SECRET"),
+                ) {
+                    (Some(t), ..) => Auth::Token(t),
+                    (None, Some(id), Some(secret)) => Auth::Client {
+                        id,
+                        secret,
+                        token: Mutex::new(None),
+                    },
+                    _ => return Err(wh_err(
+                        "no Databricks credentials: set them with dbms.vgraph.setCredentials, or \
+                         DATABRICKS_TOKEN, or DATABRICKS_CLIENT_ID and DATABRICKS_CLIENT_SECRET \
+                         (OAuth M2M), in the server's environment",
+                    )),
+                };
+                let named = env("DATABRICKS_HOST").map(|h| {
+                    let h = h.trim_end_matches('/');
+                    h.strip_prefix("https://")
+                        .or_else(|| h.strip_prefix("http://"))
+                        .unwrap_or(h)
+                        .to_ascii_lowercase()
+                });
+                if named.as_deref() != Some(host.to_ascii_lowercase().as_str()) {
+                    return Err(wh_err(format!(
+                        "Databricks credentials are sent only to the workspace DATABRICKS_HOST \
+                         names; set DATABRICKS_HOST=https://{host} in the server's environment, \
+                         or set this graph's own with dbms.vgraph.setCredentials"
+                    )));
+                }
+                auth
+            }
+        };
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(120)))
@@ -278,9 +309,9 @@ impl Databricks {
             .into();
         Ok(Self {
             base: format!("{scheme}://{host}"),
-            warehouse_id: warehouse_id.clone(),
-            catalog: catalog.clone(),
-            schema: schema.clone(),
+            warehouse_id: String::new(),
+            catalog: None,
+            schema: None,
             agent,
             auth,
         })
@@ -328,7 +359,12 @@ impl Databricks {
         Ok(format!("Bearer {token}"))
     }
 
-    fn call(&self, method: &str, path: &str, body: Option<J>) -> Result<J, VirtualError> {
+    pub(crate) fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<J>,
+    ) -> Result<J, VirtualError> {
         let url = format!("{}{path}", self.base);
         let auth = self.bearer()?;
         let send = || match &body {

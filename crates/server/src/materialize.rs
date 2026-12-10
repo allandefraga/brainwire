@@ -933,7 +933,9 @@ fn plan(
             }
         }
         SourceSpec::DuckDb { path } => file_plan(stxn, &all, path, &previous.files, &now.files),
-        SourceSpec::Files { .. } => Ok(hash("Parquet and Delta tables are always hashed".into())),
+        SourceSpec::Files { .. } | SourceSpec::Unity { .. } | SourceSpec::Fabric { .. } => {
+            Ok(hash("Parquet and Delta tables are always hashed".into()))
+        }
         SourceSpec::Redshift { .. } => Ok(hash(
             "Redshift has no change feed: every row is hashed".into(),
         )),

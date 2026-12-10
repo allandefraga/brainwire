@@ -39,7 +39,9 @@ pub fn set_pool(idle_secs: u64, size: usize) {
     POOL_SIZE.store(size, Ordering::Relaxed);
 }
 
-type Key = (String, u16, String, String);
+/// Host, port, database, user, and a fingerprint of an online password (`None`: the
+/// environment's): a connection is only reused under the credentials that opened it.
+type Key = (String, u16, String, String, Option<u64>);
 
 /// A connection between transactions: no transaction open, session settings applied.
 struct Idle {
@@ -137,6 +139,8 @@ pub(crate) struct Redshift {
     port: u16,
     database: String,
     user: String,
+    /// Set online (`dbms.vgraph.setCredentials`); otherwise PGPASSWORD or ~/.pgpass.
+    password: Option<String>,
 }
 
 /// `~/.pgpass` (or `PGPASSFILE`): `host:port:database:user:password`, an unescaped `*` matches
@@ -217,7 +221,10 @@ fn pg(e: postgres::Error) -> VirtualError {
 }
 
 impl Redshift {
-    pub(crate) fn new(spec: &SourceSpec) -> Result<Self, VirtualError> {
+    pub(crate) fn new(
+        spec: &SourceSpec,
+        credentials: Option<&crate::credentials::Credentials>,
+    ) -> Result<Self, VirtualError> {
         let SourceSpec::Redshift {
             host,
             port,
@@ -228,11 +235,19 @@ impl Redshift {
         else {
             unreachable!("a redshift spec")
         };
+        let (user, password) = match credentials {
+            Some(crate::credentials::Credentials::Redshift { user, password }) => {
+                (user.clone(), Some(password.clone()))
+            }
+            Some(_) => return Err(wh_err("these credentials are not for a redshift source")),
+            None => (user.clone(), None),
+        };
         Ok(Self {
             host: host.clone(),
             port: *port,
             database: database.clone(),
-            user: user.clone(),
+            user,
+            password,
         })
     }
 
@@ -247,7 +262,10 @@ impl Redshift {
         let env = std::env::var("PGPASSWORD")
             .ok()
             .filter(|p| !p.is_empty() && for_host);
-        let password = env
+        let password = self
+            .password
+            .clone()
+            .or(env)
             .or_else(|| pgpass(&self.host, self.port, &self.database, &self.user))
             .ok_or_else(|| {
                 wh_err(format!(
@@ -342,11 +360,18 @@ impl Redshift {
     }
 
     fn key(&self) -> Key {
+        use std::hash::{Hash, Hasher};
+        let fingerprint = self.password.as_ref().map(|p| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            p.hash(&mut h);
+            h.finish()
+        });
         (
             self.host.clone(),
             self.port,
             self.database.clone(),
             self.user.clone(),
+            fingerprint,
         )
     }
 

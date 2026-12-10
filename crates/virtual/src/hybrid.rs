@@ -731,7 +731,11 @@ mod runtime {
                         ..
                     } = &mut *state
                     {
-                        *why = "the source did not open (see the server log)".into();
+                        *why = if error.starts_with(crate::credentials::REQUIRED) {
+                            error
+                        } else {
+                            "the source did not open (see the server log)".into()
+                        };
                         r.next = Instant::now() + r.wait;
                         r.wait = (r.wait * 2).min(RETRY_MAX);
                         r.opening = false;
@@ -989,6 +993,13 @@ mod runtime {
     }
 
     fn unavailable(graph: &str, source: &str, why: impl std::fmt::Display) -> ExecError {
+        let why = why.to_string();
+        if why.starts_with(crate::credentials::REQUIRED) {
+            return ExecError::External {
+                code: crate::credentials::UNAVAILABLE,
+                message: why,
+            };
+        }
         let source = if source.is_empty() {
             String::new()
         } else {

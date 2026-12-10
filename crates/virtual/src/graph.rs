@@ -76,10 +76,11 @@ impl VirtualGraph {
         mapping
             .validate()
             .map_err(|e| VirtualError::Mapping(format!("graph '{name}': {e}")))?;
-        let source = DuckSource::open_with_lists(
+        let source = DuckSource::open_with(
             &mapping.source,
             options,
             crate::warehouse::list_columns(&mapping),
+            mapping.credentials.as_ref(),
         )?;
         let warehouse = source.warehouse_tables();
         let mut aggregate_columns = BTreeMap::new();

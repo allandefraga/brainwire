@@ -1,4 +1,5 @@
 //! DuckDB and DuckLake source: read-only, snapshot-pinned, ACL by the Rust visibility rule.
+use crate::credentials::Credentials;
 use crate::error::VirtualError;
 use crate::mapping::{
     check_prefix, is_s3, url_scheme, FileFormat, FileTable, S3Spec, SnapshotSpec, SourceSpec,
@@ -255,6 +256,8 @@ pub struct DuckSource {
     files: BTreeMap<String, FileTable>,
     /// A warehouse source (Redshift, Databricks): its tables are fetched per scan.
     remote: Option<Arc<crate::warehouse::Remote>>,
+    /// A `unity` or `fabric` source: its secrets, refreshed before each transaction's pins.
+    vended: Option<crate::vend::Vended>,
     /// Dropped after `base`'s instance closes (field order), which removes the spill files.
     _spill: Option<tempfile::TempDir>,
 }
@@ -404,10 +407,34 @@ fn need_extension_dir(what: &str, names: &[&str]) -> VirtualError {
 }
 
 /// The S3 credential-chain secret, pointed at an S3-compatible endpoint when one is given.
+#[cfg(test)]
 fn s3_secret(region: Option<&str>, s3: Option<&S3Spec>) -> String {
-    let mut sql = String::from(
-        "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none",
-    );
+    s3_secret_with(region, s3, None)
+}
+
+/// The S3 secret: the host's credential chain, or the keys set online
+/// (`dbms.vgraph.setCredentials`) when `keys` is given: `(key id, secret, session token)`.
+fn s3_secret_with(
+    region: Option<&str>,
+    s3: Option<&S3Spec>,
+    keys: Option<(&str, &str, Option<&str>)>,
+) -> String {
+    let mut sql = match keys {
+        None => String::from(
+            "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none",
+        ),
+        Some((id, secret, token)) => {
+            let mut sql = format!(
+                "CREATE SECRET (TYPE s3, KEY_ID {}, SECRET {}",
+                quote(id),
+                quote(secret)
+            );
+            if let Some(t) = token {
+                sql += &format!(", SESSION_TOKEN {}", quote(t));
+            }
+            sql
+        }
+    };
     if let Some(r) = s3.and_then(|s| s.region.as_deref()).or(region) {
         sql += &format!(", REGION {}", quote(r));
     }
@@ -435,6 +462,7 @@ fn files_setup(
     region: Option<&str>,
     s3: Option<&S3Spec>,
     options: &DuckOptions,
+    secrets_from: Secrets,
 ) -> Result<String, VirtualError> {
     let schemes: Vec<&str> = tables
         .values()
@@ -449,11 +477,14 @@ fn files_setup(
     if !schemes.is_empty() {
         ext.push("httpfs");
     }
+    let chain = !matches!(secrets_from, Secrets::Vended);
     if any(&["s3", "s3a"]) {
         ext.push("aws");
-        secrets.push(s3_secret(region, s3));
+        if let Secrets::Chain(keys) = secrets_from {
+            secrets.push(s3_secret_with(region, s3, keys));
+        }
     }
-    if any(&["gs", "gcs"]) {
+    if chain && any(&["gs", "gcs"]) {
         secrets.push(
             "CREATE SECRET (TYPE gcs, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
                 .into(),
@@ -461,10 +492,12 @@ fn files_setup(
     }
     if any(&["az", "azure", "abfss"]) {
         ext.push("azure");
-        secrets.push(
-            "CREATE SECRET (TYPE azure, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
-                .into(),
-        );
+        if chain {
+            secrets.push(
+                "CREATE SECRET (TYPE azure, PROVIDER credential_chain, REFRESH auto, VALIDATION none);"
+                    .into(),
+            );
+        }
     }
     if ext.is_empty() {
         return Ok(String::new());
@@ -479,6 +512,15 @@ fn files_setup(
         quote(&dir.to_string_lossy()),
         secrets.concat()
     ))
+}
+
+/// Where a `files` table's object-store secrets come from.
+#[derive(Clone, Copy)]
+enum Secrets<'a> {
+    /// The host's credential chain, or S3 keys set online.
+    Chain(Option<(&'a str, &'a str, Option<&'a str>)>),
+    /// Vended per table at each transaction (`unity`, `fabric`): none at setup.
+    Vended,
 }
 
 /// Paths matching `pattern`, sorted: a listing is not guaranteed to come back in a stable order.
@@ -583,6 +625,7 @@ struct Prepared {
     lake: bool,
     snapshot: Option<u64>,
     files: BTreeMap<String, FileTable>,
+    vended: Option<crate::vend::Vended>,
     spill: Option<tempfile::TempDir>,
 }
 
@@ -593,6 +636,7 @@ fn prepare(
     options: &DuckOptions,
     build: bool,
     pin: Option<u64>,
+    credentials: Option<&Credentials>,
 ) -> Result<Prepared, VirtualError> {
     let (conn, lake) = match spec {
         SourceSpec::DuckDb { path } if !build && !path.is_dir() => {
@@ -691,11 +735,33 @@ fn prepare(
             .into_iter()
             .find(|b| backend.starts_with(&format!("{b}:")))
             .map_or(String::new(), |b| format!(" LOAD {b};"));
+        let (pg_password, keys) = match credentials {
+            Some(Credentials::DuckLake { pg_password, s3 }) => {
+                (pg_password.as_deref(), s3.as_ref())
+            }
+            Some(_) => return Err(src("these credentials are not for a ducklake source")),
+            None => (None, None),
+        };
         // Object-storage data files: the same S3 reader and secret a `files` source uses.
         let remote = if remote {
-            format!(" LOAD httpfs; LOAD aws; {}", s3_secret(None, s3.as_ref()))
+            let keys = keys.map(|(id, secret)| (id.as_str(), secret.as_str(), None));
+            format!(
+                " LOAD httpfs; LOAD aws; {}",
+                s3_secret_with(None, s3.as_ref(), keys)
+            )
         } else {
             String::new()
+        };
+        // The catalog's password set online: the default Postgres secret, which the catalog's
+        // connection string (never holding a password) is completed with. Never in an error.
+        let backend = match pg_password {
+            Some(p) if !backend.is_empty() => {
+                format!(
+                    "{backend} CREATE SECRET (TYPE postgres, PASSWORD {});",
+                    quote(p)
+                )
+            }
+            _ => backend,
         };
         setup += &format!(
             "SET extension_directory={}; LOAD ducklake;{backend}{remote} ATTACH {} AS {LAKE} ({attach});",
@@ -707,9 +773,34 @@ fn prepare(
         }
     }
     let mut files = BTreeMap::new();
+    let mut vended = None;
     if let SourceSpec::Files { tables, region, s3 } = spec {
-        setup += &files_setup(tables, region.as_deref(), s3.as_ref(), options)?;
+        let keys = match credentials {
+            Some(Credentials::S3 {
+                access_key_id,
+                secret_access_key,
+                session_token,
+            }) => Some((
+                access_key_id.as_str(),
+                secret_access_key.as_str(),
+                session_token.as_deref(),
+            )),
+            Some(_) => return Err(src("these credentials are not for a files source")),
+            None => None,
+        };
+        setup += &files_setup(
+            tables,
+            region.as_deref(),
+            s3.as_ref(),
+            options,
+            Secrets::Chain(keys),
+        )?;
         files = tables.clone();
+    }
+    if let Some((v, tables)) = crate::vend::Vended::open(spec, credentials)? {
+        setup += &files_setup(&tables, None, None, options, Secrets::Vended)?;
+        files = tables;
+        vended = Some(v);
     }
     Ok(Prepared {
         conn,
@@ -717,6 +808,7 @@ fn prepare(
         lake,
         snapshot,
         files,
+        vended,
         spill: spill.map(|(dir, _)| dir),
     })
 }
@@ -729,7 +821,7 @@ pub(crate) fn open_build(
     options: &DuckOptions,
     snapshot: Option<u64>,
 ) -> Result<(Connection, Option<tempfile::TempDir>), VirtualError> {
-    let p = prepare(spec, options, true, snapshot)?;
+    let p = prepare(spec, options, true, snapshot, None)?;
     p.conn.execute_batch(&p.setup).map_err(classify)?;
     Ok((p.conn, p.spill))
 }
@@ -746,15 +838,27 @@ impl DuckSource {
         options: &DuckOptions,
         lists: BTreeMap<String, std::collections::BTreeSet<String>>,
     ) -> Result<Self, VirtualError> {
-        let remote = crate::warehouse::Remote::open(spec, lists)?.map(Arc::new);
+        Self::open_with(spec, options, lists, None)
+    }
+
+    /// As [`DuckSource::open_with_lists`], with the graph's credentials set online (`None`: the
+    /// server's environment, `~/.pgpass` or the host's credential chain).
+    pub fn open_with(
+        spec: &SourceSpec,
+        options: &DuckOptions,
+        lists: BTreeMap<String, std::collections::BTreeSet<String>>,
+        credentials: Option<&Credentials>,
+    ) -> Result<Self, VirtualError> {
+        let remote = crate::warehouse::Remote::open(spec, lists, credentials)?.map(Arc::new);
         let Prepared {
             conn,
             mut setup,
             lake,
             snapshot,
             files,
+            vended,
             spill,
-        } = prepare(spec, options, false, None)?;
+        } = prepare(spec, options, false, None, credentials)?;
         // Locked last: a query can no longer change limits, extensions or paths. Attaching a
         // cache file (`ATTACH … (READ_ONLY)`) still works.
         setup += "SET lock_configuration=true;";
@@ -772,6 +876,7 @@ impl DuckSource {
             snapshot,
             files,
             remote,
+            vended,
             _spill: spill,
         })
     }
@@ -827,6 +932,9 @@ impl DuckSource {
             )
         });
         let mut sql = format!("CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS {body};");
+        if let Some(v) = &self.vended {
+            v.refresh(&txn.conn)?;
+        }
         // Pinned before the transaction opens: a view holds its version or file list, and a
         // `ROLLBACK` in `restart` leaves it in place.
         for (name, t) in &self.files {

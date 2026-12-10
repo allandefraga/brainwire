@@ -664,21 +664,68 @@ pub fn vgraph_create(
     ddl: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<(), String> {
-    use brainwire_virtual::{
-        catalog, check, ddl as pgq, duck::DuckSource, mapping::VirtualMapping,
-    };
     let config = load_config(config)?;
     let data_dir = &config.server.data_dir;
-    if name == config.server.default_database || data_dir.join(name).join("CURRENT").is_file() {
+    if name == config.server.default_database {
         return Err(format!("{name:?} is already the name of a stored graph"));
     }
     let text = std::fs::read_to_string(mapping)
         .map_err(|e| format!("cannot read {}: {e}", mapping.display()))?;
+    let ddl = match ddl {
+        Some(ddl) => Some(
+            std::fs::read_to_string(ddl)
+                .map_err(|e| format!("cannot read {}: {e}", ddl.display()))?,
+        ),
+        None => None,
+    };
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    let (parsed, report) =
+        checked_mapping(data_dir, name, &text, ddl.as_deref(), &options, None, false)?;
+    brainwire_virtual::catalog::save(data_dir, name, &parsed).map_err(|e| e.to_string())?;
+    println!(
+        "virtual graph {name} ready{}",
+        restart_hint(&config, "load")
+    );
+    if let Some(report) = report {
+        println!("{}", report_json(&report));
+    }
+    Ok(())
+}
+
+/// What `vgraph create` and `dbms.vgraph.create` check before storing a mapping: the name, the
+/// mapping (JSON, or a PGQ DDL with `text` its companion), its paths made absolute, then the
+/// source opened with the graph's online `credentials` (`None`: the environment's) and
+/// checked. With `defer`, a source that needs credentials and cannot open without them is
+/// accepted unchecked (report `None`): it waits for `dbms.vgraph.setCredentials`. Stores
+/// nothing.
+#[cfg(feature = "virtual-duckdb")]
+pub(crate) fn checked_mapping(
+    data_dir: &Path,
+    name: &str,
+    text: &str,
+    ddl: Option<&str>,
+    options: &brainwire_virtual::duck::DuckOptions,
+    credentials: Option<&brainwire_virtual::credentials::Credentials>,
+    defer: bool,
+) -> Result<
+    (
+        brainwire_virtual::mapping::VirtualMapping,
+        Option<brainwire_virtual::check::SourceReport>,
+    ),
+    String,
+> {
+    use brainwire_virtual::{check, ddl as pgq, duck::DuckSource, mapping::VirtualMapping};
+    if !crate::databases::valid_name(name) {
+        return Err(format!(
+            "graph name {name:?} must be 1-128 characters of [A-Za-z0-9_-]"
+        ));
+    }
+    if data_dir.join(name).join("CURRENT").is_file() {
+        return Err(format!("{name:?} is already the name of a stored graph"));
+    }
     let parsed = match ddl {
-        Some(ddl) => {
-            let sql = std::fs::read_to_string(ddl)
-                .map_err(|e| format!("cannot read {}: {e}", ddl.display()))?;
-            let (declared, parsed) = pgq::from_ddl(&sql, &text).map_err(|e| e.to_string())?;
+        Some(sql) => {
+            let (declared, parsed) = pgq::from_ddl(sql, text).map_err(|e| e.to_string())?;
             if declared != name {
                 return Err(format!(
                     "the DDL declares graph {declared:?} but the name is {name:?}"
@@ -686,7 +733,7 @@ pub fn vgraph_create(
             }
             parsed
         }
-        None => VirtualMapping::from_json(&text).map_err(|e| e.to_string())?,
+        None => VirtualMapping::from_json(text).map_err(|e| e.to_string())?,
     };
     parsed.validate().map_err(|e| e.to_string())?;
     // `serve` may run in another directory: store absolute paths.
@@ -697,20 +744,21 @@ pub fn vgraph_create(
         .source
         .resolve_paths(&cwd)
         .map_err(|e| e.to_string())?;
-    let source = DuckSource::open_with_lists(
+    let opened = DuckSource::open_with(
         &parsed.source,
-        &crate::databases::duck_options(&config, crate::databases::CLI_SPILL),
+        options,
         brainwire_virtual::warehouse::list_columns(&parsed),
-    )
-    .map_err(|e| e.to_string())?;
-    let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
-    catalog::save(data_dir, name, &parsed).map_err(|e| e.to_string())?;
-    println!(
-        "virtual graph {name} ready{}",
-        restart_hint(&config, "load")
+        credentials,
     );
-    println!("{}", report_json(&report));
-    Ok(())
+    let source = match opened {
+        Ok(source) => source,
+        Err(_) if defer && credentials.is_none() && parsed.source.needs_credentials() => {
+            return Ok((parsed, None));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let report = check::check_source(&parsed, &source).map_err(|e| e.to_string())?;
+    Ok((parsed, Some(report)))
 }
 
 #[cfg(feature = "virtual-duckdb")]
@@ -840,7 +888,7 @@ fn redact_json(value: &mut serde_json::Value) {
 }
 
 #[cfg(feature = "virtual-duckdb")]
-fn redact_secrets(text: &str) -> String {
+pub(crate) fn redact_secrets(text: &str) -> String {
     // Validation reads percent-encoded text decoded (`?%70assword=x`, `u%3Apw@`), so
     // redact the decoded form when that finds a secret the raw form hides. Redact
     // the raw form first: decoding a plain secret's value (`password=a%20b`,
@@ -1011,7 +1059,7 @@ pub fn vgraph_materialize(
 /// catalog and the attached virtual graph's source, then stores it (server stopped).
 #[cfg(feature = "virtual-duckdb")]
 pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Result<(), String> {
-    use brainwire_virtual::hybrid::{self, Attached, HybridDefinition};
+    use brainwire_virtual::hybrid::{self, HybridDefinition};
     let config = load_config(config)?;
     let text = std::fs::read_to_string(definition)
         .map_err(|e| format!("{}: {e}", definition.display()))?;
@@ -1019,6 +1067,40 @@ pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Re
     let db = crate::databases::Databases::open_existing(&config, name)?;
     let catalog = db.catalog().map_err(|e| e.to_string())?;
     drop(db);
+    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
+    checked_attachment(
+        &config.server.data_dir,
+        &def,
+        catalog.as_ref(),
+        &|attached, mapping| {
+            brainwire_virtual::graph::VirtualGraph::open(attached, mapping, &options)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    hybrid::save(&config.server.data_dir, name, &def).map_err(|e| e.to_string())?;
+    println!(
+        "graph {name}: attached {} with {} link(s){}",
+        def.attach.join(", "),
+        def.links.len(),
+        restart_hint(&config, "load")
+    );
+    Ok(())
+}
+
+/// What `hgraph attach` and `db.hybrid.attach` check before storing a definition: the names
+/// against the stored catalog, the stored keys (online indexes), and each attached graph opened
+/// (`open`) with its link tables described. Stores nothing.
+#[cfg(feature = "virtual-duckdb")]
+pub(crate) fn checked_attachment(
+    data_dir: &Path,
+    def: &brainwire_virtual::hybrid::HybridDefinition,
+    catalog: Option<&Catalog>,
+    open: &dyn Fn(
+        &str,
+        brainwire_virtual::mapping::VirtualMapping,
+    ) -> Result<brainwire_virtual::graph::VirtualGraph, String>,
+) -> Result<(), String> {
+    use brainwire_virtual::hybrid::Attached;
     let labels = catalog
         .iter()
         .flat_map(|c| c.node_types.iter().map(|t| t.label.clone()))
@@ -1029,32 +1111,23 @@ pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Re
         .collect();
     let mut mappings = std::collections::BTreeMap::new();
     for attached in &def.attach {
-        let mapping = brainwire_virtual::catalog::load_one(&config.server.data_dir, attached)
-            .map_err(|e| e.to_string())?;
+        let mapping =
+            brainwire_virtual::catalog::load_one(data_dir, attached).map_err(|e| e.to_string())?;
         mappings.insert(attached.clone(), mapping);
     }
     def.validate(&mappings, &labels, &types)
         .map_err(|e| e.to_string())?;
     def.validate_stored_keys(&mappings, &|label| {
-        catalog.as_ref().and_then(|c| c.node_type(label)).cloned()
+        catalog.and_then(|c| c.node_type(label)).cloned()
     })
     .map_err(|e| e.to_string())?;
-    let options = crate::databases::duck_options(&config, crate::databases::CLI_SPILL);
     let mut graphs = std::collections::BTreeMap::new();
     for (attached, mapping) in &mappings {
-        let graph =
-            brainwire_virtual::graph::VirtualGraph::open(attached, mapping.clone(), &options)
-                .map_err(|e| format!("virtual graph {attached}: {e}"))?;
+        let graph = open(attached, mapping.clone())
+            .map_err(|e| format!("virtual graph {attached}: {e}"))?;
         graphs.insert(attached.clone(), Ok(graph));
     }
-    Attached::new(&def, &mappings, graphs).map_err(|e| e.to_string())?;
-    hybrid::save(&config.server.data_dir, name, &def).map_err(|e| e.to_string())?;
-    println!(
-        "graph {name}: attached {} with {} link(s){}",
-        def.attach.join(", "),
-        def.links.len(),
-        restart_hint(&config, "load")
-    );
+    Attached::new(def, &mappings, graphs).map_err(|e| e.to_string())?;
     Ok(())
 }
 

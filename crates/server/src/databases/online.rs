@@ -1,0 +1,428 @@
+//! Online administration of virtual graphs and attachments (`dbms.vgraph.*`, `db.hybrid.*`,
+//! docs/hybrid-graphs.md). Definitions persist in the data directory, through the same checks
+//! as `vgraph create` and `hgraph attach`; credentials live in this process only. A running
+//! transaction keeps the graphs it began with: changes replace the registry's `Arc`s.
+use super::Databases;
+use brainwire_virtual::credentials::{self, Credentials};
+use brainwire_virtual::duck::DuckOptions;
+use brainwire_virtual::graph::VirtualGraph;
+use brainwire_virtual::hybrid::{self, HybridDefinition, Opener};
+use brainwire_virtual::mapping::VirtualMapping;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+type Creds = Arc<RwLock<BTreeMap<String, Credentials>>>;
+
+#[derive(Default)]
+pub(super) struct Online {
+    /// The serving DuckDB options and the cache root, once the virtual graphs are loaded.
+    serving: Option<(DuckOptions, PathBuf)>,
+    /// Why a defined graph is not served (`credentials required ...` or the open error).
+    failed: RwLock<BTreeMap<String, String>>,
+    /// Set by `dbms.vgraph.setCredentials`; never written anywhere.
+    credentials: Creds,
+    /// One administrative change at a time.
+    admin: Mutex<()>,
+}
+
+/// Opens `name` with its online credentials, if any. A source that needs credentials, has none
+/// set and does not open (no environment fallback either) is `credentials required ...`.
+fn open_graph(
+    name: &str,
+    mut mapping: VirtualMapping,
+    credentials: &Creds,
+    (options, cache_root): &(DuckOptions, PathBuf),
+) -> Result<VirtualGraph, String> {
+    mapping.credentials = credentials
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(name)
+        .cloned();
+    let online = mapping.credentials.is_some();
+    let needs = mapping.source.needs_credentials();
+    VirtualGraph::open_with_cache(name, mapping, options, Some(cache_root)).map_err(|e| {
+        if needs && !online {
+            eprintln!("virtual graph {name}: {e}");
+            credentials::required(name)
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+impl Online {
+    pub(super) fn configure(&mut self, options: DuckOptions, cache_root: PathBuf) {
+        self.serving = Some((options, cache_root));
+    }
+
+    fn serving(&self) -> Result<&(DuckOptions, PathBuf), String> {
+        self.serving
+            .as_ref()
+            .ok_or_else(|| "virtual graphs are not served by this process".to_string())
+    }
+
+    pub(super) fn open(&self, name: &str, mapping: VirtualMapping) -> Result<VirtualGraph, String> {
+        open_graph(name, mapping, &self.credentials, self.serving()?)
+    }
+
+    pub(super) fn fail(&self, name: &str, why: String) {
+        self.failed
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(name.to_string(), why);
+    }
+
+    pub(super) fn failure(&self, name: &str) -> Option<String> {
+        self.failed
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    fn served(&self, name: &str) {
+        self.failed
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
+    }
+
+    fn credentials(&self, name: &str) -> Option<Credentials> {
+        self.credentials
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .cloned()
+    }
+
+    fn set_credentials(&self, name: &str, credentials: Option<Credentials>) {
+        let mut all = self.credentials.write().unwrap_or_else(|p| p.into_inner());
+        match credentials {
+            Some(c) => all.insert(name.to_string(), c),
+            None => all.remove(name),
+        };
+    }
+
+    /// How an attachment reopens a graph that failed: today's definition and credentials.
+    pub(super) fn opener(&self, data_dir: &Path) -> Opener {
+        let (data_dir, credentials, serving) = (
+            data_dir.to_path_buf(),
+            Arc::clone(&self.credentials),
+            self.serving.clone(),
+        );
+        Arc::new(move |name: &str| {
+            let serving = serving
+                .as_ref()
+                .ok_or("virtual graphs are not served by this process")?;
+            let mapping =
+                brainwire_virtual::catalog::load_one(&data_dir, name).map_err(|e| e.to_string())?;
+            open_graph(name, mapping, &credentials, serving)
+        })
+    }
+}
+
+/// One row of `dbms.vgraph.list()`.
+pub(crate) struct VgraphRow {
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub credentials: &'static str,
+}
+
+/// One row of `db.hybrid.status()`.
+pub(crate) struct AttachmentRow {
+    pub vgraph: String,
+    pub status: &'static str,
+    pub detail: Option<String>,
+}
+
+fn status_of(why: &str) -> &'static str {
+    if why.starts_with(credentials::REQUIRED) {
+        "credentials_required"
+    } else {
+        "failed"
+    }
+}
+
+impl Databases {
+    fn admin(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.online.admin.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// A query on virtual graph `name` that waits for its credentials fails with this.
+    pub(crate) fn credentials_required(&self, name: &str) -> Option<String> {
+        self.online
+            .failure(name)
+            .filter(|why| why.starts_with(credentials::REQUIRED))
+    }
+
+    /// Serves `name` from `mapping` now, or records why not; returns its status.
+    fn serve(&self, name: &str, mapping: VirtualMapping) -> String {
+        match self.online.open(name, mapping) {
+            Ok(graph) => {
+                self.virtuals
+                    .write()
+                    .expect("registry")
+                    .insert(name.to_string(), Arc::new(graph));
+                self.online.served(name);
+                "ok".into()
+            }
+            Err(why) => {
+                self.unserve(name);
+                let status = status_of(&why);
+                self.online.fail(name, why);
+                status.into()
+            }
+        }
+    }
+
+    fn unserve(&self, name: &str) {
+        self.virtuals.write().expect("registry").remove(name);
+    }
+
+    /// Rebuilds stored graph `graph`'s attachment from its definition and today's graphs.
+    fn reload_attachment(&self, graph: &str) -> Result<(), String> {
+        let loaded =
+            brainwire_virtual::catalog::load_catalog(&self.data_dir).map_err(|e| e.to_string())?;
+        let mappings = loaded.ok.into_iter().collect();
+        let invalid = loaded.invalid.into_iter().collect();
+        let opener = self.online.opener(&self.data_dir);
+        let attached = self.attachment(graph, &mappings, &invalid, &opener);
+        let mut hybrids = self.hybrids.write().expect("registry");
+        match attached {
+            Some(a) => hybrids.insert(graph.to_string(), Arc::new(a)),
+            None => hybrids.remove(graph),
+        };
+        Ok(())
+    }
+
+    /// The stored graphs whose definition attaches `vgraph`.
+    fn attached_to(&self, vgraph: &str) -> Vec<String> {
+        self.names()
+            .into_iter()
+            .filter(|g| {
+                hybrid::load(&self.data_dir, g)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|d| d.attach.iter().any(|a| a == vgraph))
+            })
+            .collect()
+    }
+
+    fn reload_attachments_of(&self, vgraph: &str) -> Result<(), String> {
+        for graph in self.attached_to(vgraph) {
+            self.reload_attachment(&graph)?;
+        }
+        Ok(())
+    }
+
+    /// `dbms.vgraph.create`: the CLI's checks, then stored and served (or waiting for
+    /// credentials). `replace` replaces an existing definition; attached graphs pick it up.
+    pub(crate) fn vgraph_create(
+        &self,
+        name: &str,
+        mapping: &str,
+        replace: bool,
+    ) -> Result<String, String> {
+        let _admin = self.admin();
+        let (options, _) = self.online.serving()?;
+        if self.get(name).is_some() {
+            return Err(format!("{name:?} is already the name of a stored graph"));
+        }
+        let previous = brainwire_virtual::catalog::load_one(&self.data_dir, name).ok();
+        if brainwire_virtual::catalog::exists(&self.data_dir, name) && !replace {
+            return Err(format!(
+                "virtual graph {name:?} already exists; pass {{replace: true}} to replace it"
+            ));
+        }
+        let mut credentials = self.online.credentials(name);
+        let kind = VirtualMapping::from_json(mapping)
+            .map_err(|e| e.to_string())?
+            .source
+            .kind();
+        // Credentials belong to one kind of source: a replacement of another kind drops them.
+        if previous.is_some_and(|p| p.source.kind() != kind) {
+            credentials = None;
+        }
+        let (parsed, report) = crate::admin::checked_mapping(
+            &self.data_dir,
+            name,
+            mapping,
+            None,
+            options,
+            credentials.as_ref(),
+            true,
+        )?;
+        self.online.set_credentials(name, credentials);
+        if replace {
+            brainwire_virtual::catalog::replace(&self.data_dir, name, &parsed)
+        } else {
+            brainwire_virtual::catalog::save(&self.data_dir, name, &parsed)
+        }
+        .map_err(|e| e.to_string())?;
+        let status = if report.is_some() {
+            self.serve(name, parsed)
+        } else {
+            self.unserve(name);
+            self.online.fail(name, credentials::required(name));
+            "credentials_required".into()
+        };
+        self.reload_attachments_of(name)?;
+        Ok(status)
+    }
+
+    /// `dbms.vgraph.drop`: refused while a stored graph attaches it.
+    pub(crate) fn vgraph_drop(&self, name: &str) -> Result<(), String> {
+        let _admin = self.admin();
+        if let Some(graph) = self.attached_to(name).first() {
+            return Err(format!(
+                "virtual graph {name:?} is attached to graph {graph:?}; detach it first \
+                 (db.hybrid.detach)"
+            ));
+        }
+        brainwire_virtual::catalog::remove(&self.data_dir, name).map_err(|e| e.to_string())?;
+        self.unserve(name);
+        self.online.served(name);
+        self.online.set_credentials(name, None);
+        Ok(())
+    }
+
+    /// `dbms.vgraph.list`: every defined graph, its source kind, whether it is served and
+    /// whether its credentials are set (`present`), missing (`required`) or not needed (the
+    /// kind takes none, or the server's environment supplies them).
+    pub(crate) fn vgraph_list(&self) -> Result<Vec<VgraphRow>, String> {
+        let loaded =
+            brainwire_virtual::catalog::load_catalog(&self.data_dir).map_err(|e| e.to_string())?;
+        let served = self.virtuals.read().expect("registry");
+        let mut rows: Vec<VgraphRow> = loaded
+            .ok
+            .iter()
+            .map(|(name, mapping)| {
+                let status = if served.contains_key(name) {
+                    "ok"
+                } else {
+                    self.online
+                        .failure(name)
+                        .map_or("not_loaded", |why| status_of(&why))
+                };
+                let credentials = if self.online.credentials(name).is_some() {
+                    "present"
+                } else if mapping.source.needs_credentials() && status != "ok" {
+                    "required"
+                } else {
+                    "not_needed"
+                };
+                VgraphRow {
+                    name: name.clone(),
+                    kind: mapping.source.kind().into(),
+                    status: status.into(),
+                    credentials,
+                }
+            })
+            .collect();
+        rows.extend(loaded.invalid.iter().map(|(name, _)| VgraphRow {
+            name: name.clone(),
+            kind: String::new(),
+            status: "failed".into(),
+            credentials: "not_needed",
+        }));
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(rows)
+    }
+
+    /// `dbms.vgraph.setCredentials`: kept only once the source opens with them.
+    pub(crate) fn vgraph_set_credentials(
+        &self,
+        name: &str,
+        values: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let _admin = self.admin();
+        let serving = self.online.serving()?;
+        let mapping = brainwire_virtual::catalog::load_one(&self.data_dir, name)
+            .map_err(|e| e.to_string())?;
+        let given = credentials::parse(mapping.source.kind(), values)?;
+        let trial: Creds = Arc::new(RwLock::new(BTreeMap::from([(
+            name.to_string(),
+            given.clone(),
+        )])));
+        let graph = open_graph(name, mapping, &trial, serving)
+            .map_err(|e| format!("virtual graph {name}: the credentials did not open it: {e}"))?;
+        self.online.set_credentials(name, Some(given));
+        self.virtuals
+            .write()
+            .expect("registry")
+            .insert(name.to_string(), Arc::new(graph));
+        self.online.served(name);
+        self.reload_attachments_of(name)?;
+        Ok("ok".into())
+    }
+
+    /// `db.hybrid.attach`: the CLI's checks against the live catalog, then stored and served.
+    /// Replaces `graph`'s attachment set.
+    pub(crate) fn hybrid_attach(
+        &self,
+        graph: &str,
+        definition: &str,
+    ) -> Result<Vec<String>, String> {
+        let _admin = self.admin();
+        let def = HybridDefinition::from_json(definition).map_err(|e| e.to_string())?;
+        let db = self
+            .get(graph)
+            .ok_or_else(|| format!("database {graph:?} not found"))?;
+        let catalog = db.catalog().map_err(|e| e.to_string())?;
+        crate::admin::checked_attachment(&self.data_dir, &def, catalog.as_ref(), &|name, m| {
+            match self.virtual_graph(name) {
+                Some(served) => Ok((*served).clone()),
+                None => self.online.open(name, m),
+            }
+        })?;
+        hybrid::save(&self.data_dir, graph, &def).map_err(|e| e.to_string())?;
+        self.reload_attachment(graph)?;
+        Ok(def.attach)
+    }
+
+    /// `db.hybrid.detach`: removes one attached graph (and its links) from `graph`'s set.
+    pub(crate) fn hybrid_detach(&self, graph: &str, vgraph: &str) -> Result<Vec<String>, String> {
+        let _admin = self.admin();
+        let mut def = hybrid::load(&self.data_dir, graph)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("graph {graph:?} has no attachment"))?;
+        if !def.attach.iter().any(|a| a == vgraph) {
+            return Err(format!(
+                "virtual graph {vgraph:?} is not attached to {graph:?}"
+            ));
+        }
+        def.attach.retain(|a| a != vgraph);
+        def.links.retain(|l| l.graph != vgraph);
+        if def.attach.is_empty() {
+            hybrid::remove(&self.data_dir, graph).map_err(|e| e.to_string())?;
+        } else {
+            hybrid::save(&self.data_dir, graph, &def).map_err(|e| e.to_string())?;
+        }
+        self.reload_attachment(graph)?;
+        Ok(def.attach)
+    }
+
+    /// `db.hybrid.status`: each attached graph as the server serves it now.
+    pub(crate) fn hybrid_status(&self, graph: &str) -> Vec<AttachmentRow> {
+        let Some(attached) = self.hybrid(graph) else {
+            return vec![];
+        };
+        attached
+            .states()
+            .into_iter()
+            .map(|s| {
+                let (status, detail) = match s.state {
+                    Ok(()) => ("ok", None),
+                    Err((why, _)) => (status_of(&why), Some(crate::admin::redact_secrets(&why))),
+                };
+                AttachmentRow {
+                    vgraph: s.graph,
+                    status,
+                    detail,
+                }
+            })
+            .collect()
+    }
+}

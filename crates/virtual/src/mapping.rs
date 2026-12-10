@@ -24,6 +24,9 @@ pub struct VirtualMapping {
     pub nodes: Vec<VertexTable>,
     #[serde(default)]
     pub edges: Vec<EdgeTable>,
+    /// Set online (`dbms.vgraph.setCredentials`), in memory only: never serialized.
+    #[serde(skip)]
+    pub credentials: Option<crate::credentials::Credentials>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,6 +39,7 @@ pub enum SourceSpec {
         catalog: String,
         #[serde(default)]
         data_path: Option<String>,
+        #[serde(default = "latest")]
         snapshot: SnapshotSpec,
         /// Object-storage settings when `data_path` is an `s3://` URL.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,10 +80,58 @@ pub enum SourceSpec {
         schema: Option<String>,
         tables: BTreeMap<String, String>,
     },
+    /// Databricks without a SQL warehouse: Unity Catalog vends each table's storage location
+    /// and temporary credentials, and the Delta table is read in place, as a `files` table.
+    #[serde(rename = "unity")]
+    Unity {
+        /// The workspace, `host` or `https://host` (plain `http://` only for a loopback host).
+        host: String,
+        catalog: String,
+        schema: String,
+        /// Logical name -> `table`, `schema.table` or `catalog.schema.table`.
+        tables: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        /// An S3-compatible endpoint for the vended locations (a test stand-in).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3: Option<S3Spec>,
+    },
+    /// Microsoft Fabric OneLake: the Delta tables of a lakehouse or warehouse, read in place.
+    #[serde(rename = "fabric")]
+    Fabric {
+        workspace: String,
+        item: String,
+        /// Logical name -> `table` or `schema.table`.
+        tables: BTreeMap<String, String>,
+    },
 }
 
 fn redshift_port() -> u16 {
     5439
+}
+
+fn latest() -> SnapshotSpec {
+    SnapshotSpec::Latest
+}
+
+/// A Unity workspace as `(scheme, host)`: `host`, `https://host` or, for a loopback host only,
+/// `http://host`; no path or user info.
+pub fn unity_host(host: &str) -> Result<(&'static str, &str), MappingError> {
+    let h = host.trim_end_matches('/');
+    let (scheme, bare) = if let Some(rest) = h.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = h.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        ("https", h)
+    };
+    check_host("unity host", bare, true)?;
+    if scheme == "http" && !is_loopback(bare) {
+        return err(format!(
+            "unity host \"{host}\": plain http only for a loopback host; use https"
+        ));
+    }
+    Ok((if is_loopback(bare) { "http" } else { scheme }, bare))
 }
 
 /// `localhost` or a literal loopback address (`127.x.x.x`, `::1`), with or without a port: the
@@ -112,6 +164,35 @@ impl SourceSpec {
             Self::Files { .. } => "files",
             Self::Redshift { .. } => "redshift",
             Self::Databricks { .. } => "databricks",
+            Self::Unity { .. } => "unity",
+            Self::Fabric { .. } => "fabric",
+        }
+    }
+
+    /// Whether the source cannot be read without secrets (in memory, or the server's
+    /// environment for the kinds that have a fallback).
+    pub fn needs_credentials(&self) -> bool {
+        match self {
+            Self::Redshift { .. } | Self::Databricks { .. } | Self::Unity { .. } => true,
+            Self::Fabric { .. } => true,
+            Self::DuckLake {
+                catalog, data_path, ..
+            } => {
+                catalog
+                    .strip_prefix("ducklake:")
+                    .unwrap_or(catalog)
+                    .starts_with("postgres:")
+                    || data_path.as_deref().is_some_and(is_s3)
+            }
+            Self::DuckDb { .. } | Self::Files { .. } => false,
+        }
+    }
+
+    /// The tables of a `unity` or `fabric` source, by logical name.
+    pub fn vended_tables(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            Self::Unity { tables, .. } | Self::Fabric { tables, .. } => Some(tables),
+            _ => None,
         }
     }
 }
@@ -184,6 +265,53 @@ fn check_warehouse(spec: &SourceSpec, cache: bool) -> Result<(), MappingError> {
                 ident("databricks catalog or schema", v)?;
             }
             ("databricks", tables)
+        }
+        SourceSpec::Unity {
+            host,
+            catalog,
+            schema,
+            tables,
+            region,
+            s3,
+        } => {
+            unity_host(host)?;
+            for v in [catalog, schema] {
+                ident("unity catalog or schema", v)?;
+            }
+            if let Some(r) = region {
+                if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    return err(format!("unity region \"{r}\" is not a region name"));
+                }
+            }
+            if let Some(s3) = s3 {
+                s3.validate()?;
+            }
+            ("unity", tables)
+        }
+        SourceSpec::Fabric {
+            workspace,
+            item,
+            tables,
+        } => {
+            // A name or an id; OneLake paths take them as they are, so nothing that a URL
+            // would need to escape.
+            for (what, v) in [("workspace", workspace), ("item", item)] {
+                if v.is_empty()
+                    || v.len() > 256
+                    || !v
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                {
+                    return err(format!(
+                        "fabric {what} \"{v}\" must be letters, digits, '_', '-' or '.' (use its id \
+                         when its name has other characters)"
+                    ));
+                }
+            }
+            if tables.values().any(|t| t.split('.').count() > 2) {
+                return err("fabric tables are `table` or `schema.table`".into());
+            }
+            ("fabric", tables)
         }
         _ => return Ok(()),
     };
@@ -619,7 +747,10 @@ impl SourceSpec {
                     s3: s3.clone(),
                 }
             }
-            Self::Redshift { .. } | Self::Databricks { .. } => self.clone(),
+            Self::Redshift { .. }
+            | Self::Databricks { .. }
+            | Self::Unity { .. }
+            | Self::Fabric { .. } => self.clone(),
         })
     }
 }
@@ -681,7 +812,11 @@ impl VirtualMapping {
 
     pub fn validate(&self) -> Result<(), MappingError> {
         check_warehouse(&self.source, self.cache)?;
-        if let Some(tables) = self.source.warehouse_tables() {
+        if let Some(tables) = self
+            .source
+            .warehouse_tables()
+            .or(self.source.vended_tables())
+        {
             let used = self
                 .nodes
                 .iter()

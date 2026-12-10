@@ -20,6 +20,9 @@ use crate::memory_pressure::PressureGuard;
 #[cfg(all(test, feature = "virtual-duckdb"))]
 #[path = "hybrid_tests.rs"]
 mod hybrid_tests;
+#[cfg(feature = "virtual-duckdb")]
+#[path = "online_admin.rs"]
+mod online_admin;
 #[path = "standalone_requests.rs"]
 mod standalone_requests;
 #[cfg(feature = "virtual-duckdb")]
@@ -441,6 +444,13 @@ fn worker(
                     );
                     continue;
                 }
+                // A virtual graph waiting for its credentials (they are never stored).
+                #[cfg(feature = "virtual-duckdb")]
+                if let Some(why) = databases.credentials_required(name) {
+                    let _ =
+                        reply.send(Err(error(brainwire_virtual::credentials::UNAVAILABLE, why)));
+                    continue;
+                }
                 let standalone_request = if let (Some(seed), None) = (&request_id, &replica) {
                     match standalone_requests::identified_scope(
                         &access,
@@ -683,6 +693,17 @@ fn worker(
                                             }
                                             Ok(None) => {}
                                         }
+                                    }
+                                    #[cfg(feature = "virtual-duckdb")]
+                                    if let Some(result) = online_admin::call(
+                                        &query, &params, &access, &databases, name,
+                                    ) {
+                                        ran_query = true;
+                                        if result.is_err() {
+                                            transaction.rollback();
+                                        }
+                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        continue;
                                     }
                                     ran_query = true;
                                     let (back, lazy) = lazy_run(

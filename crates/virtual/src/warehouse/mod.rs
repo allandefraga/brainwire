@@ -1,7 +1,7 @@
 //! Warehouse sources read live (docs/design/2026-12-07-warehouse-sources.md): Redshift over the
 //! PostgreSQL protocol, Databricks over the SQL Statement Execution API. A [`Scan`] is fetched
 //! into a DuckDB temp table of the transaction's connection; DuckDB computes the rest.
-mod databricks;
+pub(crate) mod databricks;
 mod redshift;
 
 use crate::duck::ColumnType;
@@ -204,11 +204,14 @@ impl Remote {
     pub fn open(
         spec: &SourceSpec,
         lists: BTreeMap<String, BTreeSet<String>>,
+        credentials: Option<&crate::credentials::Credentials>,
     ) -> Result<Option<Self>, VirtualError> {
         let backend = match spec {
-            SourceSpec::Redshift { .. } => Backend::Redshift(redshift::Redshift::new(spec)?),
+            SourceSpec::Redshift { .. } => {
+                Backend::Redshift(redshift::Redshift::new(spec, credentials)?)
+            }
             SourceSpec::Databricks { .. } => {
-                Backend::Databricks(databricks::Databricks::new(spec)?)
+                Backend::Databricks(databricks::Databricks::new(spec, credentials)?)
             }
             _ => return Ok(None),
         };

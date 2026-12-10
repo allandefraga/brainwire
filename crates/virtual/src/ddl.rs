@@ -41,6 +41,7 @@ pub fn from_ddl(ddl: &str, companion_json: &str) -> Result<(String, VirtualMappi
         cache: companion.cache,
         nodes,
         edges,
+        credentials: None,
     };
     m.validate()?;
     Ok((name, m))

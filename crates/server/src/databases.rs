@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "virtual-duckdb")]
+use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,12 +25,18 @@ pub struct Databases {
     request_ledger: bool,
     relationship_indexes: bool,
     standalone: bool,
+    /// Replaced online (`dbms.vgraph.*`): a transaction keeps the `Arc` it began with.
     #[cfg(feature = "virtual-duckdb")]
-    virtuals: BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>,
+    virtuals: RwLock<BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>>,
     /// Stored graphs with an attached virtual graph (`data_dir/.hybrid/<graph>.json`).
     #[cfg(feature = "virtual-duckdb")]
-    hybrids: BTreeMap<String, Arc<brainwire_virtual::hybrid::Attached>>,
+    hybrids: RwLock<BTreeMap<String, Arc<brainwire_virtual::hybrid::Attached>>>,
+    #[cfg(feature = "virtual-duckdb")]
+    online: online::Online,
 }
+
+#[cfg(feature = "virtual-duckdb")]
+mod online;
 
 /// Runs online index builds and drops of one database in bounded batches.
 /// The thread holds only a weak reference, so it ends when the store closes.
@@ -272,9 +280,11 @@ impl Databases {
             relationship_indexes: config.server.relationship_indexes,
             standalone: discover,
             #[cfg(feature = "virtual-duckdb")]
-            virtuals: BTreeMap::new(),
+            virtuals: RwLock::default(),
             #[cfg(feature = "virtual-duckdb")]
-            hybrids: BTreeMap::new(),
+            hybrids: RwLock::default(),
+            #[cfg(feature = "virtual-duckdb")]
+            online: online::Online::default(),
         };
         if !discover {
             return Ok(registry);
@@ -332,6 +342,7 @@ impl Databases {
         let mappings: BTreeMap<String, brainwire_virtual::mapping::VirtualMapping> =
             loaded.ok.iter().cloned().collect();
         let invalid: BTreeMap<String, String> = loaded.invalid.iter().cloned().collect();
+        self.online.configure(options, cache_root);
         for (name, mapping) in loaded.ok {
             if self.get(&name).is_some() {
                 return Err(format!(
@@ -339,38 +350,27 @@ impl Databases {
                 ));
             }
             let cache = mapping.cache;
-            match brainwire_virtual::graph::VirtualGraph::open_with_cache(
-                &name,
-                mapping,
-                &options,
-                Some(&cache_root),
-            ) {
+            match self.online.open(&name, mapping) {
                 Ok(graph) => {
                     eprintln!("virtual graph {name}: loaded (cache {cache})");
-                    self.virtuals.insert(name, Arc::new(graph));
+                    self.virtuals
+                        .get_mut()
+                        .expect("registry")
+                        .insert(name, Arc::new(graph));
                 }
-                Err(error) => eprintln!(
-                    "virtual graph {name}: skipped, {error}; run `brainwire vgraph status {name}` for details"
-                ),
+                Err(error) => {
+                    eprintln!(
+                        "virtual graph {name}: skipped, {error}; run `brainwire vgraph status {name}` for details"
+                    );
+                    self.online.fail(&name, error);
+                }
             }
         }
+        for (name, error) in &invalid {
+            self.online.fail(name, error.clone());
+        }
         // A graph that failed to open here is retried by the attachments that read it.
-        let opener: brainwire_virtual::hybrid::Opener = {
-            let mappings = mappings.clone();
-            Arc::new(move |name: &str| {
-                let mapping = mappings
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| format!("virtual graph {name} is not defined"))?;
-                brainwire_virtual::graph::VirtualGraph::open_with_cache(
-                    name,
-                    mapping,
-                    &options,
-                    Some(&cache_root),
-                )
-                .map_err(|e| e.to_string())
-            })
-        };
+        let opener = self.online.opener(&self.data_dir);
         self.load_hybrids(&mappings, &invalid, opener);
         Ok(())
     }
@@ -386,7 +386,6 @@ impl Databases {
         invalid: &BTreeMap<String, String>,
         opener: brainwire_virtual::hybrid::Opener,
     ) {
-        use brainwire_virtual::hybrid::{self, Attached};
         let names: Vec<String> = self
             .databases
             .lock()
@@ -395,31 +394,50 @@ impl Databases {
             .cloned()
             .collect();
         for name in names {
+            if let Some(attached) = self.attachment(&name, mappings, invalid, &opener) {
+                self.hybrids
+                    .get_mut()
+                    .expect("registry")
+                    .insert(name, Arc::new(attached));
+            }
+        }
+    }
+
+    /// Stored graph `name`'s attachment as the server serves it (`None`: it has none), from its
+    /// definition, the virtual graphs' `mappings` (or why they are `invalid`) and the graphs
+    /// served now. Failures are logged and kept in the attachment.
+    #[cfg(feature = "virtual-duckdb")]
+    fn attachment(
+        &self,
+        name: &str,
+        mappings: &BTreeMap<String, brainwire_virtual::mapping::VirtualMapping>,
+        invalid: &BTreeMap<String, String>,
+        opener: &brainwire_virtual::hybrid::Opener,
+    ) -> Option<brainwire_virtual::hybrid::Attached> {
+        use brainwire_virtual::hybrid::{self, Attached};
+        let name = name.to_string();
+        {
             // Clients get no paths or parser details; the log has them.
-            let fail = |this: &mut Self, attached: &str, why: String| {
+            let fail = |attached: &str, why: String| {
                 eprintln!("hybrid graph {name}: {why}; stored-only queries run");
-                this.hybrids
-                    .insert(name.clone(), Arc::new(Attached::unavailable(attached, why)));
+                Some(Attached::unavailable(attached, why))
             };
             let def = match hybrid::load(&self.data_dir, &name) {
                 Ok(Some(def)) => def,
-                Ok(None) => continue,
+                Ok(None) => return None,
                 Err(error) => {
                     // Kept, failed: queries naming a label or type the stored catalog lacks
                     // fail with DatabaseUnavailable instead of matching nothing.
                     eprintln!("hybrid graph {name}: {error}");
                     let why = "the hybrid definition does not load (see the server log)";
-                    fail(self, "(unreadable)", why.into());
-                    continue;
+                    return fail("(unreadable)", why.into());
                 }
             };
             if def.attach.is_empty() {
-                fail(
-                    self,
+                return fail(
                     "(none)",
                     "the hybrid definition attaches no virtual graph".into(),
                 );
-                continue;
             }
             // Every attached graph's mapping: without one, its names are unknown.
             let mut attached_mappings = BTreeMap::new();
@@ -445,8 +463,7 @@ impl Databases {
                 }
             }
             if let Some((attached_name, why)) = missing {
-                fail(self, &attached_name, why);
-                continue;
+                return fail(&attached_name, why);
             }
             // The definition against today's stored catalog: a label or type added after attach
             // (ontology apply) must not let either side win silently.
@@ -463,11 +480,13 @@ impl Databases {
                 .attach
                 .iter()
                 .map(|g| {
-                    let graph = self
-                        .virtuals
-                        .get(g)
-                        .map(|v| (**v).clone())
-                        .ok_or_else(|| format!("virtual graph {g} failed to load"));
+                    let graph = self.virtual_graph(g).map(|v| (*v).clone()).ok_or_else(|| {
+                        // Waiting for its credentials: the queries reading it say so.
+                        self.online
+                            .failure(g)
+                            .filter(|why| why.starts_with(brainwire_virtual::credentials::REQUIRED))
+                            .unwrap_or_else(|| format!("virtual graph {g} failed to load"))
+                    });
                     (g.clone(), graph)
                 })
                 .collect();
@@ -500,19 +519,18 @@ impl Databases {
                     a
                 }
             };
-            self.hybrids
-                .insert(name, Arc::new(attached.with_opener(opener.clone())));
+            Some(attached.with_opener(opener.clone()))
         }
     }
 
     #[cfg(feature = "virtual-duckdb")]
     pub fn hybrid(&self, name: &str) -> Option<Arc<brainwire_virtual::hybrid::Attached>> {
-        self.hybrids.get(name).cloned()
+        self.hybrids.read().expect("registry").get(name).cloned()
     }
 
     #[cfg(feature = "virtual-duckdb")]
     pub fn virtual_graph(&self, name: &str) -> Option<Arc<brainwire_virtual::graph::VirtualGraph>> {
-        self.virtuals.get(name).cloned()
+        self.virtuals.read().expect("registry").get(name).cloned()
     }
 
     /// Start background index jobs for every open and later created database.
