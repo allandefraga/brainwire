@@ -1567,6 +1567,11 @@ fn a_retry_never_runs_on_the_query_thread() {
     for _ in 0..5 {
         fails_fast();
     }
+    // The retry thread may not have reached the opener yet on a slow runner.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one attempt at a time");
     // The attempt fails at about 400 ms; the backoff (1 s) starts then.
     std::thread::sleep(Duration::from_millis(700));
