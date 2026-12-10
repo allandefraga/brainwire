@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Virtual graphs: table-level ACL. Each `acl` field of a label may be a
+  constant, `{"const": [...]}`, mixed with column fields. When every field is a
+  constant, the reader's visibility is decided once per label: a hidden label
+  reads nothing (no scan, no warehouse statement), and a visible one reads as
+  for an unrestricted reader, so its aggregates, `LIMIT` and key lookups push
+  down to a warehouse. Holds for virtual and hybrid graphs, streaming, and
+  `vgraph materialize`, which copies the constants into stored node ACLs.
+- Warehouse sources: a scan over the row cap or the byte limit answers a
+  restricted reader with a generic "result too large" (same code), without the
+  table or the cap.
+- Hybrid graphs: `db.labels()` and `db.relationshipTypes()` list the virtual
+  labels, relationship types and links of the attached graphs the reader may
+  read.
+
 ## 0.35.0-beta.1 — experimental candidate
 
 - Fixes found by probing the Cypher engine and virtual graphs:

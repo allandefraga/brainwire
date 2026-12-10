@@ -58,7 +58,7 @@ fn over_bytes(rows: &[Vec<Option<String>>], max: u64) -> Option<u64> {
 }
 
 pub(crate) fn too_many_bytes(table: &str, max: u64) -> VirtualError {
-    wh_err(format!(
+    VirtualError::TooLarge(format!(
         "a scan of warehouse table \"{table}\" read more than {max} bytes \
          (server.virtual_duckdb_memory_mib); add a selective filter, or lower \
          server.virtual_warehouse_max_rows for a wide table"
@@ -180,11 +180,7 @@ pub fn list_columns(m: &VirtualMapping) -> BTreeMap<String, BTreeSet<String>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for n in &m.nodes {
         if let Some(a) = &n.acl {
-            let lists = [Some(&a.allow), a.deny.as_ref(), a.connector_ids.as_ref()]
-                .into_iter()
-                .chain([a.sources.as_ref()])
-                .flatten()
-                .cloned();
+            let lists = a.list_columns().cloned();
             out.entry(n.table.clone()).or_default().extend(lists);
         }
     }
@@ -785,7 +781,7 @@ impl Session {
             self.held.extend(stage_hold);
             self.held.extend(table_hold);
             if total > cap && pushed_limit.is_none_or(|l| l > cap) {
-                return Err(wh_err(format!(
+                return Err(VirtualError::TooLarge(format!(
                     "a scan of warehouse table \"{}\" returned more than \
                      server.virtual_warehouse_max_rows ({cap}) rows; add a selective filter \
                      (an indexed key, a value), or copy the table (UNLOAD to Parquet, Delta files) \

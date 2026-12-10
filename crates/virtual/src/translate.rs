@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{
     ArithOp, Clause, CmpOp, Expr, NodePat, Pattern, Projection, Quantifier, Query, TextOp,
@@ -49,6 +50,11 @@ pub struct TranslateOptions {
     /// A table without ACL columns filters as `bw_visible(NULL, …)`: nothing for a restricted
     /// reader, like a stored node without ACL metadata.
     pub visibility_filter: bool,
+    /// The restricted reader's policy, when known. A label whose ACL fields are all constants
+    /// is decided once: visible, it reads as for an unrestricted reader (no filter, so its
+    /// aggregates, `LIMIT` and key lookups push down); hidden, it is an empty relation that
+    /// reads nothing. Without it such a label is filtered per row like any other.
+    pub visibility: Option<ReadVisibility>,
     /// `AT (VERSION => n)` on every table reference.
     pub snapshot: Option<u64>,
     /// A column missing here compares plainly (no type-compatibility folding).
@@ -335,15 +341,26 @@ fn props_of(props: &BTreeMap<String, String>, key: &[String]) -> Vec<(String, St
     out
 }
 
+/// The six ACL output columns; `None` (a NULL placeholder) where the field is absent or a
+/// constant, which the caller's recheck takes from the mapping.
 fn acl_columns(a: &AclColumns) -> [Option<&String>; 6] {
-    [
-        Some(&a.allow),
-        a.deny.as_ref(),
-        a.connector_ids.as_ref(),
-        a.source_table.as_ref(),
-        a.sources.as_ref(),
-        a.document_id.as_ref(),
-    ]
+    let [allow, deny, cids, table, sources] = a.node_columns();
+    [allow, deny, cids, table, sources, a.document_id.as_ref()]
+}
+
+/// See `Cx::label_visible`.
+fn label_visible(v: &VertexTable, opts: &TranslateOptions) -> Option<bool> {
+    if !opts.visibility_filter {
+        return Some(true);
+    }
+    let acl = v.acl.as_ref()?.constant()?;
+    Some(opts.visibility.as_ref()?.is_visible(Some(&acl), false))
+}
+
+/// The ACL a node of `v` carries per row: none when every field is a constant (decided per
+/// label) or the table has no ACL.
+fn row_acl(v: &VertexTable) -> Option<&AclColumns> {
+    v.acl.as_ref().filter(|a| a.constant().is_none())
 }
 
 /// Table column -> positional column, for a variable carried through a `WITH` or out of an
@@ -551,7 +568,7 @@ fn node_entries(
     for (_, c) in props_of(&v.properties, &v.key) {
         out.push((Some(c.clone()), vcol(alias, carried, &c), false));
     }
-    if let (true, Some(a)) = (with_acl, &v.acl) {
+    if let (true, Some(a)) = (with_acl, row_acl(v)) {
         for c in acl_columns(a) {
             out.push((
                 c.cloned(),
@@ -760,7 +777,7 @@ fn table_column(name: &str, t: Tbl, with_acl: bool) -> OutputColumn {
             label: v.label.clone(),
             key_width: v.key.len(),
             props,
-            acl: with_acl && v.acl.is_some(),
+            acl: with_acl && row_acl(v).is_some(),
         },
         Tbl::E(e) => OutputColumn::Rel {
             name: name.into(),
@@ -842,18 +859,26 @@ pub fn translate(
     let scans = if options.warehouse.is_empty() {
         vec![]
     } else {
-        // Under an ACL filter every aggregate stays local (the filter runs in DuckDB).
-        let none = BTreeMap::new();
+        // Under an ACL filter an aggregate stays local (the filter runs in DuckDB), except over
+        // the table of a label the reader sees whole (a constant ACL it passes).
+        let exact: BTreeMap<String, BTreeSet<String>> = options
+            .aggregate_columns
+            .iter()
+            .filter(|(t, _)| {
+                !options.visibility_filter
+                    || mapping
+                        .nodes
+                        .iter()
+                        .any(|v| &v.table == *t && label_visible(v, options) == Some(true))
+            })
+            .map(|(t, c)| (t.clone(), c.clone()))
+            .collect();
         crate::pushdown::plan(
             &mut query,
             mapping,
             &options.warehouse,
             &options.column_types,
-            if options.visibility_filter {
-                &none
-            } else {
-                &options.aggregate_columns
-            },
+            &exact,
             &options.double_columns,
             &cx.binds,
             &options.key_values,
@@ -1309,6 +1334,48 @@ impl<'a> Cx<'a> {
         self.opts.visibility_filter
     }
 
+    /// `Some(true)`: every row of `v` is visible to the reader (unrestricted, or a constant ACL
+    /// it passes); `Some(false)`: none is (a constant ACL it fails); `None`: decided per row.
+    fn label_visible(&self, v: &VertexTable) -> Option<bool> {
+        label_visible(v, self.opts)
+    }
+
+    /// The columns of `v` with no row, reading no table: a label the reader cannot see costs no
+    /// scan, so neither its size nor a source error can reach the reader.
+    fn empty_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
+        let types = self.opts.column_types.get(&v.table);
+        let cols: BTreeSet<&String> = v.key.iter().chain(v.properties.values()).collect();
+        let items = cols
+            .into_iter()
+            .map(|c| {
+                let ty = match types.and_then(|t| t.get(c)) {
+                    Some(ScalarKind::Boolean) => Some("BOOLEAN"),
+                    Some(ScalarKind::Integer) => Some("BIGINT"),
+                    Some(ScalarKind::Float) => Some("DOUBLE"),
+                    Some(ScalarKind::String) => Some("VARCHAR"),
+                    Some(ScalarKind::StringList) => Some("VARCHAR[]"),
+                    None => None,
+                };
+                let e = match ty {
+                    Some(t) => SqlExpr::Cast(bx(SqlExpr::Null), t.into()),
+                    None => SqlExpr::Null,
+                };
+                SelectItem::Expr(e, Some(c.clone()))
+            })
+            .collect();
+        let name = self.cte("e");
+        let select = Select {
+            where_: Some(SqlExpr::Bool(false)),
+            ..select_of(items, None)
+        };
+        self.ctes.push((name.clone(), vec![select]));
+        TableRef {
+            name,
+            alias: alias.into(),
+            at_version: None,
+        }
+    }
+
     /// A table reference. Temporal columns read as their ISO-8601 text (`bw_iso`) and `filter`
     /// keeps only some rows; either makes it a CTE over the table, else it is the table itself.
     /// `cached` names the cache table read instead when the transaction has a cache.
@@ -1359,26 +1426,35 @@ impl<'a> Cx<'a> {
     /// `OPTIONAL MATCH`, count and aggregate sees visible nodes alone, and an edge survives only
     /// when both endpoints are visible.
     fn vertex_ref(&mut self, v: &VertexTable, alias: &str) -> TableRef {
-        if !self.acl_on() {
-            return self.source_ref(&v.table, cache_node_table(&v.table), alias, None);
+        match self.label_visible(v) {
+            None => {}
+            Some(true) => {
+                return self.source_ref(&v.table, cache_node_table(&v.table), alias, None);
+            }
+            Some(false) => return self.empty_ref(v, alias),
         }
-        let c = |n: &Option<String>| {
-            n.as_ref()
-                .map_or(SqlExpr::Null, |n| SqlExpr::Column(None, n.clone()))
-        };
+        let c = |n: Option<&String>| n.map_or(SqlExpr::Null, |n| SqlExpr::Column(None, n.clone()));
         // No ACL columns: every argument is NULL, i.e. a row without ACL metadata.
         let args = match &v.acl {
-            Some(a) => vec![
-                c(&Some(a.allow.clone())),
-                c(&a.deny),
-                c(&a.connector_ids),
-                c(&a.source_table),
-                c(&a.sources),
-                match &a.document_id {
-                    Some(d) => SqlExpr::IsNull(bx(c(&Some(d.clone()))), true),
+            Some(a) => {
+                let mut args: Vec<SqlExpr> = a.node_columns().into_iter().map(c).collect();
+                // A constant field is the same literal on every row.
+                for (arg, k) in args.iter_mut().zip(a.constants()) {
+                    match k {
+                        Some(Value::List(l)) => {
+                            let items = l.into_iter().map(|s| self.bind(s)).collect();
+                            *arg = SqlExpr::Cast(bx(call("list_value", items)), "VARCHAR[]".into());
+                        }
+                        Some(s) => *arg = self.bind(s),
+                        None => {}
+                    }
+                }
+                args.push(match &a.document_id {
+                    Some(d) => SqlExpr::IsNull(bx(c(Some(d))), true),
                     None => SqlExpr::Bool(false),
-                },
-            ],
+                });
+                args
+            }
             None => {
                 let mut args = vec![SqlExpr::Null; 5];
                 args.push(SqlExpr::Bool(false));

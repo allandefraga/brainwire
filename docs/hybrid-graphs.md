@@ -254,7 +254,15 @@ never key values.
   reference; those a fragment returns are checked again in Rust. Aggregates
   computed in the fragment return no nodes, so they rest on the SQL filter
   alone, which runs before the grouping. A link is visible only when both ends
-  are. Counts and aggregates are computed after filtering.
+  are. Counts and aggregates are computed after filtering. A label whose ACL is
+  all mapping constants (a table-level grant, [virtual graphs section
+  6](virtual-graphs.md#6-permissions)) is decided once per query: hidden, it
+  reads nothing; visible, it reads as for an unrestricted reader, so a single
+  table aggregate still runs whole on a warehouse.
+- **Names.** `db.labels()` and `db.relationshipTypes()` list the stored names
+  plus the labels, relationship types and links of every attached graph the
+  reader holds the grant for; the names of an attached graph it may not read
+  never appear.
 - **Lake down.** If an attached graph fails to load (its source does not open,
   its definition is missing or invalid, or the `.hybrid` file does not parse),
   the stored graph still serves stored-only queries, and the other attached
@@ -338,8 +346,9 @@ from the source, and so is a vertex table that is also a link table),
 not the single SQL statement that runs), refusing an offline ontology change
 (`db apply-ontology`, `cypher --ontology`) that adds an attached name (the next
 start reports the clash instead; online, `db.createLabel` and
-`db.createRelationshipType` refuse attached names), and `db.labels()` /
-`db.schema()` listing the virtual labels. A bind join's buffered rows are
+`db.createRelationshipType` refuse attached names), and `db.schema()` /
+`db.propertyKeys()` listing the virtual labels and properties (`db.labels()` and
+`db.relationshipTypes()` do list them, see Guarantees). A bind join's buffered rows are
 capped at 1/16 of the query memory, but its per-batch key map is not charged
 to the query budget. A filter on the virtual side that is not sent to SQL runs
 after each fragment row is converted, so in a paged RUN every row the fragment

@@ -3,7 +3,7 @@ use crate::cache::{Cache, Generation};
 use crate::discovery;
 use crate::duck::{row_bytes, ColumnType, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
-use crate::mapping::{entity_id, VirtualMapping};
+use crate::mapping::{entity_id, AclColumns, VirtualMapping};
 use crate::translate::{
     translate, ColumnTypes, OutputColumn, StoredKeys, TranslateError, TranslateOptions, Translation,
 };
@@ -264,6 +264,7 @@ impl VirtualTxn {
         temporal.extend(extra.temporal.clone());
         TranslateOptions {
             visibility_filter: self.visibility.is_some(),
+            visibility: self.visibility.clone(),
             snapshot: self.txn.snapshot(),
             column_types,
             temporal,
@@ -543,8 +544,16 @@ pub(crate) fn acl_of(a: &[Value]) -> Option<NodeAcl> {
     })
 }
 
-fn node_acl(a: &[Value]) -> (Option<NodeAcl>, bool) {
-    (acl_of(a), !matches!(a[5], Value::Null))
+/// [`acl_of`] over the five values a row read, with the mapping's constant fields in place of
+/// theirs (a constant field reads as NULL in SQL output).
+pub(crate) fn acl_with(a: &AclColumns, values: &[Value]) -> Option<NodeAcl> {
+    let mut v = values[..5].to_vec();
+    for (slot, k) in v.iter_mut().zip(a.constants()) {
+        if let Some(k) = k {
+            *slot = k;
+        }
+    }
+    acl_of(&v)
 }
 
 /// Per-RUN identity: the same node (or relationship) returned twice is one id. It keeps one entry
@@ -825,6 +834,7 @@ impl VirtualTxn {
         }
         let options = TranslateOptions {
             visibility_filter: self.visibility.is_some(),
+            visibility: self.visibility.clone(),
             snapshot: self.txn.snapshot(),
             column_types: g.column_types.clone(),
             temporal: if self.cache.is_some() {
@@ -907,16 +917,7 @@ impl VirtualTxn {
         for v in &m.nodes {
             let mut need: BTreeSet<&String> = v.key.iter().chain(v.properties.values()).collect();
             if let Some(a) = &v.acl {
-                need.extend(
-                    [Some(&a.allow), a.deny.as_ref(), a.connector_ids.as_ref()]
-                        .into_iter()
-                        .chain([
-                            a.source_table.as_ref(),
-                            a.sources.as_ref(),
-                            a.document_id.as_ref(),
-                        ])
-                        .flatten(),
-                );
+                need.extend(a.columns());
             }
             tables.push((&v.table, need));
         }
@@ -1007,18 +1008,20 @@ fn convert(
         } => {
             let key = take(*key_width);
             let values = take(props.len());
-            let acl_values = if *acl { take(6) } else { vec![] };
+            let acl_values = if *acl { take(6) } else { vec![Value::Null; 6] };
             if all_null(&key) {
                 return Ok(Out::Value(Value::Null));
             }
             let idx = label_index(label)?;
             // Every node a restricted reader gets is rechecked in Rust; a table without ACL
-            // columns is a node without ACL metadata.
+            // columns is a node without ACL metadata. Constant fields come from the mapping.
             if let Some(v) = visibility {
-                let (node_acl, doc) = if *acl {
-                    node_acl(&acl_values)
-                } else {
-                    (None, false)
+                let (node_acl, doc) = match m.nodes[idx].acl.as_ref() {
+                    Some(a) => (
+                        acl_with(a, &acl_values),
+                        !matches!(acl_values[5], Value::Null),
+                    ),
+                    None => (None, false),
                 };
                 if !v.is_visible(node_acl.as_ref(), doc) {
                     return Err(VirtualError::AclRecheck);

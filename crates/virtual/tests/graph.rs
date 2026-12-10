@@ -2087,3 +2087,172 @@ fn to_integer_of_text_truncates_like_the_stored_engine() {
         ]
     );
 }
+
+/// Products and customers whose every row carries one ACL, as columns (`uniform`) or as the
+/// mapping's constants (`constant`); `products` may be a view that fails when read.
+fn table_acl_graph(dir: &Path, constant: bool, products: &str) -> VirtualGraph {
+    let setup = format!(
+        "CREATE TABLE customers(customer_id BIGINT, name VARCHAR, a VARCHAR[], d VARCHAR[], c VARCHAR[]);
+         INSERT INTO customers VALUES (1,'Ana',['user:a','connector:c1'],['user:z'],['c1']),
+           (2,'Bo',['user:a','connector:c1'],['user:z'],['c1']), (3,NULL,['user:a','connector:c1'],['user:z'],['c1']);
+         CREATE TABLE order_lines(line_id BIGINT, customer_id BIGINT, sku VARCHAR, quantity BIGINT);
+         INSERT INTO order_lines VALUES (1,1,'A-1',2), (2,1,'A-1',3), (3,2,'B-2',1), (4,3,'Z-9',5);
+         {products}"
+    );
+    let acl = |allow: &str, deny: &str, cids: &str| {
+        if constant {
+            format!(
+                r#"{{"allow":{{"const":{allow}}},"deny":{{"const":{deny}}},"connector_ids":{{"const":{cids}}}}}"#
+            )
+        } else {
+            r#"{"allow":"a","deny":"d","connector_ids":"c"}"#.to_string()
+        }
+    };
+    let customers = acl(r#"["user:a","connector:c1"]"#, r#"["user:z"]"#, r#"["c1"]"#);
+    let products_acl = acl("[]", "[]", r#"["c2"]"#);
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":"PATH"}},"governed":true,
+ "nodes":[
+  {{"label":"Customer","table":"customers","key":["customer_id"],"properties":{{"name":"name"}},"acl":{customers}}},
+  {{"label":"Product","table":"products","key":["sku"],"properties":{{"name":"name"}},"acl":{products_acl}}}],
+ "edges":[{{"type":"BOUGHT","table":"order_lines","key":["line_id"],
+   "source":{{"label":"Customer","columns":["customer_id"]}},
+   "target":{{"label":"Product","columns":["sku"]}},
+   "properties":{{"quantity":"quantity"}}}}]}}"#
+    );
+    graph_in(dir, &setup, &json)
+}
+
+const UNIFORM_PRODUCTS: &str = "CREATE TABLE products(sku VARCHAR, name VARCHAR, a VARCHAR[], d VARCHAR[], c VARCHAR[]);
+ INSERT INTO products VALUES ('A-1','Anvil',[],[],['c2']), ('B-2','Bolt',[],[],['c2']), ('Z-9',NULL,[],[],['c2']);";
+
+fn table_acl_readers() -> Vec<Option<ReadVisibility>> {
+    let v = |p: &[&str], allowed: Option<&[&str]>, open: &[&str]| ReadVisibility {
+        open_connectors: open.iter().map(|s| s.to_string()).collect(),
+        ..vis(p, allowed)
+    };
+    vec![
+        None,
+        Some(ReadVisibility {
+            allow_all: true,
+            ..Default::default()
+        }),
+        Some(v(&["user:a"], None, &[])),
+        Some(v(&["user:b"], None, &[])),
+        Some(v(&["user:a", "user:z"], None, &[])),
+        Some(ReadVisibility {
+            deny_all: true,
+            ..vis(&["user:a"], None)
+        }),
+        Some(v(&["user:a"], Some(&["c1"]), &[])),
+        Some(v(&["user:a"], Some(&["c9"]), &[])),
+        Some(v(&["user:a"], Some(&["c1", "c2"]), &["c2"])),
+        Some(v(&["connector:c1"], Some(&["c1", "c2"]), &["c2"])),
+        Some(ReadVisibility {
+            entry_strict: true,
+            ..v(&["user:a"], Some(&["c1", "c2"]), &[])
+        }),
+    ]
+}
+
+const TABLE_ACL_QUERIES: &[&str] = &[
+    "MATCH (c:Customer) RETURN count(c)",
+    "MATCH (c:Customer) RETURN c ORDER BY c.customer_id",
+    "MATCH (c:Customer) RETURN c.name ORDER BY c.customer_id LIMIT 2",
+    "MATCH (c:Customer {customer_id: 2}) RETURN c.name",
+    "MATCH (p:Product) RETURN count(p), count(p.name)",
+    "MATCH (p:Product) RETURN p ORDER BY p.sku",
+    "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN c.customer_id, b, p.sku ORDER BY b.quantity",
+    "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) RETURN c.customer_id, p.sku ORDER BY c.customer_id, p.sku",
+    "MATCH (c:Customer)-[b:BOUGHT]->(p) WITH c, sum(b.quantity) AS q RETURN c.customer_id, q ORDER BY q",
+    "MATCH (n) RETURN n.name ORDER BY n.name",
+    "MATCH (n) RETURN n ORDER BY n.name LIMIT 3",
+    "MATCH ()-[r]->() RETURN count(r)",
+];
+
+/// A label whose ACL is all constants answers every reader exactly as the same values in
+/// every row's columns (the column path matches a stored graph: `oracle_*` tests).
+#[test]
+fn constant_acl_matches_the_same_acl_in_every_row() {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let uniform = table_acl_graph(d1.path(), false, UNIFORM_PRODUCTS);
+    let constant = table_acl_graph(d2.path(), true, UNIFORM_PRODUCTS);
+    let run = |g: &VirtualGraph, v: Option<&ReadVisibility>, q: &str| {
+        go(&mut g.begin(v).unwrap(), q, &[])
+            .map(|o| format!("{:?}", o.rows))
+            .map_err(|e| (e.code(), e.to_string()))
+    };
+    let mut diffs = vec![];
+    let mut rows = 0;
+    for v in table_acl_readers() {
+        for q in TABLE_ACL_QUERIES {
+            let (got, want) = (run(&constant, v.as_ref(), q), run(&uniform, v.as_ref(), q));
+            rows += want.as_ref().map_or(0, |w| w.len());
+            if got != want {
+                diffs.push(format!("{v:?}: {q}\n  got  {got:?}\n  want {want:?}"));
+            }
+        }
+    }
+    assert!(rows > 0);
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}
+
+/// A reader the constant ACL hides never reads the table: a `products` view that fails when
+/// scanned answers it with no row, and no error; a reader who may see it reads the view.
+#[test]
+fn a_hidden_constant_label_reads_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let failing = "CREATE VIEW products AS SELECT CAST(error('products was read') AS VARCHAR) AS sku,
+        'x' AS name, ['u']::VARCHAR[] AS a, ['u']::VARCHAR[] AS d, ['u']::VARCHAR[] AS c FROM range(3);";
+    let g = table_acl_graph(d.path(), true, failing);
+    let hidden = vis(&["user:a"], Some(&["c1"]));
+    for q in [
+        "MATCH (p:Product) RETURN count(p)",
+        "MATCH (p:Product {sku: 'A-1'}) RETURN p",
+        "MATCH (c:Customer)-[:BOUGHT]->(p:Product) RETURN count(*)",
+        "MATCH (n) RETURN count(n)",
+    ] {
+        let out = go(&mut g.begin(Some(&hidden)).unwrap(), q, &[]);
+        let out = out.unwrap_or_else(|e| panic!("{q}: {e}"));
+        let want = if q.contains("{sku") { 0 } else { 1 };
+        assert_eq!(out.rows.len(), want, "{q}");
+        if q.starts_with("MATCH (n)") {
+            assert_eq!(out.rows[0][0], int(3), "the customers only");
+        } else if want == 1 {
+            assert_eq!(out.rows[0][0], int(0), "{q}");
+        }
+    }
+    let seen = ReadVisibility {
+        open_connectors: vec!["c2".into()],
+        ..vis(&["user:a"], Some(&["c1", "c2"]))
+    };
+    let e = go(
+        &mut g.begin(Some(&seen)).unwrap(),
+        "MATCH (p:Product) RETURN count(p)",
+        &[],
+    )
+    .unwrap_err();
+    assert!(e.to_string().contains("products was read"), "{e}");
+}
+
+/// A reader who sees a constant-ACL label reads it with the unrestricted SQL (no per-row filter,
+/// so aggregates, LIMIT and key lookups push down as for the service); a hidden one reads no
+/// table at all.
+#[test]
+fn a_visible_constant_label_reads_as_unrestricted() {
+    let d = tempfile::tempdir().unwrap();
+    let g = table_acl_graph(d.path(), true, UNIFORM_PRODUCTS);
+    let sql = |v: Option<&ReadVisibility>, q: &str| {
+        let out = go(&mut g.begin(v).unwrap(), &format!("EXPLAIN {q}"), &[]).unwrap();
+        match &out.rows[0][3] {
+            Out::Value(Value::Str(s)) => s.clone(),
+            o => panic!("{o:?}"),
+        }
+    };
+    let q = "MATCH (c:Customer) WHERE c.customer_id = 2 RETURN count(c)";
+    let seen = vis(&["user:a"], None);
+    assert_eq!(sql(Some(&seen), q), sql(None, q));
+    assert!(!sql(Some(&seen), q).contains("bw_visible"));
+    let hidden = sql(Some(&vis(&["user:b"], None)), q);
+    assert!(!hidden.contains("\"customers\""), "{hidden}");
+}

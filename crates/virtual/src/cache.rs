@@ -8,7 +8,7 @@
 //! (the latest only) and runs after it. Across graphs, builds take turns through one gate.
 use crate::duck::{open_build, quote, DuckOptions, DuckSource, SourceTxn};
 use crate::error::VirtualError;
-use crate::mapping::VirtualMapping;
+use crate::mapping::{AclColumns, VirtualMapping};
 use crate::sql::quote_ident as ident;
 use crate::translate::{cache_edge_table, cache_node_table};
 use duckdb::Connection;
@@ -311,18 +311,7 @@ pub(crate) fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[S
     }
     let mut out = vec![];
     for v in &m.nodes {
-        let acl = v.acl.iter().flat_map(|a| {
-            [
-                Some(&a.allow),
-                a.deny.as_ref(),
-                a.connector_ids.as_ref(),
-                a.source_table.as_ref(),
-                a.sources.as_ref(),
-                a.document_id.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-        });
+        let acl = v.acl.iter().flat_map(AclColumns::columns);
         let cols = distinct(v.key.iter().chain(v.properties.values()).chain(acl));
         out.push((
             cache_node_table(&v.table),

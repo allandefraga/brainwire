@@ -1155,15 +1155,7 @@ fn warehouse_columns(all: &[(String, Table<'_>)]) -> BTreeMap<String, Vec<String
                 &v.properties,
                 v.acl
                     .iter()
-                    .flat_map(|a| {
-                        [
-                            Some(&a.allow),
-                            a.deny.as_ref(),
-                            a.connector_ids.as_ref(),
-                            a.source_table.as_ref(),
-                            a.sources.as_ref(),
-                        ]
-                    })
+                    .flat_map(|a| a.node_columns())
                     .flatten()
                     .collect(),
             ),

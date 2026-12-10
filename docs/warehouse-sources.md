@@ -291,7 +291,15 @@ setting. Add a selective filter (a key, an anchored start), raise the cap, or
 copy the table to files. An aggregate the warehouse computes fetches only its
 grouped rows, so the cap bounds the groups, not the table:
 `MATCH (n:Label) RETURN count(n)` reads one row. An aggregate kept local (a
-restricted reader, a string key, a join) still fetches the rows it reads.
+restricted reader of a label with ACL columns, a string key, a join) still
+fetches the rows it reads. A label with a table-level ACL (mapping constants)
+pushes the aggregate for every reader who may see it, and reads nothing for a
+reader who may not.
+
+The detailed message names the table and the cap, so it says how many rows
+exist. A restricted reader (anyone but an unrestricted principal) gets only
+`result too large; add a selective filter`, with the same code; the byte limit
+below answers it the same way.
 
 The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
 rows × row width per scan. Lower `virtual_warehouse_max_rows` for wide tables.

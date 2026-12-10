@@ -329,3 +329,61 @@ fn ontology_matches_the_oracle_shape() {
         ("Store", "Product")
     );
 }
+
+/// Constant ACL fields are copied like column ones, merged with the columns of the same table;
+/// a changed constant changes every row's hash, so materialize rewrites the stored ACL.
+#[test]
+fn rows_carry_constant_acl_and_its_hash() {
+    let fx = fixture();
+    let with = |cids: &str| {
+        let json = MAPPING.replace("PATH", &fx.path.to_string_lossy()).replace(
+            r#""connector_ids":"acl_cids","source_table":"src""#,
+            &format!(r#""connector_ids":{{"const":{cids}}},"sources":{{"const":["fed/stores"]}}"#),
+        );
+        VirtualMapping::from_json(&json).unwrap()
+    };
+    let (a, b) = (with(r#"["i1"]"#), with(r#"["i2"]"#));
+    let source = DuckSource::open(&a.source, &options()).unwrap();
+    let mut txn = source.begin(None).unwrap();
+    let ks = [r#"["BR",1]"#.to_string(), r#"["PT",2]"#.to_string()];
+    let mut stores = rows(&mut txn, &a, Table::Vertex(&a.nodes[0]), &ks).unwrap();
+    stores.sort_by(|x, y| x.key.cmp(&y.key));
+    let acl = stores[0].acl.as_ref().unwrap();
+    assert_eq!(acl.allow, ["user:a"]);
+    assert_eq!(acl.deny, ["user:z"]);
+    assert_eq!(acl.connector_ids, ["i1"]);
+    assert_eq!(acl.sources, ["fed/stores"]);
+    assert!(
+        stores[1].acl.is_none(),
+        "a NULL allow column still stamps no ACL"
+    );
+    let hashes = |m: &VirtualMapping, txn: &mut SourceTxn| -> Vec<u64> {
+        let mut k = keys(txn, m, Table::Vertex(&m.nodes[0])).unwrap();
+        k.sort_by(|x, y| x.key.cmp(&y.key));
+        k.iter().map(|r| r.hash).collect()
+    };
+    let (ha, hb) = (hashes(&a, &mut txn), hashes(&b, &mut txn));
+    assert!(ha.iter().zip(&hb).all(|(x, y)| x != y), "{ha:?} {hb:?}");
+    // A table whose ACL is all constants: every row carries it.
+    let json = MAPPING.replace("PATH", &fx.path.to_string_lossy()).replace(
+        r#""acl":{"allow":"title"}"#,
+        r#""acl":{"allow":{"const":[]},"connector_ids":{"const":["i1"]}}"#,
+    );
+    let m = VirtualMapping::from_json(&json).unwrap();
+    let products = rows(
+        &mut txn,
+        &m,
+        Table::Vertex(&m.nodes[1]),
+        &["A-1".into(), "B-2".into()],
+    )
+    .unwrap();
+    assert_eq!(products.len(), 2);
+    for p in products {
+        let acl = p.acl.unwrap();
+        assert!(
+            acl.allow.is_empty(),
+            "a constant [] is an empty list, not NULL"
+        );
+        assert_eq!(acl.connector_ids, ["i1"]);
+    }
+}

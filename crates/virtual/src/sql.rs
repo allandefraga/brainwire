@@ -93,6 +93,10 @@ pub(crate) enum SqlExpr {
     Bind(usize),
     Null,
     Bool(bool),
+    /// A string literal (mapping constants only; query values are binds). Only export (with
+    /// `duckdb`) builds one.
+    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
+    Text(String),
     /// `count(*)` argument.
     Star,
     Bin(BinOp, Box<SqlExpr>, Box<SqlExpr>),
@@ -282,6 +286,7 @@ impl Renderer {
             SqlExpr::Bool(true) => "TRUE".into(),
             SqlExpr::Bool(false) => "FALSE".into(),
             SqlExpr::Star => "*".into(),
+            SqlExpr::Text(t) => format!("'{}'", t.replace('\'', "''")),
             SqlExpr::Bin(BinOp::Xor, l, r) => {
                 // XOR is not a DuckDB operator; `<>` on booleans is null-propagating XOR.
                 format!("(({}) <> ({}))", self.expr(l), self.expr(r))

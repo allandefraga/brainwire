@@ -231,6 +231,7 @@ fn is_aggregate_free(e: &SqlExpr) -> bool {
         | SqlExpr::Bind(_)
         | SqlExpr::Null
         | SqlExpr::Bool(_)
+        | SqlExpr::Text(_)
         | SqlExpr::Star => true,
     }
 }
@@ -792,6 +793,7 @@ impl Rewrite<'_> {
             | SqlExpr::Bind(_)
             | SqlExpr::Null
             | SqlExpr::Bool(_)
+            | SqlExpr::Text(_)
             | SqlExpr::Star => true,
             SqlExpr::Bin(_, l, r) => self.expr(l) && self.expr(r),
             SqlExpr::Not(x)
@@ -818,7 +820,11 @@ impl Rewrite<'_> {
 fn binds_in(e: &mut SqlExpr, f: &mut dyn FnMut(&mut usize)) {
     match e {
         SqlExpr::Bind(n) => f(n),
-        SqlExpr::Column(..) | SqlExpr::Null | SqlExpr::Bool(_) | SqlExpr::Star => {}
+        SqlExpr::Column(..)
+        | SqlExpr::Null
+        | SqlExpr::Bool(_)
+        | SqlExpr::Text(_)
+        | SqlExpr::Star => {}
         SqlExpr::Bin(_, l, r) => {
             binds_in(l, f);
             binds_in(r, f);
@@ -908,19 +914,7 @@ fn mapped_columns(m: &VirtualMapping, table: &str) -> Vec<String> {
     for n in m.nodes.iter().filter(|n| n.table == table) {
         cols.extend(n.key.iter().chain(n.properties.values()).cloned());
         if let Some(a) = &n.acl {
-            cols.insert(a.allow.clone());
-            cols.extend(
-                [
-                    &a.deny,
-                    &a.connector_ids,
-                    &a.source_table,
-                    &a.sources,
-                    &a.document_id,
-                ]
-                .into_iter()
-                .flatten()
-                .cloned(),
-            );
+            cols.extend(a.columns().cloned());
         }
     }
     for e in m.edges.iter().filter(|e| e.table == table) {

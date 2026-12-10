@@ -126,14 +126,8 @@ fn acl_wanted(a: &AclColumns) -> Vec<Wanted<'_>> {
             any,
         }
     }
-    let mut v = vec![w(&a.allow, true, false)];
-    for c in [&a.deny, &a.connector_ids, &a.sources]
-        .into_iter()
-        .flatten()
-    {
-        v.push(w(c, true, false));
-    }
-    if let Some(c) = &a.source_table {
+    let mut v: Vec<_> = a.list_columns().map(|c| w(c, true, false)).collect();
+    if let Some(c) = a.node_columns()[3] {
         v.push(w(c, false, false));
     }
     if let Some(c) = &a.document_id {

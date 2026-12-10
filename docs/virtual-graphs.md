@@ -324,8 +324,10 @@ stored graph: comparisons, `STARTS WITH`, `toLower`, keys and `entity_id` all
 see the text a query returns (`2024-03-05`, `2024-03-05T01:02:03.5`; a
 `TIMESTAMPTZ` is UTC with a `Z` suffix, `2024-03-04T23:02:03Z`).
 
-A graph with `"governed": true` must declare `acl` columns for every label; an
-ungoverned graph must declare none (see [permissions](#6-permissions)).
+A graph with `"governed": true` must declare `acl` for every label; an
+ungoverned graph must declare none (see [permissions](#6-permissions)). Each
+`acl` field but `document_id` is a column name or a constant the same for every
+row, `{"const": ...}` (a list of strings; a string for `source_table`).
 
 ## 3. Create and check
 
@@ -403,6 +405,39 @@ when both endpoints are.
 - An **ungoverned** graph has no ACL columns at all, so, like a stored node
   without ACL metadata, every row is invisible to restricted readers. Use it for
   data that only unrestricted principals read.
+
+### Table-level ACL (constants)
+
+A table whose grants apply to the whole table (a federated warehouse table)
+needs no ACL column: declare the values in the mapping. Fields mix freely; an
+absent optional field is empty.
+
+```json
+"acl": {"allow": {"const": ["group:i:analysts", "user:i:ana@x.com", "connector:i"]},
+        "deny": {"const": []},
+        "connector_ids": {"const": ["i"]},
+        "sources": {"const": ["fed/orders"]}}
+```
+
+- A constant `[]` is an empty list, never NULL: `allow: {"const": []}` with
+  `connector_ids` is visible to a reader whose open connectors cover them, and
+  hidden from every other restricted reader. (A NULL `allow` column hides the
+  row from every restricted reader.)
+- Constants are checked at `create` like stored ACL metadata: at most 5000
+  non-empty strings of at most 256 bytes each.
+- When **every** field of a label is a constant, the rule is decided once per
+  query, at plan time. A reader it hides gets no row of the label and nothing
+  is read: no scan, no warehouse statement, no error or row-cap message about
+  the table, so neither its existence nor its size reaches the reader. A reader
+  it shows reads the label exactly as an unrestricted reader: no per-row
+  filter, so aggregates, `LIMIT` and key lookups are pushed to a warehouse the
+  same way (`MATCH (o:Order) RETURN count(o)` reads one row). A relationship
+  stays visible only when both of its ends are.
+- When some fields are columns, the constants are the same literal on every
+  row of the per-row filter.
+- `vgraph materialize` copies the constants into each stored node's ACL, merged
+  with any column field, as it copies column ACLs; they are part of each row's
+  hash, so a changed constant rewrites every node's ACL on the next run.
 
 See [node ACL](node-acl.md).
 

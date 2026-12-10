@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use brainwire_core::acl::NodeAcl;
 use brainwire_core::value::Value;
 use serde::{Deserialize, Serialize};
 
@@ -399,20 +400,132 @@ pub struct VertexTable {
     pub acl: Option<AclColumns>,
 }
 
+/// A node table's ACL. Each field but `document_id` is a column of the table or a constant,
+/// the same value for every row (`{"const": [...]}`, docs/virtual-graphs.md section 6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AclColumns {
-    pub allow: String,
+    pub allow: AclField<Vec<String>>,
     #[serde(default)]
-    pub deny: Option<String>,
+    pub deny: Option<AclField<Vec<String>>>,
     #[serde(default)]
-    pub connector_ids: Option<String>,
+    pub connector_ids: Option<AclField<Vec<String>>>,
     #[serde(default)]
-    pub source_table: Option<String>,
+    pub source_table: Option<AclField<String>>,
     #[serde(default)]
-    pub sources: Option<String>,
+    pub sources: Option<AclField<Vec<String>>>,
     #[serde(default)]
     pub document_id: Option<String>,
+}
+
+/// One ACL field: a column name, or `{"const": value}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, expecting = "a column name or {\"const\": value}")]
+pub enum AclField<T> {
+    Column(String),
+    Const(AclConst<T>),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclConst<T> {
+    #[serde(rename = "const")]
+    pub value: T,
+}
+
+impl<T> AclField<T> {
+    pub fn column(&self) -> Option<&String> {
+        match self {
+            Self::Column(c) => Some(c),
+            Self::Const(_) => None,
+        }
+    }
+
+    fn constant(&self) -> Option<&T> {
+        match self {
+            Self::Column(_) => None,
+            Self::Const(c) => Some(&c.value),
+        }
+    }
+}
+
+fn column_of<T>(f: &Option<AclField<T>>) -> Option<&String> {
+    f.as_ref().and_then(AclField::column)
+}
+
+fn list_of(f: &Option<AclField<Vec<String>>>) -> Option<Value> {
+    let l = f.as_ref()?.constant()?;
+    Some(Value::List(l.iter().cloned().map(Value::Str).collect()))
+}
+
+impl AclColumns {
+    /// The columns of the five `NodeAcl` fields (`allow, deny, connector_ids, source_table,
+    /// sources`); `None` where the field is absent or a constant.
+    pub fn node_columns(&self) -> [Option<&String>; 5] {
+        [
+            self.allow.column(),
+            column_of(&self.deny),
+            column_of(&self.connector_ids),
+            column_of(&self.source_table),
+            column_of(&self.sources),
+        ]
+    }
+
+    /// Every column the ACL reads: the `NodeAcl` ones, then `document_id`.
+    pub fn columns(&self) -> impl Iterator<Item = &String> {
+        self.node_columns()
+            .into_iter()
+            .chain([self.document_id.as_ref()])
+            .flatten()
+    }
+
+    /// The list columns (`allow, deny, connector_ids, sources`).
+    pub fn list_columns(&self) -> impl Iterator<Item = &String> {
+        let [a, d, c, _, s] = self.node_columns();
+        [a, d, c, s].into_iter().flatten()
+    }
+
+    /// The constant fields as the values a row would hold, in `node_columns` order (a list, or
+    /// the `source_table` text); `None` where the field is a column or absent.
+    pub fn constants(&self) -> [Option<Value>; 5] {
+        let text = self.source_table.as_ref().and_then(AclField::constant);
+        [
+            list_of(&Some(self.allow.clone())),
+            list_of(&self.deny),
+            list_of(&self.connector_ids),
+            text.map(|t| Value::Str(t.clone())),
+            list_of(&self.sources),
+        ]
+    }
+
+    /// The ACL of every row when no field reads a column: one decision per table.
+    pub fn constant(&self) -> Option<NodeAcl> {
+        if self.columns().next().is_some() {
+            return None;
+        }
+        Some(self.const_acl())
+    }
+
+    /// The constant fields as a `NodeAcl` (an absent or column field is empty).
+    fn const_acl(&self) -> NodeAcl {
+        let list = |f: &Option<AclField<Vec<String>>>| {
+            f.as_ref()
+                .and_then(AclField::constant)
+                .cloned()
+                .unwrap_or_default()
+        };
+        NodeAcl {
+            allow: list(&Some(self.allow.clone())),
+            deny: list(&self.deny),
+            connector_ids: list(&self.connector_ids),
+            source_table: self
+                .source_table
+                .as_ref()
+                .and_then(AclField::constant)
+                .cloned(),
+            sources: list(&self.sources),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -686,12 +799,10 @@ impl VirtualMapping {
                     ));
                 }
                 (Some(a), true) => {
-                    check_columns(std::slice::from_ref(&a.allow))?;
-                    let optional = [&a.deny, &a.connector_ids, &a.source_table, &a.sources]
-                        .into_iter()
-                        .chain([&a.document_id])
-                        .flatten();
-                    optional.into_iter().try_for_each(|c| ident("column", c))?;
+                    a.columns().try_for_each(|c| ident("column", c))?;
+                    a.const_acl()
+                        .validate()
+                        .map_err(|e| MappingError(format!("{}: acl constants: {e}", n.label)))?;
                 }
                 (None, false) => {}
             }
@@ -816,12 +927,18 @@ mod tests {
         assert_eq!(c.key, vec!["id"]);
         assert_eq!(c.properties["name"], "full_name");
         let acl = c.acl.as_ref().unwrap();
-        assert_eq!(acl.allow, "acl_allow");
-        assert_eq!(acl.deny.as_deref(), Some("acl_deny"));
-        assert_eq!(acl.connector_ids.as_deref(), Some("acl_cids"));
-        assert_eq!(acl.source_table.as_deref(), Some("src_table"));
-        assert_eq!(acl.sources.as_deref(), Some("src_list"));
-        assert_eq!(acl.document_id.as_deref(), Some("doc_id"));
+        let cols: Vec<&String> = acl.columns().collect();
+        assert_eq!(
+            cols,
+            [
+                "acl_allow",
+                "acl_deny",
+                "acl_cids",
+                "src_table",
+                "src_list",
+                "doc_id"
+            ]
+        );
         let o = m.vertex("Order").unwrap();
         assert_eq!(o.acl.as_ref().unwrap().deny, None);
         let e = m.edge("PLACED").unwrap();
@@ -1022,6 +1139,71 @@ mod tests {
         v["nodes"][0]["acl"] = serde_json::Value::Null;
         v["governed"] = false.into();
         assert!(parse(v).is_ok());
+    }
+
+    #[test]
+    fn acl_fields_take_a_constant_per_field() {
+        let mut v = example();
+        v["nodes"][1]["acl"] = serde_json::json!({
+            "allow": {"const": ["group:i:analysts", "connector:i"]},
+            "deny": {"const": []},
+            "connector_ids": "acl_cids",
+            "sources": {"const": ["fed/orders"]},
+            "source_table": {"const": "fed/orders"}
+        });
+        let m = parse(v.clone()).unwrap();
+        let a = m.vertex("Order").unwrap().acl.as_ref().unwrap();
+        assert_eq!(
+            a.node_columns(),
+            [None, None, Some(&"acl_cids".to_string()), None, None]
+        );
+        assert_eq!(a.constant(), None, "a column field makes the ACL per row");
+        // Round trip keeps the form of each field.
+        let back = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            back["nodes"][1]["acl"]["deny"],
+            serde_json::json!({"const": []})
+        );
+        assert_eq!(back["nodes"][1]["acl"]["connector_ids"], "acl_cids");
+        v["nodes"][1]["acl"]["connector_ids"] = serde_json::json!({"const": ["i"]});
+        let m = parse(v.clone()).unwrap();
+        let k = m
+            .vertex("Order")
+            .unwrap()
+            .acl
+            .as_ref()
+            .unwrap()
+            .constant()
+            .unwrap();
+        assert_eq!(k.allow, ["group:i:analysts", "connector:i"]);
+        assert!(k.deny.is_empty());
+        assert_eq!(k.connector_ids, ["i"]);
+        assert_eq!(k.source_table.as_deref(), Some("fed/orders"));
+        assert_eq!(k.sources, ["fed/orders"]);
+        // An absent optional field is empty; a constant `[]` is an empty list, never NULL.
+        v["nodes"][1]["acl"] = serde_json::json!({"allow": {"const": []}});
+        let m = parse(v.clone()).unwrap();
+        let k = m
+            .vertex("Order")
+            .unwrap()
+            .acl
+            .as_ref()
+            .unwrap()
+            .constant()
+            .unwrap();
+        assert_eq!(k, brainwire_core::acl::NodeAcl::default());
+        for bad in [
+            serde_json::json!({"allow": {"const": null}}),
+            serde_json::json!({"allow": {"const": [""]}}),
+            serde_json::json!({"allow": {"const": ["a"], "other": 1}}),
+            serde_json::json!({"allow": {"const": "a"}}),
+            serde_json::json!({"allow": "acl_allow", "source_table": {"const": ["a"]}}),
+            serde_json::json!({"allow": "acl_allow", "document_id": {"const": "a"}}),
+            serde_json::json!({"allow": {"const": ["x".repeat(257)]}}),
+        ] {
+            v["nodes"][1]["acl"] = bad.clone();
+            assert!(parse(v.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]

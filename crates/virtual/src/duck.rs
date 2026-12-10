@@ -817,6 +817,7 @@ impl DuckSource {
             stamps: String::new(),
             remote: self.remote.as_ref().map(|r| r.session()),
             deny_all: visibility.is_some_and(|v| v.deny_all),
+            restricted: visibility.is_some_and(|v| !v.sees_everything()),
         };
         let body = visibility.and_then(visible_sql).unwrap_or_else(|| {
             format!(
@@ -870,6 +871,8 @@ pub struct SourceTxn {
     /// A reader who sees nothing: a warehouse scan is never sent (every row would be filtered,
     /// and the cap error would tell how many rows match).
     deny_all: bool,
+    /// A reader who may not see every row: a scan over the row cap fails without its count.
+    restricted: bool,
 }
 
 impl Drop for SourceTxn {
@@ -1316,7 +1319,15 @@ impl SourceTxn {
                 }
             }
             let session = self.remote.as_mut().expect("checked above");
-            session.fetch(&self.conn, s, extra, stop, lease)?;
+            let restricted = self.restricted;
+            session
+                .fetch(&self.conn, s, extra, stop, lease)
+                .map_err(|e| match e {
+                    VirtualError::TooLarge(_) if restricted => {
+                        VirtualError::TooLarge(crate::error::RESULT_TOO_LARGE.into())
+                    }
+                    e => e,
+                })?;
             done[i] = true;
         }
         Ok(())

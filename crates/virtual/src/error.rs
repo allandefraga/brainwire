@@ -43,7 +43,14 @@ pub enum VirtualError {
     /// A warehouse source refused the read: too many rows, bad credentials, an unreadable type.
     #[error("warehouse: {0}")]
     Warehouse(String),
+    /// A warehouse scan over the row cap or the byte limit. A restricted reader gets
+    /// [`RESULT_TOO_LARGE`] instead: the detail would tell how many rows it cannot see.
+    #[error("warehouse: {0}")]
+    TooLarge(String),
 }
+
+/// What a restricted reader learns of a scan over the row cap or the byte limit.
+pub const RESULT_TOO_LARGE: &str = "result too large; add a selective filter";
 
 /// Lets callers that report errors as text pass their own errors through a streaming callback.
 impl From<VirtualError> for String {
@@ -64,7 +71,9 @@ impl VirtualError {
             Self::Arithmetic(_) => "Neo.ClientError.Statement.ArithmeticError",
             // A bad mapping or missing extension fails the same way every time: drivers retry
             // transient codes, so this one must be a client error.
-            Self::Mapping(_) | Self::Warehouse(_) => "Neo.ClientError.Statement.ArgumentError",
+            Self::Mapping(_) | Self::Warehouse(_) | Self::TooLarge(_) => {
+                "Neo.ClientError.Statement.ArgumentError"
+            }
             Self::Source(_) => "Neo.TransientError.General.DatabaseUnavailable",
             Self::Procedure(e) => match e {
                 ExecError::Syntax(_) | ExecError::Unsupported(_) => {

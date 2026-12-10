@@ -1723,6 +1723,52 @@ fn each_attached_graph_has_its_own_grant() {
     }
 }
 
+/// `db.labels()` and `db.relationshipTypes()` list the virtual labels, relationship types and
+/// links of the attached graphs the reader may read, and nothing of the others.
+#[test]
+fn catalog_names_list_the_readable_attached_graphs() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_desk(&mut fx);
+    let db = fx.dbs().get("crm").unwrap();
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    let names = |grant: &dyn Fn(&str) -> bool, q: &str| -> Vec<String> {
+        QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(attached.begin_with(None, grant)))
+            .run(q, &BTreeMap::new())
+            .map(rows)
+            .unwrap()
+    };
+    let all = |_: &str| true;
+    let lake = |g: &str| g == "lake";
+    let has = |names: &[String], n: &str| names.contains(&format!("Str({n:?})"));
+    let labels = names(&all, "CALL db.labels() YIELD label RETURN label");
+    for l in ["Customer", "Order", "Ticket"] {
+        assert!(has(&labels, l), "{l}: {labels:?}");
+    }
+    let types = names(
+        &all,
+        "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
+    );
+    for t in ["PLACED_BY", "FILED_BY", "CONTAINS"] {
+        assert!(has(&types, t), "{t}: {types:?}");
+    }
+    let labels = names(&lake, "CALL db.labels() YIELD label RETURN label");
+    assert!(
+        has(&labels, "Order") && !has(&labels, "Ticket"),
+        "{labels:?}"
+    );
+    let types = names(
+        &lake,
+        "CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType",
+    );
+    assert!(
+        has(&types, "PLACED_BY") && has(&types, "CONTAINS"),
+        "{types:?}"
+    );
+    assert!(!has(&types, "FILED_BY"), "{types:?}");
+}
+
 /// An attached graph whose source is down at start: queries reading it fail with
 /// DatabaseUnavailable naming it (the other attached graph and the stored graph still run),
 /// `hgraph status` says so, and once the source is back a later query opens it, no restart.
@@ -2002,6 +2048,207 @@ fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
     }
 }
 
+/// One table-level ACL for every row of the lake's three labels: constants in the virtual
+/// mapping, and the same values set on each stored node of the oracle.
+fn constant_acl(fx: &mut Fx, allow: &[&str], deny: &[&str], cids: &[&str]) {
+    let acl = serde_json::json!({
+        "allow": {"const": allow},
+        "deny": {"const": deny},
+        "connector_ids": {"const": cids},
+    });
+    let data = fx.config.server.data_dir.clone();
+    fx.dbs = None;
+    let mut m = brainwire_virtual::catalog::load_one(&data, "lake").unwrap();
+    for n in &mut m.nodes {
+        n.acl = Some(serde_json::from_value(acl.clone()).unwrap());
+    }
+    brainwire_virtual::catalog::remove(&data, "lake").unwrap();
+    brainwire_virtual::catalog::save(&data, "lake", &m).unwrap();
+    let quoted = |l: &[&str]| {
+        l.iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let oracle = dbs.get("oracle").unwrap();
+        let ids = ORDERS
+            .iter()
+            .map(|o| ("Order", o.0))
+            .chain(ITEMS.iter().map(|i| ("Item", i.0)))
+            .chain(PAYMENTS.iter().map(|p| ("Payment", p.0)));
+        for (label, id) in ids {
+            run_stored(
+                &oracle,
+                &format!(
+                    "CALL db.setNodeAcl({{label:'{label}', entityId:'{id}', allow:[{}], deny:[{}], connectorIds:[{}]}})",
+                    quoted(allow),
+                    quoted(deny),
+                    quoted(cids)
+                ),
+            );
+        }
+    }
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+}
+
+/// Readers of a table-level ACL: unrestricted, allowed, deny-all, denied, allow-all, and gated
+/// by the connector (allowed, refused, and open with no principal of the table).
+fn constant_acl_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
+    let mut out = readers();
+    let alice = out[1].1.clone().unwrap();
+    let gated = |connectors: &[&str], open: &[&str], principals: &[&str]| ReadVisibility {
+        principals: principals.iter().map(|s| s.to_string()).collect(),
+        allowed_connectors: Some(connectors.iter().map(|s| s.to_string()).collect()),
+        open_connectors: open.iter().map(|s| s.to_string()).collect(),
+        ..alice.clone()
+    };
+    let denied = ReadVisibility {
+        principals: vec!["mallory".into()],
+        ..alice.clone()
+    };
+    let all = ReadVisibility {
+        allow_all: true,
+        ..alice.clone()
+    };
+    out.push(("denied", Some(denied)));
+    out.push(("allow-all", Some(all)));
+    out.push(("connector", Some(gated(&["i1"], &[], &["alice"]))));
+    out.push(("other-connector", Some(gated(&["i2"], &[], &["alice"]))));
+    out.push(("open-connector", Some(gated(&["i1"], &["i1"], &["nobody"]))));
+    out
+}
+
+/// A table-level (constant) ACL answers every reader exactly as the same values stored on
+/// each node: an ACL naming principals, an unresolved one (`[]`) open by its connector, and
+/// one with a deny.
+fn constant_acl_oracle(kind: Kind) {
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
+    let cases: [Case; 3] = [
+        (&["alice", "connector:i1"], &[], &["i1"]),
+        (&[], &[], &["i1"]),
+        (&["alice", "mallory"], &["mallory"], &["i1"]),
+    ];
+    for (allow, deny, cids) in cases {
+        let Some(mut fx) = fixture(kind) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        constant_acl(&mut fx, allow, deny, cids);
+        let params = corpus_params();
+        let mut diffs = vec![];
+        let mut seen = 0;
+        for (reader, visibility) in constant_acl_readers() {
+            for q in CORPUS
+                .iter()
+                .chain(AGG_CORPUS)
+                .chain(UNTYPED_CORPUS)
+                .chain(TWO_HOP_CORPUS)
+            {
+                let want = run(&fx, "oracle", q, &params, visibility.clone())
+                    .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+                let got = run(&fx, "crm", q, &params, visibility.clone())
+                    .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+                seen += want.len();
+                if got != want {
+                    diffs.push(format!(
+                        "{allow:?} {reader}: {q}\n  got  {got:?}\n  want {want:?}"
+                    ));
+                }
+            }
+        }
+        assert!(seen > 0, "nothing came back: the comparison proves nothing");
+        assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    }
+}
+
+#[test]
+fn constant_acl_oracle_duckdb_file() {
+    constant_acl_oracle(Kind::File);
+}
+
+#[test]
+fn warehouse_constant_acl_oracle_redshift() {
+    constant_acl_oracle(Kind::Redshift);
+}
+
+#[test]
+fn warehouse_constant_acl_oracle_databricks() {
+    constant_acl_oracle(Kind::Databricks);
+}
+
+/// A table-level ACL is decided once per label: a reader who sees the table pushes its
+/// aggregate as the service does (a count over more rows than the cap answers), and a reader
+/// who does not gets the oracle's answer while no statement reads the table. A capped scan
+/// answers a restricted reader without the cap or the table. Run alone by `warehouse_it.sh`
+/// (the row cap is process-wide).
+#[test]
+fn capped_constant_acl_pushes_or_skips_the_scan() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(mut fx) = fixture_with(kind, |c| c.server.virtual_warehouse_max_rows = 5000)
+        else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        more_orders(&fx, kind, 6000);
+        constant_acl(&mut fx, &["alice"], &[], &["i1"]);
+        let p = BTreeMap::new();
+        let alice = readers()[1].1.clone();
+        let mallory = constant_acl_readers()[3].1.clone();
+        let orders_statements = |before: usize| -> Vec<String> {
+            warehouse_statements(kind)[before..]
+                .iter()
+                .filter(|s| s.contains("orders"))
+                .cloned()
+                .collect()
+        };
+        let count = "MATCH (o:Order) RETURN count(o) AS n";
+        for v in [None, alice.clone()] {
+            let before = warehouse_statements(kind).len();
+            assert_eq!(
+                run(&fx, "crm", count, &p, v.clone()).unwrap(),
+                ["Int(6009)"]
+            );
+            let pushed = orders_statements(before)
+                .iter()
+                .any(|s| s.to_lowercase().contains("count("));
+            assert!(pushed, "{v:?}: the count was not pushed");
+        }
+        let before = warehouse_statements(kind).len();
+        for q in [
+            count,
+            "MATCH (o:Order) RETURN o.amount AS a",
+            "MATCH (o:Order {entity_id:'o1'}) RETURN o",
+            "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(*) AS n",
+        ] {
+            let got = run(&fx, "crm", q, &p, mallory.clone()).unwrap();
+            assert_eq!(
+                got,
+                run(&fx, "oracle", q, &p, mallory.clone()).unwrap(),
+                "{q}"
+            );
+        }
+        assert_eq!(orders_statements(before), Vec::<String>::new());
+        // Over the cap: the detail for the service, a generic answer for a restricted reader.
+        let wide = "MATCH (o:Order) RETURN o.amount AS a";
+        let detail = run(&fx, "crm", wide, &p, None).unwrap_err().to_string();
+        assert!(
+            detail.contains("virtual_warehouse_max_rows (5000)"),
+            "{detail}"
+        );
+        let generic = run(&fx, "crm", wide, &p, alice).unwrap_err();
+        let text = generic.to_string();
+        assert!(text.contains("result too large"), "{text}");
+        assert!(!text.contains("5000") && !text.contains("orders"), "{text}");
+        assert!(
+            matches!(&generic, ExecError::External { code, .. }
+                if *code == "Neo.ClientError.Statement.ArgumentError"),
+            "{generic:?}"
+        );
+    }
+}
+
 /// `MATCH (n) ... LIMIT` over an attached warehouse table larger than the row cap answers: the
 /// LIMIT reaches each table's scan, one branch per label. Run alone by `warehouse_it.sh` (the
 /// row cap is process-wide).
@@ -2026,6 +2273,42 @@ fn capped_platform_limit_on_a_warehouse_answers() {
     ]);
 }
 
+/// Adds `n` orders without an ACL to a warehouse fixture's orders table.
+fn more_orders(fx: &Fx, kind: Kind, n: usize) {
+    let schema = fx.schema.clone().unwrap();
+    let var = |k: &str| std::env::var(k).unwrap();
+    if kind == Kind::Redshift {
+        sh(
+            std::process::Command::new("docker").args([
+                "exec",
+                "-i",
+                &var("WH_PG_CONTAINER"),
+                "psql",
+                "-q",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ]),
+            &format!(
+                "INSERT INTO {schema}.orders SELECT 'ox' || i, 'x' || i, 'ok', i, NULL \
+                 FROM generate_series(1, {n}) i;"
+            ),
+        );
+    } else {
+        let body = serde_json::json!({
+            "table": format!("{schema}.orders"),
+            "sql": format!("INSERT INTO {{t}} SELECT 'ox' || i, 'x' || i, 'ok', i, NULL FROM range(1, {}) r(i)", n + 1),
+        })
+        .to_string();
+        let url = format!("http://{}/mock/commit", var("WH_DATABRICKS_HOST"));
+        sh(
+            std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+            &body,
+        );
+    }
+}
+
 /// Runs `queries` (each returns 300 rows, or one `count` of 300) on each warehouse with a row
 /// cap of 5000 and 6000 more orders: they answer only when the LIMIT reaches the scan.
 fn capped_limit(queries: &[&str]) {
@@ -2034,38 +2317,7 @@ fn capped_limit(queries: &[&str]) {
             eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
             return;
         };
-        let schema = fx.schema.clone().unwrap();
-        let var = |k: &str| std::env::var(k).unwrap();
-        if kind == Kind::Redshift {
-            sh(
-                std::process::Command::new("docker").args([
-                    "exec",
-                    "-i",
-                    &var("WH_PG_CONTAINER"),
-                    "psql",
-                    "-q",
-                    "-U",
-                    "postgres",
-                    "-v",
-                    "ON_ERROR_STOP=1",
-                ]),
-                &format!(
-                    "INSERT INTO {schema}.orders SELECT 'ox' || i, 'x' || i, 'ok', i, NULL \
-                     FROM generate_series(1, 6000) i;"
-                ),
-            );
-        } else {
-            let body = serde_json::json!({
-                "table": format!("{schema}.orders"),
-                "sql": "INSERT INTO {t} SELECT 'ox' || i, 'x' || i, 'ok', i, NULL FROM range(1, 6001) r(i)",
-            })
-            .to_string();
-            let url = format!("http://{}/mock/commit", var("WH_DATABRICKS_HOST"));
-            sh(
-                std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
-                &body,
-            );
-        }
+        more_orders(&fx, kind, 6000);
         let p = BTreeMap::new();
         for q in queries {
             let got = run(&fx, "crm", q, &p, None)

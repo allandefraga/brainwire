@@ -161,15 +161,18 @@ impl Reader {
     }
 }
 
-/// The ACL columns that become a `NodeAcl` (`document_id` does not).
-fn acl_cols(a: &AclColumns) -> [Option<&String>; 5] {
-    [
-        Some(&a.allow),
-        a.deny.as_ref(),
-        a.connector_ids.as_ref(),
-        a.source_table.as_ref(),
-        a.sources.as_ref(),
-    ]
+/// The hashed ACL fields (`document_id` is not): each column, and each constant as text, so a
+/// changed constant changes the hash. An absent field adds nothing.
+fn acl_exprs(a: &AclColumns, r: &Reader) -> Vec<SqlExpr> {
+    a.node_columns()
+        .into_iter()
+        .zip(a.constants())
+        .filter_map(|(c, k)| match (c, k) {
+            (Some(c), _) => Some(r.col(c)),
+            (None, Some(k)) => Some(SqlExpr::Text(format!("{k:?}"))),
+            (None, None) => None,
+        })
+        .collect()
 }
 
 /// The mapped table at the transaction's snapshot, or `relation` (a temporary table with the
@@ -194,7 +197,7 @@ fn endpoints(t: Table<'_>, r: &Reader) -> Vec<SqlExpr> {
 fn hashed(t: Table<'_>, r: &Reader) -> Vec<SqlExpr> {
     let mut v: Vec<SqlExpr> = t.props().iter().map(|(_, c)| r.col(c)).collect();
     if let Some(a) = t.acl() {
-        v.extend(acl_cols(a).into_iter().flatten().map(|c| r.col(c)));
+        v.extend(acl_exprs(a, r));
     }
     v.extend(endpoints(t, r));
     v
@@ -320,8 +323,9 @@ pub fn full_rows_from<E: From<VirtualError>>(
     let mut exprs = vec![r.id(table.key())];
     exprs.extend(props.iter().map(|(_, c)| r.col(c)));
     if let Some(a) = acl {
+        // Constants are filled in below, from the mapping.
         exprs.extend(
-            acl_cols(a)
+            a.node_columns()
                 .into_iter()
                 .map(|c| c.map_or(SqlExpr::Null, |c| r.col(c))),
         );
@@ -363,7 +367,7 @@ pub fn full_rows_from<E: From<VirtualError>>(
     let acl_at = 1 + props.len();
     let end_at = acl_at + if acl.is_some() { 5 } else { 0 };
     txn.for_each(&sql, &[], &mut |row: Vec<Value>| {
-        let node_acl = acl.and_then(|_| crate::graph::acl_of(&row[acl_at..acl_at + 5]));
+        let node_acl = acl.and_then(|a| crate::graph::acl_with(a, &row[acl_at..acl_at + 5]));
         f(FullRow {
             key: text(&row[0]).unwrap_or_default(),
             props: props
