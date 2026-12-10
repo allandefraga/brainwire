@@ -66,6 +66,9 @@ pub struct TranslateOptions {
     pub uncached: BTreeSet<String>,
     /// Hybrid graphs: the keys a stored endpoint ([`STORED_TABLE`]) is restricted to.
     pub stored_keys: Option<StoredKeys>,
+    /// Hybrid graphs: the variable of the stored endpoint `stored_keys` restricts (a fragment
+    /// may reach another stored endpoint, which stays open); `None`: every one.
+    pub stored_var: Option<String>,
     /// Warehouse sources: every reference to one of these tables becomes a scan (`pushdown`).
     pub warehouse: BTreeSet<String>,
     /// The values of a hybrid fragment's key table, pushed to a warehouse as `IN` lists.
@@ -1941,7 +1944,12 @@ impl<'a> Cx<'a> {
                 for c in cols {
                     self.wh.push(SqlExpr::IsNull(bx(col(ea, c)), true));
                 }
-                match &self.opts.stored_keys {
+                let keyed = self
+                    .opts
+                    .stored_var
+                    .as_ref()
+                    .is_none_or(|v| np.var.as_ref() == Some(v));
+                match self.opts.stored_keys.as_ref().filter(|_| keyed) {
                     Some(StoredKeys::Binds(keys)) => {
                         let list = keys.iter().map(|k| self.bind(k.clone())).collect();
                         self.wh.push(SqlExpr::In(bx(col(ea, &cols[0])), list));

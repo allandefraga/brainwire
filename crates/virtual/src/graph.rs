@@ -251,6 +251,7 @@ impl VirtualTxn {
         extra: &FragmentExtra,
         keys: Option<StoredKeys>,
         key_values: Vec<Value>,
+        stored_var: Option<&str>,
     ) -> TranslateOptions {
         let g = &self.graph;
         let mut column_types = g.column_types.clone();
@@ -269,6 +270,7 @@ impl VirtualTxn {
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
             uncached: extra.uncached.clone(),
             stored_keys: keys,
+            stored_var: stored_var.map(str::to_string),
             warehouse: g.warehouse.clone(),
             key_values,
             // A hybrid fragment's aggregates stay local (its key lists come in batches); a
@@ -287,30 +289,30 @@ impl VirtualTxn {
     }
 
     /// A hybrid fragment's SQL, its source kind and pinned snapshot, without running it. Keys
-    /// show as the key table, never as values; `integer`: the link's stored-key column is an
-    /// integer (as for `run_mapped`).
+    /// (of the stored endpoint `keyed` names) show as the key table, never as values;
+    /// `integer`: the link's stored-key column is an integer (as for `run_mapped`).
     pub fn explain_mapped(
         &self,
         mapping: &VirtualMapping,
         extra: &FragmentExtra,
         query: &Query,
         params: &BTreeMap<String, Value>,
-        keyed: bool,
+        keyed: Option<&str>,
         integer: bool,
     ) -> Result<(String, Option<u64>, String), VirtualError> {
-        let keys = keyed.then(|| StoredKeys::Table("temp.main.bw_keys".into()));
+        let keys = keyed.map(|_| StoredKeys::Table("temp.main.bw_keys".into()));
         // A warehouse scan shows its key list as one placeholder, of the column's kind (a list
         // that does not fit the column is not pushed).
         let values = match (keyed, integer) {
-            (false, _) => vec![],
-            (true, true) => vec![Value::Int(0)],
-            (true, false) => vec![Value::Str("…".into())],
+            (None, _) => vec![],
+            (Some(_), true) => vec![Value::Int(0)],
+            (Some(_), false) => vec![Value::Str("…".into())],
         };
         let t = translate(
             query,
             mapping,
             params,
-            &self.mapped_options(extra, keys, values),
+            &self.mapped_options(extra, keys, values, keyed),
         )
         .map_err(translate_error)?;
         let sql = t.sql.clone() + &self.txn.explain_scans(&t.scans);
@@ -319,8 +321,9 @@ impl VirtualTxn {
 
     /// Runs `query` translated over `mapping` (the graph's own, or a hybrid fragment mapping)
     /// and hands each converted row to `row` until it returns `false`. `keys` restricts the
-    /// stored endpoint: up to 64 as binds, more through a temporary key table; `true` converts
-    /// them to integers (a key that is not an integer's text matches nothing). The deadline and
+    /// stored endpoint the variable names (every one when `None`): up to 64 as binds, more
+    /// through a temporary key table; `true` converts them to integers (a key that is not an
+    /// integer's text matches nothing). The deadline and
     /// the cancellation flag interrupt DuckDB; the source restarts on the same snapshot.
     /// `fields` gets the field names before the source is read (a lazy RUN answers with them);
     /// returning `false` reads nothing. Returns the field names.
@@ -331,15 +334,16 @@ impl VirtualTxn {
         extra: &FragmentExtra,
         query: &Query,
         params: &BTreeMap<String, Value>,
-        keys: Option<(&[String], bool)>,
+        keys: Option<(&[String], bool, Option<&str>)>,
         control: &FragmentControl<'_>,
         fields_of: &mut dyn FnMut(&[String]) -> bool,
         row: &mut dyn FnMut(Vec<Out>) -> Result<bool, VirtualError>,
     ) -> Result<Vec<String>, VirtualError> {
         let mut key_values = vec![];
+        let stored_var = keys.and_then(|(_, _, v)| v);
         let stored_keys = match keys {
             None => None,
-            Some((keys, integer)) => {
+            Some((keys, integer, _)) => {
                 let values: Vec<Value> = keys
                     .iter()
                     .filter_map(|k| {
@@ -358,7 +362,7 @@ impl VirtualTxn {
                         query,
                         mapping,
                         params,
-                        &self.mapped_options(extra, None, vec![]),
+                        &self.mapped_options(extra, None, vec![], None),
                     )
                     .map_err(translate_error)?;
                     return Ok(fields(&t));
@@ -377,7 +381,7 @@ impl VirtualTxn {
             query,
             mapping,
             params,
-            &self.mapped_options(extra, stored_keys, key_values),
+            &self.mapped_options(extra, stored_keys, key_values, stored_var),
         )
         .map_err(translate_error)?;
         if !fields_of(&fields(&t)) {
