@@ -1,0 +1,419 @@
+# Durability, memory and disk
+
+How a stored Brainwire graph keeps acknowledged writes, how it uses memory and
+disk, and how to check both yourself. Everything below is read from the code
+(`crates/store/src/db.rs`, `crates/store/src/txn.rs`,
+`crates/store/src/bulk.rs`, `crates/server/src/serve.rs`,
+`crates/server/src/process_memory.rs`, `crates/server/src/config.rs`); the last
+section records one measured run.
+
+Virtual graphs keep no RocksDB store and are not covered here.
+
+## RocksDB in one picture
+
+Each named graph is one RocksDB database (RocksDB 11.8 through the `rocksdb`
+0.25 crate). All graphs of one process share one block cache and one memtable
+budget, so ten graphs fit the budget of one.
+
+```mermaid
+flowchart LR
+  subgraph process["brainwire serve"]
+    C["Block cache<br/>memory.cache<br/>(HyperClockCache)"]
+    W["Write buffer manager<br/>memory.memtables<br/>(charged inside the cache)"]
+    Q["Query pool<br/>memory.query"]
+    I["Bolt ingress<br/>memory.ingress"]
+    G["RSS guard<br/>memory.limit"]
+  end
+  subgraph data["server.data_dir"]
+    A["default/ (RocksDB)"]
+    B["other/ (RocksDB)"]
+  end
+  W --> C
+  C --- A
+  C --- B
+  G -. samples RSS .-> process
+```
+
+A graph has these column families (`COLUMN_FAMILIES` in `db.rs`): `meta`,
+`node`, `pk`, `out`, `in`, `lbl`, `idx`, `ident`, `event`, `acl`, `note`.
+Some formats add one: `relationship_index_v1` (`server.relationship_indexes`),
+`typed_properties_v1` (typed graphs), `request_ledger`
+(`server.request_ledger`) and `bulk_load_pending_v1` (only while a bulk load
+is being published).
+
+Every family uses the same table options (`table_options` in `db.rs`):
+
+| Option | Value | Why |
+| --- | --- | --- |
+| Block size | 16 KiB | |
+| Index and filter blocks | in the shared cache, partitioned, high priority; L0 and top level pinned | reader memory stays inside `memory.cache` for stores larger than the cache |
+| Bloom filter | 10 bits per key, whole key, none on the last level | point reads skip SSTs; the last level holds keys that exist |
+| Compression | LZ4, Zstd on the bottommost level | |
+| Memtables per family | up to 4 | ingestion does not stall on one flush |
+| L0 slowdown / stop | 40 / 64 files | |
+| Background jobs | CPU count clamped to 4–16, 4 subcompactions | flushes and compactions run beside writes |
+
+## Write-ahead log
+
+### What is written, and when a commit is acknowledged
+
+A transaction stages its writes in memory (the overlay). At commit it turns
+them into one RocksDB `WriteBatch` and adds the commit sequence marker
+(`meta` key `commit/sequence`, 9 bytes: version 1 and the sequence, big
+endian). The batch goes to the WAL with `sync = true` and then to the
+memtables. The client gets its acknowledgement only after that synced write
+returns.
+
+Concurrent commits share one fsync (group commit, `Committer` in `txn.rs`):
+
+```mermaid
+sequenceDiagram
+  participant T1 as Commit A
+  participant T2 as Commit B
+  participant L as Committer lock
+  participant R as RocksDB (WAL, then memtable)
+  T1->>L: check conflicts, take sequence 41, queue batch
+  T2->>L: check conflicts, take sequence 42, queue batch
+  Note over T1: no group being written: A leads
+  T1->>L: take the whole queue [41, 42]
+  T1->>R: one batch, sync=true (outside the lock)
+  R-->>T1: synced
+  T1->>L: publish sequence 42, wake waiters
+  L-->>T2: 42 published
+  Note over T1,T2: both acknowledge now
+```
+
+- The leader concatenates the queued batches into one (`concat`), so the group
+  is one WAL record and one fsync. The marker of the last member wins, so the
+  durable marker is the group's last sequence.
+- A commit returns only once `seq` (the last published sequence) covers its
+  own. Test builds assert, on every acknowledgement, that RocksDB counted a
+  WAL sync after the write (`assert_synced`).
+- Commits that cannot join a group write alone under the lock, also with
+  `sync = true`: full-text index builds, identified requests (request ledger)
+  and commits that change full-text statistics. The bulk loader publishes its
+  ingested SSTs the same way (`publish_external`).
+- If a synced write returns an error, or a group leader panics, the store is
+  quarantined (`unknown_write`): every later commit fails with
+  "uncertain storage write requires reopen" until the process reopens the
+  store. The write may or may not be on disk; the client must treat it as an
+  unknown outcome, never as a failure to retry blindly.
+
+Because RocksDB applies one write batch atomically, a crash leaves each commit
+(and each group) either fully present or absent.
+
+### Where it lives and how big it gets
+
+The WAL is the `NNNNNN.log` files inside the graph directory. Its size is
+bounded by `max_total_wal_size`, set in `open_config`:
+
+```
+max_total_wal_size = max(2 × memory.memtables, 64 MiB)
+```
+
+Past that, RocksDB flushes the families that pin the oldest WAL file. This cap
+matters because every commit writes `meta`, whose memtable rarely fills on its
+own; without it a WAL file would live until every family flushed.
+
+| `memory.memtables` | WAL cap |
+| --- | --- |
+| 16 MiB | 64 MiB |
+| 64 MiB | 128 MiB |
+| 256 MiB (4 GiB container default) | 512 MiB |
+| 1 GiB (legacy default) | 2 GiB |
+
+### When it is truncated
+
+A WAL file is deleted once every family with data in it has been flushed to an
+SST (the WAL TTL and size-limit options are left at RocksDB's defaults, which
+delete obsolete WAL files at once). There is no separate truncation step and
+no setting for it.
+
+```mermaid
+flowchart LR
+  A["commit batch"] -->|sync=true| B["WAL 000123.log"]
+  A --> C["memtables (per family)"]
+  C -->|full, write-buffer budget reached,<br/>or WAL over max_total_wal_size| D["flush: L0 SST"]
+  D --> E["WAL file no longer needed: deleted"]
+  D --> F["compaction: L0 → L1 → … (Zstd at the bottom)"]
+```
+
+### Replay on start
+
+Opening a store (`Database::open_config`) runs these steps, in order, every
+time, whether the last stop was clean or a SIGKILL:
+
+```mermaid
+flowchart TD
+  O["DB::open_cf_descriptors"] --> R["RocksDB replays every live WAL file<br/>into memtables, flushes them to L0<br/>and starts a new empty WAL"]
+  R --> B["bulk::recover: delete bulk-load.tmp/,<br/>finish or drop a half-published bulk load"]
+  B --> S["load commit/sequence marker<br/>(the last durable commit)"]
+  S --> T["typed-format check"]
+  T --> F["fulltext::rebuild: load persisted<br/>full-text statistics (recount if missing)"]
+  F --> Ready["serve accepts connections"]
+```
+
+A clean stop does not flush memtables first, so a clean restart also replays
+the WAL. Replay time therefore grows with the WAL, which is at most the cap
+above. Signal handlers are installed only after the stores open: a SIGTERM
+during replay stops the process at once, and the next start replays again.
+
+Ids are allocated in blocks of 1,024 whose end is committed before any id in
+the block is used (`alloc.rs`), so a crash skips unused ids and never reuses
+one.
+
+## Memory
+
+### The configuration keys
+
+Every key is `[section] key` in TOML or `BRAINWIRE_<SECTION>_<KEY>` in the
+environment; the environment wins per field. `brainwire config show` prints the
+effective value and its source.
+
+| Key | Environment | Default when memory is detected | What it bounds |
+| --- | --- | --- | --- |
+| `memory.cache` | `BRAINWIRE_MEMORY_CACHE` | 1/4 of detected memory | RocksDB block cache: data, index and filter blocks of every graph, plus the memtable reservation. Minimum 64 MiB. |
+| `memory.memtables` | `BRAINWIRE_MEMORY_MEMTABLES` | 1/16 | RocksDB write buffer manager for every graph. Charged **inside** the cache and must be smaller than it. Also sets the WAL cap. |
+| `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/8 | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
+| `memory.ingress` | `BRAINWIRE_MEMORY_INGRESS` | 1/8, at most 512 MiB | Assembled Bolt messages and decoded PackStream storage across all connections. |
+| `memory.limit` | `BRAINWIRE_MEMORY_LIMIT` | 90% of detected memory | Sampled RSS admission threshold (the memory guard). `0` disables it. |
+| `server.query_timeout_ms` | `BRAINWIRE_SERVER_QUERY_TIMEOUT_MS` | 30,000 | Cooperative query deadline. |
+| `server.fulltext_build_threads` | `BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS` | 0 (half the cores, at most 4) | Threads of one online full-text build batch. |
+
+Detected memory is the smallest cgroup limit (Linux) or physical memory. With
+nothing detected, the legacy defaults are cache 10 GiB, memtables 1 GiB, query
+2 GiB, ingress 256 MiB and no guard. See [memory defaults](memory-defaults.md)
+for the detection rules.
+
+Fixed in code (not configurable): id block 1,024, conflict history 1,000,000
+keys and 64 MiB per graph (`MAX_CONFLICT_HISTORY_BYTES`), the RocksDB options
+in the table above.
+
+### How the memory guard works
+
+```mermaid
+flowchart TD
+  S["sampler thread every 100 ms:<br/>RSS from /proc/self/statm (Linux)"] --> W{"RSS ≥ 80% of memory.limit?"}
+  W -- crossing up --> P["log 'above 80%' with cache, memtables, query usage<br/>and purge jemalloc arenas"]
+  W --> X{"RSS ≥ 95%?"}
+  X -- yes --> RF["new RUNs and query-pool growth refused:<br/>Neo.TransientError.General.MemoryPressure"]
+  X -- no --> OK["admit; headroom = limit − RSS"]
+  RF --> RB["refused transaction rolled back;<br/>nothing written"]
+```
+
+- The guard samples; it is not a hard RSS ceiling. RocksDB's native
+  allocations, page cache and allocator slack are outside every budget; the
+  container memory limit is what the kernel enforces.
+- A refusal happens before the write reaches the committer, so a refused
+  transaction leaves no data (verified below).
+- On Linux the server also refuses at 95% of the visible cgroup limit
+  (`memory_pressure.rs`), discounting inactive page cache.
+
+### What uses memory under writes
+
+- **Block cache.** Grows to `memory.cache` with reads and with the memtable
+  reservation. The guard's log line prints `cache=` (block cache usage,
+  memtable reservation included) and `memtables=`.
+- **Memtables.** When the total reaches `memory.memtables`, RocksDB flushes
+  (the write buffer manager is created with `allow_stall = false`, so one busy
+  graph does not stall the others).
+- **Committer history.** Up to 64 MiB per graph of recently written keys for
+  conflict checks.
+- **Allocator.** jemalloc keeps freed memory for reuse; the guard purges it at
+  80%.
+
+## Disk
+
+### Layout of a data directory
+
+```
+<server.data_dir>/                 /data in the image
+  default/                         one RocksDB directory per graph
+    000123.log                     WAL (live files only)
+    000456.sst …                   SST files, all families mixed
+    MANIFEST-000789                SST set and levels; CURRENT points to it
+    CURRENT  IDENTITY  LOCK
+    OPTIONS-000790                 last two RocksDB option files
+    LOG  LOG.old.<micros>          RocksDB diagnostic log, one old file per open
+    bulk-load.tmp/                 bulk-loader scratch, removed at open
+  other/                           another graph
+  .vgraphs/  .hybrid/              virtual and hybrid graph definitions
+  .brainwire-cluster.json          quorum metadata, only in a cluster
+<server.checkpoint_dir>/           checkpoints, if configured (hard links)
+```
+
+`brainwire db files <name>` lists every file with its kind, family and level;
+`brainwire db metrics <name>` prints per-family key estimates, live data size,
+memtable size and L0 file count. Both need the server stopped.
+
+### How size grows and shrinks
+
+- A write lands in the WAL and a memtable. A flush writes it to an L0 SST
+  (LZ4); compaction merges it down the levels and rewrites the bottommost
+  level with Zstd. Deleted and overwritten keys disappear only when a
+  compaction reaches them.
+- During heavy writes the directory is larger than at rest: the WAL (up to
+  its cap), L0 files awaiting compaction, and the inputs of a running
+  compaction until it finishes. In the run below the directory peaked at
+  1.2× its final size.
+- RocksDB deletes obsolete SSTs and WAL files itself after each flush or
+  compaction. There is no manual cleanup step. `LOG.old.*` files accumulate,
+  one per open (150–460 KiB each here), up to RocksDB's default of 1,000.
+- Checkpoints hard-link SSTs: they cost little at first and keep old SSTs alive
+  after the live store compacts them away. Remove old checkpoints yourself.
+
+## How to verify
+
+The harness `crates/server/tests/durability_stress.py` runs the whole test
+against a container it creates, on a volume it creates, and removes both at
+the end (`--keep` leaves the volume). It never touches other containers.
+
+What one round does:
+
+```mermaid
+sequenceDiagram
+  participant H as harness
+  participant C as container (own volume)
+  H->>C: docker run … serve (memory.limit set)
+  H->>C: probe until ready (recovery time)
+  H->>C: verify everything acknowledged so far
+  par 8 writers
+    H->>C: autocommit: 1 Company + N Customers + N WORKS_AT
+    C-->>H: ack → batch recorded as acknowledged
+  and sampler every 2 s
+    H->>C: RSS, peak RSS, cgroup memory, WAL, SST, directory size
+  end
+  H->>C: docker kill --signal KILL (mid-write)
+  Note over H: batches without an ack are "uncertain"
+```
+
+After the last round it restarts once more, verifies, stops the server
+gracefully and runs `brainwire db check` offline.
+
+Pass criteria:
+
+1. Every acknowledged batch is complete: N Customers, N relationships and its
+   Company.
+2. Every uncertain batch is complete or entirely absent.
+3. A batch refused with `MemoryPressure` is absent; no batch that was never
+   sent exists.
+4. Index lookups (`Customer.segment`, `Company.industry`) return the same
+   counts as the scan, for 200 random acknowledged batches and every uncertain
+   one.
+5. `db check` reports `"status": "ok"`.
+
+### Steps
+
+1. Pick an image. A release image:
+
+   ```sh
+   export IMAGE=ghcr.io/allandefraga/brainwire:<tag>
+   docker pull "$IMAGE"
+   ```
+
+   Or a local build: `docker build -t brainwire:local .` and
+   `export IMAGE=brainwire:local`.
+
+2. Install the Python driver in a virtual environment:
+
+   ```sh
+   python3 -m venv /tmp/bw-venv && /tmp/bw-venv/bin/pip install neo4j
+   ```
+
+3. Check free disk (the harness stops writing below `--min-free-gib`,
+   default 26) and run:
+
+   ```sh
+   /tmp/bw-venv/bin/python -u crates/server/tests/durability_stress.py \
+     --image "$IMAGE" --writers 8 --batch 500 --seconds 60 --kills 3 \
+     --memory 2g --cache 256MiB --memtables 64MiB --query 256MiB \
+     --limit 1536MiB --guard-limit 512MiB --report /tmp/bw-durability.json
+   ```
+
+4. Read the output. Each restart prints a line such as
+
+   ```
+   round 2: recovered in 4.21s: {"customers": 1900000, …, "errors": [], "error_count": 0}
+   ```
+
+   and the run ends with `PASS` (exit code 0) or `FAIL` (exit code 1, with the
+   first 20 errors in the line before it).
+
+5. Inspect the report: `rounds[].recovery_seconds`, `rounds[].guard_log`
+   (the guard's log lines), `samples[]` (one row every 2 s with `rss_mib`,
+   `peak_rss_mib`, `cgroup_mib`, `wal_mib`, `sst_mib`, `sst_files`,
+   `dir_mib`), `db_check`, `final_dir_mib` and `rocksdb_log` (flush,
+   compaction and WAL-recovery counts from RocksDB's `LOG` files).
+
+   ```sh
+   python3 -c 'import json; r = json.load(open("/tmp/bw-durability.json")); \
+     print(r["pass"], r["db_check"]["status"], max(s["rss_mib"] for s in r["samples"]), \
+     max(s["wal_mib"] for s in r["samples"]))'
+   ```
+
+What to expect with these settings: `wal_mib` stays below 128 (the cap for
+64 MiB memtables); `rss_mib` levels off instead of climbing round after round;
+recovery takes seconds; the guard round logs `above 80% of memory.limit` and
+may refuse batches (`refused_batches`), which must be absent afterwards.
+
+To look at a kept volume by hand (server stopped):
+
+```sh
+docker run --rm -v <volume>:/data "$IMAGE" db files default
+docker run --rm -v <volume>:/data "$IMAGE" db metrics default
+docker run --rm -v <volume>:/data "$IMAGE" db check default --json
+docker run --rm -v <volume>:/data --entrypoint du "$IMAGE" -sh /data/default
+docker volume rm <volume>
+```
+
+## Measured results (2026-12-11)
+
+| | |
+| --- | --- |
+| Machine | Apple M5, 10 cores, 32 GiB; Docker Desktop VM with 10 CPUs and 23.4 GiB |
+| Other load | a separate application stack shared the host (load average 35–50) |
+| Image | `ghcr.io/allandefraga/brainwire:v0.38.0-beta.3`; the store and server memory code are unchanged from there to `v0.39.0-beta.1`, whose image was not published |
+| Container | `--memory 2g`; cache 256 MiB, memtables 64 MiB, query 256 MiB; `memory.limit` 1536 MiB, then 512 MiB in the guard round |
+| Workload | 8 writers, autocommit batches of 1 Company + 500 Customers (256-byte random payload) + 500 relationships |
+| Kills | 3 SIGKILLs after 60 s of writes each, 1 in the guard round |
+
+| Round | Acknowledged batches (cumulative) | Restart to ready | Peak RSS | Peak cgroup memory | Peak WAL | Peak directory |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 2,124 | 2.86 s (empty store) | 523 MiB | 918 MiB | 80 MiB | 530 MiB |
+| 1 | 3,788 | 5.34 s | 781 MiB | 1,191 MiB | 83 MiB | 596 MiB |
+| 2 | 5,286 | 4.21 s | 767 MiB | 1,157 MiB | 66 MiB | 641 MiB |
+| 3 (guard, 512 MiB) | 5,609 | 3.53 s | 410 MiB | 725 MiB | 72 MiB | 693 MiB |
+| final | — | 5.39 s | | | | 572 MiB at rest |
+
+Result: **pass**.
+
+- 5,616 acknowledged batches: all complete after every restart
+  (2,810,500 Customers and 2,810,500 relationships at the end).
+- 24 batches were in flight at the kills; 5 landed whole, 19 were absent;
+  none partial.
+- 224 index probes per verification agreed with the scans.
+- `db check`: `ok` (299 s for 2.8 million nodes on the loaded host). Graceful
+  stop: 1.5 s.
+- RocksDB logged 118 flushes, 60 compactions and 175 SST deletions, and
+  replayed 26 WAL files across 7 opens (offline commands included). After the last restart
+  one empty WAL file remained and 45 SSTs.
+- RSS levelled at about 770–780 MiB from the second round on, with a 320 MiB
+  cache-plus-memtable budget: the rest is RocksDB native memory outside the
+  cache, query execution and allocator slack. It did not grow across rounds.
+- Guard round: RSS crossed 80% of 512 MiB within seconds. The server logged
+  `above 80% of memory.limit; allocator purge requested rss=431960064 …
+  cache=62593534 memtables=58746880 query_reserved=16732940`. RSS stayed
+  below the 95% refusal line, so no batch was refused in this round. The round
+  stopped after 10 s, not 60, because host free disk reached the harness floor
+  (other host activity, not this store). In an earlier run with the same
+  limit, the post-restart verification (a full-scan aggregate over about 6.4
+  million nodes) was refused with `MemoryPressure reason=process_limit`, and the
+  transaction was rolled back; the harness now verifies only under the normal
+  limit.
+- Throughput was host-bound: an earlier run on a quieter host acknowledged
+  5,355 batches (2.7 million Customers) in the first 60 s, against 2,124 here.
+
+Not covered: power loss or a kernel crash (SIGKILL leaves the page cache to
+the kernel; `sync = true` is what protects against power loss), a WAL larger
+than 128 MiB (larger `memory.memtables`), bulk loads and full-text builds
+under a kill, and stores larger than the host's page cache.

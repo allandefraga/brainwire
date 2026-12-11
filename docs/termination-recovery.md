@@ -40,7 +40,8 @@ process). The Compose fixture `crates/server/tests/compose_restart.py` checks it
 in a Linux container: a transaction committed during the drain survives restart
 and the container exits 0, also when only idle sessions are open. Raise the grace only together with the orchestrator's own stop
 timeout. A further SIGTERM does not shorten the
-drain; SIGKILL remains the forced stop and is covered by crash recovery.
+drain; SIGKILL remains the forced stop and is covered by crash recovery
+([durability under SIGKILL](durability.md)).
 
 When the server closes a session while the client still has unread bytes in
 flight (for example a new request pipelined behind a refused one), the operating
