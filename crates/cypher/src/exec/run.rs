@@ -2438,6 +2438,7 @@ mod merge_budget_tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let params = BTreeMap::new();
         let vars = Vars::default();
@@ -2663,6 +2664,7 @@ mod merge_budget_tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let params = BTreeMap::from([
             ("left".into(), Value::Str("x".repeat(16 << 10))),

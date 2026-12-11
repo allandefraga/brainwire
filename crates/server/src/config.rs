@@ -178,8 +178,8 @@ pub struct ServerSection {
     /// Experimental standalone request ledger; new graphs only, authenticated.
     pub request_ledger: bool,
     pub relationship_indexes: bool,
-    /// DuckDB memory limit of each virtual graph, in MiB. It is not carved out of `[memory]`:
-    /// N graphs can use N times this on top of it. A join, sort or aggregate that needs more
+    /// DuckDB memory limit of each virtual graph, in MiB, reserved from `memory.virtual`
+    /// while the graph is open. A join, sort or aggregate that needs more
     /// spills to disk up to `virtual_duckdb_spill_mib`, then fails with the memory error.
     pub virtual_duckdb_memory_mib: u64,
     /// Disk a virtual graph's DuckDB may spill to, in MiB, under `data_dir/.vgraphs/.spill`
@@ -244,6 +244,10 @@ pub struct MemorySection {
     pub ingress: ByteSize,
     /// Sampled process RSS admission threshold; not a hard ceiling. Zero disables it.
     pub limit: ByteSize,
+    /// DuckDB memory all virtual graphs share (`memory.virtual`): each instance takes its
+    /// `server.virtual_duckdb_memory_mib`, or what is left. Zero (the default) is no shared
+    /// total: opt in, so a server that opens many graphs today keeps opening them.
+    pub virtual_graphs: ByteSize,
 }
 
 impl Default for MemorySection {
@@ -254,6 +258,7 @@ impl Default for MemorySection {
             query: ByteSize(2 << 30),
             ingress: ByteSize(256 << 20),
             limit: ByteSize(0),
+            virtual_graphs: ByteSize(0),
         }
     }
 }
@@ -294,7 +299,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 37] = [
+pub(crate) const KEYS: [&str; 38] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -322,6 +327,7 @@ pub(crate) const KEYS: [&str; 37] = [
     "memory.query",
     "memory.ingress",
     "memory.limit",
+    "memory.virtual",
     "housekeeping.enabled",
     "housekeeping.interval_secs",
     "housekeeping.compact_l0_files",
@@ -421,6 +427,8 @@ struct FileMemorySection {
     ingress: Option<ByteSize>,
     #[serde(default)]
     limit: Option<ByteSize>,
+    #[serde(default, rename = "virtual")]
+    virtual_graphs: Option<ByteSize>,
 }
 
 /// Looks for `brainwire.toml` in `cwd`, for the implicit lookup `load` itself
@@ -650,6 +658,10 @@ fn apply_file(
             .find(|k| **k == key)
             .expect("every field is a key");
         sources.insert(key, Source::File(path.to_path_buf()));
+    }
+    if let Some(v) = file.memory.virtual_graphs {
+        config.memory.virtual_graphs = v;
+        sources.insert("memory.virtual", Source::File(path.to_path_buf()));
     }
 
     Ok(())
@@ -887,6 +899,12 @@ fn apply_env(
         }
     }
 
+    let var = env_var_name("memory.virtual");
+    if let Some(v) = env.get(&var) {
+        config.memory.virtual_graphs = parse_byte_size(v, "memory.virtual")?;
+        sources.insert("memory.virtual", Source::Env(var));
+    }
+
     Ok(())
 }
 
@@ -990,6 +1008,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     }
     if config.memory.query.0 == 0 {
         return Err(ConfigError::Invalid("memory.query must be positive".into()));
+    }
+    if config.memory.virtual_graphs.0 != 0 && config.memory.virtual_graphs.0 < 64 << 20 {
+        return Err(ConfigError::Invalid(
+            "memory.virtual must be 0 (no shared total) or at least 64 MiB".into(),
+        ));
     }
     if !crate::databases::valid_name(&config.server.default_database) {
         return Err(ConfigError::Invalid(format!(
@@ -1098,6 +1121,8 @@ pub fn default_file() -> String {
          # ingress = \"{ingress}\"\n\
          # Sampled RSS admission threshold, not a hard ceiling; 0 disables. Default 90% of detected memory.\n\
          # limit = \"{limit}\"\n\
+         # DuckDB memory all virtual graphs share (virtual-duckdb builds); 0, the default, is no shared total.\n\
+         # virtual = \"{virtual_graphs}\"\n\
          \n\
          [housekeeping]\n\
          # Background routines that keep the data directory clean (docs/guides/housekeeping.md).\n\
@@ -1130,6 +1155,7 @@ pub fn default_file() -> String {
         query = d.memory.query,
         ingress = d.memory.ingress,
         limit = d.memory.limit,
+        virtual_graphs = d.memory.virtual_graphs,
     )
 }
 
@@ -1190,7 +1216,15 @@ pub fn memory_budget_diagnostic(loaded: &Loaded) -> MemoryBudgetDiagnostic {
         .cache
         .0
         .checked_add(memory.query.0)
-        .and_then(|sum| sum.checked_add(memory.ingress.0));
+        .and_then(|sum| sum.checked_add(memory.ingress.0))
+        // Virtual graphs' DuckDB memory, in builds that serve them.
+        .and_then(|sum| {
+            sum.checked_add(if cfg!(feature = "virtual-duckdb-engine") {
+                memory.virtual_graphs.0
+            } else {
+                0
+            })
+        });
     let detected_capacity_bytes = loaded.detected_memory.as_ref().map(|limit| limit.bytes);
     let comparison = match (configured_budget_bytes, detected_capacity_bytes) {
         (None, _) => MemoryBudgetComparison::SumOverflow,
@@ -1224,10 +1258,11 @@ pub fn memory_budget_summary(loaded: &Loaded) -> String {
         .detected_capacity_bytes
         .map_or_else(|| "unknown".into(), |v| v.to_string());
     format!(
-        "memory budget summary: configured_budget_bytes={total} detected_capacity_bytes={capacity} capacity_kind={} capacity_source={:?} comparison={} (cache + query + ingress; memtables included in cache; not RSS or free memory; workload headroom unverified)",
+        "memory budget summary: configured_budget_bytes={total} detected_capacity_bytes={capacity} capacity_kind={} capacity_source={:?} comparison={} (cache + query + ingress{}; memtables included in cache; not RSS or free memory; workload headroom unverified)",
         diagnostic.detected_capacity_kind.unwrap_or("unknown"),
         diagnostic.detected_capacity_source.as_deref().unwrap_or("unknown"),
         diagnostic.comparison.as_str(),
+        if cfg!(feature = "virtual-duckdb-engine") { " + virtual" } else { "" },
     )
 }
 
@@ -1302,6 +1337,7 @@ fn value_text(config: &Config, key: &str) -> String {
         "memory.query" => config.memory.query.to_string(),
         "memory.ingress" => config.memory.ingress.to_string(),
         "memory.limit" => config.memory.limit.to_string(),
+        "memory.virtual" => config.memory.virtual_graphs.to_string(),
         key => config.housekeeping.text(key).unwrap_or_default(),
     }
 }
@@ -1502,7 +1538,7 @@ mod tests {
             assert_eq!(loaded.config.memory.memtables.0, gib << 26);
             assert!(describe(&loaded)
                 .iter()
-                .filter(|(key, _, _)| key.starts_with("memory."))
+                .filter(|(key, _, _)| key.starts_with("memory.") && *key != "memory.virtual")
                 .all(|(_, _, source)| source.starts_with("detected cgroup /fixture/memory.max")));
         }
     }
@@ -1725,9 +1761,16 @@ mod tests {
             ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_THREADS", "257"),
             ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_SPILL_MIB", "-1"),
             ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", " "),
+            ("BRAINWIRE_MEMORY_VIRTUAL", "1MiB"),
         ] {
             assert!(load(None, &env(&[(key, value)])).is_err(), "{key}");
         }
+        // One shared total for every virtual graph, counted under [memory].
+        assert_eq!(loaded.config.memory.virtual_graphs.0, 0);
+        let loaded = load(None, &env(&[("BRAINWIRE_MEMORY_VIRTUAL", "2GiB")])).unwrap();
+        assert_eq!(loaded.config.memory.virtual_graphs.0, 2 << 30);
+        let detected = load_with_limit(None, &env(&[]), limit(16 << 30)).unwrap();
+        assert_eq!(detected.config.memory.virtual_graphs.0, 0);
     }
 
     #[test]
@@ -2133,6 +2176,7 @@ mod tests {
                 ("BRAINWIRE_HOUSEKEEPING_SCHEMA_PRUNE_GRACE_SECS", "5"),
                 ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_KEEP", "3"),
                 ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_MAX_SIZE", "1MiB"),
+                ("BRAINWIRE_MEMORY_VIRTUAL", "1GiB"),
             ]),
         )
         .unwrap();

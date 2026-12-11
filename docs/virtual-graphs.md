@@ -51,7 +51,7 @@ Optional settings, in the `[server]` table of the config file or as
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `virtual_duckdb_memory_mib` | 1024 | DuckDB memory limit of each virtual graph, on top of the `[memory]` budget |
+| `virtual_duckdb_memory_mib` | 1024 | DuckDB memory limit of each virtual graph, carved out of `[memory] virtual` |
 | `virtual_duckdb_spill_mib` | 4096 | Disk each graph's DuckDB may spill to when an operation needs more than its memory; 0 turns spilling off |
 | `virtual_duckdb_threads` | 0 | DuckDB threads per graph; 0 is half the cores, at most 8 |
 | `virtual_duckdb_extension_dir` | unset | Directory holding extension files |
@@ -61,8 +61,13 @@ SQLite catalog) in `virtual_duckdb_extension_dir`. A `files` source needs `delta
 for a Delta table, `httpfs` for any remote path, `aws` for `s3://` paths and
 `azure` for Azure paths. Extensions are never installed or autoloaded.
 
-Each virtual graph opens its own DuckDB instance with these limits, so N graphs
-can use N times `virtual_duckdb_memory_mib`, on top of the `[memory]` budget.
+Each virtual graph opens its own DuckDB instance with these limits. Every
+instance (an open graph, a cache build) reserves its memory limit from one
+shared total, `[memory] virtual` (`BRAINWIRE_MEMORY_VIRTUAL`), when one is set;
+the default `0` is no shared total, so N graphs can use N times the limit. When less than the
+limit is left an instance gets what remains, at least 64 MiB; below that it
+fails with `virtual graph memory exhausted: <held> of <total> MiB
+(memory.virtual)`. Closing a graph gives its share back.
 A join, sort or aggregate that needs more than the memory limit spills to a
 private directory up to `virtual_duckdb_spill_mib` per graph: each source
 spills in its own temporary directory under `data_dir/.vgraphs/.spill/serve/`
@@ -465,9 +470,9 @@ See [node ACL](node-acl.md).
 | --- | --- |
 | Fixed-length `MATCH`: directed, undirected, untyped (`-[r]-`, `-[r]->`) and multi-type (`[:A\|B]`) relationships; unlabeled nodes (`MATCH (n)`) | Variable-length relationships, path variables |
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
-| `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | Other aggregates (for example `stdev`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
+| `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP` of scalars, `DISTINCT` | Other aggregates (for example `percentileCont`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
 | `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
-| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `round` (one or two arguments), `ceil`, `floor`, `sign`, `sqrt`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `exp`, `log`) |
+| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `round` (one or two arguments), `ceil`, `floor`, `sign`, `sqrt`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `nullIf`, `isEmpty`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `exp`, `log`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
@@ -487,8 +492,16 @@ half up (`round(-2.5)` is `-2.0`), `round(x, precision)` refuses a negative
 precision, `sqrt` of a negative number is NaN and `sign` returns an integer (0
 for NaN). They apply over aggregates too: `round(sum(g.valor) * 100) / 100`.
 
+`stDev` and `stDevP` of fewer than two values (one for `stDevP`) are `0.0`,
+as on a stored graph. `toBoolean` takes a boolean, an integer (non-zero is
+true) or a string (trimmed `true`/`false` in any case, other text null).
+
 A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
-`unsupported on a virtual graph: <construct>`, where the construct is one of:
+`unsupported on a virtual graph: <construct>; <what to do instead>`. The hint
+names the supported rewrite when there is one (`write each hop as its own
+pattern`, `use STARTS WITH, ENDS WITH or CONTAINS`) and otherwise suggests SQL
+on the source tables, which is also the advice for large or other aggregates
+and for a result or scan over the memory or row caps. The construct is one of:
 
 | Construct | Example |
 | --- | --- |
@@ -505,7 +518,7 @@ A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
 | `variable outside the pattern in OPTIONAL MATCH` | `OPTIONAL MATCH (x:B) WHERE x.name = a.name` with `a` from an earlier `MATCH` |
 | `UNWIND`, `EXISTS`, `list comprehension`, `reduce`, `quantifier`, `map projection`, `regular expression`, `index or slice`, `id()`, `CALL` | the construct itself (`quantifier`: over anything but `labels(n)`; `EXISTS`: also a pattern predicate) |
 | `function <name>` | `function round` for `round(x)` |
-| `aggregate function` | `stdev(x)`, `percentileDisc(x, 0.5)` |
+| `aggregate function` | `percentileDisc(x, 0.5)` |
 | `list or map value` | `[1, 2]`, `{a: 1}`, a list or map parameter used as a value |
 | `IN over a non-literal list` | `x IN n.tags` |
 | `mixed-type arithmetic` | `n.name + 1` |

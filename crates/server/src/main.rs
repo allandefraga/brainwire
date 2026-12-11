@@ -532,7 +532,7 @@ fn main() {
                     "graph" => brainwire_tui::run_connected_graph(&options, &address, graph, fetch_graph),
                     "ontology" => {
                         brainwire_tui::run_connected_ontology(&options, &address, graph, || {
-                            remote::schema(&address, graph, timeout_ms)
+                            remote::schema_marked(&address, graph, timeout_ms)
                         })
                     }
                     "memory" => {
@@ -549,13 +549,15 @@ fn main() {
                         use brainwire_tui::{ConnectedSnapshot, ConnectedView};
                         brainwire_tui::run_connected_workspace_with_requests(&options, &address, graph, |view| {
                             match view {
-                                ConnectedView::Ontology => remote::schema(&address, graph, timeout_ms)
+                                ConnectedView::Ontology => remote::schema_marked(&address, graph, timeout_ms)
                                     .map(ConnectedSnapshot::Ontology),
                                 ConnectedView::Memory => remote_memory::memory(&address, graph, timeout_ms)
                                     .map(ConnectedSnapshot::Memory),
                                 ConnectedView::Indexes => remote_indexes::indexes(&address, graph, timeout_ms)
                                     .map(ConnectedSnapshot::Indexes),
                                 ConnectedView::Graph => fetch_graph().map(ConnectedSnapshot::Graph),
+                                ConnectedView::Disk => remote_memory::disk(&address, graph, timeout_ms)
+                                    .map(ConnectedSnapshot::Disk),
                             }
                         }, |seed| remote::request_outcome(&address, graph, timeout_ms, seed))
                     }

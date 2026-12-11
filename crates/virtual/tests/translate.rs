@@ -460,7 +460,7 @@ fn refuses_unknown_function() {
 #[test]
 fn refuses_unsupported_aggregate_functions() {
     assert_eq!(
-        refused("MATCH (a:Customer) RETURN stdev(a.customer_id)"),
+        refused("MATCH (a:Customer) RETURN percentileCont(a.customer_id, 0.5)"),
         "aggregate function"
     );
 }

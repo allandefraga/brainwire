@@ -172,13 +172,55 @@ pub struct Translation {
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum TranslateError {
-    #[error("{construct} is not supported on virtual graphs")]
+    #[error("{construct} is not supported on virtual graphs; {}", hint(construct))]
     Unsupported { construct: &'static str },
     #[error("{0}")]
     Semantic(String),
 }
 
 type Res<T> = Result<T, TranslateError>;
+
+/// What to do instead of an unsupported construct: the supported rewrite when there is one,
+/// otherwise SQL on the source. Every refusal carries one, so an agent can retry with intent.
+pub fn hint(construct: &str) -> &'static str {
+    const SQL: &str = "run it as SQL on the source tables, or rewrite it with the supported \
+         subset (MATCH, OPTIONAL MATCH, WITH, WHERE, RETURN, ORDER BY, SKIP, LIMIT)";
+    match construct {
+        "aggregate function" => {
+            "supported aggregates are count, sum, avg, min, max, collect, stDev and stDevP; \
+             for other or very large aggregates, run SQL on the source tables"
+        }
+        "UNWIND" => "match the list with `x IN $list` in WHERE instead of UNWIND",
+        "CALL" => {
+            "only catalog procedures run on a virtual graph (db.schema, db.labels, \
+             db.relationshipTypes, db.propertyKeys, db.indexes, SHOW INDEXES)"
+        }
+        "write clause" => "virtual graphs are read-only; write to the source instead",
+        "id()" => "use elementId(n) or n.entity_id",
+        "EXISTS" => "use OPTIONAL MATCH and test the variable with IS NOT NULL, or count(*)",
+        "regular expression" => "use STARTS WITH, ENDS WITH or CONTAINS",
+        "map projection" => "return each property as its own column (n.name AS name)",
+        "list or map value" => "use scalar values, or a literal list only in `x IN [...]`",
+        "list comprehension" | "quantifier" | "reduce" => {
+            "return the list with collect() and process it in the client, or use SQL"
+        }
+        "ordering of nodes or relationships" => "ORDER BY a property, for example n.entity_id",
+        "index or slice" => {
+            "use head(), last() or an integer literal index on labels(n); slices are not \
+             supported"
+        }
+        "multiple labels" => "match one label per pattern; combine the results with UNION",
+        "variable-length relationship" | "path variable" => {
+            "write each hop as its own pattern, or run the recursive query as SQL"
+        }
+        "ambiguous pattern (too many table combinations)" => {
+            "add labels and relationship types to the pattern, or run the join as SQL"
+        }
+        "IN over a non-literal list" => "pass the list as a parameter or a literal",
+        "mixed-type arithmetic" => "convert one side with toFloat() or toInteger()",
+        _ => SQL,
+    }
+}
 
 /// The one-row CTE an `OPTIONAL MATCH` without a preceding `MATCH` joins to (see `Cx::cte`).
 const DUAL: &str = "bw:dual";
@@ -2932,6 +2974,66 @@ impl<'a> Cx<'a> {
                 let first = first_key(&var).expect("a node or relationship has a key");
                 Ok(Tx::sql(null_if_absent(first, list), k(StringList), true))
             }
+            // Rewritten to forms this translator already matches to the stored engine.
+            "nullif" => {
+                let [a, b] = args else {
+                    return semantic("nullIf takes two arguments".into());
+                };
+                self.expr(&Expr::Case {
+                    operand: None,
+                    whens: vec![(
+                        Expr::Cmp(Box::new(a.clone()), CmpOp::Eq, Box::new(b.clone())),
+                        Expr::Literal(Value::Null),
+                    )],
+                    otherwise: Some(Box::new(a.clone())),
+                })
+            }
+            "isempty" => {
+                let size = Expr::Call {
+                    name: "size".into(),
+                    distinct: false,
+                    args: args.to_vec(),
+                };
+                self.expr(&Expr::Cmp(
+                    Box::new(size),
+                    CmpOp::Eq,
+                    Box::new(Expr::Literal(Value::Int(0))),
+                ))
+            }
+            "toboolean" => {
+                let a = self.arg(args, 0)?;
+                let (ty, n) = (a.ty, a.nullable);
+                let x = self.sx(a.e);
+                let e = match ty {
+                    Ty::Null => return Ok(Tx::null()),
+                    Ty::Known(ScalarKind::Boolean) => x,
+                    Ty::Known(Integer) => {
+                        let zero = self.bind(Value::Int(0));
+                        bin(BinOp::Ne, x, zero)
+                    }
+                    // As the stored engine: trimmed, ASCII case-insensitive "true"/"false",
+                    // any other text NULL.
+                    Ty::Known(Str) => {
+                        // The stored engine's whitespace, not DuckDB's space-only trim.
+                        let chars = self.bind(Value::Str(unicode_whitespace()));
+                        let t = call("lower", vec![call("trim", vec![x, chars])]);
+                        let (yes, no) = (
+                            self.bind(Value::Str("true".into())),
+                            self.bind(Value::Str("false".into())),
+                        );
+                        SqlExpr::Case {
+                            operand: Some(bx(t)),
+                            whens: vec![(yes, SqlExpr::Bool(true)), (no, SqlExpr::Bool(false))],
+                            else_: Some(bx(SqlExpr::Null)),
+                        }
+                    }
+                    Ty::Known(_) => {
+                        return semantic("toBoolean takes a boolean, a string or an integer".into())
+                    }
+                    Ty::Unknown => return unsup("toBoolean of a value of unknown type"),
+                };
+                Ok(Tx::sql(e, k(ScalarKind::Boolean), n || ty == k(Str)))
+            }
             "id" => unsup("id()"),
             "exists" => unsup("EXISTS"),
             _ => unsup(unknown_function(name)),
@@ -3017,7 +3119,10 @@ impl<'a> Cx<'a> {
 
     fn aggregate(&mut self, name: &str, distinct: bool, args: &[Expr]) -> Res<Tx> {
         self.agg_guard()?;
-        if !matches!(name, "count" | "sum" | "avg" | "min" | "max" | "collect") {
+        if !matches!(
+            name,
+            "count" | "sum" | "avg" | "min" | "max" | "collect" | "stdev" | "stdevp"
+        ) {
             return unsup("aggregate function");
         }
         self.in_agg = true;
@@ -3042,7 +3147,7 @@ impl<'a> Cx<'a> {
             }
         }
         let a = self.arg(args, 0)?;
-        if matches!(name, "sum" | "avg") {
+        if matches!(name, "sum" | "avg" | "stdev" | "stdevp") {
             Self::want_number(name, &a)?;
         }
         let (ty, x) = (a.ty, self.sx(a.e));
@@ -3079,6 +3184,20 @@ impl<'a> Cx<'a> {
                 Tx::sql(call("coalesce", vec![s, zero]), out, false)
             }
             "avg" => Tx::sql(agg("avg", x), Ty::Known(ScalarKind::Float), true),
+            // Fewer than two values (one for stDevP) is 0.0 in Cypher; SQL gives NULL.
+            "stdev" | "stdevp" => {
+                let f = if name == "stdev" {
+                    "stddev_samp"
+                } else {
+                    "stddev_pop"
+                };
+                let zero = self.bind(Value::Float(0.0));
+                Tx::sql(
+                    call("coalesce", vec![agg(f, x), zero]),
+                    Ty::Known(ScalarKind::Float),
+                    false,
+                )
+            }
             "min" | "max" => Tx::sql(agg(name, x), ty, true),
             _ => {
                 // collect skips nulls and is the empty list over no rows.

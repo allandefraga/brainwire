@@ -16,6 +16,10 @@ pub struct MemorySnapshot {
     pub pool_reserved_bytes: Option<u64>,
     pub pool_peak_bytes: Option<u64>,
     pub pool_rejections: Option<u64>,
+    /// The server process's resident memory (RSS) and the memory it may use (the container's
+    /// limit, or the host's RAM); `None` when the server does not report them.
+    pub process_rss_bytes: Option<u64>,
+    pub process_limit_bytes: Option<u64>,
 }
 
 pub(crate) struct State {
@@ -267,12 +271,38 @@ pub(crate) fn render_at(
             "Rejected reservations over this server's lifetime.",
         ),
     ];
+    let accent = if no_color {
+        Style::default()
+    } else {
+        Style::default().fg(ACCENT)
+    };
+    let process = match (
+        state.snapshot.process_rss_bytes,
+        state.snapshot.process_limit_bytes,
+    ) {
+        (Some(rss), Some(limit)) if limit > 0 => format!(
+            "{} {} {} ({:.1}%)",
+            compact_byte_counter(rss),
+            lang.choose("de", "of"),
+            compact_byte_counter(limit),
+            rss as f64 / limit as f64 * 100.0
+        ),
+        (Some(rss), _) => compact_byte_counter(rss),
+        (None, _) => unknown.into(),
+    };
     let mut lines = vec![
+        Line::from(vec![
+            Span::raw(lang.choose(" RAM DO PROCESSO (RSS)  ", " PROCESS RAM (RSS)  ")),
+            Span::styled(process, accent),
+        ]),
         Line::raw(lang.choose(
-            " Pool de consultas: todos os grafos. Não é RSS, RAM ou cache.",
+            " RAM que o servidor usa agora, de um limite do contêiner ou da máquina.",
+            " RAM the server uses now, of the container's or the host's limit.",
+        )),
+        Line::raw(lang.choose(
+            " Pool de consultas: todos os grafos. Reservas, não RSS nem cache.",
             " Query pool: all graphs. Reservations, not RSS, RAM or cache.",
         )),
-        Line::raw(""),
     ];
     for i in 0..4 {
         let mut value = values[i]
@@ -291,28 +321,17 @@ pub(crate) fn render_at(
         }
         lines.push(Line::from(vec![
             Span::raw(format!(" {}  ", labels[i])),
-            Span::styled(
-                value,
-                if no_color {
-                    Style::default()
-                } else {
-                    Style::default().fg(ACCENT)
-                },
-            ),
+            Span::styled(value, accent),
         ]));
         lines.push(Line::raw(format!(" {}", explanations[i])));
     }
-    lines.push(Line::raw(lang.choose(
-        " Contabilidade de reservas; não é RSS, RAM livre/total ou cache.",
-        " Reservation accounting; not OS RSS, free RAM, total RAM or cache.",
-    )));
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .block(panel(
                 lang.choose(
-                    "POOL DE CONSULTAS / SOMENTE LEITURA",
-                    "QUERY POOL / READ ONLY",
+                    "PROCESSO E POOL DE CONSULTAS / SOMENTE LEITURA",
+                    "PROCESS AND QUERY POOL / READ ONLY",
                 ),
                 CYAN,
                 no_color,
@@ -389,6 +408,7 @@ mod tests {
             pool_reserved_bytes: Some(10),
             pool_peak_bytes: Some(20),
             pool_rejections: Some(0),
+            ..Default::default()
         }
     }
     fn text(state: &State, lang: Language, w: u16, h: u16) -> String {
@@ -441,7 +461,7 @@ mod tests {
             text(&state, Language::En, 80, 24)
                 .matches("unknown")
                 .count(),
-            5
+            6
         );
     }
 
@@ -564,6 +584,7 @@ mod tests {
             pool_reserved_bytes: Some(250),
             pool_peak_bytes: Some(400),
             pool_rejections: Some(2),
+            ..Default::default()
         };
         for lang in [Language::En, Language::PtBr] {
             let mut state = State::new(snapshot.clone());
@@ -575,7 +596,7 @@ mod tests {
                 assert!(rendered.contains("25.0%"), "{rendered}");
                 assert!(rendered.contains("750 B"), "{rendered}");
                 assert!(
-                    rendered.contains(lang.choose("RAM livre", "free RAM")),
+                    rendered.contains(lang.choose("não RSS", "not RSS")),
                     "{rendered}"
                 );
                 assert!(
@@ -641,6 +662,7 @@ mod tests {
             pool_reserved_bytes: Some(1536),
             pool_peak_bytes: Some(2 << 30),
             pool_rejections: Some(1024),
+            ..Default::default()
         };
         for lang in [Language::En, Language::PtBr] {
             let mut state = State::new(snapshot.clone());
@@ -665,5 +687,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn process_ram_is_shown_beside_the_pool_in_both_languages() {
+        let state = State::new(MemorySnapshot {
+            process_rss_bytes: Some(1 << 30),
+            process_limit_bytes: Some(4 << 30),
+            ..sample()
+        });
+        let en = text(&state, Language::En, 80, 24);
+        assert!(
+            en.contains("PROCESS RAM (RSS)  1.00 GiB of 4.00 GiB (25.0%)"),
+            "{en}"
+        );
+        assert!(en.contains("RAM the server uses now"), "{en}");
+        assert!(en.contains("REJECTIONS"), "{en}");
+        let pt = text(&state, Language::PtBr, 80, 24);
+        assert!(
+            pt.contains("RAM DO PROCESSO (RSS)  1.00 GiB de 4.00 GiB (25.0%)"),
+            "{pt}"
+        );
+        let unknown = text(&State::new(sample()), Language::En, 80, 24);
+        assert!(unknown.contains("PROCESS RAM (RSS)  unknown"), "{unknown}");
     }
 }

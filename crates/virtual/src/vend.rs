@@ -247,7 +247,18 @@ impl Vended {
                 if let Some(t) = aws["session_token"].as_str().filter(|t| !t.is_empty()) {
                     sql += &format!(", SESSION_TOKEN {}", quote(t));
                 }
-                sql += &s3_options(region.as_deref(), s3.as_ref());
+                // Unity's locations carry no region, and S3 answers a request sent to the wrong
+                // one with a redirect DuckDB cannot follow: ask the bucket when nothing says.
+                let given = s3
+                    .as_ref()
+                    .and_then(|s| s.region.as_deref())
+                    .or(region.as_deref());
+                let custom = s3.as_ref().is_some_and(|s| s.endpoint.is_some());
+                let detected = match (given, custom) {
+                    (None, false) => bucket(location).and_then(|b| bucket_region(AWS_S3, b)),
+                    _ => None,
+                };
+                sql += &s3_options(given.or(detected.as_deref()), s3.as_ref());
                 sql += &format!(", SCOPE {});", quote(location));
                 Ok((sql.into(), expiry(&c["expiration_time"])))
             }
@@ -291,6 +302,51 @@ fn expiry(ms: &J) -> Instant {
         .map_or(0, |d| d.as_millis() as u64);
     let left = ms.as_u64().map_or(0, |at| at.saturating_sub(now_ms));
     Instant::now() + Duration::from_millis(left)
+}
+
+/// S3's global endpoint, which answers a bucket `HEAD` from any region.
+const AWS_S3: &str = "https://s3.amazonaws.com";
+
+/// The bucket of an `s3://` or `s3a://` location.
+fn bucket(location: &str) -> Option<&str> {
+    let rest = location.split_once("://")?.1;
+    let b = rest.split('/').next()?;
+    (!b.is_empty()).then_some(b)
+}
+
+/// The region of `bucket`, from the `x-amz-bucket-region` header S3 sends on an anonymous
+/// `HEAD` of the bucket (with a 200, 301 or 403 alike), cached for the process. `None` when the
+/// probe fails or the header is missing; a failure is not cached.
+fn bucket_region(base: &str, bucket: &str) -> Option<String> {
+    static CACHE: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let key = format!("{base}/{bucket}");
+    if let Some(r) = CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return Some(r.clone());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let response = agent.head(&key).call().ok()?;
+    let region = response
+        .headers()
+        .get("x-amz-bucket-region")?
+        .to_str()
+        .ok()?
+        .to_string();
+    let valid = (1..=32).contains(&region.len())
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !valid {
+        return None;
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    // ponytail: unbounded, but holds one entry per bucket a mapping names.
+    cache.insert(key, region.clone());
+    Some(region)
 }
 
 /// The S3 secret's region and endpoint options.
@@ -529,5 +585,56 @@ mod tests {
             seen[0].1,
             "client_id=app&client_secret=s%26cret&grant_type=client_credentials&scope=https%3A%2F%2Fstorage.azure.com%2F.default"
         );
+    }
+
+    /// A bucket in another region than the global endpoint's: S3 answers the `HEAD` with a 301
+    /// and the bucket's region, which is read once and then served from the cache.
+    #[test]
+    fn a_bucket_region_is_read_from_the_head_answer_and_cached() {
+        assert_eq!(bucket("s3://lake-eu/tables/orders"), Some("lake-eu"));
+        assert_eq!(bucket("s3a://b"), Some("b"));
+        assert_eq!(bucket("s3:///x"), None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut lines = vec![];
+            // Two buckets, one request each: the third lookup is the cache's.
+            for region in ["eu-north-1", "bad region!"] {
+                let (stream, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                lines.push(line);
+                write!(
+                    &stream,
+                    "HTTP/1.1 301 Moved Permanently\r\nx-amz-bucket-region: {region}\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            lines
+        });
+        assert_eq!(
+            bucket_region(&base, "lake-eu").as_deref(),
+            Some("eu-north-1")
+        );
+        // Not a region name: ignored, the secret keeps DuckDB's default.
+        assert_eq!(bucket_region(&base, "odd"), None);
+        assert_eq!(
+            bucket_region(&base, "lake-eu").as_deref(),
+            Some("eu-north-1")
+        );
+        let lines = server.join().unwrap();
+        assert!(lines[0].starts_with("HEAD /lake-eu "), "{lines:?}");
+        assert!(lines[1].starts_with("HEAD /odd "), "{lines:?}");
+        // Nobody listening: no region, nothing cached.
+        assert_eq!(bucket_region("http://127.0.0.1:9", "gone"), None);
     }
 }

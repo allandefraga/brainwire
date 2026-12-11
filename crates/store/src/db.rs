@@ -531,6 +531,135 @@ impl Database {
     }
 }
 
+/// One column family's RocksDB state: memtables, live data and the SST files per level.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FamilyStorage {
+    pub name: String,
+    /// Active and immutable memtables, in bytes; not on disk yet.
+    pub memtable_bytes: Option<u64>,
+    /// Memtables full and waiting to be flushed.
+    pub immutable_memtables: Option<u64>,
+    /// RocksDB's estimate of the bytes compaction still has to rewrite.
+    pub pending_compaction_bytes: Option<u64>,
+    /// RocksDB's estimate of the live (not overwritten or deleted) data.
+    pub live_data_bytes: Option<u64>,
+    /// `(level, files, bytes)` for L0..L6.
+    pub levels: Vec<(u32, u64, u64)>,
+}
+
+/// A graph's footprint on disk, read from RocksDB properties, its live file list and the
+/// directory; no graph records are read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageReport {
+    /// Every file under the graph's directory.
+    pub directory_bytes: u64,
+    pub sst_files: u64,
+    pub sst_bytes: u64,
+    /// Write-ahead log files (`*.log`): writes not flushed to SST files yet.
+    pub wal_bytes: u64,
+    /// When the newest SST file was written (the last flush or compaction), in ms since the epoch.
+    pub newest_sst_unix_ms: Option<u64>,
+    /// Free (for this user) and total bytes of the volume holding the graph.
+    pub volume_free_bytes: Option<u64>,
+    pub volume_total_bytes: Option<u64>,
+    pub families: Vec<FamilyStorage>,
+}
+
+/// The bytes of every file under `path` (0 when it does not exist); links are not followed.
+pub fn directory_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => directory_bytes(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Free (for an unprivileged user) and total bytes of the volume holding `path`.
+pub fn volume_bytes(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let v = rustix::fs::statvfs(path).ok()?;
+        Some((
+            v.f_bavail.saturating_mul(v.f_frsize),
+            v.f_blocks.saturating_mul(v.f_frsize),
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+impl Database {
+    /// The graph's disk footprint and RocksDB state per column family; see [`StorageReport`].
+    pub fn storage_report(&self) -> Result<StorageReport, StoreError> {
+        const LEVELS: u32 = 7;
+        let live = self.live_sst_files()?;
+        let mut report = StorageReport {
+            directory_bytes: directory_bytes(self.directory()),
+            sst_files: live.len() as u64,
+            sst_bytes: live.iter().map(|f| f.size as u64).sum(),
+            ..Default::default()
+        };
+        if let Ok(entries) = std::fs::read_dir(self.directory()) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                let Ok(meta) = e.metadata() else { continue };
+                if name.ends_with(".log") && meta.is_file() {
+                    report.wal_bytes += meta.len();
+                } else if name.ends_with(".sst") {
+                    let ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64);
+                    report.newest_sst_unix_ms = report.newest_sst_unix_ms.max(ms);
+                }
+            }
+        }
+        if let Some((free, total)) = volume_bytes(self.directory()) {
+            report.volume_free_bytes = Some(free);
+            report.volume_total_bytes = Some(total);
+        }
+        let names = COLUMN_FAMILIES
+            .into_iter()
+            .chain(
+                self.has_relationship_index_format()
+                    .then_some(RELATIONSHIP_INDEX_FAMILY),
+            )
+            .chain(["default"]);
+        for name in names {
+            let Some(cf) = self.db.cf_handle(name) else {
+                continue;
+            };
+            let int = |p: &str| self.db.property_int_value_cf(cf, p);
+            let mut levels: Vec<(u32, u64, u64)> = (0..LEVELS).map(|l| (l, 0, 0)).collect();
+            for f in live.iter().filter(|f| f.column_family_name == name) {
+                let l = (f.level.max(0) as usize).min(LEVELS as usize - 1);
+                levels[l].1 += 1;
+                levels[l].2 += f.size as u64;
+            }
+            report.families.push(FamilyStorage {
+                name: name.to_string(),
+                memtable_bytes: int("rocksdb.cur-size-all-mem-tables")?,
+                immutable_memtables: int("rocksdb.num-immutable-mem-table")?,
+                pending_compaction_bytes: int("rocksdb.estimate-pending-compaction-bytes")?,
+                live_data_bytes: int("rocksdb.estimate-live-data-size")?,
+                levels,
+            });
+        }
+        Ok(report)
+    }
+}
+
 #[cfg(test)]
 impl Database {
     /// Wraps an already-open RocksDB handle (for example opened read-only,

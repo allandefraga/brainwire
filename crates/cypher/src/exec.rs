@@ -399,7 +399,7 @@ impl QueryAccess {
                     | "db.relationshipTypes"
                     | "db.propertyKeys"
                     | "dbms.components" => {}
-                    "db.memory" | "db.checkpoint" | "db.nodeAcls" => {
+                    "db.memory" | "db.storage" | "db.checkpoint" | "db.nodeAcls" => {
                         if !self.instance_admin {
                             return Err(ExecError::Forbidden(
                                 "instance administrator access required",
@@ -1249,6 +1249,7 @@ fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         },
     })
 }
@@ -1382,10 +1383,11 @@ fn execute_clauses_with<T: FromOutput>(
     let calls_procedure = clauses
         .clone()
         .any(|clause| matches!(clause, Clause::Call { .. }));
-    // `db.labels()` / `db.relationshipTypes()` also list the readable attached graphs' names.
+    // `db.labels()` / `db.relationshipTypes()` / `db.schema()` also list the readable attached
+    // graphs' names.
     let lists_names = clauses.clone().any(|clause| {
         matches!(clause, Clause::Call { name, .. }
-            if name == "db.labels" || name == "db.relationshipTypes")
+            if name == "db.labels" || name == "db.relationshipTypes" || name == "db.schema")
     });
     // Ordinary allow-all reads skip ACL decoding while retaining the write guard above.
     let visibility = visibility.filter(|policy| !policy.sees_everything() || calls_procedure);
@@ -1637,5 +1639,59 @@ mod embedded_output_tests {
         assert_eq!(output.rows[0][0], Out::Value(Value::Int(1 << 20)));
         assert_eq!(output.rows[0][5], Out::Value(Value::Null));
         assert_eq!(output.rows[0][6], Out::Value(Value::Null));
+    }
+
+    #[test]
+    fn db_storage_reports_disk_and_rocksdb_state_to_administrators_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("g");
+        let database = Database::open(&path, &Resources::new(StoreConfig::for_tests())).unwrap();
+        std::fs::create_dir_all(directory.path().join(".vgraphs/cache")).unwrap();
+        std::fs::write(directory.path().join(".vgraphs/cache/x"), [0u8; 100]).unwrap();
+        let query = "CALL db.storage() YIELD directoryBytes, walBytes, virtualGraphBytes, volumeFreeBytes, families RETURN directoryBytes, walBytes, virtualGraphBytes, volumeFreeBytes, [f IN families WHERE f.name = 'node' | size(f.levels)] AS levels";
+        let mut transaction = QueryTransaction::begin(&database).unwrap();
+        let output = transaction.run(query, &BTreeMap::new()).unwrap();
+        let row = &output.rows[0];
+        let Out::Value(Value::Int(dir)) = row[0] else {
+            panic!("{row:?}")
+        };
+        assert!(dir > 0);
+        assert!(matches!(row[1], Out::Value(Value::Int(n)) if n >= 0));
+        assert_eq!(row[2], Out::Value(Value::Int(100)));
+        assert!(matches!(row[3], Out::Value(Value::Int(n)) if n > 0));
+        assert_eq!(row[4], Out::Value(Value::List(vec![Value::Int(7)])));
+        transaction.rollback();
+        // The YIELD columns are a contract with clients: append only.
+        let mut transaction = QueryTransaction::begin(&database).unwrap();
+        let output = transaction
+            .run("CALL db.storage()", &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            output.fields,
+            [
+                "directoryBytes",
+                "sstFiles",
+                "sstBytes",
+                "walBytes",
+                "newestSstAt",
+                "virtualGraphBytes",
+                "volumeFreeBytes",
+                "volumeTotalBytes",
+                "families",
+                "processRssBytes",
+                "processLimitBytes",
+            ]
+        );
+        transaction.rollback();
+        let mut transaction = QueryTransaction::begin(&database).unwrap();
+        let denied = transaction.run_with_access(
+            "CALL db.storage()",
+            &BTreeMap::new(),
+            QueryAccess {
+                write: false,
+                instance_admin: false,
+            },
+        );
+        assert!(matches!(denied, Err(ExecError::Forbidden(_))), "{denied:?}");
     }
 }

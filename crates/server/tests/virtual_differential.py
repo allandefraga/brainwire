@@ -873,7 +873,8 @@ def scrub(value, stored):
     if isinstance(value, tuple) and value and value[0] == "map":
         items = []
         for key, inner in value[1]:
-            if key == "mergeKeyFields":
+            # db.schema marks a virtual graph's entries (virtual, sourceKind, graph).
+            if key in ("mergeKeyFields", "virtual", "sourceKind", "graph"):
                 continue
             inner = scrub(inner, stored)
             if key == "properties" and isinstance(inner, tuple) and inner[0] == "list":

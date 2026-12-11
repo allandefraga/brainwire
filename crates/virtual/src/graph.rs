@@ -818,7 +818,8 @@ impl VirtualTxn {
         if !explain && discovery::is_discovery(&parsed) {
             let host = discovery::host()
                 .map_err(|e| VirtualError::Source(format!("graph '{}': {e}", g.name)))?;
-            let catalog = discovery::catalog(&g.mapping, &g.property_types);
+            let mut catalog = discovery::catalog(&g.mapping, &g.property_types);
+            catalog.virtual_source = Some(g.mapping.source.kind().to_string());
             return brainwire_cypher::run_catalog_query(
                 host.db(),
                 catalog,

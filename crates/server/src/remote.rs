@@ -57,6 +57,105 @@ pub fn schema(address: &str, database: &str, timeout_ms: u64) -> Result<Ontology
     Ok(snapshot)
 }
 
+/// [`schema`], with each stored type marked empty or not ([`mark_empty`]).
+pub fn schema_marked(
+    address: &str,
+    database: &str,
+    timeout_ms: u64,
+) -> Result<OntologySnapshot, String> {
+    let mut snapshot = schema(address, database, timeout_ms)?;
+    mark_empty(address, database, timeout_ms, &mut snapshot);
+    Ok(snapshot)
+}
+
+/// The most stored labels one occupancy query asks about.
+const MAX_OCCUPANCY_LABELS: usize = 256;
+
+/// One query naming each label once: each branch seeks the label's first node and stops
+/// (`LIMIT 1`), so no label is scanned. It returns the labels that have a node the reader sees.
+fn occupancy_query(labels: &[&str]) -> String {
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            format!(
+                "MATCH (n:`{}`) WITH n LIMIT 1 RETURN $labels[{i}] AS label",
+                label.replace('`', "``")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+}
+
+/// Marks each stored type of `snapshot` empty or not (`empty`), one bounded seek per label.
+/// Any failure (an old server, a reader without access) leaves them unknown.
+pub fn mark_empty(address: &str, database: &str, timeout_ms: u64, snapshot: &mut OntologySnapshot) {
+    let labels: Vec<&str> = snapshot
+        .ontology
+        .nodes
+        .iter()
+        .filter(|n| n.virtual_source.is_none())
+        .map(|n| n.label.as_str())
+        .collect();
+    if labels.is_empty() || labels.len() > MAX_OCCUPANCY_LABELS {
+        return;
+    }
+    let occupied = (|| -> Result<HashSet<String>, String> {
+        let mut client = BoltClient::connect(address, timeout_ms, MAX_WIRE)?;
+        client.send(
+            0x10,
+            vec![
+                PackValue::String(occupancy_query(&labels)),
+                PackValue::Map(vec![(
+                    "labels".into(),
+                    PackValue::List(
+                        labels
+                            .iter()
+                            .map(|l| PackValue::String((*l).into()))
+                            .collect(),
+                    ),
+                )]),
+                PackValue::Map(vec![("db".into(), PackValue::String(database.into()))]),
+            ],
+        )?;
+        success(client.receive()?)?;
+        client.send(
+            0x3f,
+            vec![PackValue::Map(vec![("n".into(), PackValue::Int(-1))])],
+        )?;
+        let mut found = HashSet::new();
+        loop {
+            match client.receive()? {
+                PackValue::Struct { tag: 0x71, fields } => match fields.as_slice() {
+                    [PackValue::List(row)] => match row.as_slice() {
+                        [PackValue::String(label)] => {
+                            found.insert(label.clone());
+                        }
+                        _ => return Err("unexpected occupancy row".into()),
+                    },
+                    _ => return Err("unexpected occupancy record".into()),
+                },
+                other => {
+                    success(other)?;
+                    break;
+                }
+            }
+        }
+        client.finish()?;
+        Ok(found)
+    })();
+    if let Ok(found) = occupied {
+        for node in snapshot
+            .ontology
+            .nodes
+            .iter_mut()
+            .filter(|n| n.virtual_source.is_none())
+        {
+            node.empty = Some(!found.contains(&node.label));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Limits {
     entries: usize,
@@ -163,6 +262,31 @@ fn optional<'a>(value: &'a PackValue, key: &str) -> Option<&'a PackValue> {
         .map(|(_, value)| value)
 }
 
+/// A virtual entry's source kind and attached graph (`unity · crm`), from its `virtual`,
+/// `sourceKind` and `graph` keys; `None` for a stored entry.
+fn virtual_source(limits: &mut Limits, value: &PackValue) -> Result<Option<String>, String> {
+    match optional(value, "virtual") {
+        None | Some(PackValue::Bool(false)) => return Ok(None),
+        Some(PackValue::Bool(true)) => {}
+        Some(_) => return Err("invalid schema virtual marker".into()),
+    }
+    let mut parts = vec![];
+    for key in ["sourceKind", "graph"] {
+        if let Some(v) = optional(value, key) {
+            let text = limits.text(v)?;
+            if text.is_empty() || text.len() > 128 || text.contains('\0') {
+                return Err("invalid schema virtual source".into());
+            }
+            parts.push(text);
+        }
+    }
+    Ok(Some(if parts.is_empty() {
+        "unknown source".into()
+    } else {
+        parts.join(" · ")
+    }))
+}
+
 fn description(limits: &mut Limits, value: &PackValue) -> Result<(), String> {
     if let Some(value) = optional(value, "description") {
         let text = limits.text(value)?;
@@ -240,7 +364,13 @@ fn decode_record(value: PackValue) -> Result<OntologySnapshot, String> {
         let fields = map(
             value,
             &["label", "properties", "indexedFields"],
-            &["description", "propertyTypes"],
+            &[
+                "description",
+                "propertyTypes",
+                "virtual",
+                "sourceKind",
+                "graph",
+            ],
         )?;
         description(&mut limits, value)?;
         let label = limits.text(fields[0])?;
@@ -254,6 +384,8 @@ fn decode_record(value: PackValue) -> Result<OntologySnapshot, String> {
             property_types: property_types(&mut limits, value, &properties)?,
             properties,
             indexed_fields,
+            virtual_source: virtual_source(&mut limits, value)?,
+            empty: None,
         });
     }
     let edge_values = limits.list(&row[2])?;
@@ -267,7 +399,14 @@ fn decode_record(value: PackValue) -> Result<OntologySnapshot, String> {
         let fields = map(
             value,
             &["name", "source", "target", "properties"],
-            &["description", "mergeKeyFields", "propertyTypes"],
+            &[
+                "description",
+                "mergeKeyFields",
+                "propertyTypes",
+                "virtual",
+                "sourceKind",
+                "graph",
+            ],
         )?;
         description(&mut limits, value)?;
         let name = limits.text(fields[0])?;
@@ -318,6 +457,7 @@ fn decode_record(value: PackValue) -> Result<OntologySnapshot, String> {
             target,
             properties,
             property_types,
+            virtual_source: virtual_source(&mut limits, value)?,
         });
     }
     Ok(OntologySnapshot {
@@ -569,6 +709,125 @@ mod tests {
             tag: 0x71,
             fields: vec![row],
         }
+    }
+
+    #[test]
+    fn the_occupancy_query_seeks_each_label_once_and_quotes_it() {
+        assert_eq!(
+            occupancy_query(&["Customer", "we`ird"]),
+            "MATCH (n:`Customer`) WITH n LIMIT 1 RETURN $labels[0] AS label UNION ALL \
+             MATCH (n:`we``ird`) WITH n LIMIT 1 RETURN $labels[1] AS label"
+        );
+    }
+
+    #[test]
+    fn the_occupancy_query_names_only_occupied_labels_on_a_stored_graph() {
+        use brainwire_store::db::{Database, Resources, StoreConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        let mapping: brainwire_core::schema::GraphMapping =
+            serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
+                .unwrap();
+        db.apply_ontology(&mapping).unwrap();
+        let none = BTreeMap::new();
+        brainwire_cypher::execute(&db, "CREATE (:Customer {entity_id: 'c1'})", &none).unwrap();
+        brainwire_cypher::execute(&db, "CREATE (:Customer {entity_id: 'c2'})", &none).unwrap();
+        let labels = ["Customer", "Company", "Segment"];
+        let params = BTreeMap::from([(
+            "labels".to_string(),
+            brainwire_core::value::Value::List(
+                labels
+                    .iter()
+                    .map(|l| brainwire_core::value::Value::Str((*l).into()))
+                    .collect(),
+            ),
+        )]);
+        let out = brainwire_cypher::execute(&db, &occupancy_query(&labels), &params).unwrap();
+        assert_eq!(
+            out.rows,
+            vec![vec![brainwire_cypher::Out::Value(
+                brainwire_core::value::Value::Str("Customer".into())
+            )]]
+        );
+    }
+
+    #[test]
+    fn schema_reads_virtual_markers_and_rejects_bad_ones() {
+        let strings = |names: &[&str]| {
+            PackValue::List(
+                names
+                    .iter()
+                    .map(|s| PackValue::String((*s).into()))
+                    .collect(),
+            )
+        };
+        let s = |v: &str| PackValue::String(v.into());
+        let node = |label: &str, marker: Vec<(String, PackValue)>| {
+            let mut fields = vec![
+                ("label".into(), s(label)),
+                ("properties".into(), strings(&["entity_id"])),
+                ("indexedFields".into(), strings(&[])),
+            ];
+            fields.extend(marker);
+            PackValue::Map(fields)
+        };
+        let marked = || {
+            vec![
+                ("virtual".into(), PackValue::Bool(true)),
+                ("sourceKind".into(), s("unity")),
+                ("graph".into(), s("sales")),
+            ]
+        };
+        let edge = PackValue::Map(vec![
+            ("name".into(), s("PLACED")),
+            ("source".into(), s("Customer")),
+            ("target".into(), s("Order")),
+            ("properties".into(), strings(&[])),
+            ("virtual".into(), PackValue::Bool(true)),
+            ("sourceKind".into(), s("unity")),
+            ("graph".into(), s("sales")),
+        ]);
+        let row = |order: PackValue| {
+            message_value(PackValue::List(vec![
+                PackValue::Int(1),
+                PackValue::List(vec![node("Customer", vec![]), order]),
+                PackValue::List(vec![edge.clone()]),
+                PackValue::Bool(true),
+            ]))
+        };
+        let snapshot = decode_record(row(node("Order", marked()))).unwrap();
+        assert_eq!(snapshot.ontology.nodes[0].virtual_source, None);
+        assert_eq!(
+            snapshot.ontology.nodes[1].virtual_source.as_deref(),
+            Some("unity · sales")
+        );
+        assert_eq!(
+            snapshot.ontology.edges[0].virtual_source.as_deref(),
+            Some("unity · sales")
+        );
+        // A pure virtual graph names no attached graph.
+        let pure = node(
+            "Order",
+            vec![
+                ("virtual".into(), PackValue::Bool(true)),
+                ("sourceKind".into(), s("files")),
+            ],
+        );
+        let snapshot = decode_record(row(pure)).unwrap();
+        assert_eq!(
+            snapshot.ontology.nodes[1].virtual_source.as_deref(),
+            Some("files")
+        );
+        let bad = node("Order", vec![("virtual".into(), s("yes"))]);
+        assert!(decode_record(row(bad)).is_err());
+        let bad = node(
+            "Order",
+            vec![
+                ("virtual".into(), PackValue::Bool(true)),
+                ("sourceKind".into(), s("")),
+            ],
+        );
+        assert!(decode_record(row(bad)).is_err());
     }
 
     #[test]

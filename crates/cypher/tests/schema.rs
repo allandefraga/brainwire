@@ -73,6 +73,7 @@ fn catalog() -> Catalog {
         node_types: vec![node("Page", 1)],
         edge_types: vec![],
         streams: vec![],
+        virtual_source: None,
     }
 }
 
