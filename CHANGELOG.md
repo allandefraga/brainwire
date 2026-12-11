@@ -19,6 +19,11 @@
   `sqrt` run locally with the stored engine's semantics (float results, `round`
   half up, `sqrt` of a negative NaN), also over aggregates
   (`round(sum(x) * 100) / 100`); they were refused as unsupported.
+- `dbms.vgraph.create(name, mapping, {replace: true})` with the mapping already
+  served (equal after parsing: whitespace and key order aside) returns
+  `unchanged` without reopening the source or running the checks; online
+  credentials stay. `dbms.vgraph.list()` yields `mapping_digest`, the SHA-256
+  of the stored mapping, so a client can skip the push.
 
 ## 0.38.0-beta.3 — experimental candidate
 

@@ -692,6 +692,45 @@ pub fn vgraph_create(
     Ok(())
 }
 
+#[cfg(feature = "virtual-duckdb")]
+/// A mapping as it is stored: parsed (from JSON or the DDL form), validated, paths absolute.
+pub(crate) fn normalized_mapping(
+    name: &str,
+    text: &str,
+    ddl: Option<&str>,
+) -> Result<brainwire_virtual::mapping::VirtualMapping, String> {
+    use brainwire_virtual::{ddl as pgq, mapping::VirtualMapping};
+    let mut parsed = match ddl {
+        Some(sql) => {
+            let (declared, parsed) = pgq::from_ddl(sql, text).map_err(|e| e.to_string())?;
+            if declared != name {
+                return Err(format!(
+                    "the DDL declares graph {declared:?} but the name is {name:?}"
+                ));
+            }
+            parsed
+        }
+        None => VirtualMapping::from_json(text).map_err(|e| e.to_string())?,
+    };
+    parsed.validate().map_err(|e| e.to_string())?;
+    // `serve` may run in another directory: store absolute paths.
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
+    parsed.source = parsed
+        .source
+        .resolve_paths(&cwd)
+        .map_err(|e| e.to_string())?;
+    Ok(parsed)
+}
+
+#[cfg(feature = "virtual-duckdb")]
+/// The SHA-256 of a stored mapping's canonical JSON (`dbms.vgraph.list`'s `mapping_digest`).
+pub(crate) fn mapping_digest(mapping: &brainwire_virtual::mapping::VirtualMapping) -> String {
+    use sha2::{Digest, Sha256};
+    let json = serde_json::to_vec(mapping).unwrap_or_default();
+    format!("{:x}", Sha256::digest(json))
+}
+
 /// What `vgraph create` and `dbms.vgraph.create` check before storing a mapping: the name, the
 /// mapping (JSON, or a PGQ DDL with `text` its companion), its paths made absolute, then the
 /// source opened with the graph's online `credentials` (`None`: the environment's) and
@@ -714,7 +753,7 @@ pub(crate) fn checked_mapping(
     ),
     String,
 > {
-    use brainwire_virtual::{check, ddl as pgq, duck::DuckSource, mapping::VirtualMapping};
+    use brainwire_virtual::{check, duck::DuckSource};
     if !crate::databases::valid_name(name) {
         return Err(format!(
             "graph name {name:?} must be 1-128 characters of [A-Za-z0-9_-]"
@@ -723,27 +762,7 @@ pub(crate) fn checked_mapping(
     if data_dir.join(name).join("CURRENT").is_file() {
         return Err(format!("{name:?} is already the name of a stored graph"));
     }
-    let parsed = match ddl {
-        Some(sql) => {
-            let (declared, parsed) = pgq::from_ddl(sql, text).map_err(|e| e.to_string())?;
-            if declared != name {
-                return Err(format!(
-                    "the DDL declares graph {declared:?} but the name is {name:?}"
-                ));
-            }
-            parsed
-        }
-        None => VirtualMapping::from_json(text).map_err(|e| e.to_string())?,
-    };
-    parsed.validate().map_err(|e| e.to_string())?;
-    // `serve` may run in another directory: store absolute paths.
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot read the current directory: {e}"))?;
-    let mut parsed = parsed;
-    parsed.source = parsed
-        .source
-        .resolve_paths(&cwd)
-        .map_err(|e| e.to_string())?;
+    let parsed = normalized_mapping(name, text, ddl)?;
     let opened = DuckSource::open_with(
         &parsed.source,
         options,

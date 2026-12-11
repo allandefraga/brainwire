@@ -190,17 +190,43 @@ authentication); others get `Neo.ClientError.Security.Forbidden`. Each is one
 
 | Call | Does | Yields |
 | --- | --- | --- |
-| `dbms.vgraph.create(name, mappingJson, {replace: true}?)` | the checks of `vgraph create`, then stores and serves it; `replace` replaces an existing one, and the graphs attaching it read the new one | `name, status` |
+| `dbms.vgraph.create(name, mappingJson, {replace: true}?)` | the checks of `vgraph create`, then stores and serves it; `replace` replaces an existing one, and the graphs attaching it read the new one. With `replace`, a mapping equal to the served one is a no-op (`unchanged`) | `name, status` |
 | `dbms.vgraph.drop(name)` | refused while a stored graph attaches it | `name` |
-| `dbms.vgraph.list()` | every definition | `name, kind, status, credentials` |
+| `dbms.vgraph.list()` | every definition | `name, kind, status, credentials, mapping_digest` |
 | `dbms.vgraph.setCredentials(name, map)` | in-memory credentials ([shapes](warehouse-sources.md#credentials)) | `name, status` |
 | `db.hybrid.attach(definitionJson)` | the checks of `hgraph attach`, on the session's graph; replaces its attachment set | `graph, attached` |
 | `db.hybrid.detach(vgraphName)` | removes one attached graph and its links | `graph, attached` |
 | `db.hybrid.status()` | each attached graph as served now | `graph, vgraph, status, detail` |
 
-`status` is `ok`, `credentials_required` or `failed`; `credentials` is
-`present`, `required` or `not_needed`. Definitions are written to the data
-directory, so a restart loads them; credentials never are. A running
+`status` is `ok`, `credentials_required` or `failed` (`create` also returns
+`unchanged`); `credentials` is `present`, `required` or `not_needed`.
+Definitions are written to the data directory, so a restart loads them;
+credentials never are.
+
+A client that pushes its mappings at every start need not rescan its sources:
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: dbms.vgraph.list()
+  S-->>C: mapping_digest per graph
+  alt digest equals the client's
+    C->>C: skip the push
+  else differs, or no such graph
+    C->>S: dbms.vgraph.create(name, mapping, {replace: true})
+    S-->>C: ok / credentials_required / failed (checks run)
+  end
+```
+
+`mapping_digest` is the SHA-256 (hex) of the stored mapping as canonical JSON:
+parsed, validated, paths made absolute, keys in a fixed order, so whitespace and
+key order in the pushed text do not change it (empty for a definition that no
+longer parses). `create` with `{replace: true}` compares the same way: when the
+mapping equals the stored one and the graph is served, it returns `unchanged`
+without reopening the source or running the checks (key uniqueness and dangling
+edges, `count(*)` in a warehouse), and online credentials stay as they are. A
+graph that is not served (`credentials_required`, `failed`) is created again. A running
 transaction keeps the graphs it began with; the next one sees the change.
 
 ## Query

@@ -128,6 +128,8 @@ pub(crate) struct VgraphRow {
     pub kind: String,
     pub status: String,
     pub credentials: &'static str,
+    /// SHA-256 of the stored mapping's canonical JSON; empty for an invalid definition.
+    pub mapping_digest: String,
 }
 
 /// One row of `db.hybrid.status()`.
@@ -236,6 +238,18 @@ impl Databases {
                 "virtual graph {name:?} already exists; pass {{replace: true}} to replace it"
             ));
         }
+        // The same mapping again, already served: nothing to reopen or check (a client that
+        // pushes its mappings at every start would otherwise rescan its sources each time).
+        if replace
+            && previous.as_ref().is_some_and(|p| {
+                crate::admin::normalized_mapping(name, mapping, None).is_ok_and(|m| {
+                    crate::admin::mapping_digest(&m) == crate::admin::mapping_digest(p)
+                })
+            })
+            && self.virtuals.read().expect("registry").contains_key(name)
+        {
+            return Ok("unchanged".into());
+        }
         let mut credentials = self.online.credentials(name);
         let kind = VirtualMapping::from_json(mapping)
             .map_err(|e| e.to_string())?
@@ -318,6 +332,7 @@ impl Databases {
                     kind: mapping.source.kind().into(),
                     status: status.into(),
                     credentials,
+                    mapping_digest: crate::admin::mapping_digest(mapping),
                 }
             })
             .collect();
@@ -326,6 +341,7 @@ impl Databases {
             kind: String::new(),
             status: "failed".into(),
             credentials: "not_needed",
+            mapping_digest: String::new(),
         }));
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)

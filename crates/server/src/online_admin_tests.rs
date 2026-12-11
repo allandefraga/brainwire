@@ -119,14 +119,51 @@ fn online_admin_changes_graphs_while_a_session_reads() {
         [r#"[String("lake2"), String("ok")]"#]
     );
     assert_eq!(ok(&mut admin, Some("lake2"), ORDERS, &[]), ["[Int(2)]"]);
-    let list = ok(&mut admin, None, "CALL dbms.vgraph.list()", &[]);
-    assert!(
-        list.contains(
-            &r#"[String("lake2"), String("duckdb"), String("ok"), String("not_needed")]"#
-                .to_string()
-        ),
-        "{list:?}"
+    let digest = |e: &mut DbEngine| {
+        let list = ok(e, None, "CALL dbms.vgraph.list()", &[]);
+        let row = list
+            .iter()
+            .find(|r| r.starts_with(r#"[String("lake2"), String("duckdb"), String("ok"), String("not_needed"), String(""#))
+            .unwrap_or_else(|| panic!("{list:?}"))
+            .clone();
+        let d = row
+            .rsplit("String(\"")
+            .next()
+            .unwrap()
+            .trim_end_matches("\")]")
+            .to_string();
+        assert!(
+            d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit()),
+            "{row}"
+        );
+        d
+    };
+    let first = digest(&mut admin);
+    // The same mapping again (whitespace aside) is a no-op: nothing reopened or checked.
+    let spaced = format!("  {two}\n");
+    let same = "CALL dbms.vgraph.create('lake2', $m, {replace: true}) YIELD status";
+    assert_eq!(
+        ok(&mut admin, None, same, &[("m", &spaced)]),
+        [r#"[String("unchanged")]"#]
     );
+    assert_eq!(digest(&mut admin), first);
+    // Another mapping is replaced as before, with another digest.
+    let renamed = two.replace(
+        r#""properties":{"status":"status"}"#,
+        r#""properties":{"state":"status"}"#,
+    );
+    assert_ne!(renamed, two);
+    assert_eq!(
+        ok(&mut admin, None, same, &[("m", &renamed)]),
+        [r#"[String("ok")]"#]
+    );
+    assert_ne!(digest(&mut admin), first);
+    assert_eq!(
+        ok(&mut admin, None, same, &[("m", &two)]),
+        [r#"[String("ok")]"#]
+    );
+    assert_eq!(digest(&mut admin), first);
+    assert_eq!(ok(&mut admin, Some("lake2"), ORDERS, &[]), ["[Int(2)]"]);
     // An existing name needs replace; a stored graph's name is refused.
     let again = call(
         &mut admin,
@@ -451,6 +488,27 @@ fn warehouse_online_credentials_per_graph_and_after_a_restart() {
     );
     assert_eq!(ok(&mut admin, Some("dbx_a"), ORDERS, &[]), ["[Int(9)]"]);
     assert_eq!(ok(&mut admin, Some("dbx_b"), ORDERS, &[]), ["[Int(9)]"]);
+    // Pushing the same mapping again keeps the graph and its online credentials as they are.
+    assert_eq!(
+        ok(
+            &mut admin,
+            None,
+            "CALL dbms.vgraph.create('dbx_b', $m, {replace: true}) YIELD status",
+            &[("m", &dbx(&other))]
+        ),
+        [r#"[String("unchanged")]"#]
+    );
+    assert_eq!(ok(&mut admin, Some("dbx_b"), ORDERS, &[]), ["[Int(9)]"]);
+    let list = ok(
+        &mut admin,
+        None,
+        "CALL dbms.vgraph.list() YIELD name, credentials",
+        &[],
+    );
+    assert!(
+        list.contains(&r#"[String("dbx_b"), String("present")]"#.to_string()),
+        "{list:?}"
+    );
     // A token of the wrong shape is refused by name, the value never echoed.
     let shape = call(
         &mut admin,
