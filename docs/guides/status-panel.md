@@ -117,7 +117,9 @@ Each family is a separate LSM tree in the same RocksDB database.
 | `out`, `in` | adjacency: outgoing and incoming relationships of each node, plus relationship properties |
 | `idx` | property indexes, and full-text postings |
 | `acl` | per-node ACL metadata ([node ACL](../node-acl.md)) |
-| `lbl`, `ident`, `event`, `note` | reserved families, created with every graph and empty in the example; only copied by replication and materialization code |
+| `lbl`, `ident`, `event`, `note` | created with every graph, with the same options as the others, but **no write path in the current source writes them**: the transaction code, the Cypher engine, the bulk loader (it ingests only `node`, `pk`, `acl`, `idx`, `out`, `in`) and the server never put a key there. Only the replication, cluster and materialize code lists them, to copy or compare every family. They are normally empty |
+
+If one of them shows bytes (for example `ident` with 4 L0 files, about 977 KB, on a live server), the current code did not write it. The likely causes are data created by another Brainwire version or tool, or a copy of a graph from a snapshot or replica. Treat it as data to ask about, not as a fault: it is small, it compacts like any family, and nothing in the current build reads it.
 
 Some formats add `relationship_index_v1`, `typed_properties_v1`,
 `request_ledger` and, only while a bulk load is publishing,
@@ -156,7 +158,7 @@ during ingestion and should fall afterwards.
 
 | Reading | Healthy | Act |
 | --- | --- | --- |
-| L0 files per family | below `housekeeping.compact_l0_files` (8); RocksDB itself starts compacting at 4 | stays at or above 8 on an idle graph: housekeeping compacts it every `interval_secs`; if it does not, check the log. Writes slow at 40 files and stop at 64 |
+| L0 files per family | below `housekeeping.compact_l0_files` (8). The store does not set RocksDB's L0 trigger, so RocksDB's default of 4 applies: a family sitting at exactly 4 files with `pendingCompactionBytes` 0 is at the trigger, not broken, and compacts on its own as more arrive or when housekeeping runs | stays at or above 8 on an idle graph: housekeeping compacts it every `interval_secs`; if it does not, check the log. Writes slow at 40 files and stop at 64 |
 | `pendingCompactionBytes` | 0 when idle, large only during a load | high and not falling after a load; with L0 near 40, writes are being throttled |
 | `immutableMemtables` | 0 to 1 | at 3 or more: writes outrun the flush (4 is the cap, then writes stall) |
 | `walBytes` | 0 idle; under the WAL cap while writing | idle and not 0; or close to the cap constantly |
