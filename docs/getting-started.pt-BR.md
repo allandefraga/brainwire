@@ -85,7 +85,7 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
   --lang pt-BR
 ```
 
-Use `Tab` ou as teclas de `1` a `4` para mudar de aba. Pressione `?` para
+Use `Tab` ou as teclas de `1` a `5` para mudar de aba (Ontologia, Memória, Índices, Grafo e Disco). Pressione `?` para
 ver os atalhos, `r` para atualizar e `q` para sair. O terminal conectado é
 somente para leitura. Comece pela aba Ontologia para ver os tipos de nós e
 relações do exemplo. Para ver os dados na aba Grafo, informe também o nó inicial

@@ -55,7 +55,7 @@ stamp authoritative ACLs atomically; qualify that integration before human reads
   inactivity boundary; native complete-request IO defaults to 300 seconds.
   A pool with no liveness check can fail on its first reuse after expiry.
 - Inspect `brainwire shell --connect ... --graph ...` and provide the four typed
-  Graph selection arguments shown in the quickstart. Use Tab/1–4 and `r` refresh.
+  Graph selection arguments shown in the quickstart. Use Tab/1–5 and `r` refresh.
   A stale pane preserves its previous sample and displays the error; it is not
   evidence of current readiness. Refresh is synchronous and can block until its
   request deadline.

@@ -126,7 +126,7 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
   exec brainwire brainwire shell --connect 127.0.0.1:7687 --graph demo
 ```
 
-Use `Tab` or `1`–`4` for Ontology, Memory, Indexes and Graph; `r` refreshes,
+Use `Tab` or `1`–`5` for Ontology, Memory, Indexes, Graph and Disk; `r` refreshes,
 `?` explains the current pane, and `q` exits. The connected workspace is
 read-only. The Graph pane needs four selection flags; the
 [connected workspace guide](connected-status.md) shows an example.

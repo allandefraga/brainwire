@@ -71,8 +71,8 @@ links remain identifiable without color. `NO_COLOR` disables the palette;
 brainwire shell --connect 127.0.0.1:7687 --graph demo
 ```
 
-The connected workspace opens Ontology, Memory, Indexes and Graph. Use `Tab` or
-`1`–`4`, `r` to refresh, and `?` for explanations. It is read-only and has no
+The connected workspace opens Ontology, Memory, Indexes, Graph and Disk. Use `Tab` or
+`1`–`5`, `r` to refresh, and `?` for explanations. It is read-only and has no
 arbitrary query editor, property editor or graph selector. The Graph pane needs
 an explicit source/type selection; see the
 [connected workspace guide](connected-status.md).

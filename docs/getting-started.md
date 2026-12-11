@@ -104,7 +104,7 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
   --edge-type IN_SEGMENT --target-label Segment
 ```
 
-Use `Tab` or `1`–`4` to move through Ontology, Memory, Indexes and Graph.
+Use `Tab` or `1`–`5` to move through Ontology, Memory, Indexes, Graph and Disk.
 Press `?` for help, `r` to refresh and `q` to leave. Add `--lang pt-BR` for
 Portuguese. This workspace reads the running server; it does not edit data.
 The graph view samples one configured outgoing relationship signature.
