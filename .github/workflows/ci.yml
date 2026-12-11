@@ -258,8 +258,9 @@ jobs:
   virtual:
     name: Virtual graphs (DuckDB)
     runs-on: ubuntu-24.04
-    # The bundled DuckDB C++ build is slow and runs one job at a time.
-    timeout-minutes: 90
+    # The bundled DuckDB C++ build is slow and runs one job at a time: a cold cache spends
+    # ~60 min compiling (DuckDB 2.0) before ~45 min of tests, so 90 min only fits a warm one.
+    timeout-minutes: 150
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
@@ -354,6 +355,21 @@ jobs:
       - name: Build the server with virtual graphs
         run: cargo build -p brainwire-server --features virtual-duckdb --bins --locked
 
+      # Saved here, after the last compile, not at the end: the warehouse and differential
+      # steps below take ~30 min, and a job that times out there would otherwise leave the
+      # cache empty, so every rerun would rebuild DuckDB from scratch.
+      - name: Save Rust build artifacts
+        if: ${{ !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/debug/build
+            target/debug/deps
+            target/debug/.fingerprint
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
       - name: Verify lakehouse reads against MinIO and Postgres containers
         run: |
           python -m pip install pyarrow deltalake==1.7.0
@@ -368,15 +384,3 @@ jobs:
           python crates/server/tests/virtual_differential.py --binary target/debug/brainwire
           python crates/server/tests/virtual_differential.py --binary target/debug/brainwire --oracle materialize
           python crates/server/tests/virtual_differential.py --binary target/debug/brainwire --cache
-
-      - name: Save Rust build artifacts
-        if: ${{ always() && !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug/build
-            target/debug/deps
-            target/debug/.fingerprint
-          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
