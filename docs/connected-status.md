@@ -157,6 +157,9 @@ budgets and their current limitations.
 
 ## Disk and RocksDB
 
+For a field-by-field reading with healthy ranges, see
+[reading the status panel](guides/status-panel.md).
+
 Disk fetches `CALL db.storage()` for the selected graph and explains each
 number in one line, in English or Portuguese:
 

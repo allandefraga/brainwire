@@ -30,6 +30,7 @@ storage fit together.
 | Enforce scalar types in a new standalone graph | [Typed properties](typed-properties.md) |
 | Query relationships | [Supported Cypher and CLI](local-cypher.md) |
 | Inspect a running graph | [Connected terminal workspace](connected-status.md) |
+| Read the status panel (memory, disk, RocksDB) | [Reading the status panel](guides/status-panel.md) |
 | Add an index | [Node indexes](indexes.md) · [Relationship property indexes](relationship-property-indexes.md) · [Full-text search](fulltext.md) |
 | Import and update data | [DuckDB table sync](duckdb-sync.md) · [DuckLake table sync](parallel-ingestion.md#ducklake-full-load-then-incremental) · [DuckLake snapshots](ducklake-incremental.md) · [Source ingestion](source-ingestion.md) · [Virtual graphs](virtual-graphs.md) · [Hybrid graphs](hybrid-graphs.md) |
 | Validate a typed input batch | [Client-side typed ingestion](../examples/typed_ingest/README.md) |
