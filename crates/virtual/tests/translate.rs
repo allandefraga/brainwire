@@ -1726,7 +1726,7 @@ mod warehouse {
     }
 
     #[test]
-    fn an_integer_group_key_groups_in_the_warehouse_and_a_join_stays_local() {
+    fn an_integer_group_key_groups_in_the_warehouse() {
         let t = wh(
             "MATCH (c:Customer) RETURN c.customer_id AS k, count(*) AS n, \
              min(c.customer_id) AS lo ORDER BY n DESC LIMIT 3",
@@ -1748,13 +1748,112 @@ mod warehouse {
         assert!(!t.sql.contains("GROUP BY"), "{}", t.sql);
         assert!(t.sql.contains("ORDER BY"), "{}", t.sql);
         assert_eq!(s.limit, None);
-        // A join stays local: its keys compare by the warehouse's rules.
+        // A join is pushed whole; its string key is compared again locally.
         let t = wh(
             "MATCH (c:Customer)-[l:BOUGHT]->(p:Product) RETURN count(*)",
             &[],
             false,
         );
-        assert!(t.scans.iter().all(|s| s.aggregate.is_none()), "{}", t.sql);
+        assert!(
+            t.sql
+                .contains("WHERE (\"n0\".\"bw:g0\" = \"n0\".\"bw:g1\")"),
+            "{}",
+            t.sql
+        );
+    }
+
+    fn joined(t: &Translation) -> &Scan {
+        assert_eq!(t.scans.len(), 1, "{}: {:?}", t.sql, t.scans);
+        assert!(t.scans[0].join.is_some(), "{}", t.sql);
+        &t.scans[0]
+    }
+
+    #[test]
+    fn a_count_over_a_join_is_one_warehouse_statement() {
+        let t = wh(
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) RETURN count(r) AS n",
+            &[],
+            false,
+        );
+        let s = joined(&t);
+        let j = s.join.as_ref().unwrap();
+        assert_eq!(j.tables, ["customers", "referrals", "customers"]);
+        assert_eq!(j.on.len(), 2);
+        let a = s.aggregate.as_ref().unwrap();
+        assert!(a.groups.is_empty());
+        assert_eq!(
+            a.aggs,
+            [agg(AggFn::Count, false, Some("1\u{1f}referral_id"))]
+        );
+        // The local statement adds the one partial count up.
+        assert!(t.sql.contains("sum(\"n0\".\"bw:a0\")"), "{}", t.sql);
+        assert!(!t.sql.contains("JOIN"), "{}", t.sql);
+    }
+
+    #[test]
+    fn a_grouped_join_keeps_string_conditions_local_over_exact_groups() {
+        let t = wh(
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) WHERE b.segment IN ['x', 'y'] \
+             RETURN b.segment AS s, sum(r.since) AS t, count(DISTINCT a.customer_id) AS d ORDER BY s",
+            &[],
+            false,
+        );
+        let s = joined(&t);
+        let j = s.join.as_ref().unwrap();
+        // The string group also groups by its bytes; its filter is sent and checked again.
+        assert_eq!(j.hashed, ["2\u{1f}segment"]);
+        assert!(s
+            .preds
+            .iter()
+            .any(|p| matches!(p, Pred::In(c, _) if c == "2\u{1f}segment")));
+        assert!(
+            t.sql.contains("WHERE (\"n0\".\"bw:g0\" IN ($1, $2))"),
+            "{}",
+            t.sql
+        );
+        let a = s.aggregate.as_ref().unwrap();
+        assert_eq!(a.groups, ["2\u{1f}segment", "0\u{1f}customer_id"]);
+        assert_eq!(a.aggs, [agg(AggFn::Sum, false, Some("1\u{1f}since"))]);
+        assert!(
+            t.sql.contains("count(DISTINCT \"n0\".\"bw:g1\")"),
+            "{}",
+            t.sql
+        );
+        // A string join key is sent and compared again over its groups.
+        let t = wh(
+            "MATCH (c:Customer)-[l:BOUGHT]->(p:Product) RETURN count(*) AS n",
+            &[],
+            false,
+        );
+        let s = joined(&t);
+        assert_eq!(s.join.as_ref().unwrap().hashed.len(), 2, "{}", t.sql);
+        assert!(t.sql.contains(" = "), "{}", t.sql);
+    }
+
+    #[test]
+    fn a_join_stays_local_when_the_warehouse_cannot_answer_it_exactly() {
+        for q in [
+            // collect, a node carried whole, an expression inside an aggregate.
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) RETURN collect(b.customer_id)",
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) RETURN a, count(*)",
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) RETURN sum(r.since * 2)",
+            // No aggregate: rows, not groups.
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) RETURN b.customer_id",
+            // A cross product.
+            "MATCH (a:Customer), (b:Product) RETURN count(*)",
+            // OPTIONAL MATCH is a left join.
+            "MATCH (a:Customer) OPTIONAL MATCH (a)-[r:KNOWS]->(b) RETURN count(r)",
+        ] {
+            let t = wh(q, &[], false);
+            assert!(t.scans.iter().all(|s| s.join.is_none()), "{q}: {}", t.sql);
+        }
+        // Row ACL: the per-row filter runs locally.
+        let t = wh(
+            "MATCH (a:Customer)-[r:KNOWS]->(b:Customer) RETURN count(r)",
+            &[],
+            true,
+        );
+        assert!(t.scans.iter().all(|s| s.join.is_none()), "{}", t.sql);
     }
 
     #[test]

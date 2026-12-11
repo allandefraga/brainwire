@@ -7,7 +7,9 @@ mod redshift;
 use crate::duck::ColumnType;
 use crate::error::VirtualError;
 use crate::mapping::{SourceSpec, VirtualMapping};
-use crate::pushdown::{agg_column, AggFn, Pred, Scan};
+use crate::pushdown::{
+    agg_column, group_column, part_alias, part_column, split_part, AggFn, Pred, Scan,
+};
 use crate::sql::quote_ident;
 use brainwire_core::value::Value;
 use brainwire_cypher::exec::QueryOutputLease;
@@ -317,6 +319,36 @@ impl Remote {
             .collect())
     }
 
+    /// The columns a scan reads: its table's, or every joined part's under its qualified name.
+    fn scan_columns(&self, scan: &Scan) -> Result<Arc<Vec<RemoteColumn>>, VirtualError> {
+        let Some(j) = &scan.join else {
+            return self.describe(&scan.table);
+        };
+        let mut out = vec![];
+        for (p, t) in j.tables.iter().enumerate() {
+            for c in self.describe(t)?.iter() {
+                let mut c = c.clone();
+                c.name = part_column(p, &c.name);
+                out.push(c);
+            }
+        }
+        Ok(Arc::new(out))
+    }
+
+    /// `DECIMAL(p,s)` columns with a scale (read as floats), and their scale `s`.
+    pub fn decimal_columns(&self, table: &str) -> Result<BTreeMap<String, u32>, VirtualError> {
+        Ok(self
+            .describe(table)?
+            .iter()
+            .filter(|c| c.kind == ColumnType::Float)
+            .filter_map(|c| {
+                let inner = c.duck.strip_prefix("DECIMAL(")?.strip_suffix(')')?;
+                let scale: u32 = inner.split_once(',')?.1.trim().parse().ok()?;
+                Some((c.name.clone(), scale))
+            })
+            .collect())
+    }
+
     pub fn remote_columns(&self, table: &str) -> Result<Vec<(String, ColumnType)>, VirtualError> {
         Ok(self
             .describe(table)?
@@ -347,7 +379,7 @@ impl Remote {
         match &self.backend {
             Backend::Redshift(_) => {
                 let widen = self
-                    .describe(&scan.table)
+                    .scan_columns(scan)
                     .map(|c| widened(&c))
                     .unwrap_or_default();
                 redshift::select(remote, scan, &scan.preds, limit, true, &widen).0
@@ -441,16 +473,62 @@ pub(crate) fn items(
             .collect();
         return (cols, String::new());
     };
-    let groups: Vec<String> = a.groups.iter().map(|g| col(g)).collect();
-    let mut cols = groups.clone();
+    let mut groups: Vec<String> = a.groups.iter().map(|g| col(g)).collect();
+    let mut cols = match &scan.join {
+        // A joined scan names its groups: two parts may have columns of one name.
+        Some(_) => groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("{g} AS {}", quote(&group_column(i))))
+            .collect(),
+        None => groups.clone(),
+    };
     for (i, x) in a.aggs.iter().enumerate() {
         cols.push(format!("{} AS {}", x.sql(col), quote(&agg_column(i))));
+    }
+    // A string group also groups by its bytes' hash: a collation that calls two strings equal
+    // (padding, case) cannot merge them.
+    if let Some(j) = &scan.join {
+        groups.extend(j.hashed.iter().map(|h| format!("md5({})", col(h))));
     }
     let group = match groups.is_empty() {
         true => String::new(),
         false => format!(" GROUP BY {}", groups.join(", ")),
     };
     (cols, group)
+}
+
+/// A column a scan reads: a joined scan's is qualified by its part's alias.
+pub(crate) fn column_ref(c: &str, quote: &dyn Fn(&str) -> String) -> String {
+    match split_part(c) {
+        Some((p, c)) => format!("{}.{}", quote(&part_alias(p)), quote(c)),
+        None => quote(c),
+    }
+}
+
+/// A scan's `FROM` list (`own`: its table, as the dialect writes it) and the join's equalities;
+/// `table` writes a joined part's remote name at its pinned version.
+pub(crate) fn from_clause(
+    scan: &Scan,
+    own: String,
+    table: &dyn Fn(&str, Option<u64>) -> String,
+    quote: &dyn Fn(&str) -> String,
+) -> (String, Vec<String>) {
+    let Some(j) = &scan.join else {
+        return (own, vec![]);
+    };
+    let from = j
+        .remotes
+        .iter()
+        .enumerate()
+        .map(|(p, (r, v))| format!("{} AS {}", table(r, *v), quote(&part_alias(p))))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let on =
+        j.on.iter()
+            .map(|(a, b)| format!("{} = {}", column_ref(a, quote), column_ref(b, quote)))
+            .collect();
+    (from, on)
 }
 
 /// The columns an aggregate scan fetches: each group column as described, then each aggregate
@@ -469,14 +547,22 @@ fn agg_outputs(scan: &Scan, cols: &[RemoteColumn]) -> Result<Vec<RemoteColumn>, 
     let mut out = a
         .groups
         .iter()
-        .map(|g| find(g))
-        .collect::<Result<Vec<_>, _>>()?;
+        .enumerate()
+        .map(|(i, g)| {
+            let mut c = find(g)?;
+            if scan.join.is_some() {
+                c.name = group_column(i);
+            }
+            Ok(c)
+        })
+        .collect::<Result<Vec<_>, VirtualError>>()?;
     for (i, x) in a.aggs.iter().enumerate() {
         let source = x.column.as_deref().map(find).transpose()?;
         let duck = match (x.func, &source) {
             (AggFn::Count, _) => "BIGINT".to_string(),
             (AggFn::Sum, Some(c)) if c.duck.starts_with("DECIMAL") => "DECIMAL(38,0)".into(),
             (AggFn::Sum, _) => "HUGEINT".into(),
+            (AggFn::SumScaled(s), _) => format!("DECIMAL(38,{s})"),
             (AggFn::Min | AggFn::Max, Some(c)) => c.duck.clone(),
             (AggFn::Min | AggFn::Max, None) => return Err(src("min or max of no column")),
         };
@@ -580,15 +666,26 @@ impl Session {
     }
 
     pub fn explain(&self, scan: &Scan) -> String {
-        let pin = match &self.state {
+        let pin = |table: &str| match &self.state {
             State::Databricks(versions) => self
                 .remote
-                .remote_name(&scan.table)
+                .remote_name(table)
                 .ok()
                 .and_then(|n| versions.get(n).copied()),
             State::Redshift(_) => None,
         };
-        self.remote.explain(scan, pin)
+        let mut scan = scan.clone();
+        if let Some(j) = &mut scan.join {
+            j.remotes = j
+                .tables
+                .iter()
+                .map(|t| {
+                    let name = self.remote.remote_name(t).unwrap_or(t).to_string();
+                    (name, pin(t).flatten())
+                })
+                .collect();
+        }
+        self.remote.explain(&scan, pin(&scan.table))
     }
 
     /// Databricks: pins the tables of all `scans` to their Delta versions at once, one
@@ -605,10 +702,21 @@ impl Session {
             return Err(e);
         }
         let mut names = BTreeSet::new();
-        for s in scans {
-            let n = self.remote.remote_name(&s.table)?;
-            if !versions.contains_key(n) {
-                names.insert(n.to_string());
+        // A scan that reads nothing (`LIMIT 0`) is not sent, so it pins nothing.
+        for s in scans
+            .iter()
+            .filter(|s| s.limit != Some(0) || s.aggregate.is_some())
+        {
+            let parts = s
+                .join
+                .as_ref()
+                .map(|j| j.tables.as_slice())
+                .unwrap_or_default();
+            for t in std::iter::once(&s.table).chain(parts) {
+                let n = self.remote.remote_name(t)?;
+                if !versions.contains_key(n) {
+                    names.insert(n.to_string());
+                }
             }
         }
         // In chunks of 8 concurrent statements; a chunk with a failure ends the pinning.
@@ -659,6 +767,34 @@ impl Session {
         .map_err(|e| src(e.to_string()))
     }
 
+    /// `scan` with each joined part's remote name and version (Databricks pins a table once
+    /// per transaction).
+    fn joined_remotes(&mut self, scan: &Scan, stop: &Stop) -> Result<Scan, VirtualError> {
+        let mut scan = scan.clone();
+        let Some(j) = &mut scan.join else {
+            return Ok(scan);
+        };
+        j.remotes.clear();
+        for t in &j.tables {
+            let name = self.remote.remote_name(t)?.to_string();
+            let version = match (&self.remote.backend, &mut self.state) {
+                (Backend::Databricks(d), State::Databricks(versions)) => {
+                    match versions.get(&name) {
+                        Some(v) => *v,
+                        None => {
+                            let v = d.version(&name, stop)?;
+                            versions.insert(name.clone(), v);
+                            v
+                        }
+                    }
+                }
+                _ => None,
+            };
+            j.remotes.push((name, version));
+        }
+        Ok(scan)
+    }
+
     /// Fetches `scan` (plus `extra`, a semi-join restriction) into its temp table on `conn`.
     /// Returns the rows fetched.
     pub(crate) fn fetch(
@@ -672,8 +808,21 @@ impl Session {
         if let Some(why) = &self.broken {
             return Err(src(why.clone()));
         }
+        // `LIMIT 0` (or a join with no rows): nothing to ask the warehouse.
+        if scan.limit == Some(0) && scan.aggregate.is_none() {
+            self.empty(conn, scan)?;
+            return Ok(0);
+        }
         let remote = self.remote.clone();
-        let cols = remote.describe(&scan.table)?;
+        let resolved;
+        let scan = match &scan.join {
+            Some(_) => {
+                resolved = self.joined_remotes(scan, stop)?;
+                &resolved
+            }
+            None => scan,
+        };
+        let cols = remote.scan_columns(scan)?;
         let wanted = agg_outputs(scan, &cols)?;
         if let Some(c) = read_columns(scan)
             .into_iter()
@@ -1017,6 +1166,7 @@ impl Session {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         };
         let name = self.remote.remote_name(table)?.to_string();
         let (sql, params) = match (&self.remote.backend, &self.state) {

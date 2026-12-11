@@ -539,28 +539,30 @@ pub(crate) fn select(
             literal(v)
         }
     };
-    let mut conds = vec![];
+    let qc = |c: &str| super::column_ref(c, &quote_ident);
+    let (from, mut conds) =
+        super::from_clause(scan, qualified(remote), &|r, _| qualified(r), &quote_ident);
     let mut dropped = 0;
     for p in preds {
         let c = match p {
-            Pred::Cmp(c, op, v) => lit(v).map(|l| format!("{} {} {l}", quote_ident(c), op.sql())),
+            Pred::Cmp(c, op, v) => lit(v).map(|l| format!("{} {} {l}", qc(c), op.sql())),
             Pred::In(c, vs) => vs
                 .iter()
                 .map(&mut lit)
                 .collect::<Option<Vec<_>>>()
-                .map(|l| format!("{} IN ({})", quote_ident(c), l.join(", "))),
+                .map(|l| format!("{} IN ({})", qc(c), l.join(", "))),
             Pred::InNorm(c, f, vs) => vs
                 .iter()
                 .map(&mut lit)
                 .collect::<Option<Vec<_>>>()
-                .map(|l| format!("{} IN ({})", wrapped(f, &quote_ident(c)), l.join(", "))),
+                .map(|l| format!("{} IN ({})", wrapped(f, &qc(c)), l.join(", "))),
             Pred::Null(c, not) => Some(format!(
                 "{} IS {}NULL",
-                quote_ident(c),
+                qc(c),
                 if *not { "NOT " } else { "" }
             )),
             // PostgreSQL's NaN equals itself (and only itself).
-            Pred::NotNan(c) => Some(format!("{} <> 'NaN'::float8", quote_ident(c))),
+            Pred::NotNan(c) => Some(format!("{} <> 'NaN'::float8", qc(c))),
             // JSON text only (Redshift has no string array a scan reads).
             Pred::AclAny(terms) => terms
                 .iter()
@@ -583,11 +585,11 @@ pub(crate) fn select(
     // A REAL is read as FLOAT8: a float4 needs 9 digits to round-trip, and Redshift prints 8
     // whatever `extra_float_digits` says; the widening is exact.
     let col = |c: &str| match widen.iter().any(|w| w == c) {
-        true => format!("CAST({} AS FLOAT8)", quote_ident(c)),
-        false => quote_ident(c),
+        true => format!("CAST({} AS FLOAT8)", qc(c)),
+        false => qc(c),
     };
     let (cols, group) = super::items(scan, &col, &quote_ident);
-    let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
+    let mut sql = format!("SELECT {} FROM {from}", cols.join(", "));
     if !conds.is_empty() {
         sql += &format!(" WHERE {}", conds.join(" AND "));
     }
@@ -749,6 +751,7 @@ mod tests {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         };
         let term = |c: &str, n: &[&str], array| crate::pushdown::AclTerm {
             column: c.into(),
@@ -783,6 +786,7 @@ mod tests {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("o'k".into())),

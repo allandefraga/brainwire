@@ -47,6 +47,8 @@ struct Inner {
     aggregate_columns: BTreeMap<String, BTreeSet<String>>,
     /// Per warehouse table, the float columns of double precision.
     double_columns: BTreeMap<String, BTreeSet<String>>,
+    /// Per warehouse table, the scale of each `DECIMAL` column with one.
+    decimal_columns: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 #[derive(Clone)]
@@ -85,6 +87,7 @@ impl VirtualGraph {
         let warehouse = source.warehouse_tables();
         let mut aggregate_columns = BTreeMap::new();
         let mut double_columns = BTreeMap::new();
+        let mut decimal_columns = BTreeMap::new();
         let mut column_types = ColumnTypes::new();
         let mut temporal = BTreeMap::new();
         let mut property_types = discovery::PropertyTypes::new();
@@ -103,6 +106,7 @@ impl VirtualGraph {
                 if let Some(r) = source.remote().filter(|_| warehouse.contains(table)) {
                     aggregate_columns.insert(table.clone(), r.exact_columns(table)?);
                     double_columns.insert(table.clone(), r.double_columns(table)?);
+                    decimal_columns.insert(table.clone(), r.decimal_columns(table)?);
                 }
                 let dates: BTreeSet<String> = cols
                     .iter()
@@ -151,6 +155,7 @@ impl VirtualGraph {
                 warehouse,
                 aggregate_columns,
                 double_columns,
+                decimal_columns,
             }),
         })
     }
@@ -269,6 +274,7 @@ impl VirtualTxn {
             g.temporal.clone()
         };
         temporal.extend(extra.temporal.clone());
+        let keyless = keys.is_none();
         TranslateOptions {
             visibility_filter: self.visibility.is_some(),
             visibility: self.visibility.clone(),
@@ -281,14 +287,15 @@ impl VirtualTxn {
             stored_var: stored_var.map(str::to_string),
             warehouse: g.warehouse.clone(),
             key_values,
-            // A hybrid fragment's aggregates stay local (its key lists come in batches); a
-            // query run whole pushes them as the graph does.
-            aggregate_columns: if extra.whole {
+            // A hybrid fragment's aggregates stay local when its key lists come in batches; a
+            // fragment read without keys, and a query run whole, push them as the graph does.
+            aggregate_columns: if extra.whole || keyless {
                 g.aggregate_columns.clone()
             } else {
                 BTreeMap::new()
             },
             double_columns: g.double_columns.clone(),
+            decimal_columns: g.decimal_columns.clone(),
             normalize: extra.normalize.clone(),
         }
     }
@@ -855,6 +862,7 @@ impl VirtualTxn {
             warehouse: g.warehouse.clone(),
             aggregate_columns: g.aggregate_columns.clone(),
             double_columns: g.double_columns.clone(),
+            decimal_columns: g.decimal_columns.clone(),
             ..Default::default()
         };
         let t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;
