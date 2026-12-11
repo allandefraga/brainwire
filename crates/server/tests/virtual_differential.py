@@ -521,7 +521,6 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN coalesce(c, c) AS x LIMIT 1",
     "MATCH (c:Customer) WITH c.name AS n RETURN n:Customer AS x",  # a label test on a value
     "RETURN 1 AS one",
-    "MATCH (c:Customer) RETURN substring(c.name, 0, 2) AS f LIMIT 1",
     "MATCH (p:Product) RETURN round(avg(p.price), 2) AS a",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT*1..2]->(x) RETURN x.entity_id",
     "MATCH p = (c:Customer {entity_id: '1'})-[:BOUGHT]->(x) RETURN p",

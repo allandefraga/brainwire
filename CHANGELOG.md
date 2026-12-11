@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.38.0-beta.3 — experimental candidate
+
+- Same as 0.38.0-beta.1. Its release and 0.38.0-beta.2 stopped in CI before
+  publishing: a lint in a test, then a differential case that still expected
+  `substring` to be refused on virtual graphs.
+
 ## 0.38.0-beta.2 — experimental candidate
 
 - Same as 0.38.0-beta.1, whose release stopped on two lint errors in a test
