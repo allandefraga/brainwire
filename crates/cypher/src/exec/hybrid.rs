@@ -314,6 +314,13 @@ pub trait Attachments: Send {
     fn clashes(&self, _name: &str) -> bool {
         false
     }
+    /// Attached graph `graph` aggregates a whole fragment at its source (a warehouse): a bind
+    /// join's partial aggregates over every node of a label run better as one grouped fragment
+    /// probed per key than as key batches.
+    fn aggregates_whole(&self, graph: usize) -> bool {
+        let _ = graph;
+        false
+    }
     /// The kind of property `property` of label or type `name`: aggregates whose result
     /// depends on it (`sum`, `avg`, `min`, `max`) are pushed only over the kinds where SQL
     /// and the row path agree.
@@ -452,6 +459,9 @@ impl Run {
     }
     fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
         self.attach.borrow().column_kind(name, property)
+    }
+    fn aggregates_whole(&self, graph: usize) -> bool {
+        self.attach.borrow().aggregates_whole(graph)
     }
     pub(super) fn graph_name(&self, graph: usize) -> String {
         self.attach.borrow().graph_name(graph).to_string()
@@ -3604,11 +3614,69 @@ impl Planner<'_, '_, '_> {
     /// filter the probed boundary (a virtual anchor); the operator has no local filter; no
     /// grouping key reads the island; every aggregate is `count`, `sum`, `avg`, `min` or `max`
     /// of an island variable or property (`DISTINCT` too).
-    pub(super) fn push_aggregates(&mut self, ops: &mut [Op]) {
-        for i in 0..ops.len() {
+    pub(super) fn push_aggregates(&mut self, ops: &mut Vec<Op>) {
+        let mut i = 0;
+        while i < ops.len() {
+            if self.push_aggregate(ops, i) && self.flip_to_anchor(ops, i) {
+                ops.remove(i - 1);
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    /// A bind join that now returns partial aggregates, after a `MATCH` that only scans the
+    /// boundary's label (every stored node of it), over a warehouse: the fragment runs once,
+    /// grouped by key at the source, and each key's stored nodes are probed (a dangling key,
+    /// or a node the reader does not see, matches nothing, as in the bind join). The scan's
+    /// `MATCH` at `i - 1` is then removed by the caller.
+    fn flip_to_anchor(&mut self, ops: &mut [Op], i: usize) -> bool {
+        let Some(run) = self.ctx.hybrid else {
+            return false;
+        };
+        let (Some(Op::Match(m)), Some(Op::Remote(r))) =
+            (i.checked_sub(1).map(|j| &ops[j]), ops.get(i))
+        else {
+            return false;
+        };
+        let Some(b) = &r.boundary else {
+            return false;
+        };
+        let scan_only = !m.optional
+            && m.pre.is_empty()
+            && m.binds == [b.slot]
+            && matches!(m.steps.as_slice(), [Step { kind: StepKind::Anchor(n), filters }]
+                if filters.is_empty()
+                    && n.slot == b.slot
+                    && !n.bound
+                    && n.props.is_empty()
+                    && n.labels == [b.label.clone()]
+                    && matches!(n.access, Access::Scan));
+        if !r.bind
+            || r.optional
+            || r.partial.is_empty()
+            || !scan_only
+            || !run.aggregates_whole(r.graph)
+        {
+            return false;
+        }
+        let slot = b.slot;
+        let Op::Remote(r) = &mut ops[i] else {
+            unreachable!("matched above")
+        };
+        r.bind = false;
+        if !r.binds.contains(&slot) {
+            r.binds.push(slot);
+        }
+        true
+    }
+
+    /// Rule 7 for the remote operator at `i`, if it is one; whether it now returns partials.
+    fn push_aggregate(&mut self, ops: &mut [Op], i: usize) -> bool {
+        {
             let (head, tail) = ops.split_at_mut(i + 1);
             let Op::Remote(r) = &mut head[i] else {
-                continue;
+                return false;
             };
             let island: BTreeSet<String> = r.island.iter().cloned().collect();
             let mut j = 0;
@@ -3618,20 +3686,20 @@ impl Planner<'_, '_, '_> {
                 }
             }
             let Some(Op::Project(p)) = tail.get_mut(j) else {
-                continue;
+                return false;
             };
             let Some(agg) = &mut p.aggregate else {
-                continue;
+                return false;
             };
             if !r.filter.is_empty()
                 || r.boundary.is_none()
                 || r.extra.is_some()
                 || !r.partial.is_empty()
             {
-                continue;
+                return false;
             }
             if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
-                continue;
+                return false;
             }
             // A link by property is one relationship per stored node with the key: its
             // fragment knows the row, not the node, so a DISTINCT over it stays local.
@@ -3647,7 +3715,7 @@ impl Planner<'_, '_, '_> {
                     .iter()
                     .any(|s| s.distinct && s.arg.as_ref().is_some_and(|a| reads(a, &link_vars)))
             {
-                continue;
+                return false;
             }
             let items = {
                 let query = &r.query;
@@ -3669,10 +3737,10 @@ impl Planner<'_, '_, '_> {
                     .collect::<Option<Vec<_>>>()
             };
             let Some(items) = items else {
-                continue;
+                return false;
             };
             let Some(Clause::Return(projection)) = r.query.clauses.get_mut(1) else {
-                continue;
+                return false;
             };
             projection.items.truncate(1);
             r.outputs.clear();
@@ -3695,6 +3763,7 @@ impl Planner<'_, '_, '_> {
                 spec.partial = Some(kind);
             }
         }
+        true
     }
 }
 

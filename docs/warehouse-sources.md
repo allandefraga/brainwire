@@ -333,16 +333,40 @@ as `FLOAT8` on Redshift. Everything around the aggregates (`coalesce` of an
 empty sum to 0, arithmetic, `CASE`, `ORDER BY`, `SKIP`/`LIMIT`, `DISTINCT`, a
 `WITH ... WHERE` on them) runs in DuckDB over the grouped rows.
 
-A hybrid graph's fragments keep their aggregates in DuckDB, over the rows
-fetched for each batch of stored keys: those keys arrive in batches, so no one
-statement sees the whole input.
+### Joins under an aggregate
 
-Kept local on purpose: string `GROUP BY` keys, string `count(DISTINCT)`, string
-`min`/`max` (a warehouse groups and orders strings by its collation:
-case-insensitive columns, trailing blanks), `sum`/`avg` of floats (rounding
-depends on the order of the additions), `collect`, and every join, including a
-vertex table joined to an edge table (`MATCH (a:A)-[:R]->(b:B) RETURN count(*)`),
-whose key equality the warehouse may evaluate by other string rules.
+An aggregate over an **inner join** of tables of one warehouse
+(`MATCH (a:A)-[r:R]->(b:B) RETURN count(r)`, a grouped sum over the join) is
+sent as one statement: the warehouse joins, filters and groups by every column
+the query reads outside its aggregates, computing partial counts, sums, minimums
+and maximums. DuckDB then re-aggregates the grouped rows (it adds the counts and
+sums, and takes the minimum of the minimums). See
+`docs/design/2026-12-11-warehouse-join-pushdown.md`.
+
+- The join equalities must connect every table, with integer, boolean or string
+  columns on both sides. A string equality or filter is sent as a superset and
+  checked again locally. Every string group column also groups by its `md5`, so
+  `'ok'`, `'OK'` and `'ok '` stay apart under any collation (Redshift ignores
+  trailing blanks; a case-insensitive column ignores case).
+- `sum` takes integers and `DECIMAL(p,s)` columns (summed exactly as
+  `DECIMAL(38,s)`), never `DOUBLE`. `avg` takes integers. A `DISTINCT` aggregate
+  reads a group column.
+- The same visibility rule as a single table applies: no row ACL on any of the
+  tables. Under row ACL the join stays local.
+
+A hybrid graph's link aggregate (`MATCH (o:Order)-[:PLACED_BY]->(c:Client)
+RETURN c.id, count(o)`) whose stored side is every node of the label runs its
+fragment once, grouped by the link column at the warehouse, and probes each
+key's stored nodes. A key with no stored node, or with a node the reader does
+not see, counts nothing. A stored side with a filter or an index lookup keeps
+the bind join: the stored keys go in batches, and each batch's aggregate runs in
+DuckDB.
+
+Kept local on purpose: string `GROUP BY` keys and string `count(DISTINCT)` over
+one table, string `min`/`max` (a warehouse orders strings by its collation),
+`sum`/`avg` of floats (rounding depends on the order of the additions),
+`collect`, left joins (`OPTIONAL MATCH`), and joins with a table that is not in
+the warehouse.
 
 `EXPLAIN` shows the local SQL followed by one line per scan,
 `-- bw_scan_0 <- SELECT ... FROM ... WHERE ...`, values as placeholders. It
@@ -362,8 +386,8 @@ setting. Add a selective filter (a key, an anchored start), raise the cap, or
 copy the table to files. An aggregate the warehouse computes fetches only its
 grouped rows, so the cap bounds the groups, not the table:
 `MATCH (n:Label) RETURN count(n)` reads one row. An aggregate kept local (a
-restricted reader of a label with ACL columns, a string key, a join) still
-fetches the rows it reads. A label with a table-level ACL (mapping constants)
+restricted reader of a label with ACL columns, a string key) still fetches the
+rows it reads. A label with a table-level ACL (mapping constants)
 pushes the aggregate for every reader who may see it, and reads nothing for a
 reader who may not.
 
@@ -505,10 +529,12 @@ Limits:
   restart the server or drop and create the graph again: until then the old
   type decides what is pushed (a `DOUBLE` that became a `REAL` would be pushed
   by the `DOUBLE` rules) and how values are read.
-- Scan-level pushdown plus single-table aggregates: a join over large tables,
-  and an aggregate that stays local, fetch their rows. Full-statement pushdown
-  (compiling the whole query to the warehouse's SQL, as Neo4j's Virtual Graph
-  does) is the rest of M2 in the design.
+- Scan-level pushdown, plus aggregates over one table or an inner join. A join
+  without an aggregate, and an aggregate that stays local, fetch their rows.
+  Compiling a whole row-returning query to the warehouse's SQL is not done.
+- A pushed link or join aggregate fetches all its groups at once: the row cap
+  bounds the number of groups. A bind join's key batches bound the memory a
+  link aggregate holds; the grouped fragment does not.
 - Pushed float `min`/`max`, and pushed float ranges (`WHERE n.x > 5`), assume
   NaN is the greatest value, as in DuckDB, PostgreSQL and Databricks; Redshift's
   NaN ordering is not verified.

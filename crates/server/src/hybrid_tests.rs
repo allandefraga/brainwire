@@ -1550,7 +1550,10 @@ fn warehouse_bind_batches_keep_duckdb_memory_flat() {
             ..ExecutionLimits::default()
         };
         let mut t = hybrid_txn(&fx, &db, None, limits);
-        let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+        // A stored filter keeps the bind join (a scan of the whole label would group the
+        // fragment at the warehouse instead).
+        let q = "MATCH (c:Customer) WHERE c.entity_id <> '' \
+                 MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
         let got = t
             .run(q, &BTreeMap::new())
             .map(rows)
@@ -1607,7 +1610,10 @@ fn a_warehouse_bind_join_pushes_more_than_64_keys() {
         )
         .unwrap();
         t.commit().unwrap();
-        let q = "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
+        // A stored filter keeps the bind join (a scan of the whole label would group the
+        // fragment at the warehouse instead).
+        let q = "MATCH (c:Customer) WHERE c.entity_id <> '' \
+                 MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n";
         assert_eq!(
             run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
             ["Int(7)"]
@@ -2228,9 +2234,11 @@ fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
         let before = warehouse_statements(kind).len();
         let got = run(&fx, "crm", q, &p, restricted.clone()).unwrap();
         assert_eq!(got, run(&fx, "oracle", q, &p, restricted).unwrap());
+        // Only this fixture's statements: the stand-ins are shared with tests running alongside.
+        let schema = fx.schema.clone().unwrap();
         let pushed = warehouse_statements(kind)[before..]
             .iter()
-            .any(|s| s.to_lowercase().contains("count("));
+            .any(|s| s.contains(&schema) && s.to_lowercase().contains("count("));
         assert!(!pushed, "a restricted aggregate was pushed");
     }
 }
@@ -5174,3 +5182,317 @@ fn restricted_reads_of_a_large_virtual_table_cost_about_what_an_admin_read_does(
 
 #[path = "online_admin_tests.rs"]
 mod online_admin_tests;
+
+// ---- warehouse join and link aggregates, integer keys ------------------------------------
+
+/// Synthetic integer-keyed tables: `(id, client_id, status)` orders, `(id, order_id, amount,
+/// parcel)` payments. Client ids past 40 dangle (no stored client); payment order ids past 120
+/// dangle; statuses differ by case and a trailing blank, which the stand-in's `ci` collation
+/// (and Redshift's blank-insensitive comparison) calls equal. Amounts are quarters, so float
+/// sums are exact in any order.
+type IntOrder = (i64, Option<i64>, &'static str, f64);
+type IntPayment = (i64, Option<i64>, Option<f64>, i64);
+
+fn int_orders() -> Vec<IntOrder> {
+    const STATUS: [&str; 4] = ["ok", "OK", "ok ", "late"];
+    (1..=120)
+        .map(|i| {
+            let client = (i % 17 != 0).then_some((i * 7) % 45 + 1);
+            (i, client, STATUS[(i % 4) as usize], (i % 9) as f64 * 2.25)
+        })
+        .collect()
+}
+
+fn int_payments() -> Vec<IntPayment> {
+    (1..=300)
+        .map(|i| {
+            let order = (i % 23 != 0).then_some((i * 13) % 130 + 1);
+            let amount = (i % 11 != 0).then_some(i as f64 * 0.25);
+            (i, order, amount, i % 6 + 1)
+        })
+        .collect()
+}
+
+/// The tables as SQL; `schema` qualifies them, `ci` declares `status` case-insensitive.
+fn int_sql(schema: &str, ci: bool) -> String {
+    let opt = |v: Option<String>| v.unwrap_or_else(|| "NULL".into());
+    let collate = if ci { " COLLATE ci" } else { "" };
+    let mut sql = format!(
+        "CREATE TABLE {schema}orders(id bigint, client_id bigint, status varchar(16){collate}, total numeric(12,2));
+         CREATE TABLE {schema}payments(id bigint, order_id bigint, amount numeric(12,2), parcel integer);"
+    );
+    for (i, c, s, t) in int_orders() {
+        sql += &format!(
+            "INSERT INTO {schema}orders VALUES ({i}, {}, '{s}', {t});",
+            opt(c.map(|c| c.to_string()))
+        );
+    }
+    for (i, o, a, p) in int_payments() {
+        sql += &format!(
+            "INSERT INTO {schema}payments VALUES ({i}, {}, {}, {p});",
+            opt(o.map(|o| o.to_string())),
+            opt(a.map(|a| a.to_string()))
+        );
+    }
+    sql
+}
+
+/// A stored `crm` graph of 40 clients (integer `id`, some only `bob` sees), a virtual graph of
+/// orders and payments in `kind`'s warehouse with a table-level ACL only `alice` passes, the
+/// link `PLACED_BY` by the clients' `id`, and the `oracle` graph holding all of it stored.
+fn int_fixture(kind: Kind) -> Option<Fx> {
+    std::env::var_os("BRAINWIRE_WAREHOUSE_IT")?;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.server.data_dir = dir.path().join("data");
+    config.memory.cache = crate::size::ByteSize(64 << 20);
+    config.memory.memtables = crate::size::ByteSize(16 << 20);
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let schema = format!(
+        "hint{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tables = format!(r#"{{"orders":"{schema}.orders","payments":"{schema}.payments"}}"#);
+    let var = |k: &str| std::env::var(k).unwrap();
+    let source = if kind == Kind::Redshift {
+        let sql = format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; {}",
+            int_sql(&format!("{schema}."), true)
+        );
+        sh(
+            std::process::Command::new("docker").args([
+                "exec",
+                "-i",
+                &var("WH_PG_CONTAINER"),
+                "psql",
+                "-q",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ]),
+            &sql,
+        );
+        format!(
+            r#"{{"kind":"redshift","host":"127.0.0.1","port":{},"database":"postgres","user":"postgres","tables":{tables}}}"#,
+            var("PGPORT")
+        )
+    } else {
+        let file = dir.path().join("int.duckdb");
+        duckdb::Connection::open(&file)
+            .unwrap()
+            .execute_batch(&int_sql("", false))
+            .unwrap();
+        let body = serde_json::json!({"path": file, "schema": schema}).to_string();
+        let url = format!("http://{}/mock/load", var("WH_DATABRICKS_HOST"));
+        sh(
+            std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+            &body,
+        );
+        format!(
+            r#"{{"kind":"databricks","host":"{}","warehouse_id":"wh1","schema":"hyb","tables":{tables}}}"#,
+            var("WH_DATABRICKS_HOST")
+        )
+    };
+    let acl = r#""acl":{"allow":{"const":["alice"]}}"#;
+    let mapping = format!(
+        r#"{{"version":"1","source":{source},"governed":true,
+ "nodes":[{{"label":"Order","table":"orders","key":["id"],"properties":{{"status":"status","total":"total"}},{acl}}},
+          {{"label":"Payment","table":"payments","key":["id"],"properties":{{"amount":"amount","parcel":"parcel"}},{acl}}}],
+ "edges":[{{"type":"PAYS","table":"payments","key":["id"],
+   "source":{{"label":"Payment","columns":["id"]}},"target":{{"label":"Order","columns":["order_id"]}}}}]}}"#
+    );
+    brainwire_virtual::catalog::save(
+        &config.server.data_dir,
+        "lake",
+        &brainwire_virtual::mapping::VirtualMapping::from_json(&mapping).unwrap(),
+    )
+    .unwrap();
+    {
+        let dbs = Databases::open_all(&config).unwrap();
+        let crm = dbs.create("crm").unwrap();
+        let oracle = dbs.create("oracle").unwrap();
+        let ontology = |json: &str| -> brainwire_core::schema::GraphMapping {
+            serde_json::from_str(json).unwrap()
+        };
+        let client = r#"{"label":"Client","properties":["id"],"indexed_fields":["id"]}"#;
+        crm.apply_ontology(&ontology(&format!(
+            r#"{{"version":"1","nodes":[{client}],"edges":[]}}"#
+        )))
+        .unwrap();
+        oracle
+            .apply_ontology(&ontology(&format!(
+                r#"{{"version":"1","nodes":[{client},
+                {{"label":"Order","properties":["status","total"]}},
+                {{"label":"Payment","properties":["amount","parcel"]}}],
+              "edges":[{{"type":"PLACED_BY","from":{{"label":"Order"}},"to":{{"label":"Client"}},"properties":[]}},
+                       {{"type":"PAYS","from":{{"label":"Payment"}},"to":{{"label":"Order"}},"properties":[]}}]}}"#
+            )))
+            .unwrap();
+        let mut stored = String::new();
+        for c in 1..=40 {
+            stored += &format!("CREATE (:Client {{entity_id:'k{c}', id:{c}}}) ");
+        }
+        run_stored(&crm, &stored);
+        run_stored(&oracle, &stored);
+        for c in (5..=40).step_by(9) {
+            let call =
+                format!("CALL db.setNodeAcl({{label:'Client', entityId:'k{c}', allow:['bob']}})");
+            run_stored(&crm, &call);
+            run_stored(&oracle, &call);
+        }
+        let virtual_acl = |label: &str, id: i64| {
+            format!("CALL db.setNodeAcl({{label:'{label}', entityId:'{id}', allow:['alice']}})")
+        };
+        for (i, c, s, t) in int_orders() {
+            run_stored(
+                &oracle,
+                &format!("CREATE (:Order {{entity_id:'{i}', status:'{s}', total:{t:?}}})"),
+            );
+            if let Some(c) = c.filter(|c| *c <= 40) {
+                run_stored(
+                    &oracle,
+                    &format!("MATCH (o:Order {{entity_id:'{i}'}}), (c:Client {{id:{c}}}) CREATE (o)-[:PLACED_BY]->(c)"),
+                );
+            }
+            run_stored(&oracle, &virtual_acl("Order", i));
+        }
+        for (i, o, a, p) in int_payments() {
+            let amount = a.map_or(String::new(), |a| format!(", amount:{a:?}"));
+            run_stored(
+                &oracle,
+                &format!("CREATE (:Payment {{entity_id:'{i}', parcel:{p}{amount}}})"),
+            );
+            if let Some(o) = o.filter(|o| *o <= 120) {
+                run_stored(
+                    &oracle,
+                    &format!("MATCH (g:Payment {{entity_id:'{i}'}}), (o:Order {{entity_id:'{o}'}}) CREATE (g)-[:PAYS]->(o)"),
+                );
+            }
+            run_stored(&oracle, &virtual_acl("Payment", i));
+        }
+    }
+    let def = brainwire_virtual::hybrid::HybridDefinition::from_json(
+        r#"{"version":"1","attach":["lake"],"links":[
+            {"type":"PLACED_BY","virtual":"lake","table":"orders","key":["id"],
+             "source":{"label":"Order","columns":["id"]},
+             "target":{"label":"Client","columns":["client_id"]},
+             "stored_key":{"property":"id"}}]}"#,
+    )
+    .unwrap();
+    brainwire_virtual::hybrid::save(&config.server.data_dir, "crm", &def).unwrap();
+    let dbs = Arc::new(Databases::open_all(&config).unwrap());
+    let attached = dbs.hybrid("crm").unwrap();
+    assert!(attached.status().is_ok(), "{:?}", attached.states());
+    Some(Fx {
+        _dir: dir,
+        config,
+        dbs: Some(dbs),
+        lake_writer: None,
+        files: None,
+        schema: Some(schema),
+    })
+}
+
+/// Every query has a total `ORDER BY` or one row.
+const INT_KEY_CORPUS: &[&str] = &[
+    // virtual→stored: grouped at the warehouse by the link column, probed per key
+    "MATCH (:Order)-[r:PLACED_BY]->(:Client) RETURN count(r) AS v",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Client) WITH c.id AS id, count(o) AS n ORDER BY n DESC, id LIMIT 5 RETURN id, n",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Client) RETURN c.id AS id, sum(o.total) AS t, count(*) AS n, max(o.total) AS m ORDER BY id",
+    "MATCH (o:Order)-[:PLACED_BY]->(c:Client) WHERE o.status = 'ok' RETURN c.id AS id, count(o) AS n ORDER BY id",
+    // a stored filter keeps the bind join
+    "MATCH (c:Client) WHERE c.id > 30 MATCH (o:Order)-[:PLACED_BY]->(c) RETURN count(o) AS n",
+    // virtual→virtual: one warehouse join
+    "MATCH (:Payment)-[r:PAYS]->(:Order) RETURN count(r) AS v",
+    "MATCH (g:Payment)-[:PAYS]->(o:Order) WHERE o.status IN ['ok', 'late'] RETURN o.status AS k, sum(g.amount) AS v, count(*) AS n ORDER BY k",
+    "MATCH (g:Payment)-[:PAYS]->(o:Order) RETURN o.status AS k, count(DISTINCT o) AS d, count(g.amount) AS c, min(g.parcel) AS lo, max(g.amount) AS hi, avg(g.parcel) AS a ORDER BY k",
+    "MATCH (g:Payment)-[:PAYS]->(o:Order) WHERE g.parcel >= 3 RETURN g.parcel AS p, sum(o.total) AS t ORDER BY p",
+    // both: a virtual join under a link aggregate
+    "MATCH (g:Payment)-[:PAYS]->(o:Order)-[:PLACED_BY]->(c:Client) RETURN c.id AS id, count(g) AS n, sum(g.amount) AS s ORDER BY id",
+    "MATCH (g:Payment)-[:PAYS]->(o:Order)-[:PLACED_BY]->(c:Client) RETURN count(DISTINCT c) AS n",
+];
+
+/// Readers of the integer fixture: unrestricted, `alice` (sees the warehouse tables), `bob`
+/// (sees the clients only he may), `mallory` (no warehouse table), and deny-all.
+fn int_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
+    let who = |p: &[&str]| ReadVisibility {
+        allow_all: false,
+        deny_all: false,
+        principals: p.iter().map(|s| s.to_string()).collect(),
+        allowed_connectors: None,
+        open_connectors: vec![],
+        entry_strict: false,
+        knowledge_grants: None,
+        table_scope: None,
+    };
+    vec![
+        ("unrestricted", None),
+        ("alice", Some(who(&["alice"]))),
+        ("alice-and-bob", Some(who(&["alice", "bob"]))),
+        ("mallory", Some(who(&["mallory"]))),
+        (
+            "deny-all",
+            Some(ReadVisibility {
+                deny_all: true,
+                ..who(&["alice"])
+            }),
+        ),
+    ]
+}
+
+fn int_keys(kind: Kind) {
+    let Some(fx) = int_fixture(kind) else {
+        eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+        return;
+    };
+    let p = BTreeMap::new();
+    let mut diffs = vec![];
+    let mut seen = 0;
+    for (reader, v) in int_readers() {
+        for q in INT_KEY_CORPUS {
+            let want = run(&fx, "oracle", q, &p, v.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let got = run(&fx, "crm", q, &p, v.clone())
+                .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+            seen += want.iter().filter(|r| !r.contains("Int(0)")).count();
+            if got != want {
+                diffs.push(format!("{reader}: {q}\n  got  {got:?}\n  want {want:?}"));
+            }
+        }
+    }
+    assert!(
+        seen > 20,
+        "nothing came back: the comparison proves nothing"
+    );
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    // The shapes went to the warehouse whole: the link aggregate as one grouped fragment
+    // (no bind join), the virtual join as one statement.
+    let text = explain(&fx, INT_KEY_CORPUS[0]);
+    assert!(
+        !text.contains("BindJoin") && text.contains("bw:a0"),
+        "{text}"
+    );
+    // A query on the virtual side alone runs whole (EXPLAIN plans it per island).
+    let before = warehouse_statements(kind).len();
+    run(&fx, "crm", INT_KEY_CORPUS[5], &p, None).unwrap();
+    assert!(
+        warehouse_statements(kind)[before..]
+            .iter()
+            .any(|s| s.contains("bw:t1") && s.contains("bw:a0")),
+        "the join was not sent whole"
+    );
+    let text = explain(&fx, INT_KEY_CORPUS[4]);
+    assert!(text.contains("BindJoin"), "{text}");
+}
+
+#[test]
+fn warehouse_integer_keys_push_joins_and_link_aggregates_redshift() {
+    int_keys(Kind::Redshift);
+}
+
+#[test]
+fn warehouse_integer_keys_push_joins_and_link_aggregates_databricks() {
+    int_keys(Kind::Databricks);
+}

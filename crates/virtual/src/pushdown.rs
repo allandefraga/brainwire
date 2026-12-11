@@ -167,6 +167,42 @@ pub struct Scan {
     pub joins: Vec<(String, usize, String)>,
     /// The warehouse computes this aggregate; the scan fetches its grouped rows, not `columns`.
     pub aggregate: Option<Aggregate>,
+    /// The aggregate reads a join of several tables of the warehouse ([`Joined`]): its
+    /// predicates, groups and aggregate columns name their table's part ([`part_column`]).
+    pub join: Option<Joined>,
+}
+
+/// An inner join of tables of one warehouse under a pushed aggregate. Part `i` reads
+/// `tables[i]` (`tables[0]` is the scan's own); `on` holds its equalities; `hashed` columns
+/// also group by their `md5`, so strings group by their bytes whatever the collation.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Joined {
+    pub tables: Vec<String>,
+    pub on: Vec<(String, String)>,
+    pub hashed: Vec<String>,
+    /// Per part, the remote name and the pinned version; set when the statement is written.
+    pub remotes: Vec<(String, Option<u64>)>,
+}
+
+/// In a joined scan, column `c` of part `p`; a control character is in no mapped column's name.
+pub fn part_column(p: usize, c: &str) -> String {
+    format!("{p}\u{1f}{c}")
+}
+
+/// The part and column of a [`part_column`] name (`None` for a plain column name).
+pub fn split_part(c: &str) -> Option<(usize, &str)> {
+    let (p, c) = c.split_once('\u{1f}')?;
+    Some((p.parse().ok()?, c))
+}
+
+/// The table alias of part `p` in a joined scan's statement.
+pub fn part_alias(p: usize) -> String {
+    format!("bw:t{p}")
+}
+
+/// The fetched column of group `i` of a joined scan.
+pub fn group_column(i: usize) -> String {
+    format!("bw:g{i}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +210,8 @@ pub enum AggFn {
     Count,
     /// Of an integer column, summed as `DECIMAL(38,0)`: exact, as DuckDB's `HUGEINT` sum.
     Sum,
+    /// Of a `DECIMAL(p,s)` column, summed as `DECIMAL(38,s)`: exact, as DuckDB's sum.
+    SumScaled(u32),
     Min,
     Max,
 }
@@ -191,13 +229,14 @@ impl Agg {
     pub fn sql(&self, col: &dyn Fn(&str) -> String) -> String {
         let name = match self.func {
             AggFn::Count => "count",
-            AggFn::Sum => "sum",
+            AggFn::Sum | AggFn::SumScaled(_) => "sum",
             AggFn::Min => "min",
             AggFn::Max => "max",
         };
         let arg = match (&self.column, self.func) {
             (None, _) => "*".to_string(),
             (Some(c), AggFn::Sum) => format!("CAST({} AS DECIMAL(38,0))", col(c)),
+            (Some(c), AggFn::SumScaled(s)) => format!("CAST({} AS DECIMAL(38,{s}))", col(c)),
             (Some(c), _) => col(c),
         };
         let distinct = if self.distinct { "DISTINCT " } else { "" };
@@ -243,13 +282,23 @@ struct Planner<'a> {
     exact: &'a BTreeMap<String, BTreeSet<String>>,
     /// Per table, the float columns known to be double precision.
     doubles: &'a BTreeMap<String, BTreeSet<String>>,
+    /// Per table, the scale of each `DECIMAL` column with one (read as a float).
+    decimals: &'a BTreeMap<String, BTreeMap<String, u32>>,
     binds: &'a [Value],
     keys: &'a [Value],
     scans: Vec<Scan>,
     wrappers: HashMap<String, Wrapper>,
     /// Wrapper CTEs an aggregate no longer reads (it reads the grouped rows instead).
     unused: Vec<String>,
+    /// Scans a joined aggregate replaced: never fetched.
+    dropped: BTreeSet<usize>,
+    /// CTEs with no rows (`WHERE false`: a label the reader may not see).
+    empty: BTreeSet<String>,
 }
+
+/// A scanned reference of a `SELECT`: its scan, alias, rewritten columns, whether its CTE
+/// filters it (ACL), and the `ON` of a left join.
+type Target = (usize, String, BTreeSet<String>, bool, Option<SqlExpr>);
 
 const PLACEHOLDER: &str = "\u{0}scan";
 
@@ -593,6 +642,7 @@ impl Planner<'_> {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         });
         self.scans.len() - 1
     }
@@ -692,6 +742,199 @@ impl Planner<'_> {
         sc.aggregate = Some(Aggregate { groups, aggs });
     }
 
+    /// Turns `s`, an aggregate over an inner join of `targets` (every reference it reads) whose
+    /// conditions are `pool`, into a re-aggregation of one scan: the warehouse joins the tables,
+    /// filters, and groups by every column the statement reads outside its aggregates, computing
+    /// partial counts, sums, minimums and maximums. The local statement keeps every condition
+    /// the warehouse may evaluate differently (over the grouped columns, which are exact: a
+    /// string column also groups by its `md5`), and sums, re-counts or re-takes the partials.
+    /// `false` (and `s` unchanged) when any part of it cannot be computed so.
+    fn joined(&mut self, s: &mut Select, targets: &[Target], pool: &[SqlExpr]) -> bool {
+        use ScalarKind::{Boolean, Integer, String as Str};
+        let mut parts: HashMap<&str, usize> = HashMap::new();
+        for (p, t) in targets.iter().enumerate() {
+            if parts.insert(t.1.as_str(), p).is_some() {
+                return false;
+            }
+        }
+        let tables: Vec<String> = targets
+            .iter()
+            .map(|t| self.scans[t.0].table.clone())
+            .collect();
+        let all = self.exact;
+        let Some(exact) = tables
+            .iter()
+            .map(|t| all.get(t))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let col = |e: &SqlExpr| -> Option<(usize, String)> {
+            let SqlExpr::Column(Some(a), c) = e else {
+                return None;
+            };
+            let p = *parts.get(a.as_str())?;
+            (!targets[p].2.contains(c) && exact[p].contains(c)).then(|| (p, c.clone()))
+        };
+        let kind = |(p, c): &(usize, String)| self.kind(&tables[*p], c);
+        let writable = |v: &Value| match v {
+            Value::Str(s) => !s.chars().any(|c| c == '\\' || c.is_control()),
+            _ => true,
+        };
+        let qualify = |p: usize, pred: Pred| match pred {
+            Pred::Cmp(c, op, v) => Pred::Cmp(part_column(p, &c), op, v),
+            Pred::In(c, v) => Pred::In(part_column(p, &c), v),
+            Pred::InNorm(c, f, v) => Pred::InNorm(part_column(p, &c), f, v),
+            Pred::Null(c, n) => Pred::Null(part_column(p, &c), n),
+            Pred::NotNan(c) => Pred::NotNan(part_column(p, &c)),
+            Pred::AclAny(t) => Pred::AclAny(t),
+        };
+        let mut on = vec![];
+        let mut preds = vec![];
+        let mut local = vec![];
+        let mut links: Vec<(usize, usize)> = vec![];
+        for c in pool {
+            if let SqlExpr::Bin(BinOp::Eq, l, r) = c {
+                if let (Some(a), Some(b)) = (col(l), col(r)) {
+                    let k = (kind(&a), kind(&b));
+                    if a.0 != b.0 && k.0 == k.1 && matches!(k.0, Some(Integer | Boolean | Str)) {
+                        // A string equality may hold for more pairs in the warehouse (padding,
+                        // case): the local statement checks it again over the grouped columns.
+                        if k.0 == Some(Str) {
+                            local.push(c.clone());
+                        }
+                        links.push((a.0, b.0));
+                        on.push((part_column(a.0, &a.1), part_column(b.0, &b.1)));
+                        continue;
+                    }
+                }
+            }
+            let mut exactly = false;
+            for (p, t) in targets.iter().enumerate() {
+                let Some(pred) = self.pred(&tables[p], c, &t.1, &t.2) else {
+                    continue;
+                };
+                let column = match &pred {
+                    Pred::Cmp(c, ..)
+                    | Pred::In(c, _)
+                    | Pred::InNorm(c, ..)
+                    | Pred::Null(c, _)
+                    | Pred::NotNan(c) => c,
+                    Pred::AclAny(_) => break,
+                };
+                let values: &[Value] = match &pred {
+                    Pred::Cmp(_, _, v) => std::slice::from_ref(v),
+                    Pred::In(_, v) | Pred::InNorm(_, _, v) => v,
+                    _ => &[],
+                };
+                let fits = exact[p].contains(column)
+                    && values.len() <= AGG_IN_MAX
+                    && values.iter().all(writable)
+                    && !matches!(&pred, Pred::In(_, v) | Pred::InNorm(_, _, v) if v.is_empty());
+                if !fits {
+                    break;
+                }
+                if self.widens(&tables[p], &pred) {
+                    preds.push(qualify(p, pred));
+                } else if self.exact_preds(&tables[p], exact[p], std::slice::from_ref(&pred)) {
+                    preds.push(qualify(p, pred));
+                    exactly = true;
+                }
+                break;
+            }
+            if !exactly {
+                local.push(c.clone());
+            }
+        }
+        // Every table joins the others: no cross product goes to the warehouse.
+        let mut reached = vec![false; targets.len()];
+        reached[0] = true;
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for &(a, b) in &links {
+                if reached[a] != reached[b] {
+                    reached[a] = true;
+                    reached[b] = true;
+                    grew = true;
+                }
+            }
+        }
+        if reached.contains(&false) {
+            return false;
+        }
+        let alias = targets[0].1.clone();
+        let mut rw = Regroup {
+            alias: &alias,
+            col: &col,
+            kind: &kind,
+            decimals: &|(p, c): &(usize, String)| {
+                self.decimals
+                    .get(&tables[*p])
+                    .and_then(|d| d.get(c))
+                    .copied()
+            },
+            groups: vec![],
+            aggs: vec![],
+            aggregated: false,
+        };
+        let mut items = s.items.clone();
+        let mut order = s.order.clone();
+        let mut group_by = s.group_by.clone();
+        let mut having = s.having.clone();
+        let ok = items.iter_mut().all(|i| match i {
+            SelectItem::Expr(e, _) => rw.expr(e),
+            SelectItem::Star(_) => false,
+        }) && order.iter_mut().all(|(e, _)| rw.expr(e))
+            && group_by.iter_mut().all(|e| rw.row(e))
+            && having.iter_mut().all(|e| rw.expr(e))
+            && local.iter_mut().all(|e| rw.row(e));
+        if !ok || !(rw.aggregated || !s.group_by.is_empty()) {
+            return false;
+        }
+        let (groups, aggs) = (rw.groups, rw.aggs);
+        let hashed = groups
+            .iter()
+            .filter(|g| kind(g) == Some(Str))
+            .map(|(p, c)| part_column(*p, c))
+            .collect();
+        let j = self.new_scan(&tables[0]);
+        let sc = &mut self.scans[j];
+        sc.preds = preds;
+        sc.join = Some(Joined {
+            tables,
+            on,
+            hashed,
+            remotes: vec![],
+        });
+        sc.aggregate = Some(Aggregate {
+            groups: groups.iter().map(|(p, c)| part_column(*p, c)).collect(),
+            aggs,
+        });
+        for t in targets {
+            self.dropped.insert(t.0);
+        }
+        for r in refs(s) {
+            if self.wrappers.contains_key(&r.name) {
+                self.unused.push(r.name.clone());
+            }
+        }
+        s.from = Some(TableRef {
+            name: format!("{PLACEHOLDER}{j}"),
+            alias,
+            at_version: None,
+        });
+        s.joins.clear();
+        s.items = items;
+        s.order = order;
+        s.group_by = group_by;
+        s.having = having;
+        s.where_ = local
+            .into_iter()
+            .reduce(|a, b| SqlExpr::Bin(BinOp::And, Box::new(a), Box::new(b)));
+        true
+    }
+
     fn select(&mut self, s: &mut Select, cte: Option<&str>) {
         let mut pool = vec![];
         if let Some(w) = &s.where_ {
@@ -734,7 +977,8 @@ impl Planner<'_> {
                 _ => None,
             }))
             .collect();
-        let mut targets = vec![];
+        let all_refs = refs(s).len();
+        let mut targets: Vec<Target> = vec![];
         for (r, left) in refs(s).into_iter().zip(left_on) {
             let (scan, replaced, filtered) = if self.tables.contains(&r.name) {
                 let scan = own_scan.unwrap_or_else(|| self.new_scan(&r.name));
@@ -780,6 +1024,34 @@ impl Planner<'_> {
             for (scan, ..) in &targets {
                 self.scans[*scan].limit = None;
             }
+        }
+        // An inner join with a relation that has no rows has none either: its scans read
+        // nothing (a label the reader may not see, joined to its link table).
+        let empty = s.from.iter().any(|f| self.empty.contains(&f.name))
+            || s.joins.iter().any(|j| {
+                matches!((&j.kind, &j.right), (JoinKind::Inner, JoinSource::Table(t)) if self.empty.contains(&t.name))
+            });
+        if empty {
+            for t in &targets {
+                self.scans[t.0].limit = Some(0);
+            }
+            return;
+        }
+        // An aggregate over an inner join of unfiltered references, all of them warehouse
+        // tables: the warehouse joins and pre-aggregates, the local statement re-aggregates.
+        if targets.len() >= 2
+            && all_refs == targets.len()
+            && own_scan.is_none()
+            && self.keys.is_empty()
+            && targets
+                .iter()
+                .all(|t| !t.3 && t.4.is_none() && !t.1.is_empty())
+            && s.joins
+                .iter()
+                .all(|j| matches!((&j.kind, &j.right), (JoinKind::Inner, JoinSource::Table(_))))
+            && self.joined(s, &targets, &pool)
+        {
+            return;
         }
         // An aggregate over one unfiltered reference whose whole WHERE went to its scan (not a
         // hybrid fragment: its key lists are batched).
@@ -964,6 +1236,212 @@ impl Rewrite<'_> {
     }
 }
 
+/// Rewrites a statement over a join into one over the grouped rows of a joined scan: a column
+/// becomes a group column, a count, sum, average, minimum or maximum a re-aggregation of the
+/// warehouse's partials, and a `DISTINCT` aggregate stays as it is over group columns.
+struct Regroup<'r> {
+    alias: &'r str,
+    col: &'r dyn Fn(&SqlExpr) -> Option<(usize, String)>,
+    kind: &'r dyn Fn(&(usize, String)) -> Option<ScalarKind>,
+    decimals: &'r dyn Fn(&(usize, String)) -> Option<u32>,
+    groups: Vec<(usize, String)>,
+    aggs: Vec<Agg>,
+    /// An aggregate was seen.
+    aggregated: bool,
+}
+
+impl Regroup<'_> {
+    fn column(&self, name: String) -> SqlExpr {
+        SqlExpr::Column(Some(self.alias.to_string()), name)
+    }
+
+    /// A column the grouped rows carry exactly: integers, booleans and strings.
+    fn group(&mut self, e: &SqlExpr) -> Option<SqlExpr> {
+        let c = (self.col)(e)?;
+        if !matches!(
+            (self.kind)(&c),
+            Some(ScalarKind::Integer | ScalarKind::Boolean | ScalarKind::String)
+        ) {
+            return None;
+        }
+        let i = match self.groups.iter().position(|g| *g == c) {
+            Some(i) => i,
+            None => {
+                self.groups.push(c);
+                self.groups.len() - 1
+            }
+        };
+        Some(self.column(group_column(i)))
+    }
+
+    fn partial(&mut self, func: AggFn, column: Option<(usize, String)>) -> SqlExpr {
+        let a = Agg {
+            func,
+            distinct: false,
+            column: column.map(|(p, c)| part_column(p, &c)),
+        };
+        let i = match self.aggs.iter().position(|x| *x == a) {
+            Some(i) => i,
+            None => {
+                self.aggs.push(a);
+                self.aggs.len() - 1
+            }
+        };
+        self.column(agg_column(i))
+    }
+
+    /// The re-aggregation of a non-`DISTINCT` aggregate over the warehouse's partials.
+    fn reaggregate(&mut self, name: &str, args: &[SqlExpr]) -> Option<SqlExpr> {
+        use ScalarKind::{Float, Integer};
+        let f = |name: &str, x: SqlExpr| SqlExpr::Func {
+            name: name.into(),
+            distinct: false,
+            args: vec![x],
+            filter: None,
+        };
+        // Counts add up, as a BIGINT (no group: no row, a count of 0).
+        let bigint = |x: SqlExpr| SqlExpr::Cast(Box::new(x), "BIGINT".into());
+        let count = |x: SqlExpr| {
+            let zero = bigint(SqlExpr::Text("0".into()));
+            crate::translate::call("coalesce", vec![bigint(f("sum", x)), zero])
+        };
+        Some(match (name, args) {
+            ("count", [SqlExpr::Star]) => count(self.partial(AggFn::Count, None)),
+            // NULL-ness does not depend on the collation.
+            ("count", [x]) => {
+                let c = (self.col)(x)?;
+                count(self.partial(AggFn::Count, Some(c)))
+            }
+            ("sum", [x]) => {
+                let c = (self.col)(x)?;
+                let func = match (self.kind)(&c)? {
+                    Integer => AggFn::Sum,
+                    // A decimal adds up exactly in any order; a double does not.
+                    Float => AggFn::SumScaled((self.decimals)(&c)?),
+                    _ => return None,
+                };
+                f("sum", self.partial(func, Some(c)))
+            }
+            ("avg", [x]) => {
+                let c = (self.col)(x)?;
+                if (self.kind)(&c)? != Integer {
+                    return None;
+                }
+                let sum = f("sum", self.partial(AggFn::Sum, Some(c.clone())));
+                let n = f("sum", self.partial(AggFn::Count, Some(c)));
+                let double = |e| SqlExpr::Cast(Box::new(e), "DOUBLE".into());
+                SqlExpr::Bin(BinOp::Div, Box::new(double(sum)), Box::new(double(n)))
+            }
+            ("min" | "max", [x]) => {
+                let c = (self.col)(x)?;
+                if !matches!((self.kind)(&c)?, Integer | Float) {
+                    return None;
+                }
+                let func = if name == "min" {
+                    AggFn::Min
+                } else {
+                    AggFn::Max
+                };
+                f(name, self.partial(func, Some(c)))
+            }
+            _ => return None,
+        })
+    }
+
+    /// An expression evaluated per row (a condition, a group key): only group columns.
+    fn row(&mut self, e: &mut SqlExpr) -> bool {
+        self.walk(e, false)
+    }
+
+    /// An expression of the `SELECT` list, `ORDER BY` or `HAVING`: aggregates allowed.
+    fn expr(&mut self, e: &mut SqlExpr) -> bool {
+        self.walk(e, true)
+    }
+
+    fn walk(&mut self, e: &mut SqlExpr, aggregates: bool) -> bool {
+        match e {
+            SqlExpr::Func {
+                name,
+                distinct,
+                args,
+                filter,
+            } => {
+                if filter.is_some() {
+                    return false;
+                }
+                let is_agg = matches!(name.as_str(), "count" | "sum" | "avg" | "min" | "max");
+                if is_agg && !*distinct {
+                    if !aggregates {
+                        return false;
+                    }
+                    self.aggregated = true;
+                    match self.reaggregate(&name.clone(), args) {
+                        Some(x) => {
+                            *e = x;
+                            true
+                        }
+                        None => false,
+                    }
+                } else if is_agg {
+                    // DISTINCT over group columns: as many groups as distinct values.
+                    if !aggregates {
+                        return false;
+                    }
+                    self.aggregated = true;
+                    args.iter_mut().all(|a| match self.group(a) {
+                        Some(g) => {
+                            *a = g;
+                            true
+                        }
+                        None => false,
+                    })
+                } else {
+                    !OTHER_AGGREGATES.contains(&name.as_str())
+                        && !matches!(name.as_str(), "stdev" | "stddev_samp" | "stddev_pop")
+                        && !*distinct
+                        && args.iter_mut().all(|a| self.walk(a, aggregates))
+                }
+            }
+            // An output name (`ORDER BY "c0"`): unchanged over the grouped rows.
+            SqlExpr::Column(None, _) => aggregates,
+            SqlExpr::Column(..) => match self.group(e) {
+                Some(g) => {
+                    *e = g;
+                    true
+                }
+                None => false,
+            },
+            SqlExpr::Bind(_) | SqlExpr::Null | SqlExpr::Bool(_) | SqlExpr::Text(_) => true,
+            SqlExpr::Star => false,
+            SqlExpr::Bin(_, l, r) => self.walk(l, aggregates) && self.walk(r, aggregates),
+            SqlExpr::Not(x)
+            | SqlExpr::Neg(x)
+            | SqlExpr::IsNull(x, _)
+            | SqlExpr::Cast(x, _)
+            | SqlExpr::TryCast(x, _) => self.walk(x, aggregates),
+            SqlExpr::In(x, l) => {
+                self.walk(x, aggregates) && l.iter_mut().all(|i| self.walk(i, aggregates))
+            }
+            SqlExpr::InKeys(..) => false,
+            SqlExpr::Case {
+                operand,
+                whens,
+                else_,
+            } => {
+                operand
+                    .as_deref_mut()
+                    .is_none_or(|o| self.walk(o, aggregates))
+                    && whens
+                        .iter_mut()
+                        .all(|(w, t)| self.walk(w, aggregates) && self.walk(t, aggregates))
+                    && else_
+                        .as_deref_mut()
+                        .is_none_or(|x| self.walk(x, aggregates))
+            }
+        }
+    }
+}
+
 /// Calls `f` on every bind number in `e`.
 fn binds_in(e: &mut SqlExpr, f: &mut dyn FnMut(&mut usize)) {
     match e {
@@ -1094,6 +1572,7 @@ pub(crate) fn plan(
     types: &ColumnTypes,
     exact: &BTreeMap<String, BTreeSet<String>>,
     doubles: &BTreeMap<String, BTreeSet<String>>,
+    decimals: &BTreeMap<String, BTreeMap<String, u32>>,
     binds: &[Value],
     keys: &[Value],
     visibility: Option<&ReadVisibility>,
@@ -1109,11 +1588,19 @@ pub(crate) fn plan(
         types,
         exact,
         doubles,
+        decimals,
         binds,
         keys,
         scans: vec![],
         wrappers: HashMap::new(),
         unused: vec![],
+        dropped: BTreeSet::new(),
+        empty: q
+            .with
+            .iter()
+            .filter(|(_, s)| matches!(s.as_slice(), [one] if matches!(one.where_, Some(SqlExpr::Bool(false)))))
+            .map(|(n, _)| n.clone())
+            .collect(),
     };
     for (name, selects) in &q.with {
         let [s] = selects.as_slice() else { continue };
@@ -1149,15 +1636,36 @@ pub(crate) fn plan(
         }
     }
     each_select(q, &mut |s, cte| p.select(s, cte));
-    for s in &mut p.scans {
+    // Scans a joined aggregate replaced are not fetched: the rest are renumbered.
+    let index: BTreeMap<usize, usize> = (0..p.scans.len())
+        .filter(|i| !p.dropped.contains(i))
+        .enumerate()
+        .map(|(new, old)| (old, new))
+        .collect();
+    let mut kept = vec![];
+    for (old, mut s) in std::mem::take(&mut p.scans).into_iter().enumerate() {
+        if p.dropped.contains(&old) {
+            continue;
+        }
+        s.temp = format!("bw_scan_{}", index[&old]);
+        s.joins = s
+            .joins
+            .into_iter()
+            .filter_map(|(c, i, o)| Some((c, *index.get(&i)?, o)))
+            .collect();
         s.columns = mapped_columns(m, &s.table);
+        kept.push(s);
     }
+    p.scans = kept;
+    // Wrapper CTEs nothing reads (their scan may be one a join replaced).
+    q.with.retain(|(n, _)| !p.unused.contains(n));
+    q.materialized.retain(|n| !p.unused.contains(n));
     let scans = &p.scans;
     each_select(q, &mut |s, _| {
         let mut fetched = None;
         for r in refs(s) {
             if let Some(i) = r.name.strip_prefix(PLACEHOLDER) {
-                let i: usize = i.parse().expect("placeholder index");
+                let i = index[&i.parse::<usize>().expect("placeholder index")];
                 r.name = format!("bw_scan_{i}");
                 fetched = Some(i);
             }
@@ -1167,8 +1675,6 @@ pub(crate) fn plan(
             replace.retain(|(_, c)| scans[i].columns.contains(c));
         }
     });
-    q.with.retain(|(n, _)| !p.unused.contains(n));
-    q.materialized.retain(|n| !p.unused.contains(n));
     p.scans
 }
 

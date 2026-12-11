@@ -147,17 +147,22 @@ pub(crate) fn select(
         params.push(json!({"name": name, "value": text, "type": ty}));
         format!(":{name}")
     };
-    let mut conds: Vec<String> = vec![];
+    let qc = |c: &str| super::column_ref(c, &quote);
+    let at = |r: &str, v: Option<u64>| match v {
+        Some(v) => format!("{} VERSION AS OF {v}", qualified(r)),
+        None => qualified(r),
+    };
+    let (from, mut conds) = super::from_clause(scan, at(remote, version), &at, &quote);
     // The compared column: through a link's normalizer (`lower(trim(c))`) for a normalized IN.
     let key = |p: &Pred, c: &str| match p {
-        Pred::InNorm(_, f, _) => super::wrapped(f, &quote(c)),
-        _ => quote(c),
+        Pred::InNorm(_, f, _) => super::wrapped(f, &qc(c)),
+        _ => qc(c),
     };
     for x in preds {
         conds.push(match x {
             // Only scalar values; the pushdown pass never produces others.
             Pred::Cmp(_, _, Value::List(_) | Value::Map(_) | Value::Null) => continue,
-            Pred::Cmp(c, op, v) => format!("{} {} {}", quote(c), op.sql(), add(typed(v))),
+            Pred::Cmp(c, op, v) => format!("{} {} {}", qc(c), op.sql(), add(typed(v))),
             Pred::In(c, vs) | Pred::InNorm(c, _, vs) if vs.len() > PARAMS_IN => {
                 let (ty, list) = json_list(vs);
                 let p = add(("STRING", list));
@@ -171,9 +176,9 @@ pub(crate) fn select(
                 format!("{} IN ({})", key(x, c), items.join(", "))
             }
             Pred::Null(c, not) => {
-                format!("{} IS {}NULL", quote(c), if *not { "NOT " } else { "" })
+                format!("{} IS {}NULL", qc(c), if *not { "NOT " } else { "" })
             }
-            Pred::NotNan(c) => format!("NOT isnan({})", quote(c)),
+            Pred::NotNan(c) => format!("NOT isnan({})", qc(c)),
             Pred::AclAny(terms) => {
                 let mut any = vec![];
                 for t in terms {
@@ -191,11 +196,8 @@ pub(crate) fn select(
             }
         });
     }
-    let (cols, group) = super::items(scan, &quote, &quote);
-    let mut sql = format!("SELECT {} FROM {}", cols.join(", "), qualified(remote));
-    if let Some(v) = version {
-        sql += &format!(" VERSION AS OF {v}");
-    }
+    let (cols, group) = super::items(scan, &qc, &quote);
+    let mut sql = format!("SELECT {} FROM {from}", cols.join(", "));
     if !conds.is_empty() {
         sql += &format!(" WHERE {}", conds.join(" AND "));
     }
@@ -720,6 +722,7 @@ mod tests {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         };
         let term = |c: &str, array| crate::pushdown::AclTerm {
             column: c.into(),
@@ -746,6 +749,7 @@ mod tests {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("a\\b'".into())),
@@ -770,6 +774,7 @@ mod tests {
             limit: None,
             joins: vec![],
             aggregate: None,
+            join: None,
         };
         let ids: Vec<Value> = (0..300).map(Value::Int).collect();
         let (sql, params) = select("t", None, &scan, &[Pred::In("id".into(), ids)], 9, false);

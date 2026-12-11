@@ -1410,6 +1410,12 @@ mod runtime {
         fn clashes(&self, name: &str) -> bool {
             self.attached.clashes.contains(name)
         }
+        fn aggregates_whole(&self, graph: usize) -> bool {
+            self.attached
+                .parts
+                .get(graph)
+                .is_some_and(|p| matches!(p.source, "redshift" | "databricks"))
+        }
         fn column_kind(&self, name: &str, property: &str) -> ColumnKind {
             let Some(part) = self.attached.part_of(name).map(|g| &self.attached.parts[g]) else {
                 return ColumnKind::Other;

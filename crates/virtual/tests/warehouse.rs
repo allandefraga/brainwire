@@ -733,7 +733,9 @@ fn auth_errors_are_clear_and_never_print_the_secret() {
 fn semi_joins_return_the_oracle_rows() {
     let Some(e) = env() else { return };
     // The customers' keys restrict the orders scan (an IN list), and the result is unchanged.
-    let q = "MATCH (c:Customer) WHERE c.id IN [5, 6] MATCH (c)-[o:ORDERED]->(p:Product) RETURN count(o)";
+    // (Rows: a count over the join would go to the warehouse whole.)
+    let q = "MATCH (c:Customer) WHERE c.id IN [5, 6] MATCH (c)-[o:ORDERED]->(p:Product) \
+             RETURN o.order_id AS o ORDER BY o";
     let g = e.graph("rs", &e.redshift(), false).unwrap();
     let oracle = rows(&e.oracle(), None, q);
     let before = e.pg_log().lines().count();
@@ -1321,6 +1323,44 @@ fn a_failing_databricks_pin_fails_the_statement_before_any_scan() {
 /// rows, NULLs, empty inputs, integer avg, DECIMAL and REAL columns, boolean groups and a sum that
 /// overflows only in between included.
 const AGGREGATES: &[(&str, bool)] = &[
+    // Joins: the warehouse joins and pre-aggregates, the local statement re-aggregates. The
+    // product's string key is compared again locally; `nick` ('AB' and 'ab' are one value
+    // under the stand-ins' case-insensitive collation) groups by its bytes.
+    ("MATCH (c:Customer)-[o:ORDERED]->(p:Product) RETURN count(o)", true),
+    (
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) RETURN c.region AS r, count(o) AS n, \
+         sum(o.qty) AS q, avg(o.qty) AS a, min(c.score) AS lo, max(o.qty) AS hi ORDER BY r",
+        true,
+    ),
+    (
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) RETURN c.nick AS k, count(*) AS n ORDER BY k",
+        true,
+    ),
+    (
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) WHERE c.nick = 'ab' OR c.nick = 'AB' \
+         RETURN c.nick AS k, count(o) AS n ORDER BY k",
+        true,
+    ),
+    (
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) WHERE c.nick IN ['ab', 'n3'] AND c.id <= 100 \
+         RETURN count(o) AS n, count(DISTINCT p.sku) AS d",
+        true,
+    ),
+    (
+        "MATCH (c:Customer)-[:ORDERED]->(p:Product)<-[:ORDERED]-(d:Customer) WHERE c.id = 7 \
+         RETURN d.id AS d, count(*) AS n ORDER BY n DESC, d LIMIT 5",
+        true,
+    ),
+    (
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) WHERE c.name STARTS WITH 'cust-01' \
+         RETURN p.sku AS s, sum(o.qty) AS q ORDER BY s",
+        true,
+    ),
+    // A float sum depends on the order of additions: local.
+    (
+        "MATCH (c:Customer)-[o:ORDERED]->(p:Product) RETURN sum(c.score)",
+        false,
+    ),
     ("MATCH (c:Customer) RETURN count(c)", true),
     (
         "MATCH (c:Customer) RETURN count(*), count(c.nick), count(c.score), sum(c.id), avg(c.id), \

@@ -87,6 +87,9 @@ pub struct TranslateOptions {
     /// float column is taken as single precision (REAL), whose filters are pushed only with
     /// values exact in float4.
     pub double_columns: BTreeMap<String, BTreeSet<String>>,
+    /// Warehouse sources: per table, the scale of each `DECIMAL` column with one (read as a
+    /// float): its sum is exact in any order, so it may be added up in parts.
+    pub decimal_columns: BTreeMap<String, BTreeMap<String, u32>>,
     /// Hybrid graphs: per link type, the functions its stored-end column goes through before
     /// it is compared with stored values (`lower`, `trim`), innermost first.
     pub normalize: BTreeMap<String, Vec<String>>,
@@ -1050,6 +1053,7 @@ pub fn translate(
             &options.column_types,
             &exact,
             &options.double_columns,
+            &options.decimal_columns,
             &cx.binds,
             &options.key_values,
             options
