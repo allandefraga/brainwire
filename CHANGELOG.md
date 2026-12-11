@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Hybrid graphs: a stored node reached from two or more virtual sources, with
+  an aggregate that reads only that node (`count(DISTINCT c)`, `count(*)`,
+  `min`/`max`, grouping by its properties, `RETURN DISTINCT`), runs as a
+  semi join: each source reads its link keys once, grouped at the warehouse
+  with its ACL prefilter, the keys are intersected locally and the stored
+  nodes probed with the reader's visibility (`SemiJoin` in `EXPLAIN`). Other
+  shapes keep the bind joins.
 - Docs: `docs/guides/status-panel.md` explains the status panel field by field
   (query pool, process memory, disk, column families, levels, virtual graphs,
   indexes) with a worked example and healthy ranges.

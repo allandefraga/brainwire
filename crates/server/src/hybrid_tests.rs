@@ -1660,18 +1660,42 @@ fn a_lake_that_failed_to_load_leaves_stored_queries_working() {
 /// A second attached graph, `desk` (tickets filed by customers, a DuckDB file), next to `lake`
 /// on `crm`, each with its own link; the oracle graph gets the same rows stored.
 fn attach_desk(fx: &mut Fx) {
+    attach_desk_on(fx, Kind::File);
+}
+
+/// [`attach_desk`] with the tickets in `kind`'s source: a DuckDB file, or (`Databricks`) the
+/// Databricks API mock, under this fixture's schema plus `d`.
+fn attach_desk_on(fx: &mut Fx, kind: Kind) {
     fx.dbs = None;
     let file = fx._dir.path().join("desk.duckdb");
     duckdb::Connection::open(&file)
         .unwrap()
         .execute_batch(DESK_SQL)
         .unwrap();
+    let source = if kind == Kind::Databricks {
+        let schema = format!("{}d", fx.schema.as_deref().expect("a warehouse fixture"));
+        let host = std::env::var("WH_DATABRICKS_HOST").unwrap();
+        let body = serde_json::json!({"path": file, "schema": schema}).to_string();
+        sh(
+            std::process::Command::new("curl").args([
+                "-fsS",
+                "--data-binary",
+                "@-",
+                &format!("http://{host}/mock/load"),
+            ]),
+            &body,
+        );
+        format!(
+            r#"{{"kind":"databricks","host":"{host}","warehouse_id":"wh1","schema":"hyb","tables":{{"tickets":"{schema}.tickets"}}}}"#
+        )
+    } else {
+        format!(r#"{{"kind":"duckdb","path":{}}}"#, json(&file))
+    };
     let mapping = format!(
-        r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":true,
+        r#"{{"version":"1","source":{source},"governed":true,
           "nodes":[{{"label":"Ticket","table":"tickets","key":["ticket_id"],
                      "properties":{{"severity":"severity"}},"acl":{{"allow":"acl_allow"}}}}],
-          "edges":[]}}"#,
-        json(&file)
+          "edges":[]}}"#
     );
     let data = &fx.config.server.data_dir;
     brainwire_virtual::catalog::save(
@@ -5495,4 +5519,116 @@ fn warehouse_integer_keys_push_joins_and_link_aggregates_redshift() {
 #[test]
 fn warehouse_integer_keys_push_joins_and_link_aggregates_databricks() {
     int_keys(Kind::Databricks);
+}
+
+// ---- cross-source semi joins ---------------------------------------------------------------
+
+/// A stored node reached from two attached graphs (or twice), where the query needs only the
+/// stored nodes and how often each matched. Every query has a total `ORDER BY` or one row; the
+/// flag says whether it plans as a semi join (else today's path).
+const SEMI_CORPUS: &[(&str, bool)] = &[
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN count(DISTINCT c) AS n", true),
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(t:Ticket) RETURN count(*) AS n, count(o) AS m, count(DISTINCT c) AS d", true),
+    ("MATCH (:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN c.segment AS s, count(DISTINCT c) AS d, count(*) AS n ORDER BY s", true),
+    ("MATCH (:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN DISTINCT c.name AS n ORDER BY n", true),
+    ("MATCH (c:Customer) MATCH (c)<-[:PLACED_BY]-(:Order) MATCH (c)<-[:FILED_BY]-(:Ticket) RETURN min(c.name) AS a, max(c.name) AS b, count(DISTINCT c.segment) AS s", true),
+    // the same source twice: a product of the counts
+    ("MATCH (c:Customer) MATCH (c)<-[:PLACED_BY]-(o:Order) MATCH (c)<-[:PLACED_BY]-(o2:Order) RETURN count(*) AS n, count(DISTINCT c) AS d", true),
+    // one source: DISTINCT is what rule 7 cannot fold
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer) RETURN count(DISTINCT c) AS n", true),
+    // pushed filters: the first island runs as an anchor, the second filters in its fragment
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(t:Ticket) WHERE o.status = 'late' RETURN count(DISTINCT c) AS n, count(*) AS m", true),
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(t:Ticket) WHERE t.severity > 1 RETURN count(DISTINCT c) AS n", true),
+    // today's path: a stored filter, an island value, a multiplicity-sensitive aggregate
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) WHERE c.segment = 'retail' RETURN count(DISTINCT c) AS n", false),
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN count(DISTINCT o) AS n", false),
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN count(c.name) AS n", false),
+    ("MATCH (o:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN c.name AS n ORDER BY n", false),
+];
+
+/// Every query of `corpus` equals the oracle for every reader of `readers`, and plans as a
+/// semi join exactly when flagged.
+fn semi_joins_match(
+    fx: &Fx,
+    corpus: &[(&str, bool)],
+    readers: Vec<(&str, Option<ReadVisibility>)>,
+) {
+    let p = BTreeMap::new();
+    let mut diffs = vec![];
+    let mut seen = 0;
+    for (reader, v) in readers {
+        for (q, _) in corpus {
+            let want = run(fx, "oracle", q, &p, v.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let got = run(fx, "crm", q, &p, v.clone())
+                .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+            seen += want.iter().filter(|r| !r.starts_with("Int(0)")).count();
+            if got != want {
+                diffs.push(format!("{reader}: {q}\n  got  {got:?}\n  want {want:?}"));
+            }
+        }
+    }
+    assert!(seen > 5, "nothing came back: the comparison proves nothing");
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+    for (q, semi) in corpus {
+        let text = explain(fx, q);
+        assert_eq!(text.contains("SemiJoin"), *semi, "{q}: {text}");
+    }
+}
+
+#[test]
+fn semi_joins_across_two_attached_graphs_match_the_oracle() {
+    let mut fx = fixture(Kind::File).unwrap();
+    attach_desk(&mut fx);
+    semi_joins_match(&fx, SEMI_CORPUS, readers());
+    // Not vacuous: c1 and c3 have orders and tickets; c9's ticket and order name no stored node.
+    let q = SEMI_CORPUS[1].0;
+    assert_eq!(
+        run(&fx, "crm", q, &BTreeMap::new(), None).unwrap(),
+        ["Int(5) | Int(5) | Int(2)"]
+    );
+}
+
+/// Links that key the stored node differently (entity id, a normalized email, an external id)
+/// intersect by stored node, after each source's keys are probed.
+#[test]
+fn semi_joins_over_links_by_property_match_the_oracle() {
+    let Some(mut fx) = fixture(Kind::File) else {
+        return;
+    };
+    attach_help(&mut fx, Kind::File);
+    let corpus = [
+        ("MATCH (o:Order)-[:PLACED_BY]->(c)<-[:FILED_BY]-(t:Ticket) RETURN count(DISTINCT c) AS n, count(*) AS m", true),
+        ("MATCH (t1:Ticket)-[:FILED_BY]->(c)<-[:ABOUT]-(t2:Ticket) RETURN count(DISTINCT c) AS n, count(*) AS m", true),
+        ("MATCH (:Order)-[:PLACED_BY]->(c:Customer)<-[:FILED_BY]-(:Ticket) RETURN c.segment AS s, count(DISTINCT c) AS d ORDER BY s", true),
+    ];
+    semi_joins_match(&fx, &corpus, readers());
+}
+
+/// The two sources on two warehouses: orders on the PostgreSQL stand-in for Redshift, tickets on
+/// the Databricks mock. Each reads its keys grouped at the source, once.
+#[test]
+fn warehouse_semi_joins_across_two_warehouses_match_the_oracle() {
+    let Some(mut fx) = fixture(Kind::Redshift) else {
+        eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+        return;
+    };
+    attach_desk_on(&mut fx, Kind::Databricks);
+    let rs = warehouse_statements(Kind::Redshift).len();
+    let dbx = warehouse_statements(Kind::Databricks).len();
+    semi_joins_match(&fx, SEMI_CORPUS, readers());
+    let schema = fx.schema.clone().unwrap();
+    let grouped = |kind: Kind, from: usize| {
+        warehouse_statements(kind)[from..]
+            .iter()
+            .any(|s| s.contains(&schema) && s.to_uppercase().contains("GROUP BY"))
+    };
+    assert!(
+        grouped(Kind::Redshift, rs),
+        "no grouped key read on Redshift"
+    );
+    assert!(
+        grouped(Kind::Databricks, dbx),
+        "no grouped key read on Databricks"
+    );
 }

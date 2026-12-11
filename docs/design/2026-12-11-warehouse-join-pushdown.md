@@ -78,9 +78,42 @@ so the join stays local (the scans still carry the prefilter). A reader who
 sees nothing never reads the table. The stored side of a link is probed with
 the reader's visibility.
 
-## Not done
+### 3. One stored node reached from several sources (semi join)
 
-A multi-island query such as `(:Pedido)-->(c:Cliente)<--(:Chamado)` with
-`count(DISTINCT c)` still bind-joins both islands row by row. That needs a
-count-only island mode, where the fragment returns each key once when nothing
-later reads the island's variables.
+`MATCH (p:Pedido)-[:SOLICITADO_POR]->(c:Cliente)<-[:ABERTO_POR]-(:Chamado)
+RETURN count(DISTINCT c)` reads two attached graphs (cut at `c`). It used to
+bind-join both islands row by row: every order and ticket came back as a row.
+
+When the stored node is a scan of its whole label and the aggregation after the
+islands reads only that node, the planner makes one `SemiJoin` operator:
+
+```mermaid
+flowchart LR
+  A[Redshift: SELECT fk, count GROUP BY fk] --> I[intersect keys]
+  B[Fabric: SELECT fk, count GROUP BY fk] --> I
+  I --> P[probe stored nodes with the reader's visibility]
+  P --> G[aggregate: one row per node, with its match count]
+```
+
+- Each island runs once, without keys, as the link-aggregate fragment of item 2
+  (`RETURN key, count(*)`): grouped at a warehouse, with its ACL prefilter,
+  string-key `md5` grouping and `IN`-list limits; a reader who cannot read the
+  label reads nothing.
+- Islands that key the node alike intersect by key text in one hash map
+  (`key -> count`), before any probe. Islands keyed differently (entity id and
+  an email) each probe their keys and intersect by stored node.
+- A key with no stored node, or one the reader does not see, drops out.
+- Each surviving node is bound once with the product of its counts: how many
+  rows the bind joins would have made. `count(*)` and `count(<island var>)`
+  fold that number; `DISTINCT` aggregates, `min` and `max` read the node;
+  `RETURN DISTINCT` over the node's values works too.
+- The key maps are retained against the query's memory: a key set larger than
+  the query pool fails with `MemoryPressure` instead of growing. It does not
+  spill.
+
+It applies to one island too (`count(DISTINCT c)` over one link, which rule 7
+cannot fold), with pushed filters on any island, and to several `MATCH`
+clauses on the same node. It does not apply, and the bind joins run as before,
+when the stored node has a filter or an index lookup, an `OPTIONAL MATCH`, a
+second stored end, a local filter, or an aggregate reading an island value
+(`sum(p.total)`, `count(DISTINCT p)`).

@@ -981,6 +981,13 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   directory of DuckDB files, a DuckLake catalog, Parquet and Delta files
   (`files`), or a live Redshift or Databricks connection
   ([warehouse sources](warehouse-sources.md)). Iceberg is not implemented.
+- On a hybrid graph, a stored node reached from several virtual sources (for
+  example `MATCH (o:Order)-->(c:Customer)<--(t:Ticket) RETURN count(DISTINCT c)`)
+  reads each source's link keys once, grouped at the source, and intersects
+  them in memory (`SemiJoin` in `EXPLAIN`) when the query reads only the stored
+  node and match counts. The key sets count toward the per-query memory limit
+  and do not spill. See
+  [the design](design/2026-12-11-warehouse-join-pushdown.md).
 - No freshness modes: one snapshot is pinned per Bolt transaction.
 - Only a standalone server loads virtual graphs; cluster and replica nodes do
   not.

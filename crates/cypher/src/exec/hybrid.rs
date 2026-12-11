@@ -518,7 +518,10 @@ pub(super) fn remotes(ops: &[Op]) -> Vec<&RemotePlan> {
     let mut out = vec![];
     for op in ops {
         match op {
-            Op::Remote(r) => out.push(&**r),
+            Op::Remote(r) => {
+                out.push(&**r);
+                out.extend(r.semi.iter().flatten());
+            }
             Op::Alternatives(a) => {
                 for b in &a.branches {
                     out.extend(remotes(b));
@@ -810,6 +813,10 @@ pub(super) struct RemotePlan {
     /// A remote operator follows the [`Op::Alternatives`] this one is a branch of: it must not
     /// emit while its fragment runs (one source connection, one borrow of the attachments).
     pub later: bool,
+    /// A cross-source semi join ([`Planner::semi_join`]): this plan and these others each read
+    /// their link keys once, grouped at the source with a count; the keys are intersected here
+    /// and the stored nodes they name are probed. Each plan's one partial is that count.
+    pub semi: Option<Vec<RemotePlan>>,
 }
 
 /// One partial aggregate of a fragment: how it folds, the slot it is bound to, how many
@@ -1158,6 +1165,9 @@ pub(super) fn remote(
     row: Row,
     emit: &mut Emit<'_>,
 ) -> Result<(), Flow> {
+    if remote.semi.is_some() {
+        return semi(ctx, remote, row, emit);
+    }
     if !remote.bind {
         return anchor(ctx, remote, rest, row, emit);
     }
@@ -1570,6 +1580,155 @@ fn anchor(
         emit(null_row(remote, row))?;
     }
     Ok(())
+}
+
+/// A cross-source semi join for one input row. Each plan's fragment runs once without keys and
+/// returns one row per link key with its count (grouped at a warehouse). Plans that key the
+/// stored node alike intersect by key text before any probe; the surviving keys are probed with
+/// the reader's visibility (a dangling key, or a node the reader does not see, drops out), and
+/// groups keyed differently intersect by stored node. Each node is bound once, with the product
+/// of its counts (how many rows the bind joins would have made). What the key maps hold is
+/// retained against the query's memory, so a key set larger than the pool fails as
+/// `MemoryPressure` instead of growing.
+fn semi(
+    ctx: &Context<'_, '_>,
+    first: &RemotePlan,
+    row: Row,
+    emit: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let held = KeptBytes {
+        ctx,
+        bytes: Default::default(),
+    };
+    let nodes = semi_nodes(ctx, first, &held);
+    held.release();
+    let b = first.boundary.as_ref().expect("a semi join has a boundary");
+    let weight = first.partial[0].slot;
+    for (id, n) in nodes? {
+        let mut next = row.clone();
+        next[b.slot] = Val::Node(id);
+        next[weight] = Val::Int(n);
+        emit(next)?;
+    }
+    Ok(())
+}
+
+/// The stored nodes of a semi join with their match counts, in id order.
+fn semi_nodes(
+    ctx: &Context<'_, '_>,
+    first: &RemotePlan,
+    held: &KeptBytes<'_, '_, '_>,
+) -> Result<Vec<(NodeId, i64)>, ExecError> {
+    let run = run_of(ctx)?;
+    let plans: Vec<&RemotePlan> = std::iter::once(first)
+        .chain(first.semi.iter().flatten())
+        .collect();
+    let key_of = |p: &RemotePlan| p.boundary.as_ref().and_then(|b| b.key.clone());
+    let mut groups: Vec<Option<String>> = vec![];
+    for p in &plans {
+        if !groups.contains(&key_of(p)) {
+            groups.push(key_of(p));
+        }
+    }
+    let overflow = || ExecError::Semantic("a semi join count overflowed".into());
+    let mut nodes: Option<HashMap<NodeId, i64>> = None;
+    for key in groups {
+        let group: Vec<&RemotePlan> = plans.iter().copied().filter(|p| key_of(p) == key).collect();
+        // Per key: its count so far, and the current plan's.
+        let mut keys: HashMap<String, (i64, i64)> = HashMap::new();
+        for (n, plan) in group.iter().enumerate() {
+            key_counts(ctx, run, plan, &mut |k, c| {
+                if n == 0 {
+                    let entry = keys.entry(k);
+                    if let std::collections::hash_map::Entry::Vacant(_) = &entry {
+                        held.keep(entry.key().len() + 64)?;
+                    }
+                    entry.or_default().0 += c;
+                } else if let Some(e) = keys.get_mut(&k) {
+                    e.1 += c;
+                }
+                Ok(())
+            })?;
+            if n > 0 {
+                keys.retain(|_, e| e.1 > 0);
+                for e in keys.values_mut() {
+                    e.0 = e.0.checked_mul(e.1).ok_or_else(overflow)?;
+                    e.1 = 0;
+                }
+            }
+            if keys.is_empty() {
+                return Ok(vec![]);
+            }
+        }
+        let b = group[0]
+            .boundary
+            .as_ref()
+            .expect("a semi join has a boundary");
+        let mut found: HashMap<NodeId, i64> = HashMap::new();
+        for (k, (c, _)) in keys {
+            ctx.budget.tick()?;
+            for id in probe(ctx, b, &k)? {
+                if nodes.as_ref().is_none_or(|m| m.contains_key(&id)) {
+                    held.keep(32)?;
+                    *found.entry(id).or_default() += c;
+                }
+            }
+        }
+        if let Some(prev) = nodes {
+            found.retain(|id, _| prev.contains_key(id));
+            for (id, c) in found.iter_mut() {
+                *c = c.checked_mul(prev[id]).ok_or_else(overflow)?;
+            }
+        }
+        if found.is_empty() {
+            return Ok(vec![]);
+        }
+        nodes = Some(found);
+    }
+    let mut out: Vec<(NodeId, i64)> = nodes.unwrap_or_default().into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Runs one semi-join plan's fragment once, without keys: each row is a link key and how many
+/// matches it has.
+fn key_counts(
+    ctx: &Context<'_, '_>,
+    run: &Run,
+    plan: &RemotePlan,
+    each: &mut dyn FnMut(String, i64) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    let b = plan.boundary.as_ref().expect("a semi join has a boundary");
+    let kept = KeptBytes {
+        ctx,
+        bytes: Default::default(),
+    };
+    let charge = transient(ctx);
+    let keep = |bytes| kept.keep(bytes);
+    let lease = leaser(ctx);
+    let control = control(ctx, &charge, &keep, &lease);
+    let result = run.attach.borrow_mut().fragment(
+        plan.graph,
+        &plan.query,
+        ctx.params,
+        Some(&b.var),
+        None,
+        &plan.projection,
+        &control,
+        &mut |out| {
+            ctx.budget.tick()?;
+            let (key, outs) = split_key(plan, out);
+            let Some(key) = key else { return Ok(true) };
+            if let Some(Val::Int(n)) = partials(plan, outs)?.first() {
+                if *n > 0 {
+                    each(key, *n)?;
+                }
+            }
+            Ok(true)
+        },
+    );
+    kept.release();
+    result
 }
 
 // ---- planning ------------------------------------------------------------------------------
@@ -3317,6 +3476,7 @@ impl Planner<'_, '_, '_> {
             partial: vec![],
             graph,
             later: false,
+            semi: None,
         };
         // The other stored end: probed by key per fragment row, compared when bound earlier.
         if let Some((n, var)) = &extra {
@@ -3615,6 +3775,10 @@ impl Planner<'_, '_, '_> {
     /// grouping key reads the island; every aggregate is `count`, `sum`, `avg`, `min` or `max`
     /// of an island variable or property (`DISTINCT` too).
     pub(super) fn push_aggregates(&mut self, ops: &mut Vec<Op>) {
+        // Two sources or more first: rule 7 would make the last of them partial on its own.
+        for i in 0..ops.len() {
+            self.semi_join(ops, i, 2);
+        }
         let mut i = 0;
         while i < ops.len() {
             if self.push_aggregate(ops, i) && self.flip_to_anchor(ops, i) {
@@ -3623,6 +3787,163 @@ impl Planner<'_, '_, '_> {
             }
             i += 1;
         }
+        // One source whose aggregate rule 7 could not fold (a `DISTINCT` of the stored node).
+        for i in 0..ops.len() {
+            self.semi_join(ops, i, 1);
+        }
+    }
+
+    /// A cross-source semi join: from `i`, a scan of every stored node of a label (or a virtual
+    /// anchor probing it), then remote operators each joining that node to one island, then an
+    /// aggregation (or `DISTINCT`) that reads only the stored node: what each island adds is
+    /// how often the node matched. `count(*)` and `count` of an island variable fold that
+    /// number; an aggregate that ignores repeats (`DISTINCT`, `min`, `max`) reads the node.
+    /// Each island then becomes a keyless fragment grouped by its link key with a count, and
+    /// the operators become one ([`semi`]). At least `min` islands; otherwise nothing changes.
+    fn semi_join(&mut self, ops: &mut Vec<Op>, i: usize, min: usize) -> bool {
+        // A lone label anchor of the stored node: a scan of all of it, or a check of it bound.
+        let anchor_of = |m: &MatchPlan, bound: bool| -> Option<(usize, String)> {
+            let [Step {
+                kind: StepKind::Anchor(n),
+                filters,
+            }] = m.steps.as_slice()
+            else {
+                return None;
+            };
+            let ok = !m.optional
+                && m.pre.is_empty()
+                && filters.is_empty()
+                && n.props.is_empty()
+                && n.bound == bound
+                && n.labels.len() == 1
+                && (bound || (m.binds == [n.slot] && matches!(n.access, Access::Scan)));
+            ok.then(|| (n.slot, n.labels[0].clone()))
+        };
+        let joins = |r: &RemotePlan, slot: usize, label: &str| {
+            r.boundary
+                .as_ref()
+                .is_some_and(|b| b.slot == slot && b.label == label)
+                && r.extra.is_none()
+                && r.filter.is_empty()
+                && !r.optional
+                && r.partial.is_empty()
+                && r.semi.is_none()
+                && !r.later
+        };
+        let (slot, label, mut j, mut plans) = match ops.get(i) {
+            Some(Op::Match(m)) => match anchor_of(m, false) {
+                Some((slot, label)) => (slot, label, i + 1, vec![]),
+                None => return false,
+            },
+            // A virtual anchor (its island had a pushed filter).
+            Some(Op::Remote(r)) if !r.bind => {
+                let Some(b) = &r.boundary else { return false };
+                let (slot, label) = (b.slot, b.label.clone());
+                if !joins(r, slot, &label) {
+                    return false;
+                }
+                (slot, label, i + 1, vec![i])
+            }
+            _ => return false,
+        };
+        // Bind joins on the node, and the label checks of the node bound (the probe makes them).
+        loop {
+            match ops.get(j) {
+                Some(Op::Remote(r)) if r.bind && joins(r, slot, &label) => plans.push(j),
+                Some(Op::Match(m))
+                    if anchor_of(m, true).is_some_and(|(s, l)| s == slot && l == label) => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        if plans.len() < min.max(1) {
+            return false;
+        }
+        let island: BTreeSet<String> = plans
+            .iter()
+            .flat_map(|&k| match &ops[k] {
+                Op::Remote(r) => r.island.clone(),
+                _ => vec![],
+            })
+            .collect();
+        // Which aggregates count matches: the rest must not read an island.
+        let mut counts = vec![];
+        {
+            let Some(Op::Project(p)) = ops.get(j) else {
+                return false;
+            };
+            let after = p.order.iter().map(|(e, _)| e).chain(&p.where_);
+            if after.into_iter().any(|e| reads(e, &island)) {
+                return false;
+            }
+            match &p.aggregate {
+                Some(agg) => {
+                    if agg.keys.iter().any(|&k| reads(&p.items[k].0, &island)) {
+                        return false;
+                    }
+                    for (n, s) in agg.aggs.iter().enumerate() {
+                        let counted = s.func == "count"
+                            && !s.distinct
+                            && s.arg
+                                .as_ref()
+                                .is_none_or(|a| matches!(a, Expr::Var(v) if island.contains(v)));
+                        let repeats_ignored = (s.distinct
+                            || matches!(s.func.as_str(), "min" | "max"))
+                            && s.arg.as_ref().is_some_and(|a| !reads(a, &island));
+                        if s.partial.is_some() || !(counted || repeats_ignored) {
+                            return false;
+                        }
+                        if counted {
+                            counts.push(n);
+                        }
+                    }
+                }
+                None if p.distinct => {
+                    if p.items.iter().any(|(e, _)| reads(e, &island)) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        self.hidden += 1;
+        let name = format!(" bwp{}", self.hidden);
+        let weight = self.vars.add(&name);
+        if let Some(Op::Project(p)) = ops.get_mut(j) {
+            if let Some(agg) = &mut p.aggregate {
+                for n in counts {
+                    agg.aggs[n].arg = Some(Expr::Var(name.clone()));
+                    agg.aggs[n].partial = Some(Partial::Count);
+                }
+            }
+        }
+        let mut taken: Vec<Op> = ops.splice(i..j, []).collect();
+        let mut converted = vec![];
+        for &k in plans.iter().rev() {
+            let Op::Remote(mut r) = taken.swap_remove(k - i) else {
+                unreachable!("a remote operator")
+            };
+            if let Some(Clause::Return(projection)) = r.query.clauses.get_mut(1) {
+                projection.items.truncate(1);
+                projection.items.push(return_item(Expr::CountStar, "bwp1"));
+            }
+            r.outputs.clear();
+            r.links.clear();
+            r.bind = false;
+            r.binds = vec![slot, weight];
+            r.partial = vec![PartialItem {
+                kind: Partial::Count,
+                slot: weight,
+                columns: 1,
+                star: true,
+            }];
+            converted.push(*r);
+        }
+        converted.reverse();
+        let mut first = converted.remove(0);
+        first.semi = Some(converted);
+        ops.insert(i, Op::Remote(Box::new(first)));
+        true
     }
 
     /// A bind join that now returns partial aggregates, after a `MATCH` that only scans the
@@ -4134,6 +4455,59 @@ fn explain_ops(
                         Value::Null,
                     );
                 }
+            }
+            Op::Remote(r) if r.semi.is_some() => {
+                let run = run_of(ctx)?;
+                let b = r.boundary.as_ref().expect("a semi join has a boundary");
+                let plans: Vec<&RemotePlan> = std::iter::once(&**r)
+                    .chain(r.semi.iter().flatten())
+                    .collect();
+                push(
+                    rows,
+                    parent,
+                    "SemiJoin",
+                    "local",
+                    format!(
+                        "{} sources, intersect keys, probe {} by key",
+                        plans.len(),
+                        b.label
+                    ),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                );
+                let own = *parent;
+                for p in plans {
+                    *parent = own;
+                    let pb = p.boundary.as_ref().map(|b| b.var.as_str());
+                    let f = run.attach.borrow_mut().explain(
+                        p.graph,
+                        &p.query,
+                        ctx.params,
+                        pb,
+                        false,
+                        &p.projection,
+                    )?;
+                    push(
+                        rows,
+                        parent,
+                        "KeyRead",
+                        "pushdown",
+                        format!(
+                            "{} by {}, {} pushed",
+                            b.label,
+                            p.boundary
+                                .as_ref()
+                                .and_then(|b| b.key.as_deref())
+                                .unwrap_or("entity_id"),
+                            p.pushed
+                        ),
+                        Value::Str(format!("{} ({})", run.graph_name(p.graph), f.source)),
+                        f.snapshot.map_or(Value::Null, |s| Value::Int(s as i64)),
+                        Value::Str(f.sql),
+                    );
+                }
+                *parent = own;
             }
             Op::Remote(r) => {
                 let run = run_of(ctx)?;
