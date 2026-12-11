@@ -61,6 +61,12 @@ type PulledRows = (Vec<Vec<PackValue>>, usize, Option<OutputMemory>, usize);
 /// local database handle outlives its transaction, without unsafe lifetimes.
 pub struct DbEngine {
     sender: mpsc::SyncSender<Command>,
+    /// Joined on drop: the worker holds the databases and has run RocksDB on its thread, so it
+    /// must be gone (its storage handles closed, its thread-local state destroyed) before the
+    /// engine's owner goes on. A detached worker that outlives `main` runs RocksDB's thread-exit
+    /// cleanup against statics the process is already destroying (`pthread lock: Invalid
+    /// argument`, SIGABRT), and may be the last owner that closes the stores.
+    worker: Option<thread::JoinHandle<()>>,
     pressure: Arc<PressureGuard>,
     deferred: usize,
     pull_memory: Option<OutputMemory>,
@@ -126,7 +132,7 @@ impl DbEngine {
     ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker_pressure = Arc::clone(&pressure);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("brainwire-query".into())
             .spawn(move || {
                 worker(
@@ -141,6 +147,7 @@ impl DbEngine {
             .map_err(|e| format!("cannot start query worker: {e}"))?;
         Ok(Self {
             sender,
+            worker: Some(worker),
             pressure,
             deferred: 0,
             pull_memory: None,
@@ -157,6 +164,16 @@ impl DbEngine {
             .send(command(reply))
             .map_err(|_| worker_error())?;
         receiver.recv().map_err(|_| worker_error())?
+    }
+}
+
+impl Drop for DbEngine {
+    fn drop(&mut self) {
+        // Closing the channel ends the worker's loop once its current command is done.
+        drop(std::mem::replace(&mut self.sender, mpsc::sync_channel(0).0));
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 

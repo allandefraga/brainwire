@@ -377,7 +377,8 @@ jobs:
       - name: Put the prebuilt libduckdb on the loader path
         run: |
           # libduckdb-sys caches the download beside the profile dir, not in OUT_DIR.
-          lib=$(find target -name libduckdb.so -print -quit)
+          # Absolute: lake_it.sh runs the binary from another directory.
+          lib=$(find "$GITHUB_WORKSPACE/target" -name libduckdb.so -print -quit)
           test -n "$lib" || { echo "libduckdb.so not found under target/"; exit 1; }
           echo "LD_LIBRARY_PATH=$(dirname "$lib")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
