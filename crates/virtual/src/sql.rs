@@ -93,9 +93,8 @@ pub(crate) enum SqlExpr {
     Bind(usize),
     Null,
     Bool(bool),
-    /// A string literal (mapping constants only; query values are binds). Only export (with
-    /// `duckdb`) builds one.
-    #[cfg_attr(not(feature = "duckdb-engine"), allow(dead_code))]
+    /// A string literal: mapping constants and the STRUCT field names the translator makes
+    /// (query values are binds).
     Text(String),
     /// `count(*)` argument.
     Star,
@@ -341,6 +340,62 @@ impl Renderer {
                 filter,
             } => {
                 assert_func_name(name);
+                // Two forms DuckDB writes with its own syntax: `struct_pack("f" := v, …)` (the
+                // field names are `Text`), and `lambda "p": body` (the parameter is a column).
+                match (name.as_str(), args.as_slice()) {
+                    ("struct_pack", _) => {
+                        let fields: Vec<String> = args
+                            .chunks(2)
+                            .map(|kv| match kv {
+                                [SqlExpr::Text(f), v] => {
+                                    format!("{} := {}", quote_ident(f), self.expr(v))
+                                }
+                                _ => panic!("struct_pack takes (Text, value) pairs"),
+                            })
+                            .collect();
+                        return format!("struct_pack({})", fields.join(", "));
+                    }
+                    ("lambda", [params @ .., body]) if !params.is_empty() => {
+                        let params: Vec<String> = params
+                            .iter()
+                            .map(|p| match p {
+                                SqlExpr::Column(None, p) => quote_ident(p),
+                                _ => panic!("a lambda parameter is a bare column"),
+                            })
+                            .collect();
+                        return format!("(lambda {}: {})", params.join(", "), self.expr(body));
+                    }
+                    ("lambda", _) => panic!("lambda takes parameters and a body"),
+                    // `list(x, key, desc, …)`: `list(x ORDER BY key …)`.
+                    ("list", [x, keys @ ..]) if !keys.is_empty() => {
+                        let keys: Vec<String> = keys
+                            .chunks(2)
+                            .map(|kd| match kd {
+                                [k, SqlExpr::Bool(desc)] => format!(
+                                    "{} {}",
+                                    self.expr(k),
+                                    if *desc {
+                                        "DESC NULLS FIRST"
+                                    } else {
+                                        "ASC NULLS LAST"
+                                    }
+                                ),
+                                _ => panic!("list sort keys are (key, Bool) pairs"),
+                            })
+                            .collect();
+                        let mut s = format!(
+                            "list({}{} ORDER BY {})",
+                            if *distinct { "DISTINCT " } else { "" },
+                            self.expr(x),
+                            keys.join(", ")
+                        );
+                        if let Some(f) = filter {
+                            s.push_str(&format!(" FILTER (WHERE {})", self.expr(f)));
+                        }
+                        return s;
+                    }
+                    _ => {}
+                }
                 let mut s = format!(
                     "{name}({}{})",
                     if *distinct { "DISTINCT " } else { "" },

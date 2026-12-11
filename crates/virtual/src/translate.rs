@@ -21,7 +21,7 @@ use std::rc::Rc;
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::ast::{
-    ArithOp, Clause, CmpOp, Expr, NodePat, Pattern, Projection, Quantifier, Query, TextOp,
+    ArithOp, Clause, CmpOp, Expr, MapItem, NodePat, Pattern, Projection, Quantifier, Query, TextOp,
     AGGREGATES,
 };
 
@@ -193,7 +193,6 @@ pub fn hint(construct: &str) -> &'static str {
             "supported aggregates are count, sum, avg, min, max, collect, stDev and stDevP; \
              for other or very large aggregates, run SQL on the source tables"
         }
-        "UNWIND" => "match the list with `x IN $list` in WHERE instead of UNWIND",
         "CALL" => {
             "only catalog procedures run on a virtual graph (db.schema, db.labels, \
              db.relationshipTypes, db.propertyKeys, db.indexes, SHOW INDEXES)"
@@ -202,15 +201,33 @@ pub fn hint(construct: &str) -> &'static str {
         "id()" => "use elementId(n) or n.entity_id",
         "EXISTS" => "use OPTIONAL MATCH and test the variable with IS NOT NULL, or count(*)",
         "regular expression" => "use STARTS WITH, ENDS WITH or CONTAINS",
-        "map projection" => "return each property as its own column (n.name AS name)",
-        "list or map value" => "use scalar values, or a literal list only in `x IN [...]`",
-        "list comprehension" | "quantifier" | "reduce" => {
-            "return the list with collect() and process it in the client, or use SQL"
+        "reduce" => "return the list with collect() and process it in the client, or use SQL",
+        "list of values of different types" => {
+            "a list whose items differ in type (such as [name, count]) can be returned, \
+             collected, sized and read at a literal position; to iterate, unwind or index it \
+             by an expression, build it from one type (toString(), toFloat())"
         }
+        "comparison of lists or maps" => "compare their items (l[0] = x), or test x IN l",
+        "ordering of lists or maps" => "ORDER BY an item (l[0]) or size(l)",
+        "list or map arithmetic" => {
+            "add two lists whose items share one type, or a list and one item of that type"
+        }
+        "UNWIND of a value of unknown type" | "list function on a value of unknown type" => {
+            "build the list from typed values (properties, collect() or a literal)"
+        }
+        "map projection of a value" => {
+            "project a node or relationship (n{.name}) or build a map literal ({k: v})"
+        }
+        "property access on a value" => {
+            "only nodes and relationships have properties here; return the map and read its \
+             keys in the client"
+        }
+        "range() over floats" => "convert the bounds and step with toInteger()",
+        "coalesce of lists or maps of different types" => "give every argument the same type",
         "ordering of nodes or relationships" => "ORDER BY a property, for example n.entity_id",
         "index or slice" => {
-            "use head(), last() or an integer literal index on labels(n); slices are not \
-             supported"
+            "index a list with an integer; a list whose items differ in type takes only a \
+             literal position"
         }
         "multiple labels" => "match one label per pattern; combine the results with UNION",
         "variable-length relationship" | "path variable" => {
@@ -258,6 +275,112 @@ enum Ty {
     Null,
     Known(ScalarKind),
     Unknown,
+    /// A DuckDB LIST: every item has one SQL type.
+    List(Elem),
+    /// A list whose items differ in type: a STRUCT of positional fields (`tuple_field`), of
+    /// this many items. Only its length and literal positions are known.
+    Tuple(usize),
+    /// A map: a STRUCT of encoded keys (`map_field`), or DuckDB's empty `map()`.
+    Map,
+}
+
+/// The items of a `Ty::List`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Elem {
+    Unknown,
+    Kind(ScalarKind),
+    Tuple(usize),
+    List,
+    Map,
+}
+
+impl Ty {
+    /// A list, map or positional list built here (a source's string list column is a
+    /// `Known(StringList)` and keeps the scalar paths it always had).
+    fn composite(self) -> bool {
+        matches!(self, Ty::List(_) | Ty::Tuple(_) | Ty::Map)
+    }
+
+    /// The item type of a DuckDB LIST value.
+    fn list_elem(self) -> Option<Elem> {
+        match self {
+            Ty::List(e) => Some(e),
+            Ty::Known(ScalarKind::StringList) => Some(Elem::Kind(ScalarKind::String)),
+            _ => None,
+        }
+    }
+
+    fn as_elem(self) -> Elem {
+        match self {
+            Ty::Known(ScalarKind::StringList) | Ty::List(_) => Elem::List,
+            Ty::Known(k) => Elem::Kind(k),
+            Ty::Tuple(n) => Elem::Tuple(n),
+            Ty::Map => Elem::Map,
+            Ty::Null | Ty::Unknown => Elem::Unknown,
+        }
+    }
+}
+
+impl Elem {
+    fn ty(self) -> Ty {
+        match self {
+            Elem::Unknown => Ty::Unknown,
+            Elem::Kind(k) => Ty::Known(k),
+            Elem::Tuple(n) => Ty::Tuple(n),
+            Elem::List => Ty::List(Elem::Unknown),
+            Elem::Map => Ty::Map,
+        }
+    }
+}
+
+/// The STRUCT field of a positional list's item `i`.
+fn tuple_field(i: usize) -> String {
+    format!("l{i}")
+}
+
+/// The STRUCT field of a map key: its UTF-8 bytes in lowercase hex, so keys that differ only
+/// by case (DuckDB field names do not) stay apart. `optional` (`n{.*}`): dropped when null, as
+/// a stored node holds no null property.
+fn map_field(key: &str, optional: bool) -> String {
+    let mut out = String::from(if optional { "o" } else { "m" });
+    for b in key.bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// A STRUCT this translator built (`tuple_field`, `map_field`), as the list or map it stands
+/// for; `None` for any other STRUCT.
+#[cfg_attr(not(feature = "duckdb-engine"), allow(dead_code))]
+pub(crate) fn decode_struct(fields: Vec<(String, Value)>) -> Option<Value> {
+    let positional = fields
+        .iter()
+        .enumerate()
+        .all(|(i, (f, _))| *f == tuple_field(i));
+    if positional && !fields.is_empty() {
+        return Some(Value::List(fields.into_iter().map(|(_, v)| v).collect()));
+    }
+    let mut out = BTreeMap::new();
+    for (f, v) in fields {
+        let optional = match f.as_bytes().first() {
+            Some(b'm') => false,
+            Some(b'o') => true,
+            _ => return None,
+        };
+        let hex = &f[1..];
+        if hex.len() % 2 != 0 {
+            return None;
+        }
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect();
+        let key = String::from_utf8(bytes?).ok()?;
+        if !(optional && v == Value::Null) {
+            out.insert(key, v);
+        }
+    }
+    Some(Value::Map(out))
 }
 
 /// A value not yet bound (so a dropped value never leaves an unused bind) or SQL.
@@ -920,10 +1043,14 @@ struct Cx<'a> {
     agg_allowed: bool,
     in_agg: bool,
     /// Quantifier variables bound to the one label of `labels(n)` (`any(l IN labels(n) WHERE
-    /// …)`): a constant, or a union's label column; innermost last.
-    consts: Vec<(String, E)>,
+    /// …)`), a constant or a union's label column, and the lambda parameters of list
+    /// comprehensions and quantifiers; innermost last.
+    consts: Vec<(String, E, Ty)>,
     /// Per link alias whose stored end is matched normalized: the functions (`lower`, `trim`).
     stored_norm: BTreeMap<String, &'a [String]>,
+    /// The sort keys of a `WITH … ORDER BY` the current block reads directly, as its columns:
+    /// `collect` keeps that order (DuckDB's `list` follows no input order at scale).
+    input_order: Vec<(SqlExpr, bool)>,
 }
 
 /// The edge a node is reached through: its alias, its columns for that end, and the functions
@@ -1004,6 +1131,7 @@ pub fn translate(
         in_agg: false,
         consts: vec![],
         stored_norm: BTreeMap::new(),
+        input_order: vec![],
     };
     let (body, columns) = cx.branch(&query.clauses)?;
     let mut unions = vec![];
@@ -1078,6 +1206,7 @@ pub fn translate(
 impl<'a> Cx<'a> {
     /// Translates one clause chain (a whole query, or one `UNION` part) into a `Select`.
     fn branch(&mut self, clauses: &[Clause]) -> Res<(Select, Vec<OutputColumn>)> {
+        self.input_order.clear();
         self.from = None;
         self.joins.clear();
         self.wh.clear();
@@ -1095,7 +1224,7 @@ impl<'a> Cx<'a> {
                 } => self.match_clause(patterns, where_.as_ref())?,
                 Clause::With(p) => self.with_clause(p)?,
                 Clause::Call { .. } => return unsup("CALL"),
-                Clause::Unwind { .. } => return unsup("UNWIND"),
+                Clause::Unwind { expr, var } => self.unwind(expr, var)?,
                 Clause::Merge { .. }
                 | Clause::Create(_)
                 | Clause::Set(_)
@@ -1289,7 +1418,77 @@ impl<'a> Cx<'a> {
 
     /// `WITH` closes the current block as a CTE and opens a new one over it.
     fn with_clause(&mut self, p: &Projection) -> Res<()> {
-        let Proj { select, fields } = self.projection(p, true)?;
+        let Proj { mut select, fields } = self.projection(p, true)?;
+        // Each sort key as a column of the CTE: an output column, or a hidden one.
+        let mut keys = vec![];
+        for (i, (e, desc)) in select.order.clone().into_iter().enumerate() {
+            let column = match e {
+                SqlExpr::Column(None, a) => a,
+                e => {
+                    let a = format!("bw:o{i}");
+                    select.items.push(SelectItem::Expr(e, Some(a.clone())));
+                    a
+                }
+            };
+            keys.push((column, desc));
+        }
+        let w = self.open_cte(select, fields);
+        self.input_order = keys.into_iter().map(|(c, d)| (col(&w, &c), d)).collect();
+        // Cypher filters after ORDER BY / SKIP / LIMIT, i.e. on the projected rows.
+        self.filter(p.where_.as_ref())
+    }
+
+    /// `UNWIND list AS var`: `WITH *, list AS var` whose `var` column is `unnest(list)`, one row
+    /// per item (DuckDB's `unnest` in a select list drops the row of a null or empty list, as
+    /// Cypher does). A value that is not a list is one row of itself.
+    fn unwind(&mut self, expr: &Expr, var: &str) -> Res<()> {
+        if expr.has_aggregate() {
+            return semantic("aggregate functions are only allowed in WITH and RETURN".into());
+        }
+        if self.vars.iter().any(|(n, _)| n == var) {
+            return semantic(format!("variable {var} already declared"));
+        }
+        self.ensure_from();
+        let p = Projection {
+            distinct: false,
+            star: true,
+            items: vec![brainwire_cypher::ast::ReturnItem {
+                expr: expr.clone(),
+                alias: Some(var.to_string()),
+                text: var.to_string(),
+            }],
+            order: vec![],
+            skip: None,
+            limit: None,
+            where_: None,
+        };
+        let Proj {
+            mut select,
+            mut fields,
+        } = self.projection(&p, true)?;
+        let (Some(PField::Scalar(_, ty, nullable, _)), Some(SelectItem::Expr(e, _))) =
+            (fields.last_mut(), select.items.last_mut())
+        else {
+            return unsup("node or relationship used as a value");
+        };
+        let item = match *ty {
+            Ty::Null => Some(Elem::Unknown),
+            Ty::Tuple(_) => return unsup("list of values of different types"),
+            Ty::Unknown => return unsup("UNWIND of a value of unknown type"),
+            t => t.list_elem(),
+        };
+        if let Some(item) = item {
+            *e = call("unnest", vec![std::mem::replace(e, SqlExpr::Null)]);
+            *ty = item.ty();
+            *nullable = true;
+        }
+        self.open_cte(select, fields);
+        self.input_order.clear();
+        Ok(())
+    }
+
+    /// The projected block as a CTE, and a new block over it (read as the returned alias).
+    fn open_cte(&mut self, select: Select, fields: Vec<PField<'a>>) -> String {
         let (cte, w) = (self.cte("s"), self.alias("w"));
         self.ctes.push((cte.clone(), vec![select]));
         self.from = Some(TableRef {
@@ -1301,8 +1500,7 @@ impl<'a> Cx<'a> {
         self.wh.clear();
         self.clause_rels.clear();
         self.vars = bind_fields(fields, &w);
-        // Cypher filters after ORDER BY / SKIP / LIMIT, i.e. on the projected rows.
-        self.filter(p.where_.as_ref())
+        w
     }
 
     fn filter(&mut self, where_: Option<&Expr>) -> Res<()> {
@@ -1317,7 +1515,7 @@ impl<'a> Cx<'a> {
                     if self.entity_var(a)?.is_none() && self.entity_var(b)?.is_none() =>
                 {
                     let (a, b) = (self.expr(a)?, self.expr(b)?);
-                    self.compare(*op, a, b, true)
+                    self.compare(*op, a, b, true)?
                 }
                 _ => self.expr(c)?,
             };
@@ -1326,6 +1524,9 @@ impl<'a> Cx<'a> {
                 if k != ScalarKind::Boolean {
                     return semantic(format!("expected boolean or null, found {}", kind_name(k)));
                 }
+            }
+            if t.ty.composite() {
+                return semantic("expected boolean or null, found a list or map".into());
             }
             let e = self.sx(t.e);
             self.wh.push(e);
@@ -1365,6 +1566,7 @@ impl<'a> Cx<'a> {
     /// The pattern and its own `WHERE` become a sub-select that is `LEFT JOIN`ed on the
     /// identity of the variables it reuses; no match leaves the new variables NULL.
     fn optional_match(&mut self, patterns: &[Pattern], where_: Option<&Expr>) -> Res<()> {
+        self.input_order.clear();
         self.ensure_from();
         let oalias = self.alias("o");
         self.outer = self.vars.clone();
@@ -1708,6 +1910,7 @@ impl<'a> Cx<'a> {
     /// join on the current block; none matches nothing; several are a CTE with one select per
     /// combination (`UNION ALL`), each over a copy of the block, that the next clauses read.
     fn match_clause(&mut self, patterns: &[Pattern], where_: Option<&Expr>) -> Res<()> {
+        self.input_order.clear();
         let combos = self.combos(patterns)?;
         match combos.as_slice() {
             [c] => return self.match_branch(patterns, where_, c),
@@ -2198,7 +2401,7 @@ impl<'a> Cx<'a> {
             for (k, v) in &rel.props {
                 let lhs = self.prop_tx(&var, k)?;
                 let rhs = self.expr(v)?;
-                let c = self.cmp(CmpOp::Eq, lhs, rhs);
+                let c = self.cmp(CmpOp::Eq, lhs, rhs)?;
                 let c = self.sx(c.e);
                 self.wh.push(c);
             }
@@ -2335,7 +2538,7 @@ impl<'a> Cx<'a> {
         for (k, e) in &np.props {
             let lhs = self.prop_tx(&var, k)?;
             let rhs = self.expr(e)?;
-            let c = self.cmp(CmpOp::Eq, lhs, rhs);
+            let c = self.cmp(CmpOp::Eq, lhs, rhs)?;
             let c = self.sx(c.e);
             self.wh.push(c);
         }
@@ -2430,15 +2633,23 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn cmp(&mut self, op: CmpOp, a: Tx, b: Tx) -> Tx {
+    fn cmp(&mut self, op: CmpOp, a: Tx, b: Tx) -> Res<Tx> {
         self.compare(op, a, b, false)
     }
 
     /// `filter`: a WHERE conjunct, where false stands for null.
-    fn compare(&mut self, op: CmpOp, a: Tx, b: Tx, filter: bool) -> Tx {
+    fn compare(&mut self, op: CmpOp, a: Tx, b: Tx, filter: bool) -> Res<Tx> {
         if a.ty == Ty::Null || b.ty == Ty::Null {
-            return Tx::null();
+            return Ok(Tx::null());
         }
+        // DuckDB compares lists with a null item as known, and structs field by field.
+        if a.ty.composite() || b.ty.composite() {
+            return unsup("comparison of lists or maps");
+        }
+        Ok(self.compare_scalar(op, a, b, filter))
+    }
+
+    fn compare_scalar(&mut self, op: CmpOp, a: Tx, b: Tx, filter: bool) -> Tx {
         if !compatible(a.ty, b.ty) {
             let tail = match op {
                 CmpOp::Eq => SqlExpr::Bool(false),
@@ -2525,7 +2736,7 @@ impl<'a> Cx<'a> {
     fn want_string(name: &str, t: &Tx) -> Res<()> {
         match t.ty {
             Ty::Known(ScalarKind::String) | Ty::Null | Ty::Unknown => Ok(()),
-            Ty::Known(_) => semantic(format!("{name} does not accept a non-string argument")),
+            _ => semantic(format!("{name} does not accept a non-string argument")),
         }
     }
 
@@ -2534,6 +2745,9 @@ impl<'a> Cx<'a> {
     fn want_number(name: &str, t: &Tx) -> Res<()> {
         match t.ty {
             Ty::Known(k) if !numeric(k) => {
+                semantic(format!("{name} does not accept a non-numeric argument"))
+            }
+            t if t.composite() => {
                 semantic(format!("{name} does not accept a non-numeric argument"))
             }
             _ => Ok(()),
@@ -2705,8 +2919,113 @@ impl<'a> Cx<'a> {
                     }
                 }
                 let n = a.nullable;
+                let f = match a.ty {
+                    Ty::Map => return semantic("size() takes a string or a list".into()),
+                    // Kept in the SQL even when it cannot be null: its items are binds.
+                    Ty::Tuple(len) => {
+                        let len = self.bind(Value::Int(len as i64));
+                        let t = self.sx(a.e);
+                        return Ok(Tx::sql(null_if_absent(t, len), k(Integer), n));
+                    }
+                    Ty::List(_) => "len",
+                    _ => "length",
+                };
                 let e = self.sx(a.e);
-                Ok(Tx::sql(call("length", vec![e]), k(Integer), n))
+                Ok(Tx::sql(call(f, vec![e]), k(Integer), n))
+            }
+            "head" | "last" | "tail" => {
+                if args.len() != 1 {
+                    return semantic(format!("{name}() takes one argument"));
+                }
+                let a = self.arg(args, 0)?;
+                if a.ty == Ty::Null {
+                    return Ok(Tx::null());
+                }
+                let n = a.nullable;
+                if let Ty::Tuple(len) = a.ty {
+                    let b = self.sx(a.e);
+                    let field = |i: usize| {
+                        call(
+                            "struct_extract",
+                            vec![b.clone(), SqlExpr::Text(tuple_field(i))],
+                        )
+                    };
+                    return Ok(match name {
+                        "head" => Tx::sql(field(0), Ty::Unknown, true),
+                        "last" => Tx::sql(field(len - 1), Ty::Unknown, true),
+                        // The rest may share one type now; keep the positional form.
+                        _ if len == 1 => {
+                            Tx::sql(call("list_value", vec![]), Ty::List(Elem::Unknown), n)
+                        }
+                        _ => {
+                            let args = (1..len)
+                                .flat_map(|i| [SqlExpr::Text(tuple_field(i - 1)), field(i)])
+                                .collect();
+                            Tx::sql(call("struct_pack", args), Ty::Tuple(len - 1), n)
+                        }
+                    });
+                }
+                let Some(elem) = a.ty.list_elem() else {
+                    if a.ty == Ty::Unknown {
+                        return unsup("list function on a value of unknown type");
+                    }
+                    return semantic(format!("{name}() takes a list"));
+                };
+                let b = self.sx(a.e);
+                Ok(match name {
+                    "head" | "last" => {
+                        let at = self.bind(Value::Int(if name == "head" { 1 } else { -1 }));
+                        Tx::sql(call("list_extract", vec![b, at]), elem.ty(), true)
+                    }
+                    _ => {
+                        let (two, max) =
+                            (self.bind(Value::Int(2)), self.bind(Value::Int(i64::MAX)));
+                        Tx::sql(call("list_slice", vec![b, two, max]), Ty::List(elem), n)
+                    }
+                })
+            }
+            // Inclusive, as the stored engine, which refuses a null bound or step and a zero
+            // step (DuckDB answers NULL and `[]`).
+            "range" => {
+                if !(2..=3).contains(&args.len()) {
+                    return semantic("range() takes 2 to 3 arguments".into());
+                }
+                let mut ints = vec![];
+                for i in 0..args.len() {
+                    let t = self.arg(args, i)?;
+                    match t.ty {
+                        Ty::Known(Integer) | Ty::Unknown | Ty::Null => {}
+                        Ty::Known(Float) => return unsup("range() over floats"),
+                        _ => return semantic("range() takes integers".into()),
+                    }
+                    ints.push(self.sx(t.e));
+                }
+                if ints.len() == 2 {
+                    ints.push(self.bind(Value::Int(1)));
+                }
+                let (zero, bounds, step) = (
+                    self.bind(Value::Int(0)),
+                    self.bind(Value::Str("range bounds cannot be null".into())),
+                    self.bind(Value::Str("range step cannot be null".into())),
+                );
+                let zero_step = self.bind(Value::Str("range step cannot be zero".into()));
+                let null = |x: &SqlExpr| SqlExpr::IsNull(bx(x.clone()), false);
+                let e = SqlExpr::Case {
+                    operand: None,
+                    whens: vec![
+                        (null(&ints[2]), call("error", vec![step])),
+                        (
+                            bin(BinOp::Or, null(&ints[0]), null(&ints[1])),
+                            call("error", vec![bounds]),
+                        ),
+                        (
+                            bin(BinOp::Eq, ints[2].clone(), zero),
+                            call("error", vec![zero_step]),
+                        ),
+                    ],
+                    else_: Some(bx(call("generate_series", ints))),
+                };
+                Ok(Tx::sql(e, Ty::List(Elem::Kind(Integer)), false))
             }
             "abs" => {
                 let a = self.arg(args, 0)?;
@@ -2822,7 +3141,15 @@ impl<'a> Cx<'a> {
                 let mut parts = vec![];
                 for a in args {
                     let t = self.expr(a)?;
-                    if ty == Ty::Unknown && matches!(t.ty, Ty::Known(_)) {
+                    let known = |t: Ty| !matches!(t, Ty::Null | Ty::Unknown);
+                    if (t.ty.composite() || ty.composite())
+                        && known(ty)
+                        && known(t.ty)
+                        && ty != t.ty
+                    {
+                        return unsup("coalesce of lists or maps of different types");
+                    }
+                    if ty == Ty::Unknown && (matches!(t.ty, Ty::Known(_)) || t.ty.composite()) {
                         ty = t.ty;
                     }
                     parts.push(self.sx(t.e));
@@ -2831,6 +3158,9 @@ impl<'a> Cx<'a> {
             }
             "tostring" => {
                 let a = self.arg(args, 0)?;
+                if a.ty.composite() {
+                    return semantic(format!("{name}() does not accept a list or map"));
+                }
                 let (n, ty) = (a.nullable, a.ty);
                 let e = self.sx(a.e);
                 // DuckDB writes `1e+20`, `nan` and `inf`; Cypher writes Java's spelling.
@@ -2843,6 +3173,9 @@ impl<'a> Cx<'a> {
             }
             "tointeger" => {
                 let a = self.arg(args, 0)?;
+                if a.ty.composite() {
+                    return semantic(format!("{name}() does not accept a list or map"));
+                }
                 let ty = a.ty;
                 let e = self.sx(a.e);
                 if ty == k(Str) {
@@ -2884,6 +3217,9 @@ impl<'a> Cx<'a> {
             }
             "tofloat" => {
                 let a = self.arg(args, 0)?;
+                if a.ty.composite() {
+                    return semantic(format!("{name}() does not accept a list or map"));
+                }
                 let e = self.sx(a.e);
                 Ok(Tx::sql(
                     SqlExpr::TryCast(bx(e), "DOUBLE".into()),
@@ -3039,6 +3375,9 @@ impl<'a> Cx<'a> {
                         return semantic("toBoolean takes a boolean, a string or an integer".into())
                     }
                     Ty::Unknown => return unsup("toBoolean of a value of unknown type"),
+                    _ => {
+                        return semantic("toBoolean takes a boolean, a string or an integer".into())
+                    }
                 };
                 Ok(Tx::sql(e, k(ScalarKind::Boolean), n || ty == k(Str)))
             }
@@ -3051,7 +3390,7 @@ impl<'a> Cx<'a> {
     /// The node or relationship variable an expression names, if it is one.
     fn entity_var(&self, e: &Expr) -> Res<Option<Var<'a>>> {
         match e {
-            Expr::Var(v) if !self.consts.iter().any(|(n, _)| n == v) => {
+            Expr::Var(v) if !self.consts.iter().any(|(n, ..)| n == v) => {
                 Ok(Some(self.var(v)?).filter(|v| !matches!(v, Var::Scalar { .. })))
             }
             _ => Ok(None),
@@ -3208,17 +3547,77 @@ impl<'a> Cx<'a> {
             }
             "min" | "max" => Tx::sql(agg(name, x), ty, true),
             _ => {
-                // collect skips nulls and is the empty list over no rows.
-                let list = SqlExpr::Func {
+                // collect skips nulls and is the empty list over no rows. After a `WITH …
+                // ORDER BY` it keeps that order (extra `list` arguments are its sort keys, see
+                // `sql`); a DISTINCT one then keeps each value's first place.
+                let ordered = !self.input_order.is_empty();
+                let mut args = vec![x.clone()];
+                for (k, desc) in &self.input_order {
+                    args.push(k.clone());
+                    args.push(SqlExpr::Bool(*desc));
+                }
+                let mut list = SqlExpr::Func {
                     name: "list".into(),
-                    distinct,
-                    args: vec![x.clone()],
+                    distinct: distinct && !ordered,
+                    args,
                     filter: Some(bx(SqlExpr::IsNull(bx(x), true))),
                 };
+                if distinct && ordered {
+                    let (e, i) = (
+                        SqlExpr::Column(None, format!("bw:{}", self.alias("x"))),
+                        SqlExpr::Column(None, format!("bw:{}", self.alias("i"))),
+                    );
+                    let first = bin(
+                        BinOp::Eq,
+                        call("list_position", vec![list.clone(), e.clone()]),
+                        i.clone(),
+                    );
+                    list = call("list_filter", vec![list, call("lambda", vec![e, i, first])]);
+                }
                 let empty = call("list_value", vec![]);
-                Tx::sql(call("coalesce", vec![list, empty]), Ty::Unknown, false)
+                Tx::sql(
+                    call("coalesce", vec![list, empty]),
+                    Ty::List(ty.as_elem()),
+                    false,
+                )
             }
         })
+    }
+
+    /// `list + list`, `list + item` and `item + list`, null when either side is (DuckDB's
+    /// list_concat takes a null list as empty). Items must share one type.
+    fn list_arith(&mut self, op: ArithOp, a: Tx, b: Tx) -> Res<Tx> {
+        let (ta, tb) = (a.ty, b.ty);
+        let fits = |x: Elem, y: Elem| x == y || x == Elem::Unknown || y == Elem::Unknown;
+        let pick = |x: Elem, y: Elem| if x == Elem::Unknown { y } else { x };
+        let (f, elem) = match (op, ta.list_elem(), tb.list_elem()) {
+            (ArithOp::Add, Some(x), Some(y)) if fits(x, y) => ("list_concat", pick(x, y)),
+            (ArithOp::Add, Some(x), None) if !tb.composite() && fits(x, tb.as_elem()) => {
+                ("list_append", pick(x, tb.as_elem()))
+            }
+            (ArithOp::Add, None, Some(y)) if !ta.composite() && fits(ta.as_elem(), y) => {
+                ("list_prepend", pick(ta.as_elem(), y))
+            }
+            _ => return unsup("list or map arithmetic"),
+        };
+        let n = a.nullable || b.nullable;
+        let (l, r) = (self.sx(a.e.clone()), self.sx(b.e.clone()));
+        let tail = call(f, vec![l.clone(), r.clone()]);
+        let checks = [(a.nullable, l), (b.nullable, r)]
+            .into_iter()
+            .filter(|(n, _)| *n)
+            .map(|(_, x)| SqlExpr::IsNull(bx(x), false))
+            .collect::<Vec<_>>();
+        let e = if checks.is_empty() {
+            tail
+        } else {
+            SqlExpr::Case {
+                operand: None,
+                whens: vec![(fold(BinOp::Or, false, checks), SqlExpr::Null)],
+                else_: Some(bx(tail)),
+            }
+        };
+        Ok(Tx::sql(e, Ty::List(elem), n))
     }
 
     fn arith(&mut self, op: ArithOp, a: Tx, b: Tx) -> Res<Tx> {
@@ -3227,6 +3626,10 @@ impl<'a> Cx<'a> {
         }
         use ScalarKind::{Float, Integer, String as Str};
         let (ta, tb) = (a.ty, b.ty);
+        if ta.composite() || tb.composite() || ta.list_elem().is_some() || tb.list_elem().is_some()
+        {
+            return self.list_arith(op, a, b);
+        }
         let n = a.nullable || b.nullable;
         let (l, r) = (self.sx(a.e), self.sx(b.e));
         let both = |f: fn(ScalarKind) -> bool| matches!((ta, tb), (Ty::Known(x), Ty::Known(y)) if f(x) && f(y));
@@ -3286,6 +3689,356 @@ impl<'a> Cx<'a> {
         Ok(Tx::sql(e, num_ty, n))
     }
 
+    /// A literal or parameter value; lists and maps become SQL (`list_of`, `map_of`).
+    fn value(&mut self, v: &Value) -> Res<Tx> {
+        match v {
+            Value::List(vs) => {
+                let items = vs.iter().map(|v| self.value(v)).collect::<Res<Vec<_>>>()?;
+                Ok(self.list_of(items))
+            }
+            Value::Map(m) => {
+                let entries = m
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), self.value(v)?, false)))
+                    .collect::<Res<Vec<_>>>()?;
+                Ok(self.map_of(entries))
+            }
+            _ => Tx::val(v),
+        }
+    }
+
+    /// A list: a DuckDB LIST when every item that is not null has the same scalar type, else
+    /// a STRUCT of positional fields that reads back as a list (DuckDB would cast the items to
+    /// one type, or fail).
+    fn list_of(&mut self, items: Vec<Tx>) -> Tx {
+        let mut tys = items.iter().map(|t| t.ty).filter(|t| *t != Ty::Null);
+        let first = tys.next();
+        let homogeneous = first.is_none_or(|f| {
+            matches!(f, Ty::Known(k) if k != ScalarKind::StringList) && tys.all(|t| t == f)
+        });
+        let n = items.len();
+        let sql: Vec<SqlExpr> = items.into_iter().map(|t| self.sx(t.e)).collect();
+        if homogeneous {
+            let elem = first.map_or(Elem::Unknown, Ty::as_elem);
+            return Tx::sql(call("list_value", sql), Ty::List(elem), false);
+        }
+        let args = sql
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, e)| [SqlExpr::Text(tuple_field(i)), e])
+            .collect();
+        Tx::sql(call("struct_pack", args), Ty::Tuple(n), false)
+    }
+
+    /// A map of `(key, value, optional)`; a later key replaces an earlier one, except that an
+    /// optional entry (`n{.*}`) never replaces a key already there.
+    fn map_of(&mut self, entries: Vec<(String, Tx, bool)>) -> Tx {
+        let mut kept: Vec<(String, Tx, bool)> = vec![];
+        for (k, t, optional) in entries {
+            match kept.iter().position(|(x, ..)| *x == k) {
+                Some(_) if optional => {}
+                Some(i) => kept[i] = (k, t, optional),
+                None => kept.push((k, t, optional)),
+            }
+        }
+        if kept.is_empty() {
+            return Tx::sql(call("map", vec![]), Ty::Map, false);
+        }
+        let mut args = vec![];
+        for (k, t, optional) in kept {
+            args.push(SqlExpr::Text(map_field(&k, optional)));
+            args.push(self.sx(t.e));
+        }
+        Tx::sql(call("struct_pack", args), Ty::Map, false)
+    }
+
+    /// A DuckDB LIST to iterate (comprehensions, quantifiers, UNWIND, `IN`), or the refusal.
+    fn iterable(&mut self, e: &Expr, construct: &'static str) -> Res<(Tx, Elem)> {
+        let t = self.expr(e)?;
+        match t.ty {
+            Ty::Null => Ok((t, Elem::Unknown)),
+            Ty::Tuple(_) => unsup("list of values of different types"),
+            ty => match ty.list_elem() {
+                Some(elem) => Ok((t, elem)),
+                None if ty == Ty::Unknown => unsup(construct),
+                None => semantic(format!("{construct} needs a list")),
+            },
+        }
+    }
+
+    /// `body` translated with `var` bound to a lambda parameter of type `elem`: the parameter's
+    /// name and the body. Aggregates are refused inside.
+    fn lambda(&mut self, var: &str, elem: Elem, body: &Expr) -> Res<(SqlExpr, Tx)> {
+        let param = format!("bw:{}", self.alias("x"));
+        let p = SqlExpr::Column(None, param);
+        self.consts
+            .push((var.to_string(), E::Sql(p.clone()), elem.ty()));
+        let allowed = std::mem::replace(&mut self.agg_allowed, false);
+        let t = self.expr(body);
+        self.agg_allowed = allowed;
+        self.consts.pop();
+        Ok((p, t?))
+    }
+
+    /// `lambda p: body` (DuckDB 2 refuses the old `p -> body`).
+    fn lambda_sql(p: SqlExpr, body: SqlExpr) -> SqlExpr {
+        call("lambda", vec![p, body])
+    }
+
+    /// A predicate over a list's items: `(true count, null count)` as SQL, both read from
+    /// `list` (`len(list_filter(...))`).
+    fn predicate_counts(
+        &mut self,
+        list: &SqlExpr,
+        var: &str,
+        elem: Elem,
+        p: &Expr,
+    ) -> Res<(SqlExpr, SqlExpr)> {
+        let (param, t) = self.lambda(var, elem, p)?;
+        if let Ty::Known(k) = t.ty {
+            if k != ScalarKind::Boolean {
+                return semantic(format!("expected boolean or null, found {}", kind_name(k)));
+            }
+        }
+        if t.ty.composite() {
+            return semantic("expected boolean or null, found a list or map".into());
+        }
+        let p = self.sx(t.e);
+        let count = |f: SqlExpr| {
+            call(
+                "len",
+                vec![call(
+                    "list_filter",
+                    vec![list.clone(), Self::lambda_sql(param.clone(), f)],
+                )],
+            )
+        };
+        Ok((count(p.clone()), count(SqlExpr::IsNull(bx(p), false))))
+    }
+
+    /// The stored engine's quantifier over a list: null for a null list; otherwise decided by
+    /// the true, false and null predicate results in that order (see `eval`).
+    fn quantifier(&mut self, kind: Quantifier, var: &str, list: &Expr, p: &Expr) -> Res<Tx> {
+        let (l, elem) = self.iterable(list, "quantifier")?;
+        if l.ty == Ty::Null {
+            return Ok(Tx::null());
+        }
+        let l = self.sx(l.e);
+        let (hits, unknown) = self.predicate_counts(&l, var, elem, p)?;
+        let zero = self.bind(Value::Int(0));
+        let some = |x: &SqlExpr| bin(BinOp::Gt, x.clone(), zero.clone());
+        let len = call("len", vec![l.clone()]);
+        let misses = bin(
+            BinOp::Sub,
+            bin(BinOp::Sub, len, hits.clone()),
+            unknown.clone(),
+        );
+        let (t, f) = (SqlExpr::Bool(true), SqlExpr::Bool(false));
+        let mut whens = vec![(SqlExpr::IsNull(bx(l), false), SqlExpr::Null)];
+        let rest = match kind {
+            Quantifier::All => {
+                whens.push((some(&misses), f));
+                t
+            }
+            Quantifier::Any => {
+                whens.push((some(&hits), t));
+                f
+            }
+            Quantifier::None => {
+                whens.push((some(&hits), f));
+                t
+            }
+            Quantifier::Single => {
+                let one = self.bind(Value::Int(1));
+                whens.push((bin(BinOp::Gt, hits.clone(), one.clone()), f));
+                whens.push((some(&unknown), SqlExpr::Null));
+                bin(BinOp::Eq, hits, one)
+            }
+        };
+        if kind != Quantifier::Single {
+            whens.push((some(&unknown), SqlExpr::Null));
+        }
+        Ok(Tx::boolean(SqlExpr::Case {
+            operand: None,
+            whens,
+            else_: Some(bx(rest)),
+        }))
+    }
+
+    /// `[var IN list WHERE filter | map]`.
+    fn comprehension(
+        &mut self,
+        var: &str,
+        list: &Expr,
+        filter: Option<&Expr>,
+        map: Option<&Expr>,
+    ) -> Res<Tx> {
+        let (l, elem) = self.iterable(list, "list comprehension")?;
+        if l.ty == Ty::Null {
+            return Ok(Tx::null());
+        }
+        let n = l.nullable;
+        let mut out = self.sx(l.e);
+        if let Some(f) = filter {
+            let (param, t) = self.lambda(var, elem, f)?;
+            if let Ty::Known(k) = t.ty {
+                if k != ScalarKind::Boolean {
+                    return semantic(format!("expected boolean or null, found {}", kind_name(k)));
+                }
+            }
+            let p = self.sx(t.e);
+            out = call("list_filter", vec![out, Self::lambda_sql(param, p)]);
+        }
+        let mut elem = elem;
+        if let Some(m) = map {
+            let (param, t) = self.lambda(var, elem, m)?;
+            elem = t.ty.as_elem();
+            let e = self.sx(t.e);
+            out = call("list_transform", vec![out, Self::lambda_sql(param, e)]);
+        }
+        Ok(Tx::sql(out, Ty::List(elem), n))
+    }
+
+    /// `base[index]`.
+    fn index(&mut self, base: Tx, index: &Expr) -> Res<Tx> {
+        if base.ty == Ty::Null {
+            return Ok(Tx::null());
+        }
+        if let Ty::Tuple(n) = base.ty {
+            // Only a literal position names a field.
+            let Some(k) = int_literal(index).or_else(|| match index {
+                Expr::Param(p) => match self.params.get(p) {
+                    Some(Value::Int(i)) => Some(*i),
+                    _ => None,
+                },
+                _ => None,
+            }) else {
+                return unsup("index or slice");
+            };
+            let at = if k < 0 { n as i64 + k } else { k };
+            if !(0..n as i64).contains(&at) {
+                return Ok(Tx::null());
+            }
+            let b = self.sx(base.e);
+            let field = SqlExpr::Text(tuple_field(at as usize));
+            return Ok(Tx::sql(
+                call("struct_extract", vec![b, field]),
+                Ty::Unknown,
+                true,
+            ));
+        }
+        let Some(elem) = base.ty.list_elem() else {
+            return unsup("index or slice");
+        };
+        let i = self.expr(index)?;
+        match i.ty {
+            Ty::Null => return Ok(Tx::null()),
+            Ty::Known(ScalarKind::Integer) | Ty::Unknown => {}
+            _ => return semantic("a list index must be an integer".into()),
+        }
+        let b = self.sx(base.e);
+        let i = self.sx(i.e);
+        // Cypher counts from 0 (and from the end when negative); DuckDB from 1 (and -1).
+        let zero = self.bind(Value::Int(0));
+        let one = self.bind(Value::Int(1));
+        let at = SqlExpr::Case {
+            operand: None,
+            whens: vec![(
+                bin(BinOp::Ge, i.clone(), zero),
+                bin(BinOp::Add, i.clone(), one),
+            )],
+            else_: Some(bx(i)),
+        };
+        Ok(Tx::sql(call("list_extract", vec![b, at]), elem.ty(), true))
+    }
+
+    /// `base[from..to]`, as the stored engine: bounds counted from 0, negative from the end,
+    /// clamped to the list; a null bound is a null list.
+    fn slice(&mut self, base: Tx, from: Option<&Expr>, to: Option<&Expr>) -> Res<Tx> {
+        if base.ty == Ty::Null {
+            return Ok(Tx::null());
+        }
+        let Some(elem) = base.ty.list_elem() else {
+            return unsup("index or slice");
+        };
+        let b = self.sx(base.e);
+        let len = call("len", vec![b.clone()]);
+        let zero = self.bind(Value::Int(0));
+        let bound = |cx: &mut Self, e: Option<&Expr>, default: SqlExpr| -> Res<Option<SqlExpr>> {
+            let Some(e) = e else { return Ok(Some(default)) };
+            let t = cx.expr(e)?;
+            match t.ty {
+                Ty::Null => return Ok(None),
+                Ty::Known(ScalarKind::Integer) | Ty::Unknown => {}
+                _ => return semantic("a slice bound must be an integer".into()),
+            }
+            let x = cx.sx(t.e);
+            Ok(Some(SqlExpr::Case {
+                operand: None,
+                whens: vec![(
+                    bin(BinOp::Lt, x.clone(), zero.clone()),
+                    call(
+                        "greatest",
+                        vec![bin(BinOp::Add, len.clone(), x.clone()), zero.clone()],
+                    ),
+                )],
+                else_: Some(bx(call("least", vec![x, len.clone()]))),
+            }))
+        };
+        let (Some(f), Some(t)) = (
+            bound(self, from, zero.clone())?,
+            bound(self, to, len.clone())?,
+        ) else {
+            return Ok(Tx::null());
+        };
+        // DuckDB's list_slice is 1-based and inclusive; an empty range is `[]` either way.
+        let one = self.bind(Value::Int(1));
+        let e = call("list_slice", vec![b, bin(BinOp::Add, f, one), t]);
+        Ok(Tx::sql(e, Ty::List(elem), true))
+    }
+
+    /// `n{.a, k: e, .*}` of a node or relationship: a map, null for an absent variable.
+    fn map_projection(&mut self, name: &str, items: &[MapItem]) -> Res<Tx> {
+        let var = self.var(name)?;
+        let Some(first) = first_key(&var) else {
+            return unsup("map projection of a value");
+        };
+        let mut entries = vec![];
+        for item in items {
+            match item {
+                MapItem::Prop(k) => entries.push((k.clone(), self.prop_tx(&var, k)?, false)),
+                MapItem::Entry(k, e) => entries.push((k.clone(), self.expr(e)?, false)),
+                // The stored graph's properties: those that are not null, without `entity_id`
+                // or `acl_*` (as `keys()`).
+                MapItem::AllProps => {
+                    let mut names = BTreeSet::new();
+                    let tables: Vec<Tbl> = match &var {
+                        Var::Node { v, .. } => vec![Tbl::V(v)],
+                        Var::Rel { e, .. } => vec![Tbl::E(e)],
+                        Var::Union(u) => u.slices.iter().map(|s| s.0).collect(),
+                        Var::Scalar { .. } => vec![],
+                    };
+                    for t in tables {
+                        for (n, _) in props_of(t.props(), t.key()) {
+                            if n != "entity_id"
+                                && !n.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("acl_"))
+                            {
+                                names.insert(n);
+                            }
+                        }
+                    }
+                    for n in names {
+                        let t = self.prop_tx(&var, &n)?;
+                        entries.push((n, t, true));
+                    }
+                }
+            }
+        }
+        let m = self.map_of(entries);
+        let e = self.sx(m.e);
+        Ok(Tx::sql(null_if_absent(first, e), Ty::Map, true))
+    }
+
     fn list_items(&mut self, e: &Expr) -> Res<Vec<Tx>> {
         match e {
             Expr::List(items) => items.iter().map(|i| self.expr(i)).collect(),
@@ -3301,16 +4054,16 @@ impl<'a> Cx<'a> {
 
     fn expr(&mut self, e: &Expr) -> Res<Tx> {
         match e {
-            Expr::Literal(v) => Tx::val(v),
+            Expr::Literal(v) => self.value(v),
             Expr::Param(p) => match self.params.get(p) {
-                Some(v) => Tx::val(v),
+                Some(v) => self.value(v),
                 None => semantic(format!("missing parameter ${p}")),
             },
-            Expr::Var(v) if self.consts.iter().any(|(n, _)| n == v) => {
-                let (_, e) = self.consts.iter().rev().find(|(n, _)| n == v).unwrap();
+            Expr::Var(v) if self.consts.iter().any(|(n, ..)| n == v) => {
+                let (_, e, ty) = self.consts.iter().rev().find(|(n, ..)| n == v).unwrap();
                 Ok(match e.clone() {
                     E::Val(value) => Tx::val(&value)?,
-                    E::Sql(s) => Tx::sql(s, Ty::Known(ScalarKind::String), true),
+                    E::Sql(s) => Tx::sql(s, *ty, true),
                 })
             }
             Expr::Var(v) => match self.var(v)? {
@@ -3323,7 +4076,14 @@ impl<'a> Cx<'a> {
                 _ => unsup("node or relationship used as a value"),
             },
             Expr::Prop(base, name) => match &**base {
-                Expr::Var(v) => self.prop_tx(&self.var(v)?, name),
+                // A map value's keys are not known here (nor is a lambda parameter's type).
+                Expr::Var(v) if self.consts.iter().any(|(n, ..)| n == v) => {
+                    unsup("property access on a value")
+                }
+                Expr::Var(v) => match self.var(v)? {
+                    Var::Scalar { ty, .. } if ty.composite() => unsup("property access on a value"),
+                    var => self.prop_tx(&var, name),
+                },
                 _ => unsup("property access on a value"),
             },
             Expr::Call {
@@ -3345,14 +4105,27 @@ impl<'a> Cx<'a> {
                     false,
                 ))
             }
-            Expr::List(_) | Expr::Map(_) => unsup("list or map value"),
+            Expr::List(items) => {
+                let items = items
+                    .iter()
+                    .map(|i| self.expr(i))
+                    .collect::<Res<Vec<_>>>()?;
+                Ok(self.list_of(items))
+            }
+            Expr::Map(entries) => {
+                let entries = entries
+                    .iter()
+                    .map(|(k, e)| Ok((k.clone(), self.expr(e)?, false)))
+                    .collect::<Res<Vec<_>>>()?;
+                Ok(self.map_of(entries))
+            }
             Expr::Cmp(a, op, b) => {
                 let (va, vb) = (self.entity_var(a)?, self.entity_var(b)?);
                 if va.is_some() || vb.is_some() {
                     return self.entity_cmp(*op, (a, va), (b, vb));
                 }
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
-                Ok(self.cmp(*op, a, b))
+                self.cmp(*op, a, b)
             }
             Expr::Arith(a, op, b) => {
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
@@ -3398,6 +4171,18 @@ impl<'a> Cx<'a> {
                 };
                 Ok(Tx::sql(e, Ty::Known(ScalarKind::Boolean), false))
             }
+            Expr::In(a, list)
+                if !matches!(
+                    &**list,
+                    Expr::List(_) | Expr::Literal(Value::List(_)) | Expr::Param(_)
+                ) && self.label_list(list)?.is_none() =>
+            {
+                // Membership in a computed list is `any(x IN list WHERE x = a)`, which has the
+                // stored engine's null rules (a null item or operand leaves it unknown).
+                let var = " in".to_string();
+                let p = Expr::Cmp(Box::new(Expr::Var(var.clone())), CmpOp::Eq, a.clone());
+                self.quantifier(Quantifier::Any, &var, list, &p)
+            }
             Expr::In(a, list) => {
                 if let Some((label, first)) = self.label_list(list)? {
                     // `x IN labels(n)` is `x = <its one label>`, NULL for an absent variable.
@@ -3407,7 +4192,7 @@ impl<'a> Cx<'a> {
                         e: label,
                         ty: Ty::Known(ScalarKind::String),
                     };
-                    let t = self.cmp(CmpOp::Eq, a, label);
+                    let t = self.cmp(CmpOp::Eq, a, label)?;
                     let e = self.sx(t.e);
                     return Ok(Tx::boolean(null_if_absent(first, e)));
                 }
@@ -3496,7 +4281,8 @@ impl<'a> Cx<'a> {
             Expr::Index(base, index) => {
                 let (Some((label, first)), Some(k)) = (self.label_list(base)?, int_literal(index))
                 else {
-                    return unsup("index or slice");
+                    let b = self.expr(base)?;
+                    return self.index(b, index);
                 };
                 // A one-element list: `[0]` and `[-1]` are the label, anything else is NULL.
                 if k != 0 && k != -1 {
@@ -3509,7 +4295,10 @@ impl<'a> Cx<'a> {
                     true,
                 ))
             }
-            Expr::Slice(..) => unsup("index or slice"),
+            Expr::Slice(base, from, to) => {
+                let b = self.expr(base)?;
+                self.slice(b, from.as_deref(), to.as_deref())
+            }
             Expr::Case {
                 operand,
                 whens,
@@ -3521,7 +4310,7 @@ impl<'a> Cx<'a> {
                     let cond = match operand {
                         Some(o) => {
                             let (o, w) = (self.expr(o)?, self.expr(w)?);
-                            self.cmp(CmpOp::Eq, o, w)
+                            self.cmp(CmpOp::Eq, o, w)?
                         }
                         None => self.expr(w)?,
                     };
@@ -3554,6 +4343,12 @@ impl<'a> Cx<'a> {
                         return unsup("CASE whose branches have different types");
                     }
                 }
+                let mut shapes = tys.iter().filter(|t| !matches!(t, Ty::Null | Ty::Unknown));
+                if let Some(first) = shapes.next() {
+                    if shapes.any(|t| t != first) {
+                        return unsup("CASE whose branches have different types");
+                    }
+                }
                 Ok(Tx::sql(
                     SqlExpr::Case {
                         operand: None,
@@ -3564,7 +4359,12 @@ impl<'a> Cx<'a> {
                     true,
                 ))
             }
-            Expr::ListComp { .. } => unsup("list comprehension"),
+            Expr::ListComp {
+                var,
+                list,
+                filter,
+                map,
+            } => self.comprehension(var, list, filter.as_deref(), map.as_deref()),
             Expr::Quantifier {
                 kind,
                 var,
@@ -3572,11 +4372,12 @@ impl<'a> Cx<'a> {
                 predicate,
             } => {
                 let Some((label, first)) = self.label_list(list)? else {
-                    return unsup("quantifier");
+                    return self.quantifier(*kind, var, list, predicate);
                 };
                 // Over the one-element `labels(n)`, `any`, `all` and `single` are the predicate
                 // itself and `none` its negation; an absent variable makes the list NULL.
-                self.consts.push((var.clone(), label));
+                self.consts
+                    .push((var.clone(), label, Ty::Known(ScalarKind::String)));
                 let p = self.expr(predicate);
                 self.consts.pop();
                 let p = self.sx(p?.e);
@@ -3588,7 +4389,7 @@ impl<'a> Cx<'a> {
                 Ok(Tx::boolean(null_if_absent(first, p)))
             }
             Expr::Reduce { .. } => unsup("reduce"),
-            Expr::MapProjection { .. } => unsup("map projection"),
+            Expr::MapProjection { var, items } => self.map_projection(var, items),
             Expr::Exists(_) => unsup("EXISTS"),
         }
     }
@@ -3698,6 +4499,26 @@ impl<'a> Cx<'a> {
                     let by_alias = matches!(&s.expr, Expr::Var(v) if alias.as_deref() == Some(v));
                     sa.clone().filter(|_| by_alias || *e == expr)
                 });
+            let hit_ty =
+                fields
+                    .iter()
+                    .zip(&scalar_alias)
+                    .zip(&out)
+                    .find_map(|(((_, e, alias), sa), f)| {
+                        let by_alias =
+                            matches!(&s.expr, Expr::Var(v) if alias.as_deref() == Some(v));
+                        match f {
+                            PField::Scalar(_, ty, ..)
+                                if sa.is_some() && (by_alias || *e == expr) =>
+                            {
+                                Some(*ty)
+                            }
+                            _ => None,
+                        }
+                    });
+            if hit_ty.is_some_and(Ty::composite) {
+                return unsup("ordering of lists or maps");
+            }
             let e = match hit {
                 Some(a) => SqlExpr::Column(None, a),
                 None if p.distinct => {
@@ -3712,6 +4533,9 @@ impl<'a> Cx<'a> {
                     // parameters are still unbound values here, so dropping one leaves no bind.
                     if matches!(t.e, E::Val(_) | E::Sql(SqlExpr::Null | SqlExpr::Bool(_))) {
                         continue;
+                    }
+                    if t.ty.composite() {
+                        return unsup("ordering of lists or maps");
                     }
                     self.sx(t.e)
                 }
