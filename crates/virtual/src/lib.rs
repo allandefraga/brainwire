@@ -1,5 +1,7 @@
 #[cfg(feature = "duckdb-engine")]
 mod cache;
+#[cfg(feature = "duckdb-engine")]
+pub use cache::sweep as sweep_cache;
 pub mod catalog;
 #[cfg(feature = "duckdb-engine")]
 pub mod check;

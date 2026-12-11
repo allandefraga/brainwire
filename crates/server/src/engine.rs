@@ -20,7 +20,6 @@ use crate::memory_pressure::PressureGuard;
 #[cfg(all(test, feature = "virtual-duckdb-engine"))]
 #[path = "hybrid_tests.rs"]
 mod hybrid_tests;
-#[cfg(feature = "virtual-duckdb-engine")]
 #[path = "online_admin.rs"]
 mod online_admin;
 #[path = "standalone_requests.rs"]
@@ -694,7 +693,6 @@ fn worker(
                                             Ok(None) => {}
                                         }
                                     }
-                                    #[cfg(feature = "virtual-duckdb-engine")]
                                     if let Some(result) = online_admin::call(
                                         &query, &params, &access, &databases, name,
                                     ) {

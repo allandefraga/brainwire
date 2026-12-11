@@ -97,7 +97,15 @@ pub struct Resources {
     pub(crate) config: StoreConfig,
     cache: Cache,
     write_buffers: WriteBufferManager,
+    /// RocksDB info logs (`LOG`, `LOG.old.*`) kept per database, and the size one grows to
+    /// before it rotates (docs/guides/housekeeping.md).
+    info_log: (usize, usize),
 }
+
+/// Info logs kept per database by default: the live `LOG` and nine rotated ones.
+pub const DEFAULT_INFO_LOG_KEEP: usize = 10;
+/// The size an info log grows to before it rotates, by default.
+pub const DEFAULT_INFO_LOG_MAX_BYTES: usize = 16 << 20;
 
 impl Resources {
     /// Process-wide accounting; memtable reservations are included in cache usage.
@@ -117,7 +125,15 @@ impl Resources {
             config,
             cache,
             write_buffers,
+            info_log: (DEFAULT_INFO_LOG_KEEP, DEFAULT_INFO_LOG_MAX_BYTES),
         }
+    }
+
+    /// Keep at most `keep` RocksDB info logs per database (at least 1), each rotated at
+    /// `max_bytes` (0: never by size). Applies to databases opened afterwards.
+    pub fn with_info_log(mut self, keep: usize, max_bytes: usize) -> Resources {
+        self.info_log = (keep.max(1), max_bytes);
+        self
     }
 }
 
@@ -156,7 +172,12 @@ pub struct Database {
 }
 
 fn family_options(res: &Resources) -> Options {
-    table_options(Some(&res.cache))
+    let mut opts = table_options(Some(&res.cache));
+    // An SST written with many deletions (an ontology reset, a big DETACH DELETE) is marked
+    // for compaction at once, so its tombstones do not linger until the level fills: 2,000
+    // deletions in any 10,000 consecutive entries, or half of the file.
+    opts.add_compact_on_deletion_collector_factory(10_000, 2_000, 0.5);
+    opts
 }
 
 /// The options of a column family, and of the SST files the bulk loader builds
@@ -254,6 +275,9 @@ impl Database {
         opts.create_if_missing(create);
         opts.create_missing_column_families(create);
         opts.set_write_buffer_manager(&res.write_buffers);
+        // RocksDB keeps 1,000 info logs by default; housekeeping removes any excess too.
+        opts.set_keep_log_file_num(res.info_log.0);
+        opts.set_max_log_file_size(res.info_log.1);
         // Flushes and compactions run in parallel with ingestion.
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get()) as i32;
         opts.increase_parallelism(cpus.max(2));

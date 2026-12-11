@@ -8,6 +8,7 @@ mod config;
 mod cypher;
 mod databases;
 mod engine;
+mod housekeeping;
 #[cfg(feature = "virtual-duckdb-engine")]
 mod materialize;
 mod memory_pressure;

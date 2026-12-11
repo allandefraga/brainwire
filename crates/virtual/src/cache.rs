@@ -102,6 +102,83 @@ impl Store {
     }
 }
 
+/// Bytes of the files under `path` (a file or a directory tree).
+pub(crate) fn tree_bytes(path: &Path) -> u64 {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| tree_bytes(&e.path()))
+            .sum(),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+/// Housekeeping of the cache root (docs/guides/housekeeping.md): removes what no instance in
+/// this process uses — the directory of a graph no instance has open (dropped or replaced),
+/// and in a graph's directory the snapshots no instance attaches and the work directories of
+/// builds that are no longer running. A directory whose build lock is held (a build is
+/// running, here or in another process) is left alone. Returns the entries and bytes removed.
+pub fn sweep(root: &Path) -> (u64, u64) {
+    // Held throughout: no instance opens (and empties) a graph's directory meanwhile.
+    let stores = STORES.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut removed, mut bytes) = (0, 0);
+    let mut remove = |path: &Path| {
+        let size = tree_bytes(path);
+        let gone = if path.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if gone.is_ok() {
+            removed += 1;
+            bytes += size;
+        }
+    };
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        // No builder can start here while this lock is held (`build` takes it first).
+        let Ok(lock) = std::fs::File::create(dir.join(".lock")) else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let store = stores
+            .iter()
+            .find(|(d, _)| *d == dir)
+            .and_then(|(_, s)| s.upgrade());
+        let Some(store) = store else {
+            drop(lock);
+            remove(&dir);
+            continue;
+        };
+        let live: Vec<PathBuf> = store
+            .published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(|s| s.dir.clone())
+            .collect();
+        for item in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = item.path();
+            let name = item.file_name().to_string_lossy().into_owned();
+            let stale =
+                (name.starts_with("snap-") && !live.contains(&path)) || name.starts_with("build-");
+            if stale {
+                remove(&path);
+            }
+        }
+    }
+    (removed, bytes)
+}
+
 /// The serving instance's side of the cache: the connection that attaches and detaches
 /// generations, and the generations whose `DETACH` failed (retried on each swap and when the
 /// last reference goes, at shutdown).
@@ -525,6 +602,46 @@ fn build_snapshot(shared: &Shared, request: &Request) -> Result<Arc<Snapshot>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_keeps_what_is_in_use_and_removes_the_rest() {
+        let root = tempfile::tempdir().unwrap();
+        // A graph no instance has open: removed whole.
+        let gone = root.path().join("gone");
+        std::fs::create_dir_all(gone.join("snap-0")).unwrap();
+        std::fs::write(gone.join("snap-0").join("cache.duckdb"), [0u8; 100]).unwrap();
+        // A graph in use: its attached snapshot stays, a leftover snapshot and work dir go.
+        let store = Store::open(root.path().join("live")).unwrap();
+        let work = tempfile::Builder::new()
+            .prefix("build-")
+            .tempdir_in(&store.dir)
+            .unwrap();
+        std::fs::write(work.path().join("cache.duckdb"), [0u8; 10]).unwrap();
+        let snapshot = store.publish("t1", work).unwrap();
+        std::fs::create_dir_all(store.dir.join("snap-9")).unwrap();
+        std::fs::create_dir_all(store.dir.join("build-old")).unwrap();
+        // A graph whose build is running (lock held): untouched.
+        let busy = Store::open(root.path().join("busy")).unwrap();
+        std::fs::create_dir_all(busy.dir.join("snap-5")).unwrap();
+        let lock = std::fs::File::create(busy.dir.join(".lock")).unwrap();
+        lock.lock().unwrap();
+
+        let (removed, bytes) = sweep(root.path());
+        assert_eq!(removed, 3);
+        assert!(bytes >= 100);
+        assert!(!gone.exists());
+        assert!(snapshot.file().exists());
+        assert!(!store.dir.join("snap-9").exists() && !store.dir.join("build-old").exists());
+        assert!(busy.dir.join("snap-5").exists());
+        drop(lock);
+        // Once nothing attaches the snapshot it is removed by its owner, not the sweep.
+        drop(snapshot);
+        assert_eq!(
+            sweep(root.path()).0,
+            1,
+            "busy's leftover goes once its lock is free"
+        );
+    }
     use crate::duck::DuckSource;
 
     /// A `files` source over a Parquet directory: each added file is a new token.

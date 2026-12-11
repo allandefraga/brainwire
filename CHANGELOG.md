@@ -7,6 +7,22 @@
   crash-recovery and memory/disk stress harness
   (`crates/server/tests/durability_stress.py`) and one measured run: no
   acknowledged write lost, no partial batch, `db check` ok.
+- Built-in housekeeping (docs/guides/housekeeping.md): a background thread,
+  configured in `[housekeeping]`, flushes the memtables of idle databases (the
+  WAL a restart replays stays short), compacts families with many level-0
+  files or tombstones, trims RocksDB info logs (now 10 kept, rotated at 16 MiB;
+  RocksDB kept 1,000), repairs index, primary-key, ACL and adjacency entries
+  that point to deleted nodes, reports empty labels, relationship types and
+  indexes, and removes unused virtual-graph cache snapshots, spill directories
+  and the credentials of dropped virtual graphs. SST files written with many
+  deletions are marked for compaction at once.
+- Labels and relationship types can be dropped online when they have no data:
+  `CALL dbms.housekeeping.dropLabel(name)`, `dropRelationshipType(name)`, and
+  `pruneSchema()` for every empty declaration (with their indexes). A node or
+  edge committed during the drop makes it conflict. With
+  `housekeeping.schema_prune = true` empty declarations go after a grace period.
+- `dbms.housekeeping.status()`, `run()`, `schemaReport()`, `verify()` and
+  `repair()` report and trigger the routines; each run logs one line.
 
 ## 0.39.0-beta.1 — experimental candidate
 

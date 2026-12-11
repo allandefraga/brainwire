@@ -26,6 +26,137 @@ pub(crate) mod memory_defaults;
 pub struct Config {
     pub server: ServerSection,
     pub memory: MemorySection,
+    pub housekeeping: HousekeepingSection,
+}
+
+/// The background housekeeping routines (docs/guides/housekeeping.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HousekeepingSection {
+    pub enabled: bool,
+    /// Seconds between runs: idle flush, compaction, info logs, virtual graph files.
+    pub interval_secs: u64,
+    /// Compact a family of an idle database with this many level-0 files; 0 is off.
+    pub compact_l0_files: u64,
+    /// Compact a family of an idle database whose deletions are this percent of its SST
+    /// entries (at least 1,000); 0 is off.
+    pub compact_tombstone_percent: u64,
+    /// Seconds between full scans (orphans and the schema report); 0 is off.
+    pub scan_interval_secs: u64,
+    /// Delete orphans a scan finds.
+    pub orphan_repair: bool,
+    /// Drop empty labels and relationship types once empty for `schema_prune_grace_secs`.
+    pub schema_prune: bool,
+    pub schema_prune_grace_secs: u64,
+    /// RocksDB info logs kept per database (`LOG` plus `LOG.old.*`).
+    pub rocksdb_log_keep: u64,
+    /// The size a RocksDB info log rotates at; 0 never rotates by size.
+    pub rocksdb_log_max_size: ByteSize,
+}
+
+impl Default for HousekeepingSection {
+    fn default() -> Self {
+        HousekeepingSection {
+            enabled: true,
+            interval_secs: 300,
+            compact_l0_files: 8,
+            compact_tombstone_percent: 30,
+            scan_interval_secs: 21_600,
+            orphan_repair: true,
+            schema_prune: false,
+            schema_prune_grace_secs: 86_400,
+            rocksdb_log_keep: brainwire_store::db::DEFAULT_INFO_LOG_KEEP as u64,
+            rocksdb_log_max_size: ByteSize(brainwire_store::db::DEFAULT_INFO_LOG_MAX_BYTES as u64),
+        }
+    }
+}
+
+enum Field<'a> {
+    Bool(&'a mut bool),
+    U64(&'a mut u64),
+    Size(&'a mut ByteSize),
+}
+
+impl HousekeepingSection {
+    /// Every key with its field: the one list parsing, `config show` and env use.
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 10] {
+        [
+            ("housekeeping.enabled", Field::Bool(&mut self.enabled)),
+            (
+                "housekeeping.interval_secs",
+                Field::U64(&mut self.interval_secs),
+            ),
+            (
+                "housekeeping.compact_l0_files",
+                Field::U64(&mut self.compact_l0_files),
+            ),
+            (
+                "housekeeping.compact_tombstone_percent",
+                Field::U64(&mut self.compact_tombstone_percent),
+            ),
+            (
+                "housekeeping.scan_interval_secs",
+                Field::U64(&mut self.scan_interval_secs),
+            ),
+            (
+                "housekeeping.orphan_repair",
+                Field::Bool(&mut self.orphan_repair),
+            ),
+            (
+                "housekeeping.schema_prune",
+                Field::Bool(&mut self.schema_prune),
+            ),
+            (
+                "housekeeping.schema_prune_grace_secs",
+                Field::U64(&mut self.schema_prune_grace_secs),
+            ),
+            (
+                "housekeeping.rocksdb_log_keep",
+                Field::U64(&mut self.rocksdb_log_keep),
+            ),
+            (
+                "housekeeping.rocksdb_log_max_size",
+                Field::Size(&mut self.rocksdb_log_max_size),
+            ),
+        ]
+    }
+
+    fn set(&mut self, key: &str, text: &str) -> Result<bool, ConfigError> {
+        let bad = |message: String| ConfigError::BadValue {
+            key: key.into(),
+            message,
+        };
+        let Some((_, field)) = self.fields().into_iter().find(|(k, _)| *k == key) else {
+            return Ok(false);
+        };
+        match field {
+            Field::Bool(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|_| bad("must be true or false".into()))?
+            }
+            Field::U64(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| bad(e.to_string()))?
+            }
+            Field::Size(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|e: crate::size::ParseByteSizeError| bad(e.to_string()))?
+            }
+        }
+        Ok(true)
+    }
+
+    fn text(&self, key: &str) -> Option<String> {
+        let mut copy = self.clone();
+        let (_, field) = copy.fields().into_iter().find(|(k, _)| *k == key)?;
+        Some(match field {
+            Field::Bool(v) => v.to_string(),
+            Field::U64(v) => v.to_string(),
+            Field::Size(v) => v.to_string(),
+        })
+    }
 }
 
 /// Bolt listener, data directory, default database and message-size limit.
@@ -163,7 +294,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 27] = [
+pub(crate) const KEYS: [&str; 37] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -191,6 +322,16 @@ pub(crate) const KEYS: [&str; 27] = [
     "memory.query",
     "memory.ingress",
     "memory.limit",
+    "housekeeping.enabled",
+    "housekeeping.interval_secs",
+    "housekeeping.compact_l0_files",
+    "housekeeping.compact_tombstone_percent",
+    "housekeeping.scan_interval_secs",
+    "housekeeping.orphan_repair",
+    "housekeeping.schema_prune",
+    "housekeeping.schema_prune_grace_secs",
+    "housekeeping.rocksdb_log_keep",
+    "housekeeping.rocksdb_log_max_size",
 ];
 
 /// The minimum block cache: below this, RocksDB has no room left for the
@@ -219,6 +360,9 @@ struct FileConfig {
     server: FileServerSection,
     #[serde(default)]
     memory: FileMemorySection,
+    /// Checked key by key against `HousekeepingSection::fields`.
+    #[serde(default)]
+    housekeeping: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -490,6 +634,23 @@ fn apply_file(
         config.memory.limit = v;
         sources.insert("memory.limit", Source::File(path.to_path_buf()));
     }
+    for (name, value) in &file.housekeeping {
+        let key = format!("housekeeping.{name}");
+        let text = match value {
+            toml::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if !config.housekeeping.set(&key, &text)? {
+            return Err(ConfigError::Parse(format!(
+                "unknown field `{name}` in [housekeeping]"
+            )));
+        }
+        let key = KEYS
+            .iter()
+            .find(|k| **k == key)
+            .expect("every field is a key");
+        sources.insert(key, Source::File(path.to_path_buf()));
+    }
 
     Ok(())
 }
@@ -718,6 +879,13 @@ fn apply_env(
         config.memory.limit = parse_byte_size(v, "memory.limit")?;
         sources.insert("memory.limit", Source::Env(var));
     }
+    for key in KEYS.iter().filter(|k| k.starts_with("housekeeping.")) {
+        let var = env_var_name(key);
+        if let Some(v) = env.get(&var) {
+            config.housekeeping.set(key, v)?;
+            sources.insert(key, Source::Env(var));
+        }
+    }
 
     Ok(())
 }
@@ -752,6 +920,16 @@ fn parse_byte_size(value: &str, key: &str) -> Result<ByteSize, ConfigError> {
 }
 
 fn validate(config: &Config) -> Result<(), ConfigError> {
+    if config.housekeeping.interval_secs == 0 || config.housekeeping.rocksdb_log_keep == 0 {
+        return Err(ConfigError::Invalid(
+            "housekeeping.interval_secs and housekeeping.rocksdb_log_keep must be positive (turn housekeeping off with housekeeping.enabled = false)".into(),
+        ));
+    }
+    if config.housekeeping.compact_tombstone_percent > 100 {
+        return Err(ConfigError::Invalid(
+            "housekeeping.compact_tombstone_percent must be between 0 and 100".into(),
+        ));
+    }
     if config.server.tls_cert_file.is_some() != config.server.tls_key_file.is_some() {
         return Err(ConfigError::Invalid(
             "server.tls_cert_file and server.tls_key_file must be configured together".into(),
@@ -919,7 +1097,26 @@ pub fn default_file() -> String {
          # Shared Bolt assembled input and decoded storage (not process RSS).\n\
          # ingress = \"{ingress}\"\n\
          # Sampled RSS admission threshold, not a hard ceiling; 0 disables. Default 90% of detected memory.\n\
-         # limit = \"{limit}\"\n",
+         # limit = \"{limit}\"\n\
+         \n\
+         [housekeeping]\n\
+         # Background routines that keep the data directory clean (docs/guides/housekeeping.md).\n\
+         # enabled = true\n\
+         # Seconds between runs: idle memtable flush, compaction, info logs, virtual graph files.\n\
+         # interval_secs = 300\n\
+         # Compact a family of an idle database with this many level-0 files, or whose\n\
+         # deletions are this percent of its entries; 0 turns either off.\n\
+         # compact_l0_files = 8\n\
+         # compact_tombstone_percent = 30\n\
+         # Seconds between full scans for orphans and empty schema declarations; 0 is off.\n\
+         # scan_interval_secs = 21600\n\
+         # orphan_repair = true\n\
+         # Drop labels and relationship types that stayed empty for the grace period.\n\
+         # schema_prune = false\n\
+         # schema_prune_grace_secs = 86400\n\
+         # RocksDB info logs kept per database, and the size one rotates at.\n\
+         # rocksdb_log_keep = 10\n\
+         # rocksdb_log_max_size = \"16MiB\"\n",
         listen = d.server.listen,
         data_dir = d.server.data_dir.display(),
         default_database = d.server.default_database,
@@ -1105,7 +1302,7 @@ fn value_text(config: &Config, key: &str) -> String {
         "memory.query" => config.memory.query.to_string(),
         "memory.ingress" => config.memory.ingress.to_string(),
         "memory.limit" => config.memory.limit.to_string(),
-        _ => String::new(),
+        key => config.housekeeping.text(key).unwrap_or_default(),
     }
 }
 
@@ -1926,6 +2123,16 @@ mod tests {
                 ("BRAINWIRE_MEMORY_QUERY", "128MiB"),
                 ("BRAINWIRE_MEMORY_INGRESS", "16MiB"),
                 ("BRAINWIRE_MEMORY_LIMIT", "3GiB"),
+                ("BRAINWIRE_HOUSEKEEPING_ENABLED", "false"),
+                ("BRAINWIRE_HOUSEKEEPING_INTERVAL_SECS", "7"),
+                ("BRAINWIRE_HOUSEKEEPING_COMPACT_L0_FILES", "0"),
+                ("BRAINWIRE_HOUSEKEEPING_COMPACT_TOMBSTONE_PERCENT", "50"),
+                ("BRAINWIRE_HOUSEKEEPING_SCAN_INTERVAL_SECS", "60"),
+                ("BRAINWIRE_HOUSEKEEPING_ORPHAN_REPAIR", "false"),
+                ("BRAINWIRE_HOUSEKEEPING_SCHEMA_PRUNE", "true"),
+                ("BRAINWIRE_HOUSEKEEPING_SCHEMA_PRUNE_GRACE_SECS", "5"),
+                ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_KEEP", "3"),
+                ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_MAX_SIZE", "1MiB"),
             ]),
         )
         .unwrap();
@@ -1978,6 +2185,45 @@ mod tests {
     // and `config show`'s key/value/source listing must come from one
     // function in this module with no panicking indexing, rather than a
     // second hand-copied key list in main.rs.
+
+    #[test]
+    fn housekeeping_keys_load_from_the_file_and_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brainwire.toml");
+        std::fs::write(
+            &file,
+            "[housekeeping]\nschema_prune = true\ninterval_secs = 30\nrocksdb_log_max_size = \"4MiB\"\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&file), &env(&[])).unwrap();
+        let h = &loaded.config.housekeeping;
+        assert!(h.schema_prune && h.enabled);
+        assert_eq!((h.interval_secs, h.rocksdb_log_max_size.0), (30, 4 << 20));
+        assert!(matches!(
+            loaded.sources["housekeeping.interval_secs"],
+            Source::File(_)
+        ));
+        let shown = describe(&loaded);
+        assert!(shown.contains(&(
+            "housekeeping.schema_prune",
+            "true".into(),
+            source_text(&Source::File(file.clone()))
+        )));
+        std::fs::write(&file, "[housekeeping]\nintervall_secs = 30\n").unwrap();
+        assert!(
+            matches!(load(Some(&file), &env(&[])), Err(ConfigError::Parse(m)) if m.contains("intervall_secs"))
+        );
+        std::fs::write(&file, "[housekeeping]\ninterval_secs = 0\n").unwrap();
+        assert!(matches!(
+            load(Some(&file), &env(&[])),
+            Err(ConfigError::Invalid(_))
+        ));
+        std::fs::write(&file, "[housekeeping]\norphan_repair = 3\n").unwrap();
+        assert!(matches!(
+            load(Some(&file), &env(&[])),
+            Err(ConfigError::BadValue { .. })
+        ));
+    }
 
     #[test]
     fn an_unknown_key_in_a_known_section_is_refused() {

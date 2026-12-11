@@ -25,6 +25,7 @@ pub struct Databases {
     request_ledger: bool,
     relationship_indexes: bool,
     standalone: bool,
+    housekeeping: crate::housekeeping::Housekeeping,
     /// Replaced online (`dbms.vgraph.*`): a transaction keeps the `Arc` it began with.
     #[cfg(feature = "virtual-duckdb-engine")]
     virtuals: RwLock<BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>>,
@@ -74,7 +75,11 @@ fn resources(config: &Config) -> Result<Resources, String> {
         id_block: 1024,
         conflict_history_keys: 1_000_000,
         fulltext_build_threads: usize::from(config.server.fulltext_build_threads),
-    }))
+    })
+    .with_info_log(
+        usize::try_from(config.housekeeping.rocksdb_log_keep).unwrap_or(usize::MAX),
+        usize::try_from(config.housekeeping.rocksdb_log_max_size.0).unwrap_or(usize::MAX),
+    ))
 }
 
 /// The spill base of each process kind under `data_dir/.vgraphs/.spill/`: the server clears its
@@ -279,6 +284,7 @@ impl Databases {
             request_ledger: config.server.request_ledger,
             relationship_indexes: config.server.relationship_indexes,
             standalone: discover,
+            housekeeping: crate::housekeeping::Housekeeping::new(config.housekeeping.clone()),
             #[cfg(feature = "virtual-duckdb-engine")]
             virtuals: RwLock::default(),
             #[cfg(feature = "virtual-duckdb-engine")]
@@ -545,6 +551,35 @@ impl Databases {
                 spawn_index_worker(name, db);
             }
         }
+    }
+
+    pub(crate) fn housekeeping(&self) -> &crate::housekeeping::Housekeeping {
+        &self.housekeeping
+    }
+
+    /// Housekeeping may write (repair, drop declarations) only through ordinary commits of a
+    /// standalone store: a replica's writes go through the log, and the request ledger
+    /// fingerprints every commit.
+    pub(crate) fn maintenance_writes(&self) -> bool {
+        self.standalone && !self.request_ledger
+    }
+
+    /// The stored labels and relationship types graph `name`'s hybrid links use: housekeeping
+    /// never drops them.
+    pub(crate) fn hybrid_names(&self, name: &str) -> std::collections::BTreeSet<String> {
+        brainwire_virtual::hybrid::load(&self.data_dir, name)
+            .ok()
+            .flatten()
+            .into_iter()
+            .flat_map(|def| def.links)
+            .flat_map(|l| [l.rel_type, l.source.label, l.target.label])
+            .collect()
+    }
+
+    /// Virtual-graph housekeeping: `(routine, (items, bytes, detail))` per routine.
+    #[cfg(not(feature = "virtual-duckdb-engine"))]
+    pub(crate) fn sweep_virtual(&self) -> Vec<(&'static str, (u64, u64, String))> {
+        vec![]
     }
 
     pub(crate) fn request_ledger_enabled(&self) -> bool {

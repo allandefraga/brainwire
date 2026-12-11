@@ -520,6 +520,13 @@ impl Database {
     }
 }
 
+/// The catalog as `txn` sees it, if any.
+pub(crate) fn read_catalog(txn: &Txn) -> Result<Option<Catalog>, StoreError> {
+    txn.get(Cf::Meta, CATALOG_KEY)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(catalog_error))
+        .transpose()
+}
+
 pub(crate) fn node_key(id: NodeId) -> Vec<u8> {
     id.0.to_be_bytes().to_vec()
 }
@@ -2128,7 +2135,7 @@ pub fn detach_delete(txn: &mut Txn, id: NodeId) -> Result<(), GraphError> {
     Ok(())
 }
 
-fn collect_relationship_index_removals<E: From<StoreError>>(
+pub(crate) fn collect_relationship_index_removals<E: From<StoreError>>(
     catalog: &Catalog,
     txn: &mut Txn,
     ty_id: EdgeTypeId,

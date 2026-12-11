@@ -378,7 +378,7 @@ pub struct DuckSource {
     delta: Arc<DeltaPins>,
     current: Mutex<HashMap<String, (u64, Arc<DeltaPin>)>>,
     /// Dropped after `base`'s instance closes (field order), which removes the spill files.
-    _spill: Option<tempfile::TempDir>,
+    _spill: Option<SpillDir>,
 }
 
 fn src(e: impl std::fmt::Display) -> VirtualError {
@@ -810,6 +810,58 @@ impl Drop for DeltaPin {
     }
 }
 
+/// The spill directories open sources use now, so housekeeping can tell them from leftovers.
+static LIVE_SPILL: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// A source's private spill directory, removed (and forgotten) when the source closes.
+pub(crate) struct SpillDir(tempfile::TempDir);
+
+impl SpillDir {
+    fn new(base: &Path) -> std::io::Result<Self> {
+        // Created under the lock, so a sweep never sees it before it is registered.
+        let mut live = LIVE_SPILL.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::Builder::new().prefix("spill-").tempdir_in(base)?;
+        live.push(dir.path().to_path_buf());
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for SpillDir {
+    fn drop(&mut self) {
+        let mut live = LIVE_SPILL.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|p| p != self.0.path());
+    }
+}
+
+/// Housekeeping of a spill base (docs/guides/housekeeping.md): removes every entry no open
+/// source of this process spills to. Only the server's own base is swept (`.spill/serve`); a
+/// CLI command's base belongs to that process. Returns the entries and bytes removed.
+pub fn sweep_spill(base: &Path) -> (u64, u64) {
+    let live = LIVE_SPILL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut removed, mut bytes) = (0, 0);
+    for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if live.contains(&path) {
+            continue;
+        }
+        let size = crate::cache::tree_bytes(&path);
+        let gone = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if gone.is_ok() {
+            removed += 1;
+            bytes += size;
+        }
+    }
+    (removed, bytes)
+}
+
 /// A source's DuckDB instance before any query: what serving (`DuckSource::open`) and a cache
 /// build share. `setup` sets limits and spill and attaches the source read-only.
 struct Prepared {
@@ -820,7 +872,7 @@ struct Prepared {
     files: BTreeMap<String, FileTable>,
     /// With the extension loads its tables need, which a cache build repeats.
     vended: Option<(crate::vend::Vended, String)>,
-    spill: Option<tempfile::TempDir>,
+    spill: Option<SpillDir>,
 }
 
 /// `build` prepares a cache build: always in memory (a single DuckDB file is attached read-only
@@ -850,11 +902,7 @@ fn prepare(
     let spill = match &options.spill {
         Some((base, mib)) if *mib > 0 => {
             std::fs::create_dir_all(base).map_err(src)?;
-            let dir = tempfile::Builder::new()
-                .prefix("spill-")
-                .tempdir_in(base)
-                .map_err(src)?;
-            Some((dir, *mib))
+            Some((SpillDir::new(base).map_err(src)?, *mib))
         }
         _ => None,
     };
@@ -1019,7 +1067,7 @@ pub(crate) fn open_build(
     options: &DuckOptions,
     snapshot: Option<u64>,
     vended: &str,
-) -> Result<(Connection, Option<tempfile::TempDir>), VirtualError> {
+) -> Result<(Connection, Option<SpillDir>), VirtualError> {
     let p = prepare(spec, options, true, snapshot, None)?;
     p.conn.execute_batch(&p.setup).map_err(classify)?;
     // Never in an error: the statements hold credentials.
@@ -1768,5 +1816,26 @@ mod s3_tests {
             "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none, \
              REGION 'eu-west-1', ENDPOINT 'minio:9000', URL_STYLE 'path', USE_SSL false);"
         );
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_spill_removes_only_what_no_open_source_uses() {
+        let base = tempfile::tempdir().unwrap();
+        let live = SpillDir::new(base.path()).unwrap();
+        std::fs::write(live.path().join("duckdb_temp_block"), [0u8; 64]).unwrap();
+        let old = base.path().join("spill-old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("duckdb_temp_block"), [0u8; 128]).unwrap();
+        assert_eq!(sweep_spill(base.path()), (1, 128));
+        assert!(live.path().exists() && !old.exists());
+        let path = live.path().to_path_buf();
+        drop(live);
+        assert!(!path.exists());
+        assert_eq!(sweep_spill(base.path()), (0, 0));
     }
 }
