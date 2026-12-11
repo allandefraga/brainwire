@@ -125,7 +125,7 @@ figcaption { margin-top: 19px; padding-top: 15px; border-top: 1px solid var(--li
 .use-case-list p { color: var(--muted); font-size: 13px; margin: 0; }
 .use-case-list code { margin-top: 4px; color: #82b88f; font-size: 10px; text-align: right; }
 .use-case-list + p { margin-top: 20px; font-size: 12px; }
-.workspace-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 24px 0; border: 1px solid var(--line); border-radius: 6px; }
+.workspace-summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 24px 0; border: 1px solid var(--line); border-radius: 6px; }
 .workspace-summary div { display: grid; gap: 8px; padding: 16px 14px; }
 .workspace-summary div + div { border-left: 1px solid var(--line); }
 .workspace-summary span { color: var(--accent); font: 10px var(--mono); }
@@ -142,7 +142,7 @@ kbd { display: inline-block; padding: 1px 5px; border: 1px solid #405b48; border
 .boundary-list h3 { font-size: 13px; margin: 0; }
 .boundary-list p { color: var(--muted); font-size: 12px; margin: 0; }
 .boundary-list a { font-size: 11px; text-decoration: none; text-align: right; }
-.guide-columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 35px; margin-top: 30px; }
+.guide-columns { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 35px; margin-top: 30px; }
 .guide-columns > div { display: grid; align-content: start; gap: 9px; }
 .guide-columns h3 { color: var(--text); font-size: 13px; margin-bottom: 6px; }
 .guide-columns a { color: var(--muted); text-decoration: none; font-size: 12px; }
@@ -232,6 +232,7 @@ footer a { color: var(--muted); text-decoration: none; }
   .workspace-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .workspace-summary div:nth-child(3) { border-left: 0; }
   .workspace-summary div:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .workspace-summary div:nth-child(5) { grid-column: 1 / -1; border-left: 0; }
   .boundary-list article { grid-template-columns: 1fr; gap: 8px; }
   .boundary-list a { grid-column: 1; margin-top: 0; }
   .guide-columns { gap: 25px; }
@@ -271,3 +272,6 @@ kbd { color: #244da8; border-color: #aab7cf; }
 .hero-graph img { display: block; width: 100%; height: auto; }
 .hero-graph video { display: block; width: 100%; height: auto; border-radius: 6px; background: #f0f3fc; }
 .hero-graph figcaption { margin-top: 12px; padding-top: 10px; }
+
+/* Mermaid diagrams in guides render on a light card in both color schemes. */
+.guide-content pre.mermaid { background: #fff; color: #1b2a22; padding: 16px; text-align: center; font: 13px/1.4 var(--mono); }

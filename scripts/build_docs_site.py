@@ -89,7 +89,24 @@ def render_guide(markdown: MarkdownIt, source: Path, page: Path, guides: dict[Pa
             attribute = {"link_open": "href", "image": "src"}.get(child.type)
             if attribute and child.attrGet(attribute):
                 child.attrSet(attribute, rewrite_url(child.attrGet(attribute), source, page, guides, output))
-    return wrap_guide(title or source.stem, headings, markdown.renderer.render(tokens, markdown.options, env), source, page)
+    body = markdown.renderer.render(tokens, markdown.options, env)
+    return wrap_guide(title or source.stem, headings, body, source, page)
+
+
+MERMAID_SCRIPT = (
+    '<script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";'
+    'mermaid.initialize({startOnLoad:true,theme:"neutral"});</script>'
+)
+
+
+def render_fence(_renderer, tokens, idx, options, env):
+    """Render ```mermaid fences as diagram sources and every other fence as code."""
+    token = tokens[idx]
+    if token.info.strip().split(" ")[0] == "mermaid":
+        return f'<pre class="mermaid">{html.escape(token.content)}</pre>\n'
+    language = token.info.strip().split(" ")[0]
+    attrs = f' class="language-{html.escape(language)}"' if language else ""
+    return f"<pre><code{attrs}>{html.escape(token.content)}</code></pre>\n"
 
 
 def wrap_guide(title: str, headings: dict[str, str], body: str, source: Path, page: Path) -> str:
@@ -100,6 +117,7 @@ def wrap_guide(title: str, headings: dict[str, str], body: str, source: Path, pa
     source_url = SOURCE_PREFIX + quote(source.relative_to(ROOT).as_posix())
     contents = "".join(f'<a href="#{quote(slug)}">{html.escape(label)}</a>' for slug, label in headings.items())
     language = "pt-BR" if source.name.endswith(".pt-BR.md") else "en"
+    script = MERMAID_SCRIPT if 'class="mermaid"' in body else ""
     return f'''<!doctype html>
 <html lang="{language}">
 <head>
@@ -123,7 +141,7 @@ def wrap_guide(title: str, headings: dict[str, str], body: str, source: Path, pa
     <article class="guide-content">{body}</article>
   </main>
 </div>
-</body>
+{script}</body>
 </html>
 '''
 
@@ -146,6 +164,7 @@ def main() -> None:
     guides = {source: Path("guides") / source.relative_to(docs_root).with_suffix(".html") for source in docs}
     guides.update({source: Path("reference") / source.relative_to(ROOT).with_suffix(".html") for source in extra})
     markdown = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])
+    markdown.add_render_rule("fence", render_fence)
     for source, page in guides.items():
         if source.is_symlink() or not source.resolve().is_relative_to(ROOT):
             raise SystemExit(f"Guide must be a repository file: {source}")
