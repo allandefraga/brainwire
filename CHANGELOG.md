@@ -10,6 +10,11 @@
   log reads) to 42 (one listing per table, no log reads); a one-hop join from
   478 to 122. `BRAINWIRE_VIRTUAL_TRACE=1` logs each transaction's credential,
   listing and pin times to stderr.
+- `"cache": true` is accepted on `unity` and `fabric` sources (it was refused
+  as for a warehouse): they read Delta files in place, so the cache is keyed by
+  each table's pinned Delta version, as for `files`, and the build uses the
+  serving instance's vended credentials. Still refused on `redshift` and
+  `databricks`.
 
 ## 0.38.0-beta.3 — experimental candidate
 

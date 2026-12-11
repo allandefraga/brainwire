@@ -1016,6 +1016,8 @@ the transaction reads:
 | `duckdb` (file or directory) | fixed until restart (files added later are seen after a restart), one build at start |
 | `ducklake` | the transaction's pinned snapshot id |
 | `files` | the transaction's pinned Delta versions, and each pinned Parquet file's path, size and modification time (read from the listing or a stat at `begin`, never the file's contents): a file overwritten under the same name is a new key |
+| `unity`, `fabric` | as `files`: each table's pinned Delta version. The build gets the serving instance's current vended secrets (Unity table credentials, the Entra token) in memory, never on disk |
+| `redshift`, `databricks` | refused: the cache would copy whole tables through the warehouse at every snapshot |
 
 ```mermaid
 sequenceDiagram

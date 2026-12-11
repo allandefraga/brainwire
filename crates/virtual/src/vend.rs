@@ -56,8 +56,8 @@ type Opened = (Vended, BTreeMap<String, FileTable>);
 
 pub(crate) struct Vended {
     provider: Provider,
-    /// Per secret: until when it is valid (`None`: not created yet).
-    until: Mutex<Vec<Option<Instant>>>,
+    /// Per secret: until when it is valid and its statement (`None`: not created yet).
+    until: Mutex<Vec<Option<(Instant, String)>>>,
 }
 
 impl Vended {
@@ -192,21 +192,25 @@ impl Vended {
     }
 
     /// Replaces every secret that is missing or within [`MARGIN`] of expiring, on `conn`'s
-    /// instance (secrets are shared by its connections).
-    pub(crate) fn refresh(&self, conn: &duckdb::Connection) -> Result<(), VirtualError> {
+    /// instance (secrets are shared by its connections). Returns the current secrets'
+    /// statements, for a cache build's own instance.
+    pub(crate) fn refresh(&self, conn: &duckdb::Connection) -> Result<String, VirtualError> {
         let mut until = self.until.lock().unwrap_or_else(|p| p.into_inner());
         for (i, slot) in until.iter_mut().enumerate() {
-            if !stale(*slot) {
+            if !stale(slot.as_ref().map(|(t, _)| *t)) {
                 continue;
             }
             let (sql, valid) = self.secret(i)?;
-            if let Some(sql) = sql {
-                conn.execute_batch(&sql)
-                    .map_err(|e| err(format!("cannot set vended credentials: {e}")))?;
-            }
-            *slot = Some(valid);
+            let sql = sql.unwrap_or_default();
+            conn.execute_batch(&sql)
+                .map_err(|e| err(format!("cannot set vended credentials: {e}")))?;
+            *slot = Some((valid, sql));
         }
-        Ok(())
+        Ok(until
+            .iter()
+            .flatten()
+            .map(|(_, sql)| sql.as_str())
+            .collect())
     }
 
     /// Secret `i`'s statement (`None`: a local table needs none) and until when it is valid.

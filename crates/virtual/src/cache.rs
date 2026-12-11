@@ -179,6 +179,8 @@ struct Request {
     token: String,
     snapshot: Option<u64>,
     pins: Vec<String>,
+    /// A `unity` or `fabric` source's extension loads and secrets (credentials).
+    vended: String,
 }
 
 #[derive(Default)]
@@ -296,6 +298,7 @@ impl Cache {
             token: token.clone(),
             snapshot: txn.snapshot(),
             pins: txn.pins().to_vec(),
+            vended: txn.vended().to_string(),
         };
         if st.building.is_some() {
             st.pending = Some(request);
@@ -480,7 +483,12 @@ fn build_snapshot(shared: &Shared, request: &Request) -> Result<Arc<Snapshot>, V
         .tempdir_in(&shared.store.dir)
         .map_err(io)?;
     let tmp = work.path().join("cache.duckdb");
-    let (conn, spill) = open_build(&shared.mapping.source, &shared.options, request.snapshot)?;
+    let (conn, spill) = open_build(
+        &shared.mapping.source,
+        &shared.options,
+        request.snapshot,
+        &request.vended,
+    )?;
     // A `files` source reads the same Delta versions and Parquet files as the transaction.
     let mut sql = request.pins.concat();
     sql += &format!(

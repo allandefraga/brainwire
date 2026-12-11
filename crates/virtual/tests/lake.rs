@@ -706,6 +706,41 @@ fn azurite_requests(pattern: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// `"cache": true` on a `fabric` source: the build reads the Delta version the transaction
+/// pinned with the serving instance's vended secret, and the cache answers like the source.
+#[test]
+fn fabric_with_the_cache_answers_like_the_source() {
+    use brainwire_virtual::credentials::Credentials;
+    let Some(l) = lake() else { return };
+    mock(
+        "/mock/config",
+        Some(r#"{"entra": {"secret": "sp-secret", "ttl_s": 3600}}"#),
+    );
+    let json = |cache: bool| {
+        format!(
+            r#"{{"version":"1","cache":{cache},"source":{{"kind":"fabric","workspace":"wsdemo",
+  "item":"lh.Lakehouse","tables":{{"orders":"dbo.orders"}}}},
+ "nodes":[{{"label":"Order","table":"orders","key":["order_id"],"properties":{{"status":"status"}}}}]}}"#
+        )
+    };
+    let open = |cache: Option<&Path>| {
+        let mut m = VirtualMapping::from_json(&json(cache.is_some())).unwrap();
+        m.credentials = Some(Credentials::Entra {
+            tenant_id: "tenant-1".into(),
+            client_id: "app-1".into(),
+            client_secret: "sp-secret".into(),
+        });
+        VirtualGraph::open_with_cache("fab", m, &l.options(), cache).unwrap()
+    };
+    let d = tempfile::tempdir().unwrap();
+    let plain = open(None);
+    let cached = open(Some(d.path()));
+    wait_cached(&cached);
+    let q = "MATCH (o:Order) RETURN o.entity_id, o.status";
+    assert!(!rows(&plain, None, q).is_empty());
+    assert_eq!(rows(&plain, None, q), rows(&cached, None, q));
+}
+
 /// An `az://` table of a `files` source: the azure extension takes the credential-chain
 /// secret the source sets up (it once refused its options, so no `az://` source opened).
 #[test]

@@ -326,7 +326,14 @@ fn check_warehouse(spec: &SourceSpec, cache: bool) -> Result<(), MappingError> {
         }
         _ => return Ok(()),
     };
-    if cache {
+    // `unity` and `fabric` read Delta files in place, as a `files` source: their cache is
+    // keyed by each table's pinned Delta version.
+    if cache
+        && matches!(
+            spec,
+            SourceSpec::Redshift { .. } | SourceSpec::Databricks { .. }
+        )
+    {
         return err(format!(
             "\"cache\": true is not supported on a {kind} source: it would copy whole tables \
              through the warehouse; export them (UNLOAD, Delta files) and map a files source"
@@ -1504,6 +1511,14 @@ mod tests {
         v["user"] = "reader password=x".into();
         refused(v, false, "password");
         refused(rs.clone(), true, "cache");
+        refused(dbx.clone(), true, "cache");
+        // Delta read in place: cached like a `files` source.
+        let unity = serde_json::json!({"kind": "unity", "host": "h.example.com",
+            "catalog": "main", "schema": "crm"});
+        let fabric =
+            serde_json::json!({"kind": "fabric", "workspace": "ws", "item": "lh.Lakehouse"});
+        assert!(with(unity, true).is_ok());
+        assert!(with(fabric, true).is_ok());
         let mut v = dbx;
         v["host"] = "adb.example.net/path".into();
         refused(v, false, "no scheme");

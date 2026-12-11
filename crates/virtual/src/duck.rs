@@ -370,8 +370,9 @@ pub struct DuckSource {
     files: BTreeMap<String, FileTable>,
     /// A warehouse source (Redshift, Databricks): its tables are fetched per scan.
     remote: Option<Arc<crate::warehouse::Remote>>,
-    /// A `unity` or `fabric` source: its secrets, refreshed before each transaction's pins.
-    vended: Option<crate::vend::Vended>,
+    /// A `unity` or `fabric` source: its secrets, refreshed before each transaction's pins,
+    /// and the extension loads its tables need.
+    vended: Option<(crate::vend::Vended, String)>,
     /// The Delta versions attached on this instance, and per table the newest one (kept
     /// attached between transactions).
     delta: Arc<DeltaPins>,
@@ -817,7 +818,8 @@ struct Prepared {
     lake: bool,
     snapshot: Option<u64>,
     files: BTreeMap<String, FileTable>,
-    vended: Option<crate::vend::Vended>,
+    /// With the extension loads its tables need, which a cache build repeats.
+    vended: Option<(crate::vend::Vended, String)>,
     spill: Option<tempfile::TempDir>,
 }
 
@@ -989,10 +991,14 @@ fn prepare(
         )?;
         files = tables.clone();
     }
-    if let Some((v, tables)) = crate::vend::Vended::open(spec, credentials)? {
-        setup += &files_setup(&tables, None, None, options, Secrets::Vended)?;
-        files = tables;
-        vended = Some(v);
+    // A cache build gets the serving instance's vended secrets with its request instead.
+    if !build {
+        if let Some((v, tables)) = crate::vend::Vended::open(spec, credentials)? {
+            let loads = files_setup(&tables, None, None, options, Secrets::Vended)?;
+            setup += &loads;
+            files = tables;
+            vended = Some((v, loads));
+        }
     }
     Ok(Prepared {
         conn,
@@ -1012,9 +1018,14 @@ pub(crate) fn open_build(
     spec: &SourceSpec,
     options: &DuckOptions,
     snapshot: Option<u64>,
+    vended: &str,
 ) -> Result<(Connection, Option<tempfile::TempDir>), VirtualError> {
     let p = prepare(spec, options, true, snapshot, None)?;
     p.conn.execute_batch(&p.setup).map_err(classify)?;
+    // Never in an error: the statements hold credentials.
+    p.conn
+        .execute_batch(vended)
+        .map_err(|_| src("cannot set the vended credentials in the cache build"))?;
     Ok((p.conn, p.spill))
 }
 
@@ -1121,6 +1132,7 @@ impl DuckSource {
             registry: self.registry.clone(),
             snapshot: self.snapshot,
             pins: vec![],
+            vended: String::new(),
             delta: vec![],
             stamps: String::new(),
             remote: self.remote.as_ref().map(|r| r.session()),
@@ -1136,8 +1148,8 @@ impl DuckSource {
         });
         let mut sql = format!("CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS {body};");
         let started = Instant::now();
-        if let Some(v) = &self.vended {
-            v.refresh(&txn.conn)?;
+        if let Some((v, loads)) = &self.vended {
+            txn.vended = loads.clone() + &v.refresh(&txn.conn)?;
         }
         let refreshed = started.elapsed();
         // Pinned before the transaction opens: a view holds its version or file list, and a
@@ -1195,6 +1207,9 @@ pub struct SourceTxn {
     /// A `files` source: the `CREATE TEMP VIEW` of each table, pinned to the Delta version or
     /// Parquet file list this transaction reads (a cache build replays them).
     pins: Vec<String>,
+    /// A `unity` or `fabric` source: the extension loads and current secret statements a cache
+    /// build runs before the pins (credentials: never logged or shown).
+    vended: String,
     /// The Delta versions the pins attach, held until the transaction ends (after `conn`).
     delta: Vec<Arc<DeltaPin>>,
     /// Size and modification time of every Parquet file the pins name, in pin order.
@@ -1351,6 +1366,10 @@ impl SourceTxn {
 
     pub(crate) fn pins(&self) -> &[String] {
         &self.pins
+    }
+
+    pub(crate) fn vended(&self) -> &str {
+        &self.vended
     }
 
     /// What this transaction reads, as a cache built from it is keyed: a `files` source names
