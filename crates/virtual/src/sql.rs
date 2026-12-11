@@ -130,7 +130,14 @@ fn quote_path(s: &str) -> String {
     s.split('.').map(quote_ident).collect::<Vec<_>>().join(".")
 }
 
-const CAST_TYPES: [&str; 5] = ["VARCHAR", "BIGINT", "DOUBLE", "BOOLEAN", "VARCHAR[]"];
+const CAST_TYPES: [&str; 6] = [
+    "VARCHAR",
+    "BIGINT",
+    "INTEGER",
+    "DOUBLE",
+    "BOOLEAN",
+    "VARCHAR[]",
+];
 
 /// Function names come from translator code only; refuse anything that is not a plain identifier.
 fn assert_func_name(n: &str) {

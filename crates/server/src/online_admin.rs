@@ -18,7 +18,7 @@ const PROCEDURES: [(&str, &[&str]); 7] = [
     ("dbms.vgraph.drop", &["name"]),
     (
         "dbms.vgraph.list",
-        &["name", "kind", "status", "credentials"],
+        &["name", "kind", "status", "credentials", "mapping_digest"],
     ),
     ("dbms.vgraph.setCredentials", &["name", "status"]),
     ("db.hybrid.attach", &["graph", "attached"]),
@@ -210,7 +210,15 @@ fn run(
                 .vgraph_list()
                 .map_err(failed)?
                 .into_iter()
-                .map(|r| vec![s(r.name), s(r.kind), s(r.status), s(r.credentials)])
+                .map(|r| {
+                    vec![
+                        s(r.name),
+                        s(r.kind),
+                        s(r.status),
+                        s(r.credentials),
+                        s(r.mapping_digest),
+                    ]
+                })
                 .collect()
         }
         "dbms.vgraph.setCredentials" => {

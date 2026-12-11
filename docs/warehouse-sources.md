@@ -47,9 +47,13 @@ Nodes and edges refer to the logical names.
 
 `host` is a host name only (Databricks also takes `host:port`): no scheme, path
 or user info. A password, token or any other secret in the mapping is refused.
-`"cache": true` is refused on a warehouse source (it would read whole tables
-for every snapshot); `vgraph materialize` copies one into a stored graph
-([Materialize](#materialize)).
+`"cache": true` is refused on a `redshift` or `databricks` source (it would
+read whole tables through the warehouse for every snapshot); `vgraph
+materialize` copies one into a stored graph ([Materialize](#materialize)).
+`unity` and `fabric` read the Delta files in place, so they take the local
+cache like a `files` source, keyed by each table's pinned Delta version
+([virtual graphs, section 13](virtual-graphs.md#13-local-cache)): traversals
+then stop reading object storage.
 
 `vgraph create` describes every table and runs the usual checks (key columns
 unique and non-null, ACL list types, dangling edges) as `count(*)` statements in

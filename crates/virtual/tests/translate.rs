@@ -453,8 +453,8 @@ fn refuses_write_clause() {
 #[test]
 fn refuses_unknown_function() {
     assert_eq!(
-        refused("MATCH (a:Customer) RETURN sqrt(a.customer_id)"),
-        "function sqrt"
+        refused("MATCH (a:Customer) RETURN exp(a.customer_id)"),
+        "function exp"
     );
 }
 #[test]

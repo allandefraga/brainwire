@@ -205,6 +205,17 @@ graph LR
   each transaction's pinned view, so a table with many thousands of files makes
   every transaction list them and send a long statement; compact small files.
 
+  A Delta version is read once: the first transaction that sees it attaches it
+  (DuckDB `ATTACH … (TYPE delta, PIN_SNAPSHOT, VERSION n)`), which replays the
+  Delta log, and later transactions on the same version reuse that snapshot. A
+  version no transaction reads any more is detached once a newer one replaces
+  it. Filters are not pushed into the Delta reader (it would replay the log for
+  each filtered scan to skip files by their log statistics); Parquet row-group
+  statistics still prune. Each scan still opens every data file of the version
+  (a HEAD request per file on object storage); the local cache (section 13)
+  avoids that. `BRAINWIRE_VIRTUAL_TRACE=1` logs each transaction's credential,
+  listing and pin times to the server's stderr.
+
   **Redshift and Databricks, live.** A `redshift` or `databricks` source reads
   the warehouse itself, one snapshot per transaction, with filters pushed to it:
   see [warehouse sources](warehouse-sources.md). The two paragraphs below read
@@ -239,8 +250,8 @@ graph LR
   files as hidden. `UNLOAD` files from the same prefix written by a later run are
   seen by the next transaction, not mid-transaction.
 
-  **Databricks.** A Delta table is read directly from its storage location with
-  `delta_scan`, with no SQL warehouse compute. Storage credentials come from the
+  **Databricks.** A Delta table is read directly from its storage location by
+  DuckDB's Delta reader, with no SQL warehouse compute. Storage credentials come from the
   host's credential chain. Point `path` at the table's storage root (the folder
   that holds `_delta_log/`), not at a Unity Catalog name.
 
@@ -456,7 +467,7 @@ See [node ACL](node-acl.md).
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
 | `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | Other aggregates (for example `stdev`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
 | `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
-| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`) |
+| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `round` (one or two arguments), `ceil`, `floor`, `sign`, `sqrt`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `exp`, `log`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
@@ -469,6 +480,12 @@ semantic error. A date or timestamp column reads as ISO-8601 text, so
 10)` its day. There are no temporal functions (`date()`, `datetime()`,
 truncation, `.year`): the stored engine has none either. A WHERE conjunct that
 calls one of these functions is evaluated locally, never in a warehouse.
+
+The numeric functions also answer as the stored engine: `round`, `ceil`,
+`floor` and `sqrt` return a float (an integer argument too), `round(x)` rounds
+half up (`round(-2.5)` is `-2.0`), `round(x, precision)` refuses a negative
+precision, `sqrt` of a negative number is NaN and `sign` returns an integer (0
+for NaN). They apply over aggregates too: `round(sum(g.valor) * 100) / 100`.
 
 A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
 `unsupported on a virtual graph: <construct>`, where the construct is one of:
@@ -1005,6 +1022,8 @@ the transaction reads:
 | `duckdb` (file or directory) | fixed until restart (files added later are seen after a restart), one build at start |
 | `ducklake` | the transaction's pinned snapshot id |
 | `files` | the transaction's pinned Delta versions, and each pinned Parquet file's path, size and modification time (read from the listing or a stat at `begin`, never the file's contents): a file overwritten under the same name is a new key |
+| `unity`, `fabric` | as `files`: each table's pinned Delta version. The build gets the serving instance's current vended secrets (Unity table credentials, the Entra token) in memory, never on disk |
+| `redshift`, `databricks` | refused: the cache would copy whole tables through the warehouse at every snapshot |
 
 ```mermaid
 sequenceDiagram

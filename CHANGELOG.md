@@ -7,6 +7,28 @@
   read-only, never migrated). The `duckdb` crate pin is `=1.20001.0`;
   `arrow-ipc` follows to 60.2.0.
 - Fabric/Azure reads in the image find the CA bundle.
+- Delta tables (`files`, `unity`, `fabric`): each table's version is attached
+  once with its snapshot pinned and reused by later transactions, instead of a
+  `delta_scan` that replayed the whole Delta log at every bind and scan (and
+  again for every filtered or joined scan). On Azurite, a label count on a
+  2-table `fabric` graph went from 190 storage requests per transaction (150
+  log reads) to 42 (one listing per table, no log reads); a one-hop join from
+  478 to 122. `BRAINWIRE_VIRTUAL_TRACE=1` logs each transaction's credential,
+  listing and pin times to stderr.
+- `"cache": true` is accepted on `unity` and `fabric` sources (it was refused
+  as for a warehouse): they read Delta files in place, so the cache is keyed by
+  each table's pinned Delta version, as for `files`, and the build uses the
+  serving instance's vended credentials. Still refused on `redshift` and
+  `databricks`.
+- Virtual graphs: `round` (one or two arguments), `ceil`, `floor`, `sign` and
+  `sqrt` run locally with the stored engine's semantics (float results, `round`
+  half up, `sqrt` of a negative NaN), also over aggregates
+  (`round(sum(x) * 100) / 100`); they were refused as unsupported.
+- `dbms.vgraph.create(name, mapping, {replace: true})` with the mapping already
+  served (equal after parsing: whitespace and key order aside) returns
+  `unchanged` without reopening the source or running the checks; online
+  credentials stay. `dbms.vgraph.list()` yields `mapping_digest`, the SHA-256
+  of the stored mapping, so a client can skip the push.
 
 ## 0.38.0-beta.3 — experimental candidate
 
