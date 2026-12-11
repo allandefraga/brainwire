@@ -2395,3 +2395,193 @@ INSERT INTO knows VALUES (1,2,2020), (1,3,2021), (2,3,2022), (3,1,2023);";
     );
     assert_eq!(one.len(), 1);
 }
+
+fn list(items: Vec<Value>) -> Value {
+    Value::List(items)
+}
+
+fn map(entries: &[(&str, Value)]) -> Value {
+    Value::Map(
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+fn refusal(g: &VirtualGraph, q: &str) -> String {
+    match go(&mut g.begin(None).unwrap(), q, &[]) {
+        Err(VirtualError::Unsupported { construct }) => construct,
+        other => panic!("expected a refusal for {q}, got {other:?}"),
+    }
+}
+
+#[test]
+fn collects_a_list_of_mixed_pairs_in_the_with_order() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (:Customer)-[:BOUGHT]->(p:Product) WITH p.sku AS id, count(*) AS n \
+         ORDER BY n DESC, id LIMIT 3 RETURN collect([id, n]) AS v",
+    );
+    let pair = |s: &str, n| list(vec![Value::Str(s.into()), Value::Int(n)]);
+    assert_eq!(
+        r,
+        vec![vec![Out::Value(list(vec![pair("A-1", 2), pair("B-2", 2)]))]]
+    );
+    // DISTINCT keeps each value's first place in that order.
+    let r = rows(
+        &g,
+        "MATCH (:Customer)-[:BOUGHT]->(p:Product) WITH p.sku AS s ORDER BY s DESC \
+         RETURN collect(DISTINCT s) AS d, collect(s) AS a",
+    );
+    let s = |v: &[&str]| list(v.iter().map(|s| Value::Str(s.to_string())).collect());
+    assert_eq!(
+        r,
+        vec![vec![
+            Out::Value(s(&["B-2", "A-1"])),
+            Out::Value(s(&["B-2", "B-2", "A-1", "A-1"]))
+        ]]
+    );
+}
+
+#[test]
+fn list_and_map_values_match_the_stored_engine() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let i = Value::Int;
+    let ana = || Value::Str("Ana".into());
+    let expected = vec![
+        list(vec![i(1), i(2), i(3)]),
+        list(vec![ana(), i(1)]),
+        i(2),
+        i(1),
+        i(3),
+        Value::Null,
+        Value::Null,
+        i(2),
+        list(vec![i(2), i(3)]),
+        list(vec![i(1), i(3), i(5)]),
+        list(vec![i(2), i(3)]),
+        map(&[("k", ana()), ("K", i(1))]),
+        map(&[
+            ("name", ana()),
+            ("segment", Value::Str("smb".into())),
+            ("x", i(1)),
+        ]),
+        list(vec![i(20), i(30)]),
+        Value::Bool(true),
+        Value::Null,
+        Value::Bool(true),
+        Value::Bool(false),
+        ana(),
+        i(2),
+        list(vec![i(1), i(2), i(3)]),
+        map(&[]),
+        list(vec![i(2), i(3)]),
+        Value::Null,
+    ];
+    let r = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (c:Customer {customer_id: 1}) RETURN [1, 2, 3] AS a, [c.name, 1] AS b, \
+         size([1, 2]) AS s, [1, 2, 3][0] AS i0, [1, 2, 3][-1] AS il, [1, 2, 3][5] AS i5, \
+         head([]) AS h, last([1, 2]) AS l, tail([1, 2, 3]) AS t, range(1, 5, 2) AS r, \
+         [1, 2, 3][1..] AS sl, {k: c.name, K: 1} AS m, c{.name, .segment, x: 1} AS p, \
+         [x IN [1, 2, 3] WHERE x > 1 | x * 10] AS lc, any(x IN [1, null] WHERE x = 1) AS an, \
+         all(x IN [1, null] WHERE x = 1) AS al, none(x IN [] WHERE x = 1) AS no, \
+         single(x IN [1, 1] WHERE x = 1) AS si, [c.name, 1][0] AS t0, size([c.name, 1]) AS ts, \
+         [1, 2] + [3] AS cat, {} AS e, [1, 2, 3][-2..] AS neg, [1, 2][$n] AS pi",
+        &[("n", Value::Int(7))],
+    )
+    .unwrap()
+    .rows;
+    assert_eq!(
+        r,
+        vec![expected.into_iter().map(Out::Value).collect::<Vec<_>>()]
+    );
+    // `.*` holds the non-null properties only; an absent node projects to null.
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 3}) OPTIONAL MATCH (c)-[:BOUGHT]->(p:Product) \
+         RETURN c{.*} AS m, p{.name} AS pm",
+    );
+    assert_eq!(
+        r,
+        vec![vec![
+            Out::Value(map(&[
+                ("customer_id", Value::Int(3)),
+                ("segment", Value::Str("smb".into()))
+            ])),
+            Out::Value(Value::Null)
+        ]]
+    );
+}
+
+#[test]
+fn unwinds_lists_and_tests_membership_in_computed_lists() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "UNWIND [3, 1, 2] AS x MATCH (c:Customer {customer_id: x}) RETURN x, c.name ORDER BY x",
+    );
+    assert_eq!(
+        r,
+        vec![
+            vec![int(1), st("Ana")],
+            vec![int(2), st("Zoë")],
+            vec![int(3), Out::Value(Value::Null)]
+        ]
+    );
+    let r = rows(
+        &g,
+        "MATCH (c:Customer) WITH collect(c.customer_id) AS ids UNWIND ids AS i RETURN sum(i) AS s",
+    );
+    assert_eq!(r, vec![vec![int(15)]]);
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1}) UNWIND null AS x RETURN x",
+    );
+    assert!(r.is_empty());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer) WITH collect(c.name) AS names MATCH (d:Customer) \
+         WHERE d.name IN names RETURN count(*) AS n",
+    );
+    assert_eq!(r, vec![vec![int(4)]]);
+    let r = rows(
+        &g,
+        "MATCH (c:Customer {customer_id: 1}) WITH [c.name, null] AS l RETURN 'x' IN l AS a, 'Ana' IN l AS b",
+    );
+    assert_eq!(
+        r,
+        vec![vec![Out::Value(Value::Null), Out::Value(Value::Bool(true))]]
+    );
+}
+
+#[test]
+fn refuses_list_shapes_it_cannot_translate_with_a_hint() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    for (q, construct) in [
+        (
+            "MATCH (c:Customer) RETURN [c.name, 1] AS l ORDER BY l",
+            "ordering of lists or maps",
+        ),
+        (
+            "MATCH (c:Customer) UNWIND [c.name, 1] AS x RETURN x",
+            "list of values of different types",
+        ),
+        (
+            "MATCH (c:Customer) WHERE [1, 2] = [1, 2] RETURN c",
+            "comparison of lists or maps",
+        ),
+        (
+            "MATCH (c:Customer) RETURN [c.name, 1][c.customer_id] AS x",
+            "index or slice",
+        ),
+    ] {
+        assert!(refusal(&g, q).contains(construct), "{q}");
+    }
+}

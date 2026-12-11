@@ -470,13 +470,41 @@ See [node ACL](node-acl.md).
 | --- | --- |
 | Fixed-length `MATCH`: directed, undirected, untyped (`-[r]-`, `-[r]->`) and multi-type (`[:A\|B]`) relationships; unlabeled nodes (`MATCH (n)`) | Variable-length relationships, path variables |
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
-| `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP` of scalars, `DISTINCT` | Other aggregates (for example `percentileCont`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
-| `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
-| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `round` (one or two arguments), `ceil`, `floor`, `sign`, `sqrt`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `nullIf`, `isEmpty`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `exp`, `log`) |
+| `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP` of values (lists and maps too for `collect`), `DISTINCT` | Other aggregates (for example `percentileCont`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
+| `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE`, `UNWIND` | `EXISTS`, `reduce` |
+| List and map values (section 7.1): `[a, b]`, `{k: v}`, `n{.a, .*, k: v}`, `collect`, `size`, `head`, `last`, `tail`, `range`, `l[i]`, `l[a..b]`, `+`, `x IN l`, `[x IN l WHERE … \| …]`, `all`/`any`/`none`/`single` | Comparing or ordering lists and maps, a map's keys (`m.k`), iterating or indexing by an expression a list whose items differ in type |
+| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `round` (one or two arguments), `ceil`, `floor`, `sign`, `sqrt`, `toString`, `toInteger`, `toFloat`, `toBoolean`, `nullIf`, `isEmpty`, `labels`, `type`, `elementId` | Regex `=~`, `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `exp`, `log`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
 Each node has exactly one label, so `labels(n)` is a one-element list.
+
+### 7.1 Lists and maps
+
+A list whose items share one type is a DuckDB `LIST`; every list operation
+works on it. A list whose items differ in type (`[name, count]`) is a DuckDB
+`STRUCT` with one field per position, because a DuckDB list has one item type
+and would convert the items. It can be returned, collected, passed through
+`WITH`, sized, and read at a literal position (`l[0]`, `head`, `last`, `tail`);
+iterating it, unwinding it or indexing it by an expression is refused. A map is
+a `STRUCT` too, its keys encoded so that `a` and `A` stay apart. Both read back
+as Bolt lists and maps.
+
+The values follow the stored engine: `collect` skips nulls and is `[]` over no
+rows; an index counts from 0 (negative from the end) and is null out of range;
+a slice clamps its bounds; `range` is inclusive and refuses a null or zero step;
+`x IN l` is null when it finds no match but `l` holds a null; a quantifier is
+null when no item decides it; `n{.*}` holds the non-null properties without
+`entity_id` or `acl_*`, and `n{.missing}` holds `missing: null`. `UNWIND` of a
+null or empty list gives no row, and of a value that is not a list one row.
+`collect` right after a `WITH … ORDER BY` keeps that order (DuckDB's own
+aggregate order is not stable at scale); `collect(DISTINCT x)` then keeps each
+value's first place.
+
+Refused, with a hint: `=` or `<` between lists or maps (DuckDB counts a null
+item as known), `ORDER BY` a list or map, `m.k` on a map value, `+` between
+lists of different item types (DuckDB would convert them), and the list
+operations above over a list whose item type is unknown.
 
 The string functions count characters (code points) as the stored engine does,
 and a negative `substring`, `left` or `right` bound fails with the same
@@ -512,15 +540,18 @@ and for a result or scan over the memory or row caps. The construct is one of:
 | `node or relationship used as a value` | `collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)` |
 | `ordering of nodes or relationships` | `a < b` between nodes |
 | `keys() of a value` | `keys(x)` where `x` is not a node or relationship |
-| `property access on a value` | a property of an expression, not a variable |
+| `property access on a value` | a property of an expression, or a key of a map value (`m.k`) |
 | `property with different types across labels` | `n.code` on a union where `code` is an integer for one label and a string for another |
 | `ambiguous pattern (too many table combinations)` | see below |
 | `variable outside the pattern in OPTIONAL MATCH` | `OPTIONAL MATCH (x:B) WHERE x.name = a.name` with `a` from an earlier `MATCH` |
-| `UNWIND`, `EXISTS`, `list comprehension`, `reduce`, `quantifier`, `map projection`, `regular expression`, `index or slice`, `id()`, `CALL` | the construct itself (`quantifier`: over anything but `labels(n)`; `EXISTS`: also a pattern predicate) |
+| `EXISTS`, `reduce`, `regular expression`, `id()`, `CALL` | the construct itself (`EXISTS`: also a pattern predicate) |
 | `function <name>` | `function round` for `round(x)` |
 | `aggregate function` | `percentileDisc(x, 0.5)` |
-| `list or map value` | `[1, 2]`, `{a: 1}`, a list or map parameter used as a value |
-| `IN over a non-literal list` | `x IN n.tags` |
+| `list of values of different types` | `UNWIND [n.name, n.age] AS x`, a quantifier or comprehension over such a list |
+| `index or slice` | `[n.name, 1][i]` (an expression into mixed items), an index on a map |
+| `comparison of lists or maps`, `ordering of lists or maps` | `[a] = [b]`, `ORDER BY collect(x)` |
+| `list or map arithmetic` | `[1] + [1.5]`, `{a: 1} + 1` |
+| `map projection of a value` | `x{.a}` where `x` is not a node or relationship |
 | `mixed-type arithmetic` | `n.name + 1` |
 | `RETURN without MATCH`, `WITH without MATCH` | `RETURN 1` |
 | `UNION of differently shaped results` | a `UNION` whose parts return different shapes in the same column (a node and a value, or nodes of different labels) |

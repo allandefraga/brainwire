@@ -1490,6 +1490,17 @@ fn convert(v: DValue, utc: bool) -> Result<Value, VirtualError> {
                 .map(|v| convert(v, false))
                 .collect::<Result<_, _>>()?,
         ),
+        // A list or map the translator built (`translate::decode_struct`).
+        DValue::Struct(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), convert(v.clone(), false)?)))
+                .collect::<Result<Vec<_>, VirtualError>>()?;
+            crate::translate::decode_struct(fields)
+                .ok_or_else(|| src("unsupported source value of type Struct"))?
+        }
+        // `{}`: DuckDB has no empty STRUCT.
+        DValue::Map(m) if m.iter().next().is_none() => Value::Map(Default::default()),
         // The type only: a cell's value does not belong in an error.
         other => {
             // `Value::data_type` is `todo!()` for these nested kinds: a panic on a query.
@@ -1508,6 +1519,7 @@ fn size(v: &Value) -> usize {
     16 + match v {
         Value::Str(s) => s.len(),
         Value::List(l) => l.iter().map(size).sum(),
+        Value::Map(m) => m.iter().map(|(k, v)| k.len() + size(v)).sum(),
         _ => 0,
     }
 }

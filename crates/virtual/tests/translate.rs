@@ -382,8 +382,13 @@ fn refuses_multiple_labels() {
     );
 }
 #[test]
-fn refuses_unwind() {
-    assert_eq!(refused("UNWIND [1,2] AS x RETURN x"), "UNWIND");
+fn unwind_is_an_unnest_over_the_block() {
+    let t = ok("UNWIND [1,2] AS x RETURN x", &[]);
+    assert!(t.sql.contains("unnest(list_value($1, $2))"), "{}", t.sql);
+    assert_eq!(
+        refused("MATCH (a:Customer) UNWIND [a.name, 1] AS x RETURN x"),
+        "list of values of different types"
+    );
 }
 #[test]
 fn refuses_exists() {
@@ -393,11 +398,13 @@ fn refuses_exists() {
     );
 }
 #[test]
-fn refuses_list_comprehension() {
-    assert_eq!(
-        refused("MATCH (a:Customer) RETURN [x IN [1,2] | x]"),
-        "list comprehension"
+fn list_comprehension_is_a_lambda() {
+    let t = ok(
+        "MATCH (a:Customer) RETURN [x IN [1,2] WHERE x > 1 | x * 2] AS l",
+        &[],
     );
+    assert!(t.sql.contains("list_transform(list_filter("), "{}", t.sql);
+    assert!(t.sql.contains("(lambda \"bw:x"), "{}", t.sql);
 }
 #[test]
 fn refuses_reduce() {
@@ -407,17 +414,30 @@ fn refuses_reduce() {
     );
 }
 #[test]
-fn refuses_quantifier() {
+fn quantifier_counts_true_and_null_predicates() {
+    let t = ok(
+        "MATCH (a:Customer) WHERE all(x IN [1,2] WHERE x > 0) RETURN a",
+        &[],
+    );
+    assert!(t.sql.contains("len(list_filter("), "{}", t.sql);
     assert_eq!(
-        refused("MATCH (a:Customer) WHERE all(x IN [1,2] WHERE x > 0) RETURN a"),
-        "quantifier"
+        refused("MATCH (a:Customer) WITH [a.name, 1] AS l WHERE any(x IN l WHERE x = 1) RETURN a"),
+        "list of values of different types"
     );
 }
 #[test]
-fn refuses_map_projection() {
+fn map_projection_is_a_struct_of_encoded_keys() {
+    let t = ok("MATCH (a:Customer) RETURN a {.name, Name: 1}", &[]);
+    // `name` and `Name` stay apart: DuckDB field names ignore case.
+    assert!(
+        t.sql
+            .contains("struct_pack(\"m6e616d65\" := \"n0\".\"name\", \"m4e616d65\" := $1)"),
+        "{}",
+        t.sql
+    );
     assert_eq!(
-        refused("MATCH (a:Customer) RETURN a {.name}"),
-        "map projection"
+        refused("MATCH (a:Customer) WITH a.name AS n RETURN n {.x}"),
+        "map projection of a value"
     );
 }
 #[test]
@@ -428,10 +448,30 @@ fn refuses_regular_expression() {
     );
 }
 #[test]
-fn refuses_index_or_slice() {
+fn index_counts_from_zero_and_refuses_an_expression_into_mixed_items() {
+    let t = ok("MATCH (a:Customer) RETURN [1,2][a.customer_id]", &[]);
+    assert!(t.sql.contains("list_extract("), "{}", t.sql);
+    let t = ok("MATCH (a:Customer) RETURN [a.name, 1][1]", &[]);
+    assert!(t.sql.contains("struct_extract("), "{}", t.sql);
     assert_eq!(
-        refused("MATCH (a:Customer) RETURN [1,2][0]"),
+        refused("MATCH (a:Customer) RETURN [a.name, 1][a.customer_id]"),
         "index or slice"
+    );
+}
+
+#[test]
+fn lists_and_maps_refuse_comparison_and_ordering() {
+    assert_eq!(
+        refused("MATCH (a:Customer) WHERE [a.name] = ['x'] RETURN a"),
+        "comparison of lists or maps"
+    );
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN collect(a.name) AS l ORDER BY l"),
+        "ordering of lists or maps"
+    );
+    assert_eq!(
+        refused("MATCH (a:Customer) RETURN [1] + [1.5] AS l"),
+        "list or map arithmetic"
     );
 }
 #[test]
@@ -915,19 +955,14 @@ fn labels_fold_is_null_for_an_unmatched_optional_variable() {
 }
 
 #[test]
-fn labels_index_only_folds_for_an_integer_literal() {
-    assert_eq!(
-        refused("MATCH (c:Customer) RETURN labels(c)[$k]"),
-        "index or slice"
-    );
-    assert_eq!(
-        refused("MATCH (c:Customer) RETURN labels(c)[0..1]"),
-        "index or slice"
-    );
-    assert_eq!(
-        refused("MATCH (c:Customer) WHERE any(l IN [1,2] WHERE l = 1) RETURN c"),
-        "quantifier"
-    );
+fn labels_index_by_a_parameter_or_slice_reads_the_label_list() {
+    for q in [
+        "MATCH (c:Customer) RETURN labels(c)[$k]",
+        "MATCH (c:Customer) RETURN labels(c)[0..1]",
+        "MATCH (c:Customer) WHERE any(l IN [1,2] WHERE l = 1) RETURN c",
+    ] {
+        ok(q, &[("k", Value::Int(0))]);
+    }
 }
 
 #[test]

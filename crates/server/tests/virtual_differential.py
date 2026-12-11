@@ -482,6 +482,41 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (True, "MATCH (n) RETURN n, labels(n)[0] AS l ORDER BY l, n.entity_id LIMIT 7", {}),
     (False, "MATCH (c:Customer) WHERE c.entity_id < '13' OPTIONAL MATCH (c)-[r:VISITED]->(s:Store) RETURN c, r, s LIMIT 500", {}),
     (False, "MATCH (c:Customer {entity_id: '7'})-[r]-(x) RETURN r, x LIMIT 500", {}),
+    # List and map values: DuckDB LIST when the items share a type, else a positional STRUCT.
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' RETURN c.entity_id AS id, [c.name, c.age] AS pair, "
+            "[c.age, 1] AS ints, size([c.name, c.age]) AS n, [c.age, c.score][0] AS first, {name: c.name, age: c.age} AS m", {}),
+    (True, "MATCH (:Customer)-[:BOUGHT]->(p:Product) WITH p.entity_id AS id, count(*) AS n ORDER BY n DESC, id LIMIT 3 "
+           "RETURN collect([id, n]) AS v", {}),
+    (False, "MATCH (c:Customer) WITH c ORDER BY c.entity_id RETURN c.city AS city, collect(c.entity_id) AS ids", {}),
+    (False, "MATCH (c:Customer) WITH c.city AS city ORDER BY city DESC RETURN collect(DISTINCT city) AS cities, collect(city) AS every", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '6' WITH c ORDER BY c.entity_id "
+            "RETURN collect({id: c.entity_id, age: c.age}) AS rows, collect([c.entity_id, c.score]) AS pairs", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '6' WITH c, [c.name, c.age] AS t "
+            "RETURN c.entity_id, t[0] AS a, t[1] AS b, t[-1] AS c2, t[2] AS d, size(t) AS n, head(t) AS h, last(t) AS l, tail(t) AS r", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '20' RETURN c.entity_id, head([c.name, c.city]) AS h, last([c.name, c.city]) AS l, "
+            "tail([c.age, 1, 2]) AS t, [c.age, 1, 2][1..] AS s, [c.age, 1, 2][-1] AS i, [c.age, 1, 2][..-1] AS u, "
+            "[c.age, 1, 2][c.age % 4] AS k, [c.age, 1, 2][-5..9] AS w", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'}) RETURN range(0, 10, 3) AS r, range(5, 1, -2) AS d, range(1, 0) AS e, "
+            "[1, 2] + [3] AS cat, [1, 2] + 3 AS app, 0 + [1] AS pre, size([]) AS z, {} AS em, [] AS el, [1, 2, 3][0] AS f", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '20' RETURN c.entity_id, "
+            "[x IN [c.age, c.age + 1, null] WHERE x > 30 | x * 2] AS l, [x IN [c.name, c.city] | toUpper(x)] AS u, "
+            "any(x IN [c.age, 40] WHERE x > 45) AS an, all(x IN [c.age] WHERE x > 30) AS al, "
+            "none(x IN [c.age, null] WHERE x > 60) AS no, single(x IN [c.age, 40] WHERE x >= 40) AS si", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '10' RETURN c {.name, .city, .missing, k: c.age} AS m, c {.*} AS every", {}),
+    (True, "MATCH (c:Customer) RETURN c {.name, kind: 'c'} AS m ORDER BY c.entity_id LIMIT 3", {}),
+    (False, "MATCH (c:Customer {entity_id: '1'}) OPTIONAL MATCH (c)-[:VISITED]->(s:Store {name: 'nope'}) RETURN s {.name} AS m", {}),
+    (False, "MATCH (c:Customer) WITH collect(c.entity_id) AS ids MATCH (p:Customer) WHERE p.entity_id IN ids AND p.age > 50 "
+            "RETURN p.entity_id", {}),
+    (False, "MATCH (c:Customer) WHERE c.entity_id < '13' WITH c, [c.city, null] AS l RETURN c.entity_id, 'Rio' IN l AS a, c.city IN l AS b", {}),
+    (True, "UNWIND $ids AS id MATCH (c:Customer {entity_id: id}) RETURN id, c.name ORDER BY id", {"ids": ["3", "1", "nope"]}),
+    (False, "UNWIND [1, 2, 3] AS x UNWIND [x, x * 10] AS y RETURN x, y", {}),
+    (False, "UNWIND [1, 2] AS x MATCH (c:Customer {entity_id: toString(x)}) RETURN c.name", {}),
+    (True, "UNWIND range(1, 40, 7) AS i MATCH (c:Customer {entity_id: toString(i)}) RETURN i, c.name ORDER BY i", {}),
+    (False, "MATCH (c:Customer)-[:BOUGHT]->(p:Product) WITH c, collect(p.entity_id) AS skus UNWIND skus AS s "
+            "RETURN c.entity_id AS c, s, count(*) AS n", {}),
+    (False, "MATCH (c:Customer {entity_id: '2'}) UNWIND null AS x RETURN x", {}),
+    (False, "MATCH (c:Customer) RETURN [x IN [1, 2] WHERE x > 1 | x * 2] AS l LIMIT 1", {}),
+    (False, "MATCH (c:Customer) WHERE any(x IN [1, 2] WHERE x = 1) RETURN count(c)", {}),
 ]
 
 
@@ -490,29 +525,29 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
 DROPPED = [
     ("MATCH (p:Person {entity_id: 'p0005'})-[:KNOWS*1..2]->(x) RETURN DISTINCT x.entity_id", "variable-length relationship (out of scope)"),
     ("MATCH (p:Person {entity_id: 'p0005'})-[r:KNOWS*2]->(x) RETURN x.entity_id, size(r) AS hops", "variable-length relationship (out of scope)"),
-    ("UNWIND $ids AS id MATCH (p:Person {entity_id: id}) RETURN id, p.name", "UNWIND (out of scope)"),
-    ("UNWIND [1, 2, 3] AS x UNWIND [x, x * 10] AS y RETURN x, y", "UNWIND (out of scope)"),
-    ("MATCH (p:Person) WHERE p.entity_id < 'p0010' RETURN p.entity_id, [t IN p.tags WHERE t STARTS WITH 't' | toUpper(t)] AS tags", "list comprehension (out of scope); no list property in this fixture"),
-    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN p {.name, .age, kind: 'person'} AS m", "map projection (out of scope)"),
+    ("UNWIND $ids AS id MATCH (p:Person {entity_id: id}) RETURN id, p.name", "Person fixture; UNWIND is covered over Customer in IN_SCOPE"),
+    ("UNWIND [1, 2, 3] AS x UNWIND [x, x * 10] AS y RETURN x, y", "Person fixture; UNWIND is covered over Customer in IN_SCOPE"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0010' RETURN p.entity_id, [t IN p.tags WHERE t STARTS WITH 't' | toUpper(t)] AS tags", "no list property in this fixture; comprehensions are covered over list literals in IN_SCOPE"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN p {.name, .age, kind: 'person'} AS m", "Person fixture; map projections are covered over Customer in IN_SCOPE"),
     ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN size(keys(p)) AS k, 'name' IN keys(p) AS has_name, properties(p).name AS n", "properties() is outside the function list (keys() is covered in Phase 5)"),
-    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN head(p.tags) AS h, last(p.tags) AS l, size(p.tags) AS s, p.tags[0] AS first, p.tags[1..] AS rest", "head()/last() outside the function list, index and slice out of scope; no list property in this fixture"),
-    ("MATCH (p:Person) WHERE any(t IN p.tags WHERE t = 'gold') RETURN count(p) AS c", "quantifier (out of scope)"),
-    ("MATCH (p:Person) WHERE p.entity_id < 'p0050' AND all(t IN p.tags WHERE size(t) > 3) RETURN count(p) AS c", "quantifier (out of scope)"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0005' RETURN head(p.tags) AS h, last(p.tags) AS l, size(p.tags) AS s, p.tags[0] AS first, p.tags[1..] AS rest", "no list property in this fixture; head/last/index/slice are covered over list literals in IN_SCOPE"),
+    ("MATCH (p:Person) WHERE any(t IN p.tags WHERE t = 'gold') RETURN count(p) AS c", "no list property in this fixture; quantifiers are covered over list literals in IN_SCOPE"),
+    ("MATCH (p:Person) WHERE p.entity_id < 'p0050' AND all(t IN p.tags WHERE size(t) > 3) RETURN count(p) AS c", "no list property in this fixture; quantifiers are covered over list literals in IN_SCOPE"),
     ("RETURN reduce(s = 0, x IN range(1, 10) | s + x) AS total, range(0, 10, 3) AS r", "reduce and RETURN without MATCH (out of scope)"),
     ("MATCH (p:Person) WHERE (p)-[:OWNS]->(:Car {brand: 'Fiat'}) RETURN count(p) AS c", "pattern predicate (out of scope)"),
     ("MATCH (p:Person) WHERE NOT (p)-[:WORKS_AT]->() RETURN count(p) AS c", "pattern predicate (out of scope)"),
     ("MATCH (p:Person) WHERE exists((p)<-[:KNOWS]-()) RETURN count(p) AS c", "exists() (out of scope)"),
     ("MATCH path = (p:Person {entity_id: 'p0005'})-[:KNOWS]->(f) RETURN path", "path variable (out of scope)"),
     ("MATCH path = (p:Person {entity_id: 'p0005'})-[:KNOWS*2]->(f) RETURN length(path) AS l, [n IN nodes(path) | n.entity_id] AS ids", "path variable, variable length, list comprehension (out of scope)"),
-    ("MATCH (p:Person {entity_id: 'p0005'})-[:OWNS]->(c) RETURN collect(c) AS cars", "collect of nodes (known V1 limit)"),
+    ("MATCH (p:Person {entity_id: 'p0005'})-[:OWNS]->(c) RETURN collect(c) AS cars", "collect of nodes (nodes are not values on a virtual graph)"),
     ("MATCH (p:Person {entity_id: 'p0005'}) MATCH (p)-[r:KNOWS]->() RETURN startNode(r) = p AS starts, endNode(r) <> p AS other", "startNode()/endNode() outside the function list; nodes are not values"),
     ("RETURN toInteger(3.9) AS a, toFloat('2.5') AS b, abs(-4) AS c, ceil(1.2) AS d, floor(-1.2) AS e, sqrt(16) AS f, sign(-3) AS g, coalesce(null, null) AS h", "RETURN without MATCH; the numeric functions are covered over properties above"),
     ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "a UNION whose parts return differently shaped columns (out of scope); the `neighbor <> e` comparison itself is covered in Phase 5"),
     ("MATCH path = (p:Person {entity_id: 'p0009'})-[*1..2]->(x) RETURN labels(x)[0] AS label, length(path) AS hops, count(*) AS c", "path variable, variable length, untyped (out of scope)"),
-    ("UNWIND range(1, 600, 37) AS i MATCH (p:Person {entity_id: 'p' + substring(toString(10000 + i), 1)}) RETURN p.entity_id AS id ORDER BY id", "UNWIND (out of scope)"),
+    ("UNWIND range(1, 600, 37) AS i MATCH (p:Person {entity_id: 'p' + substring(toString(10000 + i), 1)}) RETURN p.entity_id AS id ORDER BY id", "Person fixture; UNWIND is covered over Customer in IN_SCOPE"),
     ("MATCH (p:Person) WHERE p.age > 30 AND p.score >= 50 RETURN count(p) AS c, percentileDisc(p.age, 0.5) AS median, stdev(p.score) > 0 AS spread", "percentileDisc and stdev are outside the aggregate list"),
     ("MATCH (n:Person:Car) RETURN count(n) AS c", "multi-label node pattern (out of scope)"),
-    ("MATCH (n:Person) WHERE n.entity_id = 'p0001' RETURN {a: n.name, b: [n.age]} AS m", "map and list literals (out of scope)"),
+    ("MATCH (n:Person) WHERE n.entity_id = 'p0001' RETURN {a: n.name, b: [n.age]} AS m", "Person fixture; map and list literals are covered over Customer in IN_SCOPE"),
     ("MATCH (p:Person) WHERE p.entity_id IN ['p0001', 'p0002'] SET p.touched = true RETURN count(p) AS c", "write (virtual graphs are read-only)"),
 ]
 # Rewritten without part of them: substring/split and toInteger('12') in the string-function query; the [0..0] slice in
@@ -536,15 +571,16 @@ OUT_OF_SCOPE = [
     "MATCH (a)-[r]-(b) WHERE a < b RETURN count(*) AS c",  # ordering of nodes
     "MATCH (c:Customer) WITH c.name AS n RETURN keys(n)",
     "MATCH (n:Customer:Product) RETURN count(n)",
-    "UNWIND [1, 2] AS x MATCH (c:Customer {entity_id: toString(x)}) RETURN c.name",
     "MATCH (c:Customer) WHERE exists((c)-[:BOUGHT]->()) RETURN count(c)",
     "MATCH (c:Customer) WHERE (c)-[:BOUGHT]->(:Product) RETURN count(c)",
-    "MATCH (c:Customer) RETURN [x IN [1, 2] WHERE x > 1 | x * 2] AS l LIMIT 1",
     "RETURN reduce(s = 0, x IN [1, 2, 3] | s + x) AS total",
-    "MATCH (c:Customer) WHERE any(x IN [1, 2] WHERE x = 1) RETURN count(c)",
-    "MATCH (c:Customer) RETURN c {.name, kind: 'c'} AS m LIMIT 1",
     "MATCH (c:Customer) WHERE c.name =~ 'A.*' RETURN count(c)",
-    "MATCH (c:Customer) RETURN [1, 2, 3][0] AS first LIMIT 1",
+    # Lists whose items differ in type, and what DuckDB would compare or order differently.
+    "MATCH (c:Customer) RETURN [c.name, c.age] AS l ORDER BY l",
+    "MATCH (c:Customer) UNWIND [c.name, c.age] AS x RETURN x",
+    "MATCH (c:Customer) WHERE [c.age] = [1] RETURN count(c)",
+    "MATCH (c:Customer) RETURN [1] + [1.5] AS l LIMIT 1",
+    "MATCH (c:Customer) RETURN [c.name, 1][c.age] AS x",
     "MATCH (c:Customer) RETURN id(c) LIMIT 1",
     "CREATE (:Customer {name: 'Dee'})",
     "MATCH (c:Customer {entity_id: '1'}) SET c.name = 'x'",
@@ -827,16 +863,17 @@ IN_SCOPE2 = [
     (True, "MATCH (a:Person)-[r:REPORTS_TO]->(b) RETURN a, r, b ORDER BY r.edge_id LIMIT 3", {}),
     (False, "MATCH (p:Person) WHERE p.entity_id < 'p06' OPTIONAL MATCH (p)-[r:AUTHORED]->(d:Document) RETURN p, r, d LIMIT 500", {}),
     (False, "MATCH (p:Person {entity_id: 'p01'})-[r]-(x) RETURN r, x LIMIT 500", {}),
+    # Lists over the one-label list.
+    (False, "MATCH (n:Person) WHERE n.entity_id = 'p01' RETURN labels(n)[0..1] AS l, labels(n)[1..] AS e", {}),
+    (False, "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n) AS c", {"k": 0}),
+    (False, "MATCH (n:Person) RETURN [x IN labels(n) | toUpper(x)] AS l LIMIT 1", {}),
 ]
 
 # Constructs outside V1.1. Each stays NotSupported.
 OUT_OF_SCOPE2 = [
     "MATCH (a)-[]-(b)-[]-(c)-[]-(d)-[]-(e) RETURN count(*) AS c",  # 169 table combinations, over the cap of 64
     "MATCH (a:Person)-[]-(b)-[]-(c)-[]-(d) RETURN count(*) AS c",  # 25 combinations of 7 table references: over the budget of 150
-    "MATCH (n:Person) WHERE n.entity_id = 'p01' RETURN labels(n)[0..1] AS l",  # slices stay refused
     "MATCH (e:Person {entity_id: 'p01'})-[:MEMBER_OF*1..2]-(x) RETURN x.entity_id",
-    "MATCH (n:Person) WHERE labels(n)[$k] = 'Person' RETURN count(n)",  # only an integer literal index folds
-    "MATCH (n:Person) RETURN [x IN labels(n) | toUpper(x)] AS l LIMIT 1",
     "MATCH (n:Person) SET n.x = 1",
     "CALL db.labels() YIELD label WHERE exists((:Person)-[:MEMBER_OF]->(:Team)) RETURN label",  # a pattern reads graph data
 ]
