@@ -46,8 +46,8 @@ docker run -d --name "$PG" -m 512m -p 127.0.0.1::5432 \
   -e POSTGRES_PASSWORD="$PGPASSWORD" -e POSTGRES_DB=lake_meta "$PG_IMAGE" >/dev/null
 
 docker run -d --name "$AZURITE" -m 512m -p 127.0.0.1:10000:10000 "$AZURITE_IMAGE" \
-  azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --loose >/dev/null
-export AZURITE_BLOB=http://127.0.0.1:10000/devstoreaccount1 ONELAKE_LOCAL=$WORK/onelake
+  azurite-blob --debug /tmp/azurite.log --blobHost 0.0.0.0 --skipApiVersionCheck --loose >/dev/null
+export LAKE_AZURITE=$AZURITE AZURITE_BLOB=http://127.0.0.1:10000/devstoreaccount1 ONELAKE_LOCAL=$WORK/onelake
 # TEST ONLY: a fabric source reads Azurite through this instead of OneLake (vend.rs). Azurite's
 # public development account key.
 export BRAINWIRE_TEST_ONELAKE_CONNECTION_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=$AZURITE_BLOB;"

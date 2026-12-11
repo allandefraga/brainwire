@@ -668,6 +668,42 @@ fn fabric_reads_a_onelake_delta_table_pinned_per_transaction() {
     let kept = tokens();
     let _ = g.begin(None).unwrap();
     assert_eq!(tokens(), kept);
+    // The Delta log is read when a version first appears, not by every transaction and scan:
+    // later transactions list the log once each and read only data files.
+    let mut warm = g.begin(None).unwrap();
+    assert_eq!(count(&mut warm, "Order"), 3);
+    drop(warm);
+    let log = "RequestMethod=GET RequestURL=[^ ]*orders/_delta_log/0";
+    let list = "RequestURL=[^ ]*comp=list";
+    let (log0, list0) = (azurite_requests(log), azurite_requests(list));
+    assert!(log0 > 0 && list0 > 0, "Azurite logs no requests");
+    for _ in 0..5 {
+        let mut txn = g.begin(None).unwrap();
+        assert_eq!(count(&mut txn, "Order"), 3);
+        assert_eq!(count(&mut txn, "Order"), 3);
+    }
+    assert_eq!(azurite_requests(log), log0, "log files read again");
+    assert_eq!(
+        azurite_requests(list),
+        list0 + 5,
+        "one listing per transaction"
+    );
+    assert_eq!(tokens(), kept);
+}
+
+/// Requests Azurite logged (scripts/lake_it.sh runs it with `--debug`) that match `pattern`.
+fn azurite_requests(pattern: &str) -> usize {
+    let az = std::env::var("LAKE_AZURITE").expect("LAKE_AZURITE must be set");
+    // Azurite writes its debug log asynchronously.
+    std::thread::sleep(Duration::from_millis(300));
+    let out = std::process::Command::new("docker")
+        .args(["exec", &az, "grep", "-c", "--", pattern, "/tmp/azurite.log"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0)
 }
 
 /// An `az://` table of a `files` source: the azure extension takes the credential-chain

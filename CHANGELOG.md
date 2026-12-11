@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Delta tables (`files`, `unity`, `fabric`): each table's version is attached
+  once with its snapshot pinned and reused by later transactions, instead of a
+  `delta_scan` that replayed the whole Delta log at every bind and scan (and
+  again for every filtered or joined scan). On Azurite, a label count on a
+  2-table `fabric` graph went from 190 storage requests per transaction (150
+  log reads) to 42 (one listing per table, no log reads); a one-hop join from
+  478 to 122. `BRAINWIRE_VIRTUAL_TRACE=1` logs each transaction's credential,
+  listing and pin times to stderr.
+
 ## 0.38.0-beta.3 — experimental candidate
 
 - Same as 0.38.0-beta.1. Its release and 0.38.0-beta.2 stopped in CI before

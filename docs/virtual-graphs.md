@@ -205,6 +205,17 @@ graph LR
   each transaction's pinned view, so a table with many thousands of files makes
   every transaction list them and send a long statement; compact small files.
 
+  A Delta version is read once: the first transaction that sees it attaches it
+  (DuckDB `ATTACH … (TYPE delta, PIN_SNAPSHOT, VERSION n)`), which replays the
+  Delta log, and later transactions on the same version reuse that snapshot. A
+  version no transaction reads any more is detached once a newer one replaces
+  it. Filters are not pushed into the Delta reader (it would replay the log for
+  each filtered scan to skip files by their log statistics); Parquet row-group
+  statistics still prune. Each scan still opens every data file of the version
+  (a HEAD request per file on object storage); the local cache (section 13)
+  avoids that. `BRAINWIRE_VIRTUAL_TRACE=1` logs each transaction's credential,
+  listing and pin times to the server's stderr.
+
   **Redshift and Databricks, live.** A `redshift` or `databricks` source reads
   the warehouse itself, one snapshot per transaction, with filters pushed to it:
   see [warehouse sources](warehouse-sources.md). The two paragraphs below read
@@ -239,8 +250,8 @@ graph LR
   files as hidden. `UNLOAD` files from the same prefix written by a later run are
   seen by the next transaction, not mid-transaction.
 
-  **Databricks.** A Delta table is read directly from its storage location with
-  `delta_scan`, with no SQL warehouse compute. Storage credentials come from the
+  **Databricks.** A Delta table is read directly from its storage location by
+  DuckDB's Delta reader, with no SQL warehouse compute. Storage credentials come from the
   host's credential chain. Point `path` at the table's storage root (the folder
   that holds `_delta_log/`), not at a Unity Catalog name.
 

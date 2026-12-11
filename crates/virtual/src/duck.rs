@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 const LAKE: &str = "lake";
 
@@ -371,6 +372,10 @@ pub struct DuckSource {
     remote: Option<Arc<crate::warehouse::Remote>>,
     /// A `unity` or `fabric` source: its secrets, refreshed before each transaction's pins.
     vended: Option<crate::vend::Vended>,
+    /// The Delta versions attached on this instance, and per table the newest one (kept
+    /// attached between transactions).
+    delta: Arc<DeltaPins>,
+    current: Mutex<HashMap<String, (u64, Arc<DeltaPin>)>>,
     /// Dropped after `base`'s instance closes (field order), which removes the spill files.
     _spill: Option<tempfile::TempDir>,
 }
@@ -670,11 +675,12 @@ fn stat_glob(conn: &Connection, pattern: &str) -> Result<Vec<(String, i64, i64)>
 /// The second value names what the view reads for the cache token: each local or object-store
 /// Parquet file's size and modification time, so a file overwritten under the same name is a
 /// different token (a Delta version is immutable and the view names it already).
-fn pin_view(
-    conn: &Connection,
-    name: &str,
-    t: &FileTable,
-) -> Result<(String, String), VirtualError> {
+/// A pinned table's view statement, cache-token stamp, and for a Delta table its version and
+/// the catalog it is attached as.
+type PinnedView = (String, String, Option<(u64, String)>);
+
+/// A Delta table also returns its version and the catalog it is attached as.
+fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<PinnedView, VirtualError> {
     let view = name.replace('"', "\"\"");
     let base = t.path.trim_end_matches('/');
     let mut stamp = String::new();
@@ -689,10 +695,23 @@ fn pin_view(
                 })
                 .max()
                 .ok_or_else(|| src(format!("table \"{name}\": no Delta log at {}", t.path)))?;
-            format!(
-                "SELECT * FROM delta_scan({}, version => {version})",
+            // Attached once per version with its snapshot pinned: the Delta log is replayed
+            // when the version first appears, not again by every scan of every transaction (a
+            // `delta_scan` replays it at each bind and scan, one GET per commit file). Filters
+            // are not pushed into the Delta reader, which would replay the log again for each
+            // filtered scan to skip files by their log statistics; Parquet row-group statistics
+            // still prune.
+            let alias = delta_alias(name, version);
+            let attach = format!(
+                "ATTACH IF NOT EXISTS {} AS {alias} \
+                 (TYPE delta, PIN_SNAPSHOT, VERSION {version}, PUSHDOWN_FILTERS 'none');",
                 quote(&t.path)
-            )
+            );
+            return Ok((
+                format!("{attach}CREATE OR REPLACE TEMP VIEW \"{view}\" AS SELECT * FROM {alias};"),
+                stamp,
+                Some((version, alias)),
+            ));
         }
         FileFormat::Parquet => {
             let dir = t.path.ends_with('/')
@@ -731,7 +750,63 @@ fn pin_view(
     Ok((
         format!("CREATE OR REPLACE TEMP VIEW \"{view}\" AS {body};"),
         stamp,
+        None,
     ))
+}
+
+/// `BRAINWIRE_VIRTUAL_TRACE=1`: each transaction of a file-backed source logs to stderr how
+/// long its credentials, listings and pins took.
+pub(crate) fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BRAINWIRE_VIRTUAL_TRACE").is_some_and(|v| v == "1"))
+}
+
+/// The catalog a Delta table's `version` is attached as.
+fn delta_alias(name: &str, version: u64) -> String {
+    crate::sql::quote_ident(&format!("bw_delta_{name}_v{version}"))
+}
+
+/// A Delta version attached on the serving instance, detached when the last transaction that
+/// reads it ends and a newer version has replaced it.
+pub(crate) struct DeltaPin {
+    alias: String,
+    pins: Arc<DeltaPins>,
+}
+
+/// The attached Delta versions by alias, and a connection to detach them through.
+struct DeltaPins {
+    live: Mutex<HashMap<String, std::sync::Weak<DeltaPin>>>,
+    conn: Mutex<Connection>,
+}
+
+impl DeltaPins {
+    /// The pin of `alias`, shared with the transactions already reading it.
+    fn get(self: &Arc<Self>, alias: String) -> Arc<DeltaPin> {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pin) = live.get(&alias).and_then(|w| w.upgrade()) {
+            return pin;
+        }
+        let pin = Arc::new(DeltaPin {
+            alias: alias.clone(),
+            pins: Arc::clone(self),
+        });
+        live.insert(alias, Arc::downgrade(&pin));
+        pin
+    }
+}
+
+impl Drop for DeltaPin {
+    fn drop(&mut self) {
+        // Under the lock: a transaction that took this alias again meanwhile keeps it.
+        let mut live = self.pins.live.lock().unwrap_or_else(|p| p.into_inner());
+        if live.get(&self.alias).is_some_and(|w| w.strong_count() > 0) {
+            return;
+        }
+        live.remove(&self.alias);
+        if let Ok(conn) = self.pins.conn.lock() {
+            let _ = conn.execute_batch(&format!("DETACH DATABASE IF EXISTS {};", self.alias));
+        }
+    }
 }
 
 /// A source's DuckDB instance before any query: what serving (`DuckSource::open`) and a cache
@@ -989,7 +1064,13 @@ impl DuckSource {
             .map_err(src)?;
         conn.register_scalar_function::<UtcText>("bw_utc")
             .map_err(src)?;
+        let delta = Arc::new(DeltaPins {
+            live: Mutex::default(),
+            conn: Mutex::new(conn.try_clone().map_err(src)?),
+        });
         Ok(Self {
+            delta,
+            current: Mutex::default(),
             base: Mutex::new(conn),
             registry,
             next: AtomicU64::new(1),
@@ -1040,6 +1121,7 @@ impl DuckSource {
             registry: self.registry.clone(),
             snapshot: self.snapshot,
             pins: vec![],
+            delta: vec![],
             stamps: String::new(),
             remote: self.remote.as_ref().map(|r| r.session()),
             deny_all: visibility.is_some_and(|v| v.deny_all),
@@ -1053,22 +1135,42 @@ impl DuckSource {
             )
         });
         let mut sql = format!("CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS {body};");
+        let started = Instant::now();
         if let Some(v) = &self.vended {
             v.refresh(&txn.conn)?;
         }
+        let refreshed = started.elapsed();
         // Pinned before the transaction opens: a view holds its version or file list, and a
         // `ROLLBACK` in `restart` leaves it in place.
         for (name, t) in &self.files {
-            let (view, stamp) = pin_view(&txn.conn, name, t)?;
+            let (view, stamp, delta) = pin_view(&txn.conn, name, t)?;
+            if let Some((version, alias)) = delta {
+                let pin = self.delta.get(alias);
+                let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
+                if current.get(name).is_none_or(|(v, _)| *v <= version) {
+                    current.insert(name.clone(), (version, Arc::clone(&pin)));
+                }
+                txn.delta.push(pin);
+            }
             txn.pins.push(view);
             txn.stamps += &stamp;
         }
+        let listed = started.elapsed();
         sql += &txn.pins.concat();
         if self.lake {
             sql += &format!("USE {LAKE};");
         }
         sql += "BEGIN TRANSACTION;";
         txn.conn.execute_batch(&sql).map_err(classify)?;
+        if trace() && !self.files.is_empty() {
+            eprintln!(
+                "virtual source begin: credentials {} ms, listings {} ms, pins {} ms ({} tables)",
+                refreshed.as_millis(),
+                (listed - refreshed).as_millis(),
+                (started.elapsed() - listed).as_millis(),
+                self.files.len()
+            );
+        }
         if self.lake && txn.snapshot.is_none() {
             // Reading the catalog inside the transaction pins what the transaction sees.
             let id: i64 = txn
@@ -1093,6 +1195,8 @@ pub struct SourceTxn {
     /// A `files` source: the `CREATE TEMP VIEW` of each table, pinned to the Delta version or
     /// Parquet file list this transaction reads (a cache build replays them).
     pins: Vec<String>,
+    /// The Delta versions the pins attach, held until the transaction ends (after `conn`).
+    delta: Vec<Arc<DeltaPin>>,
     /// Size and modification time of every Parquet file the pins name, in pin order.
     stamps: String,
     /// A warehouse source: this transaction's remote session (its snapshot).
