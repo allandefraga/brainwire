@@ -1756,18 +1756,69 @@ impl SourceTxn {
         Ok(format!("temp.main.{table}"))
     }
 
+    /// Fills the temp tables `sql` reads (with `binds`) from the warehouse ([`Self::fetch_scans`]).
+    /// A scan that drives a join under a plain `LIMIT` ([`crate::pushdown::Scan::probe`]) first
+    /// fetches a batch; when the batch was full and `sql` returns fewer rows than the `LIMIT`,
+    /// the scans are fetched again with a batch 32 times larger, then with no batch at all.
+    pub fn load_scans(
+        &mut self,
+        scans: &[crate::pushdown::Scan],
+        sql: &str,
+        binds: &[Value],
+        stop: &crate::warehouse::Stop,
+        lease: Option<&crate::warehouse::Lease>,
+    ) -> Result<(), VirtualError> {
+        let mut scans = std::borrow::Cow::Borrowed(scans);
+        loop {
+            let fetched = self.fetch_scans(&scans, stop, lease)?;
+            let Some(i) = scans.iter().position(|s| s.probe.is_some()) else {
+                return Ok(());
+            };
+            let (want, batch) = (scans[i].probe.unwrap_or(0), scans[i].limit.unwrap_or(0));
+            // Fewer rows than the batch are all the table's; more, a fetch the batch did not
+            // bound (`Session::fetch`): either way the join has all its rows.
+            if fetched[i] != batch || self.count_rows(sql, binds)? >= want {
+                return Ok(());
+            }
+            let s = &mut scans.to_mut()[i];
+            if batch >= crate::pushdown::PROBE_MAX {
+                (s.limit, s.probe) = (None, None);
+            } else {
+                s.limit = Some(batch.saturating_mul(32).min(crate::pushdown::PROBE_MAX));
+            }
+        }
+    }
+
+    /// How many rows `sql` returns over the loaded scans.
+    fn count_rows(&mut self, sql: &str, binds: &[Value]) -> Result<u64, VirtualError> {
+        let mut n = 0u64;
+        self.for_each(
+            &format!("SELECT count(*) FROM ({sql}) AS \"bw:probe\""),
+            binds,
+            &mut |row: Vec<Value>| {
+                if let Some(Value::Int(c)) = row.first() {
+                    n = *c as u64;
+                }
+                Ok::<(), VirtualError>(())
+            },
+        )?;
+        Ok(n)
+    }
+
     /// Fills the temp table of every scan from the warehouse, in an order that lets a fetched
     /// scan restrict the next one through an equality join (a semi-join, at most
-    /// `SEMI_JOIN_MAX` values). Each scan drops the previous statement's table of the same name.
-    pub fn load_scans(
+    /// `SEMI_JOIN_MAX` values), and returns the rows each fetched. Each scan drops the previous
+    /// statement's table of the same name.
+    fn fetch_scans(
         &mut self,
         scans: &[crate::pushdown::Scan],
         stop: &crate::warehouse::Stop,
         lease: Option<&crate::warehouse::Lease>,
-    ) -> Result<(), VirtualError> {
+    ) -> Result<Vec<u64>, VirtualError> {
         use crate::pushdown::{Op, Pred};
+        let mut fetched = vec![0u64; scans.len()];
         if self.remote.is_none() {
-            return Ok(());
+            return Ok(fetched);
         }
         // The previous load's tables (an earlier statement's or bind batch's): drop them all and
         // commit, which is what frees them; DuckDB keeps a table dropped inside an open
@@ -1807,7 +1858,7 @@ impl SourceTxn {
             for s in scans {
                 session.empty(&self.conn, s)?;
             }
-            return Ok(());
+            return Ok(fetched);
         }
         let anchored = |s: &crate::pushdown::Scan| {
             s.limit.is_some()
@@ -1855,7 +1906,7 @@ impl SourceTxn {
             }
             let session = self.remote.as_mut().expect("checked above");
             let restricted = self.restricted;
-            session
+            fetched[i] = session
                 .fetch(&self.conn, s, extra, stop, lease)
                 .map_err(|e| match e {
                     VirtualError::TooLarge(_) if restricted => {
@@ -1865,7 +1916,7 @@ impl SourceTxn {
                 })?;
             done[i] = true;
         }
-        Ok(())
+        Ok(fetched)
     }
 
     /// The statements the scans send, values as placeholders (`EXPLAIN`).

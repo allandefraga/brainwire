@@ -170,7 +170,15 @@ pub struct Scan {
     /// The aggregate reads a join of several tables of the warehouse ([`Joined`]): its
     /// predicates, groups and aggregate columns name their table's part ([`part_column`]).
     pub join: Option<Joined>,
+    /// The statement's `LIMIT` when `limit` is only a first batch: this scan drives an inner
+    /// join under a plain `LIMIT`, and the other scans follow it through their semi-joins. A
+    /// full batch that joins to fewer rows than the `LIMIT` is fetched again, larger, then
+    /// whole (`VirtualTxn::load_scans`), so a sample never stages every row of the join.
+    pub probe: Option<u64>,
 }
+
+/// The largest first batch of a join's driving scan: the semi-join lists it feeds stay pushed.
+pub const PROBE_MAX: u64 = 10_000;
 
 /// An inner join of tables of one warehouse under a pushed aggregate. Part `i` reads
 /// `tables[i]` (`tables[0]` is the scan's own); `on` holds its equalities; `hashed` columns
@@ -343,6 +351,82 @@ fn refs(s: &mut Select) -> Vec<&mut TableRef> {
         }
     }
     out
+}
+
+/// Scalar functions the translator emits (labels, keys, properties, conversions): one value
+/// per row. Any other name may aggregate or multiply rows.
+const ROW_FUNCTIONS: [&str; 30] = [
+    "abs",
+    "bw_float_text",
+    "bw_iso",
+    "bw_utc",
+    "bw_visible",
+    "coalesce",
+    "floor",
+    "isnan",
+    "json_array",
+    "least",
+    "len",
+    "length",
+    "list_concat",
+    "list_extract",
+    "list_filter",
+    "list_position",
+    "list_slice",
+    "list_transform",
+    "list_value",
+    "lower",
+    "map",
+    "pow",
+    "regexp_matches",
+    "replace",
+    "sqrt",
+    "string_split",
+    "struct_extract",
+    "struct_pack",
+    "substring",
+    "trim",
+];
+
+/// One output row per input row: `e` calls only [`ROW_FUNCTIONS`] (a join's rows then only
+/// grow with any one table's rows).
+fn is_row_wise(e: &SqlExpr) -> bool {
+    match e {
+        SqlExpr::Func {
+            name,
+            distinct,
+            args,
+            filter,
+        } => {
+            !distinct
+                && filter.is_none()
+                && ROW_FUNCTIONS.contains(&name.as_str())
+                && args.iter().all(is_row_wise)
+        }
+        SqlExpr::Bin(_, l, r) => is_row_wise(l) && is_row_wise(r),
+        SqlExpr::Not(x)
+        | SqlExpr::Neg(x)
+        | SqlExpr::IsNull(x, _)
+        | SqlExpr::Cast(x, _)
+        | SqlExpr::TryCast(x, _)
+        | SqlExpr::InKeys(x, _) => is_row_wise(x),
+        SqlExpr::In(x, l) => is_row_wise(x) && l.iter().all(is_row_wise),
+        SqlExpr::Case {
+            operand,
+            whens,
+            else_,
+        } => {
+            operand.as_deref().is_none_or(is_row_wise)
+                && whens.iter().all(|(w, t)| is_row_wise(w) && is_row_wise(t))
+                && else_.as_deref().is_none_or(is_row_wise)
+        }
+        SqlExpr::Column(..)
+        | SqlExpr::Bind(_)
+        | SqlExpr::Null
+        | SqlExpr::Bool(_)
+        | SqlExpr::Text(_)
+        | SqlExpr::Star => true,
+    }
 }
 
 /// No function call anywhere in `e`: an aggregate inside arithmetic or a `CASE` still
@@ -643,6 +727,7 @@ impl Planner<'_> {
             joins: vec![],
             aggregate: None,
             join: None,
+            probe: None,
         });
         self.scans.len() - 1
     }
@@ -935,7 +1020,8 @@ impl Planner<'_> {
         true
     }
 
-    fn select(&mut self, s: &mut Select, cte: Option<&str>) {
+    /// `body`: `s` is the statement's own (the rows it returns are the statement's).
+    fn select(&mut self, s: &mut Select, cte: Option<&str>, body: bool) {
         let mut pool = vec![];
         if let Some(w) = &s.where_ {
             conjuncts(w, &mut pool);
@@ -1036,6 +1122,40 @@ impl Planner<'_> {
                 self.scans[t.0].limit = Some(0);
             }
             return;
+        }
+        // A plain LIMIT over an inner join of warehouse tables (an edge sample): the first
+        // table's scan fetches a first batch, the others only its partners (semi-joins). The
+        // result rows only grow with the batch, so the loader stops at the first batch that
+        // joins to the whole LIMIT, and otherwise fetches again, larger, then whole.
+        if let Some(n) = limit.filter(|n| *n > 0) {
+            let inner = s
+                .joins
+                .iter()
+                .all(|j| matches!((&j.kind, &j.right), (JoinKind::Inner, JoinSource::Table(_))));
+            let row_wise = !s.distinct
+                && s.group_by.is_empty()
+                && s.having.is_none()
+                && s.order.is_empty()
+                && s.items.iter().all(|i| match i {
+                    SelectItem::Expr(e, _) => is_row_wise(e),
+                    SelectItem::Star(r) => r.is_empty(),
+                })
+                && s.where_.as_ref().is_none_or(is_row_wise)
+                && s.joins.iter().all(|j| is_row_wise(&j.on));
+            if body
+                && row_wise
+                && inner
+                && s.offset.is_none()
+                && targets.len() >= 2
+                && all_refs == targets.len()
+                && own_scan.is_none()
+                && self.keys.is_empty()
+                && self.scans[targets[0].0].limit.is_none()
+            {
+                let driver = &mut self.scans[targets[0].0];
+                driver.limit = Some(n.min(PROBE_MAX));
+                driver.probe = Some(n);
+            }
         }
         // An aggregate over an inner join of unfiltered references, all of them warehouse
         // tables: the warehouse joins and pre-aggregates, the local statement re-aggregates.
@@ -1635,7 +1755,13 @@ pub(crate) fn plan(
             );
         }
     }
-    each_select(q, &mut |s, cte| p.select(s, cte));
+    // Only the body's LIMIT bounds the statement's rows (not a union branch's).
+    let body: *const Select = &q.body;
+    let single = q.unions.is_empty();
+    each_select(q, &mut |s, cte| {
+        let own = single && std::ptr::eq(s, body);
+        p.select(s, cte, own)
+    });
     // Scans a joined aggregate replaced are not fetched: the rest are renumbered.
     let index: BTreeMap<usize, usize> = (0..p.scans.len())
         .filter(|i| !p.dropped.contains(i))

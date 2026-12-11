@@ -1545,6 +1545,43 @@ mod warehouse {
     }
 
     #[test]
+    fn a_plain_limit_over_a_join_fetches_a_first_batch_of_its_first_table() {
+        let t = wh(
+            "MATCH (a)-[r:BOUGHT]->(b) RETURN labels(a) AS la, labels(b) AS lb, keys(r) AS k LIMIT $n",
+            &[("n", Value::Int(200))],
+            false,
+        );
+        let first = &t.scans[0];
+        assert_eq!((first.limit, first.probe), (Some(200), Some(200)), "{t:?}");
+        // The others follow it through semi-joins, never with a batch of their own.
+        for s in &t.scans[1..] {
+            assert_eq!((s.limit, s.probe), (None, None), "{t:?}");
+            assert!(!s.joins.is_empty(), "{t:?}");
+        }
+        // A LIMIT larger than the semi-join lists starts at their size.
+        let t = wh(
+            "MATCH (a)-[r:BOUGHT]->(b) RETURN a.name LIMIT 50000",
+            &[],
+            false,
+        );
+        assert_eq!(
+            t.scans[0].limit,
+            Some(brainwire_virtual::pushdown::PROBE_MAX)
+        );
+        // ORDER BY, an aggregate, DISTINCT or SKIP need every row: no batch.
+        for q in [
+            "MATCH (a)-[r:BOUGHT]->(b) RETURN a.name ORDER BY a.name LIMIT 5",
+            "MATCH (a)-[r:BOUGHT]->(b) RETURN DISTINCT a.name LIMIT 5",
+            "MATCH (a)-[r:BOUGHT]->(b) RETURN a.name SKIP 2 LIMIT 5",
+            "MATCH (a)-[r:BOUGHT]->(b) RETURN count(r) AS n LIMIT 5",
+            "MATCH (a:Customer) OPTIONAL MATCH (a)-[r:BOUGHT]->(b) RETURN b.name LIMIT 5",
+        ] {
+            let t = wh(q, &[], false);
+            assert!(t.scans.iter().all(|s| s.probe.is_none()), "{q}: {t:?}");
+        }
+    }
+
+    #[test]
     fn an_anchored_lookup_pushes_the_key_and_reads_the_temp_table() {
         let t = wh(
             "MATCH (c:Customer {customer_id: $id}) RETURN c.name",

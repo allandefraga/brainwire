@@ -2086,6 +2086,9 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
                     for (r, _) in &p.hops {
                         ok &= !r.types.is_empty();
                         for t in &r.types {
+                            // A virtual type names the attached graph as a label does: an
+                            // edge count or sample runs (and aggregates) at its source.
+                            any = true;
                             ok &= matches!(
                                 attached_type(run, catalog, t),
                                 Some(AttachedType::Virtual)

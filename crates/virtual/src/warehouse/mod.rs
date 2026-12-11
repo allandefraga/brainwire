@@ -918,7 +918,11 @@ impl Session {
         // DuckDB's comparison, so a row a warehouse matches through two chunks (`'a'` and
         // `'A'` under a case-insensitive collation) enters once.
         let split = parts.len() > 1;
-        let pushed_limit = scan.limit.filter(|_| !dropped);
+        // A join's first batch is all or nothing: split, each statement would bound its own
+        // rows, and the batch would neither be whole nor say it was cut.
+        let pushed_limit = scan
+            .limit
+            .filter(|_| !dropped && !(split && scan.probe.is_some()));
         let limit = scan_limit(pushed_limit, cap);
         let mut read = 0u64;
         for part in parts {
@@ -1167,6 +1171,7 @@ impl Session {
             joins: vec![],
             aggregate: None,
             join: None,
+            probe: None,
         };
         let name = self.remote.remote_name(table)?.to_string();
         let (sql, params) = match (&self.remote.backend, &self.state) {

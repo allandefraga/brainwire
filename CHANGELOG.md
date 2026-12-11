@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Virtual graph cache: a cache generation is keyed by what the mapping copies
+  (tables, columns, order) as well as the source snapshot. A graph reopened on
+  a new mapping over an unchanged snapshot (an ontology that adds lake tables)
+  now builds its own cache instead of attaching the old one, which lacked the
+  new tables ("table does not exist").
+- Virtual and hybrid graphs: an edge sample over warehouse tables
+  (`MATCH (a)-[r:T]->(b) RETURN ... LIMIT n`) no longer stages every row of the
+  join. The first table of the join fetches a batch of `n` rows and the others
+  only its partners; a batch that joins to fewer than `n` rows is fetched again
+  with a larger batch (up to 10,000 rows), then whole, so the answer is
+  unchanged. An edge count or sample that names only a virtual type
+  (`MATCH ()-[r:T]->() RETURN count(r)`) now runs whole on the attached graph,
+  so the count is computed at the source.
 - Docs: the documentation site renders Mermaid diagrams (the builder emits
   `<pre class="mermaid">` and loads Mermaid only on pages that have one). The
   README, landing page and guide index now cover virtual graphs over Unity

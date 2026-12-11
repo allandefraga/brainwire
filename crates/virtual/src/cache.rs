@@ -284,6 +284,10 @@ struct Shared {
     graph: String,
     store: Arc<Store>,
     mapping: VirtualMapping,
+    /// What the mapping copies (tables, columns, order): part of every token, so an instance
+    /// opened on a new mapping never attaches a snapshot built for the old one, which shares
+    /// the directory and the source snapshot but lacks the new tables.
+    fingerprint: String,
     options: DuckOptions,
     attached: Arc<Attached>,
     state: Mutex<State>,
@@ -333,6 +337,7 @@ impl Cache {
         Ok(Self(Arc::new(Shared {
             graph: graph.into(),
             store,
+            fingerprint: fingerprint(mapping),
             mapping: mapping.clone(),
             options: options.clone(),
             attached: Arc::new(Attached {
@@ -358,11 +363,16 @@ impl Cache {
         })))
     }
 
+    /// What a generation built for `txn` is keyed by: what it reads, and what it copies.
+    fn token(&self, txn: &SourceTxn) -> String {
+        format!("{}|mapping:{}", txn.cache_token(), self.0.fingerprint)
+    }
+
     /// The ready generation when it was built from exactly what `txn` reads; otherwise `None`
     /// (the transaction reads the source) and a build for `txn`'s snapshot is requested, unless
     /// that token failed less than the backoff ago.
     pub fn lookup(&self, txn: &SourceTxn) -> Option<Arc<Generation>> {
-        let token = txn.cache_token();
+        let token = self.token(txn);
         let mut st = self.0.state.lock().ok()?;
         if let Some(g) = st.current.as_ref().filter(|g| g.token == token) {
             return Some(Arc::clone(g));
@@ -453,6 +463,14 @@ fn table(s: &str) -> String {
 }
 
 /// Each cache table: its name, the mapped source table, the columns copied and the sort order.
+/// A digest of what [`copies`] builds from `m` (in-process: tokens are never persisted).
+fn fingerprint(m: &VirtualMapping) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", copies(m)).hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
 pub(crate) fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[String])> {
     fn distinct<'a>(cols: impl IntoIterator<Item = &'a String>) -> Vec<&'a String> {
         let mut out: Vec<&String> = vec![];
@@ -799,7 +817,7 @@ mod tests {
         let a = f.txn();
         f.add();
         let b = f.txn();
-        let (ta, tb) = (a.cache_token(), b.cache_token());
+        let (ta, tb) = (f.cache.token(&a), f.cache.token(&b));
         let hold = f.shared().hold.lock().unwrap();
         assert!(f.cache.lookup(&a).is_none());
         assert!(f.cache.lookup(&b).is_none());
@@ -882,6 +900,57 @@ mod tests {
         drop(twin);
         assert_eq!(f.cache_files(), 1);
         assert_eq!(rows(&f.cache, &ga), 1);
+    }
+
+    #[test]
+    fn a_remap_with_an_unchanged_snapshot_builds_its_own_cache() {
+        let f = Fixture::new(Duration::ZERO);
+        let json = format!(
+            r#"{{"version":"1","source":{{"kind":"files","tables":{{"p":{{"format":"parquet","path":"{}/"}}}}}},
+            "cache":true,"nodes":[{{"label":"P","table":"p","key":["id"]}}],
+            "edges":[{{"type":"SELF","table":"p","key":["id"],
+                       "source":{{"label":"P","columns":["id"]}},
+                       "target":{{"label":"P","columns":["id"]}}}}]}}"#,
+            f.dir.path().join("p").display()
+        );
+        let remapped = VirtualMapping::from_json(&json).unwrap();
+        assert_ne!(copies(&remapped).len(), copies(&f.mapping).len());
+        let source = DuckSource::open(&remapped.source, &options()).unwrap();
+        let root = f.dir.path().join("cache");
+        let other = Cache::new("g", &root, &remapped, &options(), &source).unwrap();
+        let wait = |c: &Cache, t: &SourceTxn| {
+            let start = Instant::now();
+            loop {
+                if let Some(g) = c.lookup(t) {
+                    return g;
+                }
+                assert!(start.elapsed() < Duration::from_secs(30), "never built");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (ta, tb) = (f.txn(), source.begin(None).unwrap());
+        assert_eq!(ta.cache_token(), tb.cache_token());
+        let ga = wait(&f.cache, &ta);
+        let gb = wait(&other, &tb);
+        // Its own snapshot, holding the new copy too: not the one built for the old mapping.
+        assert_eq!(f.cache_files(), 2);
+        assert_ne!(ga.token, gb.token);
+        let tables: i64 = other
+            .0
+            .attached
+            .serving
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM duckdb_tables() WHERE database_name = '{}'",
+                    gb.alias
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables as usize, copies(&remapped).len());
     }
 
     #[test]

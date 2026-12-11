@@ -723,6 +723,7 @@ mod tests {
             joins: vec![],
             aggregate: None,
             join: None,
+            probe: None,
         };
         let term = |c: &str, array| crate::pushdown::AclTerm {
             column: c.into(),
@@ -750,6 +751,7 @@ mod tests {
             joins: vec![],
             aggregate: None,
             join: None,
+            probe: None,
         };
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("a\\b'".into())),
@@ -775,6 +777,7 @@ mod tests {
             joins: vec![],
             aggregate: None,
             join: None,
+            probe: None,
         };
         let ids: Vec<Value> = (0..300).map(Value::Int).collect();
         let (sql, params) = select("t", None, &scan, &[Pred::In("id".into(), ids)], 9, false);

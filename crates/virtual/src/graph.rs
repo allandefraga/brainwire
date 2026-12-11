@@ -410,7 +410,10 @@ impl VirtualTxn {
                 deadline,
                 cancel: control.cancel.as_deref(),
             };
-            if let Err(e) = self.txn.load_scans(&t.scans, &stop, Some(control.lease)) {
+            if let Err(e) =
+                self.txn
+                    .load_scans(&t.scans, &t.sql, &t.binds, &stop, Some(control.lease))
+            {
                 self.restart_source();
                 return Err(self.source_error(e, deadline));
             }
@@ -875,7 +878,10 @@ impl VirtualTxn {
                     cancel: Some(&cancel),
                 };
                 let deadline = budget.deadline();
-                if let Err(e) = self.txn.load_scans(&t.scans, &stop, Some(&lease)) {
+                if let Err(e) = self
+                    .txn
+                    .load_scans(&t.scans, &t.sql, &t.binds, &stop, Some(&lease))
+                {
                     self.restart_source();
                     return Err(self.source_error(e, deadline));
                 }

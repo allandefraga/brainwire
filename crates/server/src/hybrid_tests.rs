@@ -917,6 +917,14 @@ const UNTYPED_CORPUS: &[&str] = &[
     "MATCH (n) WHERE n:Order OR n:Item WITH n LIMIT 300 RETURN count(*) AS c",
     "MATCH (n) WHERE NOT n:Order AND n.status IS NULL RETURN count(*) AS c",
     "MATCH (n) WHERE n:Payment AND n.amount > 6 RETURN n.entity_id AS e ORDER BY e",
+    // a virtual type and no label: the whole query runs on the attached graph (rule 5)
+    "MATCH ()-[r:CONTAINS]->() RETURN count(r) AS n",
+    "MATCH (a)-[r:CONTAINS]->(b) RETURN count(*) AS n",
+    // an edge sample: a plain LIMIT over the join (every row is alike, so rows compare)
+    "MATCH (a)-[r:CONTAINS]->(b) RETURN labels(a) AS la, labels(b) AS lb LIMIT 3",
+    // the first batch of orders joins to no 'C' item: the scans are fetched again
+    "MATCH (a)-[r:CONTAINS]->(b) WHERE b.sku = 'C' RETURN a.entity_id AS a, b.entity_id AS b LIMIT 1",
+    "MATCH (a)-[r:CONTAINS]->(b) WHERE b.sku = 'A' RETURN labels(b) AS l LIMIT 2",
 ];
 
 /// Two hops that cross links: stored to virtual to stored, virtual to stored to virtual, and
