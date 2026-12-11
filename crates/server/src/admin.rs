@@ -609,14 +609,14 @@ pub fn check(name: &str, json: bool, config: Option<&Path>) -> Result<(), String
     Ok(())
 }
 
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 fn no_virtual_support<T>() -> Result<T, String> {
     Err("built without virtual graph support (rebuild with --features virtual-duckdb)".into())
 }
 
 /// True when another process holds the default database's RocksDB lock, i.e. a server is
 /// running on this data dir. Best effort: any error answers false.
-#[cfg(all(feature = "virtual-duckdb", unix))]
+#[cfg(all(feature = "virtual-duckdb-engine", unix))]
 fn server_running(config: &crate::config::Config) -> bool {
     use std::os::fd::AsRawFd;
     let lock = config
@@ -637,13 +637,13 @@ fn server_running(config: &crate::config::Config) -> bool {
     }
 }
 
-#[cfg(all(feature = "virtual-duckdb", not(unix)))]
+#[cfg(all(feature = "virtual-duckdb-engine", not(unix)))]
 fn server_running(_: &crate::config::Config) -> bool {
     false
 }
 
 /// The restart reminder printed after `vgraph create` and `vgraph drop`.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 fn restart_hint(config: &crate::config::Config, effect: &str) -> &'static str {
     if server_running(config) {
         // Definitions are read when the server starts.
@@ -657,7 +657,7 @@ fn restart_hint(config: &crate::config::Config, effect: &str) -> &'static str {
 }
 
 /// `brainwire vgraph create`: validates the mapping against its source, then stores it.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_create(
     name: &str,
     mapping: &Path,
@@ -692,7 +692,7 @@ pub fn vgraph_create(
     Ok(())
 }
 
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 /// A mapping as it is stored: parsed (from JSON or the DDL form), validated, paths absolute.
 pub(crate) fn normalized_mapping(
     name: &str,
@@ -723,7 +723,7 @@ pub(crate) fn normalized_mapping(
     Ok(parsed)
 }
 
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 /// The SHA-256 of a stored mapping's canonical JSON (`dbms.vgraph.list`'s `mapping_digest`).
 pub(crate) fn mapping_digest(mapping: &brainwire_virtual::mapping::VirtualMapping) -> String {
     use sha2::{Digest, Sha256};
@@ -737,7 +737,7 @@ pub(crate) fn mapping_digest(mapping: &brainwire_virtual::mapping::VirtualMappin
 /// checked. With `defer`, a source that needs credentials and cannot open without them is
 /// accepted unchecked (report `None`): it waits for `dbms.vgraph.setCredentials`. Stores
 /// nothing.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) fn checked_mapping(
     data_dir: &Path,
     name: &str,
@@ -781,7 +781,7 @@ pub(crate) fn checked_mapping(
     Ok((parsed, Some(report)))
 }
 
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::Value {
     serde_json::json!({
         "snapshot": report.snapshot,
@@ -791,7 +791,7 @@ fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::V
 }
 
 /// Opens one source and reports its counts, or why it failed.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 fn source_status(
     name: &str,
     mapping: &brainwire_virtual::mapping::VirtualMapping,
@@ -812,7 +812,7 @@ fn source_status(
 }
 
 /// `brainwire vgraph list`: the defined virtual graphs, without opening any source.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     let loaded = brainwire_virtual::catalog::load_catalog(&config.server.data_dir)
@@ -864,7 +864,7 @@ pub fn vgraph_list(json: bool, config: Option<&Path>) -> Result<(), String> {
 }
 
 /// `brainwire vgraph show`: the stored mapping as pretty JSON, then the source status.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_show(name: &str, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     let data_dir = &config.server.data_dir;
@@ -897,7 +897,7 @@ pub fn vgraph_show(name: &str, config: Option<&Path>) -> Result<(), String> {
 }
 
 /// Replaces `password=...` values and URI userinfo passwords in every string with `***`.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 fn redact_json(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(s) => *s = redact_secrets(s),
@@ -907,7 +907,7 @@ fn redact_json(value: &mut serde_json::Value) {
     }
 }
 
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) fn redact_secrets(text: &str) -> String {
     // Validation reads percent-encoded text decoded (`?%70assword=x`, `u%3Apw@`), so
     // redact the decoded form when that finds a secret the raw form hides. Redact
@@ -922,7 +922,7 @@ pub(crate) fn redact_secrets(text: &str) -> String {
     raw
 }
 
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 fn redact_plain(text: &str) -> String {
     // ASCII lowercasing keeps byte offsets, so positions in `lower` index `text`.
     let lower = text.to_ascii_lowercase();
@@ -975,7 +975,7 @@ fn redact_plain(text: &str) -> String {
 
 /// `brainwire vgraph status`: opens each source and reports its counts, or why it failed.
 /// Exits nonzero when any source failed.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::catalog;
     let config = load_config(config)?;
@@ -1026,7 +1026,7 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
 }
 
 /// `brainwire vgraph drop`: removes the definition; the source data is untouched.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     brainwire_virtual::catalog::remove(&config.server.data_dir, name).map_err(|e| e.to_string())?;
@@ -1038,7 +1038,7 @@ pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
 }
 
 /// `brainwire vgraph materialize`: copies a virtual graph into a stored graph, prints the report.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_materialize(
     name: &str,
     into: &str,
@@ -1063,7 +1063,7 @@ pub fn vgraph_materialize(
     Ok(())
 }
 
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_materialize(
     _: &str,
     _: &str,
@@ -1077,7 +1077,7 @@ pub fn vgraph_materialize(
 
 /// `brainwire hgraph attach`: validates a hybrid definition against the stored graph's
 /// catalog and the attached virtual graph's source, then stores it (server stopped).
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::hybrid::{self, HybridDefinition};
     let config = load_config(config)?;
@@ -1110,7 +1110,7 @@ pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Re
 /// What `hgraph attach` and `db.hybrid.attach` check before storing a definition: the names
 /// against the stored catalog, the stored keys (online indexes), and each attached graph opened
 /// (`open`) with its link tables described. Stores nothing.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) fn checked_attachment(
     data_dir: &Path,
     def: &brainwire_virtual::hybrid::HybridDefinition,
@@ -1154,7 +1154,7 @@ pub(crate) fn checked_attachment(
 /// `brainwire hgraph status`: the stored definition and the checks the server runs at start
 /// (definition, names clashing with the stored catalog, the source, the link tables). Exits 1
 /// when the server would keep the attachment failed.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_status(name: &str, json: bool, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     let (report, ok) = hgraph_report(&config, name)?;
@@ -1177,7 +1177,7 @@ pub fn hgraph_status(name: &str, json: bool, config: Option<&Path>) -> Result<()
 }
 
 /// The `hgraph status` report and whether the attachment would load.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) fn hgraph_report(
     config: &crate::config::Config,
     name: &str,
@@ -1281,7 +1281,7 @@ pub(crate) fn hgraph_report(
 }
 
 /// `brainwire hgraph detach`: removes the attachment; both graphs are untouched.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_detach(name: &str, config: Option<&Path>) -> Result<(), String> {
     let config = load_config(config)?;
     if !brainwire_virtual::hybrid::remove(&config.server.data_dir, name)
@@ -1293,36 +1293,36 @@ pub fn hgraph_detach(name: &str, config: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn hgraph_attach(_: &str, _: &Path, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn hgraph_status(_: &str, _: bool, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn hgraph_detach(_: &str, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
 
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_create(_: &str, _: &Path, _: Option<&Path>, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_status(_: Option<&str>, _: bool, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_list(_: bool, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_show(_: &str, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 pub fn vgraph_drop(_: &str, _: Option<&Path>) -> Result<(), String> {
     no_virtual_support()
 }
@@ -1331,7 +1331,7 @@ pub fn vgraph_drop(_: &str, _: Option<&Path>) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     #[test]
     fn secrets_in_connection_strings_are_redacted() {
         for (input, want) in [

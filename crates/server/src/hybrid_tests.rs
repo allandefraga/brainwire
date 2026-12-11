@@ -436,10 +436,12 @@ fn fixture_with(kind: Kind, tune: impl FnOnce(&mut crate::config::Config)) -> Op
         Kind::Redshift | Kind::Databricks => {
             std::env::var_os("BRAINWIRE_WAREHOUSE_IT")?;
             let var = |k: &str| std::env::var(k).unwrap();
-            // A schema per fixture: tests run in parallel against the same stand-ins.
+            // A schema per fixture: tests run in parallel against the same stand-ins, in one
+            // process (cargo test) or one process each (nextest).
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let schema = format!(
-                "hyb{}",
+                "hyb{}_{}",
+                std::process::id(),
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
             let tables = format!(
@@ -2304,17 +2306,21 @@ fn constant_acl_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
     out
 }
 
+type AclCase<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
+
+/// The table-level ACLs every backend is checked with: one naming principals, an unresolved
+/// one (`[]`) open by its connector, and one with a deny. The warehouse tests take one case
+/// each, so the slow Databricks mock runs them in parallel.
+const ACL_CASES: [AclCase; 3] = [
+    (&["alice", "connector:i1"], &[], &["i1"]),
+    (&[], &[], &["i1"]),
+    (&["alice", "mallory"], &["mallory"], &["i1"]),
+];
+
 /// A table-level (constant) ACL answers every reader exactly as the same values stored on
-/// each node: an ACL naming principals, an unresolved one (`[]`) open by its connector, and
-/// one with a deny.
-fn constant_acl_oracle(kind: Kind) {
-    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str]);
-    let cases: [Case; 3] = [
-        (&["alice", "connector:i1"], &[], &["i1"]),
-        (&[], &[], &["i1"]),
-        (&["alice", "mallory"], &["mallory"], &["i1"]),
-    ];
-    for (allow, deny, cids) in cases {
+/// each node.
+fn constant_acl_oracle(kind: Kind, cases: &[AclCase]) {
+    for &(allow, deny, cids) in cases {
         let Some(mut fx) = fixture(kind) else {
             eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
             return;
@@ -2349,17 +2355,37 @@ fn constant_acl_oracle(kind: Kind) {
 
 #[test]
 fn constant_acl_oracle_duckdb_file() {
-    constant_acl_oracle(Kind::File);
+    constant_acl_oracle(Kind::File, &ACL_CASES);
 }
 
 #[test]
-fn warehouse_constant_acl_oracle_redshift() {
-    constant_acl_oracle(Kind::Redshift);
+fn warehouse_constant_acl_oracle_redshift_principals() {
+    constant_acl_oracle(Kind::Redshift, &ACL_CASES[0..=0]);
 }
 
 #[test]
-fn warehouse_constant_acl_oracle_databricks() {
-    constant_acl_oracle(Kind::Databricks);
+fn warehouse_constant_acl_oracle_redshift_unresolved() {
+    constant_acl_oracle(Kind::Redshift, &ACL_CASES[1..=1]);
+}
+
+#[test]
+fn warehouse_constant_acl_oracle_redshift_deny() {
+    constant_acl_oracle(Kind::Redshift, &ACL_CASES[2..=2]);
+}
+
+#[test]
+fn warehouse_constant_acl_oracle_databricks_principals() {
+    constant_acl_oracle(Kind::Databricks, &ACL_CASES[0..=0]);
+}
+
+#[test]
+fn warehouse_constant_acl_oracle_databricks_unresolved() {
+    constant_acl_oracle(Kind::Databricks, &ACL_CASES[1..=1]);
+}
+
+#[test]
+fn warehouse_constant_acl_oracle_databricks_deny() {
+    constant_acl_oracle(Kind::Databricks, &ACL_CASES[2..=2]);
 }
 
 /// A table-level ACL is decided once per label: a reader who sees the table pushes its

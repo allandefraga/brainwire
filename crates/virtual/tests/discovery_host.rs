@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 //! The process-wide catalog host. One test, because the host and its location are process state.
 use brainwire_virtual::discovery;
 use std::sync::Arc;

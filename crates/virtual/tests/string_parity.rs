@@ -1,7 +1,7 @@
 //! `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `toLower` and
 //! `toUpper` on a virtual graph return what the stored engine returns for the same values,
 //! including NULL, the empty string, Unicode whitespace and multi-byte characters.
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 use brainwire_core::schema::GraphMapping;
 use brainwire_core::value::Value;
 use brainwire_cypher::{execute, ExecutionLimits, ExternalQueryBudget, Out, QueryMemoryPool};

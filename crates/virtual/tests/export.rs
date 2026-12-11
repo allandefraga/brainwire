@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 use brainwire_core::value::Value;
 use brainwire_cypher::{ExecutionLimits, ExternalQueryBudget, Out, QueryMemoryPool};
 use brainwire_virtual::duck::SourceTxn;

@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 use brainwire_core::acl::{NodeAcl, ReadVisibility};
 use brainwire_core::value::Value;
 use brainwire_virtual::duck::{ColumnType, DuckOptions, DuckSource};
@@ -554,6 +554,28 @@ fn errors_are_classified_by_their_type_prefix() {
         matches!(&e, VirtualError::Source(m) if m.starts_with("Binder Error:")),
         "{e:?}"
     );
+}
+
+/// Bundled or linked against the official prebuilt libduckdb, the engine is DuckDB 2.0.1 with
+/// parquet and json built in (the extension directory holds the others, for this version).
+#[test]
+fn duckdb_is_2_0_1_with_parquet_and_json_built_in() {
+    let c = duckdb::Connection::open_in_memory().unwrap();
+    let version: String = c
+        .query_row("SELECT library_version FROM pragma_version()", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, "v2.0.1");
+    let loaded: i64 = c
+        .query_row(
+            "SELECT count(*) FROM duckdb_extensions() \
+             WHERE loaded AND extension_name IN ('parquet', 'json')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(loaded, 2, "parquet and json must be built in");
 }
 
 #[test]

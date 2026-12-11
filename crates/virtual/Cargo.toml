@@ -12,7 +12,7 @@ brainwire-store = { path = "../store", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-duckdb = { version = "=1.20001.0", features = ["bundled", "vscalar", "parquet", "json", "appender-arrow"], optional = true }
+duckdb = { version = "=1.20001.0", features = ["vscalar", "appender-arrow"], optional = true }
 tempfile = { workspace = true, optional = true }
 # Warehouse sources (Redshift over the PostgreSQL protocol, Databricks over its SQL API).
 postgres = { version = "0.19", optional = true }
@@ -24,7 +24,11 @@ arrow-ipc = { version = "=60.2.0", default-features = false, optional = true }
 base64 = { version = "0.22", optional = true }
 
 [features]
-duckdb = ["dep:duckdb", "dep:tempfile", "dep:brainwire-store", "dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:ureq", "dep:arrow-ipc", "dep:base64"]
+# DuckDB support. Alone it links the official prebuilt libduckdb that libduckdb-sys pins
+# (downloaded at build time, loaded from the build directory at run time): fast CI builds.
+# `duckdb` adds the bundled static build, with parquet and json compiled in, that ships.
+duckdb = ["duckdb-engine", "duckdb/bundled", "duckdb/parquet", "duckdb/json"]
+duckdb-engine = ["dep:duckdb", "dep:tempfile", "dep:brainwire-store", "dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots", "dep:ureq", "dep:arrow-ipc", "dep:base64"]
 
 [dev-dependencies]
 proptest.workspace = true

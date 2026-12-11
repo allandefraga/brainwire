@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 //! Virtual graphs over an S3-compatible store (MinIO) and a Postgres DuckLake catalog.
 //!
 //! Needs the containers and fixtures of `scripts/lake_it.sh`, which exports the variables read

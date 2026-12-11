@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,16 +26,16 @@ pub struct Databases {
     relationship_indexes: bool,
     standalone: bool,
     /// Replaced online (`dbms.vgraph.*`): a transaction keeps the `Arc` it began with.
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     virtuals: RwLock<BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>>,
     /// Stored graphs with an attached virtual graph (`data_dir/.hybrid/<graph>.json`).
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     hybrids: RwLock<BTreeMap<String, Arc<brainwire_virtual::hybrid::Attached>>>,
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     online: online::Online,
 }
 
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 mod online;
 
 /// Runs online index builds and drops of one database in bounded batches.
@@ -79,14 +79,14 @@ fn resources(config: &Config) -> Result<Resources, String> {
 
 /// The spill base of each process kind under `data_dir/.vgraphs/.spill/`: the server clears its
 /// own at start, so a CLI command running beside it keeps its spill files.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) const SERVE_SPILL: &str = "serve";
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) const CLI_SPILL: &str = "cli";
 
 /// DuckDB options of a virtual graph source; `spill` is [`SERVE_SPILL`] or [`CLI_SPILL`]. Each
 /// source still spills in its own temporary directory under that base.
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) fn duck_options(config: &Config, spill: &str) -> brainwire_virtual::duck::DuckOptions {
     brainwire_virtual::warehouse::set_max_rows(config.server.virtual_warehouse_max_rows);
     brainwire_virtual::warehouse::set_pool(
@@ -112,7 +112,7 @@ pub(crate) fn duck_options(config: &Config, spill: &str) -> brainwire_virtual::d
 }
 
 /// Without the feature a definition cannot be served; say so once instead of failing silently.
-#[cfg(not(feature = "virtual-duckdb"))]
+#[cfg(not(feature = "virtual-duckdb-engine"))]
 fn warn_virtuals_ignored(data_dir: &std::path::Path) {
     let defined = fs::read_dir(brainwire_virtual::catalog::definitions_dir(data_dir))
         .is_ok_and(|mut entries| entries.next().is_some());
@@ -234,7 +234,7 @@ impl Databases {
 
     /// Creates a new graph with `mapping` applied, as `db create --ontology` does, without
     /// opening the registry; the caller then opens it with `open_existing`.
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     pub(crate) fn create_with_ontology(
         config: &Config,
         name: &str,
@@ -279,11 +279,11 @@ impl Databases {
             request_ledger: config.server.request_ledger,
             relationship_indexes: config.server.relationship_indexes,
             standalone: discover,
-            #[cfg(feature = "virtual-duckdb")]
+            #[cfg(feature = "virtual-duckdb-engine")]
             virtuals: RwLock::default(),
-            #[cfg(feature = "virtual-duckdb")]
+            #[cfg(feature = "virtual-duckdb-engine")]
             hybrids: RwLock::default(),
-            #[cfg(feature = "virtual-duckdb")]
+            #[cfg(feature = "virtual-duckdb-engine")]
             online: online::Online::default(),
         };
         if !discover {
@@ -302,13 +302,13 @@ impl Databases {
             }
         }
         registry.create(&config.server.default_database)?;
-        #[cfg(feature = "virtual-duckdb")]
+        #[cfg(feature = "virtual-duckdb-engine")]
         {
             let mut registry = registry;
             registry.load_virtuals(config)?;
             Ok(registry)
         }
-        #[cfg(not(feature = "virtual-duckdb"))]
+        #[cfg(not(feature = "virtual-duckdb-engine"))]
         {
             warn_virtuals_ignored(&registry.data_dir);
             Ok(registry)
@@ -317,7 +317,7 @@ impl Databases {
 
     /// Opens every defined virtual graph. A source that fails to open is skipped with a logged
     /// error, so one missing file never blocks the stored graphs or the other virtual graphs.
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     fn load_virtuals(&mut self, config: &Config) -> Result<(), String> {
         let options = duck_options(config, SERVE_SPILL);
         // Spill files of a previous server that did not close cleanly (not a CLI command's, which
@@ -379,7 +379,7 @@ impl Databases {
     /// link table that cannot be described) leaves the stored graph serving stored-only
     /// queries and the other attached graphs; queries reading it fail with
     /// `DatabaseUnavailable`, and later queries retry opening it (`opener`).
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     fn load_hybrids(
         &mut self,
         mappings: &BTreeMap<String, brainwire_virtual::mapping::VirtualMapping>,
@@ -406,7 +406,7 @@ impl Databases {
     /// Stored graph `name`'s attachment as the server serves it (`None`: it has none), from its
     /// definition, the virtual graphs' `mappings` (or why they are `invalid`) and the graphs
     /// served now. Failures are logged and kept in the attachment.
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     fn attachment(
         &self,
         name: &str,
@@ -523,12 +523,12 @@ impl Databases {
         }
     }
 
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     pub fn hybrid(&self, name: &str) -> Option<Arc<brainwire_virtual::hybrid::Attached>> {
         self.hybrids.read().expect("registry").get(name).cloned()
     }
 
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     pub fn virtual_graph(&self, name: &str) -> Option<Arc<brainwire_virtual::graph::VirtualGraph>> {
         self.virtuals.read().expect("registry").get(name).cloned()
     }
@@ -680,7 +680,7 @@ mod tests {
         assert!(!config.server.data_dir.join("default").exists());
     }
 
-    #[cfg(feature = "virtual-duckdb")]
+    #[cfg(feature = "virtual-duckdb-engine")]
     #[test]
     fn server_start_clears_only_its_own_spill_base() {
         let dir = tempfile::tempdir().unwrap();

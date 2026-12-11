@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 //! Warehouse sources against a PostgreSQL stand-in of Redshift and a mock of the Databricks
 //! Statement Execution API, compared row for row with the same data in a DuckDB file.
 //!

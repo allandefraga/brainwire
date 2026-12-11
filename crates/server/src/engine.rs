@@ -17,15 +17,15 @@ use brainwire_cypher::{
 use crate::cluster::Replica;
 use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
-#[cfg(all(test, feature = "virtual-duckdb"))]
+#[cfg(all(test, feature = "virtual-duckdb-engine"))]
 #[path = "hybrid_tests.rs"]
 mod hybrid_tests;
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 #[path = "online_admin.rs"]
 mod online_admin;
 #[path = "standalone_requests.rs"]
 mod standalone_requests;
-#[cfg(feature = "virtual-duckdb")]
+#[cfg(feature = "virtual-duckdb-engine")]
 #[path = "virtual_engine.rs"]
 mod virtual_engine;
 
@@ -419,7 +419,7 @@ fn worker(
                 if read_only {
                     query_access.write = false;
                 }
-                #[cfg(feature = "virtual-duckdb")]
+                #[cfg(feature = "virtual-duckdb-engine")]
                 if let Some(graph) = databases.virtual_graph(name) {
                     let deadline = match transaction_deadline(&databases, timeout) {
                         Ok(deadline) => deadline,
@@ -445,7 +445,7 @@ fn worker(
                     continue;
                 }
                 // A virtual graph waiting for its credentials (they are never stored).
-                #[cfg(feature = "virtual-duckdb")]
+                #[cfg(feature = "virtual-duckdb-engine")]
                 if let Some(why) = databases.credentials_required(name) {
                     let _ =
                         reply.send(Err(error(brainwire_virtual::credentials::UNAVAILABLE, why)));
@@ -550,7 +550,7 @@ fn worker(
                 if replica.is_some() {
                     transaction = transaction.with_replicated_ids();
                 }
-                #[cfg(feature = "virtual-duckdb")]
+                #[cfg(feature = "virtual-duckdb-engine")]
                 if let Some(attached) = databases.hybrid(name) {
                     // Each attached graph needs its own read grant; without it, queries reading
                     // it are refused and stored-only queries run.
@@ -694,7 +694,7 @@ fn worker(
                                             Ok(None) => {}
                                         }
                                     }
-                                    #[cfg(feature = "virtual-duckdb")]
+                                    #[cfg(feature = "virtual-duckdb-engine")]
                                     if let Some(result) = online_admin::call(
                                         &query, &params, &access, &databases, name,
                                     ) {

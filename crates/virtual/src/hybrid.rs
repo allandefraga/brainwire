@@ -626,10 +626,10 @@ pub fn remove(data_dir: &Path, name: &str) -> Result<bool, MappingError> {
     }
 }
 
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub use runtime::{Attached, AttachmentState, HybridTxn, Opener};
 
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 mod runtime {
     use super::*;
     use crate::error::VirtualError;

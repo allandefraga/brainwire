@@ -1,19 +1,19 @@
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 mod cache;
 pub mod catalog;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub mod check;
 pub mod credentials;
 pub mod ddl;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub mod discovery;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub mod duck;
 pub mod error;
 mod expand;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub mod export;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub mod graph;
 pub mod hybrid;
 pub mod instant;
@@ -21,7 +21,7 @@ pub mod mapping;
 pub mod pushdown;
 pub(crate) mod sql;
 pub mod translate;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 mod vend;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "duckdb-engine")]
 pub mod warehouse;

@@ -1,5 +1,5 @@
 //! Without the feature, `vgraph` says so instead of pretending to work.
-#![cfg(not(feature = "virtual-duckdb"))]
+#![cfg(not(feature = "virtual-duckdb-engine"))]
 use std::process::Command;
 
 #[test]

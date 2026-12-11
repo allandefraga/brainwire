@@ -1,5 +1,5 @@
 //! Virtual graphs end to end: the `vgraph` CLI and Bolt sessions against a spawned server.
-#![cfg(feature = "virtual-duckdb")]
+#![cfg(feature = "virtual-duckdb-engine")]
 use brainwire_bolt::{
     chunk::encode_message,
     handshake::MAGIC,

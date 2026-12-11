@@ -95,7 +95,7 @@ pub(crate) enum SqlExpr {
     Bool(bool),
     /// A string literal (mapping constants only; query values are binds). Only export (with
     /// `duckdb`) builds one.
-    #[cfg_attr(not(feature = "duckdb"), allow(dead_code))]
+    #[cfg_attr(not(feature = "duckdb-engine"), allow(dead_code))]
     Text(String),
     /// `count(*)` argument.
     Star,

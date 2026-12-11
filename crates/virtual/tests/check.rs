@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 use brainwire_virtual::check::check_source;
 use brainwire_virtual::duck::{DuckOptions, DuckSource};
 use brainwire_virtual::mapping::VirtualMapping;

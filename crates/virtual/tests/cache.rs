@@ -1,4 +1,4 @@
-#![cfg(feature = "duckdb")]
+#![cfg(feature = "duckdb-engine")]
 //! The local sorted cache answers exactly as the source, and only for its own snapshot.
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
