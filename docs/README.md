@@ -53,7 +53,7 @@ storage fit together.
 | Configuration and memory controls | [Server](serve.md) · [Memory budgets](memory-defaults.md) · [Reads larger than the cache](stored-read-performance.md) |
 | Authentication and permissions | [Bolt authentication](bolt-auth.md) |
 | An encrypted connection boundary | [Protected transport](protected-transport.md) |
-| Backups and recovery | [Checkpoints](checkpoints.md) · [Object storage backup](object-storage-backup.md) · [Termination and recovery](termination-recovery.md) |
+| Backups and recovery | [Checkpoints](checkpoints.md) · [Object storage backup](object-storage-backup.md) · [Termination and recovery](termination-recovery.md) · [WAL, memory and disk, with a crash test](durability.md) |
 | Transaction and retry behavior | [Transactions](transactions.md) · [Identified request outcomes](standalone-requests.md) |
 | Kubernetes or Swarm | [Orchestrator templates](orchestrators.md) |
 | Experimental replication | [Three-voter quorum](quorum-replication.md) |

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Docs: `docs/durability.md` explains the WAL (group commit, cap, truncation,
+  replay), memory budgets and guard, and the on-disk layout, with a SIGKILL
+  crash-recovery and memory/disk stress harness
+  (`crates/server/tests/durability_stress.py`) and one measured run: no
+  acknowledged write lost, no partial batch, `db check` ok.
+
 ## 0.39.0-beta.1 — experimental candidate
 
 - DuckDB 2.0.1 (DuckLake catalog 1.1): the bundled DuckDB moves from 1.5.5 to
