@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Docs: `docs/guides/status-panel.md` explains the status panel field by field
+  (query pool, process memory, disk, column families, levels, virtual graphs,
+  indexes) with a worked example and healthy ranges.
 - Docs: `docs/durability.md` explains the WAL (group commit, cap, truncation,
   replay), memory budgets and guard, and the on-disk layout, with a SIGKILL
   crash-recovery and memory/disk stress harness
