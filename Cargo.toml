@@ -26,3 +26,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+
+# DuckDB 2.0's DuckLake extension (a release build) trips DuckDB's debug-only
+# "outstanding allocations" assertion when a database closes. The bundled build defines DEBUG
+# from the profile's `debug` setting: leave the bundled DuckDB a release (NDEBUG) build.
+[profile.dev.package.libduckdb-sys]
+debug = false

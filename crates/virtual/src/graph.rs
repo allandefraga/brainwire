@@ -916,9 +916,12 @@ impl VirtualTxn {
 
     /// A catalog or binder error caused by a missing table or column names graph, table and
     /// column (a transient source error: the source changed under the mapping). Any other binder
-    /// error is the query's fault: a semantic error. Bind-time errors leave the transaction
-    /// usable, so the columns can still be described.
+    /// error is the query's fault: a semantic error. DuckDB 2.0 aborts the transaction on
+    /// them, so it is reopened before the columns are described.
     fn diagnose(&self, message: String) -> VirtualError {
+        // The error aborted the transaction (DuckDB 2.0): reopen it to describe the columns.
+        // ponytail: scan charges of a warehouse source are released at the next restart.
+        let _ = self.txn.reopen();
         let m = &self.graph.mapping;
         let name = &self.graph.name;
         let mut tables: Vec<(&String, BTreeSet<&String>)> = vec![];

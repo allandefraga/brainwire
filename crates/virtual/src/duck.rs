@@ -1268,13 +1268,19 @@ impl SourceTxn {
         self.conn.interrupt_handle()
     }
 
+    /// `ROLLBACK; BEGIN TRANSACTION`. DuckDB 2.0 aborts the transaction on a catalog or binder
+    /// error, so a diagnosis that reads the source's columns must reopen it first.
+    pub fn reopen(&self) -> Result<(), VirtualError> {
+        self.conn
+            .execute_batch("ROLLBACK; BEGIN TRANSACTION;")
+            .map_err(classify)
+    }
+
     /// A new DuckDB transaction on the same connection, after an interrupt aborted the current
     /// one. Reads stay on the same data: a DuckLake source reads its pinned snapshot by version,
     /// and a DuckDB file is open read-only.
     pub fn restart(&mut self) -> Result<(), VirtualError> {
-        self.conn
-            .execute_batch("ROLLBACK; BEGIN TRANSACTION;")
-            .map_err(classify)?;
+        self.reopen()?;
         // The rollback dropped the scans' temp tables: their memory charge goes with them.
         if let Some(session) = self.remote.as_mut() {
             session.release_scans();

@@ -489,6 +489,8 @@ fn a_result_larger_than_the_budget_streams_and_stops() {
     let mut txn = src.begin(None).unwrap();
     txn.query("CREATE TEMP SEQUENCE produced", &[], &mut no_charge)
         .unwrap();
+    // Committed, so it survives the abort below.
+    txn.execute("COMMIT; BEGIN TRANSACTION;").unwrap();
     let mut charged = 0usize;
     let mut largest = 0usize;
     let err = txn
@@ -513,6 +515,8 @@ fn a_result_larger_than_the_budget_streams_and_stops() {
         .unwrap_err();
     assert!(matches!(err, VirtualError::Memory(_)), "{err:?}");
     assert!(charged <= LIMIT + largest, "charged {charged}");
+    // DuckDB 2.0 aborts the transaction when the stream is dropped early.
+    txn.restart().unwrap();
     let rows = txn
         .query("SELECT currval('produced')", &[], &mut no_charge)
         .unwrap();
