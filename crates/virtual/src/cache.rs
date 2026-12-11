@@ -565,6 +565,7 @@ fn build_snapshot(shared: &Shared, request: &Request) -> Result<Arc<Snapshot>, V
         &shared.options,
         request.snapshot,
         &request.vended,
+        shared.mapping.credentials.as_ref(),
     )?;
     // A `files` source reads the same Delta versions and Parquet files as the transaction.
     let mut sql = request.pins.concat();

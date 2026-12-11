@@ -1175,8 +1175,9 @@ pub(crate) fn open_build(
     options: &DuckOptions,
     snapshot: Option<u64>,
     vended: &str,
+    credentials: Option<&Credentials>,
 ) -> Result<(Connection, (Option<SpillDir>, Share)), VirtualError> {
-    let p = prepare(spec, options, true, snapshot, None)?;
+    let p = prepare(spec, options, true, snapshot, credentials)?;
     p.conn.execute_batch(&p.setup).map_err(classify)?;
     // Never in an error: the statements hold credentials.
     p.conn
@@ -1985,5 +1986,36 @@ mod spill_tests {
         drop(live);
         assert!(!path.exists());
         assert_eq!(sweep_spill(base.path()), (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod build_credentials_tests {
+    use super::*;
+
+    /// A cache build must get the catalog password the serving instance gets, or libpq falls
+    /// back to the process's `PGPASSWORD` and the build is refused by the catalog.
+    #[test]
+    fn cache_build_gets_the_ducklake_catalog_password() {
+        let spec = SourceSpec::DuckLake {
+            catalog: "postgres:dbname=l host=h".into(),
+            data_path: None,
+            snapshot: SnapshotSpec::Latest,
+            s3: None,
+        };
+        let options = DuckOptions {
+            memory_limit_mib: 64,
+            threads: 1,
+            extension_dir: Some(std::env::temp_dir()),
+            spill: None,
+        };
+        let creds = Credentials::DuckLake {
+            pg_password: Some("pw-under-test".into()),
+            s3: None,
+        };
+        let build = prepare(&spec, &options, true, None, Some(&creds)).unwrap();
+        assert!(build
+            .setup
+            .contains("CREATE SECRET (TYPE postgres, PASSWORD 'pw-under-test')"));
     }
 }
