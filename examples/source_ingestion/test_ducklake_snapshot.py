@@ -1,4 +1,4 @@
-"""Real cached-extension tests: uv run --no-project --with duckdb==1.5.5 python
+"""Real cached-extension tests: uv run --no-project --with duckdb==2.0.1 python
 -m unittest examples.source_ingestion.test_ducklake_snapshot -v. Never installs extensions.
 """
 import hashlib

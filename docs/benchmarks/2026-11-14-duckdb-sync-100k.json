@@ -12,7 +12,7 @@
     "host not exclusively reserved"
   ],
   "host": "Darwin arm64",
-  "duckdb": "1.5.5",
+  "duckdb": "2.0.1",
   "neo4j_driver": "5.28.4",
   "binary_sha256": "7e83922cc3850065ac9a58772c89fb4ebb2a6d2c7838545b190230aa39327c3f",
   "runner_sha256": "ce73b455b64f34ccd6678b17f0384e4b08232cb770df8ef6395473d4f72a22ed",

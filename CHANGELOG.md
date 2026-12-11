@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- DuckDB 2.0.1 (DuckLake catalog 1.1): the bundled DuckDB moves from 1.5.5 to
+  2.0.1, so `ducklake` sources open catalogs at version 1.1 (still attached
+  read-only, never migrated). The `duckdb` crate pin is `=1.20001.0`;
+  `arrow-ipc` follows to 60.2.0.
+
 ## 0.38.0-beta.3 — experimental candidate
 
 - Same as 0.38.0-beta.1. Its release and 0.38.0-beta.2 stopped in CI before

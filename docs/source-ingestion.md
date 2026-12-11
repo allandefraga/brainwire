@@ -2,7 +2,7 @@
 
 Python commands below use the environment from [Python setup](python-package.md).
 For DuckDB/DuckLake commands, install the optional reader in that environment:
-`.venv-brainwire/bin/python -m pip install duckdb==1.5.5`.
+`.venv-brainwire/bin/python -m pip install duckdb==2.0.1`.
 
 This is an executable **synthetic integration contract**, not an approved live
 external application schema or a production deployment. It implements the October 9–10
@@ -145,14 +145,14 @@ Observatory identity are unchanged.
 candidate ticket/comment contract. It reads one trusted SELECT from a read-only
 DuckDB file, normalizes every row with the same adapter used by ingestion and
 publishes a new immutable JSONL file. It does not change the Rust dependency tree.
-Tested optional versions are DuckDB **1.5.5** and Python Bolt driver **6.3.0**.
+Tested optional versions are DuckDB **2.0.1** and Python Bolt driver **6.3.0**.
 
 From the repository root, prepare a `source` table/view with the explicit required
 fields above. Adapt [the candidate SQL](../examples/source_ingestion/export_snapshot.sql)
 to your source schema; provider IDs must already be nonempty strings:
 
 ```sh
-uv run --no-project --with duckdb==1.5.5 python -m examples.source_ingestion.export_snapshot \
+uv run --no-project --with duckdb==2.0.1 python -m examples.source_ingestion.export_snapshot \
   --database /private/path/source.duckdb \
   --query-file examples/source_ingestion/export_snapshot.sql \
   --output /private/path/snapshot-001.jsonl \
@@ -198,9 +198,9 @@ with data-path overrides disabled. Catalog/data must already exist and stay
 available for the chosen version. Install optional extensions once, then export:
 
 ```sh
-uv run --no-project --with duckdb==1.5.5 python -c \
+uv run --no-project --with duckdb==2.0.1 python -c \
   "import duckdb; c=duckdb.connect(); c.execute('INSTALL ducklake'); c.execute('INSTALL sqlite'); c.close()"
-uv run --no-project --with duckdb==1.5.5 python -m examples.source_ingestion.export_ducklake_snapshot \
+uv run --no-project --with duckdb==2.0.1 python -m examples.source_ingestion.export_ducklake_snapshot \
   --catalog /private/path/metadata.sqlite --data-path /private/path/managed-data \
   --snapshot-version 2 --query-file examples/source_ingestion/export_ducklake_snapshot.sql \
   --output /private/path/ducklake-snapshot-002.jsonl \
@@ -236,8 +236,8 @@ snapshot remains rebuildable shadow ingestion rather than CDC.
 ```sh
 python3 -m unittest discover -s examples/python -p test_resumable_customers.py
 python3 -m unittest discover -s examples/source_ingestion -p 'test_*.py'
-uv run --no-project --with duckdb==1.5.5 python -m unittest examples.source_ingestion.test_export_snapshot
-uv run --no-project --with duckdb==1.5.5 python -m unittest examples.source_ingestion.test_ducklake_snapshot
+uv run --no-project --with duckdb==2.0.1 python -m unittest examples.source_ingestion.test_export_snapshot
+uv run --no-project --with duckdb==2.0.1 python -m unittest examples.source_ingestion.test_ducklake_snapshot
 .venv-brainwire/bin/python \
   benchmarks/archive/2026-10-10-source-ingestion/acceptance.py --tickets 10000
 .venv-brainwire/bin/python \

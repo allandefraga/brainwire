@@ -29,7 +29,7 @@ refuses keyed relationship types before claiming the source lease; their extra
 identity fields need a different mapping and reconciliation contract.
 The target signature must be visible in the authorized graph schema.
 
-    uv run --no-project --with duckdb==1.5.5 --with neo4j==5.28.6 \\
+    uv run --no-project --with duckdb==2.0.1 --with neo4j==5.28.6 \\
       python -m examples.python.ducklake_sync customers.json \\
       --lake ducklake:sqlite:/data/catalog.sqlite --database crm \\
       --source-id crm-customers --source-identity crm-lake-v1 --workers 10

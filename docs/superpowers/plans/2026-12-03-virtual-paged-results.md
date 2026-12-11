@@ -6,7 +6,7 @@
 
 **Architecture:** The Bolt session and the engine worker already support lazy results (`Run` replies with a deferred count `LAZY_OPEN`, `Pull(n, discard)` returns the next rows). The virtual serve loop (`crates/server/src/virtual_engine.rs`) materialises every result today. A producer thread per RUN takes the virtual transaction, streams DuckDB rows with `SourceTxn::for_each`, converts them with the existing `convert_row` (ACL recheck included) and sends pages through a bounded channel; the serve loop answers PULL from that channel and gets the transaction back when the result ends or is discarded.
 
-**Tech Stack:** Rust, DuckDB 1.5.5 (`duckdb` crate), Bolt engine in `crates/server/src/engine.rs`.
+**Tech Stack:** Rust, DuckDB 2.0.1 (`duckdb` crate), Bolt engine in `crates/server/src/engine.rs`.
 
 **Spec:** [`docs/design/2026-12-02-virtual-graphs.md`](../../design/2026-12-02-virtual-graphs.md) (results must behave like a stored graph's; the query budget applies) and [`docs/design/memory-error-contract.md`](../../design/memory-error-contract.md).
 

@@ -27,7 +27,7 @@ graph LR
 
 ## 1. Build with virtual graphs
 
-DuckDB 1.5.5 is bundled by the `duckdb` crate, so no system DuckDB is needed:
+DuckDB 2.0.1 is bundled by the `duckdb` crate, so no system DuckDB is needed:
 
 ```sh
 cargo build --release -p brainwire-server --features virtual-duckdb --bins
@@ -36,7 +36,7 @@ cargo build --release -p brainwire-server --features virtual-duckdb --bins
 Or use the published `-virtual` image, `ghcr.io/<owner>/brainwire:<tag>-virtual`
 (the `<tag>` is a release tag, for example one starting with `v0.29`). It is the release built with this
 feature: virtual graphs and `vgraph materialize` on top of the plain image, with
-DuckDB 1.5.5 bundled, and the extensions its sources load (`delta`, `httpfs`,
+DuckDB 2.0.1 bundled, and the extensions its sources load (`delta`, `httpfs`,
 `aws`, `azure`, `ducklake`, `sqlite_scanner`, `postgres_scanner`) in
 `/opt/brainwire/duckdb-extensions`, the image's default extension directory:
 fetched when the image is built, never at run time. The plain `<tag>`
@@ -274,11 +274,11 @@ graph LR
 
   **Extensions.** `files` with Delta or remote paths and `ducklake` load DuckDB
   extensions from one directory and never download them at run time. Install the
-  ones the source needs with DuckDB 1.5.5 (the version the server embeds) into
+  ones the source needs with DuckDB 2.0.1 (the version the server embeds) into
   a directory and point the server at it:
 
   ```sh
-  python -m pip install duckdb==1.5.5
+  python -m pip install duckdb==2.0.1
   python - <<'PY'
   import duckdb
   c = duckdb.connect()
@@ -291,7 +291,7 @@ graph LR
   ```
 
   The same key is `server.virtual_duckdb_extension_dir` in the config file. The
-  files end up in `<dir>/v1.5.5/<platform>/<name>.duckdb_extension`. A source
+  files end up in `<dir>/v2.0.1/<platform>/<name>.duckdb_extension`. A source
   with no directory configured is refused with an error naming the key and the
   files it needs: `files` needs `httpfs` (and `aws`, `azure` for those schemes)
   for remote paths and `delta` for Delta tables; `ducklake` needs `ducklake`, the

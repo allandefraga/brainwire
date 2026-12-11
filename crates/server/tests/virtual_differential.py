@@ -20,7 +20,7 @@ is compared again.
 With `--cache` every virtual graph is created with `"cache": true` and the comparison starts only
 once EXPLAIN reports `cache: true` on each, so the corpus runs on the local sorted cache.
 
-Needs `duckdb==1.5.5` (the version the binary embeds) and the neo4j driver. Exit 1 on any
+Needs `duckdb==2.0.1` (the version the binary embeds) and the neo4j driver. Exit 1 on any
 difference.
 """
 import argparse

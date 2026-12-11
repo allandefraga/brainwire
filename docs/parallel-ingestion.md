@@ -5,7 +5,7 @@ Remote Bolt connections require verified TLS: use `bolt+s://` with system
 trust or `--tls-ca /path/to/ca.pem` with a `bolt://` URI. DuckLake subprocesses
 use the same CA configuration. Loopback and SSH tunnels remain available.
 For DuckDB/DuckLake commands, install the optional reader in that environment:
-`.venv-brainwire/bin/python -m pip install duckdb==1.5.5`.
+`.venv-brainwire/bin/python -m pip install duckdb==2.0.1`.
 
 Use this guide to batch graph writes or synchronize a DuckLake table. The
 [direct sync](#ducklake-full-load-then-incremental) loads a pinned snapshot
@@ -451,7 +451,7 @@ catalog or object store adds its own read time.
 ## Reproduce
 
 ```sh
-uv run --no-project --python 3.12 --with duckdb==1.5.5 \
+uv run --no-project --python 3.12 --with duckdb==2.0.1 \
   python -m unittest examples.python.test_ducklake_sync -v
 python3 crates/server/tests/ducklake_sync.py --binary target/debug/brainwire --rows 100000
 python3 crates/server/tests/concurrent_writers.py --binary target/debug/brainwire

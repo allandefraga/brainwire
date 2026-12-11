@@ -4,9 +4,9 @@ Use an immutable/versioned source and a caller-prepared connection with no activ
 transaction and exclusive use during export. SQL is trusted: SELECT validation
 is not a sandbox. A transaction pins DuckDB table reads, but does not pin mutable external Parquet files.
 fetch_rows bounds fetched Python rows, not SQL engine memory or individual values.
-Tested with DuckDB 1.5.5. DuckLake attachment, CDC and deletion synchronization
+Tested with DuckDB 2.0.1. DuckLake attachment, CDC and deletion synchronization
 are outside this example.
-DuckDB is optional: uv run --no-project --with duckdb==1.5.5 python -m
+DuckDB is optional: uv run --no-project --with duckdb==2.0.1 python -m
 examples.source_ingestion.export_snapshot --database source.duckdb --query-file query.sql
 --output snapshot.jsonl
 """

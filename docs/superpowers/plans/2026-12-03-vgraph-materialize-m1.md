@@ -6,7 +6,7 @@
 
 **Architecture:** The virtual crate builds, per mapped table, one DuckDB query that returns each row's canonical identity, a content hash and (on demand) its properties and ACL, using the same conversions the translator uses. The server's offline `materialize` command compares the hashes with the ones kept from the last run in a side DuckDB file, fetches full rows only for changed keys, and writes them straight into the RocksDB store in batched transactions (`merge_node`, `set_node_acl`, `merge_keyed_edge`, `detach_delete`). The hash file is rewritten only after the graph writes commit, so a crash replays idempotent writes.
 
-**Tech Stack:** Rust, DuckDB 1.5.5 (`duckdb` crate, feature `virtual-duckdb`), RocksDB store (`brainwire-store`), Python harness (`crates/server/tests/virtual_differential.py`).
+**Tech Stack:** Rust, DuckDB 2.0.1 (`duckdb` crate, feature `virtual-duckdb`), RocksDB store (`brainwire-store`), Python harness (`crates/server/tests/virtual_differential.py`).
 
 **Spec:** [`docs/design/2026-12-03-materialized-virtual-graphs.md`](../../design/2026-12-03-materialized-virtual-graphs.md) (approved by the owner on 2026-12-03: "evolua tudo"). M1 only; M2 (in-server refresh) and M3 (warehouse sources) are out of scope.
 

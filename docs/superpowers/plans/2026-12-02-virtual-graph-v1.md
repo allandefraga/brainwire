@@ -6,7 +6,7 @@
 
 **Architecture:** A new workspace crate `crates/virtual` (`brainwire-virtual`) holds the mapping model, a SQL/PGQ DDL subset parser, a small SQL AST with a DuckDB renderer, and a translator from the existing Cypher AST (`brainwire_cypher::ast::Query`). The DuckDB source and the executor sit behind the crate feature `duckdb`, so the default workspace build compiles no C++. The server gains the feature `virtual-duckdb`, a registry of virtual graphs under `data_dir/.vgraphs/`, a virtual transaction loop in the engine worker, and `brainwire vgraph create|status|drop`.
 
-**Tech Stack:** Rust 2021 (workspace), `duckdb` crate (bundled, optional), existing `brainwire-core`, `brainwire-cypher`, `brainwire-server`; Python harness using the in-repo `brainwire` client and `duckdb==1.5.5`.
+**Tech Stack:** Rust 2021 (workspace), `duckdb` crate (bundled, optional), existing `brainwire-core`, `brainwire-cypher`, `brainwire-server`; Python harness using the in-repo `brainwire` client and `duckdb==2.0.1`.
 
 **Spec:** [`docs/design/2026-12-02-virtual-graphs.md`](../../design/2026-12-02-virtual-graphs.md), phase **V1 Translate**, sections 1, 2, 4 (V1 pushdown scope), 5, 6, 8.
 
@@ -16,7 +16,7 @@
 - Commits on `codex/virtual-graph-design` as `Allan <hi.allanfraga@gmail.com>`; stage files explicitly; `git diff --cached --check` before each commit; no push.
 - Default build unchanged: `cargo test --workspace --locked --offline`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo fmt --all -- --check` pass **without** any new feature. The `duckdb` dependency is `optional = true`.
 - Feature checks: `cargo test -p brainwire-virtual --features duckdb --locked` and `cargo test -p brainwire-server --features virtual-duckdb --locked`, plus clippy with the same features and `-D warnings`.
-- Pin the `duckdb` crate to the release whose bundled DuckDB equals CI's Python `duckdb==1.5.5`, so one cached DuckLake extension loads in both. If no such crate release exists, bump CI's Python pin to the crate's DuckDB version in the same task.
+- Pin the `duckdb` crate to the release whose bundled DuckDB equals CI's Python `duckdb==2.0.1`, so one cached DuckLake extension loads in both. If no such crate release exists, bump CI's Python pin to the crate's DuckDB version in the same task.
 - No runtime extension download: DuckLake loads only from `server.virtual_duckdb_extension_dir`; `INSTALL`/autoload stay disabled.
 - Every value reaches DuckDB as a bind parameter (`$1…$n`), including Cypher literals. Identifiers come only from the validated mapping and are double-quoted.
 - Virtual graphs are read-only. Writes, `CALL`, and every construct outside the V1 scope return `Neo.ClientError.Statement.NotSupported` with a message naming the construct.

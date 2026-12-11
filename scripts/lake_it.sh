@@ -5,7 +5,7 @@
 # runs the Databricks stand-in (scripts/databricks_mock.py) for Unity Catalog credential vending
 # and Entra tokens, Azurite (bw-lake-azurite-<pid>, host port 10000) for a OneLake-shaped table,
 # runs the lake tests and one hybrid-graph case, and removes the containers. Needs Docker, Python
-# with pyarrow, deltalake and duckdb==1.5.5, and DuckDB 1.5.5 extensions (delta httpfs aws ducklake
+# with pyarrow, deltalake and duckdb==2.0.1, and DuckDB 2.0.1 extensions (delta httpfs aws ducklake
 # postgres_scanner) in ~/.duckdb/extensions (or BRAINWIRE_TEST_FILES_EXTENSION_DIR).
 #
 #   scripts/lake_it.sh                      # Rust tests
@@ -87,9 +87,9 @@ export BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR=$BRAINWIRE_TEST_FILES_EXTENSION_DIR
 # Fail here, not in a test, when an extension is missing (`azure` is the one usually absent).
 EXT_PLATFORM=$("$PY" -c 'import duckdb; print(duckdb.connect().execute("PRAGMA platform").fetchone()[0])')
 for f in delta httpfs aws azure ducklake postgres_scanner; do
-  [ -f "$BRAINWIRE_TEST_FILES_EXTENSION_DIR/v1.5.5/$EXT_PLATFORM/$f.duckdb_extension" ] || {
+  [ -f "$BRAINWIRE_TEST_FILES_EXTENSION_DIR/v2.0.1/$EXT_PLATFORM/$f.duckdb_extension" ] || {
     echo "missing DuckDB extension $f in $BRAINWIRE_TEST_FILES_EXTENSION_DIR; install it with" \
-      "duckdb 1.5.5: SET extension_directory='<dir>'; INSTALL $f" >&2
+      "duckdb 2.0.1: SET extension_directory='<dir>'; INSTALL $f" >&2
     exit 1
   }
 done

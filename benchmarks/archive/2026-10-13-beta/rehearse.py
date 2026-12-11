@@ -1,6 +1,6 @@
 """Run the final four synthetic source/recovery scenarios after the one-hour soak.
 
-Use uv with duckdb==1.5.5 and neo4j==6.3.0. Each child owns disposable data and
+Use uv with duckdb==2.0.1 and neo4j==6.3.0. Each child owns disposable data and
 credentials. This runner only publishes a receipt after successful child exit.
 """
 import argparse

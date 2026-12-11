@@ -2,7 +2,7 @@
 
 Python commands below use the environment from [Python setup](python-package.md).
 For DuckDB/DuckLake commands, install the optional reader in that environment:
-`.venv-brainwire/bin/python -m pip install duckdb==1.5.5`.
+`.venv-brainwire/bin/python -m pip install duckdb==2.0.1`.
 
 `examples/source_ingestion/ducklake_incremental.py` compares two complete
 versions of a local SQLite-backed DuckLake source and writes a resumable JSONL
@@ -68,7 +68,7 @@ from-snapshot digest. Registration cannot merely assert that a baseline was
 applied.
 
 ```sh
-uv run --no-project --with duckdb==1.5.5 python -m examples.source_ingestion.ducklake_incremental export \
+uv run --no-project --with duckdb==2.0.1 python -m examples.source_ingestion.ducklake_incremental export \
   --catalog /absolute/catalog.sqlite --data-path /absolute/managed-data \
   --query-file examples/source_ingestion/export_ducklake_snapshot.sql \
   --source-id tenant-zendesk --from-version 12 --to-version 18 \

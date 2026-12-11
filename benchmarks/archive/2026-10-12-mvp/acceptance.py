@@ -1,6 +1,6 @@
 """Disposable DuckDB -> immutable snapshot -> protected Bolt -> restart acceptance.
 
-Run with optional duckdb==1.5.5 and neo4j==6.3.0. Synthetic data only;
+Run with optional duckdb==2.0.1 and neo4j==6.3.0. Synthetic data only;
 no external source, credentials or existing server is touched.
 """
 import argparse

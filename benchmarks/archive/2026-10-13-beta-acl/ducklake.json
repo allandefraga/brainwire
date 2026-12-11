@@ -3,5 +3,5 @@
   "testsPassed": 11,
   "skipped": 0,
   "binarySha256": "843054cdc5d0a4eb78ba23642382824e54758bcff5c2c92bfb795e17eeb5dd00",
-  "source": "DuckDB 1.5.5 / real DuckLake engine, synthetic managed-Parquet fixtures"
+  "source": "DuckDB 2.0.1 / real DuckLake engine, synthetic managed-Parquet fixtures"
 }

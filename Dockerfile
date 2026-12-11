@@ -29,8 +29,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM rust:1.98.1-bookworm AS duckdb-extensions
 ARG FEATURES=""
 ARG TARGETARCH
-# The DuckDB the `duckdb` crate bundles (Cargo.lock: duckdb 1.10505.0 is DuckDB 1.5.5).
-ARG DUCKDB_VERSION=1.5.5
+# The DuckDB the `duckdb` crate bundles (Cargo.lock: duckdb 1.20001.0 is DuckDB 2.0.1).
+ARG DUCKDB_VERSION=2.0.1
 RUN mkdir -p /ext && case ",$FEATURES," in *,virtual-duckdb,*) \
       dir="/ext/v$DUCKDB_VERSION/linux_$TARGETARCH" && mkdir -p "$dir" && \
       for e in delta httpfs aws azure ducklake sqlite_scanner postgres_scanner; do \

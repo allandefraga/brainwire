@@ -15,7 +15,7 @@ type Res<T> = Result<T, TranslateError>;
 pub(crate) const MAX_COMBINATIONS: usize = 64;
 /// Table references summed over the selects of every union in one query. DuckDB keeps about
 /// 1 MiB per scan and hash join of such a plan however small the tables are (measured
-/// 2026-12-03 with DuckDB 1.5.5 and 2 threads on the per-type test fixture: 125 references
+/// 2026-12-03 with DuckDB 2.0.1 and 2 threads on the per-type test fixture: 125 references
 /// needed at most 155 MiB, 448 needed 322 MiB), so 150 keeps the worst accepted union well
 /// inside the default 1 GiB `virtual_duckdb_memory_mib`.
 pub(crate) const MAX_UNION_TABLE_REFS: usize = 150;

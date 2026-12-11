@@ -5,7 +5,7 @@
 # feed). Seeds both with synthetic data, runs the Rust tests (live reads, hybrid graphs and
 # vgraph materialize), checks from the PostgreSQL log that the client only ever used the simple query protocol
 # (no extended protocol, so no binary results, and no COPY), and removes everything.
-# Needs Docker and Python with duckdb==1.5.5 and pyarrow.
+# Needs Docker and Python with duckdb==2.0.1 and pyarrow.
 #
 #   scripts/warehouse_it.sh
 #

@@ -11,7 +11,7 @@ the next id, so a test that appends reads its own table and the others keep fixe
 
 Reads LAKE_S3_ENDPOINT (host:port), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and the libpq
 variables (PGHOST, PGPORT, PGUSER, PGPASSWORD) from the environment; scripts/lake_it.sh sets them.
-Needs pyarrow, deltalake and duckdb==1.5.5 (the extensions in ~/.duckdb/extensions).
+Needs pyarrow, deltalake and duckdb==2.0.1 (the extensions in ~/.duckdb/extensions).
 Everything written here is synthetic.
 """
 import decimal

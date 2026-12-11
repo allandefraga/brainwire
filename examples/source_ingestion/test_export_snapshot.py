@@ -1,4 +1,4 @@
-"""Optional real DuckDB tests: uv run --no-project --with duckdb==1.5.5 python
+"""Optional real DuckDB tests: uv run --no-project --with duckdb==2.0.1 python
 -m unittest examples.source_ingestion.test_export_snapshot -v
 """
 from contextlib import redirect_stderr

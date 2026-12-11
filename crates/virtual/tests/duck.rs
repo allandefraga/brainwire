@@ -585,6 +585,18 @@ fn ducklake_snapshot_is_pinned() {
         data.display()
     ))
     .unwrap();
+    // DuckDB 2.0 creates catalog version 1.1; the reader below must open it (read-only).
+    let version: String = w
+        .query_row(
+            &format!(
+                "SELECT value FROM sqlite_scan('{}', 'ducklake_metadata') WHERE key = 'version'",
+                meta_file.display()
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "1.1");
     let spec = SourceSpec::DuckLake {
         catalog: meta.clone(),
         data_path: Some(data.display().to_string()),

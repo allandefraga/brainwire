@@ -1,6 +1,6 @@
 {
   "synthetic": true,
-  "duckdb": "1.5.5",
+  "duckdb": "2.0.1",
   "driver": "6.3.0",
   "binary_sha256": "1c17dbf01accf788202a6a93b0181439dda15b8c2f83512be2658e21693fd2d2",
   "fixture": {

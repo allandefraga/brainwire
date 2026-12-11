@@ -347,7 +347,7 @@ sequenceDiagram
   refuses temporary tables), joined to the link table. The table is created
   with the transaction's temporary macro, before its `BEGIN TRANSACTION`, so
   `SourceTxn::restart` keeps it. Binding a list of 10,000 strings took 4.5 to
-  8.4 seconds in DuckDB 1.5.5, against 92 ms through Arrow into a temporary
+  8.4 seconds in DuckDB 2.0.1, against 92 ms through Arrow into a temporary
   table (spike). Keys are converted to the column's type; a stored key that
   does not parse as that type matches nothing.
 - Streams the fragment's rows (DuckDB streaming, as today), rechecks every
@@ -505,7 +505,7 @@ M1, with `unsupported on a hybrid graph: <construct>`:
 
 Question: what does the virtual side of one stored-to-virtual hop cost as a
 function of the number of stored keys in a batch, and how should keys reach
-DuckDB? Python with DuckDB 1.5.5 (the version Brainwire bundles), 2 threads,
+DuckDB? Python with DuckDB 2.0.1 (the version Brainwire bundles), 2 threads,
 1 GiB, on a 1,000,000-row edge table joined to a 1,000,000-row node table
 (UUID keys, one row per key), read in place from DuckDB files. "Sorted copy"
 is the layout of the [local cache](../virtual-graphs.md#13-local-cache): the

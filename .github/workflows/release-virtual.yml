@@ -159,7 +159,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install the acceptance drivers
-        run: python -m pip install neo4j==5.28.4 duckdb==1.5.5
+        run: python -m pip install neo4j==5.28.4 duckdb==2.0.1
 
       - name: Verify the exact image serves, materializes and refuses writes
         timeout-minutes: 15

@@ -1,7 +1,7 @@
 """DuckLake partition reads, change collapse and validation (no server needed).
 
 Needs duckdb with cached ducklake/sqlite extensions; skips otherwise:
-    uv run --no-project --with duckdb==1.5.5 python -m unittest examples.python.test_ducklake_sync -v
+    uv run --no-project --with duckdb==2.0.1 python -m unittest examples.python.test_ducklake_sync -v
 """
 import contextlib
 import datetime

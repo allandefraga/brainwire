@@ -52,7 +52,7 @@ From the repository checkout, set up Python and the optional reader:
 
 ```sh
 python3 scripts/setup_python.py
-.venv-brainwire/bin/python -m pip install duckdb==1.5.5
+.venv-brainwire/bin/python -m pip install duckdb==2.0.1
 mkdir -p ./sync-state
 chmod 700 ./sync-state
 .venv-brainwire/bin/python -m examples.python.duckdb_sync customers.json \

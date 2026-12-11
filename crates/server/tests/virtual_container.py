@@ -4,7 +4,7 @@ Run against an image built with `--build-arg FEATURES=virtual-duckdb`:
 
     python virtual_container.py --image brainwire:virtual
 
-Needs `docker`, Python `duckdb==1.5.5` and `neo4j`. It creates and removes only
+Needs `docker`, Python `duckdb==2.0.1` and `neo4j`. It creates and removes only
 its own uniquely named container, volume and temporary directory. It writes a
 small DuckDB file and a directory of per-table files, mounts them read-only,
 creates one virtual graph for each, materializes both into stored graphs, serves
@@ -210,7 +210,7 @@ def run(image):
             assert all(t["dangling"] == 0 for t in report["tables"].values()), report
         # The bundled extensions, loaded with no network: a Delta table through `delta`.
         arch = docker("image", "inspect", image, "--format", "{{.Architecture}}").stdout.strip()
-        ext = f"/opt/brainwire/duckdb-extensions/v1.5.5/linux_{arch}"
+        ext = f"/opt/brainwire/duckdb-extensions/v2.0.1/linux_{arch}"
         docker("run", "--rm", "--entrypoint", "/bin/sh", image, "-c",
                " && ".join(f"test -s {ext}/{e}.duckdb_extension" for e in BUNDLED))
         docker("run", "--rm", "--network", "none", *mounts, *ENV, image,

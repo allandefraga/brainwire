@@ -33,7 +33,7 @@ fn ext_dir() -> Option<PathBuf> {
 
 /// DuckDB appends `<version>/<platform>`; any platform directory will do.
 fn has_extension(dir: &Path, name: &str) -> bool {
-    std::fs::read_dir(dir.join("v1.5.5")).is_ok_and(|platforms| {
+    std::fs::read_dir(dir.join("v2.0.1")).is_ok_and(|platforms| {
         platforms
             .flatten()
             .any(|p| p.path().join(format!("{name}.duckdb_extension")).exists())
