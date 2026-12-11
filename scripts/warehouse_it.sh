@@ -9,12 +9,15 @@
 #
 #   scripts/warehouse_it.sh
 #
-# PG_IMAGE overrides the image.
+# PG_IMAGE overrides the image. VIRTUAL_FEATURES/SERVER_FEATURES pick the DuckDB build.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 PG_IMAGE=${PG_IMAGE:-postgres:16.6}
 PY=${WAREHOUSE_PY:-${LAKE_PY:-python3}}
+# The bundled DuckDB by default; CI passes the `-engine` features (prebuilt libduckdb).
+VIRTUAL_FEATURES=${VIRTUAL_FEATURES:-duckdb}
+SERVER_FEATURES=${SERVER_FEATURES:-virtual-duckdb}
 # Throwaway values for throwaway stand-ins, generated per run.
 # PGHOST and DATABRICKS_HOST name the only hosts the secrets may go to.
 export PGUSER=postgres PGHOST=127.0.0.1
@@ -58,21 +61,34 @@ export DATABRICKS_HOST=http://$WH_DATABRICKS_HOST
 export BRAINWIRE_WAREHOUSE_IT=required
 
 LOG=$WORK/test.log
-# A skipped test passes silently in cargo's summary: fail the run if any test skipped.
-cargo test -p brainwire-virtual --features duckdb --locked --test warehouse -- --test-threads=1 \
-  --nocapture 2>&1 | tee "$LOG"
-cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
+# With cargo-nextest each test runs in a process of its own, in parallel, and the `ci` profile
+# (.config/nextest.toml) kills and names a test that hangs. Without it, cargo test.
+# tests <threads or ""> <cargo args> -- <filters>
+tests() {
+  local threads=$1
+  shift
+  if cargo nextest --version >/dev/null 2>&1; then
+    cargo nextest run --locked --profile ci --no-tests fail ${threads:+--test-threads "$threads"} \
+      --success-output final --failure-output final "$@"
+  else
+    cargo test --locked "$@" ${threads:+--test-threads="$threads"} --nocapture
+  fi
+}
+# A skipped test passes silently in the summary: fail the run if any test skipped.
+# The live warehouse reads share one seeded schema and the mock's knobs: one at a time.
+tests 1 -p brainwire-virtual --features "$VIRTUAL_FEATURES" --test warehouse -- 2>&1 | tee "$LOG"
+tests "" -p brainwire-server --features "$SERVER_FEATURES" --bin brainwire -- \
   hybrid_tests::oracle_redshift hybrid_tests::oracle_databricks \
   hybrid_tests::a_warehouse_bind_join hybrid_tests::paged_oracle_ \
-  hybrid_tests::warehouse_ online_admin_tests::warehouse_ --nocapture 2>&1 | tee -a "$LOG"
+  hybrid_tests::warehouse_ online_admin_tests::warehouse_ 2>&1 | tee -a "$LOG"
 # vgraph materialize from both warehouses, in a process of its own: its fixtures set the live
 # row cap to 2 (a copy ignores it), which would fail the live tests above.
-cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
-  materialize::tests::warehouse_ materialize::tests::a_warehouse_ --nocapture 2>&1 | tee -a "$LOG"
+tests "" -p brainwire-server --features "$SERVER_FEATURES" --bin brainwire -- \
+  materialize::tests::warehouse_ materialize::tests::a_warehouse_ 2>&1 | tee -a "$LOG"
 # The row cap is process-wide: these tests (all with the same cap) run in a process of their own.
-cargo test -p brainwire-server --features virtual-duckdb --locked --bin brainwire -- \
-  engine::hybrid_tests::capped_ --nocapture 2>&1 | tee -a "$LOG"
-! grep -q '^skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
+tests "" -p brainwire-server --features "$SERVER_FEATURES" --bin brainwire -- \
+  engine::hybrid_tests::capped_ 2>&1 | tee -a "$LOG"
+! grep -Eq '(^|[[:space:]])skipped:' "$LOG" || { echo "a warehouse test skipped" >&2; exit 1; }
 
 # Only the simple query protocol: the extended protocol logs `execute`, `bind` or `parse`
 # lines, and nothing may COPY. psql seeding uses simple queries too.

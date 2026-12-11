@@ -1,0 +1,9 @@
+# cargo-nextest profiles. CI runs the virtual-graph suites with `--profile ci`: every test in
+# a process of its own, in parallel, and a test that runs past the limit is killed and named
+# instead of stalling the job until its timeout.
+[profile.ci]
+slow-timeout = { period = "60s", terminate-after = 15 }
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
