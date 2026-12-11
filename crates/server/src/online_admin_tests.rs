@@ -395,9 +395,9 @@ fn warehouse_online_credentials_per_graph_and_after_a_restart() {
     assert_eq!(ok(&mut admin, Some("rs"), ORDERS, &[]), ["[Int(9)]"]);
     let list = ok(&mut admin, None, "CALL dbms.vgraph.list()", &[]);
     assert!(
-        list.contains(
-            &r#"[String("rs"), String("redshift"), String("ok"), String("present")]"#.into()
-        ),
+        list.iter().any(|r| r.starts_with(
+            r#"[String("rs"), String("redshift"), String("ok"), String("present"), String(""#
+        )),
         "{list:?}"
     );
     // Never on disk.
