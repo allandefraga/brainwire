@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod db;
 pub mod fulltext;
 pub mod graph;
+pub mod housekeeping;
 mod relationship_index;
 pub mod replicated_apply;
 pub mod txn;

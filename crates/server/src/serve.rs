@@ -84,6 +84,7 @@ pub fn run(
             databases.start_index_workers();
             (None, databases)
         };
+        crate::housekeeping::start(&databases);
         if !crate::process_memory::init_allocator() {
             eprintln!("warning: allocator background decay unavailable; idle memory returns only on activity");
         }
@@ -225,6 +226,8 @@ fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, S
 }
 
 fn close_stores(stores: Arc<Databases>) {
+    // A running housekeeping pass stops at its next step and lets the stores go.
+    stores.housekeeping().stop();
     // ponytail: fixed bound; a running engine call honours query_timeout_ms cooperatively.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while Arc::strong_count(&stores) > 1 {

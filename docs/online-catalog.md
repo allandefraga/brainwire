@@ -97,4 +97,5 @@ Relationship properties cannot be dropped.
 - `SHOW INDEXES` alone is an alias for `CALL db.indexes()`. The limited
   `SHOW INDEXES YIELD ... WHERE ... RETURN` form exposes projected index
   metadata; see the [Cypher guide](local-cypher.md) for supported fields.
-- Labels and relationship types cannot be dropped online.
+- Labels and relationship types are dropped online only when they have no
+  data: see [housekeeping](guides/housekeeping.md) (`dbms.housekeeping.dropLabel`).

@@ -104,6 +104,18 @@ impl Online {
         };
     }
 
+    /// Forgets the credentials and failures of graphs no longer defined; returns how many.
+    fn forget_undefined(&self, defined: &std::collections::BTreeSet<String>) -> u64 {
+        let mut all = self.credentials.write().unwrap_or_else(|p| p.into_inner());
+        let before = all.len();
+        all.retain(|name, _| defined.contains(name));
+        self.failed
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|name, _| defined.contains(name));
+        (before - all.len()) as u64
+    }
+
     /// How an attachment reopens a graph that failed: today's definition and credentials.
     pub(super) fn opener(&self, data_dir: &Path) -> Opener {
         let (data_dir, credentials, serving) = (
@@ -148,6 +160,39 @@ fn status_of(why: &str) -> &'static str {
 }
 
 impl Databases {
+    /// Virtual-graph housekeeping (docs/guides/housekeeping.md): cache snapshots and spill
+    /// directories no source uses, and the credentials of graphs dropped meanwhile (by
+    /// `vgraph drop` beside the server). `(routine, (items, bytes, detail))` per routine.
+    pub(crate) fn sweep_virtual(&self) -> Vec<(&'static str, (u64, u64, String))> {
+        let Some((options, cache_root)) = self.online.serving.as_ref() else {
+            return vec![];
+        };
+        let (cache, cache_bytes) = brainwire_virtual::sweep_cache(cache_root);
+        let (spill, spill_bytes) = options.spill.as_ref().map_or((0, 0), |(base, _)| {
+            brainwire_virtual::duck::sweep_spill(base)
+        });
+        let credentials = {
+            let _admin = self.admin();
+            match brainwire_virtual::catalog::load_catalog(&self.data_dir) {
+                Ok(loaded) => {
+                    let defined = loaded
+                        .ok
+                        .iter()
+                        .map(|(n, _)| n.clone())
+                        .chain(loaded.invalid.iter().map(|(n, _)| n.clone()))
+                        .collect();
+                    self.online.forget_undefined(&defined)
+                }
+                Err(_) => 0,
+            }
+        };
+        vec![
+            ("vgraph_cache", (cache, cache_bytes, String::new())),
+            ("vgraph_spill", (spill, spill_bytes, String::new())),
+            ("vgraph_credentials", (credentials, 0, String::new())),
+        ]
+    }
+
     fn admin(&self) -> std::sync::MutexGuard<'_, ()> {
         self.online.admin.lock().unwrap_or_else(|p| p.into_inner())
     }

@@ -1,5 +1,6 @@
 //! `dbms.vgraph.*` and `db.hybrid.*`: online administration of virtual graphs and attachments
-//! (docs/hybrid-graphs.md, Online administration). The server runs them, not the Cypher engine:
+//! (docs/hybrid-graphs.md, Online administration), and `dbms.housekeeping.*`
+//! (docs/guides/housekeeping.md). The server runs them, not the Cypher engine:
 //! only one `CALL`, optionally with `YIELD`, is accepted, by instance admins (or an
 //! unprotected development server). A change takes effect at once, whatever the transaction
 //! does next; running transactions keep the graphs they began with.
@@ -13,6 +14,10 @@ use std::collections::BTreeMap;
 
 use crate::databases::Databases;
 
+#[cfg(not(feature = "virtual-duckdb-engine"))]
+const PROCEDURES: [(&str, &[&str]); 0] = [];
+
+#[cfg(feature = "virtual-duckdb-engine")]
 const PROCEDURES: [(&str, &[&str]); 7] = [
     ("dbms.vgraph.create", &["name", "status"]),
     ("dbms.vgraph.drop", &["name"]),
@@ -60,6 +65,7 @@ fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineErro
     }
 }
 
+#[cfg(feature = "virtual-duckdb-engine")]
 fn text(v: &Value, what: &str) -> Result<String, EngineError> {
     match v {
         Value::Str(s) => Ok(s.clone()),
@@ -67,6 +73,7 @@ fn text(v: &Value, what: &str) -> Result<String, EngineError> {
     }
 }
 
+#[cfg(feature = "virtual-duckdb-engine")]
 fn strings(v: &Value, what: &str) -> Result<BTreeMap<String, String>, EngineError> {
     let Value::Map(m) = v else {
         return Err(argument(format!("{what} must be a map")));
@@ -80,10 +87,12 @@ fn strings(v: &Value, what: &str) -> Result<BTreeMap<String, String>, EngineErro
         .collect()
 }
 
+#[cfg(feature = "virtual-duckdb-engine")]
 fn s(v: impl Into<String>) -> PackValue {
     PackValue::String(v.into())
 }
 
+#[cfg(feature = "virtual-duckdb-engine")]
 fn names(v: Vec<String>) -> PackValue {
     PackValue::List(v.into_iter().map(PackValue::String).collect())
 }
@@ -98,7 +107,10 @@ pub(super) fn call(
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
     // Only gates the parse; the syntax tree decides.
-    if !query.contains("dbms.vgraph.") && !query.contains("db.hybrid.") {
+    if !query.contains("dbms.vgraph.")
+        && !query.contains("db.hybrid.")
+        && !query.contains("dbms.housekeeping.")
+    {
         return None;
     }
     let parsed = brainwire_cypher::parse(query).ok()?;
@@ -109,7 +121,11 @@ pub(super) fn call(
             .chain(parsed.unions.iter().flat_map(|(_, part)| part))
     };
     let (name, columns) = clauses().find_map(|c| match c {
-        Clause::Call { name, .. } => PROCEDURES.iter().find(|(p, _)| p == name).copied(),
+        Clause::Call { name, .. } => PROCEDURES
+            .iter()
+            .chain(crate::housekeeping::PROCEDURES.iter())
+            .find(|(p, _)| p == name)
+            .copied(),
         _ => None,
     })?;
     Some(run(
@@ -156,6 +172,7 @@ fn run(
         .iter()
         .map(|a| value(a, params))
         .collect::<Result<_, _>>()?;
+    #[cfg(feature = "virtual-duckdb-engine")]
     let arity = |range: std::ops::RangeInclusive<usize>| {
         if range.contains(&args.len()) {
             Ok(())
@@ -172,6 +189,10 @@ fn run(
         }
     };
     let rows: Vec<Vec<PackValue>> = match name {
+        name if name.starts_with("dbms.housekeeping.") => {
+            crate::housekeeping::procedure(name, &args, databases, graph).map_err(failed)?
+        }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.create" => {
             arity(2..=3)?;
             let vgraph = text(&args[0], "name")?;
@@ -198,12 +219,14 @@ fn run(
                 .map_err(failed)?;
             vec![vec![s(vgraph), s(status)]]
         }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.drop" => {
             arity(1..=1)?;
             let vgraph = text(&args[0], "name")?;
             databases.vgraph_drop(&vgraph).map_err(failed)?;
             vec![vec![s(vgraph)]]
         }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.list" => {
             arity(0..=0)?;
             databases
@@ -221,6 +244,7 @@ fn run(
                 })
                 .collect()
         }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.setCredentials" => {
             arity(2..=2)?;
             let vgraph = text(&args[0], "name")?;
@@ -230,6 +254,7 @@ fn run(
                 .map_err(failed)?;
             vec![vec![s(vgraph), s(status)]]
         }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "db.hybrid.attach" => {
             arity(1..=1)?;
             let definition = text(&args[0], "definition (a JSON string)")?;
@@ -238,12 +263,16 @@ fn run(
                 .map_err(failed)?;
             vec![vec![s(graph), names(attached)]]
         }
+        #[cfg(feature = "virtual-duckdb-engine")]
         "db.hybrid.detach" => {
             arity(1..=1)?;
             let vgraph = text(&args[0], "vgraphName")?;
             let attached = databases.hybrid_detach(graph, &vgraph).map_err(failed)?;
             vec![vec![s(graph), names(attached)]]
         }
+        #[cfg(not(feature = "virtual-duckdb-engine"))]
+        _ => return Err(failed(format!("{name} needs virtual graph support"))),
+        #[cfg(feature = "virtual-duckdb-engine")]
         _ => {
             arity(0..=0)?;
             databases
