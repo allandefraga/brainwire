@@ -1,4 +1,4 @@
-# Warehouse sources: Redshift and Databricks, read live
+# Warehouse sources: Redshift and Databricks, read live (plus Unity Catalog and Fabric)
 
 A virtual graph can read Amazon Redshift and Databricks SQL **live**: no export,
 no sync. Each Cypher statement is translated to DuckDB SQL as for any
@@ -548,7 +548,8 @@ Limits:
 - A Redshift result is buffered whole by the client before it can be charged, and
   a Databricks result is charged per fetched part (one statement, or one part of a
   split `IN` list) once it has arrived: the per-scan byte limit (`server.virtual_duckdb_memory_mib`) is what bounds that one buffer.
-- No IAM authentication for Redshift; no Unity Catalog credential vending.
+- No IAM authentication for Redshift. Unity Catalog credential vending (kind
+  `unity`) reads S3 locations only; Azure and GCS locations are refused.
 - Verified against PostgreSQL 16 standing in for Redshift and a local mock of
   the Databricks API, with Delta versions, history and a change data feed
   (`scripts/warehouse_it.sh`, run in CI), not against a real cluster or

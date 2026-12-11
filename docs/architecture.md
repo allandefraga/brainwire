@@ -75,6 +75,12 @@ label, a traversal depth or an application-visible historical revision.
 3. Background compaction merges SST contents and writes replacement files.
    Obsolete files can be removed when RocksDB no longer needs them.
 
+A [housekeeping](guides/housekeeping.md) thread also flushes idle databases (so
+a restart replays a short WAL) and compacts families with many L0 files or
+tombstones. [Durability](durability.md) covers the WAL, and
+[reading the status panel](guides/status-panel.md) shows each stage live
+(`CALL db.storage()`).
+
 The code uses RocksDB's default leveled compaction style. Newly flushed files
 enter **L0**, where key ranges can overlap. Within **L1 and later levels**, SST
 key ranges do not overlap within a level; ranges can still overlap across

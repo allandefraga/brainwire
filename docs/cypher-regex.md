@@ -1,4 +1,4 @@
-# Cypher regular-expression predicate candidate
+# Cypher regular-expression predicate
 
 `text =~ pattern` matches the entire string. Null or non-string operands
 produce null, consistent with the existing Cypher string predicates. The

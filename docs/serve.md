@@ -79,9 +79,10 @@ administration or local queries against that same data:
 | --- | --- |
 | Python Bolt queries and mutations | `brainwire db create NAME --ontology FILE` |
 | Connected `brainwire shell --connect IP:PORT --graph NAME` | `brainwire db check NAME` |
-| `CALL db.schema()`, `db.indexes()`, `db.memory()` | `brainwire db schema NAME --json`, `db metrics NAME --json` |
+| `CALL db.schema()`, `db.indexes()`, `db.memory()`, `db.storage()` (admin) | `brainwire db schema NAME --json`, `db metrics NAME --json` |
 | Admin-only online `CALL db.checkpoint(name)` when configured | `brainwire cypher --database DIRECTORY --query QUERY` |
 | Online supported catalog/index procedures | `brainwire shell --overview` |
+| Admin-only `dbms.vgraph.*`, `db.hybrid.*` ([online administration](hybrid-graphs.md#online-administration)) and `dbms.housekeeping.*` ([housekeeping](guides/housekeeping.md)) | `brainwire vgraph create/drop`, `brainwire hgraph attach/detach` (stop the server first) |
 
 `db create` is an offline command and refuses to replace an existing graph.
 Database selection over Bolt chooses an existing named graph. Online checkpoint
@@ -138,11 +139,13 @@ guarantee. This check applies to the opened file, including mounted symlinks.
 brainwire shell --connect 127.0.0.1:7687 --graph default
 ```
 
-Use `Tab` or `1`–`4` for Ontology, Memory, Indexes and Graph, `r` to refresh,
-`?` for help and `q` to quit. The Graph pane needs a source and outgoing type
-selection. See [the connected workspace](connected-status.md).
+Use `Tab` or `1`–`5` for Ontology, Memory, Indexes, Graph and Disk, `r` to
+refresh, `?` for help and `q` to quit. The Graph pane needs a source and
+outgoing type selection. See [the connected workspace](connected-status.md) and
+[reading the status panel](guides/status-panel.md).
 
-Memory reads query-reservation counters and requires instance-administrator
+Memory reads query-reservation counters and process RSS, and Disk reads
+`CALL db.storage()`; both require instance-administrator
 permission as well as graph read access. Ordinary graph readers can still use
 other authorized panes. The connected TUI is read-only; `shell --demo` is a
 separate synthetic demonstration and `shell --overview` requires the server to

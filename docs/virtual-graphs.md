@@ -1,17 +1,20 @@
-# Virtual graphs over DuckDB, DuckLake, Parquet and Delta
+# Virtual graphs over lakehouse and warehouse tables
 
 A virtual graph is a named, read-only graph whose nodes and relationships are
-rows of tables that stay where they are. Brainwire translates each Cypher query
-into one DuckDB SQL statement, runs it against the source and returns the rows
-over Bolt. Nothing is copied into a stored graph, so there is no sync to run
+rows of tables that stay where they are: DuckDB, DuckLake, Parquet and Delta
+files, Unity Catalog and Fabric Delta tables, or a live Redshift or Databricks
+warehouse. Brainwire translates each Cypher query into one DuckDB SQL
+statement, runs it against the source and returns the rows over Bolt. Nothing is copied into a stored graph, so there is no sync to run
 and no second copy to keep current.
 
 This is experimental (beta). It is **read-only**, runs **pushdown
 queries only** (no local topology index yet), and exists only in a build with
 the `virtual-duckdb` feature: the default build and the plain published image have no
 virtual graphs ([use the `-virtual` image or build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
-do not. Create or drop a graph, then **restart the server**; definitions load at
-start. Results stream from DuckDB and are materialised per query within the
+do not. Definitions load at start; a running server also creates, replaces and
+drops them online with `CALL dbms.vgraph.create/drop` (see
+[online administration](hybrid-graphs.md#online-administration)), while the
+`vgraph` CLI changes the stored definition and needs a restart. Results stream from DuckDB and are materialised per query within the
 query budget. Brainwire never downloads DuckDB extensions at run time. Measured numbers are in section 10; not every target in the
 [design](design/2026-12-02-virtual-graphs.md) is measured.
 
@@ -119,6 +122,8 @@ graph LR
   D["duckdb: a directory<br/>file.schema.table"] --> V
   L["ducklake: catalog + data path<br/>pinned snapshot"] --> V
   P["files: Parquet and Delta<br/>local or object storage<br/>pinned file list / version"] --> V
+  U["unity / fabric: Delta tables in place<br/>vended or Entra credentials<br/>pinned version"] --> V
+  W["redshift / databricks: live<br/>SQL warehouse, filters pushed<br/>one snapshot per transaction"] --> V
 ```
 
 - **One DuckDB file:** `{"kind":"duckdb","path":"/data/shop.duckdb"}`. Tables
@@ -258,7 +263,8 @@ graph LR
   **Databricks.** A Delta table is read directly from its storage location by
   DuckDB's Delta reader, with no SQL warehouse compute. Storage credentials come from the
   host's credential chain. Point `path` at the table's storage root (the folder
-  that holds `_delta_log/`), not at a Unity Catalog name.
+  that holds `_delta_log/`), not at a Unity Catalog name; to name the table in
+  Unity Catalog instead, use kind `unity`.
 
   | Delta feature | Status |
   | --- | --- |
@@ -270,7 +276,7 @@ graph LR
   | Column mapping mode `name` | verified |
   | Version pinning per transaction | verified: a commit written mid-transaction is not seen |
   | Column mapping mode `id`, row tracking, type widening, liquid clustering, path-based deletion vector files | not verified |
-  | Unity Catalog managed tables with a vended credential | not supported: use the storage path and the host's credentials |
+  | Unity Catalog tables with a vended credential | use kind `unity` (see [warehouse sources](warehouse-sources.md#unity-catalog-without-a-sql-warehouse)); a `files` source reads the storage path with the host's credentials |
   | Reader features the bundled `delta` extension does not handle | the read fails with the extension's error, never with partial rows (not tested per feature) |
 
   **Verified against.** Every row of the tables above marked verified, the
@@ -369,8 +375,10 @@ columns, and reports dangling edges. Relative source paths (the DuckDB file, a
 DuckLake catalog file and a local data path) are resolved against the directory
 `create` runs in and stored as absolute paths. Definitions are stored in
 `data_dir/.vgraphs/`; a virtual graph and a stored graph cannot share a name
-(`db create` and `vgraph create` both refuse). Restart the server after
-`create` or `drop`.
+(`db create` and `vgraph create` both refuse). Restart the server after the CLI's
+`create` or `drop`, or change a running server with
+`CALL dbms.vgraph.create(name, mappingJson)` and `dbms.vgraph.drop(name)`
+(instance admins; [online administration](hybrid-graphs.md#online-administration)).
 
 `list` prints each graph's source kind, `governed` and `cache` flags and
 counts without opening any source; `show` prints one JSON document, `{"mapping": ..., "status": ...}`: the stored
@@ -977,9 +985,10 @@ DuckDB file in the private scratch directory, under the same DuckDB limits.
   (about 64 bytes plus its key) until the result ends, and these count toward
   the per-query memory limit: a result returning more distinct entities than the
   limit allows fails with the memory error instead of growing the server.
-- Graphs are loaded at server start; the source must be a DuckDB file, a
-  directory of DuckDB files, a DuckLake catalog, Parquet and Delta files
-  (`files`), or a live Redshift or Databricks connection
+- Graphs are loaded at server start (or created online); the source must be a
+  DuckDB file, a directory of DuckDB files, a DuckLake catalog, Parquet and
+  Delta files (`files`), Unity Catalog (`unity`) or Fabric OneLake (`fabric`)
+  Delta tables, or a live Redshift or Databricks connection
   ([warehouse sources](warehouse-sources.md)). Iceberg is not implemented.
 - On a hybrid graph, a stored node reached from several virtual sources (for
   example `MATCH (o:Order)-->(c:Customer)<--(t:Ticket) RETURN count(DISTINCT c)`)

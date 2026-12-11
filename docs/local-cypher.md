@@ -215,8 +215,10 @@ equal; otherwise it returns `a`. Comparisons that evaluate to unknown, such as
 
 **Procedures.** `db.labels`, `db.relationshipTypes`, `db.propertyKeys`,
 `dbms.components`, `db.schema`, `db.indexes`, `db.commitState`,
-`db.checkpoint`, `db.memory`, `db.setNodeAcl(s)`, `db.nodeAcls`, `db.assertNodeState`,
-`graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
+`db.checkpoint`, `db.memory`, `db.storage`, `db.setNodeAcl(s)`, `db.nodeAcls`, `db.assertNodeState`,
+the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
+`dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
+and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
 `graph.reachable`, `graph.shortestPath` and `knowledge.rank`. See
 [sparse analytics](sparse-analytics.md) and
 [explainable knowledge ranking](knowledge-ranking.md).
