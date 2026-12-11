@@ -481,53 +481,105 @@ pub(crate) fn quote(s: &str) -> String {
 }
 
 /// `ReadVisibility::is_visible` as a plain SQL expression over the `bw_visible` macro arguments
-/// (`a` allow, `b` deny, `c` connector ids), so DuckDB evaluates it vectorized, pushes it into
-/// the scan and, for a remote source, into the remote query. `None` keeps the Rust function:
-/// document grants (rare) and empty strings, which validated ACL lists never hold.
+/// (`a` allow, `b` deny, `c` connector ids, `d` source table, `e` sources, `f` document row),
+/// so DuckDB evaluates it vectorized, pushes it into the scan and, for a remote source, into
+/// the remote query. `None` keeps the Rust function: empty strings, which validated lists never
+/// hold.
 fn visible_sql(v: &ReadVisibility) -> Option<String> {
     let lists = [&v.principals, &v.open_connectors];
-    if v.knowledge_grants.is_some()
-        || lists.iter().any(|l| l.iter().any(String::is_empty))
+    if lists.iter().any(|l| l.iter().any(String::is_empty))
         || v.allowed_connectors.iter().flatten().any(String::is_empty)
+        || v.knowledge_grants.iter().flatten().any(String::is_empty)
     {
         return None;
     }
-    if v.deny_all || (!v.allow_all && v.principals.is_empty()) {
+    if v.deny_all {
         return Some("false".into());
-    }
-    if v.allow_all {
-        return Some("true".into());
     }
     let lit = |l: &[String]| {
         let items: Vec<String> = l.iter().map(|s| quote(s)).collect();
         format!("[{}]::VARCHAR[]", items.join(","))
     };
-    let p = lit(&v.principals);
-    // NULL lists and NULL elements count as absent, as `strings` reads them.
-    let row = format!(
-        "(coalesce(list_has_any(a, {p}), false) AND NOT coalesce(list_has_any(b, {p}), false))"
-    );
-    // A NULL `allow`, or exactly `['']` once NULL elements drop, is a row without ACL: the
-    // connector branch below never applies to it, as `bw_visible_with` and the recheck read it.
+    // A NULL `allow`, or exactly `['']` once NULL elements drop, is a row without ACL: no field
+    // of it applies (the connector branch, its tables, its document sources), as
+    // `bw_visible_with` and the recheck read it.
     let has_acl = "(a IS NOT NULL AND list_filter(a, lambda x: x IS NOT NULL) <> ['']::VARCHAR[])";
-    let Some(allowed) = &v.allowed_connectors else {
-        return Some(format!("({has_acl} AND {row})"));
+    // The table axis: ANY of the row's tables (`e`, `sources`) is readable.
+    let tables = match &v.table_scope {
+        Some(scope) if scope.engaged() => {
+            let names: Vec<String> = scope.names.iter().map(|n| n.to_lowercase()).collect();
+            let test = if scope.allow { "" } else { "NOT " };
+            format!(
+                "coalesce(len(list_filter(e, lambda x: x IS NOT NULL AND x <> '*' \
+                 AND {test}list_contains({}, lower(x)))) > 0, false) AND ",
+                lit(&names)
+            )
+        }
+        _ => String::new(),
     };
-    let ids = "coalesce(list_filter(c, lambda x: x IS NOT NULL), []::VARCHAR[])";
-    let empty = if v.entry_strict { "false" } else { &row };
-    let open = if v.open_connectors.is_empty() {
-        String::new()
+    let ordinary = if v.allow_all {
+        "true".to_string()
+    } else if v.principals.is_empty() {
+        "false".to_string()
     } else {
-        format!(
-            "WHEN list_has_all({}, {ids}) THEN true ",
-            lit(&v.open_connectors)
-        )
+        let p = lit(&v.principals);
+        // NULL lists and NULL elements count as absent, as `strings` reads them.
+        let row = format!(
+            "(coalesce(list_has_any(a, {p}), false) AND NOT coalesce(list_has_any(b, {p}), false))"
+        );
+        match &v.allowed_connectors {
+            None => format!("({has_acl} AND {tables}{row})"),
+            Some(allowed) => {
+                let ids = "coalesce(list_filter(c, lambda x: x IS NOT NULL), []::VARCHAR[])";
+                let empty = if v.entry_strict { "false" } else { &row };
+                let open = if v.open_connectors.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "WHEN list_has_all({}, {ids}) THEN true ",
+                        lit(&v.open_connectors)
+                    )
+                };
+                format!(
+                    "({has_acl} AND {tables}CASE WHEN len({ids}) = 0 THEN {empty} \
+                     WHEN NOT coalesce(list_has_any(c, {}), false) THEN false \
+                     {open}ELSE {row} END)",
+                    lit(allowed)
+                )
+            }
+        }
+    };
+    let Some(grants) = &v.knowledge_grants else {
+        return Some(ordinary);
+    };
+    // Document grants are exclusive for a document row: a grant token in `allow`, a document
+    // source table or source, or a document id.
+    let doc_source = |x: &str| {
+        format!("(starts_with({x}, 'doc_props__') OR starts_with({x}, 'clean/doc_props__'))")
+    };
+    let doc = format!(
+        "(({has_acl} AND (coalesce(len(list_filter(a, lambda x: starts_with(x, 'knowledge-doc:'))) > 0, false) \
+         OR coalesce({}, false) \
+         OR coalesce(len(list_filter(e, lambda x: {})) > 0, false))) OR coalesce(f, false))",
+        doc_source("d"),
+        doc_source("x")
+    );
+    let valid = grants
+        .iter()
+        .all(|g| brainwire_core::acl::is_knowledge_grant(g));
+    let granted = if valid && !grants.is_empty() {
+        let bind = if v.tables_bind_grants() {
+            tables.as_str()
+        } else {
+            ""
+        };
+        // `has_acl` is implied by an overlap with a grant (an empty-ACL row has none).
+        format!("({bind}coalesce(list_has_any(a, {}), false))", lit(grants))
+    } else {
+        "false".into()
     };
     Some(format!(
-        "({has_acl} AND CASE WHEN len({ids}) = 0 THEN {empty} \
-         WHEN NOT coalesce(list_has_any(c, {}), false) THEN false \
-         {open}ELSE {row} END)",
-        lit(allowed)
+        "(CASE WHEN {doc} THEN {granted} ELSE {ordinary} END)"
     ))
 }
 

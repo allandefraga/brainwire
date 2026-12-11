@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     File,
     Dir,
@@ -729,6 +729,7 @@ fn readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
         open_connectors: vec![],
         entry_strict: false,
         knowledge_grants: None,
+        table_scope: None,
     };
     let deny = ReadVisibility {
         deny_all: true,
@@ -4789,6 +4790,386 @@ fn warehouse_property_link_pushes_the_normalized_key_list() {
             "Str(\"c2\") | Str(\"h3\")",
         ]
     );
+}
+
+/// The per-row deny and connector lists of row `k` of a lake table, beside its `allow`: the
+/// shapes a platform's clean tables carry (`allow` + `connector_ids` columns) and a deny.
+fn row_extra(k: usize) -> (Acl, Acl) {
+    const CIDS: [Acl; 4] = [Some(&["i1"]), Some(&["i2"]), None, Some(&["i1", "i2"])];
+    let deny: Acl = match k % 5 {
+        1 => Some(&["bob"]),
+        4 => Some(&["alice"]),
+        _ => None,
+    };
+    (deny, CIDS[k % 4])
+}
+
+/// `(table, key column, label, ids and allows)` of a lake table.
+type LakeTable = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<(&'static str, Acl)>,
+);
+
+/// The three lake tables.
+fn lake_rows() -> Vec<LakeTable> {
+    vec![
+        (
+            "orders",
+            "order_id",
+            "Order",
+            ORDERS.iter().map(|o| (o.0, o.4)).collect(),
+        ),
+        (
+            "items",
+            "item_id",
+            "Item",
+            ITEMS.iter().map(|i| (i.0, i.3)).collect(),
+        ),
+        (
+            "payments",
+            "payment_id",
+            "Payment",
+            PAYMENTS.iter().map(|p| (p.0, p.3)).collect(),
+        ),
+    ]
+}
+
+/// Per-row ACL with every field a column: adds `acl_deny` and `acl_cids` to the lake tables
+/// (DuckDB lists, or JSON text on the PostgreSQL stand-in), maps the three labels' ACL to the
+/// three columns, and stores the same allow, deny and connector ids on each oracle node.
+fn row_acl(fx: &mut Fx, kind: Kind) {
+    let pg = kind == Kind::Redshift;
+    let list = |a: Acl| match (a, pg) {
+        (None, _) => "NULL".to_string(),
+        (Some(l), true) => format!("'{}'", serde_json::to_string(l).unwrap()),
+        (Some(l), false) => sql_list(Some(l)),
+    };
+    let ty = if pg { "varchar" } else { "VARCHAR[]" };
+    let prefix = match kind {
+        Kind::Lake => "lk.".to_string(),
+        Kind::Redshift => format!("{}.", fx.schema.clone().unwrap()),
+        _ => String::new(),
+    };
+    let mut sql = String::new();
+    for (table, key, _, rows) in lake_rows() {
+        sql += &format!(
+            "ALTER TABLE {prefix}{table} ADD COLUMN acl_deny {ty}; ALTER TABLE {prefix}{table} ADD COLUMN acl_cids {ty};"
+        );
+        for (k, (id, _)) in rows.iter().enumerate() {
+            let (deny, cids) = row_extra(k);
+            sql += &format!(
+                "UPDATE {prefix}{table} SET acl_deny = {}, acl_cids = {} WHERE {key} = '{id}';",
+                list(deny),
+                list(cids)
+            );
+        }
+    }
+    let data = fx.config.server.data_dir.clone();
+    fx.dbs = None;
+    let var = |k: &str| std::env::var(k).unwrap();
+    match kind {
+        Kind::File => duckdb::Connection::open(fx._dir.path().join("lake.duckdb"))
+            .unwrap()
+            .execute_batch(&sql)
+            .unwrap(),
+        Kind::Lake => fx
+            .lake_writer
+            .as_ref()
+            .unwrap()
+            .execute_batch(&sql)
+            .unwrap(),
+        Kind::Redshift => sh(
+            std::process::Command::new("docker").args([
+                "exec",
+                "-i",
+                &var("WH_PG_CONTAINER"),
+                "psql",
+                "-q",
+                "-U",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+            ]),
+            &sql,
+        ),
+        Kind::Databricks => {
+            let file = fx._dir.path().join("hyb.duckdb");
+            duckdb::Connection::open(&file)
+                .unwrap()
+                .execute_batch(&sql)
+                .unwrap();
+            let body =
+                serde_json::json!({"path": file, "schema": fx.schema.clone().unwrap()}).to_string();
+            let url = format!("http://{}/mock/load", var("WH_DATABRICKS_HOST"));
+            sh(
+                std::process::Command::new("curl").args(["-fsS", "--data-binary", "@-", &url]),
+                &body,
+            );
+        }
+        Kind::Dir | Kind::Files => unreachable!("not a row-ACL fixture"),
+    }
+    let mut m = brainwire_virtual::catalog::load_one(&data, "lake").unwrap();
+    for n in &mut m.nodes {
+        // The table axis reads `sources`: each label's table name, a constant beside columns.
+        n.acl = Some(
+            serde_json::from_value(serde_json::json!(
+                {"allow": "acl_allow", "deny": "acl_deny", "connector_ids": "acl_cids",
+                 "sources": {"const": table_names(&n.label)}}
+            ))
+            .unwrap(),
+        );
+    }
+    brainwire_virtual::catalog::remove(&data, "lake").unwrap();
+    brainwire_virtual::catalog::save(&data, "lake", &m).unwrap();
+    {
+        let dbs = Databases::open_all(&fx.config).unwrap();
+        let oracle = dbs.get("oracle").unwrap();
+        let quoted = |l: Acl| {
+            l.unwrap_or(&[])
+                .iter()
+                .map(|s| format!("'{s}'"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        for (_, _, label, rows) in lake_rows() {
+            for (k, (id, allow)) in rows.iter().enumerate() {
+                // A NULL allow is a row without ACL: the stored node keeps none either.
+                if allow.is_none() {
+                    continue;
+                }
+                let (deny, cids) = row_extra(k);
+                run_stored(
+                    &oracle,
+                    &format!(
+                        "CALL db.setNodeAcl({{label:'{label}', entityId:'{id}', allow:[{}], deny:[{}], connectorIds:[{}], sources:[{}]}})",
+                        quoted(*allow),
+                        quoted(deny),
+                        quoted(cids),
+                        quoted(Some(table_names(label)))
+                    ),
+                );
+            }
+        }
+        // The stored customers carry their table too, on both stored graphs.
+        let crm = dbs.get("crm").unwrap();
+        for (c, _, _, allow) in CUSTOMERS {
+            if allow.is_none() {
+                continue;
+            }
+            for g in [&crm, &oracle] {
+                run_stored(
+                    g,
+                    &format!(
+                        "CALL db.setNodeAcl({{label:'Customer', entityId:'{c}', allow:[{}], sources:[{}]}})",
+                        quoted(*allow),
+                        quoted(Some(table_names("Customer")))
+                    ),
+                );
+            }
+        }
+    }
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+}
+
+/// The table names a label's nodes carry (`sources`): stored as a platform stamps them, in
+/// any case, and one with the untracked marker beside it.
+fn table_names(label: &str) -> &'static [&'static str] {
+    match label {
+        "Order" => &["Lake.Orders"],
+        "Item" => &["lake.items"],
+        "Payment" => &["*", "lake.payments"],
+        _ => &["crm.customers"],
+    }
+}
+
+/// The table-level readers, and the shapes a platform sends: several principals, a strict
+/// entry, and a connector held open without a principal of the row.
+fn row_acl_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
+    let mut out = constant_acl_readers();
+    let base = out[1].1.clone().unwrap();
+    let reader = |principals: &[&str], allowed: Option<&[&str]>, open: &[&str], strict: bool| {
+        let s = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        ReadVisibility {
+            principals: s(principals),
+            allowed_connectors: allowed.map(s),
+            open_connectors: s(open),
+            entry_strict: strict,
+            ..base.clone()
+        }
+    };
+    out.push(("bob", Some(reader(&["bob"], None, &[], false))));
+    out.push((
+        "alice-and-bob",
+        Some(reader(&["alice", "bob"], Some(&["i1", "i2"]), &[], false)),
+    ));
+    out.push(("strict", Some(reader(&["alice"], Some(&["i1"]), &[], true))));
+    out.push((
+        "open-i2",
+        Some(reader(&["nobody"], Some(&["i1", "i2"]), &["i2"], false)),
+    ));
+    out.push((
+        "open-i1-and-bob",
+        Some(reader(&["bob"], Some(&["i1", "i2"]), &["i1"], false)),
+    ));
+    // The table axis: orders blocked; only items and customers allowed (with open i1).
+    let scope = |names: &[&str], allow| brainwire_core::acl::TableScope {
+        names: names.iter().map(|s| s.to_string()).collect(),
+        allow,
+    };
+    out.push((
+        "orders-blocked",
+        Some(ReadVisibility {
+            table_scope: Some(scope(&["lake.orders"], false)),
+            ..reader(&["alice", "bob"], None, &[], false)
+        }),
+    ));
+    out.push((
+        "items-and-customers",
+        Some(ReadVisibility {
+            table_scope: Some(scope(&["lake.items", "crm.customers"], true)),
+            ..reader(&["alice"], Some(&["i1", "i2"]), &["i1"], false)
+        }),
+    ));
+    out
+}
+
+/// Per-row allow, deny and connector columns answer every reader exactly as the same lists
+/// stored on each node (on a warehouse, through the pushed ACL prefilter).
+fn row_acl_oracle(kind: Kind) {
+    let Some(mut fx) = fixture(kind) else {
+        eprintln!("skipped: the source of this kind is not available");
+        return;
+    };
+    row_acl(&mut fx, kind);
+    let params = corpus_params();
+    let (mut diffs, mut seen) = (vec![], 0);
+    for (reader, visibility) in row_acl_readers() {
+        for q in CORPUS
+            .iter()
+            .chain(AGG_CORPUS)
+            .chain(UNTYPED_CORPUS)
+            .chain(TWO_HOP_CORPUS)
+        {
+            let want = run(&fx, "oracle", q, &params, visibility.clone())
+                .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
+            let got = run(&fx, "crm", q, &params, visibility.clone())
+                .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
+            seen += want.len();
+            if got != want {
+                diffs.push(format!("{reader}: {q}\n  got  {got:?}\n  want {want:?}"));
+            }
+        }
+    }
+    assert!(seen > 0, "nothing came back: the comparison proves nothing");
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}
+
+#[test]
+fn row_acl_oracle_duckdb_file() {
+    row_acl_oracle(Kind::File);
+}
+
+#[test]
+fn row_acl_oracle_ducklake() {
+    row_acl_oracle(Kind::Lake);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_redshift() {
+    row_acl_oracle(Kind::Redshift);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks() {
+    row_acl_oracle(Kind::Databricks);
+}
+
+/// A restricted reader of a per-row ACL sends its principals with the scan, so a table larger
+/// than the row cap answers it when its own rows fit: 6000 more orders without an ACL, a cap of
+/// 5000. Without the prefilter the scan fetched every row and failed. Run alone by
+/// `warehouse_it.sh` (the row cap is process-wide).
+#[test]
+fn capped_row_acl_sends_the_reader_principals() {
+    for kind in [Kind::Redshift, Kind::Databricks] {
+        let Some(fx) = fixture_with(kind, |c| c.server.virtual_warehouse_max_rows = 5000) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        more_orders(&fx, kind, 6000);
+        let p = BTreeMap::new();
+        let alice = readers()[1].1.clone();
+        for q in [
+            "MATCH (o:Order) RETURN count(o) AS n",
+            "MATCH (o:Order) RETURN o.entity_id AS o ORDER BY o",
+            "MATCH (o:Order)-[:CONTAINS]->(i:Item) RETURN o.entity_id AS o, i.entity_id AS i ORDER BY o, i",
+        ] {
+            let got = run(&fx, "crm", q, &p, alice.clone())
+                .unwrap_or_else(|e| panic!("{kind:?} {q}: {e}"));
+            let want = run(&fx, "oracle", q, &p, alice.clone()).unwrap();
+            assert_eq!(got, want, "{kind:?} {q}");
+        }
+        // The prefilter narrows the fetch only: the unrestricted read still hits the cap.
+        assert!(run(&fx, "crm", "MATCH (o:Order) RETURN o.entity_id", &p, None).is_err());
+    }
+}
+
+/// A restricted reader's traversal over a large virtual table costs about what an admin's
+/// does: the ACL is a vectorized SQL filter inside the scan (also for a platform reader, which
+/// always carries document grants), not a per-row call. 300,000 more orders, half visible to
+/// alice; each query's best of three runs, restricted against unrestricted, with 2 s of slack
+/// for a loaded machine (live restricted traversals hit a 59 s deadline before this).
+#[test]
+fn restricted_reads_of_a_large_virtual_table_cost_about_what_an_admin_read_does() {
+    let mut fx = fixture(Kind::File).unwrap();
+    fx.dbs = None;
+    duckdb::Connection::open(fx._dir.path().join("lake.duckdb"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO orders SELECT 'b' || i, 'c' || (i % 4 + 1), 'ok', i, \
+             CASE WHEN i % 2 = 0 THEN ['alice'] ELSE ['bob'] END FROM range(300000) t(i);",
+        )
+        .unwrap();
+    fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+    let alice = readers()[1].1.clone().unwrap();
+    let platform = ReadVisibility {
+        knowledge_grants: Some(vec![]),
+        allowed_connectors: Some(vec![]),
+        ..alice.clone()
+    };
+    let p = BTreeMap::new();
+    let time = |q: &str, v: Option<ReadVisibility>| {
+        (0..3)
+            .map(|_| {
+                let t = Instant::now();
+                let rows = run(&fx, "crm", q, &p, v.clone()).unwrap_or_else(|e| panic!("{q}: {e}"));
+                (t.elapsed(), rows)
+            })
+            .min_by_key(|(d, _)| *d)
+            .unwrap()
+    };
+    for q in [
+        "MATCH (o:Order) RETURN count(o) AS n",
+        "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) RETURN c.entity_id AS c, count(o) AS n ORDER BY c",
+        "MATCH (c:Customer {entity_id:'c1'})<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n",
+        "MATCH (o:Order)-[:PLACED_BY]->(c:Customer) RETURN o.entity_id AS o, c.entity_id AS c ORDER BY o LIMIT 5",
+    ] {
+        let (admin, _) = time(q, None);
+        for (name, v) in [("alice", alice.clone()), ("platform", platform.clone())] {
+            let (took, rows) = time(q, Some(v));
+            if q.starts_with("MATCH (o:Order) RETURN count") {
+                // alice's 7 fixture orders and half the new ones (platform: no connector entry
+                // engaged on rows without provenance, so the same).
+                assert_eq!(rows, ["Int(150007)"], "{name}");
+            }
+            eprintln!("{name}: {q}: restricted {took:?}, admin {admin:?}");
+            assert!(
+                took <= admin * 3 + Duration::from_secs(2),
+                "{name}: {q}: restricted {took:?}, admin {admin:?}"
+            );
+        }
+    }
 }
 
 #[path = "online_admin_tests.rs"]

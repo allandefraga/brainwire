@@ -13,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brainwire_core::value::Value;
 
+use brainwire_core::acl::ReadVisibility;
+
 use crate::mapping::VirtualMapping;
 use crate::sql::{BinOp, JoinKind, JoinSource, Select, SelectItem, SqlExpr, SqlQuery, TableRef};
 use crate::translate::{ColumnTypes, ScalarKind};
@@ -63,6 +65,91 @@ pub enum Pred {
     /// `NOT isnan(column)` of a float column: the stored engine's NaN, which compares with
     /// nothing, beside a pushed comparison.
     NotNan(String),
+    /// A restricted reader's ACL prefilter: some `(list column, needles)` holds one of its
+    /// needles (a reader's principal in `allow`, an open connector in `connector_ids`). A
+    /// superset of the visible rows; the local `bw_visible` filter and the Rust recheck decide.
+    /// Sent only for a list column the warehouse can search (a JSON text or a string array),
+    /// else dropped, which only fetches more rows.
+    AclAny(Vec<AclTerm>),
+}
+
+/// One column of an [`Pred::AclAny`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AclTerm {
+    pub column: String,
+    pub needles: Vec<String>,
+    /// The column is a native string array (set from the warehouse's description); else JSON
+    /// text, searched for each needle's JSON spelling.
+    pub array: bool,
+}
+
+/// The most needles one column of an [`Pred::AclAny`] carries; a larger reader is not pushed.
+const ACL_NEEDLES_MAX: usize = 64;
+
+/// A needle a JSON text search finds exactly: every JSON writer spells it `"needle"` (no
+/// character an encoder may escape, `/` included, nor a non-ASCII one it may write as `\u`).
+pub(crate) fn acl_needle_safe(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'/'))
+}
+
+/// The prefilter of a `bw_visible(allow, deny, connector_ids, source_table, sources, doc)` call
+/// for `v`: rows whose `allow` holds a principal, or (a reader with open connectors) whose
+/// `connector_ids` holds one of them. `None` when no exact superset can be written: document
+/// grants, a constant `allow`, a needle a text search could miss, too many needles, or a
+/// constant `connector_ids` the reader holds open (its rows pass with any `allow`).
+fn acl_prefilter(v: &ReadVisibility, args: &[SqlExpr], binds: &[Value]) -> Option<Pred> {
+    if v.knowledge_grants.is_some() || v.allow_all || v.deny_all {
+        return None;
+    }
+    let ok = |l: &[String]| {
+        !l.is_empty() && l.len() <= ACL_NEEDLES_MAX && l.iter().all(|s| acl_needle_safe(s))
+    };
+    let [SqlExpr::Column(None, allow), _, cids, ..] = args else {
+        return None;
+    };
+    if !ok(&v.principals) {
+        return None;
+    }
+    let term = |c: &String, l: &Vec<String>| AclTerm {
+        column: c.clone(),
+        needles: l.clone(),
+        array: false,
+    };
+    let mut terms = vec![term(allow, &v.principals)];
+    if v.allowed_connectors.is_some() && !v.open_connectors.is_empty() {
+        match cids {
+            SqlExpr::Column(None, c) => {
+                if !ok(&v.open_connectors) {
+                    return None;
+                }
+                terms.push(term(c, &v.open_connectors));
+            }
+            SqlExpr::Null => {}
+            // A constant list: `CAST(list_value($1, ...) AS VARCHAR[])`.
+            SqlExpr::Cast(inner, _) => {
+                let SqlExpr::Func { args: items, .. } = &**inner else {
+                    return None;
+                };
+                let mut list = vec![];
+                for i in items {
+                    match i {
+                        SqlExpr::Bind(n) => match binds.get(n.checked_sub(1)?) {
+                            Some(Value::Str(s)) => list.push(s),
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+                if !list.is_empty() && list.iter().all(|c| v.open_connectors.contains(c)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(Pred::AclAny(terms))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -332,6 +419,8 @@ impl Planner<'_> {
             }),
             // Strings, and the warehouse's own lower and trim.
             Pred::InNorm(..) => true,
+            // A prefilter: a superset of the visible rows by construction.
+            Pred::AclAny(_) => true,
             Pred::Null(..) | Pred::NotNan(_) => false,
         }
     }
@@ -528,7 +617,7 @@ impl Planner<'_> {
                     && vs.iter().all(|v| fits(c, v))
             }
             // A warehouse's lower and trim are not DuckDB's: never under an aggregate.
-            Pred::InNorm(..) => false,
+            Pred::InNorm(..) | Pred::AclAny(_) => false,
             Pred::Null(c, _) | Pred::NotNan(c) => exact.contains(c),
         })
     }
@@ -1007,6 +1096,7 @@ pub(crate) fn plan(
     doubles: &BTreeMap<String, BTreeSet<String>>,
     binds: &[Value],
     keys: &[Value],
+    visibility: Option<&ReadVisibility>,
 ) -> Vec<Scan> {
     let mut used: BTreeMap<String, usize> = BTreeMap::new();
     each_select(q, &mut |s, _| {
@@ -1040,6 +1130,14 @@ pub(crate) fn plan(
         if wraps {
             let scan = p.new_scan(&from.name);
             let filtered = s.where_.is_some();
+            // The ACL filter (`bw_visible`) narrows the fetch too: a superset prefilter.
+            if let (Some(v), Some(SqlExpr::Func { name, args, .. })) = (visibility, &s.where_) {
+                if name == "bw_visible" {
+                    if let Some(pred) = acl_prefilter(v, args, binds) {
+                        p.scans[scan].preds.push(pred);
+                    }
+                }
+            }
             p.wrappers.insert(
                 name.clone(),
                 Wrapper {
@@ -1072,4 +1170,109 @@ pub(crate) fn plan(
     q.with.retain(|(n, _)| !p.unused.contains(n));
     q.materialized.retain(|n| !p.unused.contains(n));
     p.scans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reader(principals: &[&str], allowed: Option<&[&str]>, open: &[&str]) -> ReadVisibility {
+        let s = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        ReadVisibility {
+            principals: s(principals),
+            allowed_connectors: allowed.map(s),
+            open_connectors: s(open),
+            ..ReadVisibility::default()
+        }
+    }
+
+    fn args(allow: SqlExpr, cids: SqlExpr) -> Vec<SqlExpr> {
+        vec![
+            allow,
+            SqlExpr::Null,
+            cids,
+            SqlExpr::Null,
+            SqlExpr::Null,
+            SqlExpr::Bool(false),
+        ]
+    }
+
+    fn col(c: &str) -> SqlExpr {
+        SqlExpr::Column(None, c.into())
+    }
+
+    fn needles(p: Option<Pred>) -> Vec<(String, Vec<String>)> {
+        match p {
+            Some(Pred::AclAny(t)) => t.into_iter().map(|t| (t.column, t.needles)).collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_prefilter_is_a_superset_of_the_visibility_rule() {
+        let s = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Principals in `allow`.
+        let p = acl_prefilter(
+            &reader(&["user:i:a", "group:i:g"], None, &[]),
+            &args(col("al"), col("c")),
+            &[],
+        );
+        assert_eq!(
+            needles(p),
+            [("al".to_string(), s(&["user:i:a", "group:i:g"]))]
+        );
+        // Open connectors add their column: a row they open needs no principal.
+        let v = reader(&["user:i:a"], Some(&["c1", "c2"]), &["c2"]);
+        let p = acl_prefilter(&v, &args(col("al"), col("c")), &[]);
+        assert_eq!(
+            needles(p),
+            [
+                ("al".to_string(), s(&["user:i:a"])),
+                ("c".to_string(), s(&["c2"]))
+            ]
+        );
+        // A constant connector list the reader holds open: every row passes, nothing to push.
+        let consts = SqlExpr::Cast(
+            Box::new(crate::translate::call("list_value", vec![SqlExpr::Bind(1)])),
+            "VARCHAR[]".into(),
+        );
+        assert!(acl_prefilter(
+            &v,
+            &args(col("al"), consts.clone()),
+            &[Value::Str("c2".into())]
+        )
+        .is_none());
+        // One it does not hold open: principals only.
+        let p = acl_prefilter(&v, &args(col("al"), consts), &[Value::Str("c1".into())]);
+        assert_eq!(needles(p), [("al".to_string(), s(&["user:i:a"]))]);
+        // Not pushed: a needle a JSON writer may escape, document grants, a constant allow,
+        // too many principals, no principal.
+        for bad in [
+            reader(&["user:i:a\"x"], None, &[]),
+            reader(&["user:i:a/b"], None, &[]),
+            reader(&["user:i:é"], None, &[]),
+            reader(&[], None, &[]),
+            ReadVisibility {
+                knowledge_grants: Some(vec![]),
+                ..reader(&["a"], None, &[])
+            },
+        ] {
+            assert!(
+                acl_prefilter(&bad, &args(col("al"), SqlExpr::Null), &[]).is_none(),
+                "{bad:?}"
+            );
+        }
+        let many: Vec<String> = (0..=ACL_NEEDLES_MAX).map(|i| format!("u{i}")).collect();
+        let v = ReadVisibility {
+            principals: many,
+            ..ReadVisibility::default()
+        };
+        assert!(acl_prefilter(&v, &args(col("al"), SqlExpr::Null), &[]).is_none());
+        assert!(acl_prefilter(
+            &reader(&["a"], None, &[]),
+            &args(SqlExpr::Null, SqlExpr::Null),
+            &[]
+        )
+        .is_none());
+    }
 }

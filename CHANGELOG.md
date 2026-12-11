@@ -51,6 +51,32 @@
   it with one plain line per number (English and Portuguese).
 - The connected Memory view shows the process RSS against its container or
   host limit above the query-pool counters.
+- Virtual graphs, row ACL on Redshift and Databricks: a restricted reader's
+  scan now sends its principals (and the connectors it holds open) as a
+  prefilter, `POSITION('"p"' IN allow) > 0` on JSON text or
+  `array_contains(allow, p)` on a string array, so it fetches only candidate
+  rows and a table larger than `server.virtual_warehouse_max_rows` answers a
+  reader whose rows fit. The local filter and the Rust recheck still decide;
+  the prefilter is skipped for document grants, more than 64 principals, a
+  constant `allow`, `SUPER`/`json` columns, or a principal a JSON writer may
+  escape. `EXPLAIN` shows it with placeholders.
+- ACL, table axis: a reader may send `table_scope: {names, allow}` in
+  `brainwire_visibility` (only `names`, or every table but `names`). A node is
+  readable when ANY of its `sources` tables is; `*` never matches and a node
+  without tables is hidden while the scope restricts anything. The same rule
+  runs on stored and virtual nodes, so a platform no longer has to refuse every
+  read of a reader with one blocked table. Relationship table names and hidden
+  properties are not covered.
+- Virtual graphs, restricted speed: document grants and the table axis now
+  compile to the vectorized SQL filter too, instead of a per-row Rust call, so
+  a platform reader (which always sends grants) scans as fast as `allow`-only
+  readers. A test holds restricted reads of 300,000 rows within 3x of admin.
+- Tests: a stored-against-virtual oracle for per-row `allow`, `deny` and
+  `connector_ids` columns under connector-gated, strict and open-connector
+  readers (DuckDB, DuckLake, Redshift and Databricks stand-ins), and a
+  contract test of the platform's three ACL shapes on every read path.
+- Guide: [ACL on virtual and hybrid graphs](docs/guides/virtual-acl.md), with
+  the column contract, both ACL modes and a step-by-step test plan.
 
 ## 0.39.0-beta.1 — experimental candidate
 

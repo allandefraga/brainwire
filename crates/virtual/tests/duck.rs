@@ -1,5 +1,5 @@
 #![cfg(feature = "duckdb-engine")]
-use brainwire_core::acl::{NodeAcl, ReadVisibility};
+use brainwire_core::acl::{NodeAcl, ReadVisibility, TableScope};
 use brainwire_core::value::Value;
 use brainwire_virtual::duck::{ColumnType, DuckOptions, DuckSource};
 use brainwire_virtual::error::VirtualError;
@@ -202,7 +202,21 @@ fn item() -> impl Strategy<Value = String> {
         Just(String::new()),
         Just(format!("knowledge-doc:{}", "a".repeat(64))),
         Just("doc_props__x".to_string()),
+        Just("s.t1".to_string()),
+        Just("S.T1".to_string()),
+        Just("*".to_string()),
     ]
+}
+fn table_scope() -> impl Strategy<Value = Option<TableScope>> {
+    let name = prop_oneof![
+        Just("s.t1".to_string()),
+        Just("s.T1".to_string()),
+        Just("s.t2".to_string())
+    ];
+    prop::option::of(
+        (prop::collection::vec(name, 0..3), any::<bool>())
+            .prop_map(|(names, allow)| TableScope { names, allow }),
+    )
 }
 fn items() -> impl Strategy<Value = Vec<String>> {
     prop::collection::vec(item(), 0..4)
@@ -241,6 +255,7 @@ fn visibility() -> impl Strategy<Value = ReadVisibility> {
         items(),
         any::<bool>(),
         prop::option::of(items()),
+        table_scope(),
     )
         .prop_map(
             |(
@@ -251,6 +266,7 @@ fn visibility() -> impl Strategy<Value = ReadVisibility> {
                 open_connectors,
                 entry_strict,
                 knowledge_grants,
+                table_scope,
             )| {
                 ReadVisibility {
                     allow_all,
@@ -260,6 +276,7 @@ fn visibility() -> impl Strategy<Value = ReadVisibility> {
                     open_connectors,
                     entry_strict,
                     knowledge_grants,
+                    table_scope,
                 }
             },
         )
@@ -278,6 +295,18 @@ proptest! {
         v.allow_all = false;
         v.deny_all = false;
         v.knowledge_grants = None;
+        prop_assert_eq!(check_visible(&v, &a, doc), v.is_visible(a.node_acl().as_ref(), doc));
+    }
+
+    /// Document grants and the table axis compile to SQL too (no empty strings: those keep the
+    /// Rust function), so a platform reader, which always carries grants, filters vectorized.
+    #[test]
+    fn sql_rule_with_grants_and_tables_matches_rust_rule(mut v in visibility(), a in acl(), doc in any::<bool>()) {
+        let keep = |l: &mut Vec<String>| l.retain(|x| !x.is_empty());
+        keep(&mut v.principals);
+        keep(&mut v.open_connectors);
+        v.allowed_connectors.iter_mut().for_each(keep);
+        v.knowledge_grants.iter_mut().for_each(keep);
         prop_assert_eq!(check_visible(&v, &a, doc), v.is_visible(a.node_acl().as_ref(), doc));
     }
 }

@@ -174,6 +174,21 @@ pub(crate) fn select(
                 format!("{} IS {}NULL", quote(c), if *not { "NOT " } else { "" })
             }
             Pred::NotNan(c) => format!("NOT isnan({})", quote(c)),
+            Pred::AclAny(terms) => {
+                let mut any = vec![];
+                for t in terms {
+                    for n in &t.needles {
+                        any.push(if t.array {
+                            let p = add(("STRING", n.clone()));
+                            format!("array_contains({}, {p})", quote(&t.column))
+                        } else {
+                            let p = add(("STRING", super::json_needle(n)));
+                            format!("instr({}, {p}) > 0", quote(&t.column))
+                        });
+                    }
+                }
+                format!("({})", any.join(" OR "))
+            }
         });
     }
     let (cols, group) = super::items(scan, &quote, &quote);
@@ -694,6 +709,32 @@ impl Databricks {
 mod tests {
     use super::*;
     use crate::pushdown::Op;
+
+    #[test]
+    fn an_acl_prefilter_is_array_contains_or_a_json_text_search() {
+        let scan = Scan {
+            table: "t".into(),
+            temp: "bw_scan_0".into(),
+            columns: vec!["id".into()],
+            preds: vec![],
+            limit: None,
+            joins: vec![],
+            aggregate: None,
+        };
+        let term = |c: &str, array| crate::pushdown::AclTerm {
+            column: c.into(),
+            needles: vec!["user:i:a".into()],
+            array,
+        };
+        let p = Pred::AclAny(vec![term("allow", true), term("cids", false)]);
+        let (sql, params) = select("s.t", None, &scan, &[p], 5, false);
+        assert!(
+            sql.contains("(array_contains(`allow`, :p0) OR instr(`cids`, :p1) > 0)"),
+            "{sql}"
+        );
+        assert_eq!(params[0]["value"], "user:i:a");
+        assert_eq!(params[1]["value"], "\"user:i:a\"");
+    }
 
     #[test]
     fn every_value_is_a_named_parameter() {

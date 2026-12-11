@@ -1052,6 +1052,10 @@ pub fn translate(
             &options.double_columns,
             &cx.binds,
             &options.key_values,
+            options
+                .visibility
+                .as_ref()
+                .filter(|_| options.visibility_filter),
         )
     };
     let mut binds = cx.binds;

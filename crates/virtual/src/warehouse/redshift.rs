@@ -561,6 +561,19 @@ pub(crate) fn select(
             )),
             // PostgreSQL's NaN equals itself (and only itself).
             Pred::NotNan(c) => Some(format!("{} <> 'NaN'::float8", quote_ident(c))),
+            // JSON text only (Redshift has no string array a scan reads).
+            Pred::AclAny(terms) => terms
+                .iter()
+                .flat_map(|t| t.needles.iter().map(move |n| (t, n)))
+                .map(|(t, n)| {
+                    let n = brainwire_core::value::Value::Str(super::json_needle(n));
+                    (!t.array)
+                        .then(|| lit(&n))
+                        .flatten()
+                        .map(|l| format!("POSITION({l} IN {}) > 0", quote_ident(&t.column)))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|l| format!("({})", l.join(" OR "))),
         };
         match c {
             Some(c) => conds.push(c),
@@ -725,6 +738,40 @@ mod tests {
     use super::*;
     use crate::pushdown::Op;
     use brainwire_core::value::Value;
+
+    #[test]
+    fn an_acl_prefilter_searches_the_json_text_for_each_needle() {
+        let scan = Scan {
+            table: "t".into(),
+            temp: "bw_scan_0".into(),
+            columns: vec!["id".into()],
+            preds: vec![],
+            limit: None,
+            joins: vec![],
+            aggregate: None,
+        };
+        let term = |c: &str, n: &[&str], array| crate::pushdown::AclTerm {
+            column: c.into(),
+            needles: n.iter().map(|s| s.to_string()).collect(),
+            array,
+        };
+        let p = Pred::AclAny(vec![
+            term("allow", &["user:i:a", "group:i:g"], false),
+            term("cids", &["c1"], false),
+        ]);
+        let (sql, dropped) = select("t", &scan, std::slice::from_ref(&p), 5, false, &[]);
+        assert_eq!(dropped, 0);
+        assert!(
+            sql.contains(r#"(POSITION('"user:i:a"' IN "allow") > 0 OR POSITION('"group:i:g"' IN "allow") > 0 OR POSITION('"c1"' IN "cids") > 0)"#),
+            "{sql}"
+        );
+        // EXPLAIN shows placeholders, never the reader's principals.
+        let (sql, _) = select("t", &scan, std::slice::from_ref(&p), 5, true, &[]);
+        assert!(!sql.contains("user:i:a"), "{sql}");
+        // An array column is never sent to Redshift.
+        let a = Pred::AclAny(vec![term("allow", &["user:i:a"], true)]);
+        assert_eq!(select("t", &scan, &[a], 5, false, &[]).1, 1);
+    }
 
     #[test]
     fn a_scan_is_plain_sql_with_inlined_literals_and_a_limit() {

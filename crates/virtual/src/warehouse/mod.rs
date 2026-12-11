@@ -104,6 +104,22 @@ pub(crate) struct RemoteColumn {
     /// The warehouse compares it like DuckDB, or wider (a character or numeric column): a
     /// predicate on it may be pushed. `SUPER`, `json` or `uuid` compare by their own rules.
     pub pushable: bool,
+    /// How an ACL prefilter ([`Pred::AclAny`]) searches this list column; `None`: it cannot.
+    pub search: Option<ListSearch>,
+}
+
+/// How a warehouse finds a string in a list column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListSearch {
+    /// Character text holding a JSON array: a substring search for `"needle"`.
+    JsonText,
+    /// A native array of strings (Databricks `ARRAY<STRING>`): `array_contains`.
+    Array,
+}
+
+/// The JSON spelling a text search looks for: `"needle"` (needles are `acl_needle_safe`).
+pub(crate) fn json_needle(n: &str) -> String {
+    format!("\"{n}\"")
 }
 
 /// When a fetch should stop: the query's deadline or its cancellation flag.
@@ -163,11 +179,14 @@ fn column(name: &str, duck: String, text: bool, pushable: bool, list: bool) -> R
             json_list: true,
             kind: ColumnType::StringList,
             pushable: false,
+            // Character text only: SUPER or json is not searched as text.
+            search: pushable.then_some(ListSearch::JsonText),
         };
     }
     let kind = crate::duck::parse_column_type(&duck);
     RemoteColumn {
         name: name.into(),
+        search: (list && duck == "VARCHAR[]").then_some(ListSearch::Array),
         duck,
         json_list: false,
         kind,
@@ -687,7 +706,20 @@ impl Session {
             | Pred::InNorm(c, ..)
             | Pred::Null(c, _)
             | Pred::NotNan(c) => pushable(c),
+            Pred::AclAny(terms) => terms.iter().all(|t| {
+                cols.iter()
+                    .any(|w| w.name == t.column && w.search.is_some())
+            }),
         });
+        for p in &mut preds {
+            if let Pred::AclAny(terms) = p {
+                for t in terms {
+                    t.array = cols
+                        .iter()
+                        .any(|w| w.name == t.column && w.search == Some(ListSearch::Array));
+                }
+            }
+        }
         for p in &mut preds {
             if let Pred::In(c, values) = p {
                 if let Some(w) = cols.iter().find(|w| &w.name == c) {
