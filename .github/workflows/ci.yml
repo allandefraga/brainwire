@@ -376,7 +376,9 @@ jobs:
       # binary directly.
       - name: Put the prebuilt libduckdb on the loader path
         run: |
-          lib=$(find target/debug/build -path '*/libduckdb-sys-*/out/libduckdb.so' -print -quit)
+          # libduckdb-sys caches the download beside the profile dir, not in OUT_DIR.
+          lib=$(find target -name libduckdb.so -print -quit)
+          test -n "$lib" || { echo "libduckdb.so not found under target/"; exit 1; }
           echo "LD_LIBRARY_PATH=$(dirname "$lib")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Verify lakehouse reads against MinIO and Postgres containers
