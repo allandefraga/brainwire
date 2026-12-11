@@ -159,7 +159,7 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         return Err(invalid("brainwire_visibility must be a map"));
     };
     // Validate borrowed input before to_json clones it and collapses duplicate keys.
-    if fields.len() > 7 {
+    if fields.len() > 8 {
         return Err(invalid("brainwire_visibility is not a valid visibility"));
     }
     for (index, (key, value)) in fields.iter().enumerate() {
@@ -168,7 +168,21 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         }
         let valid = match key.as_str() {
             "allow_all" | "deny_all" | "entry_strict" => matches!(value, PackValue::Bool(_)),
-            "allowed_connectors" | "knowledge_grants" if matches!(value, PackValue::Null) => true,
+            "allowed_connectors" | "knowledge_grants" | "table_scope"
+                if matches!(value, PackValue::Null) =>
+            {
+                true
+            }
+            // `{names: [table, ...], allow: bool}`; the lists are checked by `validate`.
+            "table_scope" => matches!(value, PackValue::Map(f)
+            if f.len() <= 2
+            && f.iter().all(|(k, v)| match k.as_str() {
+                "allow" => matches!(v, PackValue::Bool(_)),
+                "names" => matches!(v, PackValue::List(items)
+                    if items.len() <= brainwire_core::acl::MAX_ACL_ITEMS
+                    && items.iter().all(|i| matches!(i, PackValue::String(_)))),
+                _ => false,
+            })),
             "principals" | "allowed_connectors" | "open_connectors" | "knowledge_grants" => {
                 matches!(value, PackValue::List(items)
                     if items.len() <= brainwire_core::acl::MAX_ACL_ITEMS
@@ -2092,6 +2106,43 @@ mod delegated_visibility_tests {
             PackValue::Map(vec![("unknown".into(), PackValue::List(vec![]))]),
         ] {
             assert!(delegated_visibility(&extra(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_delegated_table_scope_is_parsed_and_validated() {
+        let names = |n: Vec<PackValue>| {
+            PackValue::Map(vec![
+                (
+                    "principals".into(),
+                    PackValue::List(vec![PackValue::String("u".into())]),
+                ),
+                (
+                    "table_scope".into(),
+                    PackValue::Map(vec![
+                        ("names".into(), PackValue::List(n)),
+                        ("allow".into(), PackValue::Bool(false)),
+                    ]),
+                ),
+            ])
+        };
+        let v = delegated_visibility(&extra(names(vec![PackValue::String("fabric.s.t".into())])))
+            .unwrap()
+            .unwrap();
+        let scope = v.table_scope.unwrap();
+        assert_eq!(
+            (scope.names, scope.allow),
+            (vec!["fabric.s.t".to_string()], false)
+        );
+        for bad in [
+            names(vec![PackValue::String(String::new())]),
+            names(vec![PackValue::Int(1)]),
+            PackValue::Map(vec![(
+                "table_scope".into(),
+                PackValue::Map(vec![("other".into(), PackValue::Bool(true))]),
+            )]),
+        ] {
+            assert!(delegated_visibility(&extra(bad)).is_err());
         }
     }
 

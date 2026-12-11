@@ -27,6 +27,39 @@ pub struct ReadVisibility {
     pub open_connectors: Vec<String>,
     pub entry_strict: bool,
     pub knowledge_grants: Option<Vec<String>>,
+    /// The table axis: which source tables the reader may read. `None`: not engaged.
+    pub table_scope: Option<TableScope>,
+}
+
+/// Tables a reader may read, judged on a node's `sources` (its table names, as stored).
+/// `allow`: only `names`; else every table but `names`. Compared lower-cased; the untracked
+/// marker `*` is never a name. A node is readable when ANY of its tables is; a node without
+/// tables is unreadable while the scope restricts anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TableScope {
+    pub names: Vec<String>,
+    pub allow: bool,
+}
+
+/// The untracked-table marker: never a readable name.
+const UNTRACKED_TABLE: &str = "*";
+
+impl TableScope {
+    /// Restricts something (`allow: false` without names is every table).
+    pub fn engaged(&self) -> bool {
+        self.allow || !self.names.is_empty()
+    }
+
+    /// ANY of `tables` is readable.
+    pub fn reads_any(&self, tables: &[String]) -> bool {
+        tables.iter().any(|t| {
+            t != UNTRACKED_TABLE && {
+                let t = t.to_lowercase();
+                self.names.iter().any(|n| n.to_lowercase() == t) == self.allow
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -49,6 +82,10 @@ fn list(values: &[String]) -> Result<(), AclError> {
         return Err(AclError::InvalidList);
     }
     Ok(())
+}
+/// A document grant token: `knowledge-doc:` and 64 lowercase hex characters.
+pub fn is_knowledge_grant(value: &str) -> bool {
+    grant(value)
 }
 fn grant(value: &str) -> bool {
     value.strip_prefix(GRANT_PREFIX).is_some_and(|suffix| {
@@ -109,7 +146,34 @@ impl ReadVisibility {
                 return Err(AclError::InvalidGrant);
             }
         }
+        if let Some(scope) = &self.table_scope {
+            list(&scope.names)?;
+        }
         Ok(())
+    }
+
+    /// The table axis restricts this reader (see [`TableScope`]).
+    pub fn tables_engaged(&self) -> bool {
+        self.table_scope.as_ref().is_some_and(TableScope::engaged)
+    }
+
+    /// May the node with table names `sources` be read on the table axis? Always, when the
+    /// axis is not engaged.
+    pub fn reads_tables(&self, sources: &[String]) -> bool {
+        match &self.table_scope {
+            Some(scope) if scope.engaged() => scope.reads_any(sources),
+            _ => true,
+        }
+    }
+
+    /// The table axis applies to the document-grant branch too, unless the ordinary rule is
+    /// trivially decided (as the platform's renderer: no principal, or a strict empty entry).
+    pub fn tables_bind_grants(&self) -> bool {
+        self.tables_engaged()
+            && !self.deny_all
+            && !self.allow_all
+            && !self.principals.is_empty()
+            && !(self.entry_strict && self.allowed_connectors.as_ref().is_some_and(Vec::is_empty))
     }
 
     /// True when [`Self::is_visible`] holds for every node whatever its ACL:
@@ -135,13 +199,18 @@ impl ReadVisibility {
                 || acl.sources.iter().any(|value| document_source(value))
                 || has_document_id
             {
-                return grants.iter().all(|value| grant(value)) && overlap(&acl.allow, grants);
+                return grants.iter().all(|value| grant(value))
+                    && overlap(&acl.allow, grants)
+                    && (!self.tables_bind_grants() || self.reads_tables(&acl.sources));
             }
         }
         if self.allow_all {
             return true;
         }
         if self.principals.is_empty() {
+            return false;
+        }
+        if !self.reads_tables(&acl.sources) {
             return false;
         }
         let row = overlap(&self.principals, &acl.allow) && !overlap(&self.principals, &acl.deny);
@@ -220,6 +289,59 @@ mod tests {
         policy.deny_all = true;
         assert!(!policy.is_visible(Some(&acl), false));
     }
+    #[test]
+    fn the_table_axis_hides_a_node_whose_every_table_is_unreadable() {
+        let acl = |sources: &[&str]| NodeAcl {
+            allow: values(&["user"]),
+            sources: values(sources),
+            ..NodeAcl::default()
+        };
+        let scope = |names: &[&str], allow| ReadVisibility {
+            principals: values(&["user"]),
+            table_scope: Some(TableScope {
+                names: values(names),
+                allow,
+            }),
+            ..ReadVisibility::default()
+        };
+        // Blocked list: ANY readable table shows the node; case-insensitive; `*` is no table.
+        let blocked = scope(&["fabric.s.atendente"], false);
+        assert!(blocked.is_visible(Some(&acl(&["redshift.s.pedido"])), false));
+        assert!(!blocked.is_visible(Some(&acl(&["Fabric.S.Atendente"])), false));
+        assert!(blocked.is_visible(Some(&acl(&["fabric.s.atendente", "clean.x"])), false));
+        assert!(!blocked.is_visible(Some(&acl(&["*"])), false));
+        assert!(!blocked.is_visible(Some(&acl(&[])), false));
+        // Allowed list.
+        let allowed = scope(&["clean.x"], true);
+        assert!(allowed.is_visible(Some(&acl(&["clean.x"])), false));
+        assert!(!allowed.is_visible(Some(&acl(&["clean.y"])), false));
+        // Not engaged: a blocked list without names, or no scope.
+        assert!(scope(&[], false).is_visible(Some(&acl(&[])), false));
+        assert!(!scope(&[], true).is_visible(Some(&acl(&["clean.x"])), false));
+        // The row rule still applies, and allow_all reads every table.
+        let mut other = acl(&["clean.x"]);
+        other.allow = values(&["someone"]);
+        assert!(!allowed.is_visible(Some(&other), false));
+        let all = ReadVisibility {
+            allow_all: true,
+            ..scope(&["clean.x"], true)
+        };
+        assert!(all.is_visible(Some(&acl(&["clean.y"])), false));
+        assert!(serde_json::from_str::<ReadVisibility>(
+            r#"{"principals":["u"],"table_scope":{"names":["a"],"allow":false}}"#
+        )
+        .is_ok());
+        assert!(ReadVisibility {
+            table_scope: Some(TableScope {
+                names: vec![String::new()],
+                allow: false
+            }),
+            ..ReadVisibility::default()
+        }
+        .validate()
+        .is_err());
+    }
+
     #[test]
     fn document_grants_are_exclusive_even_with_allow_all_open_or_row_grants() {
         let token = format!("knowledge-doc:{}", "a".repeat(64));
