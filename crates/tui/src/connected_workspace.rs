@@ -15,6 +15,7 @@ pub enum ConnectedView {
     Memory,
     Indexes,
     Graph,
+    Disk,
 }
 impl ConnectedView {
     fn index(self) -> usize {
@@ -23,10 +24,18 @@ impl ConnectedView {
             Self::Memory => 1,
             Self::Indexes => 2,
             Self::Graph => 3,
+            Self::Disk => 4,
         }
     }
+    const ALL: [Self; 5] = [
+        Self::Ontology,
+        Self::Memory,
+        Self::Indexes,
+        Self::Graph,
+        Self::Disk,
+    ];
     fn from_index(index: usize) -> Self {
-        [Self::Ontology, Self::Memory, Self::Indexes, Self::Graph][index % 4]
+        Self::ALL[index % Self::ALL.len()]
     }
     fn name(self, lang: Language) -> &'static str {
         match self {
@@ -34,14 +43,16 @@ impl ConnectedView {
             Self::Memory => lang.choose("Memória", "Memory"),
             Self::Indexes => lang.choose("Índices", "Indexes"),
             Self::Graph => lang.choose("Grafo", "Graph"),
+            Self::Disk => lang.choose("Disco", "Disk"),
         }
     }
     fn purpose(self, lang: Language) -> &'static str {
         match self {
             Self::Ontology => lang.choose("Tipos e ligações", "Types & links"),
-            Self::Memory => lang.choose("Pool de consultas", "Query budget"),
+            Self::Memory => lang.choose("Processo e consultas", "Process & queries"),
             Self::Indexes => lang.choose("Estado de índices", "Lookup readiness"),
             Self::Graph => lang.choose("Relações reais", "Stored links"),
+            Self::Disk => lang.choose("Arquivos e RocksDB", "Files & RocksDB"),
         }
     }
 }
@@ -51,6 +62,7 @@ pub enum ConnectedSnapshot {
     Memory(MemorySnapshot),
     Indexes(IndexesSnapshot),
     Graph(GraphSnapshot),
+    Disk(DiskSnapshot),
 }
 
 /// One outcome in the connected principal's current standalone graph history.
@@ -111,8 +123,9 @@ struct Workspace {
     memory: Option<connected_memory::State>,
     indexes: Option<connected_indexes::State>,
     graph: Option<connected_graph::State>,
-    attempted: [bool; 4],
-    initial_errors: [Option<String>; 4],
+    disk: Option<connected_disk::State>,
+    attempted: [bool; 5],
+    initial_errors: [Option<String>; 5],
     help: bool,
     request: Option<RequestInspector>,
 }
@@ -124,7 +137,8 @@ impl Workspace {
             memory: None,
             indexes: None,
             graph: None,
-            attempted: [false; 4],
+            disk: None,
+            attempted: [false; 5],
             initial_errors: std::array::from_fn(|_| None),
             help: false,
             request: None,
@@ -140,7 +154,8 @@ impl Workspace {
             (ConnectedView::Ontology, ConnectedSnapshot::Ontology(_))
             | (ConnectedView::Memory, ConnectedSnapshot::Memory(_))
             | (ConnectedView::Indexes, ConnectedSnapshot::Indexes(_))
-            | (ConnectedView::Graph, ConnectedSnapshot::Graph(_)) => Ok(snapshot),
+            | (ConnectedView::Graph, ConnectedSnapshot::Graph(_))
+            | (ConnectedView::Disk, ConnectedSnapshot::Disk(_)) => Ok(snapshot),
             _ => Err("server returned a snapshot for a different pane".into()),
         });
         match result {
@@ -159,6 +174,10 @@ impl Workspace {
             Ok(ConnectedSnapshot::Graph(snapshot)) => match &mut self.graph {
                 Some(state) => state.refresh(Ok(snapshot)),
                 None => self.graph = Some(connected_graph::State::new(snapshot)),
+            },
+            Ok(ConnectedSnapshot::Disk(snapshot)) => match &mut self.disk {
+                Some(state) => state.refresh(Ok(snapshot)),
+                None => self.disk = Some(connected_disk::State::new(snapshot)),
             },
             Err(error) => {
                 match view {
@@ -179,6 +198,11 @@ impl Workspace {
                     }
                     ConnectedView::Indexes => {
                         if let Some(state) = &mut self.indexes {
+                            state.refresh(Err(error.clone()));
+                        }
+                    }
+                    ConnectedView::Disk => {
+                        if let Some(state) = &mut self.disk {
                             state.refresh(Err(error.clone()));
                         }
                     }
@@ -230,22 +254,26 @@ impl Workspace {
             KeyCode::Right => {
                 self.select(ConnectedView::from_index(self.active.index() + 1), fetch)
             }
-            KeyCode::Left => self.select(ConnectedView::from_index(self.active.index() + 3), fetch),
+            KeyCode::Left => self.select(
+                ConnectedView::from_index(self.active.index() + ConnectedView::ALL.len() - 1),
+                fetch,
+            ),
             KeyCode::Tab => self.select(
                 ConnectedView::from_index(
                     self.active.index()
                         + if key.modifiers.contains(KeyModifiers::SHIFT) {
-                            3
+                            ConnectedView::ALL.len() - 1
                         } else {
                             1
                         },
                 ),
                 fetch,
             ),
-            KeyCode::BackTab => {
-                self.select(ConnectedView::from_index(self.active.index() + 3), fetch)
-            }
-            KeyCode::Char('1'..='4') => {
+            KeyCode::BackTab => self.select(
+                ConnectedView::from_index(self.active.index() + ConnectedView::ALL.len() - 1),
+                fetch,
+            ),
+            KeyCode::Char('1'..='5') => {
                 if let KeyCode::Char(c) = key.code {
                     self.select(ConnectedView::from_index((c as u8 - b'1') as usize), fetch);
                 }
@@ -300,6 +328,11 @@ impl Workspace {
                         state.handle(key.code);
                     }
                 }
+                ConnectedView::Disk => {
+                    if let Some(state) = &mut self.disk {
+                        state.key(key.code);
+                    }
+                }
                 ConnectedView::Memory => {}
             },
         }
@@ -332,12 +365,7 @@ fn render(
             Line::raw(lang.choose(" Somente leitura", " Read only")),
             Line::raw(""),
         ];
-        for view in [
-            ConnectedView::Ontology,
-            ConnectedView::Memory,
-            ConnectedView::Indexes,
-            ConnectedView::Graph,
-        ] {
+        for view in ConnectedView::ALL {
             let selected = workspace.active == view;
             lines.push(Line::from(Span::styled(
                 format!(
@@ -428,6 +456,14 @@ fn render(
                 false
             }
         }
+        ConnectedView::Disk => {
+            if let Some(state) = &mut workspace.disk {
+                connected_disk::render_at(frame, pane_area, state, address, graph, lang, no_color);
+                true
+            } else {
+                false
+            }
+        }
     };
     if !has_sample {
         let sections = Layout::vertical([
@@ -449,7 +485,15 @@ fn render(
         let error = workspace.initial_errors[workspace.active.index()]
             .as_deref()
             .unwrap_or("no sample available");
-        let text = format!("{}\n\n{}\n\n{}", lang.choose(" Nenhuma amostra disponível.", " No sample available."), terminal_text(&error.chars().take(512).collect::<String>()), lang.choose(" r tenta novamente. Tab ou 1/2/3/4 abre outra tela.\n Esta tela não altera o grafo.", " r retries. Tab or 1/2/3/4 opens another pane.\n This pane does not modify the graph."));
+        let text = format!(
+            "{}\n\n{}\n\n{}",
+            lang.choose(" Nenhuma amostra disponível.", " No sample available."),
+            terminal_text(&error.chars().take(512).collect::<String>()),
+            lang.choose(
+                " r tenta novamente. Tab ou 1–5 abre outra tela.\n Esta tela não altera o grafo.",
+                " r retries. Tab or 1–5 opens another pane.\n This pane does not modify the graph."
+            )
+        );
         frame.render_widget(
             Paragraph::new(text).wrap(Wrap { trim: false }).block(panel(
                 lang.choose("FALHA AO CARREGAR", "FETCH FAILED"),
@@ -486,8 +530,12 @@ fn render(
                 "↑↓ select type • Enter details • Tab next view",
             ),
             ConnectedView::Memory => lang.choose(
-                "MEMÓRIA DE CONSULTAS • somente leitura • Tab próxima tela",
-                "QUERY MEMORY • read only • Tab next view",
+                "MEMÓRIA • somente leitura • Tab próxima tela",
+                "MEMORY • read only • Tab next view",
+            ),
+            ConnectedView::Disk => lang.choose(
+                "↑↓ PgUp/PgDn rola • Tab próxima tela",
+                "↑↓ PgUp/PgDn scroll • Tab next view",
             ),
             ConnectedView::Indexes => lang.choose(
                 "↑↓ escolhe índice • Tab próxima tela",
@@ -499,31 +547,26 @@ fn render(
             ),
         }
     };
-    let views = [
-        ConnectedView::Ontology,
-        ConnectedView::Memory,
-        ConnectedView::Indexes,
-        ConnectedView::Graph,
-    ]
-    .into_iter()
-    .map(|view| {
-        let selected = workspace.active == view;
-        Span::styled(
-            format!(
-                " {}{} {}{} ",
-                if selected { "[" } else { " " },
-                view.index() + 1,
-                view.name(lang),
-                if selected { "]" } else { " " },
-            ),
-            if selected {
-                selection_style(no_color)
-            } else {
-                crate::overview::text_style(MUTED, no_color)
-            },
-        )
-    })
-    .collect::<Vec<_>>();
+    let views = ConnectedView::ALL
+        .into_iter()
+        .map(|view| {
+            let selected = workspace.active == view;
+            Span::styled(
+                format!(
+                    " {}{} {}{} ",
+                    if selected { "[" } else { " " },
+                    view.index() + 1,
+                    view.name(lang),
+                    if selected { "]" } else { " " },
+                ),
+                if selected {
+                    selection_style(no_color)
+                } else {
+                    crate::overview::text_style(MUTED, no_color)
+                },
+            )
+        })
+        .collect::<Vec<_>>();
     frame.render_widget(Clear, footer);
     frame.render_widget(
         Paragraph::new(vec![Line::from(views), Line::raw(navigation)])
@@ -623,8 +666,8 @@ fn render(
             ConnectedView::Memory => (
                 lang.choose("Guia rápido / Memória", "Quick guide / Memory"),
                 lang.choose(
-                    "Reservas do pool compartilhado de consultas no servidor. Podem durar até o fim da transação; não são RSS nem o uso total do processo.\n\nr busca uma amostra nova.",
-                    "The server's shared query reservations can last until transaction end. They are not RSS or total process usage.\n\nr fetches a new sample.",
+                    "RSS é a RAM que o processo do servidor usa agora; o limite é a memória do contêiner ou da máquina. O pool de consultas são reservas que podem durar até o fim da transação; não é RSS.\n\nr busca uma amostra nova.",
+                    "RSS is the RAM the server process uses now; the limit is the container's or host's memory. The query pool holds reservations that can last until transaction end; it is not RSS.\n\nr fetches a new sample.",
                 ),
             ),
             ConnectedView::Indexes => (
@@ -641,10 +684,17 @@ fn render(
                     "A bounded sample of real relationships for the configured node. The 20-relationship sample is not the node's total degree. Target IDs can repeat.\n\n↑↓ selects a relationship; PgUp/PgDn moves through the list; Home/End jumps to first/last.",
                 ),
             ),
+            ConnectedView::Disk => (
+                lang.choose("Guia rápido / Disco", "Quick guide / Disk"),
+                lang.choose(
+                    "Arquivos deste grafo, WAL, espaço livre e o estado do RocksDB por família de colunas, lidos de propriedades do motor; nenhum registro é lido. Exige administrador.\n\n↑↓ PgUp/PgDn rola.",
+                    "This graph's files, WAL, free space and RocksDB state per column family, read from engine properties; no record is read. Needs an administrator.\n\n↑↓ PgUp/PgDn scrolls.",
+                ),
+            ),
         };
         let guide = lang.choose(
-            "1 Ontologia  Entenda os tipos e ligações permitidas\n2 Memória    Leia o orçamento de consultas\n3 Índices    Confira se uma busca está pronta\n4 Grafo      Veja as relações gravadas\n\nTab / Shift+Tab ou ←→ alterna telas. r atualiza.\ns inspeciona um pedido standalone. Esc fecha; q sai fora do inspetor.\nEsta TUI é somente leitura.\n\nNESTA TELA\n",
-            "1 Ontology  Understand types and allowed links\n2 Memory    Read the query memory budget\n3 Indexes   Check whether a lookup is ready\n4 Graph     Inspect stored connections\n\nTab / Shift+Tab or ←→ switches views. r refreshes.\ns inspects one standalone request. Esc closes; q quits outside inspector.\nThis workspace is read only.\n\nTHIS VIEW\n",
+            "1 Ontologia  Entenda os tipos e ligações permitidas\n2 Memória    RAM do processo e pool de consultas\n3 Índices    Confira se uma busca está pronta\n4 Grafo      Veja as relações gravadas\n5 Disco      Arquivos, WAL e RocksDB\n\nTab / Shift+Tab ou ←→ alterna telas. r atualiza.\ns inspeciona um pedido standalone. Esc fecha; q sai fora do inspetor.\nEsta TUI é somente leitura.\n\nNESTA TELA\n",
+            "1 Ontology  Understand types and allowed links\n2 Memory    Process RAM and the query pool\n3 Indexes   Check whether a lookup is ready\n4 Graph     Inspect stored connections\n5 Disk      Files, WAL and RocksDB\n\nTab / Shift+Tab or ←→ switches views. r refreshes.\ns inspects one standalone request. Esc closes; q quits outside inspector.\nThis workspace is read only.\n\nTHIS VIEW\n",
         );
         let width = content.width.saturating_sub(4).clamp(1, 88);
         let height = content.height.saturating_sub(2).clamp(1, 24);
@@ -766,6 +816,11 @@ mod tests {
                 pool_reserved_bytes: Some(1536),
                 pool_peak_bytes: Some(2 << 30),
                 pool_rejections: Some(7),
+                ..Default::default()
+            }),
+            ConnectedView::Disk => ConnectedSnapshot::Disk(DiskSnapshot {
+                directory_bytes: 5 << 20,
+                ..Default::default()
             }),
             ConnectedView::Graph => ConnectedSnapshot::Graph(GraphSnapshot {
                 node_label: "Ticket".into(),
@@ -861,10 +916,10 @@ mod tests {
         workspace.handle(key(KeyCode::Left), &mut fetch);
         assert_eq!(workspace.active, ConnectedView::Ontology);
         workspace.handle(key(KeyCode::Left), &mut fetch);
-        assert_eq!(workspace.active, ConnectedView::Graph);
+        assert_eq!(workspace.active, ConnectedView::Disk);
         workspace.handle(key(KeyCode::Char('s')), &mut fetch);
         workspace.handle(key(KeyCode::Left), &mut fetch);
-        assert_eq!(workspace.active, ConnectedView::Graph);
+        assert_eq!(workspace.active, ConnectedView::Disk);
         assert!(workspace.request.is_some());
     }
 
@@ -880,12 +935,7 @@ mod tests {
                 ["1 Ontologia", "2 Memória", "3 Índices", "4 Grafo"],
             ),
         ] {
-            for view in [
-                ConnectedView::Ontology,
-                ConnectedView::Memory,
-                ConnectedView::Indexes,
-                ConnectedView::Graph,
-            ] {
+            for view in ConnectedView::ALL {
                 let mut workspace = Workspace::new();
                 workspace.select(view, &mut fetch);
                 for (width, height) in [(80, 24), (120, 36)] {
@@ -905,6 +955,7 @@ mod tests {
             ConnectedView::Memory,
             ConnectedView::Indexes,
             ConnectedView::Graph,
+            ConnectedView::Disk,
         ] {
             let mut workspace = Workspace::new();
             workspace.select(view, &mut fetch);
@@ -958,12 +1009,7 @@ mod tests {
     }
     #[test]
     fn escape_closes_details_and_help_while_only_q_quits_the_workspace() {
-        for view in [
-            ConnectedView::Ontology,
-            ConnectedView::Memory,
-            ConnectedView::Indexes,
-            ConnectedView::Graph,
-        ] {
+        for view in ConnectedView::ALL {
             let mut workspace = Workspace::new();
             workspace.select(view, &mut fetch);
             assert!(!workspace.handle(key(KeyCode::Esc), &mut fetch));
@@ -1087,6 +1133,7 @@ mod tests {
                         match view {
                             ConnectedView::Ontology => assert!(output.contains("Ticket")),
                             ConnectedView::Graph => assert!(output.contains("ticket-1")),
+                            ConnectedView::Disk => assert!(output.contains("5.0 MiB")),
                             ConnectedView::Memory => {
                                 for expected in [
                                     "64.00 MiB (67108864 B)",
@@ -1190,10 +1237,17 @@ mod tests {
         workspace.handle(key(KeyCode::Char('4')), &mut counted);
         assert_eq!(workspace.active, ConnectedView::Graph);
         workspace.handle(key(KeyCode::Tab), &mut counted);
-        assert_eq!(workspace.active, ConnectedView::Ontology);
+        assert_eq!(workspace.active, ConnectedView::Disk);
         workspace.handle(key(KeyCode::BackTab), &mut counted);
         assert_eq!(workspace.active, ConnectedView::Graph);
-        assert_eq!(calls, [ConnectedView::Ontology, ConnectedView::Graph]);
+        assert_eq!(
+            calls,
+            [
+                ConnectedView::Ontology,
+                ConnectedView::Graph,
+                ConnectedView::Disk
+            ]
+        );
         for lang in [Language::En, Language::PtBr] {
             for (w, h) in [(80, 24), (120, 30)] {
                 let output = text(&mut workspace, lang, w, h, true);
@@ -1206,8 +1260,8 @@ mod tests {
         denied.select(ConnectedView::Graph, &mut |_| Err("Forbidden".into()));
         assert!(text(&mut denied, Language::En, 80, 24, true).contains("FETCH FAILED"));
         denied.handle(key(KeyCode::Tab), &mut fetch);
-        assert_eq!(denied.active, ConnectedView::Ontology);
-        assert!(denied.ontology.is_some());
+        assert_eq!(denied.active, ConnectedView::Disk);
+        assert!(denied.disk.is_some());
     }
     #[test]
     fn snapshot_initial_failure_returns_error_for_automation() {

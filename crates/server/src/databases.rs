@@ -94,6 +94,7 @@ pub(crate) fn duck_options(config: &Config, spill: &str) -> brainwire_virtual::d
         config.server.virtual_warehouse_pool_size as usize,
     );
     brainwire_virtual::warehouse::set_max_scan_bytes(config.server.virtual_duckdb_memory_mib << 20);
+    brainwire_virtual::duck::set_memory_total_mib(config.memory.virtual_graphs.0 >> 20);
     let threads = match config.server.virtual_duckdb_threads {
         0 => std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 8) as u16),
         n => n,

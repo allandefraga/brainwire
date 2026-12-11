@@ -7,6 +7,34 @@
   crash-recovery and memory/disk stress harness
   (`crates/server/tests/durability_stress.py`) and one measured run: no
   acknowledged write lost, no partial batch, `db check` ok.
+- Virtual graphs can share one memory total: `[memory] virtual`
+  (`BRAINWIRE_MEMORY_VIRTUAL`; opt-in, the default `0` keeps per-graph limits). Each DuckDB instance (an open graph, a cache build)
+  reserves its `server.virtual_duckdb_memory_mib` from it, or what is left (at
+  least 64 MiB), and returns it on close; past that, opening fails with
+  `virtual graph memory exhausted`. It counts in the `config show` budget
+  diagnostic. Without it, N graphs use N times the per-graph limit on top of
+  `[memory]`, as before.
+- `unity` sources without a `region` read buckets outside `us-east-1`: the
+  bucket's region is asked once from S3 (`x-amz-bucket-region`) and remembered.
+- Virtual graphs run `stDev`, `stDevP`, `nullIf`, `toBoolean` and `isEmpty`
+  with the stored engine's semantics. Every refusal now says what to do
+  instead (`unsupported on a virtual graph: <construct>; <hint>`), and the
+  result-size and memory errors suggest SQL on the source for large
+  aggregates.
+- `db.schema()` lists the node types and relationships of attached virtual
+  graphs on a hybrid graph, marked `virtual: true`, `sourceKind` and `graph`
+  (and every entry of a virtual graph). Stored entries are unchanged. The
+  connected Ontology view shows them with `◇` and `virtual · <kind>`, and tags
+  internal (`_`-prefixed) and empty stored types, dimmed.
+- `CALL db.storage()` (instance administrators, read-only): a graph's
+  directory size, SST files and bytes, WAL bytes, newest SST time, the
+  `.vgraphs` size, free volume space, and per column family memtable bytes,
+  immutable memtables, pending compaction bytes, live data and SST files and
+  bytes per level, plus `processRssBytes` and `processLimitBytes`. Its YIELD
+  columns are documented and append-only. The connected workspace has a fifth pane, Disk, that shows
+  it with one plain line per number (English and Portuguese).
+- The connected Memory view shows the process RSS against its container or
+  host limit above the query-pool counters.
 
 ## 0.39.0-beta.1 — experimental candidate
 

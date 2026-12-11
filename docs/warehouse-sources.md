@@ -125,7 +125,12 @@ then reads the table as a `files` Delta table pinned at its latest version.
 table is `schema.table`, so one source spans several schemas. Credentials as
 for `databricks`; the principal needs `EXTERNAL USE SCHEMA` and
 `SELECT`. Only S3 locations (and local paths) are read; Azure and GCS locations
-are refused. `region` and `s3` (as in a `files` source) are optional.
+are refused. `region` and `s3` (as in a `files` source) are optional. Without
+a region (and without a custom `s3.endpoint`), Brainwire asks S3 for the
+bucket's region once (`HEAD https://s3.amazonaws.com/<bucket>`, header
+`x-amz-bucket-region`) and remembers it for the life of the process, so a
+bucket outside `us-east-1` reads without configuration. A failed lookup is not
+remembered and leaves the region unset.
 
 ## Microsoft Fabric OneLake
 

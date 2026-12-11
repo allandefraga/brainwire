@@ -229,6 +229,10 @@ pub struct Catalog {
     pub node_types: Vec<NodeType>,
     pub edge_types: Vec<EdgeType>,
     pub streams: Vec<Stream>,
+    /// The source kind of a virtual graph's catalog (`files`, `unity`, ...), which
+    /// `db.schema()` reports on each entry; `None` for a stored graph. Never stored.
+    #[serde(skip)]
+    pub virtual_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -413,6 +417,7 @@ impl Catalog {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let prev = previous.unwrap_or(&empty);
 
@@ -619,6 +624,7 @@ impl Catalog {
             node_types,
             edge_types,
             streams,
+            virtual_source: None,
         })
     }
 }
@@ -788,6 +794,7 @@ mod tests {
             }],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let mapping = GraphMapping {
             version: "2".into(),
@@ -853,6 +860,7 @@ mod tests {
                 property_indexes: vec![],
             }],
             streams: vec![],
+            virtual_source: None,
         };
         let mapping = GraphMapping {
             version: "2".into(),

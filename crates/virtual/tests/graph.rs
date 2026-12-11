@@ -308,10 +308,72 @@ fn unsupported_construct_is_named() {
         &[],
     )
     .unwrap_err();
+    // The refusal names the construct and what to do instead.
+    assert!(e.to_string().contains("write each hop"), "{e}");
     match e {
         VirtualError::Unsupported { construct } => assert!(construct.contains("variable-length")),
         o => panic!("{o:?}"),
     }
+    let e = go(
+        &mut g.begin(None).unwrap(),
+        "MATCH (a:Customer) RETURN percentileCont(a.customer_id, 0.5) AS p",
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("aggregate function") && e.contains("SQL"), "{e}");
+}
+
+#[test]
+fn null_if_is_empty_to_boolean_and_standard_deviations_follow_cypher() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    let r = rows(
+        &g,
+        "MATCH (c:Customer) WHERE c.customer_id IN [1, 2, 3] \
+         RETURN c.customer_id AS id, nullIf(c.segment, 'smb') AS s, isEmpty(c.name) AS e, \
+         toBoolean(' TRUE ') AS t, toBoolean('x') AS x, toBoolean(c.customer_id - 1) AS i \
+         ORDER BY id",
+    );
+    let (null, b) = (Out::Value(Value::Null), |v| Out::Value(Value::Bool(v)));
+    assert_eq!(
+        r,
+        vec![
+            vec![
+                int(1),
+                null.clone(),
+                b(false),
+                b(true),
+                null.clone(),
+                b(false)
+            ],
+            vec![int(2), st("ent"), b(false), b(true), null.clone(), b(true)],
+            vec![
+                int(3),
+                null.clone(),
+                null.clone(),
+                b(true),
+                null.clone(),
+                b(true)
+            ],
+        ]
+    );
+    let r = rows(
+        &g,
+        "MATCH (c:Customer)-[b:BOUGHT]->(:Product) \
+         RETURN c.customer_id AS id, stDev(b.quantity) AS s, stDevP(b.quantity) AS p ORDER BY id",
+    );
+    let f = |o: &Out| match o {
+        Out::Value(Value::Float(f)) => *f,
+        o => panic!("{o:?}"),
+    };
+    // 2, 3, 5 and a single 1: one value has no spread, as on a stored graph.
+    assert!((f(&r[0][1]) - (7.0f64 / 3.0).sqrt()).abs() < 1e-12, "{r:?}");
+    assert!(
+        (f(&r[0][2]) - (14.0f64 / 9.0).sqrt()).abs() < 1e-12,
+        "{r:?}"
+    );
+    assert_eq!((f(&r[1][1]), f(&r[1][2])), (0.0, 0.0));
 }
 
 #[test]

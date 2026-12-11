@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::overview::{panel, terminal_text, text_style};
-use crate::{selection_style, Language, ACCENT, CYAN, PALE};
+use crate::{selection_style, Language, ACCENT, CYAN, MUTED, PALE};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::Modifier,
@@ -24,6 +24,10 @@ pub struct OntologyNode {
     pub properties: Vec<String>,
     pub property_types: BTreeMap<String, String>,
     pub indexed_fields: Vec<String>,
+    /// A virtual type's source kind and attached graph (`unity · crm`); `None` when stored.
+    pub virtual_source: Option<String>,
+    /// Whether the reader sees no node of this type (`None`: not checked).
+    pub empty: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +37,42 @@ pub struct OntologyEdge {
     pub target: String,
     pub properties: Vec<String>,
     pub property_types: BTreeMap<String, String>,
+    /// A virtual relationship or link's source kind and attached graph; `None` when stored.
+    pub virtual_source: Option<String>,
+}
+
+/// A label the application keeps for itself (`_LayoutMeta`), not a domain type.
+fn internal(label: &str) -> bool {
+    label.starts_with('_')
+}
+
+/// What the list and the inspector say of a type besides its name: internal, empty.
+fn notes(node: &OntologyNode, lang: Language) -> Option<String> {
+    let notes: Vec<&str> = [
+        internal(&node.label).then(|| lang.choose("interno", "internal")),
+        (node.empty == Some(true)).then(|| lang.choose("vazio", "empty")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!notes.is_empty()).then(|| notes.join(" · "))
+}
+
+/// The tags after a type in the list: virtual (◇; the inspector names the source), then notes.
+fn type_tags(node: &OntologyNode, lang: Language) -> String {
+    let mut tags = String::new();
+    if node.virtual_source.is_some() {
+        tags.push_str(" ◇");
+    }
+    if let Some(n) = notes(node, lang) {
+        tags.push_str(&format!(" · {n}"));
+    }
+    tags
+}
+
+/// `virtual · <source>` for a virtual type or link.
+fn origin(source: Option<&String>) -> Option<String> {
+    source.map(|s| format!("virtual · {}", terminal_text(s)))
 }
 
 // Truncate by terminal cells, preserving Unicode boundaries and escaped controls.
@@ -74,8 +114,13 @@ fn property_text(name: &str, types: &BTreeMap<String, String>) -> String {
 
 fn inspector(node: &OntologyNode, ontology: &OntologySummary, lang: Language) -> String {
     let mut text = format!(
-        "{}\n\n{}\n",
+        "{}{}\n\n{}\n",
         terminal_text(&node.label),
+        origin(node.virtual_source.as_ref())
+            .into_iter()
+            .chain(notes(node, lang))
+            .map(|t| format!("\n{t}"))
+            .collect::<String>(),
         lang.choose("PROPRIEDADES", "PROPERTIES")
     );
     for (values, show_types) in [(&node.properties, true), (&node.indexed_fields, false)] {
@@ -105,6 +150,9 @@ fn inspector(node: &OntologyNode, ontology: &OntologySummary, lang: Language) ->
             if (outgoing && edge.source == node.label) || (!outgoing && edge.target == node.label) {
                 found = true;
                 text.push_str(&signature(edge));
+                if let Some(o) = origin(edge.virtual_source.as_ref()) {
+                    text.push_str(&format!("  ({o})"));
+                }
                 text.push('\n');
                 if edge.source == edge.target {
                     text.push_str(lang.choose(
@@ -148,10 +196,21 @@ fn connections(
             green.add_modifier(Modifier::BOLD),
         ),
         Line::styled(
-            lang.choose(
-                "Schema • conexões declaradas",
-                "Schema • declared connections",
-            ),
+            match origin(node.virtual_source.as_ref()) {
+                Some(o) => format!(
+                    "{} • {o}",
+                    lang.choose(
+                        "Schema • conexões declaradas",
+                        "Schema • declared connections"
+                    )
+                ),
+                None => lang
+                    .choose(
+                        "Schema • conexões declaradas",
+                        "Schema • declared connections",
+                    )
+                    .to_string(),
+            },
             pale,
         ),
         Line::raw(""),
@@ -163,7 +222,11 @@ fn connections(
         .filter(|e| e.source == node.label || e.target == node.label)
     {
         found = true;
-        lines.push(Line::styled(terminal_text(&edge.name), cyan));
+        let name = match origin(edge.virtual_source.as_ref()) {
+            Some(o) => format!("{} ({o})", terminal_text(&edge.name)),
+            None => terminal_text(&edge.name),
+        };
+        lines.push(Line::styled(name, cyan));
         if width < 26 {
             // A text signature retains direction when boxes cannot fit.
             lines.push(Line::styled(signature(edge), green));
@@ -254,11 +317,14 @@ fn connection_catalog(ontology: &OntologySummary, lang: Language) -> Vec<Line<'s
                     .join(", ")
             )
         };
+        let source =
+            origin(edge.virtual_source.as_ref()).map_or(String::new(), |o| format!("  ({o})"));
         lines.push(Line::raw(format!(
-            "{:>3}  {}{}",
+            "{:>3}  {}{}{}",
             index + 1,
             signature(edge),
-            properties
+            properties,
+            source
         )));
     }
     lines
@@ -322,14 +388,19 @@ pub(crate) fn render(
         .skip(start)
         .take(visible)
         .map(|(i, node)| {
+            let internal = internal(&node.label);
             Line::styled(
                 format!(
-                    "{} {}",
+                    "{} {}{}",
                     if i == selected { ">" } else { " " },
-                    terminal_text(&node.label)
+                    terminal_text(&node.label),
+                    type_tags(node, lang)
                 ),
                 if i == selected {
                     selection_style(no_color)
+                } else if internal || node.empty == Some(true) {
+                    // Leftovers stand out by fading: internal or with no node.
+                    text_style(MUTED, no_color).add_modifier(Modifier::DIM)
                 } else {
                     text_style(PALE, no_color)
                 },
@@ -740,5 +811,63 @@ mod tests {
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
         assert!(text.contains("\\u{1b}"));
+    }
+
+    #[test]
+    fn virtual_types_and_links_show_their_source() {
+        let mut ontology = schema();
+        ontology.nodes.push(OntologyNode {
+            label: "Order".into(),
+            properties: vec!["entity_id".into(), "total".into()],
+            virtual_source: Some("unity · sales".into()),
+            ..Default::default()
+        });
+        ontology.edges.push(OntologyEdge {
+            name: "PLACED".into(),
+            source: "Customer".into(),
+            target: "Order".into(),
+            virtual_source: Some("unity · sales".into()),
+            ..Default::default()
+        });
+        let order = ontology.nodes.last().unwrap();
+        let detail = inspector(order, &ontology, Language::En);
+        assert!(
+            detail.starts_with("Order\nvirtual · unity · sales\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("Customer -[:PLACED]-> Order  (virtual · unity · sales)"));
+        // A stored type keeps its plain header; its link to a virtual type is marked.
+        let customer = inspector(&ontology.nodes[0], &ontology, Language::En);
+        assert!(customer.starts_with("Customer\n\n"), "{customer}");
+        assert!(customer.contains("-[:PLACED]-> Order  (virtual · unity · sales)"));
+        let catalog: Vec<String> = connection_catalog(&ontology, Language::En)
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(catalog
+            .iter()
+            .any(|l| l.ends_with("Customer -[:PLACED]-> Order  (virtual · unity · sales)")));
+        assert!(!catalog
+            .iter()
+            .any(|l| l.contains("WORKS_AT") && l.contains("virtual")));
+    }
+
+    #[test]
+    fn internal_and_empty_types_are_tagged() {
+        let mut ontology = schema();
+        ontology.nodes.push(OntologyNode {
+            label: "_LayoutMeta".into(),
+            empty: Some(true),
+            ..Default::default()
+        });
+        ontology.nodes[1].empty = Some(false);
+        let meta = ontology.nodes.last().unwrap();
+        assert_eq!(type_tags(meta, Language::PtBr), " · interno · vazio");
+        assert_eq!(type_tags(meta, Language::En), " · internal · empty");
+        assert_eq!(type_tags(&ontology.nodes[1], Language::En), "");
+        assert!(inspector(meta, &ontology, Language::PtBr)
+            .starts_with("_LayoutMeta\ninterno · vazio\n"));
+        // Unchecked (an older server): no tag.
+        assert_eq!(type_tags(&ontology.nodes[0], Language::En), "");
     }
 }

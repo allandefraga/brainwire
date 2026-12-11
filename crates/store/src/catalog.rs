@@ -64,6 +64,7 @@ pub(crate) fn load(txn: &mut Txn) -> Result<Catalog, GraphError> {
                 node_types: vec![],
                 edge_types: vec![],
                 streams: vec![],
+                virtual_source: None,
             })
         }
     }

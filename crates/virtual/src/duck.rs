@@ -379,6 +379,59 @@ pub struct DuckSource {
     current: Mutex<HashMap<String, (u64, Arc<DeltaPin>)>>,
     /// Dropped after `base`'s instance closes (field order), which removes the spill files.
     _spill: Option<tempfile::TempDir>,
+    /// This instance's part of the shared DuckDB memory, given back when it closes.
+    _share: Share,
+}
+
+/// The DuckDB memory all virtual graphs share (`memory.virtual`) and how much of it open
+/// instances hold, in MiB. A total of 0 shares nothing: each instance gets its own limit.
+static SHARED_MIB: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+/// The least memory an instance runs with; an open that would get less fails.
+const MIN_SHARE_MIB: u64 = 64;
+
+/// Sets the DuckDB memory every virtual graph instance (serving or cache build) is carved from,
+/// in MiB; 0 turns the shared total off. Instances already open keep their part.
+pub fn set_memory_total_mib(total: u64) {
+    SHARED_MIB.lock().unwrap_or_else(|p| p.into_inner()).0 = total;
+}
+
+/// One instance's part of the shared DuckDB memory, in MiB, given back on drop.
+pub(crate) struct Share(&'static Mutex<(u64, u64)>, u64);
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut shared = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        shared.1 = shared.1.saturating_sub(self.1);
+    }
+}
+
+fn reserve(want: u64) -> Result<(Share, u64), VirtualError> {
+    reserve_in(&SHARED_MIB, want)
+}
+
+/// Reserves an instance's memory limit from `shared`: `want` MiB, or what is left of the total
+/// when less. Returns the reservation and the limit to set.
+fn reserve_in(
+    shared_mib: &'static Mutex<(u64, u64)>,
+    want: u64,
+) -> Result<(Share, u64), VirtualError> {
+    let want = want.max(1);
+    let mut shared = shared_mib.lock().unwrap_or_else(|p| p.into_inner());
+    let (total, held) = *shared;
+    if total == 0 {
+        return Ok((Share(shared_mib, 0), want));
+    }
+    let mib = want.min(total.saturating_sub(held));
+    if mib < want.min(MIN_SHARE_MIB) {
+        return Err(src(format!(
+            "virtual graph memory exhausted: {held} of {total} MiB (memory.virtual) are held by \
+             open virtual graphs and cache builds; raise memory.virtual, lower \
+             server.virtual_duckdb_memory_mib, or drop a virtual graph"
+        )));
+    }
+    shared.1 += mib;
+    Ok((Share(shared_mib, mib), mib))
 }
 
 fn src(e: impl std::fmt::Display) -> VirtualError {
@@ -821,6 +874,7 @@ struct Prepared {
     /// With the extension loads its tables need, which a cache build repeats.
     vended: Option<(crate::vend::Vended, String)>,
     spill: Option<tempfile::TempDir>,
+    share: Share,
 }
 
 /// `build` prepares a cache build: always in memory (a single DuckDB file is attached read-only
@@ -865,9 +919,9 @@ fn prepare(
         ),
         None => "SET temp_directory='';".into(),
     };
+    let (share, memory_mib) = reserve(options.memory_limit_mib)?;
     let mut setup = format!(
-        "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{}MiB'; SET threads={}; {temp}",
-        options.memory_limit_mib.max(1),
+        "SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET memory_limit='{memory_mib}MiB'; SET threads={}; {temp}",
         options.threads.max(1)
     );
     if let SourceSpec::DuckDb { path } = spec {
@@ -1008,25 +1062,27 @@ fn prepare(
         files,
         vended,
         spill: spill.map(|(dir, _)| dir),
+        share,
     })
 }
 
 /// A cache build's instance: in memory, the source's limits, spill and extensions, the source
 /// attached read-only (a DuckLake source at `snapshot`) and used as the default catalog. The
-/// returned directory holds its spill files; drop it after the connection.
+/// returned directory holds its spill files and the share its memory; drop them after the
+/// connection.
 pub(crate) fn open_build(
     spec: &SourceSpec,
     options: &DuckOptions,
     snapshot: Option<u64>,
     vended: &str,
-) -> Result<(Connection, Option<tempfile::TempDir>), VirtualError> {
+) -> Result<(Connection, (Option<tempfile::TempDir>, Share)), VirtualError> {
     let p = prepare(spec, options, true, snapshot, None)?;
     p.conn.execute_batch(&p.setup).map_err(classify)?;
     // Never in an error: the statements hold credentials.
     p.conn
         .execute_batch(vended)
         .map_err(|_| src("cannot set the vended credentials in the cache build"))?;
-    Ok((p.conn, p.spill))
+    Ok((p.conn, (p.spill, p.share)))
 }
 
 impl DuckSource {
@@ -1061,6 +1117,7 @@ impl DuckSource {
             files,
             vended,
             spill,
+            share,
         } = prepare(spec, options, false, None, credentials)?;
         // Locked last: a query can no longer change limits, extensions or paths. Attaching a
         // cache file (`ATTACH … (READ_ONLY)`) still works.
@@ -1091,6 +1148,7 @@ impl DuckSource {
             remote,
             vended,
             _spill: spill,
+            _share: share,
         })
     }
 
@@ -1768,5 +1826,31 @@ mod s3_tests {
             "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REFRESH auto, VALIDATION none, \
              REGION 'eu-west-1', ENDPOINT 'minio:9000', URL_STYLE 'path', USE_SSL false);"
         );
+    }
+
+    /// Instances share `memory.virtual`: each gets its limit or what is left, an open that
+    /// would get less than the floor fails, and a closed instance gives its part back.
+    #[test]
+    fn instances_carve_their_memory_from_the_shared_total() {
+        static SHARED: Mutex<(u64, u64)> = Mutex::new((0, 0));
+        let (unlimited, mib) = reserve_in(&SHARED, 1024).unwrap();
+        assert_eq!(mib, 1024);
+        drop(unlimited);
+        SHARED.lock().unwrap().0 = 1100;
+        let (a, mib) = reserve_in(&SHARED, 1024).unwrap();
+        assert_eq!(mib, 1024);
+        let (b, mib) = reserve_in(&SHARED, 1024).unwrap();
+        assert_eq!(mib, 76);
+        let error = reserve_in(&SHARED, 1024).err().unwrap().to_string();
+        assert!(
+            error.contains("1100 of 1100 MiB (memory.virtual)"),
+            "{error}"
+        );
+        // A smaller ask than the floor is never refused for being small.
+        drop(b);
+        let (c, mib) = reserve_in(&SHARED, 32).unwrap();
+        assert_eq!(mib, 32);
+        drop((a, c));
+        assert_eq!(*SHARED.lock().unwrap(), (1100, 0));
     }
 }

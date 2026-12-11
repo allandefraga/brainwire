@@ -901,6 +901,7 @@ mod tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let vars = plan::Vars::default();
         let params = BTreeMap::new();
@@ -951,6 +952,7 @@ mod tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let vars = plan::Vars::default();
         let params = BTreeMap::new();
@@ -1014,6 +1016,7 @@ mod tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let vars = plan::Vars::default();
         let params = BTreeMap::new();
@@ -1079,6 +1082,7 @@ mod tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let vars = plan::Vars::default();
         let nested = || {
@@ -1246,6 +1250,7 @@ mod tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let params = BTreeMap::new();
         let vars = plan::Vars::default();
@@ -1464,6 +1469,7 @@ mod tests {
             node_types: vec![],
             edge_types: vec![],
             streams: vec![],
+            virtual_source: None,
         };
         let params = BTreeMap::new();
         let vars = plan::Vars::default();

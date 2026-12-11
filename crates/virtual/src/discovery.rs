@@ -187,6 +187,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
             })
             .collect(),
         streams: vec![],
+        virtual_source: None,
     }
 }
 

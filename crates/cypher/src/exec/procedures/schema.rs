@@ -94,9 +94,25 @@ fn add_property_types(
     Ok(())
 }
 
+/// `virtual`, `sourceKind` and (for an attached graph) `graph` on a virtual entry; a
+/// relationship's `source` is already its start label.
+fn mark(fields: &mut BTreeMap<String, Value>, source: &str, graph: Option<&str>) {
+    fields.insert("virtual".into(), Value::Bool(true));
+    fields.insert("sourceKind".into(), Value::Str(source.into()));
+    if let Some(graph) = graph {
+        fields.insert("graph".into(), Value::Str(graph.into()));
+    }
+}
+
 pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Binding>, ExecError> {
     ctx.budget.check_deadline()?;
-    if ctx.catalog.node_types.len() > MAX_NODE_TYPES {
+    // A hybrid graph's readable attached graphs, listed after the stored types.
+    let attached = ctx
+        .hybrid
+        .map(|run| run.readable_schemas())
+        .unwrap_or_default();
+    let attached_nodes: usize = attached.iter().map(|(_, s)| s.nodes.len()).sum();
+    if ctx.catalog.node_types.len().saturating_add(attached_nodes) > MAX_NODE_TYPES {
         return Err(semantic("db.schema exceeds the 4096 node type limit"));
     }
     let mut labels = BTreeMap::new();
@@ -186,6 +202,42 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
             }
         }
     }
+    for (graph, schema) in &attached {
+        for (label, props) in &schema.nodes {
+            ctx.budget.check_deadline()?;
+            size.add(
+                &[
+                    label,
+                    graph,
+                    &schema.source,
+                    "virtual",
+                    "sourceKind",
+                    "graph",
+                ],
+                8,
+            )?;
+            for p in props {
+                size.add(&[p], 1)?;
+            }
+        }
+        signatures = signatures.saturating_add(schema.relationships.len());
+        if signatures > MAX_SIGNATURES {
+            return Err(semantic(
+                "db.schema exceeds the 4096 relationship signature limit",
+            ));
+        }
+        for (name, source, target, props) in &schema.relationships {
+            ctx.budget.check_deadline()?;
+            size.add(&[name, source, target, graph, &schema.source], 8)?;
+            for p in props {
+                size.add(&[p], 1)?;
+            }
+        }
+    }
+    if let Some(source) = &ctx.catalog.virtual_source {
+        let entries = ctx.catalog.node_types.len().saturating_add(signatures);
+        size.add(&[source], entries.saturating_mul(2))?;
+    }
     // Cover collection/map overhead and string data, including the copies made
     // when YIELD aliases bind these values. Normal binding/output accounting
     // remains in force. This conservative reservation is not an RSS bound.
@@ -219,7 +271,26 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
             fields.insert("description".into(), Value::Str(description.clone()));
         }
         add_property_types(ctx, &mut fields, &ty.columns, true)?;
+        if let Some(source) = &ctx.catalog.virtual_source {
+            mark(&mut fields, source, None);
+        }
         nodes.push(Value::Map(fields));
+    }
+    for (graph, schema) in &attached {
+        for (label, props) in &schema.nodes {
+            ctx.budget.check_deadline()?;
+            let props = std::iter::once("entity_id")
+                .chain(props.iter().map(String::as_str))
+                .map(|p| Value::Str(p.into()))
+                .collect();
+            let mut fields = BTreeMap::from([
+                ("label".into(), Value::Str(label.clone())),
+                ("properties".into(), Value::List(props)),
+                ("indexedFields".into(), Value::List(vec![])),
+            ]);
+            mark(&mut fields, &schema.source, Some(graph));
+            nodes.push(Value::Map(fields));
+        }
     }
     let mut relationships = Vec::with_capacity(signatures);
     for ty in &ctx.catalog.edge_types {
@@ -257,6 +328,25 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
                 }
                 fields.insert("mergeKeyFields".into(), Value::List(keys));
             }
+            if let Some(source) = &ctx.catalog.virtual_source {
+                mark(&mut fields, source, None);
+            }
+            relationships.push(Value::Map(fields));
+        }
+    }
+    for (graph, schema) in &attached {
+        for (name, source, target, props) in &schema.relationships {
+            ctx.budget.check_deadline()?;
+            let mut fields = BTreeMap::from([
+                ("name".into(), Value::Str(name.clone())),
+                ("source".into(), Value::Str(source.clone())),
+                ("target".into(), Value::Str(target.clone())),
+                (
+                    "properties".into(),
+                    Value::List(props.iter().map(|p| Value::Str(p.clone())).collect()),
+                ),
+            ]);
+            mark(&mut fields, &schema.source, Some(graph));
             relationships.push(Value::Map(fields));
         }
     }

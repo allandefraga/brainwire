@@ -305,6 +305,8 @@ fn ontology_summary(catalog: &Catalog) -> Result<OntologySummary, String> {
                 .collect(),
             indexed_fields: ty.indexed.clone(),
             property_types: display_property_types(&ty.columns),
+            virtual_source: None,
+            empty: None,
         })
         .collect();
     let mut edges = Vec::new();
@@ -329,6 +331,7 @@ fn ontology_summary(catalog: &Catalog) -> Result<OntologySummary, String> {
                 target: label(*to)?,
                 properties: ty.columns.iter().map(|c| c.name.clone()).collect(),
                 property_types: display_property_types(&ty.columns),
+                virtual_source: None,
             });
         }
     }

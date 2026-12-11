@@ -48,6 +48,19 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "db.relationshipTypes" => Ok(&["relationshipType"]),
         "db.propertyKeys" => Ok(&["propertyKey"]),
         "dbms.components" => Ok(&["name", "versions", "edition"]),
+        "db.storage" => Ok(&[
+            "directoryBytes",
+            "sstFiles",
+            "sstBytes",
+            "walBytes",
+            "newestSstAt",
+            "virtualGraphBytes",
+            "volumeFreeBytes",
+            "volumeTotalBytes",
+            "families",
+            "processRssBytes",
+            "processLimitBytes",
+        ]),
         "db.memory" => Ok(&[
             "poolLimitBytes",
             "poolReservedBytes",
@@ -291,6 +304,7 @@ pub(super) fn validate(
             | "db.showIndexes"
             | "db.index.fulltext.listAvailableAnalyzers"
             | "db.memory"
+            | "db.storage"
             | "db.schema"
             | "db.commitState"
             | "db.labels"
@@ -730,6 +744,9 @@ pub(super) fn run(
             value(Value::Bool(sequence.is_some())),
             value(Value::Str("store_snapshot".into())),
         ])?]);
+    }
+    if name == "db.storage" {
+        return Ok(vec![bind(storage(ctx)?)?]);
     }
     if name == "db.memory" {
         let values = match ctx.budget.pool_usage() {
@@ -1180,4 +1197,66 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
         _ => return Err(ExecError::Unsupported(format!("procedure {name}"))),
     }
     Ok(())
+}
+
+/// `db.storage()`: the graph's disk footprint and RocksDB state, read from engine properties
+/// and the directory, never from graph records.
+fn storage(ctx: &Context<'_, '_>) -> Result<Vec<Binding>, ExecError> {
+    let db = ctx.txn.database();
+    let r = db.storage_report()?;
+    let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let opt = |n: Option<u64>| n.map_or(Value::Null, int);
+    // A server keeps virtual graph definitions, caches and spill files beside its graphs.
+    let virtual_bytes = db
+        .directory()
+        .parent()
+        .map(|data| brainwire_store::db::directory_bytes(&data.join(".vgraphs")));
+    let families = r
+        .families
+        .iter()
+        .map(|f| {
+            let levels = f
+                .levels
+                .iter()
+                .map(|(level, files, bytes)| {
+                    Value::Map(BTreeMap::from([
+                        ("level".to_string(), int(u64::from(*level))),
+                        ("files".to_string(), int(*files)),
+                        ("bytes".to_string(), int(*bytes)),
+                    ]))
+                })
+                .collect();
+            Value::Map(BTreeMap::from([
+                ("name".to_string(), Value::Str(f.name.clone())),
+                ("memtableBytes".to_string(), opt(f.memtable_bytes)),
+                ("immutableMemtables".to_string(), opt(f.immutable_memtables)),
+                (
+                    "pendingCompactionBytes".to_string(),
+                    opt(f.pending_compaction_bytes),
+                ),
+                ("liveDataBytes".to_string(), opt(f.live_data_bytes)),
+                ("levels".to_string(), Value::List(levels)),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    ctx.budget.charge(4096 + families.len() * 2048)?;
+    // The process figures of `db.memory`, so one call answers disk and RAM.
+    let usage = ctx.budget.pool_usage();
+    let process = |n: Option<usize>| n.map_or(Value::Null, |n| int(n as u64));
+    Ok([
+        int(r.directory_bytes),
+        int(r.sst_files),
+        int(r.sst_bytes),
+        int(r.wal_bytes),
+        opt(r.newest_sst_unix_ms),
+        opt(virtual_bytes),
+        opt(r.volume_free_bytes),
+        opt(r.volume_total_bytes),
+        Value::List(families),
+        process(usage.as_ref().and_then(|u| u.process_rss_bytes)),
+        process(usage.as_ref().and_then(|u| u.process_limit_bytes)),
+    ]
+    .into_iter()
+    .map(value)
+    .collect())
 }

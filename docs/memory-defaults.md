@@ -41,6 +41,17 @@ for a minimum 64 MiB cache and positive query budgets still applies.
 If neither host memory nor cgroup bounds can be detected, legacy fixed defaults
 remain; inspect `config show` and configure explicit budgets on unsupported hosts.
 
+In builds with virtual graphs (`virtual-duckdb`), `memory.virtual`
+(`BRAINWIRE_MEMORY_VIRTUAL`) is the shared total of every DuckDB instance a
+virtual graph or cache build opens. It is opt-in: the default `0` is no
+shared total. When set, each instance reserves its
+`server.virtual_duckdb_memory_mib` from it, or what is left (at least 64 MiB),
+and gives it back when it closes; an instance that cannot get 64 MiB fails
+with `virtual graph memory exhausted`. Values other than `0` must be at least
+64 MiB.
+DuckDB enforces each instance's limit on its buffer manager; allocations
+outside it are not counted.
+
 `memory.limit` (default 90% of the detected capacity) is a **sampled admission
 threshold**, not a hard process RSS ceiling. On Linux and macOS, the server
 samples RSS at startup and every 100 ms. Crossing 80% of this threshold warns
@@ -181,8 +192,8 @@ real container limits before production deployment.
 `brainwire config show` prints a memory budget summary after the per-field values
 and sources. Its fields include `configured_budget_bytes`,
 `detected_capacity_bytes`, `capacity_kind`, `capacity_source` and `comparison`.
-The sum is cache + query + ingress; memtables are included inside cache and are
-not added again. Capacity and its typed host/cgroup source come from the same
+The sum is cache + query + ingress (+ `memory.virtual` in builds with virtual
+graphs); memtables are included inside cache and are not added again. Capacity and its typed host/cgroup source come from the same
 discovery used for defaults, even if every memory field is overridden.
 
 The comparison is `within_detected_capacity`, `exceeds_detected_capacity`,

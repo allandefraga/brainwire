@@ -201,6 +201,18 @@ pub struct FragmentExplain {
     pub sql: String,
 }
 
+/// What `db.schema()` reports of an attached graph.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AttachedSchema {
+    /// The source kind (`files`, `unity`, `redshift`, ...).
+    pub source: String,
+    /// Each label and its properties (`entity_id` is implied).
+    pub nodes: Vec<(String, Vec<String>)>,
+    /// Each relationship type or link (by the name queries use), its source and target labels
+    /// and its properties.
+    pub relationships: Vec<(String, String, String, Vec<String>)>,
+}
+
 /// The attached virtual graphs of a stored graph, as the executor sees them, numbered from 0.
 /// The implementation pins each source the first time a fragment runs on it and keeps it until
 /// the transaction ends.
@@ -251,6 +263,11 @@ pub trait Attachments: Send {
     fn labels(&self, graph: usize) -> Vec<String> {
         let _ = graph;
         vec![]
+    }
+    /// The schema of attached graph `graph` (`None`: not known).
+    fn schema(&self, graph: usize) -> Option<AttachedSchema> {
+        let _ = graph;
+        None
     }
     /// [`Attachments::check`] for one attached graph.
     fn check_graph(&mut self, graph: usize) -> Result<(), ExecError> {
@@ -459,6 +476,14 @@ impl Run {
     }
     fn virtual_types(&self, graph: usize) -> Vec<String> {
         self.attach.borrow().virtual_types(graph)
+    }
+    /// The name and schema of each attached graph the reader may read.
+    pub(super) fn readable_schemas(&self) -> Vec<(String, AttachedSchema)> {
+        let attach = self.attach.borrow();
+        (0..attach.graphs())
+            .filter(|g| attach.readable(*g))
+            .filter_map(|g| Some((attach.graph_name(g).to_string(), attach.schema(g)?)))
+            .collect()
     }
     /// The labels (`labels`), or relationship and link types, of the attached graphs the
     /// reader may read: an unreadable graph's names never reach it.

@@ -639,7 +639,8 @@ mod runtime {
     use brainwire_core::value::Value;
     use brainwire_cypher::ast::{Clause, NodePat, Query};
     use brainwire_cypher::exec::hybrid::{
-        AttachedType, Attachments, ColumnKind, FragmentControl, FragmentExplain, Kept,
+        AttachedSchema, AttachedType, Attachments, ColumnKind, FragmentControl, FragmentExplain,
+        Kept,
     };
     use brainwire_cypher::{ExecError, Out};
     use std::borrow::Cow;
@@ -1328,6 +1329,47 @@ mod runtime {
                 .get(graph)
                 .map(|p| p.labels.iter().cloned().collect())
                 .unwrap_or_default()
+        }
+        fn schema(&self, graph: usize) -> Option<AttachedSchema> {
+            let p = self.attached.parts.get(graph)?;
+            let props = |m: &BTreeMap<String, String>, key: &[String]| {
+                crate::discovery::properties(m, key)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>()
+            };
+            let nodes = p
+                .mapping
+                .nodes
+                .iter()
+                .map(|n| (n.label.clone(), props(&n.properties, &n.key)))
+                .collect();
+            let edges = p.mapping.edges.iter().map(|e| {
+                (
+                    e.rel_type.clone(),
+                    e.source.label.clone(),
+                    e.target.label.clone(),
+                    props(&e.properties, &e.key),
+                )
+            });
+            let links = p.links.iter().map(|l| {
+                let names = l.properties.keys().chain(l.constants.keys());
+                (
+                    l.public.clone().unwrap_or_else(|| l.rel_type.clone()),
+                    l.source.label.clone(),
+                    l.target.label.clone(),
+                    names
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                )
+            });
+            Some(AttachedSchema {
+                source: p.source.to_string(),
+                nodes,
+                relationships: edges.chain(links).collect(),
+            })
         }
         fn virtual_types(&self, graph: usize) -> Vec<String> {
             let Some(p) = self.attached.parts.get(graph) else {

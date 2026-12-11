@@ -23,8 +23,8 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
 | Key | Action |
 | --- | --- |
 | `Tab` / `Shift+Tab` or `←` / `→` | Switch panes |
-| `1`, `2`, `3`, `4` | Open Ontology, Memory, Indexes, or Graph, respectively |
-| Up/Down, `PgUp` / `PgDn` | Select or scroll in Ontology, Indexes, and Graph |
+| `1` to `5` | Open Ontology, Memory, Indexes, Graph or Disk, respectively |
+| Up/Down, `PgUp` / `PgDn` | Select or scroll in Ontology, Indexes, Graph and Disk |
 | `Home` / `End` | Select the first/last relationship in Graph |
 | `r` | Refresh the active pane |
 | `?` | Open workspace help |
@@ -32,11 +32,11 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
 | `s` | Inspect one standalone identified request |
 | `q` | Exit |
 
-The view bar names all four panes and marks the current one, including on
+The view bar names all five panes and marks the current one, including on
 compact terminals. Add `--lang pt-BR` for Portuguese. Each pane loads on its
 first visit and shows its sample age. There is no automatic polling. A denied
-Memory view does not prevent you from using authorized Ontology, Indexes or
-Graph views.
+Memory or Disk view does not prevent you from using authorized Ontology,
+Indexes or Graph views.
 
 ## Inspect one request outcome
 
@@ -124,7 +124,11 @@ or import controller.
 
 ## Memory values and permissions
 
-Memory fetches `CALL db.memory()` and shows four query-pool counters:
+Memory fetches `CALL db.memory()`. Its first line is the server process's RAM:
+`PROCESS RAM (RSS)` is the resident memory the process uses now, shown against
+`processLimitBytes`, the container's cgroup limit or the host's RAM, with the
+percentage. It is unknown where the server does not measure it. Below it are
+four query-pool counters:
 
 | Counter | Meaning |
 | --- | --- |
@@ -137,7 +141,7 @@ RESERVED also shows its percentage of LIMIT and the remaining unreserved query
 budget. This is accounting headroom, not free system memory. If the sample is
 missing or the limit is zero, the percentage is shown as unknown.
 
-These values are not process RSS, host RAM, RocksDB cache or memtable usage.
+The pool counters are not process RSS, host RAM, RocksDB cache or memtable usage.
 A graph name selects the authorized context; it does not make the pool counters
 per-graph. Missing pool telemetry is shown as unknown. Restart resets peak and
 rejection counters.
@@ -150,6 +154,43 @@ The user needs graph read access **and `instance_admin: true`** for this pane.
 A normal graph reader can still inspect ontology, indexes and the selected graph
 sample. See [memory budgets and diagnostics](memory-defaults.md) for component
 budgets and their current limitations.
+
+## Disk and RocksDB
+
+Disk fetches `CALL db.storage()` for the selected graph and explains each
+number in one line, in English or Portuguese:
+
+| Line | Source |
+| --- | --- |
+| TOTAL | Every file under the graph's directory |
+| SST | Live SST files and their bytes |
+| WAL | `*.log` files: writes not yet flushed to SST |
+| LAST FLUSH/COMPACTION | Age of the newest SST file |
+| VIRTUAL GRAPHS | The server's `data_dir/.vgraphs` (definitions, caches, spill) |
+| VOLUME FREE | Free and total space of the volume holding the graph |
+
+Then, per column family (`node`, `pk`, `out`, `in`, `idx`, `acl`, `lbl`,
+`ident`, `event`, `note`, `meta`, the relationship index when present, and
+`default`): memtable bytes (`rocksdb.cur-size-all-mem-tables`), immutable
+memtables waiting to flush, bytes compaction still has to rewrite
+(`estimate-pending-compaction-bytes`) and SST files and bytes per level
+L0–L6. These are RocksDB properties and file metadata; no record is read.
+`db.storage` needs `instance_admin: true`, as `db.memory` does.
+
+`CALL db.storage()` returns one row; these YIELD columns are a stable
+contract (new columns are only appended):
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `directoryBytes` | integer | Every file under the graph's directory |
+| `sstFiles`, `sstBytes` | integer | Live SST files and their bytes |
+| `walBytes` | integer | `*.log` files |
+| `newestSstAt` | integer or null | Newest SST modification time, Unix milliseconds |
+| `virtualGraphBytes` | integer or null | `data_dir/.vgraphs` |
+| `volumeFreeBytes`, `volumeTotalBytes` | integer or null | The volume holding the graph |
+| `families` | list of maps | Per column family: `name`, `memtableBytes`, `immutableMemtables`, `pendingCompactionBytes`, `liveDataBytes` (integer or null) and `levels`, a list of `{level, files, bytes}` for L0–L6 |
+| `processRssBytes`, `processLimitBytes` | integer or null | The server process's RSS and its container or host limit, as in `db.memory` | The Disk pane
+is in the workspace only (no `--view disk`).
 
 ## Index declarations and readiness
 
@@ -186,7 +227,8 @@ partial IO and completion. Local scheduling/rendering are not hard realtime.
 
 | Fetch | Bound |
 | --- | --- |
-| Memory | One row, four nonnegative counters or four nulls, 64 KiB aggregate response |
+| Memory | One row, four nonnegative counters or four nulls plus two process figures (each a nonnegative integer or null), 64 KiB aggregate response |
+| Disk | One row of nine fields, at most 64 column families of 16 levels, 256 KiB aggregate response |
 | Indexes | At most 200 declarations keyed by entity type, label or relationship type, and property. The aggregate response is limited to 128 KiB. |
 | Graph | At most 20 displayed relationship rows, 128 KiB for existence/neighborhood transaction plus a separate bounded schema precheck |
 

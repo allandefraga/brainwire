@@ -104,6 +104,20 @@ with connect("bolt://127.0.0.1:7687", "tickets", auth=None) as graph:
             print(relation["source"], relation["name"], relation["target"])
 ```
 
+On a hybrid graph, `db.schema()` also lists the node types and relationships
+(links included) of each attached virtual graph the reader may use; on a
+virtual graph, every entry. Those entries carry `virtual: true`,
+`sourceKind` (`duckdb`, `files`, `unity`, ...) and, for attachments, `graph`
+(the attached graph's name). Stored entries are unchanged. The TUI marks them
+`◇` and shows `virtual · <source kind>` in the details.
+
+The type list also tags internal labels (a leading `_`, such as a layout
+marker) `internal` and stored types with no node `empty`, both dimmed. The
+empty check is a separate read: one `MATCH (n:L) WITH n LIMIT 1` seek per
+label (at most 256 labels, in one `UNION ALL` query), never a count; when it
+fails the types are shown without the tag. There is no per-label node count:
+the catalog's ID counters are not live counts.
+
 The procedure uses the transaction catalog and index marker without scanning
 instance nodes/edges. Normal snapshot isolation, query memory accounting,
 cooperative deadlines and transaction rollback-on-error remain in force.
@@ -128,7 +142,7 @@ The shared renderer has a 65,535-line scroll ceiling. Exceptionally large proper
 lists may exceed it after wrapping; inspect those lists through Cypher/Python
 instead. Pagination and an asynchronous refresh loop are follow-up work.
 
-See the [connected workspace guide](connected-status.md) for current controls and Graph, Memory and Indexes panes.
+See the [connected workspace guide](connected-status.md) for current controls and Graph, Memory, Indexes and Disk panes.
 
 ## Protected service sessions
 

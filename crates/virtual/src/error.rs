@@ -3,7 +3,10 @@ use brainwire_cypher::ExecError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VirtualError {
-    #[error("unsupported on a virtual graph: {construct}")]
+    #[error(
+        "unsupported on a virtual graph: {construct}; {}",
+        crate::translate::hint(construct)
+    )]
     Unsupported { construct: String },
     #[error("syntax error: {0}")]
     Syntax(String),
@@ -28,7 +31,7 @@ pub enum VirtualError {
     /// The source's own memory limit (`server.virtual_duckdb_memory_mib`); DuckDB spills nothing.
     #[error(
         "virtual graph source out of memory (server.virtual_duckdb_memory_mib); \
-         narrow the query or raise the limit: {0}"
+         narrow the query, run large aggregates as SQL on the source, or raise the limit: {0}"
     )]
     SourceMemory(String),
     /// A catalog inspection refused or failed in the stored executor, with the stored code.
@@ -50,7 +53,8 @@ pub enum VirtualError {
 }
 
 /// What a restricted reader learns of a scan over the row cap or the byte limit.
-pub const RESULT_TOO_LARGE: &str = "result too large; add a selective filter";
+pub const RESULT_TOO_LARGE: &str =
+    "result too large; add a selective filter, or aggregate with SQL on the source";
 
 /// Lets callers that report errors as text pass their own errors through a streaming callback.
 impl From<VirtualError> for String {

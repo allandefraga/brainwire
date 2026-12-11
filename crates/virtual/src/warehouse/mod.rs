@@ -60,8 +60,8 @@ fn over_bytes(rows: &[Vec<Option<String>>], max: u64) -> Option<u64> {
 pub(crate) fn too_many_bytes(table: &str, max: u64) -> VirtualError {
     VirtualError::TooLarge(format!(
         "a scan of warehouse table \"{table}\" read more than {max} bytes \
-         (server.virtual_duckdb_memory_mib); add a selective filter, or lower \
-         server.virtual_warehouse_max_rows for a wide table"
+         (server.virtual_duckdb_memory_mib); add a selective filter, run large aggregates \
+         as SQL in the warehouse, or lower server.virtual_warehouse_max_rows for a wide table"
     ))
 }
 
@@ -820,7 +820,7 @@ impl Session {
                 return Err(VirtualError::TooLarge(format!(
                     "a scan of warehouse table \"{}\" returned more than \
                      server.virtual_warehouse_max_rows ({cap}) rows; add a selective filter \
-                     (an indexed key, a value), or copy the table (UNLOAD to Parquet, Delta files) \
+                     (an indexed key, a value), run large aggregates as SQL in the warehouse, or copy the table (UNLOAD to Parquet, Delta files) \
                      and map it as a files source, which supports the cache and vgraph materialize",
                     scan.table
                 )));
