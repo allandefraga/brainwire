@@ -33,6 +33,9 @@ storage fit together.
 | Read the status panel (memory, disk, RocksDB) | [Reading the status panel](guides/status-panel.md) |
 | Add an index | [Node indexes](indexes.md) · [Relationship property indexes](relationship-property-indexes.md) · [Full-text search](fulltext.md) |
 | Import and update data | [DuckDB table sync](duckdb-sync.md) · [DuckLake table sync](parallel-ingestion.md#ducklake-full-load-then-incremental) · [DuckLake snapshots](ducklake-incremental.md) · [Source ingestion](source-ingestion.md) · [Virtual graphs](virtual-graphs.md) · [Hybrid graphs](hybrid-graphs.md) |
+| Query tables in place, read-only | [Virtual graphs](virtual-graphs.md) (DuckDB, DuckLake, Parquet, Delta, Unity, Fabric) · [Warehouse sources](warehouse-sources.md) (Redshift, Databricks live) |
+| Join stored nodes with rows at the source | [Hybrid graphs](hybrid-graphs.md) · [Online administration](hybrid-graphs.md#online-administration) |
+| Row, deny and table permissions on virtual graphs | [ACL on virtual and hybrid graphs](guides/virtual-acl.md) · [Node ACL](node-acl.md) |
 | Validate a typed input batch | [Client-side typed ingestion](../examples/typed_ingest/README.md) |
 
 ## Use cases
@@ -52,7 +55,9 @@ storage fit together.
 | Docker commands and volumes | [Containers](container.md) |
 | Run a shared server | [Protected deployment](protected-containers.md) |
 | Configuration and memory controls | [Server](serve.md) · [Memory budgets](memory-defaults.md) · [Reads larger than the cache](stored-read-performance.md) |
-| Authentication and permissions | [Bolt authentication](bolt-auth.md) |
+| Authentication and permissions | [Bolt authentication](bolt-auth.md) · [Node ACL](node-acl.md) |
+| Keep storage tidy (idle flush, compaction, orphan repair, schema prune) | [Housekeeping](guides/housekeeping.md) |
+| Cap connections, regex and allocation cost | [Connection limits](connection-limits.md) · [Cypher regex](cypher-regex.md) · [Allocation guards](query-allocation-guards.md) |
 | An encrypted connection boundary | [Protected transport](protected-transport.md) |
 | Backups and recovery | [Checkpoints](checkpoints.md) · [Object storage backup](object-storage-backup.md) · [Termination and recovery](termination-recovery.md) · [WAL, memory and disk, with a crash test](durability.md) |
 | Transaction and retry behavior | [Transactions](transactions.md) · [Identified request outcomes](standalone-requests.md) |
@@ -60,6 +65,18 @@ storage fit together.
 | Experimental replication | [Three-voter quorum](quorum-replication.md) |
 | Performance evidence | [Benchmark methods and results](../BENCHMARKS.md) |
 | Explore the managed pilot plan | [Scope and readiness checks](managed-pilot.md) |
+
+## Design records
+
+The designs behind recent features, for readers who want the why:
+[virtual graphs](design/2026-12-02-virtual-graphs.md),
+[materialized virtual graphs](design/2026-12-03-materialized-virtual-graphs.md),
+[hybrid graphs](design/2026-12-04-hybrid-graphs.md),
+[warehouse sources](design/2026-12-07-warehouse-sources.md),
+[warehouse join pushdown](design/2026-12-11-warehouse-join-pushdown.md),
+[lifting the virtual-graph limits](design/2026-12-11-lift-limits.md),
+[full-text BM25](design/2026-12-04-fulltext-bm25-design.md) and
+[process memory ceiling](design/process-memory-ceiling.md).
 
 ## Evaluate the beta
 

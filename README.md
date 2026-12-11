@@ -21,7 +21,8 @@
 Brainwire is an open source graph database built in Rust on RocksDB. Model
 relationships between records, such as a project and the decisions behind it.
 Run Cypher against a local graph or connect an application over Bolt. Inspect
-index metadata with `SHOW INDEXES`; see the [Cypher guide](https://allandefraga.github.io/brainwire/guides/local-cypher.html) for supported filters.
+index metadata with `SHOW INDEXES`, search text with BM25 full-text indexes,
+and query lakehouse or warehouse tables in place as a virtual graph; see the [Cypher guide](https://allandefraga.github.io/brainwire/guides/local-cypher.html) for supported filters.
 
 > **v0.40.0-beta.1 · experimental beta.** <!-- brainwire-release-version --> Use rebuildable data and a tested backup. [Current limits](#current-limits)
 
@@ -141,8 +142,9 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml exec brainwire \
 ```
 
 Use **Tab** to change views, **r** to refresh, **?** for help and **q** to quit.
-The connected TUI is read-only; it shows schema, indexes, memory diagnostics
-and a bounded relationship sample. Add `--lang pt-BR` for Portuguese.
+The connected TUI is read-only; it shows schema, indexes, memory and disk
+diagnostics (process RSS, WAL, RocksDB levels) and a bounded relationship
+sample. Add `--lang pt-BR` for Portuguese. [Reading the status panel](https://allandefraga.github.io/brainwire/guides/guides/status-panel.html).
 [Explore the TUI](https://allandefraga.github.io/brainwire/guides/connected-status.html).
 
 To stop the demo while keeping its volume:
@@ -182,7 +184,9 @@ memories than fit in one response.
 | Application writes | Upsert nodes and relationships in batches from [Python](https://allandefraga.github.io/brainwire/guides/python-client.html). |
 | DuckDB | Load a local table, then compare snapshots with a resumable journal. [DuckDB sync](https://allandefraga.github.io/brainwire/guides/duckdb-sync.html) |
 | DuckLake | Load a mapped table and apply changes between pinned versions. [DuckLake sync](https://allandefraga.github.io/brainwire/guides/parallel-ingestion.html#ducklake-full-load-then-incremental) |
-| Virtual graph (DuckDB file or directory, DuckLake, Parquet, Delta; Redshift and Databricks read live) | Query tables in place, read-only, without copying rows, from Cypher, Python, MCP or the terminal. Needs the `<tag>-virtual` image or a build with the `virtual-duckdb` feature (`docker build --build-arg FEATURES=virtual-duckdb`). [Virtual graphs](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html) |
+| Virtual graph (DuckDB file or directory, DuckLake, Parquet, Delta, Unity Catalog and Fabric Delta tables; Redshift and Databricks read live) | Query tables in place, read-only, without copying rows, from Cypher, Python, MCP or the terminal. Needs the `<tag>-virtual` image (`ghcr.io/allandefraga/brainwire:<tag>-virtual`) or a build with the `virtual-duckdb` feature (`docker build --build-arg FEATURES=virtual-duckdb`). [Virtual graphs](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html) · [warehouse sources](https://allandefraga.github.io/brainwire/guides/warehouse-sources.html) · [ACL on virtual graphs](https://allandefraga.github.io/brainwire/guides/guides/virtual-acl.html) |
+| Hybrid graph (stored + attached virtual graphs) | Keep curated entities in RocksDB, leave the facts in the lake or warehouse, and read both in one Cypher statement joined on a key. Counts, sums and other aggregates over the attached side run at the source. [Hybrid graphs](https://allandefraga.github.io/brainwire/guides/hybrid-graphs.html) |
+| Copy a virtual graph | `brainwire vgraph materialize` writes a virtual graph into a stored graph; later runs write only what changed. [Materialize](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html#11-materialize-into-a-stored-graph) |
 | Obsidian | Preview a small Markdown vault and import notes and wikilinks once into an empty graph. [Obsidian example](examples/obsidian/README.md) |
 | Python code | Extract local Python structure and trace source links. [Code graph example](https://allandefraga.github.io/brainwire/guides/code-graph.html) |
 | Typed batches | Validate a small JSON batch before writing it. [Typed ingestion example](examples/typed_ingest/README.md) |
@@ -209,10 +213,29 @@ The [backup guide](https://allandefraga.github.io/brainwire/guides/checkpoints.h
 permissions. The [experimental object storage helper](https://allandefraga.github.io/brainwire/guides/object-storage-backup.html)
 can copy a verified checkpoint to MinIO; active data stays on local disk.
 
+Writes are acknowledged after the WAL `fsync` ([durability](https://allandefraga.github.io/brainwire/guides/durability.html),
+with a SIGKILL crash test), and a background
+[housekeeping](https://allandefraga.github.io/brainwire/guides/guides/housekeeping.html) thread flushes idle databases,
+compacts, trims logs and repairs orphans. `CALL db.storage()` reports disk, WAL
+and RocksDB per column family.
+
 To check one stopped graph, run `brainwire db check GRAPH --json`. The check
 opens that graph exclusively and can replay its write-ahead log during recovery.
 For controlled trials, the [experimental request-outcome mode](https://allandefraga.github.io/brainwire/guides/standalone-requests.html)
 initializes ledger storage before publishing a new graph path and helps reconcile identified writes.
+
+### How a hybrid query runs
+
+```mermaid
+flowchart LR
+  Q["One Cypher statement<br/>MATCH (c:Customer)-[:PLACED]->(o:Order)"] --> P{"split by backing"}
+  P -->|"Customer: stored"| R[("RocksDB<br/>one snapshot")]
+  P -->|"Order: attached"| S[("Source: DuckDB, lake or warehouse<br/>one pinned snapshot")]
+  R -->|"entity_id keys"| S
+  S -->|"rows, or aggregates grouped at the source<br/>reader's ACL pushed as a prefilter"| J["join on the edge key,<br/>ACL recheck"]
+  R --> J
+  J --> A[Result over Bolt]
+```
 
 ### How RocksDB stores the graph
 
@@ -265,11 +288,11 @@ before comparing or reproducing them.
 Brainwire is an experimental beta. Plan a controlled trial:
 
 - **Memory:** budgets and sampled RSS/cgroup admission can refuse growing queries under pressure. They are partial protection, not a guaranteed process-wide RSS ceiling. Sustained capacity testing is incomplete.
-- **Search and Cypher:** [Cypher support](https://allandefraga.github.io/brainwire/guides/local-cypher.html) is a subset; native ANN and BM25 indexes are not available.
+- **Search and Cypher:** [Cypher support](https://allandefraga.github.io/brainwire/guides/local-cypher.html) is a subset. [BM25 full-text indexes](https://allandefraga.github.io/brainwire/guides/fulltext.html) rank term queries (no phrases, fuzzy matching or stemming); native ANN and vector indexes are not available.
 - **Types and metrics:** native scalar property types require a new standalone graph; required fields, vector types and Raft are not supported. Typed batch validation is separate and client-side. Named metrics are a limited Python example, not full semantic-model compatibility.
 - **History:** explicit events are supported; automatic revisions and `AS OF` reads are not.
 - **Ingestion:** DuckDB snapshot sync needs a private persistent journal and exclusive ownership of mapped IDs. DuckLake fencing covers cooperating standalone writers; neither sync provides a graph-wide atomic cutover.
-- **Virtual graphs:** experimental and read-only, translates a limited Cypher subset to DuckDB SQL (no topology index yet; refusals name a rewrite or suggest SQL on the source), and exists only in builds with the `virtual-duckdb` feature on a standalone server (the `<tag>-virtual` image is built with it; the default build and plain image have none). An ungoverned virtual graph is invisible to restricted readers. DuckDB memory is per graph, on top of `[memory]`, unless the opt-in `[memory] virtual` sets one shared total (counted in the budget diagnostic, enforced only on DuckDB's buffer manager), and large joins and sorts spill to disk up to `virtual_duckdb_spill_mib` (4096 MiB by default). Measured numbers are in section 10 of the guide; not every design target is measured.
+- **Virtual and hybrid graphs:** experimental and read-only, translate a Cypher subset (lists and maps, common string and math functions, aggregates) to DuckDB SQL (no topology index yet; refusals name a rewrite or suggest SQL on the source; a scan of a warehouse table is capped by `server.virtual_warehouse_max_rows`), and exists only in builds with the `virtual-duckdb` feature on a standalone server (the `<tag>-virtual` image is built with it; the default build and plain image have none). An ungoverned virtual graph is invisible to restricted readers. DuckDB memory is per graph, on top of `[memory]`, unless the opt-in `[memory] virtual` sets one shared total (counted in the budget diagnostic, enforced only on DuckDB's buffer manager), and large joins and sorts spill to disk up to `virtual_duckdb_spill_mib` (4096 MiB by default). Measured numbers are in section 10 of the guide; not every design target is measured.
 - **Security:** shared deployments need a service-token policy and verified encryption. Optional native Bolt TLS requires a server certificate, a matching private key and client trust configuration. Rotate the server certificate by restarting. [Protected transport](https://allandefraga.github.io/brainwire/guides/protected-transport.html)
 - **Distribution:** three-voter quorum is experimental. Standard Docker, Kubernetes and Swarm configurations run one instance; multi-machine failover is not qualified.
 

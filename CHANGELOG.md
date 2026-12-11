@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Docs: the documentation site renders Mermaid diagrams (the builder emits
+  `<pre class="mermaid">` and loads Mermaid only on pages that have one). The
+  README, landing page and guide index now cover virtual graphs over Unity
+  Catalog and Fabric, hybrid graphs, virtual ACL, housekeeping, durability,
+  `db.storage()` and the five-pane terminal workspace; stale statements (BM25
+  "not available", the TUI's four panes, "restart after `vgraph create`",
+  Unity credential vending "not supported") are corrected.
 - Hybrid graphs: a stored node reached from two or more virtual sources, with
   an aggregate that reads only that node (`count(DISTINCT c)`, `count(*)`,
   `min`/`max`, grouping by its properties, `RETURN DISTINCT`), runs as a
