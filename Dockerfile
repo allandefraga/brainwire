@@ -44,6 +44,8 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates libstdc++6 && \
     rm -rf /var/lib/apt/lists/* && \
+    # The azure DuckDB extension looks for the CA bundle at the RHEL path.
+    mkdir -p /etc/pki/tls/certs && ln -s /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt && \
     groupadd --gid 10001 brainwire && \
     useradd --uid 10001 --gid brainwire --home-dir /nonexistent --no-create-home brainwire && \
     mkdir /data && chown brainwire:brainwire /data

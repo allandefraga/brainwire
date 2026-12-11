@@ -6,6 +6,7 @@
   2.0.1, so `ducklake` sources open catalogs at version 1.1 (still attached
   read-only, never migrated). The `duckdb` crate pin is `=1.20001.0`;
   `arrow-ipc` follows to 60.2.0.
+- Fabric/Azure reads in the image find the CA bundle.
 
 ## 0.38.0-beta.3 — experimental candidate
 
