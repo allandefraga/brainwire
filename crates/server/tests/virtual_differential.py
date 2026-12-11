@@ -315,6 +315,13 @@ IN_SCOPE = [  # (ordered, query, params), rewritten from differential.py QUERIES
     (False, "MATCH (c:Customer) WHERE c.age > 40 XOR c.active RETURN count(*) AS c", {}),
     (False, "MATCH (p:Product) RETURN p.category AS cat, count(*) AS n, min(p.price) AS lo, max(p.price) AS hi, sum(p.price) AS s", {}),
     (False, "MATCH (p:Product) RETURN p.category AS cat, avg(p.price) AS avg_price", {}),
+    # Numeric functions, as the stored engine: a float result, round half up (x.5 toward +inf).
+    (False, "MATCH (c:Customer) RETURN c.entity_id AS id, round(c.score) AS r, round(c.score, 1) AS r1, "
+            "round(c.age / 2.0) AS half, round(-c.age / 2.0) AS nhalf, round(c.age) AS ri, ceil(c.score) AS ce, "
+            "floor(c.age) AS fl, sign(c.age - 40) AS sg, sign(c.score - 50.0) AS sf, sqrt(c.score) AS sq, "
+            "abs(c.age - 40) AS ab", {}),
+    (False, "MATCH (p:Product) RETURN p.category AS cat, round(sum(p.price) * 100) / 100 AS s, round(avg(p.price), 2) AS a, "
+            "ceil(max(p.price)) AS hi, floor(min(p.price)) AS lo", {}),
     (False, "MATCH (:Customer)-[:BOUGHT]->(p:Product) RETURN count(*) AS pairs", {}),
     (True, "MATCH (:Customer)-[:BOUGHT]->(p:Product) RETURN p.title AS t, count(*) AS n ORDER BY n DESC, t LIMIT 3", {}),
     (True, "MATCH (c:Customer)-[:VISITED]->(s:Store) RETURN s.name AS store, count(c) AS visitors ORDER BY visitors DESC, store", {}),
@@ -499,7 +506,7 @@ DROPPED = [
     ("MATCH path = (p:Person {entity_id: 'p0005'})-[:KNOWS*2]->(f) RETURN length(path) AS l, [n IN nodes(path) | n.entity_id] AS ids", "path variable, variable length, list comprehension (out of scope)"),
     ("MATCH (p:Person {entity_id: 'p0005'})-[:OWNS]->(c) RETURN collect(c) AS cars", "collect of nodes (known V1 limit)"),
     ("MATCH (p:Person {entity_id: 'p0005'}) MATCH (p)-[r:KNOWS]->() RETURN startNode(r) = p AS starts, endNode(r) <> p AS other", "startNode()/endNode() outside the function list; nodes are not values"),
-    ("RETURN toInteger(3.9) AS a, toFloat('2.5') AS b, abs(-4) AS c, ceil(1.2) AS d, floor(-1.2) AS e, sqrt(16) AS f, sign(-3) AS g, coalesce(null, null) AS h", "ceil/floor/sqrt/sign outside the function list, RETURN without MATCH; toInteger differences are a known limit"),
+    ("RETURN toInteger(3.9) AS a, toFloat('2.5') AS b, abs(-4) AS c, ceil(1.2) AS d, floor(-1.2) AS e, sqrt(16) AS f, sign(-3) AS g, coalesce(null, null) AS h", "RETURN without MATCH; the numeric functions are covered over properties above"),
     ("MATCH (e:Person {entity_id: 'p0007'}) WITH e OPTIONAL MATCH (e)-[r]-(neighbor) RETURN e AS a, r AS r, neighbor AS b UNION MATCH (e:Person {entity_id: 'p0007'}) MATCH (e)-[]-(mid)-[r2]-(neighbor) WHERE NOT mid:City AND neighbor <> e RETURN mid AS a, r2 AS r, neighbor AS b", "a UNION whose parts return differently shaped columns (out of scope); the `neighbor <> e` comparison itself is covered in Phase 5"),
     ("MATCH path = (p:Person {entity_id: 'p0009'})-[*1..2]->(x) RETURN labels(x)[0] AS label, length(path) AS hops, count(*) AS c", "path variable, variable length, untyped (out of scope)"),
     ("UNWIND range(1, 600, 37) AS i MATCH (p:Person {entity_id: 'p' + substring(toString(10000 + i), 1)}) RETURN p.entity_id AS id ORDER BY id", "UNWIND (out of scope)"),
@@ -508,8 +515,7 @@ DROPPED = [
     ("MATCH (n:Person) WHERE n.entity_id = 'p0001' RETURN {a: n.name, b: [n.age]} AS m", "map and list literals (out of scope)"),
     ("MATCH (p:Person) WHERE p.entity_id IN ['p0001', 'p0002'] SET p.touched = true RETURN count(p) AS c", "write (virtual graphs are read-only)"),
 ]
-# Rewritten without part of them: round() (outside the function list) in the two avg queries;
-# substring/split and toInteger('12') in the string-function query; the [0..0] slice in
+# Rewritten without part of them: substring/split and toInteger('12') in the string-function query; the [0..0] slice in
 # the count(DISTINCT) query; 2 ^ 10, -3 % 2, 'x' + 1 and [1] + [2, 3] in the literal arithmetic
 # query (pow returns a float, mixed-type arithmetic and list literals are refused); `n <> e` in the
 # two-hop schema query (node comparison) as `n.entity_id <> e.entity_id`, which agrees here because
@@ -521,7 +527,6 @@ OUT_OF_SCOPE = [
     "MATCH (c:Customer) RETURN coalesce(c, c) AS x LIMIT 1",
     "MATCH (c:Customer) WITH c.name AS n RETURN n:Customer AS x",  # a label test on a value
     "RETURN 1 AS one",
-    "MATCH (p:Product) RETURN round(avg(p.price), 2) AS a",
     "MATCH (c:Customer {entity_id: '1'})-[:BOUGHT*1..2]->(x) RETURN x.entity_id",
     "MATCH p = (c:Customer {entity_id: '1'})-[:BOUGHT]->(x) RETURN p",
     # 16 combinations of 11 table references: over the budget of 150.

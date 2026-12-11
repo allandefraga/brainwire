@@ -467,7 +467,7 @@ See [node ACL](node-acl.md).
 | `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN` | Multi-label nodes (`(n:A:B)`), label tests on a value |
 | `count`, `sum`, `avg`, `min`, `max`, `collect` of scalars, `DISTINCT` | Other aggregates (for example `stdev`); a node or relationship used as a value (`collect(n)`, `n IN [...]`, `coalesce(n, m)`, `size(n)`, `toString(n)`) |
 | `ORDER BY`, `SKIP`, `LIMIT`, `UNION`, `UNION ALL`, `CASE` | `UNWIND`, `EXISTS`, list comprehension, `reduce`, `all`/`any`/`none`/`single` over anything but `labels(n)`, map projection |
-| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `round`) |
+| `toLower`, `toUpper` (also `lower`, `upper`), `trim`, `ltrim`, `rtrim`, `replace`, `substring`, `left`, `right`, `split`, `size`, `coalesce`, `abs`, `round` (one or two arguments), `ceil`, `floor`, `sign`, `sqrt`, `toString`, `toInteger`, `toFloat`, `labels`, `type`, `elementId` | Regex `=~`, index or slice (except `labels(n)[k]`), `id()`, writes, `CALL` (except the discovery procedures below), any other function (for example `exp`, `log`) |
 | `keys(n)` and `keys(r)`: the non-null properties sorted by name, the key columns included, without `entity_id` or `acl_*`; `=`, `<>`, `IS NULL` and `IS NOT NULL` between nodes (or relationships), also union-typed and from an `OPTIONAL MATCH` (null when one side is absent); a node against a relationship or a value is never equal, as in a stored graph | Ordering nodes or relationships (`<`, `>`), `keys()` of a value |
 | `labels(n)` in all its common forms: `labels(n)`, `'X' IN labels(n)`, `labels(n)[k]` (negative or out of range gives null), `size(labels(n))`, `any/all/none/single(v IN labels(n) WHERE ...)` | A property whose source type differs across the labels a variable can take |
 
@@ -480,6 +480,12 @@ semantic error. A date or timestamp column reads as ISO-8601 text, so
 10)` its day. There are no temporal functions (`date()`, `datetime()`,
 truncation, `.year`): the stored engine has none either. A WHERE conjunct that
 calls one of these functions is evaluated locally, never in a warehouse.
+
+The numeric functions also answer as the stored engine: `round`, `ceil`,
+`floor` and `sqrt` return a float (an integer argument too), `round(x)` rounds
+half up (`round(-2.5)` is `-2.0`), `round(x, precision)` refuses a negative
+precision, `sqrt` of a negative number is NaN and `sign` returns an integer (0
+for NaN). They apply over aggregates too: `round(sum(g.valor) * 100) / 100`.
 
 A refusal fails with `Neo.ClientError.Statement.NotSupported` and the message
 `unsupported on a virtual graph: <construct>`, where the construct is one of:

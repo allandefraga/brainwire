@@ -15,6 +15,10 @@
   each table's pinned Delta version, as for `files`, and the build uses the
   serving instance's vended credentials. Still refused on `redshift` and
   `databricks`.
+- Virtual graphs: `round` (one or two arguments), `ceil`, `floor`, `sign` and
+  `sqrt` run locally with the stored engine's semantics (float results, `round`
+  half up, `sqrt` of a negative NaN), also over aggregates
+  (`round(sum(x) * 100) / 100`); they were refused as unsupported.
 
 ## 0.38.0-beta.3 — experimental candidate
 

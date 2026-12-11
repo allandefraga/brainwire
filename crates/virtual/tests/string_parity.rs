@@ -177,3 +177,129 @@ fn string_functions_match_the_stored_engine() {
         assert!(got.contains("must be nonnegative"), "{expr}: {got}");
     }
 }
+
+/// `round`, `ceil`, `floor`, `sign`, `sqrt` and `abs` on a virtual graph return what the stored
+/// engine returns: a float (an integer for `sign`), `round` half up at precision 0, NaN for the
+/// square root of a negative number, NULL for NULL.
+#[test]
+fn numeric_functions_match_the_stored_engine() {
+    // (id, x, i); `None` is NULL.
+    const NUMS: &[(&str, Option<f64>, Option<i64>)] = &[
+        ("1", Some(2.5), Some(3)),
+        ("2", Some(-2.5), Some(-3)),
+        ("3", Some(0.5), Some(0)),
+        ("4", Some(-0.5), None),
+        ("5", Some(1.005), Some(i64::MAX)),
+        ("6", Some(-7.25), Some(-7)),
+        ("7", None, Some(41)),
+        ("8", Some(1e300), Some(-1)),
+        ("9", Some(-0.0), Some(2)),
+        ("10", Some(123.456_789), Some(10)),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(
+        &dir.path().join("stored"),
+        &Resources::new(StoreConfig::for_tests()),
+    )
+    .unwrap();
+    let schema: GraphMapping =
+        serde_json::from_str(r#"{"version":"1","nodes":[{"label":"Item"}],"edges":[]}"#).unwrap();
+    db.apply_ontology(&schema).unwrap();
+    let path = dir.path().join("nums.duckdb");
+    let c = duckdb::Connection::open(&path).unwrap();
+    c.execute_batch("CREATE TABLE items(id VARCHAR, x DOUBLE, i BIGINT);")
+        .unwrap();
+    for (id, x, i) in NUMS {
+        let mut params = BTreeMap::from([("id".to_string(), Value::Str(id.to_string()))]);
+        let mut props = "entity_id: $id".to_string();
+        if let Some(x) = x {
+            props += ", x: $x";
+            params.insert("x".into(), Value::Float(*x));
+        }
+        if let Some(i) = i {
+            props += ", i: $i";
+            params.insert("i".into(), Value::Int(*i));
+        }
+        execute(&db, &format!("CREATE (:Item {{{props}}})"), &params).unwrap();
+        let sql = |v: Option<String>| v.unwrap_or_else(|| "NULL".into());
+        c.execute_batch(&format!(
+            "INSERT INTO items VALUES ('{id}', {}, {});",
+            sql(x.map(|x| format!("{x:e}::DOUBLE"))),
+            sql(i.map(|i| i.to_string()))
+        ))
+        .unwrap();
+    }
+    drop(c);
+    let mapping = VirtualMapping::from_json(&format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":{}}},"governed":false,
+ "nodes":[{{"label":"Item","table":"items","key":["id"],"properties":{{"x":"x","i":"i"}}}}],"edges":[]}}"#,
+        serde_json::to_string(&path.display().to_string()).unwrap()
+    ))
+    .unwrap();
+    let graph = VirtualGraph::open(
+        "nums",
+        mapping,
+        &DuckOptions {
+            memory_limit_mib: 512,
+            threads: 2,
+            extension_dir: None,
+            spill: None,
+        },
+    )
+    .unwrap();
+    let run = |query: &str, params: &BTreeMap<String, Value>| {
+        let mut txn = graph.begin(None).unwrap();
+        let mut budget = ExternalQueryBudget::begin(
+            &ExecutionLimits::default(),
+            &Arc::new(QueryMemoryPool::new(1 << 30)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        txn.run(query, params, &mut budget).map(|r| r.rows)
+    };
+    let params = BTreeMap::from([
+        ("p".to_string(), Value::Int(2)),
+        ("none".to_string(), Value::Null),
+    ]);
+    // NaN never equals itself: compare the debug text.
+    let text =
+        |rows: &[Vec<Out>]| -> Vec<String> { rows.iter().map(|r| format!("{:?}", r[1])).collect() };
+    for expr in [
+        "round(n.x)",
+        "round(n.i)",
+        "round(n.x, 1)",
+        "round(n.x, $p)",
+        "round(n.x, 0)",
+        "round(n.x, 400)",
+        "round(n.x, $none)",
+        "round(n.x * 100) / 100",
+        "ceil(n.x)",
+        "ceil(n.i)",
+        "floor(n.x)",
+        "floor(n.i)",
+        "sign(n.x)",
+        "sign(n.i)",
+        "sqrt(n.x)",
+        "sqrt(n.i)",
+        "abs(n.x)",
+        "abs(n.i - 1)",
+    ] {
+        let query = format!("MATCH (n:Item) RETURN n.entity_id AS id, {expr} AS r ORDER BY id");
+        let stored = execute(&db, &query, &params).unwrap().rows;
+        let got = run(&query, &params).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+        assert_eq!(stored.len(), NUMS.len());
+        assert_eq!(text(&got), text(&stored), "{expr}");
+    }
+    // Aggregates under a numeric function, as in `round(sum(x) * 100) / 100`.
+    let query = "MATCH (n:Item) WHERE n.x < 1e10 RETURN round(sum(n.x) * 100) / 100 AS s, \
+                 round(avg(n.x), 2) AS a, ceil(max(n.x)) AS hi, floor(min(n.x)) AS lo";
+    let stored = execute(&db, query, &params).unwrap().rows;
+    let got = run(query, &params).unwrap();
+    assert_eq!(format!("{got:?}"), format!("{stored:?}"));
+    // A negative precision fails on both sides.
+    let query = "MATCH (n:Item) WHERE n.x IS NOT NULL RETURN round(n.x, -1)";
+    let stored = execute(&db, query, &params).unwrap_err().to_string();
+    let got = run(query, &params).unwrap_err().to_string();
+    assert!(stored.contains("round precision"), "{stored}");
+    assert!(got.contains("round precision"), "{got}");
+}
