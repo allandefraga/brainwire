@@ -11,7 +11,7 @@ use duckdb::arrow::record_batch::RecordBatch;
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 /// A reader that counts the bytes read through it.
 struct Counted<R> {
@@ -56,7 +56,8 @@ enum Auth {
     Client {
         id: String,
         secret: String,
-        token: Mutex<Option<(String, Instant)>>,
+        /// Until when, in wall-clock time: a monotonic clock stops while the host sleeps.
+        token: Mutex<Option<(String, SystemTime)>>,
     },
 }
 
@@ -342,7 +343,7 @@ impl Databricks {
         };
         let mut cached = cached.lock().map_err(src)?;
         if let Some((t, until)) = cached.as_ref() {
-            if Instant::now() < *until {
+            if SystemTime::now() < *until {
                 return Ok(format!("Bearer {t}"));
             }
         }
@@ -373,7 +374,7 @@ impl Databricks {
             .ok_or_else(|| src("databricks token response has no access_token"))?
             .to_string();
         let ttl = j["expires_in"].as_u64().unwrap_or(300).saturating_sub(60);
-        *cached = Some((token.clone(), Instant::now() + Duration::from_secs(ttl)));
+        *cached = Some((token.clone(), SystemTime::now() + Duration::from_secs(ttl)));
         Ok(format!("Bearer {token}"))
     }
 
@@ -383,6 +384,30 @@ impl Databricks {
         path: &str,
         body: Option<J>,
     ) -> Result<J, VirtualError> {
+        match self.call_once(method, path, body.clone()) {
+            // An OAuth token refused before its time (revoked, or the host slept past it): a
+            // new one, once. A refused request did not run.
+            Err(VirtualError::Warehouse(m))
+                if m.contains("rejected the credentials") && self.forget_token() =>
+            {
+                self.call_once(method, path, body)
+            }
+            other => other,
+        }
+    }
+
+    /// Drops a cached OAuth token; `false` for a personal access token (nothing to renew).
+    fn forget_token(&self) -> bool {
+        match &self.auth {
+            Auth::Client { token, .. } => {
+                *token.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                true
+            }
+            Auth::Token(_) => false,
+        }
+    }
+
+    fn call_once(&self, method: &str, path: &str, body: Option<J>) -> Result<J, VirtualError> {
         let url = format!("{}{path}", self.base);
         let auth = self.bearer()?;
         let send = || match &body {
@@ -787,6 +812,70 @@ mod tests {
         );
         assert_eq!(params.len(), 1);
         assert!(params[0]["value"].as_str().unwrap().starts_with("[0,1,2"));
+    }
+
+    /// An OAuth token the workspace refuses before its `expires_in` (revoked, or the host slept
+    /// past it) is fetched again once, and the call goes through.
+    #[test]
+    fn a_refused_oauth_token_is_fetched_again_once() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut tokens, mut seen) = (0, vec![]);
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut auth, mut len) = (String::new(), String::new(), 0);
+                r.read_line(&mut line).unwrap();
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    let l = h.to_ascii_lowercase();
+                    if let Some(v) = l.strip_prefix("authorization:") {
+                        auth = v.trim().to_string();
+                    }
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                std::io::Read::read_exact(&mut r, &mut vec![0; len]).unwrap();
+                let (status, body) = if line.contains("/oidc/v1/token") {
+                    tokens += 1;
+                    (
+                        "200 OK",
+                        format!(r#"{{"access_token":"t{tokens}","expires_in":3600}}"#),
+                    )
+                } else if auth == "bearer t1" {
+                    ("401 Unauthorized", "{}".to_string())
+                } else {
+                    ("200 OK", r#"{"ok":true}"#.to_string())
+                };
+                seen.push(format!(
+                    "{} {auth}",
+                    line.split_whitespace().nth(1).unwrap()
+                ));
+                write!(
+                    &stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        let creds = Credentials::DatabricksClient {
+            id: "app".into(),
+            secret: "s".into(),
+        };
+        let api = Databricks::api("http", &host, Some(&creds)).unwrap();
+        assert_eq!(api.call("GET", "/x", None).unwrap()["ok"], true);
+        let seen = server.join().unwrap();
+        assert_eq!(seen[1], "/x bearer t1");
+        assert_eq!(seen[3], "/x bearer t2");
     }
 
     #[test]

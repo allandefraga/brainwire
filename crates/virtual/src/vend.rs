@@ -2,6 +2,8 @@
 //! location and temporary table credentials) and `fabric` (OneLake with a Microsoft Entra
 //! token). The tables become `files` Delta tables; every transaction first replaces the DuckDB
 //! secrets that are within [`MARGIN`] of expiring, then pins each table's Delta version.
+//! Expiry is wall-clock time: a monotonic clock stops while the host sleeps (a laptop lid, a
+//! paused VM), so a credential an `Instant` still called fresh had expired an hour ago.
 use crate::credentials::Credentials;
 use crate::duck::quote;
 use crate::error::VirtualError;
@@ -12,7 +14,7 @@ use crate::warehouse::databricks::Databricks;
 use serde_json::{json, Value as J};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Credentials are replaced this long before they expire, so a transaction never starts with
 /// one about to lapse (vended credentials last about an hour, an Entra token about an hour).
@@ -57,7 +59,7 @@ type Opened = (Vended, BTreeMap<String, FileTable>);
 pub(crate) struct Vended {
     provider: Provider,
     /// Per secret: until when it is valid and its statement (`None`: not created yet).
-    until: Mutex<Vec<Option<(Instant, String)>>>,
+    until: Mutex<Vec<Option<(SystemTime, String)>>>,
 }
 
 impl Vended {
@@ -191,6 +193,13 @@ impl Vended {
         )))
     }
 
+    /// Forgets every secret, so the next [`Vended::refresh`] vends them all again: storage
+    /// refused one before the time it was vended for.
+    pub(crate) fn invalidate(&self) {
+        let mut until = self.until.lock().unwrap_or_else(|p| p.into_inner());
+        until.iter_mut().for_each(|slot| *slot = None);
+    }
+
     /// Replaces every secret that is missing or within [`MARGIN`] of expiring, on `conn`'s
     /// instance (secrets are shared by its connections). Returns the current secrets'
     /// statements, for a cache build's own instance.
@@ -214,7 +223,7 @@ impl Vended {
     }
 
     /// Secret `i`'s statement (`None`: a local table needs none) and until when it is valid.
-    fn secret(&self, i: usize) -> Result<(Option<String>, Instant), VirtualError> {
+    fn secret(&self, i: usize) -> Result<(Option<String>, SystemTime), VirtualError> {
         match &self.provider {
             Provider::Unity {
                 api,
@@ -224,7 +233,7 @@ impl Vended {
             } => {
                 let (id, location) = &tables[i];
                 let Some(location) = location else {
-                    return Ok((None, Instant::now() + Duration::from_secs(365 * 86_400)));
+                    return Ok((None, SystemTime::now() + Duration::from_secs(365 * 86_400)));
                 };
                 let c = api.call(
                     "POST",
@@ -290,18 +299,14 @@ impl Vended {
 }
 
 /// Whether a secret valid `until` must be replaced before a transaction starts.
-fn stale(until: Option<Instant>) -> bool {
-    until.is_none_or(|t| Instant::now() + MARGIN >= t)
+fn stale(until: Option<SystemTime>) -> bool {
+    until.is_none_or(|t| SystemTime::now() + MARGIN >= t)
 }
 
-/// `expiration_time` (milliseconds since the epoch) as an instant; a missing one lasts as
-/// long as the margin, so the next transaction asks again.
-fn expiry(ms: &J) -> Instant {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    let left = ms.as_u64().map_or(0, |at| at.saturating_sub(now_ms));
-    Instant::now() + Duration::from_millis(left)
+/// `expiration_time` (milliseconds since the epoch); a missing one is already past, so the
+/// next transaction asks again.
+fn expiry(ms: &J) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms.as_u64().unwrap_or(0))
 }
 
 /// S3's global endpoint, which answers a bucket `HEAD` from any region.
@@ -461,7 +466,7 @@ impl Entra {
     }
 
     /// A new access token and until when it is valid.
-    fn fetch(&self) -> Result<(String, Instant), VirtualError> {
+    fn fetch(&self) -> Result<(String, SystemTime), VirtualError> {
         let mut resp = self
             .agent
             .post(&self.url)
@@ -488,7 +493,7 @@ impl Entra {
             .as_u64()
             .or_else(|| j["expires_in"].as_str()?.parse().ok())
             .unwrap_or(0);
-        Ok((token, Instant::now() + Duration::from_secs(secs)))
+        Ok((token, SystemTime::now() + Duration::from_secs(secs)))
     }
 }
 
@@ -575,7 +580,7 @@ mod tests {
         assert!(sql.contains("ACCESS_TOKEN 'tok0'"), "{sql}");
         assert!(sql.contains("SCOPE 'abfss://ws@onelake.dfs.fabric.microsoft.com/'"));
         assert!(stale(Some(until)) && stale(None));
-        assert!(!stale(Some(Instant::now() + MARGIN * 2)));
+        assert!(!stale(Some(SystemTime::now() + MARGIN * 2)));
         let (sql, _) = v.secret(0).unwrap();
         assert!(sql.unwrap().contains("'tok1'"));
         v.secret(0).unwrap();

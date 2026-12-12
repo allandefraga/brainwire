@@ -1186,7 +1186,46 @@ pub(crate) fn open_build(
     Ok((p.conn, (p.spill, p.share)))
 }
 
+/// A storage error that says the credentials are no longer accepted (expired or revoked).
+fn refused(e: &VirtualError) -> bool {
+    let m = e.to_string();
+    [
+        "ExpiredToken",
+        "TokenRefreshRequired",
+        "InvalidAccessKeyId",
+        "InvalidToken",
+        "AuthenticationFailed",
+        "Access token validation failed",
+        "expired",
+        "401",
+        "403",
+    ]
+    .iter()
+    .any(|k| m.contains(k))
+}
+
 impl DuckSource {
+    /// Pins every table of a `files` source for `txn` (a retry starts over).
+    fn pin_all(&self, txn: &mut SourceTxn) -> Result<(), VirtualError> {
+        txn.pins.clear();
+        txn.delta.clear();
+        txn.stamps.clear();
+        for (name, t) in &self.files {
+            let (view, stamp, delta) = pin_view(&txn.conn, name, t)?;
+            if let Some((version, alias)) = delta {
+                let pin = self.delta.get(alias);
+                let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
+                if current.get(name).is_none_or(|(v, _)| *v <= version) {
+                    current.insert(name.clone(), (version, Arc::clone(&pin)));
+                }
+                txn.delta.push(pin);
+            }
+            txn.pins.push(view);
+            txn.stamps += &stamp;
+        }
+        Ok(())
+    }
+
     pub fn open(spec: &SourceSpec, options: &DuckOptions) -> Result<Self, VirtualError> {
         Self::open_with_lists(spec, options, BTreeMap::new())
     }
@@ -1313,19 +1352,17 @@ impl DuckSource {
         let refreshed = started.elapsed();
         // Pinned before the transaction opens: a view holds its version or file list, and a
         // `ROLLBACK` in `restart` leaves it in place.
-        for (name, t) in &self.files {
-            let (view, stamp, delta) = pin_view(&txn.conn, name, t)?;
-            if let Some((version, alias)) = delta {
-                let pin = self.delta.get(alias);
-                let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                if current.get(name).is_none_or(|(v, _)| *v <= version) {
-                    current.insert(name.clone(), (version, Arc::clone(&pin)));
-                }
-                txn.delta.push(pin);
+        let mut pinned = self.pin_all(&mut txn);
+        if let (Err(e), Some((v, loads))) = (&pinned, &self.vended) {
+            // Storage refused credentials vended for longer (the host slept past their expiry,
+            // a revocation): vend them all again and pin once more.
+            if refused(e) {
+                v.invalidate();
+                txn.vended = loads.clone() + &v.refresh(&txn.conn)?;
+                pinned = self.pin_all(&mut txn);
             }
-            txn.pins.push(view);
-            txn.stamps += &stamp;
         }
+        pinned?;
         let listed = started.elapsed();
         sql += &txn.pins.concat();
         if self.lake {
