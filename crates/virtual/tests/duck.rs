@@ -379,7 +379,9 @@ fn interrupt_stops_a_long_query() {
     });
     let err = txn
         .query(
-            "SELECT count(*) FROM range(1000000000) a, range(1000000000) b",
+            // A streaming scan: a cross join buffers, and on a fast host could hit the
+            // memory limit before the interrupt lands.
+            "SELECT sum(range) FROM range(1000000000000)",
             &[],
             &mut no_charge,
         )

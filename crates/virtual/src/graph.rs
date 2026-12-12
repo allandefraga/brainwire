@@ -45,6 +45,7 @@ struct Inner {
     warehouse: BTreeSet<String>,
     /// Per warehouse table, the columns an aggregate may be pushed over.
     aggregate_columns: BTreeMap<String, BTreeSet<String>>,
+    array_columns: BTreeMap<String, BTreeSet<String>>,
     /// Per warehouse table, the float columns of double precision.
     double_columns: BTreeMap<String, BTreeSet<String>>,
     /// Per warehouse table, the scale of each `DECIMAL` column with one.
@@ -86,6 +87,7 @@ impl VirtualGraph {
         )?;
         let warehouse = source.warehouse_tables();
         let mut aggregate_columns = BTreeMap::new();
+        let mut array_columns = BTreeMap::new();
         let mut double_columns = BTreeMap::new();
         let mut decimal_columns = BTreeMap::new();
         let mut column_types = ColumnTypes::new();
@@ -105,6 +107,7 @@ impl VirtualGraph {
                 })?;
                 if let Some(r) = source.remote().filter(|_| warehouse.contains(table)) {
                     aggregate_columns.insert(table.clone(), r.exact_columns(table)?);
+                    array_columns.insert(table.clone(), r.array_columns(table)?);
                     double_columns.insert(table.clone(), r.double_columns(table)?);
                     decimal_columns.insert(table.clone(), r.decimal_columns(table)?);
                 }
@@ -154,6 +157,7 @@ impl VirtualGraph {
                 cache,
                 warehouse,
                 aggregate_columns,
+                array_columns,
                 double_columns,
                 decimal_columns,
             }),
@@ -294,6 +298,7 @@ impl VirtualTxn {
             } else {
                 BTreeMap::new()
             },
+            array_columns: g.array_columns.clone(),
             double_columns: g.double_columns.clone(),
             decimal_columns: g.decimal_columns.clone(),
             normalize: extra.normalize.clone(),
@@ -864,6 +869,7 @@ impl VirtualTxn {
             cache: self.cache.as_ref().map(|c| c.alias.clone()),
             warehouse: g.warehouse.clone(),
             aggregate_columns: g.aggregate_columns.clone(),
+            array_columns: g.array_columns.clone(),
             double_columns: g.double_columns.clone(),
             decimal_columns: g.decimal_columns.clone(),
             ..Default::default()

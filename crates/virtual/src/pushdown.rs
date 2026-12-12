@@ -71,6 +71,16 @@ pub enum Pred {
     /// Sent only for a list column the warehouse can search (a JSON text or a string array),
     /// else dropped, which only fetches more rows.
     AclAny(Vec<AclTerm>),
+    /// A restricted reader's ACL, exactly: the row's `allow` (a native string array) holds one
+    /// of `principals`, or, with document grants, a document row's `allow` (one holding a
+    /// `knowledge-doc:` token) holds one of `grants`. Equal to `bw_visible` for an ACL of
+    /// `allow` alone and a reader with no table scope, `allow_all` or strict entry, so a
+    /// warehouse aggregate may run under it.
+    AclExact {
+        column: String,
+        principals: Vec<String>,
+        grants: Option<Vec<String>>,
+    },
 }
 
 /// One column of an [`Pred::AclAny`].
@@ -150,6 +160,29 @@ fn acl_prefilter(v: &ReadVisibility, args: &[SqlExpr], binds: &[Value]) -> Optio
         }
     }
     Some(Pred::AclAny(terms))
+}
+
+/// The exact form of a `bw_visible(allow, deny, connector_ids, source_table, sources, doc)`
+/// call ([`Pred::AclExact`]): only for an ACL of `allow` alone, held in a native string array
+/// (`arrays`), and a reader whose rule reduces to it. `None` keeps the superset prefilter.
+fn acl_exact(v: &ReadVisibility, args: &[SqlExpr], arrays: &BTreeSet<String>) -> Option<Pred> {
+    let [SqlExpr::Column(None, allow), SqlExpr::Null, SqlExpr::Null, SqlExpr::Null, SqlExpr::Null, SqlExpr::Bool(false)] =
+        args
+    else {
+        return None;
+    };
+    let small = |l: &[String]| l.len() <= ACL_NEEDLES_MAX && l.iter().all(|s| acl_needle_safe(s));
+    let simple = !v.allow_all
+        && !v.deny_all
+        && !v.tables_engaged()
+        && !(v.entry_strict && v.allowed_connectors.is_some())
+        && small(&v.principals)
+        && v.knowledge_grants.as_deref().is_none_or(small);
+    (simple && arrays.contains(allow)).then(|| Pred::AclExact {
+        column: allow.clone(),
+        principals: v.principals.clone(),
+        grants: v.knowledge_grants.clone(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -554,7 +587,7 @@ impl Planner<'_> {
             Pred::InNorm(..) => true,
             // A prefilter: a superset of the visible rows by construction.
             Pred::AclAny(_) => true,
-            Pred::Null(..) | Pred::NotNan(_) => false,
+            Pred::AclExact { .. } | Pred::Null(..) | Pred::NotNan(_) => false,
         }
     }
 
@@ -753,6 +786,7 @@ impl Planner<'_> {
             }
             // A warehouse's lower and trim are not DuckDB's: never under an aggregate.
             Pred::InNorm(..) | Pred::AclAny(_) => false,
+            Pred::AclExact { .. } => true,
             Pred::Null(c, _) | Pred::NotNan(c) => exact.contains(c),
         })
     }
@@ -873,6 +907,15 @@ impl Planner<'_> {
             Pred::Null(c, n) => Pred::Null(part_column(p, &c), n),
             Pred::NotNan(c) => Pred::NotNan(part_column(p, &c)),
             Pred::AclAny(t) => Pred::AclAny(t),
+            Pred::AclExact {
+                column,
+                principals,
+                grants,
+            } => Pred::AclExact {
+                column: part_column(p, &column),
+                principals,
+                grants,
+            },
         };
         let mut on = vec![];
         let mut preds = vec![];
@@ -905,7 +948,7 @@ impl Planner<'_> {
                     | Pred::InNorm(c, ..)
                     | Pred::Null(c, _)
                     | Pred::NotNan(c) => c,
-                    Pred::AclAny(_) => break,
+                    Pred::AclAny(_) | Pred::AclExact { .. } => break,
                 };
                 let values: &[Value] = match &pred {
                     Pred::Cmp(_, _, v) => std::slice::from_ref(v),
@@ -983,6 +1026,14 @@ impl Planner<'_> {
             .filter(|g| kind(g) == Some(Str))
             .map(|(p, c)| part_column(*p, c))
             .collect();
+        // Each part's exact ACL filter (its reference is unfiltered only because of it).
+        for (p, t) in targets.iter().enumerate() {
+            for pred in &self.scans[t.0].preds {
+                if matches!(pred, Pred::AclExact { .. }) {
+                    preds.push(qualify(p, pred.clone()));
+                }
+            }
+        }
         let j = self.new_scan(&tables[0]);
         let sc = &mut self.scans[j];
         sc.preds = preds;
@@ -1691,6 +1742,7 @@ pub(crate) fn plan(
     tables: &BTreeSet<String>,
     types: &ColumnTypes,
     exact: &BTreeMap<String, BTreeSet<String>>,
+    arrays: &BTreeMap<String, BTreeSet<String>>,
     doubles: &BTreeMap<String, BTreeSet<String>>,
     decimals: &BTreeMap<String, BTreeMap<String, u32>>,
     binds: &[Value],
@@ -1736,11 +1788,18 @@ pub(crate) fn plan(
             && used.get(name) == Some(&1);
         if wraps {
             let scan = p.new_scan(&from.name);
-            let filtered = s.where_.is_some();
-            // The ACL filter (`bw_visible`) narrows the fetch too: a superset prefilter.
+            let mut filtered = s.where_.is_some();
+            // The ACL filter (`bw_visible`) narrows the fetch too: exactly when it can be
+            // written so (the reference then counts as unfiltered: aggregates and a LIMIT go
+            // to the warehouse), else as a superset prefilter.
             if let (Some(v), Some(SqlExpr::Func { name, args, .. })) = (visibility, &s.where_) {
                 if name == "bw_visible" {
-                    if let Some(pred) = acl_prefilter(v, args, binds) {
+                    let none = BTreeSet::new();
+                    let arrays = arrays.get(&from.name).unwrap_or(&none);
+                    if let Some(pred) = acl_exact(v, args, arrays) {
+                        p.scans[scan].preds.push(pred);
+                        filtered = false;
+                    } else if let Some(pred) = acl_prefilter(v, args, binds) {
                         p.scans[scan].preds.push(pred);
                     }
                 }

@@ -563,6 +563,8 @@ pub(crate) fn select(
             )),
             // PostgreSQL's NaN equals itself (and only itself).
             Pred::NotNan(c) => Some(format!("{} <> 'NaN'::float8", qc(c))),
+            // No string array: never exact (dropped, the local filter decides).
+            Pred::AclExact { .. } => None,
             // JSON text only (Redshift has no string array a scan reads).
             Pred::AclAny(terms) => terms
                 .iter()

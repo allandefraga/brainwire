@@ -1756,6 +1756,112 @@ mod warehouse {
         assert_eq!(scan(&t, "customers").limit, Some(2));
     }
 
+    /// A restricted reader over warehouse tables whose ACL is `allow` alone, in a string array.
+    fn wh_acl(q: &str, arrays: bool, grants: Option<Vec<String>>) -> Translation {
+        const M: &str = r#"{"version":"1","governed":true,
+          "source":{"kind":"duckdb","path":"/x.duckdb"},
+          "nodes":[{"label":"Customer","table":"customers","key":["customer_id"],
+                    "properties":{"name":"name","segment":"segment"},"acl":{"allow":"acl_allow"}},
+                   {"label":"Product","table":"products","key":["sku"],
+                    "properties":{"name":"name"},"acl":{"allow":"acl_allow","deny":"acl_deny"}}],
+          "edges":[{"type":"REFERRED","table":"referrals","key":["referral_id"],
+                    "source":{"label":"Customer","columns":["customer_id"]},
+                    "target":{"label":"Customer","columns":["friend_id"]}},
+                   {"type":"BOUGHT","table":"order_lines","key":["line_id"],
+                    "source":{"label":"Customer","columns":["customer_id"]},
+                    "target":{"label":"Product","columns":["sku"]}}]}"#;
+        let mut types = types();
+        for t in ["customers", "products"] {
+            let cols = types.get_mut(t).unwrap();
+            cols.insert("acl_allow".into(), ScalarKind::StringList);
+            cols.insert("acl_deny".into(), ScalarKind::StringList);
+        }
+        let opts = TranslateOptions {
+            visibility_filter: true,
+            visibility: Some(brainwire_core::acl::ReadVisibility {
+                principals: vec!["user:i:a".into()],
+                knowledge_grants: grants,
+                ..Default::default()
+            }),
+            column_types: types.clone(),
+            warehouse: ["customers", "products", "order_lines", "referrals"]
+                .map(String::from)
+                .into(),
+            aggregate_columns: types
+                .iter()
+                .map(|(t, cols)| (t.clone(), cols.keys().cloned().collect()))
+                .collect(),
+            array_columns: if arrays {
+                ["customers", "products"]
+                    .map(|t| (t.to_string(), ["acl_allow".to_string()].into()))
+                    .into()
+            } else {
+                BTreeMap::new()
+            },
+            ..Default::default()
+        };
+        translate(
+            &brainwire_cypher::parse(q).unwrap(),
+            &VirtualMapping::from_json(M).unwrap(),
+            &BTreeMap::new(),
+            &opts,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_aggregate_under_an_exact_acl_is_computed_by_the_warehouse() {
+        let exact = Pred::AclExact {
+            column: "acl_allow".into(),
+            principals: vec!["user:i:a".into()],
+            grants: None,
+        };
+        let t = wh_acl(
+            "MATCH (c:Customer) RETURN c.customer_id AS k, count(*) AS n, sum(c.customer_id) AS s",
+            true,
+            None,
+        );
+        let s = scan(&t, "customers");
+        assert!(s.aggregate.is_some(), "{t:?}");
+        assert!(s.preds.contains(&exact), "{t:?}");
+        assert!(!t.sql.contains("count("), "{}", t.sql);
+        // Document grants ride along (a document row is the grants').
+        let g = vec![format!("knowledge-doc:{}", "a".repeat(64))];
+        let t = wh_acl("MATCH (c:Customer) RETURN count(c)", true, Some(g.clone()));
+        let s = scan(&t, "customers");
+        assert!(s.aggregate.is_some(), "{t:?}");
+        assert!(matches!(&s.preds[0], Pred::AclExact { grants: Some(x), .. } if *x == g));
+        // An edge count whose ends are both exact: one joined statement.
+        let t = wh_acl(
+            "MATCH (a:Customer)-[r:REFERRED]->(b:Customer) RETURN count(r)",
+            true,
+            None,
+        );
+        assert_eq!(t.scans.len(), 1, "{t:?}");
+        let j = &t.scans[0];
+        assert!(j.join.is_some() && j.aggregate.is_some(), "{t:?}");
+        assert_eq!(
+            j.preds
+                .iter()
+                .filter(|p| matches!(p, Pred::AclExact { .. }))
+                .count(),
+            2,
+            "{t:?}"
+        );
+        // Not a string array, or an ACL with more than `allow` (a deny): stays local.
+        let t = wh_acl("MATCH (c:Customer) RETURN count(c)", false, None);
+        assert!(scan(&t, "customers").aggregate.is_none(), "{t:?}");
+        assert!(t.sql.contains("count("), "{}", t.sql);
+        let t = wh_acl("MATCH (p:Product) RETURN count(p)", true, None);
+        assert!(scan(&t, "products").aggregate.is_none(), "{t:?}");
+        let t = wh_acl(
+            "MATCH (a:Customer)-[r:BOUGHT]->(b:Product) RETURN count(r)",
+            true,
+            None,
+        );
+        assert!(t.scans.iter().all(|s| s.aggregate.is_none()), "{t:?}");
+    }
+
     #[test]
     fn under_the_acl_filter_predicates_go_through_the_wrapper_but_no_limit() {
         let t = wh(

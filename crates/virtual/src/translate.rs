@@ -83,6 +83,10 @@ pub struct TranslateOptions {
     /// DuckDB (not SUPER, json, uuid or a list). An aggregate over one such table, unfiltered by
     /// ACL, is computed by the warehouse; empty: none is.
     pub aggregate_columns: BTreeMap<String, BTreeSet<String>>,
+    /// Warehouse sources: per table, the list columns held as native string arrays. A
+    /// restricted reader's ACL over one may be evaluated exactly by the warehouse, so an
+    /// aggregate under it is pushed too ([`crate::pushdown::Pred::AclExact`]).
+    pub array_columns: BTreeMap<String, BTreeSet<String>>,
     /// Warehouse sources: per table, the float columns known to be double precision. Any other
     /// float column is taken as single precision (REAL), whose filters are pushed only with
     /// values exact in float4.
@@ -1160,26 +1164,16 @@ pub fn translate(
     let scans = if options.warehouse.is_empty() {
         vec![]
     } else {
-        // Under an ACL filter an aggregate stays local (the filter runs in DuckDB), except over
-        // the table of a label the reader sees whole (a constant ACL it passes).
-        let exact: BTreeMap<String, BTreeSet<String>> = options
-            .aggregate_columns
-            .iter()
-            .filter(|(t, _)| {
-                !options.visibility_filter
-                    || mapping
-                        .nodes
-                        .iter()
-                        .any(|v| &v.table == *t && label_visible(v, options) == Some(true))
-            })
-            .map(|(t, c)| (t.clone(), c.clone()))
-            .collect();
+        // Under an ACL filter, a reference read through `bw_visible` is aggregated by the
+        // warehouse only when its filter is pushed exactly (`Pred::AclExact`); the planner
+        // never aggregates a reference whose filter stays local.
         crate::pushdown::plan(
             &mut query,
             mapping,
             &options.warehouse,
             &options.column_types,
-            &exact,
+            &options.aggregate_columns,
+            &options.array_columns,
             &options.double_columns,
             &options.decimal_columns,
             &cx.binds,

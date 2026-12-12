@@ -305,6 +305,17 @@ impl Remote {
             .collect())
     }
 
+    /// List columns the warehouse holds as native string arrays (Databricks `ARRAY<STRING>`):
+    /// an ACL over one is evaluated exactly by the warehouse ([`Pred::AclExact`]).
+    pub fn array_columns(&self, table: &str) -> Result<BTreeSet<String>, VirtualError> {
+        Ok(self
+            .describe(table)?
+            .iter()
+            .filter(|c| c.search == Some(ListSearch::Array))
+            .map(|c| c.name.clone())
+            .collect())
+    }
+
     /// Float columns of double precision (Redshift `double precision`, Databricks `DOUBLE`),
     /// as opposed to `REAL` / `FLOAT`. A decimal with a scale compares with a float in double
     /// precision, in the warehouse as in DuckDB.
@@ -859,6 +870,9 @@ impl Session {
                 cols.iter()
                     .any(|w| w.name == t.column && w.search.is_some())
             }),
+            Pred::AclExact { column, .. } => cols
+                .iter()
+                .any(|w| &w.name == column && w.search == Some(ListSearch::Array)),
         });
         for p in &mut preds {
             if let Pred::AclAny(terms) = p {

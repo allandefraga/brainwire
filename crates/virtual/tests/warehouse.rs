@@ -225,6 +225,12 @@ fn readers() -> Vec<Option<ReadVisibility>> {
             deny_all: true,
             ..Default::default()
         }),
+        // Document grants: a Databricks aggregate under them runs at the warehouse.
+        Some(ReadVisibility {
+            principals: vec!["group:all".into()],
+            knowledge_grants: Some(vec![format!("knowledge-doc:{}", "a".repeat(64))]),
+            ..Default::default()
+        }),
     ]
 }
 

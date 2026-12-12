@@ -55,7 +55,8 @@ import pyarrow as pa
 
 TOKEN = os.environ.get("MOCK_DATABRICKS_TOKEN", "")
 CLIENT = (os.environ.get("MOCK_DATABRICKS_CLIENT_ID", ""), os.environ.get("MOCK_DATABRICKS_CLIENT_SECRET", ""))
-CHUNK_ROWS = 100
+# MOCK_CHUNK_ROWS: rows per Arrow chunk (a benchmark sets a realistic size).
+CHUNK_ROWS = int(os.environ.get("MOCK_CHUNK_ROWS", "100"))
 LOCK = threading.Lock()
 STATE = {"delay_ms": 0, "versions": {}, "history": {}, "cdf": {}, "vacuumed": {}, "shapes": {}, "statements": {}, "cancelled": [], "seen": [], "drop": {},
          "dropped": [], "host_tokens": {}, "unity": {"tables": {}, "keys": ["", ""], "ttl_s": 3600}, "vended": 0,
@@ -106,6 +107,10 @@ def to_duckdb(sql: str):
     sql = re.sub(r"array_contains\(from_json\((:p\d+), 'array<(\w+)>'\), (\"[^\"]+\")\)",
                  lambda m: f"list_contains(CAST(CAST({m.group(1)} AS JSON) AS {types[m.group(2)]}[]), {m.group(3)})",
                  sql)
+
+    # An exact ACL's document test: `exists(arr, bw_e -> startswith(bw_e, :p))`.
+    sql = re.sub(r'exists\(("[^"]+"(?:\."[^"]+")?), bw_e -> startswith\(bw_e, (:p\d+)\)\)',
+                 r"(len(list_filter(\1, lambda bw_e: starts_with(bw_e, \2))) > 0)", sql)
 
     def version(m):
         parts = m.group(1).split(".")

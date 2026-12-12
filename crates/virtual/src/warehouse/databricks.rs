@@ -195,6 +195,37 @@ pub(crate) fn select(
                 }
                 format!("({})", any.join(" OR "))
             }
+            Pred::AclExact {
+                column,
+                principals,
+                grants,
+            } => {
+                let c = qc(column);
+                let mut holds = |needles: &[String]| {
+                    let any: Vec<String> = needles
+                        .iter()
+                        .map(|n| format!("array_contains({c}, {})", add(("STRING", n.clone()))))
+                        .collect();
+                    if any.is_empty() {
+                        "FALSE".to_string()
+                    } else {
+                        format!("({})", any.join(" OR "))
+                    }
+                };
+                let row = holds(principals);
+                match grants {
+                    None => row,
+                    // A document row (a `knowledge-doc:` token in `allow`) is the grants'.
+                    Some(g) => {
+                        let docs = holds(g);
+                        let prefix = add(("STRING", "knowledge-doc:".into()));
+                        format!(
+                            "(CASE WHEN exists({c}, bw_e -> startswith(bw_e, {prefix})) \
+                             THEN {docs} ELSE {row} END)"
+                        )
+                    }
+                }
+            }
         });
     }
     let (cols, group) = super::items(scan, &qc, &quote);
