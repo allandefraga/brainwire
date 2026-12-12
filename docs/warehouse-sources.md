@@ -106,6 +106,15 @@ HTTPS under the same rule. A DNS name is never treated as loopback. A rejected
 login fails with a client error that names the variable to check, never its
 value.
 
+### Credential expiry
+
+Vended storage credentials (Unity Catalog temporary table credentials, the
+Fabric/OneLake Entra token) and the Databricks OAuth token expire on **wall-clock
+time**, so a host that slept (a laptop lid, a paused VM) does not mistake an
+expired credential for a fresh one. When the storage or the warehouse refuses a
+read for its credentials, Brainwire gets new ones once and retries the read
+once; a second refusal is returned as the error.
+
 ## Unity Catalog without a SQL warehouse
 
 Kind `unity` reads a Databricks table's Delta files in place, with no SQL
@@ -301,10 +310,16 @@ An aggregate over **one** table reference (`MATCH (n:Label) RETURN count(n)`, a
 grouped count, a sum) is computed by the warehouse, and only the grouped rows
 are fetched, when all of this holds:
 
-- the reader has no visibility rule (an unrestricted reader). A restricted
-  reader keeps the local path on any graph, governed or not: the aggregate runs
-  in DuckDB as before (the ACL rule is list membership over JSON text on
-  Redshift; it is not sent);
+- the reader has no visibility rule (an unrestricted reader), **or** the source
+  is Databricks and the reader's ACL can be pushed exactly: the `allow` column
+  is a string array, the reader has no table scope and no deny-all or allow-all
+  rule, and has at most 64 principals and document grants (rendered as
+  `array_contains(...)`, document grants as `exists(...)`). Over 1M rows with
+  half visible, `count(n)` went from 418 to 125 ms and a grouped aggregate from
+  415 to 129 ms, and only the grouped rows cross the wire. Any other restricted
+  reader keeps the local path: the aggregate runs in DuckDB over the candidate
+  rows. On Redshift that is always the case (the ACL is list membership over
+  JSON text; it has no exact pushed form);
 - every `WHERE` condition is pushed exactly, since nothing re-checks it once the
   aggregate is pushed: `=`, `<>`, ranges and `IN` (at most 10,000 values) on
   integer, float and boolean columns, and `IS [NOT] NULL` on any column the

@@ -59,10 +59,26 @@ flowchart LR
   A -->|yes| R["ENTRY / OPEN / ROW as usual"]
 ```
 
-Not covered (the platform must refuse these reads, as it does today):
-**relationship** table names (a stored edge's own table list is not an ACL in
-Brainwire; an edge is hidden only through its endpoints) and **property**
-hiding by table (`hidden_props`).
+The axis is **node-level** and fails closed: a node whose tables are all
+blocked is hidden, and so is every relationship that touches it. Not covered
+(the caller must refuse these reads):
+
+- **Relationship tables.** An edge is hidden only through its endpoints. A
+  relationship read from a blocked table (a virtual edge table or a hybrid
+  link) between two visible ends **stays visible**. Planned: an optional
+  `sources` on edge mappings and hybrid links, judged by the same rule.
+- **Property hiding by table** (`hidden_props`).
+
+```mermaid
+flowchart LR
+  A["(a) from an allowed table"] -- "edge read from a blocked table" --> B["(b) from an allowed table"]
+  A -.-> X["(c) from a blocked table: hidden"]
+  classDef ok fill:#e8f0ff,stroke:#2255e6
+  class A,B ok
+```
+
+Here the edge between `a` and `b` is still returned; the edge to `c` is not,
+because `c` is hidden.
 
 ### Deny
 

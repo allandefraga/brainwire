@@ -379,6 +379,10 @@ never key values.
   6](virtual-graphs.md#6-permissions)) is decided once per query: hidden, it
   reads nothing; visible, it reads as for an unrestricted reader, so a single
   table aggregate still runs whole on a warehouse.
+- **Table scope.** A reader's `table_scope` hides nodes by their ACL `sources`,
+  and a link only through its ends; a hybrid link read from a blocked table
+  between two visible ends stays visible. See [the table
+  axis](guides/virtual-acl.md#the-table-axis).
 - **Names.** `db.labels()` and `db.relationshipTypes()` list the stored names
   plus the labels, relationship types and links of every attached graph the
   reader holds the grant for; the names of an attached graph it may not read
