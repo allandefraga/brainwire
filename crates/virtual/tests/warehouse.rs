@@ -1665,13 +1665,18 @@ fn an_aggregate_is_sent_to_the_warehouse() {
             panic!("{out:?}")
         };
         assert!(text.contains(needle), "{text}");
-        // A restricted reader's aggregate stays local: the scan reads the rows.
+        // A restricted reader's aggregate goes too where its ACL is pushed exactly (a
+        // Databricks string array); on Redshift (JSON text) it stays local.
         let v = ReadVisibility {
             principals: vec!["group:all".into()],
             ..Default::default()
         };
         let out = try_run(&mut g.begin(Some(&v)).unwrap(), &format!("EXPLAIN {q}")).unwrap();
-        assert!(!format!("{out:?}").contains("bw:a0"), "{out:?}");
+        let text = format!("{out:?}");
+        assert_eq!(text.contains("bw:a0"), name == "dbx", "{text}");
+        if name == "dbx" {
+            assert!(text.contains("array_contains(`acl_allow`"), "{text}");
+        }
     }
     let g = e.graph("rs", &e.redshift(), false).unwrap();
     let before = e.pg_log().lines().count();
