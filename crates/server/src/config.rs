@@ -248,6 +248,11 @@ pub struct MemorySection {
     /// `server.virtual_duckdb_memory_mib`, or what is left. Zero (the default) is no shared
     /// total: opt in, so a server that opens many graphs today keeps opening them.
     pub virtual_graphs: ByteSize,
+    /// One ceiling for the whole process (`memory.total`; 0, the default, is unset). When
+    /// set, every budget not set explicitly is a share of it: cache 1/4 (memtables 1/16,
+    /// inside it), query 1/8, ingress 1/8 (at most 512 MiB), virtual 1/4 (each graph at most
+    /// a quarter of that), and the RSS guard (`limit`) at 9/10. Explicit budgets must fit in it.
+    pub total: ByteSize,
 }
 
 impl Default for MemorySection {
@@ -259,6 +264,7 @@ impl Default for MemorySection {
             ingress: ByteSize(256 << 20),
             limit: ByteSize(0),
             virtual_graphs: ByteSize(0),
+            total: ByteSize(0),
         }
     }
 }
@@ -270,6 +276,8 @@ pub enum Source {
     Detected(String),
     File(PathBuf),
     Env(String),
+    /// A share of `memory.total`.
+    Total,
 }
 
 /// A loaded config together with the provenance of every field, keyed by its
@@ -299,7 +307,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 38] = [
+pub(crate) const KEYS: [&str; 39] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -328,6 +336,7 @@ pub(crate) const KEYS: [&str; 38] = [
     "memory.ingress",
     "memory.limit",
     "memory.virtual",
+    "memory.total",
     "housekeeping.enabled",
     "housekeeping.interval_secs",
     "housekeeping.compact_l0_files",
@@ -429,6 +438,8 @@ struct FileMemorySection {
     limit: Option<ByteSize>,
     #[serde(default, rename = "virtual")]
     virtual_graphs: Option<ByteSize>,
+    #[serde(default)]
+    total: Option<ByteSize>,
 }
 
 /// Looks for `brainwire.toml` in `cwd`, for the implicit lookup `load` itself
@@ -476,6 +487,7 @@ fn load_with_limit(
         apply_file(path, &mut config, &mut sources)?;
     }
     apply_env(env, &mut config, &mut sources)?;
+    split_total(&mut config, &mut sources)?;
     if let Some(limit) = &limit {
         if limit.bytes < 256 << 20 && matches!(sources["memory.cache"], Source::Detected(_)) {
             return Err(ConfigError::Invalid(format!(
@@ -491,6 +503,59 @@ fn load_with_limit(
         sources,
         detected_memory: limit,
     })
+}
+
+/// `memory.total`: every memory budget not set in the file or environment becomes its share
+/// (see [`MemorySection::total`]), and the explicit ones must fit in it.
+fn split_total(
+    config: &mut Config,
+    sources: &mut BTreeMap<&'static str, Source>,
+) -> Result<(), ConfigError> {
+    let t = config.memory.total.0;
+    if t == 0 {
+        return Ok(());
+    }
+    if t < 256 << 20 {
+        return Err(ConfigError::Invalid(
+            "memory.total must be 0 (unset) or at least 256 MiB".into(),
+        ));
+    }
+    let derived = |key: &str, s: &BTreeMap<&'static str, Source>| {
+        matches!(s.get(key), Some(Source::Default | Source::Detected(_)))
+    };
+    let m = &mut config.memory;
+    for (key, slot, value) in [
+        ("memory.cache", &mut m.cache, t / 4),
+        ("memory.memtables", &mut m.memtables, t / 16),
+        ("memory.query", &mut m.query, t / 8),
+        ("memory.ingress", &mut m.ingress, (t / 8).min(512 << 20)),
+        ("memory.virtual", &mut m.virtual_graphs, t / 4),
+        ("memory.limit", &mut m.limit, t / 10 * 9),
+    ] {
+        if derived(key, sources) {
+            *slot = ByteSize(value);
+            let key = KEYS.iter().find(|k| **k == key).expect("a memory key");
+            sources.insert(key, Source::Total);
+        }
+    }
+    if derived("server.virtual_duckdb_memory_mib", sources) {
+        let quarter = (m.virtual_graphs.0 >> 20) / 4;
+        config.server.virtual_duckdb_memory_mib =
+            config.server.virtual_duckdb_memory_mib.min(quarter.max(64));
+        sources.insert("server.virtual_duckdb_memory_mib", Source::Total);
+    }
+    let m = &config.memory;
+    let sum = [m.cache.0, m.query.0, m.ingress.0, m.virtual_graphs.0]
+        .iter()
+        .try_fold(0u64, |a, b| a.checked_add(*b));
+    if sum.is_none_or(|s| s > t) || m.limit.0 > t {
+        return Err(ConfigError::Invalid(format!(
+            "memory.cache, memory.query, memory.ingress and memory.virtual add up to more than \
+             memory.total ({}), or memory.limit is above it; lower them or leave them unset",
+            m.total
+        )));
+    }
+    Ok(())
 }
 
 fn apply_file(
@@ -662,6 +727,10 @@ fn apply_file(
     if let Some(v) = file.memory.virtual_graphs {
         config.memory.virtual_graphs = v;
         sources.insert("memory.virtual", Source::File(path.to_path_buf()));
+    }
+    if let Some(v) = file.memory.total {
+        config.memory.total = v;
+        sources.insert("memory.total", Source::File(path.to_path_buf()));
     }
 
     Ok(())
@@ -904,6 +973,11 @@ fn apply_env(
         config.memory.virtual_graphs = parse_byte_size(v, "memory.virtual")?;
         sources.insert("memory.virtual", Source::Env(var));
     }
+    let var = env_var_name("memory.total");
+    if let Some(v) = env.get(&var) {
+        config.memory.total = parse_byte_size(v, "memory.total")?;
+        sources.insert("memory.total", Source::Env(var));
+    }
 
     Ok(())
 }
@@ -1123,6 +1197,10 @@ pub fn default_file() -> String {
          # limit = \"{limit}\"\n\
          # DuckDB memory all virtual graphs share (virtual-duckdb builds); 0, the default, is no shared total.\n\
          # virtual = \"{virtual_graphs}\"\n\
+         # One ceiling for the whole process; 0, the default, is unset. When set, every budget\n\
+         # above left unset is a share of it (cache 1/4, query 1/8, ingress 1/8, virtual 1/4,\n\
+         # limit 9/10) and explicit ones must fit in it. See docs/durability.md, Memory.\n\
+         # total = \"{total}\"\n\
          \n\
          [housekeeping]\n\
          # Background routines that keep the data directory clean (docs/guides/housekeeping.md).\n\
@@ -1156,6 +1234,7 @@ pub fn default_file() -> String {
         ingress = d.memory.ingress,
         limit = d.memory.limit,
         virtual_graphs = d.memory.virtual_graphs,
+        total = d.memory.total,
     )
 }
 
@@ -1338,6 +1417,7 @@ fn value_text(config: &Config, key: &str) -> String {
         "memory.ingress" => config.memory.ingress.to_string(),
         "memory.limit" => config.memory.limit.to_string(),
         "memory.virtual" => config.memory.virtual_graphs.to_string(),
+        "memory.total" => config.memory.total.to_string(),
         key => config.housekeeping.text(key).unwrap_or_default(),
     }
 }
@@ -1377,6 +1457,7 @@ fn source_text(source: &Source) -> String {
         Source::Detected(source) => format!("detected {source}"),
         Source::File(p) => format!("file {}", p.display()),
         Source::Env(v) => format!("env {v}"),
+        Source::Total => "memory.total".to_string(),
     }
 }
 
@@ -1538,9 +1619,70 @@ mod tests {
             assert_eq!(loaded.config.memory.memtables.0, gib << 26);
             assert!(describe(&loaded)
                 .iter()
-                .filter(|(key, _, _)| key.starts_with("memory.") && *key != "memory.virtual")
+                .filter(|(key, _, _)| key.starts_with("memory.")
+                    && !["memory.virtual", "memory.total"].contains(key))
                 .all(|(_, _, source)| source.starts_with("detected cgroup /fixture/memory.max")));
         }
+    }
+
+    /// One knob for the whole process: every budget is a share of `memory.total`, the RSS
+    /// guard refuses new queries at 90% of it, and an explicit key still wins.
+    #[test]
+    fn a_memory_total_splits_into_every_budget_unless_one_is_set() {
+        let loaded = load_with_limit(
+            None,
+            &env(&[("BRAINWIRE_MEMORY_TOTAL", "4GiB")]),
+            limit(16 << 30),
+        )
+        .unwrap();
+        let m = &loaded.config.memory;
+        assert_eq!(m.total.0, 4 << 30);
+        assert_eq!(m.cache.0, 1 << 30);
+        assert_eq!(m.memtables.0, 256 << 20);
+        assert_eq!(m.query.0, 512 << 20);
+        assert_eq!(m.ingress.0, 512 << 20);
+        assert_eq!(m.virtual_graphs.0, 1 << 30);
+        assert_eq!(m.limit.0, (4 << 30) / 10 * 9);
+        // Four graphs open at their full limit inside the shared virtual total.
+        assert_eq!(loaded.config.server.virtual_duckdb_memory_mib, 256);
+        let rows = describe(&loaded);
+        for key in [
+            "memory.cache",
+            "memory.query",
+            "memory.virtual",
+            "memory.limit",
+        ] {
+            let (_, _, source) = rows.iter().find(|(k, _, _)| *k == key).unwrap();
+            assert_eq!(source, "memory.total", "{key}");
+        }
+        let budget = memory_budget_diagnostic(&loaded)
+            .configured_budget_bytes
+            .unwrap();
+        assert!(budget <= 4 << 30, "{budget}");
+        // An explicit key wins; the rest still follow the total.
+        let loaded = load(
+            None,
+            &env(&[
+                ("BRAINWIRE_MEMORY_TOTAL", "4GiB"),
+                ("BRAINWIRE_MEMORY_QUERY", "256MiB"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(loaded.config.memory.query.0, 256 << 20);
+        assert_eq!(loaded.config.memory.cache.0, 1 << 30);
+        // Explicit budgets past the total, or a total too small, are refused.
+        for pairs in [
+            &[
+                ("BRAINWIRE_MEMORY_TOTAL", "4GiB"),
+                ("BRAINWIRE_MEMORY_CACHE", "4GiB"),
+            ][..],
+            &[("BRAINWIRE_MEMORY_TOTAL", "128MiB")][..],
+        ] {
+            let e = load(None, &env(pairs)).unwrap_err().to_string();
+            assert!(e.contains("memory.total"), "{e}");
+        }
+        // Unset: no change.
+        assert_eq!(load(None, &env(&[])).unwrap().config.memory.total.0, 0);
     }
 
     #[test]
@@ -2177,6 +2319,7 @@ mod tests {
                 ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_KEEP", "3"),
                 ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_MAX_SIZE", "1MiB"),
                 ("BRAINWIRE_MEMORY_VIRTUAL", "1GiB"),
+                ("BRAINWIRE_MEMORY_TOTAL", "8GiB"),
             ]),
         )
         .unwrap();

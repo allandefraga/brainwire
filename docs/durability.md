@@ -177,6 +177,8 @@ effective value and its source.
 | `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/8 | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
 | `memory.ingress` | `BRAINWIRE_MEMORY_INGRESS` | 1/8, at most 512 MiB | Assembled Bolt messages and decoded PackStream storage across all connections. |
 | `memory.limit` | `BRAINWIRE_MEMORY_LIMIT` | 90% of detected memory | Sampled RSS admission threshold (the memory guard). `0` disables it. |
+| `memory.virtual` | `BRAINWIRE_MEMORY_VIRTUAL` | 0 (no shared total) | DuckDB memory every virtual graph and virtual-graph cache build shares (virtual builds). |
+| `memory.total` | `BRAINWIRE_MEMORY_TOTAL` | 0 (unset) | One ceiling for the whole process; see below. |
 | `server.query_timeout_ms` | `BRAINWIRE_SERVER_QUERY_TIMEOUT_MS` | 30,000 | Cooperative query deadline. |
 | `server.fulltext_build_threads` | `BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS` | 0 (half the cores, at most 4) | Threads of one online full-text build batch. |
 
@@ -184,6 +186,32 @@ Detected memory is the smallest cgroup limit (Linux) or physical memory. With
 nothing detected, the legacy defaults are cache 10 GiB, memtables 1 GiB, query
 2 GiB, ingress 256 MiB and no guard. See [memory defaults](memory-defaults.md)
 for the detection rules.
+
+### One ceiling: `memory.total`
+
+Set `memory.total` (for example `BRAINWIRE_MEMORY_TOTAL=3GiB` in a 4 GiB
+container) and every budget you leave unset becomes a share of it:
+
+| Budget | Share of `memory.total` | 4 GiB example |
+| --- | --- | --- |
+| `memory.cache` (block cache, memtables charged inside) | 1/4 | 1 GiB |
+| `memory.memtables` (inside the cache) | 1/16 | 256 MiB |
+| `memory.query` (query pool) | 1/8 | 512 MiB |
+| `memory.ingress` (Bolt input) | 1/8, at most 512 MiB | 512 MiB |
+| `memory.virtual` (DuckDB of every virtual graph and cache build) | 1/4 | 1 GiB |
+| `server.virtual_duckdb_memory_mib` (one virtual graph) | 1/4 of `memory.virtual`, at most its own value | 256 MiB |
+| `memory.limit` (RSS guard) | 9/10 | 3.6 GiB |
+
+The budgets add up to 3/4 of the total; the rest is left for what no budget
+counts (RocksDB native overhead, allocator slack, thread stacks). Past the
+budgets nothing grows: the query pool, the Bolt ingress and the shared DuckDB
+total refuse (`MemoryPoolExhausted`, `virtual graph memory exhausted`), and the
+guard refuses new queries when RSS reaches 95% of `memory.limit`
+(`Neo.TransientError.General.MemoryPressure`) instead of letting the kernel
+kill the process. A key you set explicitly keeps its value; the explicit ones
+must fit in the total (cache + query + ingress + virtual, and the limit), or the
+server does not start. `brainwire config show` prints `memory.total` as the
+source of each derived value.
 
 Fixed in code (not configurable): id block 1,024, conflict history 1,000,000
 keys and 64 MiB per graph (`MAX_CONFLICT_HISTORY_BYTES`), the RocksDB options

@@ -41,6 +41,12 @@ for a minimum 64 MiB cache and positive query budgets still applies.
 If neither host memory nor cgroup bounds can be detected, legacy fixed defaults
 remain; inspect `config show` and configure explicit budgets on unsupported hosts.
 
+`memory.total` (`BRAINWIRE_MEMORY_TOTAL`) is the one-knob alternative to
+detection: every budget left unset becomes a share of it (cache 1/4,
+memtables 1/16, query 1/8, ingress 1/8 at most 512 MiB, virtual 1/4, limit
+9/10), and explicit budgets must fit in it. See
+[durability](durability.md#one-ceiling-memorytotal).
+
 In builds with virtual graphs (`virtual-duckdb`), `memory.virtual`
 (`BRAINWIRE_MEMORY_VIRTUAL`) is the shared total of every DuckDB instance a
 virtual graph or cache build opens. It is opt-in: the default `0` is no
