@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-## 0.40.0-beta.3 — experimental candidate
+## 0.40.0-beta.4 — experimental candidate
+
+The `v0.40.0-beta.3` tag has no release: its verification failed on two
+warehouse tests that still expected the old behavior (below), and a tag is
+never moved. beta.4 is the same code with those tests updated.
 
 Known limitations of this release:
 
