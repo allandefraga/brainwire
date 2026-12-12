@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+## 0.40.0-beta.3 — experimental candidate
+
+Known limitations of this release:
+
+- Planner statistics are not implemented. Expansion order and the join side
+  still follow the pattern as written, and the first batch of a `LIMIT` over a
+  virtual inner join is still `n` rows, grown 32x up to 10,000. Planned: a
+  per-label and per-relationship-type count (kept by the store; read from the
+  source and cached with the virtual graph cache) used to pick the expansion
+  start, the join side and the first batch size.
+- The table axis (`table_scope` in `brainwire_visibility`) judges nodes only,
+  by their ACL `sources`. A relationship is hidden only through its endpoints
+  (a virtual edge table or a hybrid link is visible when both ends are); a
+  relationship read from a blocked table whose endpoints come from readable
+  tables stays visible, and `hidden_props` by table is not supported. Planned:
+  an optional `sources` on edge mappings and hybrid links, judged by the same
+  rule. Until then the caller must refuse reads that depend on a blocked
+  relationship table.
+- Exact ACL push-down of aggregates is Databricks-only (array `allow` column);
+  Redshift aggregates of restricted readers still run locally.
+
+- Virtual graphs: vended storage credentials (Unity Catalog temporary table
+  credentials, the Fabric/OneLake Entra token) and the Databricks OAuth token
+  no longer outlive their expiry. Expiry was measured on the monotonic clock,
+  which stops while the host sleeps (a laptop lid, a paused Docker VM), so a
+  credential that had expired looked fresh and every read failed with
+  `ExpiredToken` or `401` until restart. Expiry is now wall-clock, and a read
+  the storage or the warehouse refuses for its credentials vends (or fetches)
+  once more and retries once.
+- Virtual graphs: an aggregate (`count`, `sum`, `avg`, `min`, `max`, with or
+  without grouping) over one Databricks-backed label or relationship type now
+  runs as one SQL aggregate at the warehouse for a restricted reader too, when
+  the reader's ACL can be pushed exactly: the `allow` column is a string array
+  and the reader has no table scope, no deny-all/allow-all and at most 64
+  principals and document grants (rendered as `array_contains`, with the
+  document-grant branch as `exists(...)`). Before, the warehouse returned
+  every candidate row and the aggregate ran locally. 1M rows (half visible to
+  the reader), Databricks stand-in, release build, median of 3:
+  `count(n)` 418 → 125 ms, grouped `count/sum/avg/min/max` by 100 keys
+  415 → 129 ms; the rows on the wire go from 500,000 to 1 and 50. An
+  unrestricted reader is unchanged (about 115 ms). DuckDB and file sources
+  already aggregated at the source under every ACL (1M rows, debug build:
+  restricted `count` 40 ms, grouped six aggregates 34 ms, edge `count`
+  104 ms). Redshift keeps the local aggregate (its JSON text ACL column has no
+  exact pushed form).
+- Server: `memory.total` (`BRAINWIRE_MEMORY_TOTAL`), one ceiling for the whole
+  process. Every memory budget left unset becomes a share of it: block cache
+  1/4 (memtables 1/16, inside it), query pool 1/8, Bolt ingress 1/8 (at most
+  512 MiB), the shared DuckDB total of virtual graphs 1/4 (each graph at most a
+  quarter of that) and the RSS guard at 9/10. Explicit budgets must fit in it.
+  Past the budgets queries are refused (`MemoryPoolExhausted`, `virtual graph
+  memory exhausted`, `MemoryPressure`) instead of the process growing until the
+  kernel kills it. See docs/durability.md.
+
 - Virtual graph cache: a cache generation is keyed by what the mapping copies
   (tables, columns, order) as well as the source snapshot. A graph reopened on
   a new mapping over an unchanged snapshot (an ontology that adds lake tables)

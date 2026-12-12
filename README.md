@@ -24,7 +24,7 @@ Run Cypher against a local graph or connect an application over Bolt. Inspect
 index metadata with `SHOW INDEXES`, search text with BM25 full-text indexes,
 and query lakehouse or warehouse tables in place as a virtual graph; see the [Cypher guide](https://allandefraga.github.io/brainwire/guides/local-cypher.html) for supported filters.
 
-> **v0.40.0-beta.2 · experimental beta.** <!-- brainwire-release-version --> Use rebuildable data and a tested backup. [Current limits](#current-limits)
+> **v0.40.0-beta.3 · experimental beta.** <!-- brainwire-release-version --> Use rebuildable data and a tested backup. [Current limits](#current-limits)
 
 <p align="center"><img src="assets/launch/brainwire-agent-memory.gif" alt="An agent recalls the decision Retry failed requests together with its source, the Release meeting. Brainwire's terminal workspace then shows the query memory reservations and the project's HAS_DECISION relationships." width="960"></p>
 
@@ -46,7 +46,7 @@ The public image includes a small example schema. Run a Cypher query that
 creates two nodes and returns the relationship it created between them.
 
 ```sh
-BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.40.0-beta.2 # brainwire-release-version
+BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.40.0-beta.3 # brainwire-release-version
 docker run --rm --network none "$BRAINWIRE_IMAGE" cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
   --query "CREATE (c:Customer {entity_id:'customer-1', name:'Ada'})-[r:IN_SEGMENT]->(s:Segment {entity_id:'segment-1', name:'beta'}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment"
@@ -82,9 +82,9 @@ Use Git and Docker with Compose. On macOS, Colima can run the Docker engine.
 With Colima running, run `export DOCKER_CONTEXT=colima` first.
 
 ```sh
-git clone --branch v0.40.0-beta.2 https://github.com/allandefraga/brainwire.git # brainwire-release-version
+git clone --branch v0.40.0-beta.3 https://github.com/allandefraga/brainwire.git # brainwire-release-version
 cd brainwire
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.40.0-beta.2 # brainwire-release-version
+export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.40.0-beta.3 # brainwire-release-version
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml up --no-build --pull always --wait --wait-timeout 900
 ```
 
