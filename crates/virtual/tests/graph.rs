@@ -2646,3 +2646,33 @@ fn a_user_expression_never_runs_on_a_hidden_row() {
     }
 }
 
+/// H2: an edge table that declares its `sources` is judged by the reader's table axis.
+#[test]
+fn an_edge_table_from_a_blocked_table_reads_nothing() {
+    let json = mapping_json(true, "")
+        .replace(
+            r#""allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids""#,
+            r#""allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids","sources":{"const":["shop.customers"]}"#,
+        )
+        .replace(
+            r#""acl":{"allow":"acl_allow"}"#,
+            r#""acl":{"allow":"acl_allow","sources":{"const":["shop.catalog"]}}"#,
+        )
+        .replace(
+            r#""properties":{"quantity":"quantity"}"#,
+            r#""properties":{"quantity":"quantity"},"sources":["shop.order_lines"]"#,
+        );
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), SETUP, &json);
+    let scoped = |blocked: &[&str]| ReadVisibility {
+        table_scope: Some(brainwire_core::acl::TableScope {
+            names: blocked.iter().map(|s| s.to_string()).collect(),
+            allow: false,
+        }),
+        ..vis(&["user:a"], None)
+    };
+    let e = "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN count(b)";
+    assert_eq!(count(&g, &scoped(&["other.table"]), e), 3);
+    assert_eq!(count(&g, &scoped(&["Shop/Order_Lines"]), e), 0);
+    assert_eq!(count(&g, &scoped(&["Shop/Order_Lines"]), "MATCH (c:Customer) RETURN count(c)"), 2);
+}

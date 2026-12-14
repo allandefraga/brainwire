@@ -1858,7 +1858,15 @@ impl<'a> Cx<'a> {
                 _ => None,
             })
             .collect();
-        let filter = (!instants.is_empty()).then(|| fold(BinOp::And, true, instants));
+        let mut filter = (!instants.is_empty()).then(|| fold(BinOp::And, true, instants));
+        // H2: relationships from a table the reader may not read are none.
+        if let (true, Some(sources), Some(v)) =
+            (self.acl_on(), &e.sources, self.opts.visibility.as_ref())
+        {
+            if !v.reads_tables(sources) {
+                filter = Some(SqlExpr::Bool(false));
+            }
+        }
         self.source_ref(&e.table, cached, alias, filter)
     }
 

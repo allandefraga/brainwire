@@ -281,6 +281,16 @@ pub fn sparse_projection_with_visibility_and_control(
         let (Some(row), Some(col)) = (row, col) else {
             return Ok(());
         };
+        if let Some(policy) = visibility.filter(|p| p.tables_engaged()) {
+            reserve(
+                estimate_row_allocation(value).map_err(StoreError::from)?,
+                &mut control,
+            )?;
+            let record = decode_row(value).map_err(StoreError::from)?;
+            if !edge_row_readable(catalog.as_ref(), edge_type, &record, policy) {
+                return Ok(());
+            }
+        }
         let weight = if let Some(name) = &options.weight_property {
             let edge_schema = catalog
                 .as_ref()
@@ -696,6 +706,36 @@ pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphEr
         Some(k) => Err(GraphError::ReservedProperty(k.clone())),
         None => Ok(()),
     }
+}
+
+/// `check_props` for a relationship: its one writable reserved name is [`EDGE_SOURCES`], a
+/// bounded list of table names (H2).
+pub(crate) fn check_edge_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
+    let mut rest = props.clone();
+    if let Some(sources) = rest.remove(EDGE_SOURCES) {
+        let names = match &sources {
+            Value::List(items) => items
+                .iter()
+                .map(|v| match v {
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<String>>>(),
+            _ => None,
+        };
+        let valid = names.is_some_and(|names| {
+            NodeAcl {
+                sources: names,
+                ..NodeAcl::default()
+            }
+            .validate()
+            .is_ok()
+        });
+        if !valid {
+            return Err(GraphError::ReservedProperty(EDGE_SOURCES.into()));
+        }
+    }
+    check_props(&rest)
 }
 
 pub(crate) fn apply_props(row: &mut Row, columns: &[Column], props: &BTreeMap<String, Value>) {
@@ -1710,7 +1750,7 @@ pub fn merge_keyed_edge<E: From<GraphError> + From<StoreError>>(
     props: &BTreeMap<String, Value>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(NodeId, NodeId, EdgeId, bool), E> {
-    check_props(props)?;
+    check_edge_props(props)?;
     let ty = catalog
         .edge_type(edge_type)
         .ok_or_else(|| GraphError::UnknownEdgeType(edge_type.to_string()))?;
@@ -1872,7 +1912,7 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
     must_exist: bool,
     control: EdgeWriteControl<'_, E>,
 ) -> Result<bool, E> {
-    check_props(props)?;
+    check_edge_props(props)?;
     if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
         return Err(GraphError::BadSignature(et.name.clone()).into());
     }
@@ -1956,6 +1996,45 @@ pub fn edge_row_with_control<E: From<GraphError> + From<StoreError>>(
         control(estimate_row_allocation(bytes).map_err(StoreError::from)?)?;
         Ok(Some(decode_row(bytes).map_err(StoreError::from)?))
     })
+}
+
+/// The reserved relationship property naming the source tables a relationship was loaded
+/// from. Like every `acl_*` name it reads as null; the table axis judges it.
+pub const EDGE_SOURCES: &str = "acl_sources";
+
+/// H2: may a reader see relationship `row` of `edge_type` on the table axis? A relationship
+/// that declares `acl_sources` is judged like a node on its `sources` (every table readable);
+/// one that declares none follows its endpoints alone.
+pub fn edge_row_readable(
+    catalog: Option<&Catalog>,
+    edge_type: EdgeTypeId,
+    row: &Row,
+    policy: &ReadVisibility,
+) -> bool {
+    if !policy.tables_engaged() {
+        return true;
+    }
+    let declared = catalog
+        .and_then(|c| c.edge_types.iter().find(|t| t.id == edge_type))
+        .and_then(|t| t.columns.iter().find(|c| c.name == EDGE_SOURCES))
+        .and_then(|c| row.columns.get(&c.id))
+        .or_else(|| row.extra.get(EDGE_SOURCES));
+    match declared {
+        None | Some(Value::Null) => true,
+        Some(Value::List(items)) => {
+            let tables: Vec<String> = items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            // A non-string entry is no table name: fail closed.
+            tables.len() == items.len() && policy.reads_tables(&tables)
+        }
+        Some(Value::Str(s)) => policy.reads_tables(std::slice::from_ref(s)),
+        Some(_) => false,
+    }
 }
 
 /// Stream directional adjacency without copying stored edge property values.

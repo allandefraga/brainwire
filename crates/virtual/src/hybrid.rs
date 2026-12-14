@@ -47,6 +47,9 @@ pub struct Link {
     /// column normalized first. `None`: by `entity_id`, as is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_key: Option<StoredKey>,
+    /// As `EdgeTable::sources`: the link's source tables for the reader's table axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
 }
 
 /// A link property: a column as it is, or a typed column.
@@ -556,6 +559,7 @@ fn with_links<'l>(
             source: l.source.clone(),
             target: l.target.clone(),
             properties: l.mapped_properties(),
+            sources: l.sources.clone(),
         });
     }
     m

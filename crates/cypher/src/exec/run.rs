@@ -1995,6 +1995,10 @@ fn rel_props_ok(
     rel: &Relationship,
     row: &[Val],
 ) -> Result<bool, ExecError> {
+    // Every relationship a pattern binds passes here: the one place it is judged (H2).
+    if !graph::edge_visible(ctx, rel)? {
+        return Ok(false);
+    }
     for (name, expected) in props {
         let expected = eval(expected, row, ctx)?;
         let actual = Val::from(graph::edge_property(ctx, rel, name)?);

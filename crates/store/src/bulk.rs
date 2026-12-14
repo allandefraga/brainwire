@@ -24,7 +24,7 @@ use rocksdb::{DBCompressionType, IngestExternalFileOptions, Options};
 
 use crate::db::{Database, StoreError};
 use crate::graph::{
-    apply_props, check_property_types, check_props, edge_key, encode_node, encode_node_acl,
+    apply_props, check_edge_props, check_property_types, check_props, edge_key, encode_node, encode_node_acl,
     index_field_prefix, index_key, key_error, node_key, pk_key, property_value, GraphError,
 };
 
@@ -628,7 +628,7 @@ impl BulkLoader {
         props: &BTreeMap<String, Value>,
         repeated: bool,
     ) -> Result<(), BulkError> {
-        check_props(props)?;
+        check_edge_props(props)?;
         let et = self
             .catalog
             .edge_type(rel)
