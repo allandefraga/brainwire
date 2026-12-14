@@ -435,6 +435,12 @@ fn worker(
                 if read_only {
                     query_access.write = false;
                 }
+                // Visibility implies a read-only, non-administrative transaction: no dispatcher
+                // (executor, online admin, housekeeping) may act for the caller as an admin.
+                if visibility.is_some() {
+                    query_access.write = false;
+                    query_access.instance_admin = false;
+                }
                 #[cfg(feature = "virtual-duckdb-engine")]
                 if let Some(graph) = databases.virtual_graph(name) {
                     let deadline = match transaction_deadline(&databases, timeout) {
@@ -711,7 +717,7 @@ fn worker(
                                         }
                                     }
                                     if let Some(result) = online_admin::call(
-                                        &query, &params, &access, &databases, name,
+                                        &query, &params, &access, restricted, &databases, name,
                                     ) {
                                         ran_query = true;
                                         if result.is_err() {
@@ -2501,6 +2507,46 @@ mod tests {
                 .code,
             "Neo.ClientError.Security.Forbidden"
         );
+    }
+
+    /// M5: a delegated transaction acts for its caller, never as an admin, even when the
+    /// delegate principal is one.
+    #[test]
+    fn a_delegated_transaction_refuses_admin_procedures() {
+        use brainwire_core::acl::ReadVisibility;
+        let (_directory, _databases, mut engine) = scoped_engine_fixture();
+        let empty = PackValue::Map(vec![]);
+        engine
+            .set_access(AccessContext::Authenticated(brainwire_bolt::auth::Principal {
+                id: "app".into(),
+                graphs: BTreeMap::from([("default".into(), GraphAccess::Write)]),
+                instance_admin: true,
+                node_visibility: None,
+                visibility_delegate: true,
+            }))
+            .unwrap();
+        let caller = ReadVisibility {
+            principals: vec!["user:ana".into()],
+            ..Default::default()
+        };
+        for query in [
+            "CALL dbms.housekeeping.status()",
+            "CALL dbms.housekeeping.run()",
+            "CALL db.checkpoint()",
+            "CALL db.memory()",
+            "CALL db.storage()",
+        ] {
+            engine
+                .begin_delegated(None, true, None, caller.clone())
+                .unwrap();
+            let refused = engine.run(None, query, &empty).err();
+            assert_eq!(
+                refused.map(|e| e.code),
+                Some("Neo.ClientError.Security.Forbidden".to_string()),
+                "{query}"
+            );
+            let _ = engine.abort();
+        }
     }
 
     #[test]

@@ -103,6 +103,8 @@ pub(super) fn call(
     query: &str,
     params: &BTreeMap<String, Value>,
     access: &AccessContext,
+    // The transaction reads under visibility: it acts for a caller, never as an admin.
+    restricted: bool,
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
@@ -128,6 +130,9 @@ pub(super) fn call(
             .copied(),
         _ => None,
     })?;
+    if restricted {
+        return Some(Err(forbidden()));
+    }
     Some(run(
         &parsed, name, columns, params, access, databases, graph,
     ))

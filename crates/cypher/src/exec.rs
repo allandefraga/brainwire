@@ -1372,7 +1372,7 @@ fn execute_clauses_with<T: FromOutput>(
                 | Clause::Set(_)
                 | Clause::Remove(_)
                 | Clause::Delete { .. }
-        ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+        ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
     };
     if visibility.is_some() && clauses.clone().any(mutates) {
         return Err(ExecError::Forbidden(
