@@ -582,7 +582,20 @@ fn rank(
             fs[f].1 as f64 / fs[f].0 as f64
         }
     };
-    let df = |t: &str| postings.get(t).map_or(0, |p| p.len());
+    // A restricted reader's document frequency counts the documents it can see (M3), so
+    // hidden documents cannot move its scores. N and avgdl stay corpus-wide: that residual
+    // leak is accepted (M3 partial). An unrestricted reader's df counts every document.
+    let df = |t: &str| {
+        postings.get(t).map_or(0, |p| {
+            p.keys()
+                .filter(|&&i| {
+                    policy
+                        .as_ref()
+                        .is_none_or(|v| v.is_visible(docs[i].acl.as_ref(), false))
+                })
+                .count()
+        })
+    };
     let mut scored = Vec::new();
     for (i, d) in docs.iter().enumerate() {
         let has = |t: &str| postings.get(t).is_some_and(|p| p.contains_key(&i));
