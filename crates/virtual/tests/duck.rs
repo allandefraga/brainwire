@@ -204,6 +204,9 @@ fn item() -> impl Strategy<Value = String> {
         Just("doc_props__x".to_string()),
         Just("s.t1".to_string()),
         Just("S.T1".to_string()),
+        // Other spellings of `s.t1`: one table in canonical form.
+        Just("s/t1".to_string()),
+        Just(" \"S\".\"T1\" ".to_string()),
         Just("*".to_string()),
     ]
 }
@@ -211,6 +214,7 @@ fn table_scope() -> impl Strategy<Value = Option<TableScope>> {
     let name = prop_oneof![
         Just("s.t1".to_string()),
         Just("s.T1".to_string()),
+        Just("s/t1".to_string()),
         Just("s.t2".to_string())
     ];
     prop::option::of(

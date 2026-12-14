@@ -504,21 +504,32 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
     // of it applies (the connector branch, its tables, its document sources), as
     // `bw_visible_with` and the recheck read it.
     let has_acl = "(a IS NOT NULL AND list_filter(a, lambda x: x IS NOT NULL) <> ['']::VARCHAR[])";
-    // The table axis: ANY of the row's tables (`e`, `sources`) is readable.
+    // The table axis: the row has tables (`e`, `sources`) and EVERY one is readable, both
+    // sides in `canonical_table` form.
     let tables = match &v.table_scope {
         Some(scope) if scope.engaged() => {
-            let names: Vec<String> = scope.names.iter().map(|n| n.to_lowercase()).collect();
+            let names: Vec<String> = scope
+                .names
+                .iter()
+                .map(|n| brainwire_core::acl::canonical_table(n))
+                .collect();
             let test = if scope.allow { "" } else { "NOT " };
+            let canon = "lower(replace(replace(replace(trim(x), '\"', ''), '`', ''), '/', '.'))";
             format!(
-                "coalesce(len(list_filter(e, lambda x: x IS NOT NULL AND x <> '*' \
-                 AND {test}list_contains({}, lower(x)))) > 0, false) AND ",
+                "coalesce(len(list_filter(e, lambda x: x IS NOT NULL)) > 0 \
+                 AND len(list_filter(e, lambda x: x IS NOT NULL \
+                 AND NOT ({canon} <> '*' AND {test}list_contains({}, {canon})))) = 0, false) AND ",
                 lit(&names)
             )
         }
         _ => String::new(),
     };
     let ordinary = if v.allow_all {
-        "true".to_string()
+        if tables.is_empty() {
+            "true".to_string()
+        } else {
+            format!("({has_acl} AND {tables}true)")
+        }
     } else if v.principals.is_empty() {
         "false".to_string()
     } else {
@@ -568,13 +579,8 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
         .iter()
         .all(|g| brainwire_core::acl::is_knowledge_grant(g));
     let granted = if valid && !grants.is_empty() {
-        let bind = if v.tables_bind_grants() {
-            tables.as_str()
-        } else {
-            ""
-        };
         // `has_acl` is implied by an overlap with a grant (an empty-ACL row has none).
-        format!("({bind}coalesce(list_has_any(a, {}), false))", lit(grants))
+        format!("({tables}coalesce(list_has_any(a, {}), false))", lit(grants))
     } else {
         "false".into()
     };
