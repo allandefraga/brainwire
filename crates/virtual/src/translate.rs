@@ -601,6 +601,33 @@ fn acl_columns(a: &AclColumns) -> [Option<&String>; 6] {
     [allow, deny, cids, table, sources, a.document_id.as_ref()]
 }
 
+/// A filter that cannot raise an error, whatever row it reads: comparisons and boolean
+/// connectives of columns and values (see `Cx::guarded`).
+fn cannot_fail(e: &SqlExpr) -> bool {
+    use SqlExpr as S;
+    match e {
+        S::Column(..) | S::Bind(_) | S::Null | S::Bool(_) | S::Text(_) => true,
+        S::Bin(op, a, b) => {
+            matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
+            ) && cannot_fail(a)
+                && cannot_fail(b)
+        }
+        S::Not(a) | S::IsNull(a, _) | S::InKeys(a, _) => cannot_fail(a),
+        S::In(a, items) => cannot_fail(a) && items.iter().all(cannot_fail),
+        _ => false,
+    }
+}
+
 /// See `Cx::label_visible`.
 fn label_visible(v: &VertexTable, opts: &TranslateOptions) -> Option<bool> {
     if !opts.visibility_filter {
@@ -1523,6 +1550,7 @@ impl<'a> Cx<'a> {
                 return semantic("expected boolean or null, found a list or map".into());
             }
             let e = self.sx(t.e);
+            let e = self.guarded(e, false);
             self.wh.push(e);
         }
         Ok(())
@@ -1845,9 +1873,16 @@ impl<'a> Cx<'a> {
             }
             Some(false) => return self.empty_ref(v, alias),
         }
-        let c = |n: Option<&String>| n.map_or(SqlExpr::Null, |n| SqlExpr::Column(None, n.clone()));
+        let args = self.visible_args(v, &|n| SqlExpr::Column(None, n.to_string()));
+        let cached = cache_node_table(&v.table);
+        self.source_ref(&v.table, cached, alias, Some(call("bw_visible", args)))
+    }
+
+    /// The `bw_visible` arguments of a row of `v`, its columns read through `column`.
+    fn visible_args(&mut self, v: &VertexTable, column: &dyn Fn(&str) -> SqlExpr) -> Vec<SqlExpr> {
+        let c = |n: Option<&String>| n.map_or(SqlExpr::Null, |n| column(n));
         // No ACL columns: every argument is NULL, i.e. a row without ACL metadata.
-        let args = match &v.acl {
+        match &v.acl {
             Some(a) => {
                 let mut args: Vec<SqlExpr> = a.node_columns().into_iter().map(c).collect();
                 // A constant field is the same literal on every row.
@@ -1872,9 +1907,50 @@ impl<'a> Cx<'a> {
                 args.push(SqlExpr::Bool(false));
                 args
             }
-        };
-        let cached = cache_node_table(&v.table);
-        self.source_ref(&v.table, cached, alias, Some(call("bw_visible", args)))
+        }
+    }
+
+    /// H1. The visibility of every row-governed node in scope, as one condition, for
+    /// [`Self::guarded`]; `None` when nothing in scope is filtered per row.
+    fn guard(&mut self) -> Option<SqlExpr> {
+        if !self.acl_on() {
+            return None;
+        }
+        let nodes: Vec<(&'a VertexTable, String, Option<Carried>)> = self
+            .vars
+            .iter()
+            .filter_map(|(_, var)| match var {
+                Var::Node { v, alias, carried } => Some((*v, alias.clone(), carried.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut parts = vec![];
+        for (v, alias, carried) in nodes {
+            if self.label_visible(v).is_none() {
+                let args = self.visible_args(v, &|n| vcol(&alias, carried.as_ref(), n));
+                parts.push(call("bw_visible", args));
+            }
+        }
+        (!parts.is_empty()).then(|| fold(BinOp::And, true, parts))
+    }
+
+    /// H1. `e` evaluated only on visible rows. DuckDB pushes a filter down next to the
+    /// visibility filter and reorders the conjuncts by cost, so a user expression would run on
+    /// hidden rows first, and its overflow or conversion error quotes their values. `CASE`
+    /// evaluates its result only where its condition holds, whatever the plan. A plain
+    /// comparison of columns and values cannot fail and keeps its pushdown.
+    fn guarded(&mut self, e: SqlExpr, always: bool) -> SqlExpr {
+        if !always && cannot_fail(&e) {
+            return e;
+        }
+        match self.guard() {
+            Some(g) => SqlExpr::Case {
+                operand: None,
+                whens: vec![(g, e)],
+                else_: None,
+            },
+            None => e,
+        }
     }
 
     fn column_ty(&self, table: &str, column: &str) -> Ty {
@@ -4465,6 +4541,13 @@ impl<'a> Cx<'a> {
                     let (ty, nullable) = (t.ty, t.nullable);
                     let constant = matches!(&t.e, E::Val(_) | E::Sql(SqlExpr::Null));
                     let e = self.sx(t.e);
+                    // A later filter on a WITH value is pushed down as its expression: the
+                    // value is guarded like a filter (see `guarded`).
+                    let e = if with && !constant && !expr.has_aggregate() {
+                        self.guarded(e, true)
+                    } else {
+                        e
+                    };
                     // The same bind numbers appear in the key, so DuckDB matches the expressions.
                     if grouping && !expr.has_aggregate() && !constant {
                         group_by.push(e.clone());
