@@ -31,6 +31,13 @@ server configuration, never Cypher parameters or client auth extras. This is
 static service policy, not JWT validation or dynamic per-request external application user
 delegation. Missing `node_visibility` preserves existing graph-wide service
 access for compatibility; use it only for deliberately unrestricted services.
+When the policy has a `visibility_delegate`, per-caller visibility matters and
+the default fails closed: every read-only, non-admin principal must declare
+`node_visibility` (`{"allow_all":true}` for a full reader) or say
+`"legacy_unrestricted": true`, or the server refuses the policy at start.
+Writers and instance admins read everything by design. A server without an
+auth policy (the local demo mode, loopback only) stays unrestricted and
+accepts any `brainwire_visibility`.
 Explicit `null` is rejected. An explicit empty object is a deny-by-default
 policy, and omitted ACL metadata makes ordinary nodes invisible to it.
 
