@@ -27,12 +27,12 @@ flowchart LR
 The rule is `ReadVisibility::is_visible`, the same function stored nodes use:
 
 ```text
-visible = NOT deny_all AND (allow_all OR (TABLES AND ENTRY AND (OPEN OR ROW)))
+visible = NOT deny_all AND TABLES AND (allow_all OR (ENTRY AND (OPEN OR ROW)))
 ROW    = allow ∩ principals ≠ ∅  AND  deny ∩ principals = ∅
 ENTRY  = (no allowed_connectors) OR connector_ids ∩ allowed_connectors ≠ ∅
          (empty connector_ids: passes unless entry_strict)
 OPEN   = connector_ids ≠ ∅ AND connector_ids ⊆ open_connectors
-TABLES = (no table_scope) OR ANY table in sources is readable
+TABLES = (no table_scope) OR (sources ≠ ∅ AND EVERY table in sources is readable)
 ```
 
 A document row (a `knowledge-doc:` token in `allow`, a `doc_props__` source, or
@@ -45,29 +45,39 @@ A reader may carry `table_scope: {names: [...], allow: bool}` in
 `brainwire_visibility`: `allow: true` reads only `names`, `allow: false`
 every table but `names`. Each node's tables are its ACL `sources` (stored with
 `db.setNodeAcl(..., sources: [...])`, or a virtual label's `sources` field,
-usually a constant naming its table). A node is readable when **any** of its
-tables is; `*` (untracked) is never a table, and a node without tables is
-hidden while the scope restricts anything. Names compare lower-cased, so send
-every spelling the graph stores (dotted, legacy slash ids). Stored and virtual
-nodes apply the same rule, in Rust and in SQL.
+usually a constant naming its table). A node is readable only when **every**
+one of its tables is: a node merged from an allowed and a blocked table is
+hidden whole, since its properties may come from the blocked one (fail-closed;
+per-property hiding is not implemented). `*` (untracked) is never a table, and
+a node without tables is hidden while the scope restricts anything. Names
+compare in one canonical form on both sides (spaces trimmed, `"` and backtick
+quoting dropped, `/` read as `.`, lower case), so `fabric/s/atendente` and
+`"Fabric"."S"."Atendente"` are `fabric.s.atendente`; a missing catalog prefix
+is a different name. The axis binds every branch: `allow_all` and document
+grants too. Stored and virtual nodes apply the same rule, in Rust and in SQL.
 
 ```mermaid
 flowchart LR
-  N["node sources<br/>[fabric.s.atendente, *]"] --> A{"any name readable?"}
+  N["node sources<br/>[fabric.s.atendente, clean.x]"] --> A{"every name readable?"}
   S["table_scope<br/>names=[fabric.s.atendente], allow=false"] --> A
   A -->|no| H[hidden]
   A -->|yes| R["ENTRY / OPEN / ROW as usual"]
 ```
 
-The axis is **node-level** and fails closed: a node whose tables are all
-blocked is hidden, and so is every relationship that touches it. Not covered
-(the caller must refuse these reads):
+The axis fails closed: a node with any blocked table is hidden, and so is
+every relationship that touches it. Relationships are judged too, by the
+tables they declare:
 
-- **Relationship tables.** An edge is hidden only through its endpoints. A
-  relationship read from a blocked table (a virtual edge table or a hybrid
-  link) between two visible ends **stays visible**. Planned: an optional
-  `sources` on edge mappings and hybrid links, judged by the same rule.
-- **Property hiding by table** (`hidden_props`).
+- **Stored relationships** carry their tables in the reserved property
+  `acl_sources` (a list of names, written like any property; as every `acl_*`
+  name it reads as null). Every pattern, variable-length expansion, pattern
+  predicate and `graph.*` projection skips a relationship with a blocked table.
+- **Virtual edge tables and hybrid links** take an optional `sources` list in
+  the mapping or link definition, decided once per query.
+- A relationship that declares no tables follows its endpoints alone: stamp
+  `acl_sources` (or `sources`) on every relationship whose table can be blocked.
+- **Property hiding by table** (`hidden_props`) is not implemented: a node
+  merged from a blocked table is hidden instead.
 
 ```mermaid
 flowchart LR
@@ -77,7 +87,7 @@ flowchart LR
   class A,B ok
 ```
 
-Here the edge between `a` and `b` is still returned; the edge to `c` is not,
+Without `sources` on it, the edge between `a` and `b` is still returned; the edge to `c` is not,
 because `c` is hidden.
 
 ### Deny

@@ -79,6 +79,10 @@ struct PolicyPrincipal {
     node_visibility: Option<ReadVisibility>,
     #[serde(default)]
     visibility_delegate: bool,
+    /// A read-only principal that reads the whole graph without a `node_visibility`, in a
+    /// policy that delegates visibility. It must say so (see [`AuthPolicy::from_json`]).
+    #[serde(default)]
+    legacy_unrestricted: bool,
 }
 
 fn non_null_visibility<'de, D: Deserializer<'de>>(
@@ -144,8 +148,23 @@ impl AuthPolicy {
         if file.principals.is_empty() || file.principals.len() > 64 {
             return Err(AuthError::InvalidPolicy);
         }
+        // Delegation in use means per-caller visibility matters: a read-only principal that
+        // declares no `node_visibility` would read everything by omission. Fail closed: it must
+        // declare one (`{"allow_all":true}` for a full reader) or `legacy_unrestricted`.
+        let delegating = file.principals.iter().any(|p| p.visibility_delegate);
         let mut principals = Vec::<Verifier>::new();
         for entry in file.principals {
+            let reader = !entry.instance_admin
+                && !entry.visibility_delegate
+                && !entry.graphs.values().any(|a| *a == GraphAccess::Write);
+            if (entry.legacy_unrestricted && entry.node_visibility.is_some())
+                || (delegating
+                    && reader
+                    && entry.node_visibility.is_none()
+                    && !entry.legacy_unrestricted)
+            {
+                return Err(AuthError::InvalidPolicy);
+            }
             if !valid_name(&entry.id)
                 || entry.graphs.is_empty()
                 || entry.graphs.keys().any(|g| !valid_name(g))
@@ -303,6 +322,41 @@ mod tests {
         );
         value["principals"][0]["node_visibility"] = serde_json::json!({});
         assert!(AuthPolicy::from_json(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+
+    /// M7: with delegation in use, a read-only principal must declare what it reads.
+    #[test]
+    fn a_reader_without_visibility_is_refused_when_visibility_is_delegated() {
+        let other = |extra: &str| {
+            format!(
+                r#"{{"id":"plain","token_sha256":"{HASH}","graphs":{{"tickets":"read"}},"instance_admin":false{extra}}}"#
+            )
+        };
+        let delegate = format!(
+            r#"{{"id":"app","token_sha256":"{HASH}","graphs":{{"tickets":"read"}},"instance_admin":false,"visibility_delegate":true}}"#
+        );
+        let policy = |entry: String| format!(r#"{{"principals":[{delegate},{entry}]}}"#);
+        assert!(AuthPolicy::from_json(policy(other("")).as_bytes()).is_err());
+        for ok in [
+            r#","node_visibility":{"allow_all":true}"#,
+            r#","node_visibility":{"principals":["user:a"]}"#,
+            r#","legacy_unrestricted":true"#,
+        ] {
+            assert!(
+                AuthPolicy::from_json(policy(other(ok)).as_bytes()).is_ok(),
+                "{ok}"
+            );
+        }
+        assert!(AuthPolicy::from_json(
+            policy(other(r#","legacy_unrestricted":true,"node_visibility":{}"#)).as_bytes()
+        )
+        .is_err());
+        // Writers and admins read everything by design; without delegation nothing changes.
+        let writer = other("").replace("\"read\"", "\"write\"");
+        assert!(AuthPolicy::from_json(policy(writer).as_bytes()).is_ok());
+        let admin = other("").replace("\"instance_admin\":false", "\"instance_admin\":true");
+        assert!(AuthPolicy::from_json(policy(admin).as_bytes()).is_ok());
+        assert!(AuthPolicy::from_json(policy_json().as_bytes()).is_ok());
     }
 
     #[test]

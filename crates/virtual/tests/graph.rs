@@ -2585,3 +2585,113 @@ fn refuses_list_shapes_it_cannot_translate_with_a_hint() {
         assert!(refusal(&g, q).contains(construct), "{q}");
     }
 }
+
+/// H1: no user expression is evaluated on a hidden row, so an error never quotes its values.
+/// Customer 3 is hidden from `user:a` and holds the secret; visible rows hold 0 and 1.
+#[test]
+fn a_user_expression_never_runs_on_a_hidden_row() {
+    let setup = format!(
+        "{SETUP} ALTER TABLE customers ADD COLUMN amount BIGINT;
+         UPDATE customers SET amount = CASE customer_id WHEN 1 THEN 1 WHEN 3 THEN 731942 ELSE 0 END;
+         UPDATE order_lines SET quantity = 731942 WHERE line_id = 3;"
+    );
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(
+        d.path(),
+        &setup,
+        &mapping_json(true, r#","amount":"amount""#),
+    );
+    let a = vis(&["user:a"], None);
+    // Each would fail on the hidden row: an overflow quoting 731942, or a division by zero
+    // that tells the row exists.
+    let big = "4611686018427387904";
+    for (q, want) in [
+        (
+            format!("MATCH (c:Customer) WHERE abs(c.amount * {big}) > 0 RETURN count(*)"),
+            1,
+        ),
+        (
+            "MATCH (c:Customer) WHERE c.amount * c.amount * c.amount * c.amount >= 0 \
+             RETURN count(*)"
+                .to_string(),
+            2,
+        ),
+        (
+            "MATCH (c:Customer) WHERE c.amount / (c.amount - 731942) >= 0 RETURN count(*)"
+                .to_string(),
+            2,
+        ),
+        (
+            format!("MATCH (c:Customer) WITH c WHERE abs(c.amount * {big}) > 0 RETURN count(*)"),
+            1,
+        ),
+        (
+            format!(
+                "MATCH (c:Customer) WITH c.amount AS x WHERE abs(x * {big}) > 0 RETURN count(*)"
+            ),
+            1,
+        ),
+        (
+            "MATCH (c:Customer) WITH c.amount * c.amount * c.amount * c.amount AS x \
+             WHERE x >= 0 RETURN count(*)"
+                .to_string(),
+            2,
+        ),
+        // Line 3 joins customer 2, hidden from user:a: its quantity is never computed.
+        (
+            "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) \
+             WHERE b.quantity * b.quantity * b.quantity * b.quantity >= 0 RETURN count(*)"
+                .to_string(),
+            3,
+        ),
+        (
+            "MATCH ()-[b:BOUGHT]->() \
+             WHERE b.quantity * b.quantity * b.quantity * b.quantity >= 0 RETURN count(*)"
+                .to_string(),
+            3,
+        ),
+    ] {
+        match go(&mut g.begin(Some(&a)).unwrap(), &q, &[]) {
+            Ok(out) => assert_eq!(out.rows, vec![vec![int(want)]], "{q}"),
+            Err(e) => panic!("{q}: {e}"),
+        }
+    }
+}
+
+/// H2: an edge table that declares its `sources` is judged by the reader's table axis.
+#[test]
+fn an_edge_table_from_a_blocked_table_reads_nothing() {
+    let json = mapping_json(true, "")
+        .replace(
+            r#""allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids""#,
+            r#""allow":"acl_allow","deny":"acl_deny","connector_ids":"acl_cids","sources":{"const":["shop.customers"]}"#,
+        )
+        .replace(
+            r#""acl":{"allow":"acl_allow"}"#,
+            r#""acl":{"allow":"acl_allow","sources":{"const":["shop.catalog"]}}"#,
+        )
+        .replace(
+            r#""properties":{"quantity":"quantity"}"#,
+            r#""properties":{"quantity":"quantity"},"sources":["shop.order_lines"]"#,
+        );
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), SETUP, &json);
+    let scoped = |blocked: &[&str]| ReadVisibility {
+        table_scope: Some(brainwire_core::acl::TableScope {
+            names: blocked.iter().map(|s| s.to_string()).collect(),
+            allow: false,
+        }),
+        ..vis(&["user:a"], None)
+    };
+    let e = "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN count(b)";
+    assert_eq!(count(&g, &scoped(&["other.table"]), e), 3);
+    assert_eq!(count(&g, &scoped(&["Shop/Order_Lines"]), e), 0);
+    assert_eq!(
+        count(
+            &g,
+            &scoped(&["Shop/Order_Lines"]),
+            "MATCH (c:Customer) RETURN count(c)"
+        ),
+        2
+    );
+}

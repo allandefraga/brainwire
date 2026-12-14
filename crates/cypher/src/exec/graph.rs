@@ -392,6 +392,21 @@ fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<
     Ok(value)
 }
 
+/// H2: a stored relationship the reader may see on the table axis (its endpoints are judged
+/// by `visible`). A hybrid link was filtered on its own side.
+pub(super) fn edge_visible(ctx: &Context<'_, '_>, edge: &Relationship) -> Result<bool, ExecError> {
+    let Some(policy) = ctx.visibility.filter(|p| p.tables_engaged()) else {
+        return Ok(true);
+    };
+    if super::hybrid::is_virtual_rel(edge) {
+        return Ok(true);
+    }
+    let _scope = ctx.budget.scope();
+    let key = (edge.source, edge.edge_type, edge.target, edge.id);
+    let row = edge_row_with_control::<ExecError>(ctx.txn, key, |bytes| ctx.budget.charge(bytes))?;
+    Ok(row.is_some_and(|row| edge_row_readable(Some(ctx.catalog), edge.edge_type, &row, policy)))
+}
+
 pub(super) fn edge_property(
     ctx: &Context<'_, '_>,
     edge: &Relationship,

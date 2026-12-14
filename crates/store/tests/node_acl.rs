@@ -101,7 +101,8 @@ fn actual_document_property_activates_exclusive_grants_and_invalid_stamps_do_not
     assert!(graph::check_invariants(&db).is_err());
 }
 #[test]
-fn filtered_projection_excludes_hidden_topology_before_weight_and_keeps_physical_limits() {
+fn filtered_projection_excludes_hidden_topology_before_weight_and_counts_limits_on_visible_records()
+{
     let (_dir, _resources, db, catalog) = setup();
     let mut tx = db.begin();
     let a = graph::merge_node(&mut tx, &catalog, "A", "a", &BTreeMap::new()).unwrap();
@@ -136,25 +137,26 @@ fn filtered_projection_excludes_hidden_topology_before_weight_and_keeps_physical
     assert_eq!(projection.relationship_count, 1);
     assert_eq!(projection.scanned_relationship_count, 2);
     assert_eq!(projection.out_degrees, vec![1, 0]);
-    for limited in [
-        ProjectionOptions {
-            max_nodes: 2,
+    // M4: a restricted reader's limits count only what it sees, so the visible counts fit
+    // and one less does not: hidden records tell nothing through the limit.
+    for (nodes, relationships, fits) in [(2, 1, true), (1, 1, false)] {
+        let limited = ProjectionOptions {
+            max_nodes: nodes,
+            max_relationships: relationships,
             ..opts.clone()
-        },
-        ProjectionOptions {
-            max_relationships: 1,
-            ..opts.clone()
-        },
-    ] {
-        assert!(matches!(
-            graph::sparse_projection_with_visibility_and_control(
-                &db.begin(),
-                &limited,
-                Some(&policy()),
-                |_| Ok(())
-            ),
-            Err(ProjectionError::Limit { .. })
-        ));
+        };
+        let result = graph::sparse_projection_with_visibility_and_control(
+            &db.begin(),
+            &limited,
+            Some(&policy()),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            !matches!(result, Err(ProjectionError::Limit { .. })),
+            fits,
+            "{nodes} {relationships}"
+        );
+        assert_eq!(result.is_ok(), fits, "{nodes} {relationships}");
     }
 }
 

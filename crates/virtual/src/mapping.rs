@@ -723,6 +723,10 @@ pub struct EdgeTable {
     pub target: Endpoint,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
+    /// The source tables these relationships come from, judged by a reader's table axis like a
+    /// node's `sources` (every table readable). Absent: the relationship follows its endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

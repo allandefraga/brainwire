@@ -246,9 +246,14 @@ pub(super) fn run(
     let mut weights = vec![1.0; cursors.len()];
     for &i in &positive {
         let mut df = 0u64;
+        // A restricted reader's IDF counts the documents it can see: a hidden document with
+        // the term would otherwise move its scores (M3). The corpus size stays the upper bound.
+        let restricted = ctx.visibility.is_some();
         ctx.txn
-            .visit_prefix::<ExecError>(Cf::Idx, &cursors[i].prefix, |_, _| {
-                df += 1;
+            .visit_prefix::<ExecError>(Cf::Idx, &cursors[i].prefix, |key, _| {
+                if !restricted || graph::indexed_visible(ctx, key_node(key)?)? {
+                    df += 1;
+                }
                 ctx.budget.tick()
             })?;
         weights[i] = idf(stats.documents, df);

@@ -211,8 +211,7 @@ impl Vended {
             }
             let (sql, valid) = self.secret(i)?;
             let sql = sql.unwrap_or_default();
-            conn.execute_batch(&sql)
-                .map_err(|e| err(format!("cannot set vended credentials: {e}")))?;
+            conn.execute_batch(&sql).map_err(crate::duck::secret_free)?;
             *slot = Some((valid, sql));
         }
         Ok(until

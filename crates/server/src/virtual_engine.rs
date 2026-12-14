@@ -37,6 +37,33 @@ fn virtual_error(e: VirtualError) -> EngineError {
     }
 }
 
+/// Codes whose message can quote source text: values of rows (overflow and conversion errors
+/// that may have read a hidden row, H1), paths, hosts and statements (M6).
+const SOURCE_DETAIL: [&str; 5] = [
+    "Neo.ClientError.Statement.TypeError",
+    "Neo.ClientError.Statement.ArithmeticError",
+    "Neo.ClientError.Statement.ArgumentError",
+    "Neo.TransientError.General.DatabaseUnavailable",
+    "Neo.DatabaseError.General.UnknownError",
+];
+
+/// The error a reader under row visibility receives: its code, and a fixed message with an id
+/// that names the detail in the server log. Unrestricted readers get the detail.
+fn for_reader(e: EngineError, restricted: bool) -> EngineError {
+    if !restricted || !SOURCE_DETAIL.contains(&e.code.as_str()) {
+        return e;
+    }
+    let id = uuid::Uuid::new_v4();
+    eprintln!(
+        "virtual graph error {id} (restricted reader): {}: {}",
+        e.code, e.message
+    );
+    error(
+        &e.code,
+        format!("the virtual graph source could not run this query (error id {id})"),
+    )
+}
+
 /// Runs `work` on a scoped thread and returns its value. A command that arrives meanwhile (the
 /// session is gone, reset or discarding) or a passed deadline sets `cancel` and interrupts
 /// DuckDB until `work` returns; the command is handed back, and `true` says it was interrupted.
@@ -419,10 +446,11 @@ pub(super) fn serve(
         let _ = reply.send(Err(timeout_error()));
         return;
     }
+    let restricted = visibility.is_some();
     let txn = match graph.begin(visibility.as_ref()) {
         Ok(txn) => txn.with_access(query_access),
         Err(e) => {
-            let _ = reply.send(Err(virtual_error(e)));
+            let _ = reply.send(Err(for_reader(virtual_error(e), restricted)));
             return;
         }
     };
@@ -508,12 +536,12 @@ pub(super) fn serve(
                         left,
                     )
                 });
-                let _ = reply.send(result);
+                let _ = reply.send(result.map_err(|e| for_reader(e, restricted)));
                 pending = interrupting;
             }
             Command::Pull(n, discard, reply) => {
                 let (pulled, interrupting) = results.pull(n, discard, receiver, deadline);
-                let _ = reply.send(pulled);
+                let _ = reply.send(pulled.map_err(|e| for_reader(e, restricted)));
                 pending = interrupting;
             }
             Command::Check(reply) => {
@@ -557,6 +585,31 @@ mod tests {
             source.code,
             "Neo.TransientError.General.DatabaseUnavailable"
         );
+    }
+
+    /// H1/M6: a restricted reader never receives source text: values, paths or hosts.
+    #[test]
+    fn a_restricted_reader_gets_a_fixed_source_error_with_an_id() {
+        use super::for_reader;
+        let leak = "Out of Range Error: Overflow in multiplication of INT64 (731942 * 4)! \
+                    at s3://bucket/path host=db.internal";
+        for e in [
+            VirtualError::Arithmetic(leak.into()),
+            VirtualError::TypeMismatch(leak.into()),
+            VirtualError::Source(leak.into()),
+            VirtualError::Warehouse(leak.into()),
+        ] {
+            let open = for_reader(virtual_error(e), false);
+            assert!(open.message.contains("731942"));
+        }
+        let hidden = for_reader(virtual_error(VirtualError::Arithmetic(leak.into())), true);
+        assert_eq!(hidden.code, "Neo.ClientError.Statement.ArithmeticError");
+        for secret in ["731942", "/", "://", "db.internal"] {
+            assert!(!hidden.message.contains(secret), "{}", hidden.message);
+        }
+        assert!(hidden.message.contains("error id"));
+        let syntax = for_reader(virtual_error(VirtualError::Syntax("near x".into())), true);
+        assert_eq!(syntax.message, "syntax error: near x");
     }
 
     /// A `shop` virtual graph of `rows` customers with 64-byte names, under a query pool of

@@ -252,6 +252,7 @@ impl<'a> Parser<'a> {
             source,
             target,
             properties,
+            sources: None,
         })
     }
 }
