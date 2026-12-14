@@ -438,6 +438,14 @@ fn src(e: impl std::fmt::Display) -> VirtualError {
     VirtualError::Source(e.to_string())
 }
 
+/// The error of statements that carry credentials (`CREATE SECRET`): its kind alone, since a
+/// parser or binder message can quote the statement (M6).
+pub(crate) fn secret_free(e: impl std::fmt::Display) -> VirtualError {
+    let text = e.to_string();
+    let kind = text.split(':').next().unwrap_or_default();
+    VirtualError::Source(format!("cannot open the source ({kind}); statement withheld"))
+}
+
 /// Classifies a DuckDB error by the type it leads with (`"Binder Error: …"`); the rest of the
 /// message can quote identifiers and values, so it never decides. Catalog and binder errors stay
 /// `Source`: the graph layer tells a dropped table or column from a bad query.
@@ -1269,7 +1277,7 @@ impl DuckSource {
         // cache file (`ATTACH … (READ_ONLY)`) still works.
         setup += "SET lock_configuration=true;";
         let registry = Registry::default();
-        conn.execute_batch(&setup).map_err(src)?;
+        conn.execute_batch(&setup).map_err(secret_free)?;
         conn.register_scalar_function_with_state::<VisibleWith>("bw_visible_with", &registry)
             .map_err(src)?;
         conn.register_scalar_function::<IsoText>("bw_iso")

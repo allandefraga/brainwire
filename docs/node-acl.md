@@ -152,3 +152,43 @@ Query accounting reserves decoding estimates before row/ACL materialization;
 these estimates and deadlines are cooperative and do not impose a hard RSS cap.
 Static service identity, bounded claims and the existing snapshot importer
 without automatic ACL stamping are explicit remaining integration limits.
+
+## Read-visibility guarantees
+
+What a reader under `node_visibility` or a delegated `brainwire_visibility`
+can rely on, on stored, virtual and hybrid graphs:
+
+```mermaid
+flowchart LR
+  T["transaction with visibility"] --> RO["read-only, never admin<br/>(writes, ACL stamps, online admin,<br/>housekeeping, db.checkpoint refused)"]
+  T --> N["node: ACL rule AND table axis<br/>(every source table readable)"]
+  T --> R["relationship: both ends visible<br/>AND its declared tables readable"]
+  N --> O["values, counts, limits, scores,<br/>analytics see visible records only"]
+  R --> O
+  O --> E["errors: fixed message + error id<br/>for source failures (virtual)"]
+```
+
+- **One rule.** `ReadVisibility::is_visible` decides a node; the DuckDB
+  renderer emits the same rule in SQL (a property test checks they agree).
+- **Table axis.** A node is readable only when every one of its `sources` is;
+  table names compare in one canonical form. The axis binds `allow_all` and
+  document grants. A relationship that declares its tables (`acl_sources`
+  stored, `sources` on a virtual edge table or hybrid link) is judged the same
+  way; one that declares none follows its endpoints.
+- **No evaluation on hidden rows.** On virtual graphs a filter that can fail
+  runs only on visible rows (`CASE WHEN <visibility>`), whatever plan DuckDB
+  picks; plain comparisons keep their pushdown.
+- **No counting of hidden records.** `maxCandidates`, `maxNodes` and
+  `maxRelationships` count visible records; full-text IDF counts visible
+  documents.
+- **Errors.** A restricted reader of a virtual graph receives source,
+  conversion and arithmetic failures as a fixed message with an error id; the
+  detail is in the server log. Statements that carry credentials never echo
+  their text.
+- **Fail-closed configuration.** A policy that delegates visibility refuses a
+  read-only principal without `node_visibility` (or `legacy_unrestricted`).
+
+Not covered: per-property hiding by table (a merged node is hidden instead),
+corpus size and average length in full-text scores, schema metadata
+(`db.labels()` and similar list names of hidden data), timing, and the
+unredacted error text of hybrid (stored plus attached) queries.
