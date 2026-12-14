@@ -1934,6 +1934,10 @@ impl<'a> Cx<'a> {
             .collect();
         let mut parts = vec![];
         for (v, alias, carried) in nodes {
+            // A stored endpoint has no ACL columns here: the stored engine judges it.
+            if v.table == STORED_TABLE {
+                continue;
+            }
             if self.label_visible(v).is_none() {
                 let args = self.visible_args(v, &|n| vcol(&alias, carried.as_ref(), n));
                 parts.push(call("bw_visible", args));
