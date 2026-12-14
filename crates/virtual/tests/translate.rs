@@ -2147,3 +2147,64 @@ fn numeric_functions_refuse_a_known_non_number() {
         &[],
     );
 }
+
+/// A relationship mapped on its near node's own table (a foreign key column of the row) is read
+/// from that row: no second scan of the table joined to itself on its key.
+#[test]
+fn a_relationship_on_its_nodes_own_row_reads_the_table_once() {
+    const FK: &str = r#"{
+  "version": "1",
+  "source": {"kind": "duckdb", "path": "/data/shop.duckdb"},
+  "nodes": [
+    {"label": "Customer", "table": "customers", "key": ["customer_id"], "properties": {}},
+    {"label": "Order", "table": "orders", "key": ["id"], "properties": {"total": "total"}}
+  ],
+  "edges": [
+    {"type": "PLACED_BY", "table": "orders", "key": ["id"],
+     "source": {"label": "Order", "columns": ["id"]},
+     "target": {"label": "Customer", "columns": ["customer_id"]},
+     "properties": {}}
+  ]
+}"#;
+    let mapping = VirtualMapping::from_json(FK).unwrap();
+    let types = BTreeMap::from([
+        (
+            "orders".to_string(),
+            BTreeMap::from([
+                ("id".to_string(), ScalarKind::Integer),
+                ("customer_id".to_string(), ScalarKind::Integer),
+                ("total".to_string(), ScalarKind::Integer),
+            ]),
+        ),
+        (
+            "customers".to_string(),
+            BTreeMap::from([("customer_id".to_string(), ScalarKind::Integer)]),
+        ),
+    ]);
+    let sql = |q: &str, cache: Option<String>| {
+        let opts = TranslateOptions {
+            column_types: types.clone(),
+            cache,
+            ..Default::default()
+        };
+        translate(
+            &brainwire_cypher::parse(q).unwrap(),
+            &mapping,
+            &BTreeMap::new(),
+            &opts,
+        )
+        .unwrap()
+        .sql
+    };
+    let q = "MATCH (o:Order)-[r:PLACED_BY]->(c:Customer) WHERE o.total > 1 RETURN count(r)";
+    let once = sql(q, None);
+    assert_eq!(once.matches("\"orders\"").count(), 1, "{once}");
+    assert!(
+        once.contains("ON (\"n1\".\"customer_id\" = \"n0\".\"customer_id\")"),
+        "{once}"
+    );
+    // A cache copy of the node holds only the node's columns: the relationship keeps its own.
+    let cached = sql(q, Some("cache".into()));
+    assert!(cached.contains("JOIN"), "{cached}");
+    assert!(cached.matches("orders").count() >= 2, "{cached}");
+}

@@ -2400,7 +2400,7 @@ impl<'a> Cx<'a> {
     }
 
     fn pattern(&mut self, p: &Pattern, nodes: &[&'a VertexTable], hops: &[Hop<'a>]) -> Res<()> {
-        let mut cur = self.node(&p.start, nodes[0], None)?;
+        let (mut cur, mut near_alias) = self.node(&p.start, nodes[0], None)?;
         for (i, (((rel, to), h), v)) in p.hops.iter().zip(hops).zip(&nodes[1..]).enumerate() {
             let e = h.edge;
             // A link's stored-end column, normalized when its `stored_key` says so.
@@ -2408,8 +2408,32 @@ impl<'a> Cx<'a> {
             let near_norm = norm.filter(|_| nodes[i].table == STORED_TABLE);
             let far_norm = norm.filter(|_| v.table == STORED_TABLE);
             let (n, f) = (h.near(), h.far());
-            let ralias = self.alias("r");
-            let (ncols, fcols, edges) = if h.both {
+            // The relationship is read from the row of its near node itself: same table, keyed
+            // by the node's key, read whole (no cache copy, which holds only the node's
+            // columns, and no edge filter). Joining the table to itself on its key would read
+            // the source twice (a warehouse scan or a remote Delta table each time).
+            let same_row = near_alias.take().filter(|_| {
+                !h.both
+                    && e.table == nodes[i].table
+                    && n.columns == nodes[i].key
+                    && near_norm.is_none()
+                    // A label the reader cannot see is an empty stand-in of the node's columns.
+                    && self.label_visible(nodes[i]) != Some(false)
+                    && (self.opts.cache.is_none() || self.opts.uncached.contains(&e.table))
+                    && !e
+                        .properties
+                        .values()
+                        .any(|c| matches!(computed(c), Some(Computed::Utc(_))))
+            });
+            let ralias = same_row.clone().unwrap_or_else(|| self.alias("r"));
+            let (ncols, fcols, edges) = if let Some(alias) = &same_row {
+                let t = TableRef {
+                    name: alias.clone(),
+                    alias: alias.clone(),
+                    at_version: None,
+                };
+                (n.columns.clone(), f.columns.clone(), t)
+            } else if h.both {
                 let cte = self.symmetric_edge(e);
                 let name = |p: &str| -> Vec<String> {
                     (0..n.columns.len()).map(|i| format!("bw:{p}{i}")).collect()
@@ -2441,11 +2465,13 @@ impl<'a> Cx<'a> {
                     })
                     .collect(),
             );
-            self.joins.push(Join {
-                kind: JoinKind::Inner,
-                right: JoinSource::Table(edges),
-                on,
-            });
+            if same_row.is_none() {
+                self.joins.push(Join {
+                    kind: JoinKind::Inner,
+                    right: JoinSource::Table(edges),
+                    on,
+                });
+            }
             for k in &e.key {
                 self.wh.push(SqlExpr::IsNull(bx(col(&ralias, k)), true));
             }
@@ -2487,19 +2513,21 @@ impl<'a> Cx<'a> {
                 let c = self.sx(c.e);
                 self.wh.push(c);
             }
-            cur = self.node(to, v, Some((&ralias, &fcols, far_norm)))?;
+            (cur, near_alias) = self.node(to, v, Some((&ralias, &fcols, far_norm)))?;
         }
         Ok(())
     }
 
     /// Introduces (or reuses) the node `np` as table `v`, which its combination chose; `link`
-    /// ties its key to the columns of an edge alias. Returns its key columns as SQL.
+    /// ties its key to the columns of an edge alias. Returns its key columns as SQL, and the
+    /// alias of the table reference it introduced (`None` for a bound or stored node).
     fn node(
         &mut self,
         np: &NodePat,
         v: &'a VertexTable,
         link: Option<LinkCols<'_, 'a>>,
-    ) -> Res<Vec<SqlExpr>> {
+    ) -> Res<(Vec<SqlExpr>, Option<String>)> {
+        let mut fresh = None;
         let bound = np
             .var
             .as_ref()
@@ -2609,6 +2637,7 @@ impl<'a> Cx<'a> {
                         },
                     ));
                 }
+                fresh = Some(alias.clone());
                 (alias, None)
             }
         };
@@ -2625,10 +2654,12 @@ impl<'a> Cx<'a> {
             self.wh.push(c);
         }
         let norm = self.stored_norm.get(&alias).copied();
-        Ok(v.key
+        let key = v
+            .key
             .iter()
             .map(|k| normalized(vcol(&alias, carried.as_ref(), k), norm))
-            .collect())
+            .collect();
+        Ok((key, fresh))
     }
 
     // ---- expressions ----------------------------------------------------------------------
