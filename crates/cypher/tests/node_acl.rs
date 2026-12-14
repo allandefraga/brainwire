@@ -348,6 +348,12 @@ fn every_csr_analytics_procedure_and_knowledge_rank_uses_only_visible_nodes_and_
         .iter()
         .all(|row| ![string("hidden"), string("missing"), string("denied")].contains(&row[0])));
     assert_eq!(restricted(&db,"CALL knowledge.rank({label:'Doc',term:'needle',topK:1}) YIELD node,score RETURN node.entity_id").unwrap().rows,vec![vec![string("b")]]);
+    // M4: limits count only what the reader sees, so they tell nothing of hidden records.
+    assert_eq!(restricted(&db,"CALL graph.project({maxNodes:3,maxRelationships:2}) YIELD nodeCount RETURN nodeCount").unwrap().rows,vec![vec![int(3)]]);
+    assert!(restricted(&db,"CALL graph.project({maxNodes:2}) YIELD nodeCount RETURN nodeCount").is_err());
+    let visible_needles = restricted(&db,"MATCH (n:Doc) RETURN count(n)").unwrap().rows[0][0].clone();
+    let Out::Value(Value::Int(n)) = visible_needles else { panic!() };
+    assert!(restricted(&db,&format!("CALL knowledge.rank({{label:'Doc',term:'needle',topK:1,maxCandidates:{n}}}) YIELD node RETURN node.entity_id")).is_ok());
     for id in ["hidden", "not-found"] {
         let error = restricted(
             &db,

@@ -221,13 +221,6 @@ pub fn sparse_projection_with_visibility_and_control(
     let mut scanned_nodes = 0;
     txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, value| {
         control(0)?;
-        if scanned_nodes == options.max_nodes {
-            return Err(ProjectionError::Limit {
-                resource: "maxNodes",
-                limit: options.max_nodes,
-            });
-        }
-        scanned_nodes += 1;
         reserve(128, &mut control)?;
         let id = node_id_value(key)?;
         if let Some(policy) = visibility {
@@ -244,6 +237,15 @@ pub fn sparse_projection_with_visibility_and_control(
                 return Ok(());
             }
         }
+        // A restricted reader's limits count what it sees: a hidden node or relationship
+        // charged to them would tell how many there are (M4). The deadline bounds the scan.
+        if scanned_nodes == options.max_nodes {
+            return Err(ProjectionError::Limit {
+                resource: "maxNodes",
+                limit: options.max_nodes,
+            });
+        }
+        scanned_nodes += 1;
         nodes.push(id);
         Ok(())
     })?;
@@ -254,7 +256,7 @@ pub fn sparse_projection_with_visibility_and_control(
     let mut selected = 0;
     txn.visit_prefix::<ProjectionError>(Cf::Out, &[], |key, value| {
         control(0)?;
-        if scanned == options.max_relationships {
+        if visibility.is_none() && scanned == options.max_relationships {
             return Err(ProjectionError::Limit {
                 resource: "maxRelationships",
                 limit: options.max_relationships,
@@ -332,6 +334,13 @@ pub fn sparse_projection_with_visibility_and_control(
         } else {
             1.0
         };
+        // A restricted reader's limit counts the relationships it sees.
+        if visibility.is_some() && selected == options.max_relationships {
+            return Err(ProjectionError::Limit {
+                resource: "maxRelationships",
+                limit: options.max_relationships,
+            });
+        }
         selected += 1;
         out_degrees[row] += 1;
         in_degrees[col] += 1;

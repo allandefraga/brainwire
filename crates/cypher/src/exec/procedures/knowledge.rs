@@ -175,14 +175,15 @@ pub(super) fn run(
     let mut visit = |id| -> Result<(), ExecError> {
         let _scope = ctx.budget.scope();
         ctx.budget.check_deadline()?;
+        // Hidden candidates are never counted: the limit would tell how many exist (M4).
+        if !graph::visible(ctx, id)? {
+            return Ok(());
+        }
         scanned += 1;
         if scanned > opts.max_candidates {
             return Err(semantic(
                 "knowledge.rank exceeded maxCandidates; no partial ranking is returned",
             ));
-        }
-        if !graph::visible(ctx, id)? {
-            return Ok(());
         }
         let node = graph::node_out(ctx, id)?;
         if node.props.get("term") != Some(&term)

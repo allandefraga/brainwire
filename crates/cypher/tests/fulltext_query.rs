@@ -436,11 +436,33 @@ fn hidden_documents_never_take_a_result_slot() {
     let mut got_ids: Vec<&str> = ids(&got);
     got_ids.sort();
     assert_eq!(got_ids, mine.iter().map(String::as_str).collect::<Vec<_>>());
-    // Global statistics: the unrestricted reader scores those nodes the same.
+    // A restricted reader's IDF counts only the documents it sees (M3): rarer, so higher.
     let all: BTreeMap<String, f64> = hits_of(run(&db, query)).into_iter().collect();
     for (id, score) in &got {
-        assert_eq!(all[id], *score, "{id}");
+        assert!(*score > all[id], "{id}");
     }
+}
+
+/// M3: a restricted reader's scores do not tell whether hidden documents hold a term.
+#[test]
+fn hidden_documents_with_a_term_do_not_move_a_restricted_score() {
+    let score = |hidden_word: &str| {
+        let (_dir, db) = open();
+        let mut docs = vec![("v".to_string(), "acme merger".to_string())];
+        docs.extend((0..5).map(|i| (format!("h{i}"), format!("{hidden_word} memo"))));
+        let refs: Vec<(&str, &str, &str)> = docs
+            .iter()
+            .map(|(id, title)| (id.as_str(), title.as_str(), ""))
+            .collect();
+        tickets(&db, &refs);
+        index(&db);
+        allow_alice(&db, &["v".to_string()]);
+        let query = "CALL db.index.fulltext.queryNodes('tickets', 'acme merger') YIELD node, score RETURN node.entity_id, score";
+        hits_of(restricted(&db, alice(), query).unwrap())
+    };
+    let (with, without) = (score("merger"), score("plain"));
+    assert_eq!(with.len(), 1);
+    assert_eq!(with, without);
 }
 
 #[test]
