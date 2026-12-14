@@ -332,9 +332,15 @@ mod tests {
             " fabric.s.atendente ",
             "`fabric`.`s`.`atendente`",
         ] {
-            assert!(!blocked.is_visible(Some(&acl(&[spelling])), false), "{spelling}");
+            assert!(
+                !blocked.is_visible(Some(&acl(&[spelling])), false),
+                "{spelling}"
+            );
             let policy = scope(&[spelling], false);
-            assert!(!policy.is_visible(Some(&acl(&["fabric.s.atendente"])), false), "{spelling}");
+            assert!(
+                !policy.is_visible(Some(&acl(&["fabric.s.atendente"])), false),
+                "{spelling}"
+            );
         }
         assert!(!blocked.is_visible(Some(&acl(&["fabric.s.atendente", "clean.x"])), false));
         assert!(!blocked.is_visible(Some(&acl(&["clean.x", "*"])), false));

@@ -342,7 +342,10 @@ mod tests {
             r#","node_visibility":{"principals":["user:a"]}"#,
             r#","legacy_unrestricted":true"#,
         ] {
-            assert!(AuthPolicy::from_json(policy(other(ok)).as_bytes()).is_ok(), "{ok}");
+            assert!(
+                AuthPolicy::from_json(policy(other(ok)).as_bytes()).is_ok(),
+                "{ok}"
+            );
         }
         assert!(AuthPolicy::from_json(
             policy(other(r#","legacy_unrestricted":true,"node_visibility":{}"#)).as_bytes()

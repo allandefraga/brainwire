@@ -2517,13 +2517,15 @@ mod tests {
         let (_directory, _databases, mut engine) = scoped_engine_fixture();
         let empty = PackValue::Map(vec![]);
         engine
-            .set_access(AccessContext::Authenticated(brainwire_bolt::auth::Principal {
-                id: "app".into(),
-                graphs: BTreeMap::from([("default".into(), GraphAccess::Write)]),
-                instance_admin: true,
-                node_visibility: None,
-                visibility_delegate: true,
-            }))
+            .set_access(AccessContext::Authenticated(
+                brainwire_bolt::auth::Principal {
+                    id: "app".into(),
+                    graphs: BTreeMap::from([("default".into(), GraphAccess::Write)]),
+                    instance_admin: true,
+                    node_visibility: None,
+                    visibility_delegate: true,
+                },
+            ))
             .unwrap();
         let caller = ReadVisibility {
             principals: vec!["user:ana".into()],

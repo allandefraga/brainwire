@@ -101,7 +101,8 @@ fn actual_document_property_activates_exclusive_grants_and_invalid_stamps_do_not
     assert!(graph::check_invariants(&db).is_err());
 }
 #[test]
-fn filtered_projection_excludes_hidden_topology_before_weight_and_counts_limits_on_visible_records() {
+fn filtered_projection_excludes_hidden_topology_before_weight_and_counts_limits_on_visible_records()
+{
     let (_dir, _resources, db, catalog) = setup();
     let mut tx = db.begin();
     let a = graph::merge_node(&mut tx, &catalog, "A", "a", &BTreeMap::new()).unwrap();

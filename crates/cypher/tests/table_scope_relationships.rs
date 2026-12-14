@@ -91,14 +91,21 @@ fn a_relationship_from_a_blocked_table_is_invisible() {
         ("MATCH (c:Customer)-[r]->(o:Order) RETURN count(r)", 2),
         ("MATCH (o:Order)<-[r:PAID]-() RETURN count(*)", 0),
         ("MATCH (c:Customer)-[*1..1]->(o:Order) RETURN count(*)", 2),
-        ("MATCH (c:Customer {entity_id:'c2'}) WHERE (c)-[:PAID]->() RETURN count(c)", 0),
+        (
+            "MATCH (c:Customer {entity_id:'c2'}) WHERE (c)-[:PAID]->() RETURN count(c)",
+            0,
+        ),
         // Analytics read a projection without the blocked relationship: two PLACED.
         (
             "CALL graph.project() YIELD relationshipCount RETURN relationshipCount",
             2,
         ),
     ] {
-        assert_eq!(read(&db, v.clone(), query), vec![vec![int(want)]], "{query}");
+        assert_eq!(
+            read(&db, v.clone(), query),
+            vec![vec![int(want)]],
+            "{query}"
+        );
     }
     // Unrestricted on the table axis: every relationship.
     let open = carla(&[]);

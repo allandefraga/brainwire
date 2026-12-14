@@ -443,7 +443,9 @@ fn src(e: impl std::fmt::Display) -> VirtualError {
 pub(crate) fn secret_free(e: impl std::fmt::Display) -> VirtualError {
     let text = e.to_string();
     let kind = text.split(':').next().unwrap_or_default();
-    VirtualError::Source(format!("cannot open the source ({kind}); statement withheld"))
+    VirtualError::Source(format!(
+        "cannot open the source ({kind}); statement withheld"
+    ))
 }
 
 /// Classifies a DuckDB error by the type it leads with (`"Binder Error: …"`); the rest of the
@@ -588,7 +590,10 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
         .all(|g| brainwire_core::acl::is_knowledge_grant(g));
     let granted = if valid && !grants.is_empty() {
         // `has_acl` is implied by an overlap with a grant (an empty-ACL row has none).
-        format!("({tables}coalesce(list_has_any(a, {}), false))", lit(grants))
+        format!(
+            "({tables}coalesce(list_has_any(a, {}), false))",
+            lit(grants)
+        )
     } else {
         "false".into()
     };

@@ -2596,13 +2596,20 @@ fn a_user_expression_never_runs_on_a_hidden_row() {
          UPDATE order_lines SET quantity = 731942 WHERE line_id = 3;"
     );
     let d = tempfile::tempdir().unwrap();
-    let g = graph_in(d.path(), &setup, &mapping_json(true, r#","amount":"amount""#));
+    let g = graph_in(
+        d.path(),
+        &setup,
+        &mapping_json(true, r#","amount":"amount""#),
+    );
     let a = vis(&["user:a"], None);
     // Each would fail on the hidden row: an overflow quoting 731942, or a division by zero
     // that tells the row exists.
     let big = "4611686018427387904";
     for (q, want) in [
-        (format!("MATCH (c:Customer) WHERE abs(c.amount * {big}) > 0 RETURN count(*)"), 1),
+        (
+            format!("MATCH (c:Customer) WHERE abs(c.amount * {big}) > 0 RETURN count(*)"),
+            1,
+        ),
         (
             "MATCH (c:Customer) WHERE c.amount * c.amount * c.amount * c.amount >= 0 \
              RETURN count(*)"
@@ -2614,9 +2621,14 @@ fn a_user_expression_never_runs_on_a_hidden_row() {
                 .to_string(),
             2,
         ),
-        (format!("MATCH (c:Customer) WITH c WHERE abs(c.amount * {big}) > 0 RETURN count(*)"), 1),
         (
-            format!("MATCH (c:Customer) WITH c.amount AS x WHERE abs(x * {big}) > 0 RETURN count(*)"),
+            format!("MATCH (c:Customer) WITH c WHERE abs(c.amount * {big}) > 0 RETURN count(*)"),
+            1,
+        ),
+        (
+            format!(
+                "MATCH (c:Customer) WITH c.amount AS x WHERE abs(x * {big}) > 0 RETURN count(*)"
+            ),
             1,
         ),
         (
@@ -2674,5 +2686,12 @@ fn an_edge_table_from_a_blocked_table_reads_nothing() {
     let e = "MATCH (c:Customer)-[b:BOUGHT]->(p:Product) RETURN count(b)";
     assert_eq!(count(&g, &scoped(&["other.table"]), e), 3);
     assert_eq!(count(&g, &scoped(&["Shop/Order_Lines"]), e), 0);
-    assert_eq!(count(&g, &scoped(&["Shop/Order_Lines"]), "MATCH (c:Customer) RETURN count(c)"), 2);
+    assert_eq!(
+        count(
+            &g,
+            &scoped(&["Shop/Order_Lines"]),
+            "MATCH (c:Customer) RETURN count(c)"
+        ),
+        2
+    );
 }
