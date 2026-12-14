@@ -21,6 +21,7 @@ use brainwire_core::ids::{EdgeId, EdgeTypeId, NodeId, TypeId};
 use brainwire_core::schema::{Catalog, EdgeType, NodeType};
 use brainwire_core::value::Value;
 use rocksdb::{DBCompressionType, IngestExternalFileOptions, Options};
+use sha2::{Digest, Sha256};
 
 use crate::db::{Database, StoreError};
 use crate::graph::{
@@ -155,7 +156,22 @@ struct Label {
     ty: TypeId,
     first: u64,
     next: u64,
-    keys: HashMap<Box<str>, NodeId>,
+    /// Source keys by digest, so a node costs the same whatever its key's length.
+    keys: HashMap<KeyDigest, NodeId>,
+}
+
+/// The first 128 bits of a source key's SHA-256: collision resistant, so two keys of a
+/// load never share one, even keys chosen to.
+type KeyDigest = [u8; 16];
+
+/// Bytes charged to the budget per loaded node for its key map entry (digest, id and
+/// the hash table's spare capacity).
+const KEY_COST: usize = 40;
+
+fn digest(key: &str) -> KeyDigest {
+    Sha256::digest(key.as_bytes())[..16]
+        .try_into()
+        .expect("16 bytes")
 }
 
 /// A node or relationship whose key the caller declared repeated: kept here,
@@ -567,7 +583,8 @@ impl BulkLoader {
                 None => GraphError::UnknownLabel(label.into()).into(),
             });
         };
-        if let Some(&id) = l.keys.get(key) {
+        let k = digest(key);
+        if let Some(&id) = l.keys.get(&k) {
             let ty = self.catalog.node_type(label).expect("loaded label");
             let Some((_, row, stored_acl)) = self.repeated_nodes.get_mut(&id) else {
                 return Err(refused(format!("{label} key {key:?} repeats undeclared")));
@@ -583,8 +600,8 @@ impl BulkLoader {
         }
         let id = NodeId::new(0, l.ty, l.next).map_err(GraphError::from)?;
         l.next += 1;
-        l.keys.insert(key.into(), id);
-        self.held += key.len() + 48;
+        l.keys.insert(k, id);
+        self.held += KEY_COST;
         let ty = self.catalog.node_type(label).expect("loaded label");
         let mut row = Row {
             schema_version: self.catalog.version,
@@ -609,7 +626,7 @@ impl BulkLoader {
             .get(label)
             .ok_or_else(|| refused(format!("endpoint label {label} is not part of the load")))?;
         l.keys
-            .get(key)
+            .get(&digest(key))
             .copied()
             .ok_or_else(|| BulkError::MissingEndpoint {
                 label: label.into(),
@@ -1165,7 +1182,7 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    /// 20,000 City rows with 36-byte keys: about 1.7 MB of key maps.
+    /// 20,000 City rows with 36-byte keys: about 0.8 MB of key maps.
     fn many_cities(load: &mut BulkLoader) -> Result<(), BulkError> {
         for i in 0..20_000 {
             let key = format!("{i:036}");
@@ -1179,7 +1196,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_res, mut db, catalog) = open(dir.path());
         let started = std::time::Instant::now();
-        let mut load = db.bulk_loader(&catalog, &["City"], &[], 1_800_000).unwrap();
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], 900_000).unwrap();
         let refusal = many_cities(&mut load).unwrap_err();
         assert!(matches!(refusal, BulkError::Refused(_)), "{refusal:?}");
         assert!(load.files <= 2 * MAX_RUNS, "{} scratch files", load.files);
@@ -1193,6 +1210,37 @@ mod tests {
         let prepared = load.finish().unwrap();
         db.publish_bulk(prepared).unwrap();
         assert_eq!(db.stats().unwrap().nodes, 20_000);
+        check_invariants(&db).unwrap();
+    }
+
+    #[test]
+    fn a_node_costs_the_same_budget_whatever_its_key_length_and_keys_stay_distinct() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
+        let long = |i: usize| format!("{i:0128}");
+        for i in 0..1_000 {
+            let key = if i % 2 == 0 { long(i) } else { i.to_string() };
+            load.node("City", &key, &props(&[("title", s("x"))]), None, false)
+                .unwrap();
+        }
+        assert_eq!(load.held, 1_000 * KEY_COST);
+        // A key seen before is still recognised by its digest.
+        let again = load.node("City", &long(0), &props(&[]), None, false);
+        assert!(matches!(again, Err(BulkError::Refused(_))), "{again:?}");
+        drop(load);
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
+        for i in 0..1_000 {
+            let key = if i % 2 == 0 { long(i) } else { i.to_string() };
+            load.node("City", &key, &props(&[("title", s("x"))]), None, false)
+                .unwrap();
+        }
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        assert_eq!(db.stats().unwrap().nodes, 1_000);
+        let txn = db.begin();
+        let city = catalog.node_type("City").unwrap().id;
+        let found = crate::graph::find_by_entity_id(&txn, &long(998), Some(city)).unwrap();
+        assert_eq!(found.len(), 1);
         check_invariants(&db).unwrap();
     }
 

@@ -734,7 +734,7 @@ otherwise. `--no-bulk` forces transactions. `--bulk-memory` (default `1GiB`) is
 the loader's budget for its sort buffers and its map from source keys to node ids;
 past it, buffers are written to disk as sorted runs. The loader declines, and the
 run starts over through transactions with the reason in `bulk_fallback`, when the
-key maps (about 84 bytes per node with 36-byte keys) leave the buffers less than
+key maps (about 40 bytes per node, whatever the key's length) leave the buffers less than
 6/32 of the budget, when one family would need more than 32 sorted runs, when a mapped label declares a full-text
 index, when the store keeps relationship indexes, a request ledger or is a quorum
 store, or when a mapped label already holds nodes. Nothing is written before it
@@ -925,8 +925,8 @@ at 2.8 GB and `--full` at 5.9 GB.
 measured with `/usr/bin/time -l brainwire vgraph materialize <virtual> --into <target>`
 on a shared laptop. ‡ Medians of three interleaved rounds of the three budgets
 (2 GiB: 15.2 s, 3.05 GB in that series). A smaller budget spills more sorted runs
-at about the same time; its limit is the key maps (about 84 bytes per node with
-36-byte keys), so 1 GiB fits about 11 million such nodes. The bulk store passes
+at about the same time; its limit is the key maps (about 40 bytes per node: a 128-bit digest of the key
+and its node id, whatever the key's length), so 1 GiB fits about 22 million nodes. The bulk store passes
 `brainwire db check`.
 
 For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and

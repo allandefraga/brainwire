@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The bulk loader's key maps hold a 128-bit digest of each source key instead of
+  the key: about 40 bytes per node instead of 84 with 36-byte keys, so a first
+  `vgraph materialize` of 200 million nodes fits a 12 GiB `--bulk-memory`.
+
 ## 0.40.0-beta.4 — experimental candidate
 
 The `v0.40.0-beta.3` tag has no release: its verification failed on two
