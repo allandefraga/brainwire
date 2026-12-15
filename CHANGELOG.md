@@ -26,6 +26,9 @@
   1 GiB). Explicit values are kept.
 - A node created or merged without an `entity_id` reads it as null; its
   synthetic `~` key is internal.
+- **Docs.** A 100-million-row benchmark against Neo4j 5 CE, a sizing guide for
+  large stores, why relationship indexes stay opt-in, a synthetic graph
+  generator (`crates/store/examples/synth_graph.rs`), and a refreshed README.
 
 ## 0.40.0-beta.6 — experimental candidate
 

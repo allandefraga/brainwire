@@ -2892,8 +2892,8 @@ mod tests {
             4 << 30,
             "an explicit cache wins"
         );
-        let (cache, memtables) = budget(&[("BRAINWIRE_MEMORY_MEMTABLES", "2GiB")]);
-        assert_eq!(memtables, 2 << 30, "explicit memtables win");
+        let (cache, memtables) = budget(&[("BRAINWIRE_MEMORY_MEMTABLES", "1GiB")]);
+        assert_eq!(memtables, 1 << 30, "explicit memtables win");
         assert!(cache > memtables, "the cache still holds them: {cache}");
     }
 
@@ -2922,6 +2922,10 @@ mod tests {
         .into_iter()
         .map(|cf| {
             let mut rows = txn.scan_prefix(cf, &[]).unwrap();
+            if cf == Cf::Meta {
+                // Derived counts: a bulk load leaves them to the background recount.
+                rows.retain(|(k, _)| !k.starts_with(b"counts/"));
+            }
             for (k, v) in &mut rows {
                 if cf == Cf::Meta
                     && (k.starts_with(b"seq/")
