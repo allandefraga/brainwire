@@ -308,7 +308,9 @@ pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, Exe
     }
     props.extend(record.row.extra);
     props.retain(|name, _| !acl_property(name));
-    props.insert("entity_id".into(), Value::Str(record.entity_id));
+    if let Some(shown) = shown_entity_id(record.entity_id) {
+        props.insert("entity_id".into(), Value::Str(shown));
+    }
     Ok(NodeOut {
         id,
         label: ty.label.clone(),
@@ -347,7 +349,24 @@ pub(super) fn node_property_after_visibility(
     node_property_value(ctx, id, name)
 }
 
+/// A node created or merged without an `entity_id` keeps a synthetic key (`~` and a UUID or
+/// its property map); reading `entity_id` gives null, as on other Cypher engines. The `~`
+/// prefix is reserved for those keys.
+fn shown_entity_id(key: String) -> Option<String> {
+    (!key.starts_with('~')).then_some(key)
+}
+
 fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
+    let value = stored_node_property(ctx, id, name)?;
+    Ok(match value {
+        Value::Str(key) if name == "entity_id" && !super::hybrid::is_virtual(id) => {
+            shown_entity_id(key).map_or(Value::Null, Value::Str)
+        }
+        value => value,
+    })
+}
+
+fn stored_node_property(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
     if super::hybrid::is_virtual(id) {
         return super::hybrid::node_property(ctx, id, name);
     }
