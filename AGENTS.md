@@ -51,6 +51,12 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo fmt --all -- --check
 ```
 
+**Mandatory before every push to `main`:** run `scripts/pre_push_gate.sh`. It runs
+what CI runs: fmt, clippy `-D warnings`, the workspace tests, the virtual DuckDB
+suite and the warehouse stand-in suite (`warehouse_it.sh`, needs Docker). Most red
+CI runs came from skipping the last two. `SKIP_DOCKER=1` drops the Docker-backed
+suites for a docs-only change.
+
 Bolt socket tests need permission to bind localhost. No test server should
 remain running after verification. The current MVP is not the final streaming,
 memory-budgeted engine; do not claim the five-billion-element target is proven.

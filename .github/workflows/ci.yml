@@ -35,8 +35,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes clang libclang-dev cmake pkg-config
 
+      # Reads rust-toolchain.toml (version, clippy, rustfmt): every job gets the same components
+      # up front, so nothing installs rustfmt lazily mid-job (the install-action conflict).
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal --component clippy --component rustfmt
+        run: rustup toolchain install --profile minimal
 
       - name: Restore Rust build artifacts
         id: rust-cache
@@ -277,8 +279,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes clang libclang-dev cmake pkg-config
 
+      # Reads rust-toolchain.toml (version, clippy, rustfmt): every job gets the same components
+      # up front, so nothing installs rustfmt lazily mid-job (the install-action conflict).
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal --component clippy
+        run: rustup toolchain install --profile minimal
 
       # One cache for both virtual jobs, saved by `virtual`, which compiles everything both run.
       - name: Restore Rust build artifacts
@@ -416,8 +420,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes clang libclang-dev cmake pkg-config
 
+      # Reads rust-toolchain.toml (version, clippy, rustfmt): every job gets the same components
+      # up front, so nothing installs rustfmt lazily mid-job (the install-action conflict).
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.98.1 --profile minimal --component clippy
+        run: rustup toolchain install --profile minimal
 
       # One cache for both virtual jobs, saved by `virtual`, which compiles everything both run.
       - name: Restore Rust build artifacts
