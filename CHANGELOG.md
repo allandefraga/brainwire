@@ -2,9 +2,48 @@
 
 ## Unreleased
 
-- The bulk loader's key maps hold a 128-bit digest of each source key instead of
-  the key: about 40 bytes per node instead of 84 with 36-byte keys, so a first
-  `vgraph materialize` of 200 million nodes fits a 12 GiB `--bulk-memory`.
+## 0.40.0-beta.5 — experimental candidate
+
+Known limitations of this release:
+
+- A bulk load that is killed leaves its DuckDB spill files in
+  `.vgraphs/.spill`, and nothing cleans them. Remove the directory by hand
+  after a killed `vgraph materialize`.
+- A restricted reader scanning a large hidden label checks visibility node by
+  node, so the scan costs the size of the label, not of what the reader sees.
+- `vgraph materialize` declares the edge keyed by `edge_key`, so an online
+  writer that adds to a materialized edge must send the key.
+- Planner statistics are not implemented, and exact ACL push-down of aggregates
+  is Databricks-only (both as in beta.4).
+
+- Read visibility (restricted readers):
+  - The table axis now judges relationships. A relationship carries its tables
+    in the reserved write-only property `acl_sources`; virtual edge tables and
+    hybrid links take an optional `sources` list; one that declares no tables
+    follows its endpoints. This replaces the beta.4 limitation that a
+    relationship from a blocked table stayed visible (H2).
+  - A node merged from several tables is readable only when every table is
+    (H3), table names compare in one canonical spelling (M1), and the axis
+    binds `allow_all` and document grants (M2).
+  - `knowledge.rank` and `graph.project` count limits on visible records only
+    (M4), and a restricted reader's full-text IDF counts only the documents it
+    can see, so scores no longer move when hidden documents change (M3).
+  - A delegated read transaction is read-only: writes, instance admin, online
+    admin and housekeeping procedures are refused, and `db.checkpoint` joins
+    the mutation guard (M5).
+  - A policy that delegates visibility requires every read-only, non-admin
+    principal to declare `node_visibility` or `legacy_unrestricted: true`
+    (M7).
+- Virtual graphs: a user filter runs only on visible rows, wrapped so the plan
+  cannot reorder it onto a hidden one (H1); a restricted reader gets a fixed
+  message and an error id for source and engine errors, with the detail in the
+  server log (H1, M6); stored endpoints of a hybrid link are no longer guarded
+  by virtual ACL columns they do not have; a relationship stored on its node's
+  own row is read from that row.
+- The bulk loader's key maps hold a 128-bit digest of each source key instead
+  of the key: about 40 bytes per node instead of 84 with 36-byte keys, so a
+  first `vgraph materialize` of 200 million nodes fits a 12 GiB
+  `--bulk-memory`.
 
 ## 0.40.0-beta.4 — experimental candidate
 
