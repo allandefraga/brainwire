@@ -1096,6 +1096,43 @@ fn percentile_fraction(spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<f64, Exe
 
 // -- matching ------------------------------------------------------------------
 
+/// A stored label no node of which this reader can see: its table scope refuses every
+/// source-table set the label's node ACLs ever named (`Txn::label_hidden`). Decided from
+/// metadata, so a blocked label is never scanned node by node.
+fn label_hidden(ctx: &Context<'_, '_>, label: &str) -> Result<bool, Flow> {
+    let Some(policy) = ctx.visibility.filter(|p| p.tables_engaged()) else {
+        return Ok(false);
+    };
+    let Some(ty) = ctx.catalog.node_type(label) else {
+        return Ok(false);
+    };
+    Ok(ctx
+        .txn
+        .label_hidden(ty.id, |tables| policy.reads_tables(tables))?)
+}
+
+/// A pattern with an unbound node of a hidden label matches nothing.
+fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
+    if ctx.visibility.is_none_or(|p| !p.tables_engaged()) {
+        return Ok(false);
+    }
+    for step in steps {
+        let node = match &step.kind {
+            StepKind::Anchor(node) => node,
+            StepKind::Expand(expand) => &expand.to,
+            StepKind::Path { .. } => continue,
+        };
+        if !node.bound {
+            for label in &node.labels {
+                if label_hidden(ctx, label)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn run_match(
     ctx: &Context<'_, '_>,
     plan: &MatchPlan,
@@ -1110,7 +1147,7 @@ fn run_match(
         }
     }
     if !plan.optional {
-        return if pre {
+        return if pre && !match_hidden(ctx, &plan.steps)? {
             steps(ctx, &plan.steps, row, emit)
         } else {
             Ok(())
@@ -1664,10 +1701,15 @@ fn anchor(
         .first()
         .map(|label| ctx.catalog.node_type(label).expect("validated label"));
     let scan = |candidate: &mut NodeCandidate<'_>| -> Result<(), Flow> {
-        let types: Vec<TypeId> = match ty {
-            Some(ty) => vec![ty.id],
-            None => ctx.catalog.node_types.iter().map(|t| t.id).collect(),
-        };
+        let mut types: Vec<TypeId> = Vec::new();
+        for t in ty
+            .into_iter()
+            .chain(ctx.catalog.node_types.iter().filter(|_| ty.is_none()))
+        {
+            if !label_hidden(ctx, &t.label)? {
+                types.push(t.id);
+            }
+        }
         let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
         for ty in types {
             let mut each = |id: NodeId, bytes: &[u8]| candidate(id, Some(bytes));
