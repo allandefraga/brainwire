@@ -50,7 +50,16 @@ fn spawn_index_worker(name: &str, db: &Arc<Database>) {
             let Some(db) = weak.upgrade() else { return };
             let pause = match db.index_step(brainwire_store::catalog::INDEX_BATCH) {
                 Ok(true) => None,
-                Ok(false) => Some(Duration::from_millis(200)),
+                Ok(false) => {
+                    // Idle: recount once if the store holds no exact counts (written by an
+                    // older release, or after a bulk publish).
+                    if !db.counts_tracked() {
+                        if let Err(error) = db.rebuild_counts() {
+                            eprintln!("database {owned}: count rebuild failed: {error}");
+                        }
+                    }
+                    Some(Duration::from_millis(200))
+                }
                 Err(error) => {
                     eprintln!("database {owned}: index job failed: {error}");
                     Some(Duration::from_secs(5))
@@ -595,6 +604,11 @@ impl Databases {
     }
     pub fn query_pool(&self) -> Arc<brainwire_cypher::QueryMemoryPool> {
         Arc::clone(&self.query_pool)
+    }
+
+    /// The store resources (block cache, memtables) every graph shares.
+    pub fn resources(&self) -> &Resources {
+        &self.resources
     }
 
     pub fn memory_usage(&self) -> (usize, usize) {

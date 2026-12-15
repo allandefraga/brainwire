@@ -53,3 +53,28 @@ strict Cypher inequality, and the exact predicate removes false matches.
 Focused tests cover nonfinal backfill interleavings, checkpoint and reopen,
 endpoint ACLs, boundary values and compatibility with legacy index
 inventory clients.
+
+## Why the format is not on by default
+
+Assessed for 0.40.0-beta.7: turning `server.relationship_indexes` on for every
+new graph is not safe yet. What blocks it:
+
+- **Bulk loads.** `Database::bulk_loader` refuses a graph in the indexed format
+  (the loader writes adjacency directly and would skip the index keys). Every
+  new graph would lose the bulk initial load.
+- **Quorum.** Replicated apply, prepare and replica startup refuse the format,
+  so a standalone graph created with it can never be served by a quorum or
+  restored into one from a checkpoint.
+- **Downgrade.** The column family is permanent: an older binary refuses the
+  volume, so a rollback after an upgrade would need a restore.
+- **Write cost on every graph.** Each relationship write tracks the type's
+  index definition and probes for index keys, also where no relationship index
+  is declared.
+
+The safe path is lazy: create the column family on the first relationship
+index declaration of a standalone graph (not a replica, no request ledger),
+so graphs without such an index never change format and keep bulk loads. That
+needs the declaration to add a column family to a shared, open database (today
+`enable_relationship_index_format` takes `&mut Database` before sharing), and
+the bulk loader to build index keys or refuse only graphs whose index is
+declared.

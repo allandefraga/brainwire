@@ -394,6 +394,12 @@ impl Database {
     /// commit or participate in conflict detection.
     pub fn stats(&self) -> Result<GraphStats, StoreError> {
         let txn = self.begin();
+        if let Some(counts) = txn.counts()? {
+            return Ok(GraphStats {
+                nodes: counts.total_nodes(),
+                edges: counts.total_edges(),
+            });
+        }
         let mut stats = GraphStats { nodes: 0, edges: 0 };
         txn.visit_prefix::<StoreError>(Cf::Node, &[], |_, _| {
             stats.nodes += 1;
@@ -1018,7 +1024,7 @@ fn estimate_acl_allocation(bytes: &[u8]) -> Result<usize, StoreError> {
         .ok_or_else(|| StoreError::Corrupt("ACL allocation estimate overflow".into()))
 }
 
-fn decode_node_acl(bytes: &[u8]) -> Result<NodeAcl, StoreError> {
+pub(crate) fn decode_node_acl(bytes: &[u8]) -> Result<NodeAcl, StoreError> {
     if bytes.len() > MAX_ACL_BYTES || bytes.first() != Some(&1) {
         return Err(StoreError::Corrupt(
             "invalid private node ACL version or length".into(),
@@ -2012,7 +2018,7 @@ pub fn edge_row_with_control<E: From<GraphError> + From<StoreError>>(
 pub const EDGE_SOURCES: &str = "acl_sources";
 
 /// H2: may a reader see relationship `row` of `edge_type` on the table axis? A relationship
-/// that declares `acl_sources` is judged like a node on its `sources` (every table readable);
+/// that declares `acl_sources` is judged like a node on its `sources` (any table readable);
 /// one that declares none follows its endpoints alone.
 pub fn edge_row_readable(
     catalog: Option<&Catalog>,

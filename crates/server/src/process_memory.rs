@@ -9,6 +9,8 @@ const WARN_PERCENT: u64 = 80;
 const HYSTERESIS_PERCENT: u64 = 5;
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 const MAX_SAMPLE_AGE: Duration = Duration::from_secs(1);
+/// How often memory is given back while RSS stays above the warning level.
+const RELIEVE_EVERY: Duration = Duration::from_secs(1);
 
 /// jemalloc for Rust and, where supported, for RocksDB's C++ allocations too.
 #[cfg(not(target_env = "msvc"))]
@@ -242,17 +244,55 @@ impl ProcessMemory {
         self.peak.load(Ordering::Relaxed)
     }
 
+    /// Bytes to give back while RSS stays above the warning level: down to the
+    /// level the warning clears at. `None` once RSS is back below it.
+    fn excess(&self) -> Option<u64> {
+        (self.level.load(Ordering::Relaxed) >= 1).then(|| {
+            self.rss
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.threshold(WARN_PERCENT - HYSTERESIS_PERCENT))
+        })
+    }
+
     /// Samples RSS every 100 ms on a background thread. On an upward crossing it
     /// logs one line (with `describe()`'s component usage) and purges the allocator.
-    pub(crate) fn start(self: &Arc<Self>, describe: impl Fn() -> String + Send + 'static) {
+    /// While RSS stays above the warning level it calls `relieve(Some(excess))` and
+    /// purges again, at most once per `RELIEVE_EVERY`, so reclaimable memory (the
+    /// block cache) goes back and admission reopens without a restart; `relieve(None)`
+    /// once RSS is back below the warning level.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        describe: impl Fn() -> String + Send + 'static,
+        mut relieve: impl FnMut(Option<u64>) + Send + 'static,
+    ) {
         let memory = Arc::clone(self);
         std::thread::Builder::new()
             .name("brainwire-memory".into())
-            .spawn(move || loop {
+            .spawn(move || {
+                let mut relieved_at: Option<Instant> = None;
+                let mut relieving = false;
+                loop {
                 let sampled_at = Instant::now();
                 let before_sample = memory.sample_generation();
                 if let Some(rss) = resident_bytes() {
-                    if let Some(crossing) = memory.record_sample_at(before_sample, rss, sampled_at) {
+                    let crossing = memory.record_sample_at(before_sample, rss, sampled_at);
+                    match memory.excess() {
+                        Some(excess)
+                            if relieved_at
+                                .is_none_or(|at| at.elapsed() >= RELIEVE_EVERY) =>
+                        {
+                            relieve(Some(excess));
+                            let _ = purge();
+                            relieved_at = Some(Instant::now());
+                            relieving = true;
+                        }
+                        None if relieving => {
+                            relieve(None);
+                            relieving = false;
+                        }
+                        _ => {}
+                    }
+                    if let Some(crossing) = crossing {
                         let admission_rss = memory.rss.load(Ordering::Relaxed);
                         if !purge() {
                             eprintln!("brainwire memory: allocator purge failed");
@@ -272,6 +312,7 @@ impl ProcessMemory {
                     }
                 }
                 std::thread::sleep(SAMPLE_EVERY);
+                }
             })
             .expect("cannot start memory sampler");
     }
@@ -369,6 +410,22 @@ pub(crate) fn purge() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_above_the_warning_level_asks_for_relief_until_it_clears() {
+        let memory = ProcessMemory::with_initial_rss(1000, 100);
+        assert_eq!(memory.excess(), None);
+        memory.record(960);
+        assert_eq!(memory.excess(), Some(960 - 750));
+        assert!(memory.refusal_with_rss(Some(960)).is_some());
+        // The relieved cache shows up as a lower sample: admission reopens.
+        memory.record(780);
+        assert_eq!(memory.excess(), Some(30));
+        assert!(memory.refusal_with_rss(Some(780)).is_none());
+        assert!(memory.headroom() > 0);
+        memory.record(700);
+        assert_eq!(memory.excess(), None);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

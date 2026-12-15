@@ -159,6 +159,7 @@ impl Batch {
             if cf == Cf::Meta
                 && (mutation.key.starts_with(LEDGER_PREFIX)
                     || mutation.key == COMMIT_SEQUENCE_KEY
+                    || mutation.key.starts_with(crate::counts::PREFIX)
                     || crate::fulltext::is_stats_key(cf, &mutation.key))
             {
                 return Err(ApplyError::ReservedMetadata);

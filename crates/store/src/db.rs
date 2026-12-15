@@ -100,7 +100,13 @@ pub struct Resources {
     /// RocksDB info logs (`LOG`, `LOG.old.*`) kept per database, and the size one grows to
     /// before it rotates (docs/guides/housekeeping.md).
     info_log: (usize, usize),
+    /// Bytes the cache currently gives back to relieve process memory pressure (0: none).
+    shed: std::sync::atomic::AtomicUsize,
 }
+
+/// The block cache never shrinks below this while shedding under pressure: index and filter
+/// partitions and the memtable reservations keep a floor.
+pub const MIN_SHED_CACHE_BYTES: usize = 32 << 20;
 
 /// Info logs kept per database by default: the live `LOG` and nine rotated ones.
 pub const DEFAULT_INFO_LOG_KEEP: usize = 10;
@@ -114,7 +120,10 @@ impl Resources {
     }
 
     pub fn new(config: StoreConfig) -> Resources {
-        let cache = Cache::new_hyper_clock_cache(config.cache_bytes, 0);
+        // LRU, not HyperClockCache: lowering an LRU cache's capacity evicts at once, so the
+        // process can give memory back under pressure while idle (a clock cache evicts only
+        // on its next insert, which an idle or refusing server never makes).
+        let cache = Cache::new_lru_cache(config.cache_bytes);
         // allow_stall = false: one full family must not stall the other databases (spec 1.5).
         let write_buffers = WriteBufferManager::new_write_buffer_manager_with_cache(
             config.memtable_bytes,
@@ -126,7 +135,39 @@ impl Resources {
             cache,
             write_buffers,
             info_log: (DEFAULT_INFO_LOG_KEEP, DEFAULT_INFO_LOG_MAX_BYTES),
+            shed: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Gives `bytes` more of the block cache back to the allocator now, evicting
+    /// unpinned blocks, down to [`MIN_SHED_CACHE_BYTES`]. Returns the new capacity.
+    /// The cache is the one large reclaimable consumer of process memory; a server near
+    /// its memory limit sheds it instead of refusing every request until restart.
+    pub fn shed_cache(&self, bytes: usize) -> usize {
+        use std::sync::atomic::Ordering;
+        let configured = self.config.cache_bytes;
+        let floor = MIN_SHED_CACHE_BYTES.min(configured);
+        let current = configured - self.shed.load(Ordering::Relaxed);
+        let target = current
+            .min(self.cache.get_usage())
+            .saturating_sub(bytes)
+            .max(floor);
+        self.shed.store(configured - target, Ordering::Relaxed);
+        self.cache.clone().set_capacity(target);
+        target
+    }
+
+    /// Restores the configured cache capacity after [`Resources::shed_cache`].
+    pub fn restore_cache(&self) {
+        use std::sync::atomic::Ordering;
+        if self.shed.swap(0, Ordering::Relaxed) != 0 {
+            self.cache.clone().set_capacity(self.config.cache_bytes);
+        }
+    }
+
+    /// Bytes of block cache currently given back by [`Resources::shed_cache`].
+    pub fn shed_bytes(&self) -> usize {
+        self.shed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Keep at most `keep` RocksDB info logs per database (at least 1), each rotated at
@@ -194,9 +235,8 @@ pub(crate) fn table_options(cache: Option<&Cache>) -> Options {
     // larger than the cache keeps its reader memory inside the budget. Both
     // are partitioned: a read caches only the partitions it touches. The
     // small top-level partitions and L0's blocks stay pinned, and index and
-    // filter blocks enter the cache with high priority, so a large scan
-    // tends to evict data blocks first (HyperClockCache: priority only
-    // raises the initial clock count; there is no reserved pool). Old SSTs
+    // filter blocks enter the LRU cache's high-priority pool, so a large scan
+    // evicts data blocks first. Old SSTs
     // (no filter, one index block) keep working; these options apply to
     // files RocksDB writes from now on, as it flushes and compacts.
     block.set_cache_index_and_filter_blocks(true);
@@ -343,6 +383,9 @@ impl Database {
                 "typed properties catalog and storage format disagree".into(),
             ));
         }
+        database
+            .committer
+            .init_counts(crate::counts::load(&database.db, sequence)?);
         crate::fulltext::rebuild(&database)?;
         Ok(database)
     }
@@ -543,6 +586,9 @@ pub struct FamilyStorage {
     pub pending_compaction_bytes: Option<u64>,
     /// RocksDB's estimate of the live (not overwritten or deleted) data.
     pub live_data_bytes: Option<u64>,
+    /// RocksDB's estimate of the keys (`rocksdb.estimate-num-keys`): one per node in
+    /// `node`, one per relationship in `out`. Deletions not yet compacted skew it.
+    pub estimated_keys: Option<u64>,
     /// `(level, files, bytes)` for L0..L6.
     pub levels: Vec<(u32, u64, u64)>,
 }
@@ -653,6 +699,7 @@ impl Database {
                 immutable_memtables: int("rocksdb.num-immutable-mem-table")?,
                 pending_compaction_bytes: int("rocksdb.estimate-pending-compaction-bytes")?,
                 live_data_bytes: int("rocksdb.estimate-live-data-size")?,
+                estimated_keys: int("rocksdb.estimate-num-keys")?,
                 levels,
             });
         }
@@ -680,6 +727,9 @@ impl Database {
             build_threads: StoreConfig::for_tests().build_threads(),
             statistics: None,
         };
+        database
+            .committer
+            .init_counts(crate::counts::load(&database.db, sequence).expect("readable counts"));
         crate::fulltext::rebuild(&database).expect("readable test database");
         database
     }
@@ -699,6 +749,70 @@ mod tests {
         assert_eq!(config(3).build_threads(), 3);
         assert_eq!(config(64).build_threads(), 64);
         assert_eq!(config(65_535).build_threads(), MAX_FULLTEXT_BUILD_THREADS);
+    }
+
+    /// A store with `n` 1 KiB node values flushed to SST files, so reads go through the cache.
+    fn flushed_store(n: u32, cache: usize) -> (tempfile::TempDir, Resources, Database) {
+        use crate::txn::Cf;
+        let dir = tempfile::tempdir().unwrap();
+        let resources = Resources::new(StoreConfig {
+            cache_bytes: cache,
+            ..StoreConfig::for_tests()
+        });
+        let db = Database::open(&dir.path().join("g"), &resources).unwrap();
+        for chunk in (0..n).collect::<Vec<_>>().chunks(10_000) {
+            let mut txn = db.begin();
+            for i in chunk {
+                txn.put(
+                    Cf::Node,
+                    u64::from(*i).to_be_bytes().to_vec(),
+                    vec![7; 1024],
+                );
+            }
+            txn.commit().unwrap();
+        }
+        db.db.flush_cf(db.cf("node").unwrap()).unwrap();
+        (dir, resources, db)
+    }
+
+    #[test]
+    fn a_long_scan_does_not_fill_the_block_cache() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(60_000, 256 << 20);
+        let before = resources.memory_usage().0;
+        let mut seen = 0;
+        db.begin()
+            .visit_prefix::<StoreError>(Cf::Node, &[], |_, _| {
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, 60_000);
+        let grown = resources.memory_usage().0.saturating_sub(before);
+        // 60 MiB of values were read; only the first few thousand keys may be cached.
+        assert!(grown < 12 << 20, "a full scan cached {grown} bytes");
+    }
+
+    #[test]
+    fn shedding_the_cache_gives_memory_back_at_once_and_restores() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(30_000, 256 << 20);
+        let txn = db.begin();
+        for i in 0..30_000_u64 {
+            txn.get(Cf::Node, &i.to_be_bytes()).unwrap().unwrap();
+        }
+        let full = resources.memory_usage().0;
+        assert!(full > 24 << 20, "point reads cached {full} bytes");
+        let capacity = resources.shed_cache(full);
+        assert_eq!(capacity, MIN_SHED_CACHE_BYTES);
+        assert!(resources.memory_usage().0 <= MIN_SHED_CACHE_BYTES + (1 << 20));
+        assert!(resources.shed_bytes() > 0);
+        resources.restore_cache();
+        assert_eq!(resources.shed_bytes(), 0);
+        for i in 0..30_000_u64 {
+            txn.get(Cf::Node, &i.to_be_bytes()).unwrap().unwrap();
+        }
+        assert!(resources.memory_usage().0 > 24 << 20, "capacity restored");
     }
 
     #[test]

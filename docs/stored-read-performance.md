@@ -7,7 +7,7 @@ memory budget in front, the rest of the graph on disk.
 ## What keeps reader memory inside the budget
 
 ```text
-            memory.cache (one shared HyperClockCache)
+            memory.cache (one shared LRU cache)   
  ┌──────────────────────────────────────────────────────────────┐
  │ memtables (memory.memtables, charged inside)                  │
  │ pinned: top-level index/filter partitions, L0 index/filter    │
@@ -25,9 +25,9 @@ memory budget in front, the rest of the graph on disk.
   blocks are partitioned and live in the cache; a read loads only the
   partitions it touches. This bounds memory; it is not a speedup (on the
   benchmark below the storage options made no measurable difference in
-  latency). The cache is a HyperClockCache: high priority only gives these
-  blocks a higher initial clock count, there is no reserved pool, and nothing
-  guarantees they are evicted last.
+  latency). The cache is an LRU cache (since 0.40.0-beta.7; HyperClockCache
+  before), because lowering its capacity under memory pressure evicts at once.
+  High priority puts these blocks in the LRU's high-priority pool.
 - **Bloom filters on upper levels only** (10 bits per key, whole key). The last
   level, which holds most keys, has none: graph reads look up keys that exist.
   Filters exist for files written by recent flushes and compactions above the
@@ -111,5 +111,47 @@ faster for a restricted reader. Label counts, batched
 1-hop lookups and keyset pages did not change measurably. Every query returned
 identical rows. Table and script: [stored-read benchmark](../benchmarks/stored-reads/README.md).
 
-Not changed: a restricted reader still reads one ACL row per scanned node,
-and `count(*)` by label scans the label (no exact per-label statistic exists).
+Not changed: a restricted reader still reads one ACL row per scanned node of a
+label it can partly read. Since 0.40.0-beta.7, whole-label counts come from
+exact metadata, and a label whose every source table the reader cannot read is
+skipped without a scan.
+
+## Sizing a large store (light process, large disk)
+
+```mermaid
+flowchart LR
+  Q["queries"] --> P["process: cache ≤ 2 GiB<br/>memtables ≤ 256 MiB<br/>query pool"]
+  P -->|miss| OS["OS page cache<br/>(compressed SST blocks,<br/>not counted in RSS)"]
+  OS -->|miss| D["disk: SST files<br/>LZ4 upper levels, Zstd last level"]
+```
+
+The process stays small; the data lives on disk, and the operating system
+caches what is hot. Recommended for a store from hundreds of GB to several TB:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `memory.cache` | 1–2 GiB (default caps at 2 GiB) | index and filter partitions plus hot data blocks; long scans bypass it |
+| `memory.memtables` | 128–256 MiB (default caps at 256 MiB) | charged inside the cache; larger only speeds bulk writes |
+| `memory.query` | 1/8 of the container | per-query allocation pool; large group-bys are refused above it |
+| `memory.limit` | 90% of the container (detected) | above 80% the server sheds the cache and purges the allocator every second |
+| container memory | 4–8 GiB for the process, plus what you want as page cache | the page cache is what makes a disk-bound store fast |
+| disk | local NVMe, at least 2x the store for compaction headroom | the last level holds about 90% of the data |
+
+Compression is per level (LZ4 above, Zstd on the last level) and index and
+filter blocks are partitioned, so table-reader memory does not grow with the
+data. Exact counts (`CALL db.counts()`) and whole-label `count()` cost no scan;
+`db.storage()` reports per-family size and estimated keys.
+
+Measured on a synthetic store (22 M nodes, 30 M relationships, 1.2 GB on disk,
+`crates/store/examples/synth_graph.rs`), 0.40.0-beta.6 → beta.7, best of three:
+
+| Query | beta.6 | beta.7 |
+| --- | --- | --- |
+| `MATCH (t:Ticket) RETURN count(t)` (20 M) | 0.95 s | < 1 ms |
+| `MATCH (n) RETURN count(n)` | 4.4 s | < 1 ms |
+| `MATCH ()-[r:OPENED_BY]->() RETURN count(r)` | 5.2 s | < 1 ms |
+| restricted reader, label of a blocked table | 12–14 s (scan) | 1 ms |
+| group by `t.status` over 20 M | 2.0 s | 2.1 s |
+| 1 hop from a 20 k-degree hub; 3 and 4 hops | 4 ms; ≤ 1 ms | same |
+
+Not measured: a store larger than the host's page cache.

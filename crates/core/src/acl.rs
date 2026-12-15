@@ -33,10 +33,10 @@ pub struct ReadVisibility {
 
 /// Tables a reader may read, judged on a node's `sources` (its table names, as stored).
 /// `allow`: only `names`; else every table but `names`. Both sides are compared in
-/// [`canonical_table`] form; the untracked marker `*` is never a name. A node is readable only
-/// when EVERY one of its tables is (fail-closed: a node merged from an allowed and a blocked
-/// table would otherwise expose the blocked table's properties); a node without tables is
-/// unreadable while the scope restricts anything.
+/// [`canonical_table`] form; the untracked marker `*` is never a name. A node (or relationship)
+/// is readable when ANY one of its tables is, as the platform's other backends judge the union
+/// of a merged entity's tables; a node without tables, or with only `*`, is unreadable while
+/// the scope restricts anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TableScope {
@@ -53,17 +53,16 @@ impl TableScope {
         self.allow || !self.names.is_empty()
     }
 
-    /// `tables` is not empty and EVERY one of them is readable.
-    pub fn reads_all(&self, tables: &[String]) -> bool {
-        !tables.is_empty()
-            && tables.iter().all(|t| {
-                !canonical_chars(t).eq(UNTRACKED_TABLE.chars())
-                    && self
-                        .names
-                        .iter()
-                        .any(|n| canonical_chars(n).eq(canonical_chars(t)))
-                        == self.allow
-            })
+    /// ANY one of `tables` is readable (never `*`, never an empty list).
+    pub fn reads_any(&self, tables: &[String]) -> bool {
+        tables.iter().any(|t| {
+            !canonical_chars(t).eq(UNTRACKED_TABLE.chars())
+                && self
+                    .names
+                    .iter()
+                    .any(|n| canonical_chars(n).eq(canonical_chars(t)))
+                    == self.allow
+        })
     }
 }
 
@@ -184,7 +183,7 @@ impl ReadVisibility {
     /// axis is not engaged.
     pub fn reads_tables(&self, sources: &[String]) -> bool {
         match &self.table_scope {
-            Some(scope) if scope.engaged() => scope.reads_all(sources),
+            Some(scope) if scope.engaged() => scope.reads_any(sources),
             _ => true,
         }
     }
@@ -307,7 +306,7 @@ mod tests {
         assert!(!policy.is_visible(Some(&acl), false));
     }
     #[test]
-    fn the_table_axis_hides_a_node_whose_every_table_is_unreadable() {
+    fn the_table_axis_hides_a_node_none_of_whose_tables_is_readable() {
         let acl = |sources: &[&str]| NodeAcl {
             allow: values(&["user"]),
             sources: values(sources),
@@ -321,8 +320,8 @@ mod tests {
             }),
             ..ReadVisibility::default()
         };
-        // Blocked list: EVERY table must be readable (H3: a node merged from a blocked table
-        // would expose its properties); any spelling of a table is that table (M1).
+        // Blocked list: ANY readable table makes the node readable (the owner's decision, as
+        // the platform's other backends judge it); any spelling of a table is that table (M1).
         let blocked = scope(&["fabric.s.atendente"], false);
         assert!(blocked.is_visible(Some(&acl(&["redshift.s.pedido"])), false));
         for spelling in [
@@ -342,8 +341,9 @@ mod tests {
                 "{spelling}"
             );
         }
-        assert!(!blocked.is_visible(Some(&acl(&["fabric.s.atendente", "clean.x"])), false));
-        assert!(!blocked.is_visible(Some(&acl(&["clean.x", "*"])), false));
+        assert!(blocked.is_visible(Some(&acl(&["fabric.s.atendente", "clean.x"])), false));
+        assert!(blocked.is_visible(Some(&acl(&["clean.x", "*"])), false));
+        assert!(!blocked.is_visible(Some(&acl(&["fabric.s.atendente", "*"])), false));
         assert!(!blocked.is_visible(Some(&acl(&["*"])), false));
         assert!(!blocked.is_visible(Some(&acl(&[])), false));
         // Allowed list.
@@ -353,7 +353,8 @@ mod tests {
         // Not engaged: a blocked list without names, or no scope.
         assert!(scope(&[], false).is_visible(Some(&acl(&[])), false));
         assert!(!scope(&[], true).is_visible(Some(&acl(&["clean.x"])), false));
-        assert!(!allowed.is_visible(Some(&acl(&["clean.x", "clean.y"])), false));
+        assert!(allowed.is_visible(Some(&acl(&["clean.x", "clean.y"])), false));
+        assert!(!allowed.is_visible(Some(&acl(&["clean.y", "clean.z"])), false));
         // The row rule still applies, and the table axis binds allow_all too (M2).
         let mut other = acl(&["clean.x"]);
         other.allow = values(&["someone"]);
@@ -395,6 +396,41 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    /// The multi-table rule is ANY (owner decision, 2026-12-15): the four cases.
+    #[test]
+    fn a_multi_table_node_is_readable_when_any_of_its_tables_is() {
+        let node = |sources: &[&str]| NodeAcl {
+            allow: values(&["user"]),
+            sources: values(sources),
+            ..NodeAcl::default()
+        };
+        let reader = ReadVisibility {
+            principals: values(&["user"]),
+            table_scope: Some(TableScope {
+                names: values(&["crm.contact"]),
+                allow: true,
+            }),
+            ..ReadVisibility::default()
+        };
+        // One readable table: visible.
+        assert!(reader.is_visible(Some(&node(&["erp.customer", "crm.contact"])), false));
+        // No readable table: hidden.
+        assert!(!reader.is_visible(Some(&node(&["erp.customer", "erp.invoice"])), false));
+        // Untracked: hidden from any table-scoped reader.
+        assert!(!reader.is_visible(Some(&node(&["*"])), false));
+        // Empty and missing lists, as before: hidden while the axis is engaged.
+        assert!(!reader.is_visible(Some(&node(&[])), false));
+        assert!(!reader.is_visible(None, false));
+        // An unrestricted reader: visible.
+        let unrestricted = ReadVisibility {
+            allow_all: true,
+            ..ReadVisibility::default()
+        };
+        for sources in [&["erp.customer", "erp.invoice"][..], &["*"], &[]] {
+            assert!(unrestricted.is_visible(Some(&node(sources)), false));
+        }
     }
 
     #[test]

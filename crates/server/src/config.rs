@@ -249,17 +249,23 @@ pub struct MemorySection {
     /// total: opt in, so a server that opens many graphs today keeps opening them.
     pub virtual_graphs: ByteSize,
     /// One ceiling for the whole process (`memory.total`; 0, the default, is unset). When
-    /// set, every budget not set explicitly is a share of it: cache 1/4 (memtables 1/16,
+    /// set, every budget not set explicitly is a share of it: cache 1/4 up to 2 GiB (memtables 1/16 up to 256 MiB,
     /// inside it), query 1/8, ingress 1/8 (at most 512 MiB), virtual 1/4 (each graph at most
     /// a quarter of that), and the RSS guard (`limit`) at 9/10. Explicit budgets must fit in it.
     pub total: ByteSize,
 }
 
+/// Derived defaults stay light whatever the host: a store larger than memory is read
+/// through the OS page cache (compressed SST blocks), and RSS stays small and predictable.
+/// Explicit `memory.cache` / `memory.memtables` values are never capped.
+pub const LIGHT_CACHE: u64 = 2 << 30;
+pub const LIGHT_MEMTABLES: u64 = 256 << 20;
+
 impl Default for MemorySection {
     fn default() -> Self {
         MemorySection {
-            cache: ByteSize(10 << 30),
-            memtables: ByteSize(1 << 30),
+            cache: ByteSize(LIGHT_CACHE),
+            memtables: ByteSize(LIGHT_MEMTABLES),
             query: ByteSize(2 << 30),
             ingress: ByteSize(256 << 20),
             limit: ByteSize(0),
@@ -465,8 +471,8 @@ fn load_with_limit(
         KEYS.iter().map(|&key| (key, Source::Default)).collect();
 
     if let Some(limit) = &limit {
-        config.memory.cache = ByteSize(limit.bytes / 4);
-        config.memory.memtables = ByteSize(limit.bytes / 16);
+        config.memory.cache = ByteSize((limit.bytes / 4).min(LIGHT_CACHE));
+        config.memory.memtables = ByteSize((limit.bytes / 16).min(LIGHT_MEMTABLES));
         config.memory.query = ByteSize(limit.bytes / 8);
         config.memory.ingress = ByteSize((limit.bytes / 8).min(512 << 20));
         config.memory.limit = ByteSize(limit.bytes / 10 * 9);
@@ -525,8 +531,12 @@ fn split_total(
     };
     let m = &mut config.memory;
     for (key, slot, value) in [
-        ("memory.cache", &mut m.cache, t / 4),
-        ("memory.memtables", &mut m.memtables, t / 16),
+        ("memory.cache", &mut m.cache, (t / 4).min(LIGHT_CACHE)),
+        (
+            "memory.memtables",
+            &mut m.memtables,
+            (t / 16).min(LIGHT_MEMTABLES),
+        ),
         ("memory.query", &mut m.query, t / 8),
         ("memory.ingress", &mut m.ingress, (t / 8).min(512 << 20)),
         ("memory.virtual", &mut m.virtual_graphs, t / 4),
@@ -1612,11 +1622,14 @@ mod tests {
 
     #[test]
     fn detected_defaults_size_shared_budgets_and_report_source() {
-        for gib in [1, 2, 4, 16] {
+        for gib in [1, 2, 4, 16, 64] {
             let loaded = load_with_limit(None, &env(&[]), limit(gib << 30)).unwrap();
-            assert_eq!(loaded.config.memory.cache.0, gib << 28);
+            assert_eq!(loaded.config.memory.cache.0, (gib << 28).min(LIGHT_CACHE));
             assert_eq!(loaded.config.memory.query.0, gib << 27);
-            assert_eq!(loaded.config.memory.memtables.0, gib << 26);
+            assert_eq!(
+                loaded.config.memory.memtables.0,
+                (gib << 26).min(LIGHT_MEMTABLES)
+            );
             assert!(describe(&loaded)
                 .iter()
                 .filter(|(key, _, _)| key.starts_with("memory.")
@@ -1746,6 +1759,8 @@ mod tests {
         assert_eq!(
             loaded.config.memory,
             MemorySection {
+                cache: ByteSize(10 << 30),
+                memtables: ByteSize(1 << 30),
                 limit: ByteSize((2 << 30) / 10 * 9),
                 ..MemorySection::default()
             }
@@ -2021,8 +2036,8 @@ mod tests {
         let loaded = load(Some(&missing), &env(&[])).unwrap_err();
         assert!(matches!(loaded, ConfigError::Io(_)));
         let loaded = load(None, &env(&[])).unwrap();
-        assert_eq!(loaded.config.memory.cache.0, 10 << 30);
-        assert_eq!(loaded.config.memory.memtables.0, 1 << 30);
+        assert_eq!(loaded.config.memory.cache.0, 2 << 30);
+        assert_eq!(loaded.config.memory.memtables.0, 256 << 20);
         assert_eq!(loaded.config.memory.query.0, 2 << 30);
         assert_eq!(loaded.config.server.default_database, "default");
         assert!(matches!(loaded.sources["memory.cache"], Source::Default));

@@ -16,6 +16,12 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
 
+/// Keys a range scan reads through the block cache before it switches to an
+/// uncached, read-ahead iterator (see `visit_matching`).
+const LONG_SCAN_KEYS: usize = 4096;
+/// Readahead of a long scan's uncached iterator.
+const LONG_SCAN_READAHEAD: usize = 2 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cf {
     Meta,
@@ -72,6 +78,9 @@ const MAX_CONFLICT_HISTORY_BYTES: usize = 64 << 20;
 /// writes is durable, in sequence order, exactly as with one write per commit.
 pub(crate) struct Committer {
     state: Mutex<CommitState>,
+    /// Mirrors `CommitState::counts.tracked()`, read before the lock to decide
+    /// whether a commit computes its count delta outside it.
+    counts_tracked: std::sync::atomic::AtomicBool,
     /// Notified when a group is published or failed and when a drain ends.
     changed: Condvar,
 }
@@ -87,8 +96,83 @@ impl Committer {
                 tracked: sequence.is_some(),
                 ..CommitState::default()
             }),
+            counts_tracked: std::sync::atomic::AtomicBool::new(false),
             changed: Condvar::new(),
         }
+    }
+
+    /// Installs the counts loaded at open (`None`: not exact, a rebuild is needed).
+    pub(crate) fn init_counts(&self, totals: Option<crate::counts::Stats>) {
+        let mut st = self.lock();
+        st.counts = totals.map_or(crate::counts::State::Invalid, crate::counts::State::Valid);
+        self.sync_counts_flag(&st);
+    }
+
+    fn sync_counts_flag(&self, st: &CommitState) {
+        self.counts_tracked
+            .store(st.counts.tracked(), std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn counts_tracked(&self) -> bool {
+        self.counts_tracked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Starts a recount unless one runs or the counts are exact: returns a snapshot
+    /// of every published commit; later commits accumulate their changes.
+    pub(crate) fn begin_count_rebuild<'a>(
+        &self,
+        db: &'a rocksdb::DB,
+    ) -> Option<(rocksdb::Snapshot<'a>, u64)> {
+        let mut st = self.lock_quiet();
+        if st.counts.tracked() || st.unknown_write {
+            return None;
+        }
+        st.counts = crate::counts::State::Building(Default::default());
+        self.sync_counts_flag(&st);
+        Some((db.snapshot(), st.seq))
+    }
+
+    /// Ends a recount begun by `begin_count_rebuild` with the snapshot's `totals`.
+    pub(crate) fn finish_count_rebuild(
+        &self,
+        db: &Database,
+        mut totals: crate::counts::Stats,
+    ) -> Result<bool, StoreError> {
+        let mut st = self.lock_quiet();
+        let crate::counts::State::Building(pending) = std::mem::take(&mut st.counts) else {
+            // A bulk publish invalidated the recount meanwhile.
+            self.sync_counts_flag(&st);
+            return Ok(false);
+        };
+        for (ty, sets) in &pending.sources {
+            let known = totals
+                .sources
+                .entry(*ty)
+                .or_insert_with(|| Some(Default::default()));
+            if let Some(present) = known {
+                present.extend(sets.iter().cloned());
+            }
+        }
+        for (counted, change) in pending.counts {
+            let total = totals.counts.entry(counted).or_default();
+            let Some(next) = total.checked_add_signed(change) else {
+                self.sync_counts_flag(&st);
+                return Err(StoreError::Corrupt("count below zero after recount".into()));
+            };
+            *total = next;
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        db.put_all_counts(&mut batch, &totals, st.seq)?;
+        let mut opts = rocksdb::WriteOptions::default();
+        opts.set_sync(true);
+        let written = db.db.write_opt(batch, &opts);
+        if written.is_ok() {
+            st.counts = crate::counts::State::Valid(totals);
+        }
+        self.sync_counts_flag(&st);
+        written?;
+        Ok(true)
     }
 
     pub(crate) fn checkpoint(
@@ -211,6 +295,9 @@ impl Committer {
         st.seq = seq;
         st.assigned = seq;
         st.tracked = true;
+        // Data written outside the overlay: the counts are no longer exact.
+        st.counts = crate::counts::State::Invalid;
+        self.sync_counts_flag(&st);
         // Raises `pruned_through` to `seq`: a writer that began before fails closed.
         st.discard_history(seq);
         #[cfg(test)]
@@ -307,6 +394,8 @@ struct CommitState {
     panic_on_enqueue: bool,
     // RAM commit state cannot be trusted after an ambiguous RocksDB error.
     unknown_write: bool,
+    /// Node and relationship counts (`crate::counts`).
+    counts: crate::counts::State,
     #[cfg(any(test, feature = "test-fault-injection"))]
     fail_after_write: Option<StoreError>,
     tracked: bool,
@@ -811,14 +900,24 @@ impl<'db> Txn<'db> {
         // An upper bound stops RocksDB at the end of the range instead of
         // skipping every newer, snapshot-invisible key past it (concurrent
         // writers make that skip grow with the write rate).
-        let mut options = rocksdb::ReadOptions::default();
-        if let Some(upper) = upper {
-            options.set_iterate_upper_bound(upper);
-        }
-        let mut disk = self
-            .snapshot
-            .raw_iterator_cf_opt(self.db.cf(cf.name())?, options);
+        let handle = self.db.cf(cf.name())?;
+        let iterator = |long: bool| {
+            let mut options = rocksdb::ReadOptions::default();
+            if let Some(upper) = &upper {
+                options.set_iterate_upper_bound(upper.clone());
+            }
+            if long {
+                // A long scan (a label, every edge) reads each block once: keeping it out
+                // of the block cache leaves the cache to the hot point reads and keeps
+                // process memory flat; the OS page cache and readahead serve the scan.
+                options.fill_cache(false);
+                options.set_readahead_size(LONG_SCAN_READAHEAD);
+            }
+            self.snapshot.raw_iterator_cf_opt(handle, options)
+        };
+        let mut disk = iterator(false);
         disk.seek(lo);
+        let mut read = 0_usize;
         let mut overlay = self
             .writes
             .range((cf, lo.to_vec())..)
@@ -826,6 +925,14 @@ impl<'db> Txn<'db> {
             .peekable();
         loop {
             disk.status().map_err(StoreError::from)?;
+            read += 1;
+            if read == LONG_SCAN_KEYS {
+                if let Some(key) = disk.key().map(<[u8]>::to_vec) {
+                    disk = iterator(true);
+                    disk.seek(&key);
+                    disk.status().map_err(StoreError::from)?;
+                }
+            }
             let disk_key = disk.key().filter(|key| in_range(key));
             let staged = overlay.peek();
             match (disk_key, staged) {
@@ -1048,6 +1155,82 @@ impl<'db> Txn<'db> {
         Ok(Some(batch))
     }
 
+    /// Whether this transaction stages a node or adjacency change.
+    pub(crate) fn stages_graph_changes(&self) -> bool {
+        [Cf::Node, Cf::Out].into_iter().any(|cf| {
+            self.writes
+                .range((cf, Vec::new())..)
+                .next()
+                .is_some_and(|((family, _), _)| *family == cf)
+        })
+    }
+
+    /// Nodes per label and relationships per type this commit adds or removes,
+    /// against its snapshot. The commit's conflict check guarantees that no other
+    /// commit changed those keys since, so the snapshot is also the state it replaces.
+    fn count_delta(&self) -> Result<crate::counts::Delta, StoreError> {
+        let mut delta = crate::counts::Delta::default();
+        for ((_, key), value) in self
+            .writes
+            .range((Cf::Acl, Vec::new())..)
+            .take_while(|((family, _), _)| *family == Cf::Acl)
+        {
+            if let Some((ty, set)) = value
+                .as_deref()
+                .and_then(|value| crate::counts::acl_sources(key, value))
+            {
+                delta.sources.entry(ty).or_default().insert(set);
+            }
+        }
+        for cf in [Cf::Node, Cf::Out] {
+            let staged: Vec<(&[u8], bool)> = self
+                .writes
+                .range((cf, Vec::new())..)
+                .take_while(|((family, _), _)| *family == cf)
+                .map(|((_, key), value)| (key.as_slice(), value.is_some()))
+                .collect();
+            if staged.is_empty() {
+                continue;
+            }
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_snapshot(&self.snapshot);
+            let before = self.db.db.batched_multi_get_cf_opt(
+                self.db.cf(cf.name())?,
+                staged.iter().map(|(key, _)| *key),
+                true,
+                &options,
+            );
+            for ((key, after), before) in staged.iter().zip(before) {
+                let change = i64::from(*after) - i64::from(before?.is_some());
+                if let (true, Some(counted)) = (change != 0, crate::counts::Counted::of(cf, key)) {
+                    *delta.counts.entry(counted).or_default() += change;
+                }
+            }
+        }
+        Ok(delta)
+    }
+
+    /// Folds this commit's count change into the committer and its batch.
+    fn count(
+        &self,
+        st: &mut CommitState,
+        batch: &mut rocksdb::WriteBatch,
+        delta: Option<crate::counts::Delta>,
+        seq: u64,
+    ) -> Result<(), StoreError> {
+        if !st.counts.tracked() {
+            return Ok(());
+        }
+        // The counts became tracked after this commit checked: read under the lock.
+        let delta = match delta {
+            Some(delta) => delta,
+            None => self.count_delta()?,
+        };
+        st.counts.apply(&delta, batch, self.db.cf("meta")?, seq);
+        self.db.committer.sync_counts_flag(st);
+        Ok(())
+    }
+
     pub fn commit(self) -> Result<u64, TxnError> {
         self.commit_inner(None).map_err(|error| match error {
             crate::db::request_ledger::LedgerError::Transaction(error) => error,
@@ -1111,6 +1294,14 @@ impl<'db> Txn<'db> {
         }
         if self
             .writes
+            .range((Cf::Meta, crate::counts::PREFIX.to_vec())..)
+            .next()
+            .is_some_and(|((cf, key), _)| *cf == Cf::Meta && key.starts_with(crate::counts::PREFIX))
+        {
+            return Err(StoreError::Corrupt("count metadata is reserved".into()).into());
+        }
+        if self
+            .writes
             .range((Cf::Meta, crate::fulltext::STATS_KEY.to_vec())..)
             .next()
             .is_some_and(|((cf, key), _)| crate::fulltext::is_stats_key(*cf, key))
@@ -1142,6 +1333,12 @@ impl<'db> Txn<'db> {
             batch.put_cf(idx, key, value);
         }
         let writes = !self.writes.is_empty() || fulltext_job;
+        // Outside the lock: one batched read of every staged node and adjacency key.
+        let delta = if db.committer.counts_tracked() {
+            Some(self.count_delta()?)
+        } else {
+            None
+        };
         // Full-text jobs and statistics persist totals computed from the
         // published table, and identified requests read the ledger for
         // duplicates: both need every earlier commit published first, so
@@ -1152,7 +1349,7 @@ impl<'db> Txn<'db> {
             } else {
                 db.committer.lock()
             };
-            return self.commit_alone(st, batch, request);
+            return self.commit_alone(st, batch, request, delta);
         }
         let mut st = db.committer.lock();
         while st.draining > 0 && !st.unknown_write {
@@ -1173,6 +1370,7 @@ impl<'db> Txn<'db> {
             .checked_add(1)
             .ok_or_else(|| StoreError::Corrupt("commit sequence exhausted".into()))?;
         put_marker(db, &mut batch, seq)?;
+        self.count(&mut st, &mut batch, delta, seq)?;
         // Recorded now, before the write: a later committer must see this
         // one's keys to lose to it. If the write fails, the store is
         // quarantined until reopen and this history no longer matters.
@@ -1219,6 +1417,7 @@ impl<'db> Txn<'db> {
         mut st: MutexGuard<'_, CommitState>,
         mut batch: rocksdb::WriteBatch,
         request: Option<crate::db::request_ledger::PreparedRequest>,
+        delta: Option<crate::counts::Delta>,
     ) -> Result<u64, crate::db::request_ledger::LedgerError> {
         let db = self.db;
         if st.unknown_write {
@@ -1247,6 +1446,7 @@ impl<'db> Txn<'db> {
         if writes || request.is_some() {
             let seq = next_sequence;
             put_marker(db, &mut batch, seq)?;
+            self.count(&mut st, &mut batch, delta, seq)?;
             db.fulltext
                 .persist(&self.fulltext, &mut batch, db.cf("meta")?);
             #[cfg(test)]
@@ -2492,9 +2692,20 @@ mod group_commit_tests {
             let mut zero = db.begin();
             zero.put(Cf::Note, b"zero".to_vec(), b"0".to_vec());
             let zero = scope.spawn(move || zero.commit());
-            // The leader has written its group and holds it before publishing.
+            // The leader has written its group and holds it before publishing. `writing`
+            // is set just before the write lands: on a loaded machine, wait for it to land.
             until(db, |st| st.writing);
-            let during = db.begin();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let during = loop {
+                let during = db.begin();
+                if during.snapshot_commit_sequence().is_some()
+                    || std::time::Instant::now() > deadline
+                {
+                    break during;
+                }
+                drop(during);
+                std::thread::sleep(Duration::from_millis(5));
+            };
             assert_eq!(during.snapshot_commit_sequence(), Some(1));
             assert_eq!(during.get(Cf::Note, b"zero").unwrap(), Some(b"0".to_vec()));
             assert_eq!(db.commit_sequence(), None);
