@@ -186,6 +186,10 @@ pub struct ServerSection {
     /// (`serve/` for the server, `cli/` for `vgraph` commands);
     /// 0 turns spilling off.
     pub virtual_duckdb_spill_mib: u64,
+    /// Disk, in MiB, a stored graph's large group-by, DISTINCT or ORDER BY may spill to when
+    /// it outgrows `memory.query`, under `data_dir/.spill/query` (wiped at startup), shared by
+    /// every query; 0 turns spilling off and such queries are refused at the budget.
+    pub query_spill_mib: u64,
     /// The most rows one scan of a warehouse table (Redshift, Databricks) may fetch; a query
     /// that needs more fails with a client error.
     pub virtual_warehouse_max_rows: u64,
@@ -223,6 +227,7 @@ impl Default for ServerSection {
             relationship_indexes: false,
             virtual_duckdb_memory_mib: 1024,
             virtual_duckdb_spill_mib: 4096,
+            query_spill_mib: 16384,
             virtual_warehouse_max_rows: 1_000_000,
             virtual_warehouse_pool_idle_secs: 60,
             virtual_warehouse_pool_size: 8,
@@ -313,7 +318,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 39] = [
+pub(crate) const KEYS: [&str; 40] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -330,6 +335,7 @@ pub(crate) const KEYS: [&str; 39] = [
     "server.relationship_indexes",
     "server.virtual_duckdb_memory_mib",
     "server.virtual_duckdb_spill_mib",
+    "server.query_spill_mib",
     "server.virtual_warehouse_max_rows",
     "server.virtual_warehouse_pool_idle_secs",
     "server.virtual_warehouse_pool_size",
@@ -418,6 +424,8 @@ struct FileServerSection {
     virtual_duckdb_memory_mib: Option<u64>,
     #[serde(default)]
     virtual_duckdb_spill_mib: Option<u64>,
+    #[serde(default)]
+    query_spill_mib: Option<u64>,
     virtual_warehouse_max_rows: Option<u64>,
     virtual_warehouse_pool_idle_secs: Option<u64>,
     virtual_warehouse_pool_size: Option<u64>,
@@ -643,6 +651,10 @@ fn apply_file(
             Source::File(path.to_path_buf()),
         );
     }
+    if let Some(v) = file.server.query_spill_mib {
+        config.server.query_spill_mib = v;
+        sources.insert("server.query_spill_mib", Source::File(path.to_path_buf()));
+    }
     if let Some(v) = file.server.virtual_warehouse_max_rows {
         config.server.virtual_warehouse_max_rows = v;
         sources.insert(
@@ -858,6 +870,17 @@ fn apply_env(
                     message: error.to_string(),
                 })?;
         sources.insert("server.virtual_duckdb_spill_mib", Source::Env(var));
+    }
+    let var = env_var_name("server.query_spill_mib");
+    if let Some(value) = env.get(&var) {
+        config.server.query_spill_mib =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.query_spill_mib".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.query_spill_mib", Source::Env(var));
     }
     let var = env_var_name("server.virtual_warehouse_max_rows");
     if let Some(value) = env.get(&var) {
@@ -1181,6 +1204,9 @@ pub fn default_file() -> String {
          # virtual_duckdb_memory_mib = 1024\n\
          # virtual_duckdb_spill_mib = 4096\n\
          # virtual_duckdb_threads = 0\n\
+         # Disk in MiB a stored graph's large group-by, DISTINCT or ORDER BY may spill to\n\
+         # under data_dir/.spill/query when it outgrows memory.query (0 refuses them).\n\
+         # query_spill_mib = 16384\n\
          # Most rows one scan of a Redshift or Databricks table may fetch.\n\
          # virtual_warehouse_max_rows = 1000000\n\
          # Redshift connections are pooled between transactions: seconds an unused one\n\
@@ -1400,6 +1426,7 @@ fn value_text(config: &Config, key: &str) -> String {
             .unwrap_or_else(|| "<unset>".into()),
         "server.virtual_duckdb_memory_mib" => config.server.virtual_duckdb_memory_mib.to_string(),
         "server.virtual_duckdb_spill_mib" => config.server.virtual_duckdb_spill_mib.to_string(),
+        "server.query_spill_mib" => config.server.query_spill_mib.to_string(),
         "server.virtual_warehouse_max_rows" => config.server.virtual_warehouse_max_rows.to_string(),
         "server.virtual_warehouse_pool_idle_secs" => {
             config.server.virtual_warehouse_pool_idle_secs.to_string()

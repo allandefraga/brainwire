@@ -18,6 +18,8 @@ mod parallel;
 mod plan;
 mod procedures;
 mod run;
+mod spill;
+pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;
 
@@ -155,6 +157,9 @@ pub enum ExecError {
         "process memory ceiling reached: requested {requested} additional bytes, {available} available"
     )]
     ProcessMemoryLimit { requested: usize, available: usize },
+    /// Spilling an aggregation to disk failed or reached the spill space cap.
+    #[error("{0}")]
+    Spill(String),
     #[error("transaction conflict")]
     Conflict,
     #[error(transparent)]

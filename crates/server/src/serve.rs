@@ -84,6 +84,13 @@ pub fn run(
             databases.start_index_workers();
             (None, databases)
         };
+        if loaded.config.server.query_spill_mib > 0 {
+            brainwire_cypher::configure_spill(
+                loaded.config.server.data_dir.join(".spill").join("query"),
+                loaded.config.server.query_spill_mib << 20,
+            )
+            .map_err(|e| format!("cannot prepare the query spill directory: {e}"))?;
+        }
         crate::housekeeping::start(&databases);
         if !crate::process_memory::init_allocator() {
             eprintln!("warning: allocator background decay unavailable; idle memory returns only on activity");

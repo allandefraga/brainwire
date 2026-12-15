@@ -26,10 +26,10 @@ pub(super) fn project(
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}
     }
-    let Some(partials) = split(ctx, segment, input, |worker, segment, row| {
-        let mut acc = Accumulator::new(projection, worker)?;
+    let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
+        let mut acc = Accumulator::new(projection, worker)?.with_origin(index);
         match stream(worker, segment, row, &mut |row| acc.push(worker, row)) {
-            Ok(()) | Err(Flow::Stop) => Ok(acc),
+            Ok(()) | Err(Flow::Stop) => acc.flush_if_spilled(worker).map(|()| acc),
             Err(Flow::Error(error)) => Err(error),
         }
     })?
@@ -51,7 +51,7 @@ pub(super) fn collect(
     segment: &[Op],
     input: &[Row],
 ) -> Result<Option<Vec<Row>>, ExecError> {
-    let Some(partials) = split(ctx, segment, input, |worker, segment, row| {
+    let Some(partials) = split(ctx, segment, input, |_, worker, segment, row| {
         let mut rows = vec![];
         match stream(worker, segment, row, &mut |row| {
             worker.budget.retain_row(&row)?;
@@ -81,7 +81,7 @@ fn split<'p, T: Send>(
     ctx: &Context<'_, '_>,
     segment: &'p [Op],
     input: &[Row],
-    work: impl Fn(&Context<'_, '_>, &'p [Op], Row) -> Result<T, ExecError> + Sync,
+    work: impl Fn(usize, &Context<'_, '_>, &'p [Op], Row) -> Result<T, ExecError> + Sync,
 ) -> Result<Option<Vec<Result<T, ExecError>>>, ExecError> {
     if input.len() != 1 {
         return Ok(None);
@@ -116,7 +116,8 @@ fn split<'p, T: Send>(
         let handles: Vec<_> = ranges
             .into_iter()
             .zip(budgets)
-            .map(|((start, end), budget)| {
+            .enumerate()
+            .map(|(index, ((start, end), budget))| {
                 scope.spawn(move || {
                     let cache = NodeCache::default();
                     let worker = Context {
@@ -135,8 +136,9 @@ fn split<'p, T: Send>(
                     };
                     let result = budget
                         .clone_row(row)
-                        .and_then(|row| work(&worker, segment, row));
-                    (result, budget.high_water())
+                        .and_then(|row| work(index, &worker, segment, row));
+                    // What still coexists with the merge: a spilled worker gave its peak back.
+                    (result, budget.held())
                 })
             })
             .collect();

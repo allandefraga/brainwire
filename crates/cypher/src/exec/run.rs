@@ -5,6 +5,7 @@
 //! ORDER BY stops the underlying scans as soon as enough rows exist.
 use super::eval::{eval, predicate};
 use super::plan::*;
+use super::spill;
 use super::val::{Key, Val};
 use super::*;
 use brainwire_core::{ids::TypeId, schema::RelationshipIndexState};
@@ -526,8 +527,208 @@ enum AggState {
 
 struct Group {
     key: Vec<Val>,
+    /// Position of the group's first row (worker in the high bits), so a spilled
+    /// aggregation emits groups in the same order as an in-memory one.
+    first: u64,
     states: Vec<AggState>,
     seen: Vec<Option<HashSet<Key>>>,
+}
+
+/// Spill files of an accumulator that outgrew its budget: per partition, finished runs in
+/// write order and the open writer, which is always newer than every run.
+struct Spilled {
+    runs: Vec<Vec<spill::Run>>,
+    writers: Vec<Option<spill::Writer>>,
+    /// Writer buffers charged to the query.
+    buffers: usize,
+}
+
+impl Spilled {
+    fn writer(&mut self, partition: usize) -> Result<&mut spill::Writer, ExecError> {
+        let slot = &mut self.writers[partition];
+        if slot.is_none() {
+            *slot = Some(spill::Writer::create()?);
+        }
+        Ok(slot.as_mut().expect("created above"))
+    }
+    /// Finish every open writer so later records go to newer runs.
+    fn close(&mut self) -> Result<(), ExecError> {
+        for (runs, writer) in self.runs.iter_mut().zip(&mut self.writers) {
+            if let Some(writer) = writer.take() {
+                runs.push(writer.finish()?);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Accumulator memory below this is never worth spilling.
+const MIN_SPILL_BYTES: usize = 1 << 20;
+
+fn memory_error(error: &ExecError) -> bool {
+    matches!(
+        error,
+        ExecError::MemoryLimit { .. }
+            | ExecError::MemoryPoolExhausted { .. }
+            | ExecError::ProcessMemoryLimit { .. }
+    )
+}
+
+fn encode_states(out: &mut Vec<u8>, states: &[AggState], seen: &[Option<HashSet<Key>>]) {
+    spill::put_u64(out, states.len() as u64);
+    for state in states {
+        match state {
+            AggState::Count(n) => {
+                out.push(0);
+                spill::put_u64(out, *n as u64);
+            }
+            AggState::Sum { int, float, floats } => {
+                out.push(1);
+                spill::put_u64(out, *int as u64);
+                spill::put_u64(out, float.to_bits());
+                out.push(u8::from(*floats));
+            }
+            AggState::Avg { sum, n } => {
+                out.push(2);
+                spill::put_u64(out, sum.to_bits());
+                spill::put_u64(out, *n as u64);
+            }
+            AggState::Min(v) | AggState::Max(v) => {
+                out.push(if matches!(state, AggState::Min(_)) {
+                    3
+                } else {
+                    4
+                });
+                match v {
+                    None => out.push(0),
+                    Some(v) => {
+                        out.push(1);
+                        spill::put_val(out, v);
+                    }
+                }
+            }
+            AggState::Collect(items) => {
+                out.push(5);
+                spill::put_vals(out, items);
+            }
+            AggState::Discrete(items) => {
+                out.push(6);
+                spill::put_vals(out, items);
+            }
+            AggState::Stdev(items) => {
+                out.push(7);
+                spill::put_u64(out, items.len() as u64);
+                for x in items {
+                    spill::put_u64(out, x.to_bits());
+                }
+            }
+        }
+    }
+    for set in seen {
+        match set {
+            None => out.push(0),
+            Some(set) => {
+                out.push(1);
+                spill::put_u64(out, set.len() as u64);
+                for key in set {
+                    spill::put_val(out, &key.0[0]);
+                }
+            }
+        }
+    }
+}
+
+type Decoded = (Vec<AggState>, Vec<Option<Vec<Val>>>);
+
+fn decode_states(input: &mut spill::Cursor<'_>) -> Result<Decoded, ExecError> {
+    let n = input.u64()? as usize;
+    let mut states = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        states.push(match input.u8()? {
+            0 => AggState::Count(input.u64()? as i64),
+            1 => AggState::Sum {
+                int: input.u64()? as i64,
+                float: f64::from_bits(input.u64()?),
+                floats: input.u8()? != 0,
+            },
+            2 => AggState::Avg {
+                sum: f64::from_bits(input.u64()?),
+                n: input.u64()? as i64,
+            },
+            tag @ (3 | 4) => {
+                let v = if input.u8()? == 0 {
+                    None
+                } else {
+                    Some(input.val()?)
+                };
+                if tag == 3 {
+                    AggState::Min(v)
+                } else {
+                    AggState::Max(v)
+                }
+            }
+            5 => AggState::Collect(input.vals()?),
+            6 => AggState::Discrete(input.vals()?),
+            7 => {
+                let n = input.u64()? as usize;
+                AggState::Stdev(
+                    (0..n)
+                        .map(|_| input.u64().map(f64::from_bits))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
+            _ => return Err(ExecError::Spill("corrupt aggregate state".into())),
+        });
+    }
+    let mut seen = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        seen.push(if input.u8()? == 0 {
+            None
+        } else {
+            let n = input.u64()? as usize;
+            Some((0..n).map(|_| input.val()).collect::<Result<_, _>>()?)
+        });
+    }
+    Ok((states, seen))
+}
+
+/// Final rows of a spilled projection with their ORDER BY values and first-row position,
+/// trimmed to SKIP + LIMIT as they arrive.
+struct Finisher<'d> {
+    rows: Vec<(Vec<Val>, u64, Row)>,
+    keep: usize,
+    descending: &'d [bool],
+    /// Bytes retained for `rows`.
+    bytes: usize,
+}
+
+impl Finisher<'_> {
+    fn sort(&mut self) {
+        let descending = self.descending;
+        self.rows
+            .sort_by(|a, b| eval::keys_cmp(&a.0, &b.0, descending).then_with(|| a.1.cmp(&b.1)));
+    }
+    fn push(
+        &mut self,
+        ctx: &Context<'_, '_>,
+        order: Vec<Val>,
+        first: u64,
+        row: Row,
+    ) -> Result<(), ExecError> {
+        let bytes = budget::Budget::row_bytes(&row) + budget::Budget::row_bytes(&order);
+        ctx.budget.retain(bytes)?;
+        self.bytes += bytes;
+        self.rows.push((order, first, row));
+        if self.keep != usize::MAX && self.rows.len() >= self.keep.saturating_mul(2).max(16) {
+            self.sort();
+            for (order, _, row) in self.rows.drain(self.keep..) {
+                let bytes = budget::Budget::row_bytes(&row) + budget::Budget::row_bytes(&order);
+                ctx.budget.release(bytes);
+                self.bytes -= bytes;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct Accumulator<'p> {
@@ -539,6 +740,12 @@ pub(super) struct Accumulator<'p> {
     groups: HashMap<Key, usize>,
     group_list: Vec<Group>,
     descending: Vec<bool>,
+    /// Worker index in the high bits of every row position.
+    origin: u64,
+    pushed: u64,
+    /// Bytes retained by `distinct` or the groups, given back when they spill.
+    held: usize,
+    spilled: Option<Spilled>,
 }
 
 impl<'p> Accumulator<'p> {
@@ -564,11 +771,96 @@ impl<'p> Accumulator<'p> {
             groups: HashMap::new(),
             group_list: vec![],
             descending: plan.order.iter().map(|(_, d)| *d).collect(),
+            origin: 0,
+            pushed: 0,
+            held: 0,
+            spilled: None,
         })
+    }
+
+    /// A parallel worker's accumulator: its rows sort after those of lower workers.
+    pub(super) fn with_origin(mut self, worker: usize) -> Self {
+        self.origin = (worker as u64) << 40;
+        self
     }
 
     fn keep(&self) -> usize {
         self.skip.saturating_add(self.limit)
+    }
+
+    /// Retained-byte growth of `work`, added to what a spill gives back.
+    fn held<T>(
+        &mut self,
+        ctx: &Context<'_, '_>,
+        work: impl FnOnce(&mut Self) -> Result<T, ExecError>,
+    ) -> Result<T, ExecError> {
+        let before = ctx.budget.retained();
+        let result = work(self);
+        self.held = self
+            .held
+            .saturating_add(ctx.budget.retained().saturating_sub(before));
+        result
+    }
+
+    fn should_spill(&self, ctx: &Context<'_, '_>) -> bool {
+        self.held >= MIN_SPILL_BYTES.min(ctx.budget.limit() / 16)
+            && ctx.budget.remaining()
+                < (ctx.budget.limit() / 4).max(4 * spill::PARTITIONS * spill::BUFFER)
+            && spill::enabled()
+    }
+
+    fn spill_state(&mut self, ctx: &Context<'_, '_>) -> Result<&mut Spilled, ExecError> {
+        if self.spilled.is_none() {
+            let buffers = spill::PARTITIONS * spill::BUFFER;
+            ctx.budget.retain(buffers)?;
+            self.spilled = Some(Spilled {
+                runs: (0..spill::PARTITIONS).map(|_| vec![]).collect(),
+                writers: (0..spill::PARTITIONS).map(|_| None).collect(),
+                buffers,
+            });
+        }
+        Ok(self.spilled.as_mut().expect("created above"))
+    }
+
+    /// Writes the in-memory groups (or DISTINCT keys) to the spill partitions and gives
+    /// their memory back.
+    fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
+        self.spill_state(ctx)?;
+        let spilled = self.spilled.as_mut().expect("created above");
+        if self.plan.aggregate.is_some() {
+            self.groups = HashMap::new();
+            for group in std::mem::take(&mut self.group_list) {
+                ctx.budget.tick()?;
+                let key = Key(group.key);
+                spilled.writer(spill::partition(&key, 0))?.record(|out| {
+                    spill::put_vals(out, &key.0);
+                    spill::put_u64(out, group.first);
+                    encode_states(out, &group.states, &group.seen);
+                })?;
+            }
+        } else {
+            // Rows of these keys are already in `rows`: write markers that suppress
+            // their later duplicates.
+            for key in std::mem::take(&mut self.distinct) {
+                ctx.budget.tick()?;
+                spilled.writer(spill::partition(&key, 0))?.record(|out| {
+                    spill::put_vals(out, &key.0);
+                    spill::put_u64(out, 0);
+                    out.push(0);
+                })?;
+            }
+        }
+        ctx.budget.release(std::mem::take(&mut self.held));
+        Ok(())
+    }
+
+    /// A parallel worker that spilled writes its remaining groups too, so its memory is
+    /// free before the merge.
+    pub(super) fn flush_if_spilled(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
+        if self.spilled.is_some() {
+            self.spill(ctx)?;
+        }
+        Ok(())
     }
 
     pub(super) fn push(&mut self, ctx: &Context<'_, '_>, row: Row) -> Result<(), Flow> {
@@ -576,6 +868,11 @@ impl<'p> Accumulator<'p> {
             return Err(Flow::Stop);
         }
         let _scope = ctx.budget.scope();
+        self.pushed += 1;
+        let position = self.origin | self.pushed;
+        if (self.plan.aggregate.is_some() || self.plan.distinct) && self.should_spill(ctx) {
+            self.spill(ctx)?;
+        }
         if let Some(agg) = &self.plan.aggregate {
             let key: Vec<Val> = agg
                 .keys
@@ -590,13 +887,21 @@ impl<'p> Accumulator<'p> {
                         .0
                         .iter()
                         .fold(0usize, |bytes, value| bytes.saturating_add(value.bytes()));
-                    ctx.budget.retain(
-                        key_bytes
-                            .saturating_mul(2)
-                            .saturating_add(128 * agg.aggs.len().max(1)),
-                    )?;
+                    let bytes = key_bytes
+                        .saturating_mul(2)
+                        .saturating_add(128 * agg.aggs.len().max(1));
+                    match ctx.budget.retain(bytes) {
+                        Ok(()) => {}
+                        Err(error) if memory_error(&error) && self.held > 0 && spill::enabled() => {
+                            self.spill(ctx)?;
+                            ctx.budget.retain(bytes)?;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    self.held = self.held.saturating_add(bytes);
                     let group = Group {
                         key: lookup.0.clone(),
+                        first: position,
                         states: agg.aggs.iter().map(|spec| initial(&spec.func)).collect(),
                         seen: agg
                             .aggs
@@ -609,16 +914,18 @@ impl<'p> Accumulator<'p> {
                     self.group_list.len() - 1
                 }
             };
-            let group = &mut self.group_list[index];
-            for ((spec, state), seen) in agg.aggs.iter().zip(&mut group.states).zip(&mut group.seen)
-            {
+            for (i, spec) in agg.aggs.iter().enumerate() {
                 if let (Some(kind), Some(arg)) = (spec.partial, &spec.arg) {
-                    fold_partial(state, seen, kind, eval(arg, &row, ctx)?, ctx)?;
+                    let value = eval(arg, &row, ctx)?;
+                    self.held(ctx, |acc| {
+                        let group = &mut acc.group_list[index];
+                        fold_partial(&mut group.states[i], &mut group.seen[i], kind, value, ctx)
+                    })?;
                     continue;
                 }
-                let mut value = match &spec.arg {
+                let value = match &spec.arg {
                     None => {
-                        if let AggState::Count(n) = state {
+                        if let AggState::Count(n) = &mut self.group_list[index].states[i] {
                             *n += 1;
                         }
                         continue;
@@ -628,17 +935,21 @@ impl<'p> Accumulator<'p> {
                 if value.is_null() {
                     continue;
                 }
-                if let Some(seen) = seen {
-                    let key = Key(vec![value]);
-                    if seen.contains(&key) {
-                        continue;
+                self.held(ctx, |acc| {
+                    let group = &mut acc.group_list[index];
+                    let mut value = value;
+                    if let Some(seen) = &mut group.seen[i] {
+                        let key = Key(vec![value]);
+                        if seen.contains(&key) {
+                            return Ok(());
+                        }
+                        // Admit the retained key copy before cloning its payload.
+                        ctx.budget.retain(key.0[0].bytes())?;
+                        value = key.0[0].clone();
+                        seen.insert(key);
                     }
-                    // Admit the retained key copy before cloning its payload.
-                    ctx.budget.retain(key.0[0].bytes())?;
-                    value = key.0[0].clone();
-                    seen.insert(key);
-                }
-                update(state, value, ctx)?;
+                    update(&mut group.states[i], value, ctx)
+                })?;
             }
             return Ok(());
         }
@@ -653,12 +964,30 @@ impl<'p> Accumulator<'p> {
             if self.distinct.contains(&key) {
                 return Ok(());
             }
-            ctx.budget.retain(
-                key.0
-                    .iter()
-                    .fold(0usize, |bytes, value| bytes.saturating_add(value.bytes())),
-            )?;
+            let bytes = key
+                .0
+                .iter()
+                .fold(0usize, |bytes, value| bytes.saturating_add(value.bytes()));
+            ctx.budget.retain(bytes)?;
+            self.held = self.held.saturating_add(bytes);
             values = key.0.clone();
+            let plan = self.plan;
+            if let Some(spilled) = &mut self.spilled {
+                // After a spill, a new key may repeat one written earlier: defer the row
+                // to the merge, which keeps the first occurrence.
+                let mut next = row;
+                for ((_, slot), value) in plan.items.iter().zip(values) {
+                    next[*slot] = value;
+                }
+                spilled.writer(spill::partition(&key, 0))?.record(|out| {
+                    spill::put_vals(out, &key.0);
+                    spill::put_u64(out, position);
+                    out.push(1);
+                    spill::put_vals(out, &next);
+                })?;
+                self.distinct.insert(key);
+                return Ok(());
+            }
             self.distinct.insert(key);
         }
         let mut next = row;
@@ -696,27 +1025,44 @@ impl<'p> Accumulator<'p> {
     pub(super) fn merge(
         &mut self,
         ctx: &Context<'_, '_>,
-        other: Accumulator<'p>,
+        mut other: Accumulator<'p>,
     ) -> Result<(), ExecError> {
+        if let Some(mut theirs) = other.spilled.take() {
+            // Keep each partition's runs in row order: ours so far, then theirs.
+            if !self.group_list.is_empty() {
+                self.spill(ctx)?;
+            }
+            let mine = self.spill_state(ctx)?;
+            mine.close()?;
+            theirs.close()?;
+            for (runs, incoming) in mine.runs.iter_mut().zip(theirs.runs) {
+                runs.extend(incoming);
+            }
+            ctx.budget.release(theirs.buffers);
+        }
         for group in other.group_list {
             let _scope = ctx.budget.scope();
+            if self.should_spill(ctx) {
+                self.spill(ctx)?;
+            }
             let key_bytes = group.key.iter().map(Val::bytes).sum::<usize>();
             ctx.budget.charge(key_bytes)?;
             let lookup = Key(group.key.clone());
             match self.groups.get(&lookup) {
-                Some(&index) => {
+                Some(&index) => self.held(ctx, |acc| {
                     for (state, incoming) in
-                        self.group_list[index].states.iter_mut().zip(group.states)
+                        acc.group_list[index].states.iter_mut().zip(group.states)
                     {
                         merge_state(state, incoming, ctx.budget)?;
                     }
-                }
+                    Ok(())
+                })?,
                 None => {
-                    ctx.budget.retain(
-                        key_bytes
-                            .saturating_mul(2)
-                            .saturating_add(128 * group.states.len().max(1)),
-                    )?;
+                    let bytes = key_bytes
+                        .saturating_mul(2)
+                        .saturating_add(128 * group.states.len().max(1));
+                    ctx.budget.retain(bytes)?;
+                    self.held = self.held.saturating_add(bytes);
                     self.group_list.push(group);
                     self.groups.insert(lookup, self.group_list.len() - 1);
                 }
@@ -737,48 +1083,76 @@ impl<'p> Accumulator<'p> {
         }
     }
 
+    /// The output row of one group, or `None` when the WITH ... WHERE drops it.
+    fn group_row(
+        &self,
+        ctx: &Context<'_, '_>,
+        key: Vec<Val>,
+        states: Vec<AggState>,
+    ) -> Result<Option<(Vec<Val>, Row)>, ExecError> {
+        let agg = self
+            .plan
+            .aggregate
+            .as_ref()
+            .expect("aggregating projection");
+        let mut row = vec![Val::Null; ctx.vars.len()];
+        for (&index, value) in agg.keys.iter().zip(key) {
+            row[self.plan.items[index].1] = value;
+        }
+        for (spec, state) in agg.aggs.iter().zip(states) {
+            row[spec.slot] = result(state, spec, ctx)?;
+        }
+        let values = self
+            .plan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !agg.keys.contains(index))
+            .map(|(_, (expr, slot))| Ok((*slot, eval(expr, &row, ctx)?)))
+            .collect::<Result<Vec<_>, ExecError>>()?;
+        for (slot, value) in values {
+            row[slot] = value;
+        }
+        self.order_of(ctx, row)
+    }
+
+    fn order_of(
+        &self,
+        ctx: &Context<'_, '_>,
+        row: Row,
+    ) -> Result<Option<(Vec<Val>, Row)>, ExecError> {
+        if let Some(test) = &self.plan.where_ {
+            if !predicate(test, &row, ctx)? {
+                return Ok(None);
+            }
+        }
+        let order = self
+            .plan
+            .order
+            .iter()
+            .map(|(expr, _)| eval(expr, &row, ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some((order, row)))
+    }
+
     pub(super) fn finish(mut self, ctx: &Context<'_, '_>) -> Result<Vec<Row>, ExecError> {
+        if self.spilled.is_some() {
+            return self.finish_spilled(ctx);
+        }
         if let Some(agg) = &self.plan.aggregate {
             if self.group_list.is_empty() && agg.keys.is_empty() {
                 self.group_list.push(Group {
                     key: vec![],
+                    first: 0,
                     states: agg.aggs.iter().map(|spec| initial(&spec.func)).collect(),
                     seen: vec![],
                 });
             }
-            let width = ctx.vars.len();
             for group in std::mem::take(&mut self.group_list) {
-                let mut row = vec![Val::Null; width];
-                for (&index, value) in agg.keys.iter().zip(group.key) {
-                    row[self.plan.items[index].1] = value;
+                if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
+                    ctx.budget.retain_row(&row)?;
+                    self.rows.push((order, row));
                 }
-                for (spec, state) in agg.aggs.iter().zip(group.states) {
-                    row[spec.slot] = result(state, spec, ctx)?;
-                }
-                let values = self
-                    .plan
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !agg.keys.contains(index))
-                    .map(|(_, (expr, slot))| Ok((*slot, eval(expr, &row, ctx)?)))
-                    .collect::<Result<Vec<_>, ExecError>>()?;
-                for (slot, value) in values {
-                    row[slot] = value;
-                }
-                if let Some(test) = &self.plan.where_ {
-                    if !predicate(test, &row, ctx)? {
-                        continue;
-                    }
-                }
-                let order = self
-                    .plan
-                    .order
-                    .iter()
-                    .map(|(expr, _)| eval(expr, &row, ctx))
-                    .collect::<Result<Vec<_>, _>>()?;
-                ctx.budget.retain_row(&row)?;
-                self.rows.push((order, row));
             }
         }
         if !self.plan.order.is_empty() && !self.plan.presorted {
@@ -793,6 +1167,193 @@ impl<'p> Accumulator<'p> {
             .skip(skip)
             .map(|(_, row)| row)
             .collect())
+    }
+
+    fn finish_spilled(mut self, ctx: &Context<'_, '_>) -> Result<Vec<Row>, ExecError> {
+        self.spill(ctx)?;
+        let mut spilled = self.spilled.take().expect("spilled");
+        spilled.close()?;
+        let descending = std::mem::take(&mut self.descending);
+        let mut out = Finisher {
+            rows: vec![],
+            keep: self.keep(),
+            descending: &descending,
+            bytes: 0,
+        };
+        // Rows a DISTINCT emitted before it spilled precede every deferred one.
+        for (order, row) in std::mem::take(&mut self.rows) {
+            out.bytes += budget::Budget::row_bytes(&row) + budget::Budget::row_bytes(&order);
+            out.rows.push((order, 0, row));
+        }
+        for runs in std::mem::take(&mut spilled.runs) {
+            self.merge_partition(ctx, runs, 0, &mut out)?;
+        }
+        ctx.budget.release(spilled.buffers);
+        out.sort();
+        let keep = out.keep.min(out.rows.len());
+        let skip = self.skip.min(keep);
+        Ok(out
+            .rows
+            .into_iter()
+            .take(keep)
+            .skip(skip)
+            .map(|(_, _, row)| row)
+            .collect())
+    }
+
+    /// Merges one spill partition inside the budget, splitting it again by another hash
+    /// seed while it looks too large to hold.
+    fn merge_partition(
+        &self,
+        ctx: &Context<'_, '_>,
+        runs: Vec<spill::Run>,
+        level: u32,
+        out: &mut Finisher<'_>,
+    ) -> Result<(), ExecError> {
+        let bytes: u64 = runs.iter().map(spill::Run::bytes).sum();
+        if bytes == 0 {
+            return Ok(());
+        }
+        let buffers = spill::PARTITIONS * spill::BUFFER;
+        let remaining = ctx.budget.remaining();
+        // Split again while it helps: too large to hold, and room for the split's buffers.
+        if level < spill::MAX_LEVEL
+            && bytes.saturating_mul(3) > (remaining / 2) as u64
+            && remaining > 2 * buffers
+        {
+            ctx.budget.retain(buffers)?;
+            let mut split = Spilled {
+                runs: (0..spill::PARTITIONS).map(|_| vec![]).collect(),
+                writers: (0..spill::PARTITIONS).map(|_| None).collect(),
+                buffers,
+            };
+            let written = (|| {
+                for run in &runs {
+                    let mut input = run.reader()?;
+                    while let Some(record) = input.next_record()? {
+                        ctx.budget.tick()?;
+                        let key = Key(spill::Cursor(&record).vals()?);
+                        split
+                            .writer(spill::partition(&key, level + 1))?
+                            .record(|out| out.extend_from_slice(&record))?;
+                    }
+                }
+                split.close()
+            })();
+            drop(runs);
+            ctx.budget.release(buffers);
+            written?;
+            for part in split.runs {
+                self.merge_partition(ctx, part, level + 1, out)?;
+            }
+            return Ok(());
+        }
+        // Give back the partition's groups, not the final rows kept from them.
+        let _scope = ctx.budget.scope();
+        let (before, kept) = (ctx.budget.retained(), out.bytes);
+        let merged = self.merge_runs(ctx, &runs, out);
+        let grown = ctx.budget.retained() as i128 - before as i128;
+        let groups = grown - (out.bytes as i128 - kept as i128);
+        ctx.budget.release(groups.max(0) as usize);
+        merged
+    }
+
+    fn merge_runs(
+        &self,
+        ctx: &Context<'_, '_>,
+        runs: &[spill::Run],
+        out: &mut Finisher<'_>,
+    ) -> Result<(), ExecError> {
+        let mut groups: HashMap<Key, usize> = HashMap::new();
+        let mut list: Vec<Group> = vec![];
+        let mut rows: HashMap<Key, Option<(u64, Row)>> = HashMap::new();
+        // Records are read in write order, so a key's partials fold in row order.
+        for run in runs {
+            let mut input = run.reader()?;
+            while let Some(record) = input.next_record()? {
+                ctx.budget.tick()?;
+                let mut cursor = spill::Cursor(&record);
+                let key = Key(cursor.vals()?);
+                let first = cursor.u64()?;
+                let Some(_) = &self.plan.aggregate else {
+                    if rows.contains_key(&key) {
+                        continue;
+                    }
+                    ctx.budget
+                        .retain(record.len().saturating_mul(2).saturating_add(128))?;
+                    let row = if cursor.u8()? == 0 {
+                        None
+                    } else {
+                        Some((first, cursor.vals()?))
+                    };
+                    rows.insert(key, row);
+                    continue;
+                };
+                let (states, seen) = decode_states(&mut cursor)?;
+                match groups.get(&key) {
+                    None => {
+                        ctx.budget
+                            .retain(record.len().saturating_mul(2).saturating_add(128))?;
+                        let seen = seen
+                            .into_iter()
+                            .map(|set| {
+                                set.map(|set| set.into_iter().map(|v| Key(vec![v])).collect())
+                            })
+                            .collect();
+                        list.push(Group {
+                            key: key.0.clone(),
+                            first,
+                            states,
+                            seen,
+                        });
+                        groups.insert(key, list.len() - 1);
+                    }
+                    Some(&index) => {
+                        ctx.budget.retain(record.len())?;
+                        let group = &mut list[index];
+                        group.first = group.first.min(first);
+                        for (((state, mine), incoming), seen) in group
+                            .states
+                            .iter_mut()
+                            .zip(&mut group.seen)
+                            .zip(states)
+                            .zip(seen)
+                        {
+                            let Some(mine) = mine else {
+                                merge_state(state, incoming, ctx.budget)?;
+                                continue;
+                            };
+                            // A DISTINCT aggregate replays the values it has not seen; a
+                            // collect keeps its first-seen order.
+                            let values = match incoming {
+                                AggState::Collect(items) => items,
+                                _ => seen.unwrap_or_default(),
+                            };
+                            for value in values {
+                                let key = Key(vec![value]);
+                                if mine.insert(key.clone()) {
+                                    update(state, key.0.into_iter().next().expect("one"), ctx)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.plan.aggregate.is_some() {
+            for group in list {
+                if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
+                    out.push(ctx, order, group.first, row)?;
+                }
+            }
+        } else {
+            for (first, row) in rows.into_values().flatten() {
+                if let Some((order, row)) = self.order_of(ctx, row)? {
+                    out.push(ctx, order, first, row)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

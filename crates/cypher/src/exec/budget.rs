@@ -543,10 +543,19 @@ impl<'a> Budget<'a> {
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
         }
     }
+    /// Bytes retained so far (kept beyond the current row).
+    pub(super) fn retained(&self) -> usize {
+        self.retained.get()
+    }
+    /// Bytes this budget still holds: what coexists with a finished worker's result.
+    pub fn held(&self) -> usize {
+        self.used.get().saturating_add(self.retained.get())
+    }
     /// The query's memory limit in bytes.
     pub(super) fn limit(&self) -> usize {
         self.limit
     }
+    #[cfg(test)]
     pub fn high_water(&self) -> usize {
         self.peak.get()
     }

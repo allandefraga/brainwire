@@ -1435,7 +1435,8 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::ConstraintViolation(_) => "Neo.ClientError.Schema.ConstraintValidationFailed",
         ExecError::MemoryLimit { .. }
         | ExecError::MemoryPoolExhausted { .. }
-        | ExecError::ProcessMemoryLimit { .. } => brainwire_bolt::session::MEMORY_REFUSED,
+        | ExecError::ProcessMemoryLimit { .. }
+        | ExecError::Spill(_) => brainwire_bolt::session::MEMORY_REFUSED,
         ExecError::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
         ExecError::Conflict => "Neo.TransientError.Transaction.Outdated",
         ExecError::PreconditionFailed => "Neo.ClientError.Transaction.PreconditionFailed",

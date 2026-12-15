@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Large group-by, DISTINCT and top-k spill to disk.** On a stored graph, a
+  group-by, an aggregate with DISTINCT or a `DISTINCT` projection that outgrows
+  `memory.query` writes its partial groups to hash partitions under
+  `data_dir/.spill/query` and merges them one partition at a time, instead of
+  being refused. Rows and their order are the same as in memory; the deadline
+  still applies; files go away on success, error and restart.
+  `server.query_spill_mib` caps the disk (default 16384; 0 refuses as before).
+  Top 5 users by ticket count over 30M tickets and 5M users: refused at a
+  1.5 GiB budget before, 41 s at a 256 MiB budget now. A single group's
+  DISTINCT set or `collect()` list, and the result itself, must still fit.
 - **Read visibility, multi-table rule is ANY.** A node or relationship whose
   `sources` / `acl_sources` name several tables is readable when the reader can
   read any one of them (owner decision; beta.6 required all). `*` is still

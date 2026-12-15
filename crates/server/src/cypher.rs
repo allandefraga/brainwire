@@ -153,7 +153,8 @@ fn category(e: &ExecError) -> &'static str {
         ExecError::ConstraintViolation(_) => "constraint",
         ExecError::MemoryLimit { .. }
         | ExecError::MemoryPoolExhausted { .. }
-        | ExecError::ProcessMemoryLimit { .. } => "resource",
+        | ExecError::ProcessMemoryLimit { .. }
+        | ExecError::Spill(_) => "resource",
         ExecError::TimedOut => "timeout",
         ExecError::Conflict => "conflict",
         ExecError::PreconditionFailed => "precondition-failed",
