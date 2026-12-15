@@ -1760,7 +1760,10 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
         }
     };
     match &step.kind {
-        StepKind::Anchor(node) => anchor(ctx, node, row, &mut next),
+        // The anchor tests the step's filters on its own row before copying it.
+        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, &mut |row| {
+            steps(ctx, rest, row, emit)
+        }),
         StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
         StepKind::Path { slot, nodes, rels } => {
             let mut ids = vec![];
@@ -2237,12 +2240,15 @@ fn release_unwind_cache(ctx: &Context<'_, '_>) {
 fn anchor(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
+    filters: &[Expr],
     row: Row,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     if matches!(node.access, Access::Empty) {
         return Ok(());
     }
+    // One reusable row with the candidate bound: a node the filters reject costs no copy.
+    let scratch = std::cell::RefCell::new(row.clone());
     // Set while a restricted reader's scan hands over a node it already judged visible.
     let judged = std::cell::Cell::new(false);
     let mut candidate = |id: NodeId, value: Option<&[u8]>| -> Result<(), Flow> {
@@ -2255,8 +2261,16 @@ fn anchor(
             if !node_ok_with_value(ctx, node, id, &row, value)? {
                 return Ok(());
             }
-            let mut row = row.clone();
-            row[node.slot] = Val::Node(id);
+            let row = {
+                let mut scratch = scratch.borrow_mut();
+                scratch[node.slot] = Val::Node(id);
+                for test in filters {
+                    if !predicate(test, &scratch, ctx)? {
+                        return Ok(());
+                    }
+                }
+                scratch.clone()
+            };
             ctx.budget.row(&row)?;
             next(row)
         };
@@ -2319,6 +2333,11 @@ fn anchor(
                 let id = *id;
                 if !node_ok(ctx, node, id, &row)? {
                     return Ok(());
+                }
+                for test in filters {
+                    if !predicate(test, &row, ctx)? {
+                        return Ok(());
+                    }
                 }
                 next(row)
             }
@@ -3666,7 +3685,7 @@ mod merge_budget_tests {
             prefetch: Default::default(),
         };
         let mut emitted = 0;
-        finish(anchor(&context, &step, vec![Val::Null], &mut |_| {
+        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
             emitted += 1;
             Ok(())
         }))
@@ -3689,7 +3708,7 @@ mod merge_budget_tests {
             ..context
         };
         let mut counted = 0;
-        finish(anchor(&context, &step, vec![Val::Null], &mut |_| {
+        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
             counted += 1;
             Ok(())
         }))
