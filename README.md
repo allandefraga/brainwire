@@ -309,7 +309,12 @@ Same scale (10M), warm median, no access rules, same Cypher text:
 | Count by status (full scan) | 923 ms | 2.9 s |
 | Range filter (full scan) | 887 ms | 3.4 s |
 | Join with a second label, grouped | 1.7 s | 5.7 s |
-| Top 5 users by tickets | refused (query memory budget) | 19.9 s |
+| Top 5 users by tickets | refused (query memory budget)¹ | 19.9 s |
+
+¹ Measured on 0.40.0-beta.6. Since 0.40.0-beta.7 a group-by that outgrows the
+query budget spills to disk instead: 40 to 51 s on a synthetic 35M-node graph
+with 256 MiB to 1.5 GiB of query memory (see
+[reads on a large stored graph](docs/stored-read-performance.md)).
 
 At 100M, point reads and traversals stay at 1 to 3 ms, but full scans take
 about 40 s and the same-city query hit the 120 s deadline. Count by status, a

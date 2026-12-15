@@ -111,10 +111,36 @@ faster for a restricted reader. Label counts, batched
 1-hop lookups and keyset pages did not change measurably. Every query returned
 identical rows. Table and script: [stored-read benchmark](../benchmarks/stored-reads/README.md).
 
-Not changed: a restricted reader still reads one ACL row per scanned node of a
-label it can partly read. Since 0.40.0-beta.7, whole-label counts come from
-exact metadata, and a label whose every source table the reader cannot read is
-skipped without a scan.
+Since 0.40.0-beta.7, whole-label counts come from exact metadata, and a label
+whose every source table the reader cannot read is skipped without a scan. A
+restricted reader still checks one ACL row per scanned node, but reads those
+rows in id order beside the node rows instead of one lookup each.
+
+### Large group-bys, DISTINCT and top-k (0.40.0-beta.7)
+
+When a grouping, a `DISTINCT` or an `ORDER BY ... LIMIT` outgrows its share of
+`memory.query`, it now writes partial results to temporary files under
+`<data_dir>/.spill/query` and merges them, instead of refusing. The answer is
+the same as in memory. The files are removed when the query ends, fails or
+times out, and at startup. `server.query_spill_mib` caps the total size on
+disk (16 GiB by default; 0 turns spilling off, which brings back the refusal).
+What still has to fit in memory: one group's `collect()` list or `DISTINCT`
+set, and the result itself.
+
+Synthetic graph of 5M users, 30M tickets and 55M relationships (1.8 GB of SST
+data), one run each:
+
+| Query | Before | After |
+| --- | --- | --- |
+| top 5 users by ticket count, `memory.query` 1.5 GiB | refused | 50.7 s, 1.15 GiB peak |
+| same, `memory.query` 256 MiB | refused | 40.1 s, 194 MiB peak |
+| same, in memory at 8 GiB (reference) | 158 s, 7.6 GiB peak | (unchanged) |
+| restricted reader, ticket count by status | 18.5 s | 4.2 s (unrestricted: 2.7 s) |
+| restricted reader, range filter on tickets | 17.3 s | 3.6 s |
+
+`EXPLAIN <query>` now works on stored graphs too: it returns the plan without
+running it, and shows how each pattern finds its nodes (`Scan`, `EntityEq`,
+`IndexEq(status)` and so on).
 
 ## Sizing a large store (light process, large disk)
 
@@ -132,7 +158,7 @@ caches what is hot. Recommended for a store from hundreds of GB to several TB:
 | --- | --- | --- |
 | `memory.cache` | 1–2 GiB (default caps at 2 GiB) | index and filter partitions plus hot data blocks; long scans bypass it |
 | `memory.memtables` | 128–256 MiB (default caps at 256 MiB) | charged inside the cache; larger only speeds bulk writes |
-| `memory.query` | 1/8 of the container | per-query allocation pool; large group-bys are refused above it |
+| `memory.query` | 1/8 of the container | per-query allocation pool; large group-bys, DISTINCT and top-k spill to disk above it (`server.query_spill_mib`) |
 | `memory.limit` | 90% of the container (detected) | above 80% the server sheds the cache and purges the allocator every second |
 | container memory | 4–8 GiB for the process, plus what you want as page cache | the page cache is what makes a disk-bound store fast |
 | disk | local NVMe, at least 2x the store for compaction headroom | the last level holds about 90% of the data |
