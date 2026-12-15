@@ -2420,6 +2420,9 @@ impl<'a> Cx<'a> {
                     // A label the reader cannot see is an empty stand-in of the node's columns.
                     && self.label_visible(nodes[i]) != Some(false)
                     && (self.opts.cache.is_none() || self.opts.uncached.contains(&e.table))
+                    // A warehouse reads the self-join as one grouped statement (`pushdown`);
+                    // a single scan of the row would fetch every row to aggregate locally.
+                    && !self.opts.warehouse.contains(&e.table)
                     && !e
                         .properties
                         .values()
