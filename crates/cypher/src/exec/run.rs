@@ -2243,10 +2243,15 @@ fn anchor(
     if matches!(node.access, Access::Empty) {
         return Ok(());
     }
+    // Set while a restricted reader's scan hands over a node it already judged visible.
+    let judged = std::cell::Cell::new(false);
     let mut candidate = |id: NodeId, value: Option<&[u8]>| -> Result<(), Flow> {
         let _scope = ctx.budget.scope();
         ctx.budget.charge(16)?;
         let rest = || {
+            if judged.get() {
+                graph::preset_visible(ctx, id);
+            }
             if !node_ok_with_value(ctx, node, id, &row, value)? {
                 return Ok(());
             }
@@ -2272,7 +2277,31 @@ fn anchor(
             }
         }
         let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
+        // A restricted reader's scan reads each ACL row beside the node row, in id order.
+        let policy = ctx.visibility.filter(|p| p.knowledge_grants.is_none());
         for ty in types {
+            if let Some(policy) = policy {
+                let (lo, hi) = match partition {
+                    Some((_, lo, hi)) => (lo, hi),
+                    None => {
+                        let (lo, hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
+                        (lo, NodeId(hi.0 + 1))
+                    }
+                };
+                store::visit_nodes_in_range_with_acl::<Flow>(ctx.txn, lo, hi, |id, bytes, acl| {
+                    let _scope = ctx.budget.scope();
+                    if !store::node_acl_bytes_visible::<ExecError>(bytes, acl, policy, |b| {
+                        ctx.budget.charge(b)
+                    })? {
+                        return Ok(());
+                    }
+                    judged.set(true);
+                    let result = candidate(id, Some(bytes));
+                    judged.set(false);
+                    result
+                })?;
+                continue;
+            }
             let mut each = |id: NodeId, bytes: &[u8]| candidate(id, Some(bytes));
             match partition {
                 Some((_, lo, hi)) => {

@@ -717,6 +717,23 @@ impl<'db> Txn<'db> {
         visit(value.as_deref())
     }
 
+    /// A reader of `cf` for keys asked in ascending order (an ACL row per node of a label
+    /// scan): one iterator moving forward instead of a point read per key, with the same
+    /// answers as [`Self::with_get`].
+    pub fn sorted_reader(&self, cf: Cf) -> Result<SortedReader<'_, 'db>, StoreError> {
+        let mut options = rocksdb::ReadOptions::default();
+        options.fill_cache(false);
+        options.set_readahead_size(LONG_SCAN_READAHEAD);
+        Ok(SortedReader {
+            txn: self,
+            cf,
+            disk: self
+                .snapshot
+                .raw_iterator_cf_opt(self.db.cf(cf.name())?, options),
+            last: None,
+        })
+    }
+
     /// Read many keys of one family in one batched RocksDB call, with exactly
     /// the semantics of `with_get` per key: a pending write or delete wins
     /// over the pinned snapshot. `visit` gets each key's index and value, in
@@ -1653,6 +1670,35 @@ mod tests {
         let res = Resources::new(StoreConfig::for_tests());
         let db = Database::open(dir.path(), &res).unwrap();
         (dir, res, db)
+    }
+
+    #[test]
+    fn sorted_reader_matches_get_through_overlay_snapshot_and_skips() {
+        let (_dir, _res, db) = open();
+        let mut seed = db.begin();
+        for i in (0..200u8).step_by(2) {
+            seed.put(Cf::Note, vec![b'k', i], vec![i]);
+        }
+        seed.commit().unwrap();
+        let mut tx = db.begin();
+        let mut other = db.begin();
+        other.put(Cf::Note, vec![b'k', 3], b"later".to_vec());
+        other.commit().unwrap();
+        tx.put(Cf::Note, vec![b'k', 5], b"overlay".to_vec());
+        tx.delete(Cf::Note, vec![b'k', 8]);
+        let mut reader = tx.sorted_reader(Cf::Note).unwrap();
+        // Ascending with gaps longer than the forward steps, then a key behind the reader.
+        let keys: Vec<u8> = (0..200u8)
+            .filter(|i| i % 3 != 1)
+            .chain([100, 0, 199, 4])
+            .collect();
+        for i in keys {
+            let key = [b'k', i];
+            let got = reader
+                .with_get::<StoreError, _>(&key, |v| Ok(v.map(<[u8]>::to_vec)))
+                .unwrap();
+            assert_eq!(got, tx.get(Cf::Note, &key).unwrap(), "key {i}");
+        }
     }
 
     #[test]
@@ -3027,5 +3073,52 @@ mod group_commit_tests {
             assert_eq!(txn.get(Cf::Note, &[i]).unwrap(), Some(vec![i]));
         }
         assert_eq!(txn.get(Cf::Note, b"last").unwrap(), Some(vec![2]));
+    }
+}
+
+/// See [`Txn::sorted_reader`].
+pub struct SortedReader<'t, 'db> {
+    txn: &'t Txn<'db>,
+    cf: Cf,
+    disk: rocksdb::DBRawIteratorWithThreadMode<'t, rocksdb::DB>,
+    /// The key asked last; `None` before the first.
+    last: Option<Vec<u8>>,
+}
+
+/// Forward steps tried before a reader seeks instead.
+const SORTED_STEPS: usize = 16;
+
+impl SortedReader<'_, '_> {
+    /// `visit` gets the value of `key`, as [`Txn::with_get`] would. Keys are expected in
+    /// ascending order; a key below the previous one still answers correctly, by a seek.
+    pub fn with_get<E: From<StoreError>, R>(
+        &mut self,
+        key: &[u8],
+        visit: impl FnOnce(Option<&[u8]>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if !self.txn.writes.is_empty() {
+            if let Some(value) = self.txn.writes.get(&(self.cf, key.to_vec())) {
+                return visit(value.as_deref());
+            }
+        }
+        let behind = self.last.as_deref().is_none_or(|last| key < last);
+        let last = self.last.get_or_insert_with(Vec::new);
+        last.clear();
+        last.extend_from_slice(key);
+        let mut steps = 0;
+        if !behind {
+            while self.disk.key().is_some_and(|at| at < key) && steps < SORTED_STEPS {
+                self.disk.next();
+                steps += 1;
+            }
+        }
+        if behind || self.disk.key().is_some_and(|at| at < key) {
+            self.disk.seek(key);
+        }
+        self.disk.status().map_err(StoreError::from)?;
+        match self.disk.key() {
+            Some(at) if at == key => visit(self.disk.value()),
+            _ => visit(None),
+        }
     }
 }

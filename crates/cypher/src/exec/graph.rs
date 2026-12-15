@@ -121,6 +121,15 @@ fn bound_value<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) ->
     Some(read(unsafe { std::slice::from_raw_parts(value, len) }))
 }
 
+/// Records inside `id`'s binding that it is visible under the context's policy (decided by
+/// the caller from the same view), so [`visible`] does not read its ACL again.
+pub(super) fn preset_visible(ctx: &Context<'_, '_>, id: NodeId) {
+    if let (Some(policy), Some(mut entry)) = (ctx.visibility, bound_entry(ctx, id)) {
+        entry.visible = Some((policy as *const ReadVisibility as usize, true));
+        BOUND.with(|cell| cell.set(Some(entry)));
+    }
+}
+
 pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
     // A virtual node was filtered in SQL and rechecked when it was bound.
     if super::hybrid::is_virtual(id) {

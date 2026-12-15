@@ -12,6 +12,11 @@
   Top 5 users by ticket count over 30M tickets and 5M users: refused at a
   1.5 GiB budget before, 41 s at a 256 MiB budget now. A single group's
   DISTINCT set or `collect()` list, and the result itself, must still fit.
+- **Restricted label scans near unrestricted speed.** A restricted reader's
+  label scan reads ACL rows with a second iterator beside the node rows, in id
+  order, instead of a point read per node, and judges each distinct ACL row
+  once per policy. Count by status over 30M tickets: 18.5 s → 4.2 s
+  (unrestricted 2.7 s).
 - **Read visibility, multi-table rule is ANY.** A node or relationship whose
   `sources` / `acl_sources` name several tables is readable when the reader can
   read any one of them (owner decision; beta.6 required all). `*` is still

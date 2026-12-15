@@ -1187,9 +1187,49 @@ fn acl_visible<E: From<GraphError> + From<StoreError>>(
         if let Some(acl_bytes) = acl_bytes {
             control(estimate_acl_allocation(acl_bytes)?)?;
         }
-        let acl = acl_bytes.map(decode_node_acl).transpose()?;
-        Ok(policy.is_visible(acl.as_ref(), false))
+        Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
     })
+}
+
+/// Visibility decided per distinct ACL row: nodes of one table set share their ACL bytes, so
+/// a scan decodes and judges each distinct row once instead of once per node. The decisions
+/// belong to one policy, compared by value (never by address), and are dropped when the
+/// policy changes.
+#[derive(Default)]
+struct AclDecisions {
+    policy: Option<ReadVisibility>,
+    decided: std::collections::HashMap<Box<[u8]>, bool>,
+}
+
+/// Distinct ACL rows remembered per policy and thread.
+const ACL_DECISIONS_MAX: usize = 1024;
+
+thread_local! {
+    static ACL_DECISIONS: std::cell::RefCell<AclDecisions> =
+        std::cell::RefCell::new(AclDecisions::default());
+}
+
+impl AclDecisions {
+    fn decide(
+        &mut self,
+        policy: &ReadVisibility,
+        acl_bytes: Option<&[u8]>,
+    ) -> Result<bool, StoreError> {
+        if self.policy.as_ref() != Some(policy) {
+            self.policy = Some(policy.clone());
+            self.decided.clear();
+        }
+        let key = acl_bytes.unwrap_or_default();
+        if let Some(&visible) = self.decided.get(key) {
+            return Ok(visible);
+        }
+        let acl = acl_bytes.map(decode_node_acl).transpose()?;
+        let visible = policy.is_visible(acl.as_ref(), false);
+        if self.decided.len() < ACL_DECISIONS_MAX {
+            self.decided.insert(key.into(), visible);
+        }
+        Ok(visible)
+    }
 }
 
 /// Lists nodes of one type in partition zero by their encoded id order.
@@ -1497,6 +1537,44 @@ pub fn visit_nodes_in_range_with_values<E: From<GraphError> + From<StoreError>>(
         &hi.0.to_be_bytes(),
         |key, value| visit(node_id_value(key).map_err(GraphError::from)?, value),
     )
+}
+
+/// [`visit_nodes_in_range_with_values`] that also hands each node its ACL row, read in id
+/// order beside the scan instead of by a point read per node (a restricted reader's scan).
+pub fn visit_nodes_in_range_with_acl<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    lo: NodeId,
+    hi: NodeId,
+    mut visit: impl FnMut(NodeId, &[u8], Option<&[u8]>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut acl = txn.sorted_reader(Cf::Acl)?;
+    txn.visit_range::<E>(
+        Cf::Node,
+        &lo.0.to_be_bytes(),
+        &hi.0.to_be_bytes(),
+        |key, value| {
+            let id = node_id_value(key).map_err(GraphError::from)?;
+            acl.with_get(key, |acl_bytes| visit(id, value, acl_bytes))
+        },
+    )
+}
+
+/// [`node_bytes_visible_with_control`] given the node's ACL row as well (from
+/// [`visit_nodes_in_range_with_acl`]). Not for document grants, which read the whole row.
+pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
+    node_bytes: &[u8],
+    acl_bytes: Option<&[u8]>,
+    policy: &ReadVisibility,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    debug_assert!(policy.knowledge_grants.is_none());
+    policy.validate().map_err(GraphError::from)?;
+    control(0)?;
+    estimate_node_allocation(node_bytes)?;
+    if let Some(acl_bytes) = acl_bytes {
+        control(estimate_acl_allocation(acl_bytes)?)?;
+    }
+    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
 }
 
 /// [`visit_edges_of_label`] restricted to owner ids in `[lo, hi)`.
