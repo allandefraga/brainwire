@@ -879,7 +879,9 @@ impl<'db> QueryTransaction<'db> {
         ];
         match e {
             ExecError::External { code, message }
-                if self.visibility.is_some() && SOURCE_DETAIL.contains(&code) =>
+                if self.visibility.is_some()
+                    && SOURCE_DETAIL.contains(&code)
+                    && !message.contains(RESULT_TOO_LARGE) =>
             {
                 let id = uuid::Uuid::new_v4();
                 eprintln!("hybrid graph error {id} (restricted reader): {code}: {message}");
@@ -1672,6 +1674,11 @@ impl FromOutput for LazyRun {
         LazyRun::Output(RunOutput::Ready(output))
     }
 }
+
+/// What a restricted reader learns of an attached scan over the row cap or the byte limit:
+/// already free of detail, so it passes the restricted-reader error filter unchanged.
+pub const RESULT_TOO_LARGE: &str =
+    "result too large; add a selective filter, or aggregate with SQL on the source";
 
 /// `EXPLAIN` (any case) and the rest of the statement.
 fn explain_prefix(q: &str) -> Option<&str> {

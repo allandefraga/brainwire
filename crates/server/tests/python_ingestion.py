@@ -178,6 +178,9 @@ def run(binary, rows, batch_size, query_mib):
 listen = "127.0.0.1:{port}"
 data_dir = "{root / 'data'}"
 default_database = "ingestion"
+# This test checks the in-memory per-RUN guard; with spilling on, the fanout DISTINCT below
+# would write toward the spill cap instead and meet the deadline first.
+query_spill_mib = 0
 [memory]
 cache = "64MiB"
 memtables = "4MiB"

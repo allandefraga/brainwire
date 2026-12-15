@@ -21,4 +21,5 @@ pub use exec::{
     spill_files_created, ExecError, ExecutionLimits, ExternalQueryBudget, LazyRun, NodeOut, Out,
     PathOut, PreparedReplication, QueryAccess, QueryMemoryPool, QueryMemoryUsage, QueryOutput,
     QueryStream, QueryTransaction, QueryTransactionState, RelationshipOut, RunOutput,
+    RESULT_TOO_LARGE,
 };

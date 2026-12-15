@@ -53,8 +53,7 @@ pub enum VirtualError {
 }
 
 /// What a restricted reader learns of a scan over the row cap or the byte limit.
-pub const RESULT_TOO_LARGE: &str =
-    "result too large; add a selective filter, or aggregate with SQL on the source";
+pub use brainwire_cypher::RESULT_TOO_LARGE;
 
 /// Lets callers that report errors as text pass their own errors through a streaming callback.
 impl From<VirtualError> for String {
