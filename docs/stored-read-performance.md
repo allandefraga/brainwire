@@ -7,7 +7,7 @@ memory budget in front, the rest of the graph on disk.
 ## What keeps reader memory inside the budget
 
 ```text
-            memory.cache (one shared HyperClockCache)
+            memory.cache (one shared LRU cache)   
  ┌──────────────────────────────────────────────────────────────┐
  │ memtables (memory.memtables, charged inside)                  │
  │ pinned: top-level index/filter partitions, L0 index/filter    │
@@ -25,9 +25,9 @@ memory budget in front, the rest of the graph on disk.
   blocks are partitioned and live in the cache; a read loads only the
   partitions it touches. This bounds memory; it is not a speedup (on the
   benchmark below the storage options made no measurable difference in
-  latency). The cache is a HyperClockCache: high priority only gives these
-  blocks a higher initial clock count, there is no reserved pool, and nothing
-  guarantees they are evicted last.
+  latency). The cache is an LRU cache (since 0.40.0-beta.7; HyperClockCache
+  before), because lowering its capacity under memory pressure evicts at once.
+  High priority puts these blocks in the LRU's high-priority pool.
 - **Bloom filters on upper levels only** (10 bits per key, whole key). The last
   level, which holds most keys, has none: graph reads look up keys that exist.
   Filters exist for files written by recent flushes and compactions above the

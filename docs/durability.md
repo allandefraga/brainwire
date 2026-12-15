@@ -18,7 +18,7 @@ budget, so ten graphs fit the budget of one.
 ```mermaid
 flowchart LR
   subgraph process["brainwire serve"]
-    C["Block cache<br/>memory.cache<br/>(HyperClockCache)"]
+    C["Block cache<br/>memory.cache<br/>(LRU)"]
     W["Write buffer manager<br/>memory.memtables<br/>(charged inside the cache)"]
     Q["Query pool<br/>memory.query"]
     I["Bolt ingress<br/>memory.ingress"]
@@ -183,7 +183,7 @@ effective value and its source.
 | `server.fulltext_build_threads` | `BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS` | 0 (half the cores, at most 4) | Threads of one online full-text build batch. |
 
 Detected memory is the smallest cgroup limit (Linux) or physical memory. With
-nothing detected, the legacy defaults are cache 10 GiB, memtables 1 GiB, query
+nothing detected, the legacy defaults are cache 2 GiB, memtables 256 MiB, query
 2 GiB, ingress 256 MiB and no guard. See [memory defaults](memory-defaults.md)
 for the detection rules.
 
