@@ -17,6 +17,10 @@
   order, instead of a point read per node, and judges each distinct ACL row
   once per policy. Count by status over 30M tickets: 18.5 s → 4.2 s
   (unrestricted 2.7 s).
+- **EXPLAIN on stored graphs.** `EXPLAIN <query>` returns the plan without
+  running it (before: hybrid graphs only). An anchor shows how it finds its
+  nodes, with the property of an index it uses (`IndexEq(status)`), and a
+  projection shows distinct, order, skip, limit and where.
 - **Read visibility, multi-table rule is ANY.** A node or relationship whose
   `sources` / `acl_sources` name several tables is readable when the reader can
   read any one of them (owner decision; beta.6 required all). `*` is still

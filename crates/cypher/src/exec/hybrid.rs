@@ -4436,7 +4436,7 @@ fn explain_ops(
                                 "{}{} {}",
                                 if n.bound { "bound " } else { "" },
                                 n.labels.join(":"),
-                                access_name(&n.access)
+                                access_detail(&n.access)
                             ),
                         ),
                         StepKind::Expand(_) => ("Expand", String::new()),
@@ -4575,12 +4575,23 @@ fn explain_ops(
                 } else {
                     "Project"
                 };
+                let detail = [
+                    (p.distinct, "distinct"),
+                    (!p.order.is_empty(), "order"),
+                    (p.skip.is_some(), "skip"),
+                    (p.limit.is_some(), "limit"),
+                    (p.where_.is_some(), "where"),
+                ]
+                .into_iter()
+                .filter_map(|(on, name)| on.then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ");
                 push(
                     rows,
                     parent,
                     what,
                     "local",
-                    String::new(),
+                    detail,
                     Value::Null,
                     Value::Null,
                     Value::Null,
@@ -4648,19 +4659,20 @@ fn partial_note(r: &RemotePlan) -> String {
     }
 }
 
-fn access_name(a: &Access) -> &'static str {
+/// How an anchor finds its nodes; an index use names the indexed property.
+fn access_detail(a: &Access) -> String {
     match a {
-        Access::Empty => "Empty",
-        Access::Bound => "Bound",
-        Access::Scan => "Scan",
-        Access::EntityEq(_) => "EntityEq",
-        Access::EntityIn(_) => "EntityIn",
-        Access::EntityRange { .. } => "EntityRange",
-        Access::IndexEq(..) => "IndexEq",
-        Access::IndexIn(..) => "IndexIn",
-        Access::IndexRange { .. } => "IndexRange",
-        Access::IndexPrefix(..) => "IndexPrefix",
-        Access::NodeId(_) => "NodeId",
+        Access::Empty => "Empty".into(),
+        Access::Bound => "Bound".into(),
+        Access::Scan => "Scan".into(),
+        Access::EntityEq(_) => "EntityEq".into(),
+        Access::EntityIn(_) => "EntityIn".into(),
+        Access::EntityRange { .. } => "EntityRange".into(),
+        Access::IndexEq(field, _) => format!("IndexEq({field})"),
+        Access::IndexIn(field, _) => format!("IndexIn({field})"),
+        Access::IndexRange { field, .. } => format!("IndexRange({field})"),
+        Access::IndexPrefix(field, _) => format!("IndexPrefix({field})"),
+        Access::NodeId(_) => "NodeId".into(),
     }
 }
 

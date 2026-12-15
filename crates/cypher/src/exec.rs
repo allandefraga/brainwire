@@ -837,10 +837,10 @@ impl<'db> QueryTransaction<'db> {
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
-        // `EXPLAIN` is answered on hybrid graphs only; elsewhere the parser refuses it.
+        // `EXPLAIN` returns the plan instead of running it.
         let (explain, query) = match explain_prefix(query) {
-            Some(rest) if self.attachments.is_some() => (true, rest),
-            _ => (false, query),
+            Some(rest) => (true, rest),
+            None => (false, query),
         };
         if query.len() > self.limits.memory_bytes {
             let error = ExecError::MemoryLimit {
