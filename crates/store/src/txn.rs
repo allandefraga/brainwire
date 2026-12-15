@@ -16,6 +16,12 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
 
+/// Keys a range scan reads through the block cache before it switches to an
+/// uncached, read-ahead iterator (see `visit_matching`).
+const LONG_SCAN_KEYS: usize = 4096;
+/// Readahead of a long scan's uncached iterator.
+const LONG_SCAN_READAHEAD: usize = 2 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cf {
     Meta,
@@ -811,14 +817,24 @@ impl<'db> Txn<'db> {
         // An upper bound stops RocksDB at the end of the range instead of
         // skipping every newer, snapshot-invisible key past it (concurrent
         // writers make that skip grow with the write rate).
-        let mut options = rocksdb::ReadOptions::default();
-        if let Some(upper) = upper {
-            options.set_iterate_upper_bound(upper);
-        }
-        let mut disk = self
-            .snapshot
-            .raw_iterator_cf_opt(self.db.cf(cf.name())?, options);
+        let handle = self.db.cf(cf.name())?;
+        let iterator = |long: bool| {
+            let mut options = rocksdb::ReadOptions::default();
+            if let Some(upper) = &upper {
+                options.set_iterate_upper_bound(upper.clone());
+            }
+            if long {
+                // A long scan (a label, every edge) reads each block once: keeping it out
+                // of the block cache leaves the cache to the hot point reads and keeps
+                // process memory flat; the OS page cache and readahead serve the scan.
+                options.fill_cache(false);
+                options.set_readahead_size(LONG_SCAN_READAHEAD);
+            }
+            self.snapshot.raw_iterator_cf_opt(handle, options)
+        };
+        let mut disk = iterator(false);
         disk.seek(lo);
+        let mut read = 0_usize;
         let mut overlay = self
             .writes
             .range((cf, lo.to_vec())..)
@@ -826,6 +842,14 @@ impl<'db> Txn<'db> {
             .peekable();
         loop {
             disk.status().map_err(StoreError::from)?;
+            read += 1;
+            if read == LONG_SCAN_KEYS {
+                if let Some(key) = disk.key().map(<[u8]>::to_vec) {
+                    disk = iterator(true);
+                    disk.seek(&key);
+                    disk.status().map_err(StoreError::from)?;
+                }
+            }
             let disk_key = disk.key().filter(|key| in_range(key));
             let staged = overlay.peek();
             match (disk_key, staged) {

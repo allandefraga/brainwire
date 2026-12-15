@@ -106,6 +106,7 @@ pub fn run(
             );
             // The sampler must not keep databases open during graceful shutdown.
             let observed = Arc::downgrade(&databases);
+            let relieved = Arc::downgrade(&databases);
             memory.start(move || {
                 let Some(databases) = observed.upgrade() else {
                     return "databases=closed".to_owned();
@@ -116,6 +117,22 @@ pub fn run(
                     "cache={cache} memtables={memtables} query_reserved={} query_rejections={}",
                     query.reserved_bytes, query.rejections
                 )
+            }, move |excess| {
+                let Some(databases) = relieved.upgrade() else { return };
+                match excess {
+                    Some(excess) => {
+                        let before = databases.resources().shed_bytes();
+                        let shed = usize::try_from(excess).unwrap_or(usize::MAX);
+                        let capacity = databases.resources().shed_cache(shed);
+                        if databases.resources().shed_bytes() != before { eprintln!("brainwire memory: above 80% of memory.limit; block cache capacity lowered to {capacity} to give memory back"); }
+                    }
+                    None => {
+                        if databases.resources().shed_bytes() > 0 {
+                            databases.resources().restore_cache();
+                            eprintln!("brainwire memory: back below the warning level; block cache capacity restored");
+                        }
+                    }
+                }
             });
             Some(admission)
         } else {

@@ -597,6 +597,11 @@ impl Databases {
         Arc::clone(&self.query_pool)
     }
 
+    /// The store resources (block cache, memtables) every graph shares.
+    pub fn resources(&self) -> &Resources {
+        &self.resources
+    }
+
     pub fn memory_usage(&self) -> (usize, usize) {
         self.resources.memory_usage()
     }
