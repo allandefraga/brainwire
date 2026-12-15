@@ -2,7 +2,14 @@
 
 ## Unreleased
 
-## 0.40.0-beta.5 — experimental candidate
+## 0.40.0-beta.6 — experimental candidate
+
+The `v0.40.0-beta.5` tag has no release: its verification failed on three
+warehouse tests. The same-row read of a link (a relationship stored on its
+node's own row, read from that row) also applied to warehouse tables, where it
+replaced the grouped self-join with a scan of every row aggregated locally.
+Warehouse tables keep the join. A tag is never moved: beta.6 is beta.5 with
+that fix. Everything listed below for beta.5 is in beta.6.
 
 Known limitations of this release:
 
