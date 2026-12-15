@@ -161,7 +161,7 @@ can rely on, on stored, virtual and hybrid graphs:
 ```mermaid
 flowchart LR
   T["transaction with visibility"] --> RO["read-only, never admin<br/>(writes, ACL stamps, online admin,<br/>housekeeping, db.checkpoint refused)"]
-  T --> N["node: ACL rule AND table axis<br/>(every source table readable)"]
+  T --> N["node: ACL rule AND table axis<br/>(any source table readable)"]
   T --> R["relationship: both ends visible<br/>AND its declared tables readable"]
   N --> O["values, counts, limits, scores,<br/>analytics see visible records only"]
   R --> O
@@ -170,11 +170,16 @@ flowchart LR
 
 - **One rule.** `ReadVisibility::is_visible` decides a node; the DuckDB
   renderer emits the same rule in SQL (a property test checks they agree).
-- **Table axis.** A node is readable only when every one of its `sources` is;
-  table names compare in one canonical form. The axis binds `allow_all` and
-  document grants. A relationship that declares its tables (`acl_sources`
-  stored, `sources` on a virtual edge table or hybrid link) is judged the same
-  way; one that declares none follows its endpoints.
+- **Table axis.** A node is readable when ANY one of its `sources` is (the
+  union of a merged node's tables, as the platform's other backends judge it;
+  owner decision of 2026-12-15, replacing the every-table rule of v0.40.0-beta.6).
+  `*` marks untracked data and is never readable: a node whose only table is
+  `*` is hidden from every table-scoped reader. A node without `sources` is
+  hidden while the axis is engaged, as before. Table names compare in one
+  canonical form. The axis binds `allow_all` and document grants. A
+  relationship that declares its tables (`acl_sources` stored, `sources` on a
+  virtual edge table or hybrid link) is judged the same way; one that declares
+  none follows its endpoints.
 - **No evaluation on hidden rows.** On virtual graphs a filter that can fail
   runs only on visible rows (`CASE WHEN <visibility>`), whatever plan DuckDB
   picks; plain comparisons keep their pushdown.
@@ -188,7 +193,8 @@ flowchart LR
 - **Fail-closed configuration.** A policy that delegates visibility refuses a
   read-only principal without `node_visibility` (or `legacy_unrestricted`).
 
-Not covered: per-property hiding by table (a merged node is hidden instead),
+Not covered: per-property hiding by table (a node merged from a readable and
+a blocked table shows all its properties, the blocked table's included),
 corpus size and average length in full-text scores, schema metadata
 (`db.labels()` and similar list names of hidden data), timing, and the
 unredacted error text of hybrid (stored plus attached) queries.

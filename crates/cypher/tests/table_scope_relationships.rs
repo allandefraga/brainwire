@@ -1,5 +1,5 @@
-//! The table axis on stored graphs: relationships loaded from a blocked table (H2) and nodes
-//! merged from one (H3) are invisible, with their properties.
+//! The table axis on stored graphs: a relationship (H2) or a node merged from several tables is
+//! readable when ANY of its tables is, and invisible with its properties when none is.
 use std::collections::BTreeMap;
 
 use brainwire_core::acl::{ReadVisibility, TableScope};
@@ -116,17 +116,60 @@ fn a_relationship_from_a_blocked_table_is_invisible() {
 }
 
 #[test]
-fn a_node_merged_from_a_blocked_table_is_hidden_with_its_properties() {
+fn a_node_merged_from_several_tables_is_readable_when_any_of_them_is() {
     let (_dir, db) = setup();
+    // c1 comes from crm.customers and finance.credit: one readable table is enough (ANY).
     let v = carla(&["finance.credit"]);
     assert_eq!(
-        read(&db, v.clone(), "MATCH (c:Customer) RETURN c.entity_id"),
-        vec![vec![Out::Value(Value::Str("c2".into()))]]
+        read(
+            &db,
+            v.clone(),
+            "MATCH (c:Customer) RETURN c.entity_id ORDER BY c.entity_id"
+        ),
+        vec![
+            vec![Out::Value(Value::Str("c1".into()))],
+            vec![Out::Value(Value::Str("c2".into()))]
+        ]
     );
+    // No readable table: hidden, with its properties.
+    let v = carla(&["finance.credit", "CRM.Customers"]);
+    assert!(read(&db, v.clone(), "MATCH (c:Customer) RETURN c.entity_id").is_empty());
     assert!(read(
         &db,
         v,
         "MATCH (c:Customer {entity_id:'c1'}) RETURN c.credit_limit"
     )
     .is_empty());
+}
+
+#[test]
+fn a_relationship_from_several_tables_is_readable_when_any_of_them_is() {
+    let (_dir, db) = setup();
+    run(
+        &db,
+        "MATCH (c:Customer {entity_id:'c2'}), (o:Order {entity_id:'o1'})
+         CREATE (c)-[:PAID {amount:1, acl_sources:['finance.payments','sales.orders']}]->(o)
+         CREATE (c)-[:PAID {amount:2, acl_sources:['*']}]->(:Order {entity_id:'o2'})",
+    );
+    run(&db, "CALL db.setNodeAcl({label:'Order',entityId:'o2',allow:['carla'],deny:[],sources:['sales.orders']}) YIELD updated RETURN updated");
+    let amounts = |v: ReadVisibility| {
+        read(
+            &db,
+            v,
+            "MATCH ()-[r:PAID]->() RETURN r.amount ORDER BY r.amount",
+        )
+    };
+    // One readable table: visible; untracked: hidden; the c1 payment comes from one blocked table.
+    assert_eq!(amounts(carla(&["finance.payments"])), vec![vec![int(1)]]);
+    // No readable table: hidden.
+    assert!(amounts(carla(&["finance.payments", "sales.orders"])).is_empty());
+    // An unrestricted reader sees all three.
+    let open = ReadVisibility {
+        allow_all: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        amounts(open),
+        vec![vec![int(1)], vec![int(2)], vec![int(731942)]]
+    );
 }

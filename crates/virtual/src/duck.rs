@@ -514,7 +514,7 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
     // of it applies (the connector branch, its tables, its document sources), as
     // `bw_visible_with` and the recheck read it.
     let has_acl = "(a IS NOT NULL AND list_filter(a, lambda x: x IS NOT NULL) <> ['']::VARCHAR[])";
-    // The table axis: the row has tables (`e`, `sources`) and EVERY one is readable, both
+    // The table axis: ANY of the row's tables (`e`, `sources`) is readable, never `*`, both
     // sides in `canonical_table` form.
     let tables = match &v.table_scope {
         Some(scope) if scope.engaged() => {
@@ -526,9 +526,8 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
             let test = if scope.allow { "" } else { "NOT " };
             let canon = "lower(replace(replace(replace(trim(x), '\"', ''), '`', ''), '/', '.'))";
             format!(
-                "coalesce(len(list_filter(e, lambda x: x IS NOT NULL)) > 0 \
-                 AND len(list_filter(e, lambda x: x IS NOT NULL \
-                 AND NOT ({canon} <> '*' AND {test}list_contains({}, {canon})))) = 0, false) AND ",
+                "coalesce(len(list_filter(e, lambda x: x IS NOT NULL \
+                 AND {canon} <> '*' AND {test}list_contains({}, {canon}))) > 0, false) AND ",
                 lit(&names)
             )
         }
