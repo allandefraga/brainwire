@@ -701,7 +701,19 @@ pub(super) fn run(
         let mut names = BTreeSet::new();
         match name {
             "db.labels" => {
-                names.extend(ctx.catalog.node_types.iter().map(|t| t.label.clone()));
+                // A label whose every table the reader's table scope blocks is not listed (L2).
+                let scope = ctx.visibility.filter(|p| p.tables_engaged());
+                for t in &ctx.catalog.node_types {
+                    let hidden = match scope {
+                        Some(p) => ctx
+                            .txn
+                            .label_hidden(t.id, |tables| p.reads_tables(tables))?,
+                        None => false,
+                    };
+                    if !hidden {
+                        names.insert(t.label.clone());
+                    }
+                }
                 if let Some(run) = ctx.hybrid {
                     names.extend(run.readable_names(true));
                 }

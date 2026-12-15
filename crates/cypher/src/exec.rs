@@ -858,11 +858,39 @@ impl<'db> QueryTransaction<'db> {
                     return Err(error);
                 }
                 self.run_parsed_with(&query, params, source_bytes, explain, whole, finish)
+                    .map_err(|e| self.for_reader(e))
             }
             Err(error) => {
                 self.fail();
                 Err(error.into())
             }
+        }
+    }
+
+    /// Under row visibility, an attached source's error keeps its code, and its text (paths,
+    /// hosts, values of rows the reader cannot see) goes to the server log under an id.
+    fn for_reader(&self, e: ExecError) -> ExecError {
+        const SOURCE_DETAIL: [&str; 5] = [
+            "Neo.ClientError.Statement.TypeError",
+            "Neo.ClientError.Statement.ArithmeticError",
+            "Neo.ClientError.Statement.ArgumentError",
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "Neo.DatabaseError.General.UnknownError",
+        ];
+        match e {
+            ExecError::External { code, message }
+                if self.visibility.is_some() && SOURCE_DETAIL.contains(&code) =>
+            {
+                let id = uuid::Uuid::new_v4();
+                eprintln!("hybrid graph error {id} (restricted reader): {code}: {message}");
+                ExecError::External {
+                    code,
+                    message: format!(
+                        "the attached virtual graph could not run this query (error id {id})"
+                    ),
+                }
+            }
+            e => e,
         }
     }
 
@@ -1449,10 +1477,12 @@ fn execute_clauses_with<T: FromOutput>(
             hybrid,
         };
         return Ok((
+            // The snapshot sequence shows write activity: not for a restricted reader (L2).
             T::from_output(hybrid::explain(
                 &ctx,
                 &plan,
-                txn.snapshot_commit_sequence(),
+                txn.snapshot_commit_sequence()
+                    .filter(|_| visibility.is_none()),
             )?),
             false,
         ));

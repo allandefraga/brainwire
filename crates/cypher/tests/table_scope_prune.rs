@@ -98,3 +98,54 @@ fn a_label_whose_every_table_is_blocked_is_pruned_with_the_same_answer() {
     run(&db, "CALL db.setNodeAcl({label:'Ticket', entityId:'t7', allow:['carla'], deny:[], sources:['*']}) YIELD updated RETURN updated");
     assert_eq!(count(&db, &blocked, QUERIES[0]), 0);
 }
+
+/// Audit L2: `db.labels` leaves out a label the table scope hides, and a restricted EXPLAIN
+/// carries no snapshot sequence.
+#[test]
+fn restricted_metadata_hides_blocked_labels_and_the_snapshot() {
+    let (_dir, db) = setup();
+    let rows = |blocked: &[&str], restricted: bool, query: &str| {
+        let tx = QueryTransaction::begin(&db).unwrap();
+        let mut tx = if restricted {
+            tx.with_read_visibility(ReadVisibility {
+                principals: vec!["carla".into()],
+                table_scope: Some(TableScope {
+                    names: blocked.iter().map(|s| s.to_string()).collect(),
+                    allow: false,
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+        } else {
+            tx
+        };
+        let access = QueryAccess {
+            write: false,
+            instance_admin: false,
+        };
+        tx.run_with_access(query, &BTreeMap::new(), access)
+            .unwrap()
+            .rows
+    };
+    let labels = |blocked: &[&str], restricted| {
+        rows(
+            blocked,
+            restricted,
+            "CALL db.labels() YIELD label RETURN label",
+        )
+        .into_iter()
+        .map(|r| format!("{:?}", r[0]))
+        .collect::<Vec<_>>()
+        .join(",")
+    };
+    assert!(labels(&[], false).contains("Ticket"));
+    let blocked = labels(&["sales.tickets"], true);
+    assert!(
+        !blocked.contains("Ticket") && blocked.contains("User"),
+        "{blocked}"
+    );
+    let snapshot =
+        |restricted| rows(&[], restricted, "EXPLAIN MATCH (u:User) RETURN u")[0][6].clone();
+    assert_ne!(snapshot(false), Out::Value(Value::Null));
+    assert_eq!(snapshot(true), Out::Value(Value::Null));
+}

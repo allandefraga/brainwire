@@ -97,7 +97,8 @@ impl Vended {
                     };
                     let t = api.call(
                         "GET",
-                        &format!("/api/2.1/unity-catalog/tables/{full}"),
+                        // Percent-encoded: a name cannot reach another API path (L4).
+                        &format!("/api/2.1/unity-catalog/tables/{}", form(&full)),
                         None,
                     )?;
                     if let Some(f) = t["data_source_format"].as_str() {
@@ -390,7 +391,7 @@ struct Entra {
     agent: ureq::Agent,
 }
 
-/// `application/x-www-form-urlencoded` escaping.
+/// `application/x-www-form-urlencoded` escaping; also one URL path segment.
 fn form(v: &str) -> String {
     v.bytes()
         .map(|b| match b {

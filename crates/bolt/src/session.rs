@@ -530,7 +530,11 @@ impl<E: QueryEngine> Session<E> {
 
     fn logon(&mut self, auth: &PackValue) -> Vec<Response> {
         let access = match &self.auth {
-            AuthMode::AllowAll => AccessContext::Unrestricted,
+            AuthMode::AllowAll => {
+                // Every session, not only startup: a shared network must not go unnoticed (L5).
+                eprintln!("warning: unauthenticated Bolt session (no server.auth_file): development mode only");
+                AccessContext::Unrestricted
+            }
             AuthMode::Required(policy) => match policy.authenticate(auth) {
                 Ok(principal) => AccessContext::Authenticated(principal),
                 Err(_) => {

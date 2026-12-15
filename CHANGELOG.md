@@ -17,6 +17,12 @@
   order, instead of a point read per node, and judges each distinct ACL row
   once per policy. Count by status over 30M tickets: 18.5 s → 4.2 s
   (unrestricted 2.7 s).
+- **Security (audit L2, L4, L5, M6).** A restricted reader of a hybrid graph
+  gets source errors as a fixed message with an error id. `db.labels()` leaves
+  out labels the reader's table scope hides, and `EXPLAIN` hides the snapshot
+  sequence from restricted readers. Unity table names are percent-encoded in
+  the API path. Development mode (no `server.auth_file`) warns on every Bolt
+  session, not only at startup.
 - **EXPLAIN on stored graphs.** `EXPLAIN <query>` returns the plan without
   running it (before: hybrid graphs only). An anchor shows how it finds its
   nodes, with the property of an index it uses (`IndexEq(status)`), and a

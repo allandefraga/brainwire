@@ -186,15 +186,17 @@ flowchart LR
 - **No counting of hidden records.** `maxCandidates`, `maxNodes` and
   `maxRelationships` count visible records; full-text IDF counts visible
   documents.
-- **Errors.** A restricted reader of a virtual graph receives source,
-  conversion and arithmetic failures as a fixed message with an error id; the
-  detail is in the server log. Statements that carry credentials never echo
+- **Errors.** A restricted reader of a virtual or hybrid graph receives
+  source, conversion and arithmetic failures as a fixed message with an error
+  id; the detail is in the server log. Statements that carry credentials never echo
   their text.
 - **Fail-closed configuration.** A policy that delegates visibility refuses a
   read-only principal without `node_visibility` (or `legacy_unrestricted`).
 
 Not covered: per-property hiding by table (a node merged from a readable and
 a blocked table shows all its properties, the blocked table's included),
-corpus size and average length in full-text scores, schema metadata
-(`db.labels()` and similar list names of hidden data), timing, and the
-unredacted error text of hybrid (stored plus attached) queries.
+corpus size and average length in full-text scores, and timing (a restricted
+read can take longer when more rows are hidden). `db.labels()` leaves out a
+label whose every table the reader's scope blocks, and `EXPLAIN` hides the
+snapshot sequence from a restricted reader; relationship type and property
+names are still listed.

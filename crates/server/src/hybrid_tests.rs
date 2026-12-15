@@ -5646,3 +5646,28 @@ fn warehouse_semi_joins_across_two_warehouses_match_the_oracle() {
         "no grouped key read on Databricks"
     );
 }
+
+/// Audit M6: a restricted reader gets the source error's code with a fixed message; an
+/// unrestricted one keeps the detail.
+#[test]
+fn a_restricted_reader_gets_no_source_error_detail() {
+    let fx = fixture(Kind::File).unwrap();
+    let q = "MATCH (o:Order) RETURN o.entity_id AS o, o.amount / 0 AS m ORDER BY o";
+    let p = BTreeMap::new();
+    let open = run(&fx, "crm", q, &p, None);
+    let Err(ExecError::External { code, message }) = open else {
+        panic!("{open:?}")
+    };
+    assert!(!message.contains("error id"), "{message}");
+    let restricted = readers().into_iter().find_map(|(_, v)| v).unwrap();
+    let hidden = run(&fx, "crm", q, &p, Some(restricted));
+    let Err(ExecError::External {
+        code: c,
+        message: m,
+    }) = hidden
+    else {
+        panic!("{hidden:?}")
+    };
+    assert_eq!(c, code);
+    assert!(m.contains("error id") && !m.contains(&message), "{m}");
+}
