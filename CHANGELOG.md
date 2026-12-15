@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **Read visibility, multi-table rule is ANY.** A node or relationship whose
+  `sources` / `acl_sources` name several tables is readable when the reader can
+  read any one of them (owner decision; beta.6 required all). `*` is still
+  untracked and never readable; an empty or missing list behaves as before.
+- **Memory wedge fixed.** After a large query was rolled back, RSS stayed above
+  the admission threshold and new Bolt connections were refused. The block
+  cache is now an LRU cache that gives memory back at once: above the warning
+  level the server shrinks it (and purges the allocator) every second until
+  RSS clears, then restores it. Long scans (past 4,096 keys) read with
+  readahead and do not fill the cache.
+- **Exact counts.** Per-label and per-type counts are kept on commit.
+  `CALL db.counts()` lists them; `MATCH (n:L) RETURN count(n)` and
+  `MATCH ()-[r:T]->() RETURN count(r)` answer without a scan for an
+  unrestricted reader. `db.storage()` adds `estimatedNodeKeys` and
+  `estimatedEdgeKeys`. A bulk publish or an older store is recounted in the
+  background.
+- **Restricted readers skip blocked labels.** A label none of whose source
+  tables a table-scoped reader can read is pruned from metadata instead of
+  checked node by node. This lifts the beta.6 limitation on large hidden labels.
+- **Light memory defaults.** Detected defaults cap the cache at 2 GiB and the
+  memtables at 256 MiB (hosts without detection: the same, instead of 10 GiB /
+  1 GiB). Explicit values are kept.
+- A node created or merged without an `entity_id` reads it as null; its
+  synthetic `~` key is internal.
+
 ## 0.40.0-beta.6 — experimental candidate
 
 The `v0.40.0-beta.5` tag has no release: its verification failed on three

@@ -23,7 +23,7 @@ Cache uses one quarter of detected memory, at most 2 GiB, query reservations
 one eighth, and memtables one sixteenth, at most 256 MiB. The caps keep a large
 host light: a store larger than memory is read through the operating system's
 page cache, which holds the compressed table files, and the process stays small
-(see [sizing a large store](sizing.md)). Hosts without detection use the same
+(see [sizing a large store](stored-read-performance.md#sizing-a-large-store-light-process-large-disk)). Hosts without detection use the same
 2 GiB / 256 MiB. Explicit values are never capped. **Memtables are charged inside the cache**: do not add
 them again when summing the budgets. Bolt ingress defaults to one eighth,
 capped at 512 MiB. For the 1/2/4 GiB examples, cache + query + ingress budgets
