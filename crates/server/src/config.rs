@@ -2345,6 +2345,7 @@ mod tests {
                 ("BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_POOL_SIZE", "3"),
                 ("BRAINWIRE_SERVER_VIRTUAL_DUCKDB_EXTENSION_DIR", "/ext"),
                 ("BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS", "3"),
+                ("BRAINWIRE_SERVER_QUERY_SPILL_MIB", "64"),
                 ("BRAINWIRE_MEMORY_CACHE", "1GiB"),
                 ("BRAINWIRE_MEMORY_MEMTABLES", "64MiB"),
                 ("BRAINWIRE_MEMORY_QUERY", "128MiB"),
