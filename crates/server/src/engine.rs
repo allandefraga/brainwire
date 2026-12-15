@@ -2401,15 +2401,13 @@ mod tests {
         );
         engine.set_access(AccessContext::Unrestricted).unwrap();
         engine.begin(None).unwrap();
+        // Whole-label counts come from metadata and stream: pull them.
         assert_eq!(
-            engine
-                .run(
-                    None,
-                    "MATCH (c:Customer) RETURN count(*)",
-                    &PackValue::Map(vec![])
-                )
-                .unwrap()
-                .rows,
+            read_rows(
+                &mut engine,
+                "MATCH (c:Customer) RETURN count(*)",
+                &PackValue::Map(vec![])
+            ),
             vec![vec![PackValue::Int(3)]]
         );
         engine.abort().unwrap();
@@ -2571,15 +2569,13 @@ mod tests {
             engine.abort().unwrap();
         }
         engine.begin_read_only(None).unwrap();
+        // Whole-label counts come from metadata and stream: pull them.
         assert_eq!(
-            engine
-                .run(
-                    None,
-                    "MATCH (n:Customer) RETURN count(*)",
-                    &PackValue::Map(vec![])
-                )
-                .unwrap()
-                .rows,
+            read_rows(
+                &mut engine,
+                "MATCH (n:Customer) RETURN count(*)",
+                &PackValue::Map(vec![])
+            ),
             vec![vec![PackValue::Int(0)]]
         );
         engine.commit().unwrap();

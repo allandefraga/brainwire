@@ -1036,6 +1036,8 @@ mod tests {
                 let cf = ALL_CF.into_iter().find(|c| c.name() == name).unwrap();
                 let mut rows = txn.scan_prefix(cf, &[]).unwrap();
                 if cf == Cf::Meta {
+                    // Kept by the committer, recounted after a bulk publish.
+                    rows.retain(|(k, _)| !k.starts_with(crate::counts::PREFIX));
                     for (k, v) in &mut rows {
                         if k.starts_with(b"seq/") || k == b"commit/sequence" {
                             v.clear();

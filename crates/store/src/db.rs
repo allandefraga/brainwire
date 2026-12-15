@@ -383,6 +383,9 @@ impl Database {
                 "typed properties catalog and storage format disagree".into(),
             ));
         }
+        database
+            .committer
+            .init_counts(crate::counts::load(&database.db, sequence)?);
         crate::fulltext::rebuild(&database)?;
         Ok(database)
     }
@@ -583,6 +586,9 @@ pub struct FamilyStorage {
     pub pending_compaction_bytes: Option<u64>,
     /// RocksDB's estimate of the live (not overwritten or deleted) data.
     pub live_data_bytes: Option<u64>,
+    /// RocksDB's estimate of the keys (`rocksdb.estimate-num-keys`): one per node in
+    /// `node`, one per relationship in `out`. Deletions not yet compacted skew it.
+    pub estimated_keys: Option<u64>,
     /// `(level, files, bytes)` for L0..L6.
     pub levels: Vec<(u32, u64, u64)>,
 }
@@ -693,6 +699,7 @@ impl Database {
                 immutable_memtables: int("rocksdb.num-immutable-mem-table")?,
                 pending_compaction_bytes: int("rocksdb.estimate-pending-compaction-bytes")?,
                 live_data_bytes: int("rocksdb.estimate-live-data-size")?,
+                estimated_keys: int("rocksdb.estimate-num-keys")?,
                 levels,
             });
         }
@@ -720,6 +727,9 @@ impl Database {
             build_threads: StoreConfig::for_tests().build_threads(),
             statistics: None,
         };
+        database
+            .committer
+            .init_counts(crate::counts::load(&database.db, sequence).expect("readable counts"));
         crate::fulltext::rebuild(&database).expect("readable test database");
         database
     }

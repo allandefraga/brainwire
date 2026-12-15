@@ -3,6 +3,7 @@
 pub mod alloc;
 pub mod bulk;
 pub mod catalog;
+pub mod counts;
 pub mod db;
 pub mod fulltext;
 pub mod graph;

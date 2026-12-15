@@ -362,7 +362,7 @@ impl QueryAccess {
                 }
                 Clause::Call { name, .. } => match name.as_str() {
                     "db.schema" | "db.indexes" | "db.showIndexes" | "db.commitState"
-                    | "graph.project" | "graph.degree" | "graph.reachable"
+                    | "db.counts" | "graph.project" | "graph.degree" | "graph.reachable"
                     | "graph.shortestPath" | "graph.pagerank" | "graph.wcc" | "graph.scc"
                     | "knowledge.rank" => {}
                     "db.index.fulltext.queryNodes" | "db.index.fulltext.listAvailableAnalyzers" => {
@@ -1391,6 +1391,17 @@ fn execute_clauses_with<T: FromOutput>(
     });
     // Ordinary allow-all reads skip ACL decoding while retaining the write guard above.
     let visibility = visibility.filter(|policy| !policy.sees_everything() || calls_procedure);
+    let counted;
+    let query = match (
+        explain,
+        counted_query(txn, catalog, query, visibility, hybrid)?,
+    ) {
+        (false, Some(answer)) => {
+            counted = answer;
+            &counted
+        }
+        _ => query,
+    };
     let budget = Budget::new(limits, reservation);
     budget.charge(source_bytes)?;
     budget.charge(budget::map_bytes(params))?;
@@ -1467,6 +1478,134 @@ fn execute_clauses_with<T: FromOutput>(
         hybrid,
     };
     finish(txn, &env, &plan)
+}
+
+/// `MATCH (n[:Label]) RETURN count(n)` and `MATCH ()-[r[:TYPE]]->() RETURN count(r)` (or
+/// `count(*)`) answered from the counts the store keeps on commit, as `RETURN <n>`: no scan.
+/// Only for a reader that sees every node, stored names, and a snapshot whose counts are exact
+/// (see `brainwire_store::counts`); anything else runs as written.
+fn counted_query(
+    txn: &Txn<'_>,
+    catalog: &Catalog,
+    query: &Query,
+    visibility: Option<&ReadVisibility>,
+    hybrid: Option<&hybrid::Run>,
+) -> Result<Option<Query>, ExecError> {
+    use crate::ast::{Direction, Expr};
+    let (
+        [Clause::Match {
+            optional: false,
+            patterns,
+            where_: None,
+        }, Clause::Return(projection)],
+        true,
+    ) = (query.clauses.as_slice(), query.unions.is_empty())
+    else {
+        return Ok(None);
+    };
+    let ([pattern], [item]) = (patterns.as_slice(), projection.items.as_slice()) else {
+        return Ok(None);
+    };
+    if visibility.is_some_and(|v| !v.sees_everything())
+        || projection.distinct
+        || projection.star
+        || !projection.order.is_empty()
+        || projection.skip.is_some()
+        || projection.limit.is_some()
+        || pattern.path.is_some()
+        || !pattern.start.props.is_empty()
+    {
+        return Ok(None);
+    }
+    let counted_var = match &item.expr {
+        Expr::CountStar => None,
+        Expr::Call {
+            name,
+            distinct: false,
+            args,
+        } if name == "count" => match args.as_slice() {
+            [Expr::Var(var)] => Some(var.as_str()),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    enum Target<'q> {
+        Nodes(Option<&'q str>),
+        Edges(Option<&'q str>),
+    }
+    let target = match pattern.hops.as_slice() {
+        [] => {
+            if counted_var.is_some_and(|v| pattern.start.var.as_deref() != Some(v)) {
+                return Ok(None);
+            }
+            match pattern.start.labels.as_slice() {
+                [] => Target::Nodes(None),
+                [label] => Target::Nodes(Some(label.as_str())),
+                _ => return Ok(None),
+            }
+        }
+        [(rel, end)] => {
+            if counted_var.is_some_and(|v| rel.var.as_deref() != Some(v))
+                || !pattern.start.labels.is_empty()
+                || !end.labels.is_empty()
+                || !end.props.is_empty()
+                || !rel.props.is_empty()
+                || rel.length.is_some()
+                || rel.direction == Direction::Both
+                || pattern.start.var.is_some() && pattern.start.var == end.var
+            {
+                return Ok(None);
+            }
+            match rel.types.as_slice() {
+                [] => Target::Edges(None),
+                [ty] => Target::Edges(Some(ty.as_str())),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    // An attached graph may hold nodes and relationships of its own.
+    let stored = match target {
+        Target::Nodes(Some(label)) => catalog.node_type(label).is_some(),
+        Target::Edges(Some(ty)) => catalog.edge_type(ty).is_some(),
+        Target::Nodes(None) | Target::Edges(None) => hybrid.is_none(),
+    };
+    if !stored {
+        return Ok(None);
+    }
+    let Some(counts) = txn.counts()? else {
+        return Ok(None);
+    };
+    let n = match target {
+        Target::Nodes(Some(label)) => counts
+            .nodes
+            .get(&catalog.node_type(label).expect("stored label").id)
+            .copied()
+            .unwrap_or(0),
+        Target::Edges(Some(ty)) => counts
+            .edges
+            .get(&catalog.edge_type(ty).expect("stored type").id)
+            .copied()
+            .unwrap_or(0),
+        Target::Nodes(None) => counts.total_nodes(),
+        Target::Edges(None) => counts.total_edges(),
+    };
+    Ok(Some(Query {
+        clauses: vec![Clause::Return(crate::ast::Projection {
+            distinct: false,
+            star: false,
+            items: vec![crate::ast::ReturnItem {
+                expr: Expr::Literal(Value::Int(i64::try_from(n).unwrap_or(i64::MAX))),
+                alias: Some(item.name().to_owned()),
+                text: item.text.clone(),
+            }],
+            order: Vec::new(),
+            skip: None,
+            limit: None,
+            where_: None,
+        })],
+        unions: Vec::new(),
+    }))
 }
 
 /// How a lazy RUN streams a query that runs whole on the attached graph (rule 5).
@@ -1680,8 +1819,14 @@ mod embedded_output_tests {
                 "families",
                 "processRssBytes",
                 "processLimitBytes",
+                "estimatedNodeKeys",
+                "estimatedEdgeKeys",
             ]
         );
+        assert!(matches!(
+            output.rows[0][11],
+            Out::Value(Value::Int(n)) if n >= 0
+        ));
         transaction.rollback();
         let mut transaction = QueryTransaction::begin(&database).unwrap();
         let denied = transaction.run_with_access(

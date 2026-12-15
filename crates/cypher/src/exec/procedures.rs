@@ -16,6 +16,7 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
     match name {
         "db.schema" => Ok(&["version", "nodes", "relationships", "indexesReady"]),
         "db.commitState" => Ok(&["sequence", "tracked", "scope"]),
+        "db.counts" => Ok(&["kind", "name", "count", "exact"]),
         "db.checkpoint" => Ok(&["name", "path", "sequence", "tracked"]),
         "db.setNodeAcl" | "db.setNodeAcls" => Ok(&["updated"]),
         ASSERT_NODE_STATE => Ok(&["matched"]),
@@ -60,6 +61,8 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
             "families",
             "processRssBytes",
             "processLimitBytes",
+            "estimatedNodeKeys",
+            "estimatedEdgeKeys",
         ]),
         "db.memory" => Ok(&[
             "poolLimitBytes",
@@ -307,6 +310,7 @@ pub(super) fn validate(
             | "db.storage"
             | "db.schema"
             | "db.commitState"
+            | "db.counts"
             | "db.labels"
             | "db.relationshipTypes"
             | "db.propertyKeys"
@@ -744,6 +748,12 @@ pub(super) fn run(
             value(Value::Bool(sequence.is_some())),
             value(Value::Str("store_snapshot".into())),
         ])?]);
+    }
+    if name == "db.counts" {
+        return counts(ctx)?
+            .into_iter()
+            .map(|row| bind(row.into_iter().map(value).collect()))
+            .collect();
     }
     if name == "db.storage" {
         return Ok(vec![bind(storage(ctx)?)?]);
@@ -1199,6 +1209,45 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
     Ok(())
 }
 
+/// `db.counts()`: nodes per label and relationships per type, from the counts the store
+/// keeps on commit, never by scanning. While the store holds no exact counts (written by an
+/// older release, or right after a bulk load, until the background recount ends), `count` is
+/// null and `exact` false. Row visibility is not applied, so a restricted reader is refused.
+fn counts(ctx: &Context<'_, '_>) -> Result<Vec<Vec<Value>>, ExecError> {
+    if ctx.visibility.is_some_and(|v| !v.sees_everything()) {
+        return Err(ExecError::Forbidden(
+            "db.counts requires a reader that sees every node",
+        ));
+    }
+    let counts = ctx.txn.counts()?;
+    let int = |n: u64| Value::Int(i64::try_from(n).unwrap_or(i64::MAX));
+    let mut rows = Vec::new();
+    for ty in &ctx.catalog.node_types {
+        let n = counts
+            .as_ref()
+            .map(|c| c.nodes.get(&ty.id).copied().unwrap_or(0));
+        rows.push(("node", ty.label.clone(), n));
+    }
+    for ty in &ctx.catalog.edge_types {
+        let n = counts
+            .as_ref()
+            .map(|c| c.edges.get(&ty.id).copied().unwrap_or(0));
+        rows.push(("relationship", ty.name.clone(), n));
+    }
+    ctx.budget.charge(rows.len() * 256)?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind, name, n)| {
+            vec![
+                Value::Str(kind.into()),
+                Value::Str(name),
+                n.map_or(Value::Null, int),
+                Value::Bool(n.is_some()),
+            ]
+        })
+        .collect())
+}
+
 /// `db.storage()`: the graph's disk footprint and RocksDB state, read from engine properties
 /// and the directory, never from graph records.
 fn storage(ctx: &Context<'_, '_>) -> Result<Vec<Binding>, ExecError> {
@@ -1235,11 +1284,18 @@ fn storage(ctx: &Context<'_, '_>) -> Result<Vec<Binding>, ExecError> {
                     opt(f.pending_compaction_bytes),
                 ),
                 ("liveDataBytes".to_string(), opt(f.live_data_bytes)),
+                ("estimatedKeys".to_string(), opt(f.estimated_keys)),
                 ("levels".to_string(), Value::List(levels)),
             ]))
         })
         .collect::<Vec<_>>();
     ctx.budget.charge(4096 + families.len() * 2048)?;
+    let estimated = |family: &str| {
+        r.families
+            .iter()
+            .find(|f| f.name == family)
+            .and_then(|f| f.estimated_keys)
+    };
     // The process figures of `db.memory`, so one call answers disk and RAM.
     let usage = ctx.budget.pool_usage();
     let process = |n: Option<usize>| n.map_or(Value::Null, |n| int(n as u64));
@@ -1255,6 +1311,8 @@ fn storage(ctx: &Context<'_, '_>) -> Result<Vec<Binding>, ExecError> {
         Value::List(families),
         process(usage.as_ref().and_then(|u| u.process_rss_bytes)),
         process(usage.as_ref().and_then(|u| u.process_limit_bytes)),
+        opt(estimated("node")),
+        opt(estimated("out")),
     ]
     .into_iter()
     .map(value)

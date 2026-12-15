@@ -52,7 +52,9 @@ fn logical(database: &Database) -> Vec<Mutation> {
     for cf in FAMILIES {
         for (key, value) in tx.scan_prefix(cf, &[]).unwrap() {
             if cf == Cf::Meta
-                && (key == b"commit/sequence" || key.starts_with(b"replicated-apply/"))
+                && (key == b"commit/sequence"
+                    || key.starts_with(b"replicated-apply/")
+                    || key.starts_with(b"counts/"))
             {
                 continue;
             }
