@@ -1,8 +1,7 @@
 # Contributing to Brainwire
 
 Bug reports, documentation fixes and focused code changes are welcome.
-Brainwire is an experimental beta; start with a small change whose behavior can
-be explained and verified. Check the [current limits](README.md#current-limits)
+Start with a small change whose behavior you can explain and verify. Check the [current limits](README.md#current-limits)
 before proposing compatibility or performance claims.
 
 ## Report a problem
@@ -56,9 +55,8 @@ python3 -m venv /tmp/brainwire-docs-env
 /tmp/brainwire-docs-env/bin/python scripts/check_docs_site.py /tmp/brainwire-site
 ```
 
-Report skipped or unavailable checks. Benchmark results need a reproducible
-fixture, exact versions, resource settings and limitations; a local result does
-not establish a production guarantee. See [benchmarks](BENCHMARKS.md).
+Report skipped or unavailable checks. When evaluating performance, record the
+fixture, versions, resource settings and limits of the result.
 
 ## Review and releases
 

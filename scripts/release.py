@@ -22,6 +22,7 @@ VERSION_FILES = (
     Path("docs/container.md"),
     Path("docs/orchestrators.md"),
     Path("docs-site/index.html"),
+    Path("docs-site/pt-br.html"),
 )
 MARKER = "brainwire-release-version"
 VERSION_RE = re.compile(
@@ -238,6 +239,7 @@ def updated_files(old: Version, new: Version) -> dict[Path, str]:
         Path("docs/container.md"),
         Path("docs/orchestrators.md"),
         Path("docs-site/index.html"),
+        Path("docs-site/pt-br.html"),
     ):
         result[relative] = replace_marked_versions(result[relative], old_tag, new_tag, relative)
     return result

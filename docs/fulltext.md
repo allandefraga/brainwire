@@ -2,7 +2,7 @@
 
 A full-text index answers "the 10 most relevant tickets for *falha no deploy*"
 inside the database, matching on the same snapshot and under the same per-node
-ACL as every other read; scores use the latest committed corpus statistics (see
+ACL as every other read; scores use reader-specific statistics (see
 [below](#statistics-and-the-snapshot)). The surface is Neo4j's:
 `CREATE FULLTEXT INDEX` and `CALL db.index.fulltext.queryNodes`. The design,
 with the owner decisions, is in
@@ -139,25 +139,16 @@ heap. A restricted reader therefore gets K *visible* results whenever K exist;
 a hidden document never takes a result slot. A reader with no visible match gets
 an empty result.
 
-**Statistics are global, so a restricted reader's scores depend on documents it
-cannot see.** IDF and the average field length are computed over all documents
-in the index, visible or not. A restricted reader can therefore infer
-approximate counts of a term in documents it cannot see (keep one visible
-document that contains a word, watch its score, and the score reveals how many
-hidden documents contain it), never their content or identity. Mitigations:
-`CREATE FULLTEXT INDEX` needs instance admin, and `SHOW INDEXES` reports `documents` and
-`truncatedDocuments` as `null` to a reader under node visibility. A
-`statistics: 'visible'` mode is deferred.
-
 ### Statistics and the snapshot
 
-Which nodes match, and each term's document frequency and term frequencies,
-come from the query's snapshot plus its transaction's own writes. The document
-count and average field lengths come from the latest committed statistics plus
-that transaction's own writes, so a commit that lands after the snapshot can
-move a score slightly, never the set of matches or what the reader may see.
-Snapshot-consistent statistics would need versioned counters and are not worth
-it for a ranking input.
+For restricted readers the engine scans document metadata in the transaction
+snapshot, checks visibility and computes the document count, document
+frequencies and mean field lengths over visible documents. This adds a pass
+over the index even for a rare term. Hidden text cannot change these scores.
+
+Unrestricted readers use the latest committed totals plus their own writes.
+A concurrent commit can move a score without changing the matching nodes.
+`SHOW INDEXES` hides document and truncation counts under node visibility.
 
 ## Analyzers
 
@@ -307,57 +298,3 @@ they were persisted is recounted once on open.
 | `queryRelationships`, multiple labels | yes | refused |
 | Eventually consistent mode | optional | always consistent at commit |
 | Bare `SHOW INDEXES` | lists every index, full-text included | lists scalar and relationship indexes only (kept for older clients); use `SHOW INDEXES YIELD ...` or `db.showIndexes()` |
-
-## Measured against the targets
-
-The targets come from the design. The **measured** column comes from
-`scripts/bench_fulltext.py` at the commit named below, on a release build, as
-`BENCHMARKS.md` requires. A target that was missed stays visible.
-
-Run: 1,000,000 documents, seed 7, release build of the source at `ca9bf9f`,
-with the default `server.fulltext_build_threads` (4 on this host). Machine:
-Apple M5, 10 cores, 32 GiB RAM, Darwin 27.2.0 arm64, on AC power with low power
-mode off, local SSD. The server ran with a 1 GiB block cache, 256 MiB memtables
-and a 512 MiB query pool; its sampled RSS peaked at about 0.76 GB. The host was
-not otherwise idle (a local VM used about one core; load average 3 to 7 during
-the runs). Both size readings follow the same 60 s settle and a server stop.
-Two earlier runs at `7e6f482`, which analyzed on 8 threads, built at 18,246
-and 17,921 docs/s and matched every other row within a few percent. The raw
-report is
-[2026-12-04-fulltext-bm25-1m.json](benchmarks/2026-12-04-fulltext-bm25-1m.json).
-The corpus has 1,572,955,122 bytes of raw title and body text.
-
-| Measure | Target (not a measurement) | Measured | Result |
-| --- | --- | --- | --- |
-| Online build, 1M documents | >= 20,000 docs/s on 8 vCPU, local NVMe | 15,340 docs/s (65.2 s) with the default 4 threads; about 18,000 docs/s with 8 | **Missed**, by 23% at the default and 9% with 8 threads. Inserting about 150 posting keys per document into the memtable is single-threaded and is the largest remaining cost |
-| Write overhead: p95 commit of a 200-token document | <= 2x the same write without the index | 0.57 ms with, 0.34 ms without: 1.68x (p50 0.43 vs 0.26 ms) | Met |
-| Disk: full-text bytes over raw indexed text | <= 1.5x after compaction | 0.71x: the store grew from 0.89 GB to 2.01 GB (+1.12 GB) for 1.57 GB of text | Met. Read after the server stopped, without a forced compaction (no such command exists); a forced full compaction at 200,000 documents gave 0.64x |
-| Rare and mixed queries (2-3 terms, df between 0.01% and 1%), limit 10, warm | p95 <= 20 ms | 2.37 ms (p50 0.79 ms) | Met |
-| Common term (df >= 30%), limit 10, warm | p95 <= 150 ms (MaxScore trigger) | 93.0 ms (p50 77.4 ms); one common plus one rare term: 95.3 ms | Met. Evaluation is exhaustive, so this grows with document frequency; MaxScore stays a V2 item |
-| Restricted reader (10% visible), same queries | p95 <= 2x unrestricted | rare and mixed 1.37x (3.26 vs 2.37 ms); common 0.97x (90.7 vs 93.0 ms); common plus rare 1.06x | Met |
-| Statistics rebuild on open, 1M documents | <= 0.5 s | Opening took 0.54 s with the index and 0.23 s without: 0.30 s more | Met. An upper bound: the difference also includes opening the larger store. The statistics are persisted, so opening reads one key per index |
-| Rank agreement with Neo4j on the fixtures | overlap@10 >= 0.9, reported, not a gate | Not run | No Neo4j instance was available without credentials |
-
-All latencies include the Bolt round trip on the loopback interface and are
-measured by the client. The "without index" commit is a second label with no
-index on the same server, written in alternation. Query samples are 40 rare and
-mixed queries and 20 of each common class, five timed rounds after one warm
-round. Each query returned 10 hits. Loading the 1M documents with their ACLs took 114 s.
-
-An earlier run, at `3847717`, measured 2.40x disk, 5.7 s more on open and a
-2.04x restricted ratio. Most of the disk and the open time was write-ahead log:
-every commit writes the small `meta` family, which rarely flushed and so kept
-every log file alive. The WAL is now capped at twice the memtable budget.
-
-## Run the benchmark
-
-```sh
-cargo build --release --locked -p brainwire-server
-python3 -m venv .venv && .venv/bin/pip install 'neo4j>=5.28,<7'
-.venv/bin/python scripts/bench_fulltext.py --docs 1000000 > fulltext-bench.json
-```
-
-The script creates a temporary store, loads the seeded corpus (Portuguese and
-English, Zipf vocabulary, a title of 8 tokens, a body of about 200 tokens), sets
-node ACLs so that the `reader` principal sees 10% of the documents, and prints
-one JSON report. Do not run anything else heavy while it runs.

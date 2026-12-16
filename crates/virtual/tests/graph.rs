@@ -2695,3 +2695,31 @@ fn an_edge_table_from_a_blocked_table_reads_nothing() {
         2
     );
 }
+
+#[test]
+fn explicit_deny_hides_nodes_and_relationships_even_on_open_connectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = graph_in(dir.path(), SETUP, &mapping_json(true, ""));
+    let reader = ReadVisibility {
+        open_connectors: vec!["c1".into()],
+        ..vis(&["user:a", "user:b"], Some(&["c1"]))
+    };
+    let mut tx = graph.begin(Some(&reader)).unwrap();
+    for q in [
+        "MATCH (c:Customer {customer_id:2}) RETURN c",
+        "MATCH (c:Customer {customer_id:2})-[r:BOUGHT]->(p:Product) RETURN r",
+    ] {
+        assert!(go(&mut tx, q, &[]).unwrap().rows.is_empty());
+    }
+    assert_eq!(
+        go(
+            &mut tx,
+            "MATCH (c:Customer {customer_id:1})-[r:BOUGHT]->(p:Product) RETURN r",
+            &[]
+        )
+        .unwrap()
+        .rows
+        .len(),
+        3
+    );
+}

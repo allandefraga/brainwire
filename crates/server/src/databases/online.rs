@@ -7,12 +7,13 @@ use brainwire_virtual::credentials::{self, Credentials};
 use brainwire_virtual::duck::DuckOptions;
 use brainwire_virtual::graph::VirtualGraph;
 use brainwire_virtual::hybrid::{self, HybridDefinition, Opener};
-use brainwire_virtual::mapping::VirtualMapping;
+use brainwire_virtual::mapping::{SourceSpec, VirtualMapping};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-type Creds = Arc<RwLock<BTreeMap<String, Credentials>>>;
+type BoundCredentials = (SourceSpec, Credentials);
+type Creds = Arc<RwLock<BTreeMap<String, BoundCredentials>>>;
 
 #[derive(Default)]
 pub(super) struct Online {
@@ -38,7 +39,8 @@ fn open_graph(
         .read()
         .unwrap_or_else(|p| p.into_inner())
         .get(name)
-        .cloned();
+        .filter(|(source, _)| source == &mapping.source)
+        .map(|(_, secret)| secret.clone());
     let online = mapping.credentials.is_some();
     let needs = mapping.source.needs_credentials();
     VirtualGraph::open_with_cache(name, mapping, options, Some(cache_root)).map_err(|e| {
@@ -88,7 +90,7 @@ impl Online {
             .remove(name);
     }
 
-    fn credentials(&self, name: &str) -> Option<Credentials> {
+    fn credentials(&self, name: &str) -> Option<BoundCredentials> {
         self.credentials
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -96,7 +98,7 @@ impl Online {
             .cloned()
     }
 
-    fn set_credentials(&self, name: &str, credentials: Option<Credentials>) {
+    fn set_credentials(&self, name: &str, credentials: Option<BoundCredentials>) {
         let mut all = self.credentials.write().unwrap_or_else(|p| p.into_inner());
         match credentials {
             Some(c) => all.insert(name.to_string(), c),
@@ -295,31 +297,30 @@ impl Databases {
         {
             return Ok("unchanged".into());
         }
-        let mut credentials = self.online.credentials(name);
-        let kind = VirtualMapping::from_json(mapping)
+        let source = VirtualMapping::from_json(mapping)
             .map_err(|e| e.to_string())?
-            .source
-            .kind();
-        // Credentials belong to one kind of source: a replacement of another kind drops them.
-        if previous.is_some_and(|p| p.source.kind() != kind) {
-            credentials = None;
-        }
+            .source;
+        // A replacement may never reuse a secret on another destination.
+        let credentials = self
+            .online
+            .credentials(name)
+            .filter(|(bound, _)| bound == &source);
         let (parsed, report) = crate::admin::checked_mapping(
             &self.data_dir,
             name,
             mapping,
             None,
             options,
-            credentials.as_ref(),
+            credentials.as_ref().map(|(_, secret)| secret),
             true,
         )?;
-        self.online.set_credentials(name, credentials);
         if replace {
             brainwire_virtual::catalog::replace(&self.data_dir, name, &parsed)
         } else {
             brainwire_virtual::catalog::save(&self.data_dir, name, &parsed)
         }
         .map_err(|e| e.to_string())?;
+        self.online.set_credentials(name, credentials);
         let status = if report.is_some() {
             self.serve(name, parsed)
         } else {
@@ -403,6 +404,10 @@ impl Databases {
         let mapping = brainwire_virtual::catalog::load_one(&self.data_dir, name)
             .map_err(|e| e.to_string())?;
         let given = credentials::parse(mapping.source.kind(), values)?;
+        credentials::check_endpoints(
+            &mapping.source,
+            &std::env::var("BRAINWIRE_CREDENTIAL_ENDPOINTS").unwrap_or_default(),
+        )?;
         // Kept only if the source opens and checks with them (a warehouse logs in on its first
         // statement, so opening alone proves nothing).
         brainwire_virtual::duck::DuckSource::open_with(
@@ -413,6 +418,7 @@ impl Databases {
         )
         .and_then(|source| brainwire_virtual::check::check_source(&mapping, &source))
         .map_err(|e| format!("virtual graph {name}: the credentials did not open it: {e}"))?;
+        let given = (mapping.source.clone(), given);
         let trial: Creds = Arc::new(RwLock::new(BTreeMap::from([(
             name.to_string(),
             given.clone(),

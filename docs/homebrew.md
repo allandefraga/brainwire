@@ -12,7 +12,7 @@ stops or is replaced. [Docker guide](container.md)
 ## Install with Homebrew
 
 The public [Homebrew tap](https://github.com/allandefraga/homebrew-brainwire)
-currently installs the experimental `v0.24.0-beta.2` CLI from source, along
+builds the CLI from source, along
 with a sample ontology. It needs Apple Command Line Tools or Xcode and may
 take several minutes to compile. There are no prebuilt bottles yet.
 

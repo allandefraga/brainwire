@@ -175,6 +175,8 @@ pub struct Translation {
     pub columns: Vec<OutputColumn>,
     /// Warehouse sources: the scans that fill the temp tables `sql` reads.
     pub scans: Vec<crate::pushdown::Scan>,
+    /// A local reduction can collapse many warehouse rows into a small result.
+    pub reduce_locally: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -1071,6 +1073,7 @@ struct Cx<'a> {
     /// variables the pattern reused as `(name, alias of the inner copy)`.
     outer: Vec<(String, Var<'a>)>,
     corr: Vec<(String, String)>,
+    reduce_locally: bool,
     agg_allowed: bool,
     in_agg: bool,
     /// Quantifier variables bound to the one label of `labels(n)` (`any(l IN labels(n) WHERE
@@ -1158,6 +1161,7 @@ pub fn translate(
         dual: false,
         outer: vec![],
         corr: vec![],
+        reduce_locally: false,
         agg_allowed: false,
         in_agg: false,
         consts: vec![],
@@ -1220,6 +1224,7 @@ pub fn translate(
         sql,
         binds,
         columns,
+        reduce_locally: cx.reduce_locally && !scans.is_empty(),
         scans,
     })
 }
@@ -4563,6 +4568,7 @@ impl<'a> Cx<'a> {
             }
         }
         let grouping = fields.iter().any(|(_, e, _)| e.has_aggregate());
+        self.reduce_locally |= grouping || p.limit.is_some();
         self.agg_allowed = true;
         let mut items: Vec<SelectItem> = vec![];
         let mut group_by: Vec<SqlExpr> = vec![];

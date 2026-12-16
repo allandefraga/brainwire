@@ -25,7 +25,7 @@ memory budget in front, the rest of the graph on disk.
   blocks are partitioned and live in the cache; a read loads only the
   partitions it touches. This bounds memory; it is not a speedup (on the
   benchmark below the storage options made no measurable difference in
-  latency). The cache is an LRU cache (since 0.40.0-beta.7; HyperClockCache
+  latency). The cache is an LRU cache (since 0.40.0; HyperClockCache
   before), because lowering its capacity under memory pressure evicts at once.
   High priority puts these blocks in the LRU's high-priority pool.
 - **Bloom filters on upper levels only** (10 bits per key, whole key). The last
@@ -95,28 +95,14 @@ The OS page cache also holds recently read SST files. It is not part of the
 process RSS budget and the kernel reclaims it under pressure; on a machine
 whose RAM is smaller than the data, reads that miss both caches go to disk.
 
-## Measured effect
+## Counts and restricted scans
 
-Synthetic graph of 4M nodes and 4M relationships, about 590 MB of SST data,
-three interleaved rounds per configuration. The whole store fit in the OS
-page cache, so a block-cache miss cost decompression, not disk I/O:
-**disk-bound latency was not measured**, and the 8 GiB recipe above is sized
-from the formats, not from a run at that scale.
-
-Label scans that read properties got 2.3–5 times faster for unrestricted and
-ACL-restricted readers, at 64 MiB and at 1 GiB of cache; the gain comes from
-the scan-bytes change, not from the table options. A 1,000-id read of 22
-columns by entity id got 1.6–1.8 times faster unrestricted and 3.5 times
-faster for a restricted reader. Label counts, batched
-1-hop lookups and keyset pages did not change measurably. Every query returned
-identical rows. Table and script: [stored-read benchmark](../benchmarks/stored-reads/README.md).
-
-Since 0.40.0-beta.7, whole-label counts come from exact metadata, and a label
+Whole-label counts come from exact metadata, and a label
 whose every source table the reader cannot read is skipped without a scan. A
 restricted reader still checks one ACL row per scanned node, but reads those
 rows in id order beside the node rows instead of one lookup each.
 
-### Large group-bys, DISTINCT and top-k (0.40.0-beta.7)
+## Large group-bys, DISTINCT and top-k
 
 When a grouping, a `DISTINCT` or an `ORDER BY ... LIMIT` outgrows its share of
 `memory.query`, it now writes partial results to temporary files under
@@ -126,17 +112,6 @@ times out, and at startup. `server.query_spill_mib` caps the total size on
 disk (16 GiB by default; 0 turns spilling off, which brings back the refusal).
 What still has to fit in memory: one group's `collect()` list or `DISTINCT`
 set, and the result itself.
-
-Synthetic graph of 5M users, 30M tickets and 55M relationships (1.8 GB of SST
-data), one run each:
-
-| Query | Before | After |
-| --- | --- | --- |
-| top 5 users by ticket count, `memory.query` 1.5 GiB | refused | 50.7 s, 1.15 GiB peak |
-| same, `memory.query` 256 MiB | refused | 40.1 s, 194 MiB peak |
-| same, in memory at 8 GiB (reference) | 158 s, 7.6 GiB peak | (unchanged) |
-| restricted reader, ticket count by status | 18.5 s | 4.2 s (unrestricted: 2.7 s) |
-| restricted reader, range filter on tickets | 17.3 s | 3.6 s |
 
 `EXPLAIN <query>` now works on stored graphs too: it returns the plan without
 running it, and shows how each pattern finds its nodes (`Scan`, `EntityEq`,
@@ -152,7 +127,7 @@ flowchart LR
 ```
 
 The process stays small; the data lives on disk, and the operating system
-caches what is hot. Recommended for a store from hundreds of GB to several TB:
+caches what is hot. Use these settings as a starting point and test them with your data and queries.
 
 | Setting | Value | Why |
 | --- | --- | --- |

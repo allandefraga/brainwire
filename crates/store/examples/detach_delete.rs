@@ -174,7 +174,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         COLUMN_FAMILIES,
     )?;
     for family in COLUMN_FAMILIES {
-        raw.flush_cf(raw.cf_handle(family).ok_or("missing family")?)?;
+        raw.flush_cf(&raw.cf_handle(family).ok_or("missing family")?)?;
     }
     drop(raw);
     let database = Database::open(directory.path(), &resources)?;

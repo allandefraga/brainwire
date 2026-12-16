@@ -1545,6 +1545,17 @@ mod warehouse {
     }
 
     #[test]
+    fn warehouse_local_reductions_can_read_past_the_input_cap() {
+        for q in [
+            "MATCH (c:Customer) RETURN c.name ORDER BY c.name LIMIT 2",
+            "MATCH (c:Customer) RETURN count(DISTINCT c.name)",
+        ] {
+            assert!(wh(q, &[], true).reduce_locally);
+        }
+        assert!(!wh("MATCH (c:Customer) RETURN c.name", &[], true).reduce_locally);
+    }
+
+    #[test]
     fn a_plain_limit_over_a_join_fetches_a_first_batch_of_its_first_table() {
         let t = wh(
             "MATCH (a)-[r:BOUGHT]->(b) RETURN labels(a) AS la, labels(b) AS lb, keys(r) AS k LIMIT $n",

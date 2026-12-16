@@ -213,7 +213,40 @@ pub(super) fn run(
             .saturating_add(query.terms.len() * REFILL * REFILL_BYTES),
     )?;
     let id = query.index.id;
-    let stats = ctx.txn.fulltext_stats(id);
+    let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+    let stats = if restricted {
+        use brainwire_store::fulltext::{decode_doc, index_prefix, FieldStats, IndexStats};
+        let mut stats = IndexStats {
+            fields: vec![FieldStats::default(); MAX_FIELDS],
+            ..Default::default()
+        };
+        let mut prefix = index_prefix(id);
+        prefix.push(b'd');
+        ctx.txn
+            .visit_prefix::<ExecError>(Cf::Idx, &prefix, |key, bytes| {
+                ctx.budget.tick()?;
+                if graph::indexed_visible(ctx, key_node(key)?)? {
+                    let _scope = ctx.budget.scope();
+                    ctx.budget.charge(bytes.len().saturating_mul(8))?;
+                    let doc = decode_doc(bytes)?;
+                    if !doc.lengths.is_empty() {
+                        stats.documents += 1;
+                    }
+                    for (field, len) in doc.lengths {
+                        let f = stats
+                            .fields
+                            .get_mut(usize::from(field))
+                            .ok_or_else(|| StoreError::Corrupt("invalid fulltext field".into()))?;
+                        f.documents += 1;
+                        f.length += u64::from(len);
+                    }
+                }
+                Ok(())
+            })?;
+        stats
+    } else {
+        ctx.txn.fulltext_stats(id)
+    };
     let avgdl: Vec<f64> = stats
         .fields
         .iter()
@@ -247,8 +280,7 @@ pub(super) fn run(
     for &i in &positive {
         let mut df = 0u64;
         // A restricted reader's IDF counts the documents it can see: a hidden document with
-        // the term would otherwise move its scores (M3). The corpus size stays the upper bound.
-        let restricted = ctx.visibility.is_some();
+        // the term would otherwise move its scores (M3).
         ctx.txn
             .visit_prefix::<ExecError>(Cf::Idx, &cursors[i].prefix, |key, _| {
                 if !restricted || graph::indexed_visible(ctx, key_node(key)?)? {

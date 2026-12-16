@@ -122,6 +122,80 @@ pub fn parse(kind: &str, map: &BTreeMap<String, String>) -> Result<Credentials, 
     }
 }
 
+/// Validate mapping-selected destinations before accepting online secrets.
+/// Loopback is the local development default. An explicit list replaces it.
+pub fn check_endpoints(source: &crate::mapping::SourceSpec, allowed: &str) -> Result<(), String> {
+    use crate::mapping::{is_loopback, unity_host, SourceSpec};
+    let check = |host: &str, port: u16| {
+        let name = format!("{host}:{port}");
+        if (allowed.trim().is_empty() && is_loopback(host))
+            || allowed
+                .split(',')
+                .any(|entry| entry.trim().eq_ignore_ascii_case(&name))
+        {
+            Ok(())
+        } else {
+            Err("destination is outside BRAINWIRE_CREDENTIAL_ENDPOINTS".to_owned())
+        }
+    };
+    let address = |host: &str, default: u16| match host.rsplit_once(':') {
+        Some((name, port)) => check(
+            name,
+            port.parse()
+                .map_err(|_| "invalid credential endpoint port")?,
+        ),
+        None => check(host, default),
+    };
+    match source {
+        SourceSpec::Redshift { host, port, .. } => return check(host, *port),
+        SourceSpec::Unity { host, .. } => {
+            let (scheme, h) = unity_host(host).map_err(|e| e.to_string())?;
+            address(h, if scheme == "http" { 80 } else { 443 })?;
+        }
+        SourceSpec::Databricks { host, .. } => address(host, 443)?,
+        SourceSpec::DuckLake { catalog, .. } => {
+            let catalog = catalog.strip_prefix("ducklake:").unwrap_or(catalog);
+            if let Some(pg) = catalog.strip_prefix("postgres:") {
+                // Restrict online secrets to a single, unambiguous libpq host.
+                let bad="use a single PostgreSQL host and simple key=value options for online credentials";
+                let mut fields = BTreeMap::new();
+                for item in pg.split_ascii_whitespace() {
+                    let (key, value) = item.split_once('=').ok_or(bad)?;
+                    if !matches!(
+                        key,
+                        "host" | "port" | "user" | "dbname" | "sslmode" | "connect_timeout"
+                    ) || value.is_empty()
+                        || !value
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                        || fields.insert(key, value).is_some()
+                    {
+                        return Err(bad.into());
+                    }
+                }
+                check(
+                    fields.get("host").ok_or(bad)?,
+                    fields
+                        .get("port")
+                        .unwrap_or(&"5432")
+                        .parse()
+                        .map_err(|_| bad)?,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    if let SourceSpec::Unity { s3: Some(s), .. }
+    | SourceSpec::Files { s3: Some(s), .. }
+    | SourceSpec::DuckLake { s3: Some(s), .. } = source
+    {
+        if let Some(endpoint) = &s.endpoint {
+            address(endpoint, if s.use_ssl == Some(false) { 80 } else { 443 })?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +222,58 @@ mod tests {
         assert!(parse("ducklake", &map(&[("s3_access_key_id", "k")])).is_err());
         assert!(parse("ducklake", &map(&[("pg_password", "p")])).is_ok());
         assert!(parse("duckdb", &map(&[])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use crate::mapping::SourceSpec;
+
+    #[test]
+    fn online_secrets_require_exact_destinations() {
+        let source = |host: &str| SourceSpec::Redshift {
+            host: host.into(),
+            port: 5439,
+            database: "db".into(),
+            user: "reader".into(),
+            tables: Default::default(),
+        };
+        assert!(check_endpoints(&source("db.example"), "db.example:5439").is_ok());
+        assert!(check_endpoints(&source("db.example"), "db.example:443").is_err());
+        assert!(check_endpoints(&source("db.example.invalid"), "db.example:5439").is_err());
+        let lake = |catalog: &str| SourceSpec::DuckLake {
+            catalog: catalog.into(),
+            data_path: None,
+            snapshot: crate::mapping::SnapshotSpec::Latest,
+            s3: None,
+        };
+        for extra in [
+            " host=other",
+            " hostaddr=192.0.2.1",
+            " service=other",
+            " port=2 port=5432",
+        ] {
+            assert!(check_endpoints(
+                &lake(&format!("postgres:host=db.example{extra}")),
+                "db.example:5432"
+            )
+            .is_err());
+        }
+        assert!(check_endpoints(
+            &lake("postgres:host=db.example dbname=test"),
+            "db.example:5432"
+        )
+        .is_ok());
+        let files = SourceSpec::Files {
+            tables: Default::default(),
+            region: None,
+            s3: Some(crate::mapping::S3Spec {
+                endpoint: Some("objects.example:9000".into()),
+                ..Default::default()
+            }),
+        };
+        assert!(check_endpoints(&files, "").is_err());
+        assert!(check_endpoints(&files, "objects.example:9000").is_ok());
     }
 }

@@ -1,7 +1,7 @@
 # Index relationship properties
 
 Use an experimental relationship property index to find edges by a value such
-as an event timestamp. Indexes are available on opted-in standalone stores.
+as an event timestamp. Indexes are available on standalone stores.
 
 For a relationship type with immutable merge keys, an index on one of its key
 properties can also narrow the search used by `MERGE`. Wait until the index is
@@ -9,29 +9,18 @@ ready first. If no eligible index is ready, `MERGE` scans the endpoint pair.
 The indexed path still checks the complete key and the current catalog; it is
 not a constant-time guarantee.
 
-## Enable on a standalone server
+## Before the first declaration
 
-Take a backup before enabling this option and verify that you can reopen it.
-For an evaluation, start with a separate data directory or a disposable copy.
+Back up the graph and test a restore. The first valid relationship index
+declaration creates the RocksDB column family `relationship_index_v1`.
+Creating the family is a physical change. A later rollback or dropping the
+last index does not remove it. Opening a graph alone leaves its format intact.
+The legacy server setting no longer upgrades every graph on startup.
 
-```sh
-BRAINWIRE_SERVER_RELATIONSHIP_INDEXES=true brainwire serve
-```
-
-The equivalent setting in `brainwire.toml` is:
-
-```toml
-[server]
-relationship_indexes = true
-```
-
-The setting defaults to false. On startup the server creates the
-`relationship_index_v1` RocksDB column family in each graph it opens, including
-existing graphs. It also creates it in graphs opened later. The format change
-persists after you turn the setting off or drop the last index. Older binaries
-that lack this column family refuse to open the upgraded graph. To return to
-an older binary, use a backup taken before activation. A checkpoint taken
-after activation includes the new format. Quorum replicas refuse it.
+Bulk loading a keyed relationship writes the forward and reverse entries for
+its final property values. A checkpoint includes the family. Older binaries
+and quorum replicas reject the upgraded graph. Restore the earlier backup to
+return to a binary without this format.
 
 ## Create, inspect and drop an index
 

@@ -247,8 +247,12 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
         .saturating_mul(yield_count.saturating_add(1));
     ctx.budget.charge(bytes)?;
 
+    let visible = super::visible_schema(ctx)?;
     let mut nodes = Vec::with_capacity(ctx.catalog.node_types.len());
     for ty in &ctx.catalog.node_types {
+        if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {
+            continue;
+        }
         ctx.budget.check_deadline()?;
         let mut props = vec![Value::Str("entity_id".into())];
         for column in &ty.columns {
@@ -296,6 +300,12 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
     for ty in &ctx.catalog.edge_types {
         ctx.budget.check_deadline()?;
         for &(source, target) in &ty.signatures {
+            if visible
+                .as_ref()
+                .is_some_and(|v| !v.edges.contains(&(ty.id, source, target)))
+            {
+                continue;
+            }
             ctx.budget.check_deadline()?;
             let mut props = Vec::new();
             for column in &ty.columns {

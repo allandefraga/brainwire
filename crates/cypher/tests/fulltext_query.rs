@@ -446,10 +446,10 @@ fn hidden_documents_never_take_a_result_slot() {
 /// M3: a restricted reader's scores do not tell whether hidden documents hold a term.
 #[test]
 fn hidden_documents_with_a_term_do_not_move_a_restricted_score() {
-    let score = |hidden_word: &str| {
+    let score = |hidden_word: &str, count: usize| {
         let (_dir, db) = open();
         let mut docs = vec![("v".to_string(), "acme merger".to_string())];
-        docs.extend((0..5).map(|i| (format!("h{i}"), format!("{hidden_word} memo"))));
+        docs.extend((0..count).map(|i| (format!("h{i}"), format!("{hidden_word} memo"))));
         let refs: Vec<(&str, &str, &str)> = docs
             .iter()
             .map(|(id, title)| (id.as_str(), title.as_str(), ""))
@@ -460,9 +460,11 @@ fn hidden_documents_with_a_term_do_not_move_a_restricted_score() {
         let query = "CALL db.index.fulltext.queryNodes('tickets', 'acme merger') YIELD node, score RETURN node.entity_id, score";
         hits_of(restricted(&db, alice(), query).unwrap())
     };
-    let (with, without) = (score("merger"), score("plain"));
+    let (with, without) = (score("merger", 5), score("plain", 5));
     assert_eq!(with.len(), 1);
     assert_eq!(with, without);
+    assert_eq!(with, score("a much longer hidden text", 12));
+    assert_eq!(with, score("", 0));
 }
 
 #[test]

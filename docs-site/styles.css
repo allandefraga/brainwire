@@ -267,11 +267,6 @@ p code { background: #eef1f6; border-color: #d9dde5; }
 .use-case-list code { color: #315bad; }
 kbd { color: #244da8; border-color: #aab7cf; }
 .skip { color: #fff; }
-.hero-graph { margin: 32px 0 0; padding: 22px; border: 1px solid var(--line); border-radius: 10px; background: #eef0f4; }
-.hero-graph svg { display: block; width: 100%; height: auto; }
-.hero-graph img { display: block; width: 100%; height: auto; }
-.hero-graph video { display: block; width: 100%; height: auto; border-radius: 6px; background: #f0f3fc; }
-.hero-graph figcaption { margin-top: 12px; padding-top: 10px; }
 
 /* Mermaid diagrams in guides render on a light card in both color schemes. */
 .guide-content pre.mermaid { background: #fff; color: #1b2a22; padding: 16px; text-align: center; font: 13px/1.4 var(--mono); }

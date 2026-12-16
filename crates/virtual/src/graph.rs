@@ -398,13 +398,8 @@ impl VirtualTxn {
                 }
             }
         };
-        let t = translate(
-            query,
-            mapping,
-            params,
-            &self.mapped_options(extra, stored_keys, key_values, stored_var),
-        )
-        .map_err(translate_error)?;
+        let mut options = self.mapped_options(extra, stored_keys, key_values, stored_var);
+        let mut t = translate(query, mapping, params, &options).map_err(translate_error)?;
         if !fields_of(&fields(&t)) {
             return Ok(fields(&t));
         }
@@ -415,9 +410,13 @@ impl VirtualTxn {
                 deadline,
                 cancel: control.cancel.as_deref(),
             };
-            if let Err(e) =
-                self.txn
-                    .load_scans(&t.scans, &t.sql, &t.binds, &stop, Some(control.lease))
+            if let Err(e) = self
+                .txn
+                .redshift_reduction(&mut t, &stop, |table, col| {
+                    options.array_columns.entry(table).or_default().insert(col);
+                    translate(query, mapping, params, &options).map_err(translate_error)
+                })
+                .and_then(|_| self.txn.load_scans(&t, &stop, Some(control.lease)))
             {
                 self.restart_source();
                 return Err(self.source_error(e, deadline));
@@ -545,14 +544,15 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// The five ACL columns (`allow`, `deny`, `connector_ids`, `source_table`, `sources`) as
 /// `bw_visible` reads them: a NULL `allow`, or one that is exactly `['']` once NULL elements
-/// drop, is a row without ACL; NULL lists are empty and an empty `source_table` is none.
+/// drop, retains only explicit denies; NULL lists are empty and an empty `source_table` is none.
 pub(crate) fn acl_of(a: &[Value]) -> Option<NodeAcl> {
-    if matches!(a[0], Value::Null) {
-        return None;
-    }
     let allow = strings(&a[0]);
-    if allow == [""] {
-        return None;
+    if matches!(a[0], Value::Null) || allow == [""] {
+        let deny = strings(&a[1]);
+        return (!deny.is_empty()).then_some(NodeAcl {
+            deny,
+            ..Default::default()
+        });
     }
     let source_table = match &a[3] {
         Value::Str(s) if !s.is_empty() => Some(s.clone()),
@@ -856,7 +856,7 @@ impl VirtualTxn {
                 e => VirtualError::Procedure(e),
             });
         }
-        let options = TranslateOptions {
+        let mut options = TranslateOptions {
             visibility_filter: self.visibility.is_some(),
             visibility: self.visibility.clone(),
             snapshot: self.txn.snapshot(),
@@ -874,7 +874,7 @@ impl VirtualTxn {
             decimal_columns: g.decimal_columns.clone(),
             ..Default::default()
         };
-        let t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;
+        let mut t = translate(&parsed, &g.mapping, params, &options).map_err(translate_error)?;
         if !explain {
             if !t.scans.is_empty() {
                 let cancel = budget.cancellation();
@@ -886,7 +886,11 @@ impl VirtualTxn {
                 let deadline = budget.deadline();
                 if let Err(e) = self
                     .txn
-                    .load_scans(&t.scans, &t.sql, &t.binds, &stop, Some(&lease))
+                    .redshift_reduction(&mut t, &stop, |table, col| {
+                        options.array_columns.entry(table).or_default().insert(col);
+                        translate(&parsed, &g.mapping, params, &options).map_err(translate_error)
+                    })
+                    .and_then(|_| self.txn.load_scans(&t, &stop, Some(&lease)))
                 {
                     self.restart_source();
                     return Err(self.source_error(e, deadline));

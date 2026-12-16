@@ -189,15 +189,16 @@ impl ReadVisibility {
     }
 
     /// True when [`Self::is_visible`] holds for every node whatever its ACL:
-    /// `allow_all` with no `deny_all`, no document grants and no table axis to enforce.
+    /// No principal can match a deny, and no document or table checks apply.
     pub fn sees_everything(&self) -> bool {
         self.allow_all
+            && self.principals.is_empty()
             && !self.deny_all
             && self.knowledge_grants.is_none()
             && !self.tables_engaged()
     }
 
-    /// Exact ENTRY AND (OPEN OR row ACL), with authoritative document grants.
+    /// A matching deny takes precedence over every positive grant.
     /// Callers validate metadata before evaluating; absent metadata is row-denied.
     pub fn is_visible(&self, acl: Option<&NodeAcl>, has_document_id: bool) -> bool {
         if self.deny_all {
@@ -205,6 +206,9 @@ impl ReadVisibility {
         }
         let empty = NodeAcl::default();
         let acl = acl.unwrap_or(&empty);
+        if overlap(&self.principals, &acl.deny) {
+            return false;
+        }
         if let Some(grants) = &self.knowledge_grants {
             if acl
                 .allow
@@ -229,7 +233,7 @@ impl ReadVisibility {
         if self.principals.is_empty() {
             return false;
         }
-        let row = overlap(&self.principals, &acl.allow) && !overlap(&self.principals, &acl.deny);
+        let row = overlap(&self.principals, &acl.allow);
         let Some(allowed) = &self.allowed_connectors else {
             return row;
         };
@@ -274,6 +278,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_deny_disables_the_allow_all_shortcut() {
+        let reader = ReadVisibility {
+            allow_all: true,
+            principals: values(&["user", "team"]),
+            ..Default::default()
+        };
+        let acl = NodeAcl {
+            allow: values(&["team"]),
+            deny: values(&["user"]),
+            ..Default::default()
+        };
+        assert!(!reader.sees_everything());
+        assert!(!reader.is_visible(Some(&acl), false));
+    }
+
+    #[test]
     fn truth_table_preserves_entry_open_deny_and_missing_provenance() {
         let mut acl = NodeAcl {
             allow: values(&["user"]),
@@ -290,7 +310,7 @@ mod tests {
         assert!(!policy.is_visible(Some(&acl), false));
         policy.allowed_connectors = Some(values(&["jira"]));
         policy.open_connectors = values(&["jira"]);
-        assert!(policy.is_visible(Some(&acl), false));
+        assert!(!policy.is_visible(Some(&acl), false));
         acl.connector_ids.push("closed".into());
         assert!(!policy.is_visible(Some(&acl), false));
         acl.connector_ids = values(&["JIRA"]);
@@ -559,6 +579,7 @@ mod tests {
                                     };
                                     let row = principals && allow && !deny;
                                     let expected = principals
+                                        && !deny
                                         && match admitted {
                                             None => row,
                                             Some(_) if provenance == 0 => !strict && row,

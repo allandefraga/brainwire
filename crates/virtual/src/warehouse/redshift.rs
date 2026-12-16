@@ -444,10 +444,10 @@ fn bounded<T: Send + 'static>(
                         off_runtime(move || drop(client));
                         Err(e)
                     }
-                }
+                };
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(src("redshift: the connection thread ended unexpectedly"))
+                return Err(src("redshift: the connection thread ended unexpectedly"));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -475,7 +475,7 @@ fn bounded<T: Send + 'static>(
                 }
             }
             Some((_, at)) if at.elapsed() >= CANCEL_GRACE => {
-                return Err(fired.take().expect("matched").0)
+                return Err(fired.take().expect("matched").0);
             }
             Some(_) => {}
         }
@@ -518,6 +518,25 @@ fn qualified(remote: &str) -> String {
         .map(quote_ident)
         .collect::<Vec<_>>()
         .join(".")
+}
+
+// A quoted token is an entire array element only in this restricted JSON
+// grammar. No escapes, nested values, or quoted delimiters can occur.
+pub(super) const CANONICAL_LIST: &str =
+    r#"^ *[[] *("[A-Za-z0-9_:@.-]+" *(, *"[A-Za-z0-9_:@.-]+" *)*)?[]] *$"#;
+
+pub(super) fn check_list(table: &str, column: &str) -> String {
+    let c = quote_ident(column);
+    format!(
+        "SELECT 1 FROM {} WHERE {c} IS NOT NULL AND {c} !~ '{CANONICAL_LIST}' LIMIT 1",
+        qualified(table)
+    )
+}
+
+pub(super) fn simple_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_:@.-".contains(&b))
 }
 
 /// The scan's statement; `explain` writes `$n` placeholders for values. The second value counts
@@ -563,7 +582,22 @@ pub(crate) fn select(
             )),
             // PostgreSQL's NaN equals itself (and only itself).
             Pred::NotNan(c) => Some(format!("{} <> 'NaN'::float8", qc(c))),
-            // No string array: never exact (dropped, the local filter decides).
+            // The session has checked the grammar at this same snapshot.
+            // POSIX ~ is case sensitive. A literal dot is the only permitted
+            // regex metacharacter outside a character class.
+            Pred::AclExact {
+                column,
+                principals,
+                grants: None,
+            } if !principals.is_empty() && principals.iter().all(|p| simple_token(p)) => principals
+                .iter()
+                .map(|p| {
+                    let token = super::json_needle(&p.replace('.', "[.]"));
+                    lit(&brainwire_core::value::Value::Str(token))
+                        .map(|l| format!("{} ~ {l}", qc(column)))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|terms| format!("({})", terms.join(" OR "))),
             Pred::AclExact { .. } => None,
             // JSON text only (Redshift has no string array a scan reads).
             Pred::AclAny(terms) => terms
@@ -709,7 +743,10 @@ impl Session {
             let len = rows.len();
             n += len as u64;
             if len > 0 {
-                each(rows)?;
+                if let Err(e) = each(rows) {
+                    self.query("CLOSE bw_copy", stop)?;
+                    return Err(e);
+                }
             }
             if len < page {
                 break;
@@ -742,6 +779,66 @@ mod tests {
     use super::*;
     use crate::pushdown::Op;
     use brainwire_core::value::Value;
+
+    #[test]
+    fn exact_json_acl_matches_only_whole_unescaped_strings() {
+        let c = duckdb::Connection::open_in_memory().unwrap();
+        let scan = Scan {
+            table: "t".into(),
+            temp: "bw_scan_0".into(),
+            columns: vec!["id".into()],
+            preds: vec![],
+            limit: None,
+            joins: vec![],
+            aggregate: None,
+            join: None,
+            probe: None,
+        };
+        let pred = Pred::AclExact {
+            column: "acl".into(),
+            principals: vec!["user:a".into(), "user:a.b".into()],
+            grants: None,
+        };
+        let (sql, dropped) = select("t", &scan, &[pred], 5, false, &[]);
+        assert_eq!(dropped, 0);
+        let patterns: Vec<_> = sql
+            .split(" ~ '")
+            .skip(1)
+            .map(|s| s.split_once('\'').unwrap().0)
+            .collect();
+        assert_eq!(patterns, [r#""user:a""#, r#""user:a[.]b""#]);
+        for (raw, canonical, visible) in [
+            (r#"["user:a.b"]"#, true, true),
+            (r#"["user:axb"]"#, true, false),
+            (r#"["user:a","team:ops"]"#, true, true),
+            (r#" [ "user:ab", "user:A" ] "#, true, false),
+            ("[]", true, false),
+            (r#"["user:":"a"]"#, false, false),
+            (r#"["user:\u0061"]"#, false, false),
+            (r#"["x\"user:a\""]"#, false, false),
+            (r#"[["user:a"]]"#, false, false),
+            (r#"[null,"user:a"]"#, false, false),
+        ] {
+            let ok: bool = c
+                .query_row("SELECT regexp_matches(?, ?)", [raw, CANONICAL_LIST], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(ok, canonical, "{raw}");
+            if ok {
+                let found: bool = c
+                    .query_row(
+                        "SELECT regexp_matches(?, ?) OR regexp_matches(?, ?)",
+                        [raw, patterns[0], raw, patterns[1]],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(found, visible, "{raw}");
+                let list: Vec<String> = serde_json::from_str(raw).unwrap();
+                assert_eq!(found, list.iter().any(|x| x == "user:a" || x == "user:a.b"));
+            }
+        }
+    }
 
     #[test]
     fn an_acl_prefilter_searches_the_json_text_for_each_needle() {

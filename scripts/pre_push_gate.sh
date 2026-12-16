@@ -26,6 +26,9 @@ if [ "${SKIP_DOCKER:-}" != 1 ]; then
   # The scripts run the binary directly; cargo only sets the loader path for what it runs.
   lib=$(find "$PWD/target" -name 'libduckdb.*' \( -name '*.so' -o -name '*.dylib' \) -print -quit)
   [ -n "$lib" ] && export LD_LIBRARY_PATH="$(dirname "$lib")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" DYLD_LIBRARY_PATH="$(dirname "$lib")"
+  if [ "$(uname -s)" = Darwin ] && ! otool -l target/debug/brainwire | grep -Fq "path $(dirname "$lib") "; then
+    install_name_tool -add_rpath "$(dirname "$lib")" target/debug/brainwire
+  fi
   BRAINWIRE_BINARY=target/debug/brainwire LAKE_PY=$PY scripts/lake_it.sh
   WAREHOUSE_PY=$PY scripts/warehouse_it.sh
 fi

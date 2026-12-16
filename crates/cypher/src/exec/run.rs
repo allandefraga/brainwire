@@ -738,6 +738,7 @@ pub(super) struct Accumulator<'p> {
     rows: Vec<(Vec<Val>, Row)>,
     distinct: HashSet<Key>,
     groups: HashMap<Key, usize>,
+    lookup_buffer: Vec<Val>,
     group_list: Vec<Group>,
     descending: Vec<bool>,
     /// Worker index in the high bits of every row position.
@@ -769,6 +770,7 @@ impl<'p> Accumulator<'p> {
             rows: vec![],
             distinct: HashSet::new(),
             groups: HashMap::new(),
+            lookup_buffer: Vec::new(),
             group_list: vec![],
             descending: plan.order.iter().map(|(_, d)| *d).collect(),
             origin: 0,
@@ -874,14 +876,17 @@ impl<'p> Accumulator<'p> {
             self.spill(ctx)?;
         }
         if let Some(agg) = &self.plan.aggregate {
-            let key: Vec<Val> = agg
-                .keys
-                .iter()
-                .map(|&index| eval(&self.plan.items[index].0, &row, ctx))
-                .collect::<Result<_, _>>()?;
-            let lookup = Key(key);
+            // Reuse the temporary key on hits. Only a new group retains its values.
+            let mut lookup = Key(std::mem::take(&mut self.lookup_buffer));
+            for &index in &agg.keys {
+                lookup.0.push(eval(&self.plan.items[index].0, &row, ctx)?);
+            }
             let index = match self.groups.get(&lookup) {
-                Some(index) => *index,
+                Some(index) => {
+                    lookup.0.clear();
+                    self.lookup_buffer = lookup.0;
+                    *index
+                }
                 None => {
                     let key_bytes = lookup
                         .0
@@ -934,6 +939,13 @@ impl<'p> Accumulator<'p> {
                 };
                 if value.is_null() {
                     continue;
+                }
+                // COUNT(expr) retains nothing after null handling.
+                if !spec.distinct {
+                    if let AggState::Count(n) = &mut self.group_list[index].states[i] {
+                        *n += 1;
+                        continue;
+                    }
                 }
                 self.held(ctx, |acc| {
                     let group = &mut acc.group_list[index];

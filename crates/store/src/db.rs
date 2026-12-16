@@ -22,7 +22,7 @@ pub(crate) fn load_commit_sequence(db: &DB) -> Result<Option<u64>, StoreError> {
     let cf = db
         .cf_handle("meta")
         .ok_or(StoreError::MissingColumnFamily("meta"))?;
-    let Some(marker) = db.get_cf(cf, COMMIT_SEQUENCE_KEY)? else {
+    let Some(marker) = db.get_cf(&cf, COMMIT_SEQUENCE_KEY)? else {
         return Ok(None);
     };
     if marker.len() != 9 || marker[0] != 1 {
@@ -201,6 +201,7 @@ pub enum StoreError {
 
 pub struct Database {
     pub(crate) db: DB,
+    relationship_format: std::sync::Mutex<Options>,
     pub(crate) committer: crate::txn::Committer,
     pub(crate) alloc: crate::alloc::IdAllocator,
     pub(crate) id_block: u64,
@@ -364,6 +365,7 @@ impl Database {
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
             db,
+            relationship_format: std::sync::Mutex::new(family_options(res)),
             committer: crate::txn::Committer::new(res.config.conflict_history_keys, sequence),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: res.config.id_block,
@@ -468,7 +470,18 @@ impl Database {
 
     /// Enable the relationship index format before sharing this database.
     /// Creating the column family makes older binaries refuse the volume.
-    pub fn enable_relationship_index_format(&mut self, res: &Resources) -> Result<(), StoreError> {
+    pub fn enable_relationship_index_format(&mut self, _res: &Resources) -> Result<(), StoreError> {
+        self.ensure_relationship_format()
+    }
+
+    pub(crate) fn ensure_relationship_format(&self) -> Result<(), StoreError> {
+        if self.has_relationship_index_format() {
+            return Ok(());
+        }
+        let options = self
+            .relationship_format
+            .lock()
+            .map_err(|_| StoreError::Catalog("relationship format lock poisoned".into()))?;
         if crate::replicated_apply::applied_state(self)
             .map_err(|error| StoreError::Catalog(error.to_string()))?
             .is_some()
@@ -478,8 +491,7 @@ impl Database {
             ));
         }
         if !self.has_relationship_index_format() {
-            self.db
-                .create_cf(RELATIONSHIP_INDEX_FAMILY, &family_options(res))?;
+            self.db.create_cf(RELATIONSHIP_INDEX_FAMILY, &options)?;
         }
         Ok(())
     }
@@ -541,7 +553,10 @@ impl Database {
         Ok(self.db.live_files()?)
     }
 
-    pub(crate) fn cf(&self, name: &'static str) -> Result<&rocksdb::ColumnFamily, StoreError> {
+    pub(crate) fn cf(
+        &self,
+        name: &'static str,
+    ) -> Result<std::sync::Arc<rocksdb::BoundColumnFamily<'_>>, StoreError> {
         self.db
             .cf_handle(name)
             .ok_or(StoreError::MissingColumnFamily(name))
@@ -566,7 +581,7 @@ impl Database {
             let cf = self.cf(name)?;
             let mut metrics = BTreeMap::new();
             for (label, property) in PROPERTIES {
-                metrics.insert(label, self.db.property_int_value_cf(cf, property)?);
+                metrics.insert(label, self.db.property_int_value_cf(&cf, property)?);
             }
             families.insert(name, metrics);
         }
@@ -686,7 +701,7 @@ impl Database {
             let Some(cf) = self.db.cf_handle(name) else {
                 continue;
             };
-            let int = |p: &str| self.db.property_int_value_cf(cf, p);
+            let int = |p: &str| self.db.property_int_value_cf(&cf, p);
             let mut levels: Vec<(u32, u64, u64)> = (0..LEVELS).map(|l| (l, 0, 0)).collect();
             for f in live.iter().filter(|f| f.column_family_name == name) {
                 let l = (f.level.max(0) as usize).min(LEVELS as usize - 1);
@@ -719,6 +734,7 @@ impl Database {
         let sequence = load_commit_sequence(&db).expect("valid test database commit marker");
         let database = Database {
             db,
+            relationship_format: std::sync::Mutex::new(Options::default()),
             committer: crate::txn::Committer::new(conflict_history_keys, sequence),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: StoreConfig::for_tests().id_block,
@@ -771,7 +787,7 @@ mod tests {
             }
             txn.commit().unwrap();
         }
-        db.db.flush_cf(db.cf("node").unwrap()).unwrap();
+        db.db.flush_cf(&db.cf("node").unwrap()).unwrap();
         (dir, resources, db)
     }
 
@@ -974,7 +990,7 @@ mod tests {
             .map(|name| {
                 let rows = db
                     .db
-                    .iterator_cf(db.cf(name).unwrap(), rocksdb::IteratorMode::Start)
+                    .iterator_cf(&db.cf(name).unwrap(), rocksdb::IteratorMode::Start)
                     .map(|item| {
                         let (key, value) = item.unwrap();
                         (key.to_vec(), value.to_vec())
@@ -988,7 +1004,7 @@ mod tests {
     fn filter_bytes(db: &Database, name: &'static str) -> u64 {
         let properties = db
             .db
-            .property_value_cf(db.cf(name).unwrap(), "rocksdb.aggregated-table-properties")
+            .property_value_cf(&db.cf(name).unwrap(), "rocksdb.aggregated-table-properties")
             .unwrap()
             .unwrap();
         properties
@@ -1046,7 +1062,7 @@ mod tests {
         }
         tx.commit().unwrap();
         for name in COLUMN_FAMILIES {
-            previous.db.flush_cf(previous.cf(name).unwrap()).unwrap();
+            previous.db.flush_cf(&previous.cf(name).unwrap()).unwrap();
         }
         let probe = |db: &Database| -> Vec<String> {
             let txn = db.begin();
@@ -1085,7 +1101,7 @@ mod tests {
             let cf = current.cf(name).unwrap();
             current
                 .db
-                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+                .compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &compact);
         }
         assert_eq!(dump(&current), rows);
         assert_eq!(probe(&current), results);
@@ -1094,7 +1110,7 @@ mod tests {
         let mut tx = current.begin();
         merge_node(&mut tx, &catalog, "Item", "late", &BTreeMap::new()).unwrap();
         tx.commit().unwrap();
-        current.db.flush_cf(current.cf("pk").unwrap()).unwrap();
+        current.db.flush_cf(&current.cf("pk").unwrap()).unwrap();
         assert!(
             filter_bytes(&current, "pk") > 0,
             "new upper-level files carry filters"
@@ -1127,11 +1143,11 @@ mod tests {
         let res = Resources::new(StoreConfig::for_tests());
         {
             let db = Database::open(dir.path(), &res).unwrap();
-            db.db.put_cf(db.cf("node").unwrap(), b"k", b"v").unwrap();
+            db.db.put_cf(&db.cf("node").unwrap(), b"k", b"v").unwrap();
         }
         let db = Database::open(dir.path(), &res).unwrap();
         assert_eq!(
-            db.db.get_cf(db.cf("node").unwrap(), b"k").unwrap(),
+            db.db.get_cf(&db.cf("node").unwrap(), b"k").unwrap(),
             Some(b"v".to_vec())
         );
     }
@@ -1142,8 +1158,8 @@ mod tests {
         let res = Resources::new(StoreConfig::for_tests());
         let da = Database::open(a.path(), &res).unwrap();
         let db = Database::open(b.path(), &res).unwrap();
-        da.db.put_cf(da.cf("meta").unwrap(), b"x", b"1").unwrap();
-        assert_eq!(db.db.get_cf(db.cf("meta").unwrap(), b"x").unwrap(), None);
+        da.db.put_cf(&da.cf("meta").unwrap(), b"x", b"1").unwrap();
+        assert_eq!(db.db.get_cf(&db.cf("meta").unwrap(), b"x").unwrap(), None);
     }
 
     #[test]
@@ -1177,7 +1193,7 @@ mod tests {
             Err(StoreError::MissingColumnFamily(name)) => assert_eq!(name, "nonexistent"),
             Err(other) => panic!("expected MissingColumnFamily, got {other}"),
             Ok(_) => panic!("expected an error for a nonexistent column family"),
-        }
+        };
     }
 
     #[test]

@@ -69,9 +69,12 @@ ingestion and ACL stamping.
 
 ## Visibility rules
 
-The implementation follows the inspected external application `AclPredicate` composition:
+For a reader with a visibility policy, evaluate the following rules in order.
 
-- `deny_all` denies everything.
+- `deny_all` denies everything. A match between any reader principal and a
+  node’s `deny` list hides that node and every incident relationship. This
+  takes precedence over team membership, open connectors, document grants
+  and `allow_all`. An unrestricted session supplies no principals to match.
 - With `knowledge_grants` present, document nodes require an exact opaque grant
   in their ACL allow list, even with `allow_all` or an open connector. Document
   detection includes `knowledge-doc:` grants, `doc_props__`/`clean/doc_props__`
@@ -80,8 +83,7 @@ The implementation follows the inspected external application `AclPredicate` com
 - `allowed_connectors` omitted means no entry axis; an empty list means no
   connector admitted. Strict entry rejects missing provenance.
 - An admitted node with nonempty provenance entirely contained in
-  `open_connectors` bypasses ordinary row ACL. This matches external application's
-  `ENTRY AND (OPEN OR row_acl)` rule, including its OPEN precedence.
+  `open_connectors` can skip the ordinary allow check. Explicit denies still apply.
 
 Comparisons are exact; canonicalization belongs to the trusted claim/stamp
 producer. Lists cap at 5000 nonempty strings of at most 256 UTF-8 bytes; node ACL

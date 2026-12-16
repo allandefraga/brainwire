@@ -63,7 +63,6 @@ storage fit together.
 | Transaction and retry behavior | [Transactions](transactions.md) · [Identified request outcomes](standalone-requests.md) |
 | Kubernetes or Swarm | [Orchestrator templates](orchestrators.md) |
 | Experimental replication | [Three-voter quorum](quorum-replication.md) |
-| Performance evidence | [Benchmark methods and results](../BENCHMARKS.md) |
 | Explore the managed pilot plan | [Scope and readiness checks](managed-pilot.md) |
 
 ## Design records
@@ -78,7 +77,7 @@ The designs behind recent features, for readers who want the why:
 [full-text BM25](design/2026-12-04-fulltext-bm25-design.md) and
 [process memory ceiling](design/process-memory-ceiling.md).
 
-## Evaluate the beta
+## Deployment checklist
 
 Read the [operator checklist](beta-operator-checklist.md) before using real
 data. Memory admission is cooperative, Bolt TLS requires opt-in configuration,
@@ -87,7 +86,7 @@ Kubernetes and Swarm templates run one instance. The replication guide is a
 separate experimental setup.
 
 [Current limits](../README.md#current-limits) summarize the boundaries of the
-current release. Benchmark reports apply to their recorded binary and workload.
+current release.
 
 ## Contribute
 
@@ -100,5 +99,4 @@ current release. Benchmark reports apply to their recorded binary and workload.
 - [Longer-term roadmap](../ROADMAP-v2.md).
 - [Archived October 2026 beta plan](2026-10-pilot-roadmap.md).
 
-`design/` and `superpowers/` hold engineering proposals and decisions. Dated
-benchmark reports describe their recorded workloads, settings, and builds.
+`design/` and `superpowers/` hold engineering proposals and decisions.

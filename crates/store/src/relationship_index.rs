@@ -17,7 +17,7 @@ pub(crate) const DROP_JOB: &[u8] = b"relationship-index-drop/";
 // Index keys are retained in the write overlay and conflict history.
 const MAX_VALUE_BYTES: usize = 64 * 1024;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
-const EDGE_KEY_BYTES: usize = 26;
+pub(crate) const EDGE_KEY_BYTES: usize = 26;
 
 fn prefix(ty: EdgeTypeId, property: &str) -> Vec<u8> {
     let mut key = Vec::new();
@@ -105,9 +105,9 @@ pub fn create(
     name: Option<&str>,
     if_not_exists: bool,
 ) -> Result<(), GraphError> {
-    if !txn.has_relationship_index_format() {
+    if txn.replicated_ids {
         return Err(GraphError::Catalog(
-            "enable relationship index storage before declaring an index".into(),
+            "relationship indexes require standalone storage".into(),
         ));
     }
     if property.to_ascii_lowercase().starts_with("acl_") {
@@ -155,6 +155,7 @@ pub fn create(
             "dropped relationship index is still being removed".into(),
         ));
     }
+    txn.database().ensure_relationship_format()?;
     let ty = catalog
         .edge_types
         .iter_mut()
@@ -292,6 +293,27 @@ pub(crate) fn step(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphE
 
 fn reverse_key(prefix: &[u8], edge: &[u8]) -> Vec<u8> {
     [prefix, b"r", edge].concat()
+}
+
+/// Emit both sides of each index entry for a new physical edge.
+pub(crate) fn bulk_entries(
+    ty: &EdgeType,
+    edge: &[u8],
+    row: &Row,
+    mut put: impl FnMut(&[u8], &[u8]),
+) {
+    for index in &ty.property_indexes {
+        if index.state == RelationshipIndexState::Failed {
+            continue;
+        }
+        let prefix = prefix(ty.id, &index.property);
+        if let Some(forward) = row_property(row, ty, &index.property)
+            .and_then(|value| property_key(&prefix, value, edge))
+        {
+            put(&forward, &[]);
+            put(&reverse_key(&prefix, edge), &forward);
+        }
+    }
 }
 
 fn insert(txn: &mut Txn, reverse: Vec<u8>, forward: Vec<u8>) {

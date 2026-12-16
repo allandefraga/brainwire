@@ -881,7 +881,8 @@ impl<'db> QueryTransaction<'db> {
             ExecError::External { code, message }
                 if self.visibility.is_some()
                     && SOURCE_DETAIL.contains(&code)
-                    && !message.contains(RESULT_TOO_LARGE) =>
+                    && !(code == "Neo.ClientError.Statement.ArgumentError"
+                        && message.strip_prefix("warehouse: ") == Some(RESULT_TOO_LARGE)) =>
             {
                 let id = uuid::Uuid::new_v4();
                 eprintln!("hybrid graph error {id} (restricted reader): {code}: {message}");
@@ -1696,6 +1697,40 @@ mod embedded_output_tests {
         atomic::{AtomicUsize, Ordering},
         Arc, Barrier,
     };
+
+    #[test]
+    fn restricted_source_errors_only_keep_the_generic_row_limit_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let database =
+            Database::open(directory.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        let transaction =
+            QueryTransaction::begin_with_limits(&database, ExecutionLimits::default())
+                .unwrap()
+                .with_read_visibility(ReadVisibility::default())
+                .unwrap();
+        let code = "Neo.ClientError.Statement.ArgumentError";
+        let generic = format!("warehouse: {RESULT_TOO_LARGE}");
+        let detail = format!("{generic} with source-specific diagnostics");
+        for (original, masked) in [(generic, false), (detail, true)] {
+            let ExecError::External {
+                code: actual,
+                message,
+            } = transaction.for_reader(ExecError::External {
+                code,
+                message: original.clone(),
+            })
+            else {
+                panic!("expected a source error");
+            };
+            assert_eq!(actual, code);
+            if masked {
+                assert!(message.contains("error id"));
+                assert!(!message.contains("source-specific diagnostics"));
+            } else {
+                assert_eq!(message, original);
+            }
+        }
+    }
 
     #[test]
     fn embedded_output_leases_share_capacity_and_release_credit() {

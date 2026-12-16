@@ -243,18 +243,14 @@ fn stale_catalogs_cannot_bypass_index_maintenance() {
     use brainwire_store::{graph, txn::TxnError};
     let dir = tempfile::tempdir().unwrap();
     let resources = Resources::new(StoreConfig::for_tests());
-    let mut db = Database::open(dir.path(), &resources).unwrap();
+    let db = Database::open(dir.path(), &resources).unwrap();
     run(&db, "CALL db.createLabel('Item')");
     run(
         &db,
         "CALL db.createRelationshipType('EVENT', 'Item', 'Item')",
     );
     let ddl = "CREATE INDEX FOR ()-[r:EVENT]-() ON (r.at)";
-    assert!(execute(&db, ddl, &BTreeMap::new())
-        .unwrap_err()
-        .to_string()
-        .contains("enable relationship index storage"));
-    db.enable_relationship_index_format(&resources).unwrap();
+    assert!(!db.has_relationship_index_format());
     let stale = db.catalog().unwrap().unwrap();
     let mut seed = db.begin();
     let a = graph::merge_node(&mut seed, &stale, "Item", "a", &BTreeMap::new()).unwrap();

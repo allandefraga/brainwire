@@ -4,7 +4,7 @@ members = ["crates/core", "crates/store", "crates/bolt", "crates/server", "crate
 
 [workspace.package]
 edition = "2021"
-version = "0.40.0-beta.6"
+version = "0.40.0"
 license = "Apache-2.0"
 publish = false
 
@@ -14,7 +14,7 @@ serde_json = "1"
 thiserror = "1"
 proptest = "1"
 tempfile = "3"
-rocksdb = "0.25"
+rocksdb = { version = "0.25", features = ["multi-threaded-cf"] }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"

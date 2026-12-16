@@ -627,62 +627,11 @@ brainwire shell --connect 127.0.0.1:7687 --graph shop  # ontology, memory, index
 The offline overview (`brainwire shell --overview`) opens local stores only; it
 lists stored graphs and points a virtual graph name at `--connect`.
 
-## 10. Measured on real per-element tables
+## 10. Plan for resource limits
 
-Release build on a laptop, 8 tables of 1,000,000 rows (4 labels, 4
-relationship types, UUID keys), read in place from a directory of DuckDB files
-by an application adapter over the Python driver, default settings (1 GiB
-source memory). "Restricted" is a reader whose rows all go through the ACL rule.
-
-| Operation | Unrestricted | Restricted |
-| --- | --- | --- |
-| `vgraph create` (validates every table, 8M rows) | 1.9 s | |
-| `count(n)` of a label | 8 ms | |
-| Keyset page of 500 ids | 16 ms | 100 ms |
-| Two-hop neighbourhood of one node | 143 ms | 160 ms |
-| `MATCH (n)-[r:T]->(m) RETURN n, m LIMIT 100` | 156 ms | 520 ms |
-| `MATCH (n)-[r]->(m) RETURN n, m LIMIT 100` | 405 ms | 886 ms |
-| `MATCH ()-[r]->() RETURN type(r), count(r)` | 432 ms | 1.1 s |
-| 100,000 whole nodes (`RETURN n LIMIT 100000`) | 2.6 s | 2.8 s |
-| Stream 1,000,000 rows of two columns | 14.6 s | |
-| 1,000,000 whole nodes (`MATCH (n:<Label>) RETURN n`), read to the end | 19.3 s | |
-| 1,000,000 ids (`RETURN n.entity_id`), read to the end | 6.2 s | |
-
-**In 0.29.0-beta.1** (2026-12-04, same tables, the Python driver with its
-Rust extension `neo4j-rust-ext`, median of three interleaved rounds per
-build on the same laptop under some background load; milliseconds):
-
-| Operation | 0.27 | Default now | With `"cache": true` |
-| --- | --- | --- | --- |
-| Point lookup by key | 7.9 | 4.6 | 0.9 |
-| Point lookup, restricted | 8.2 | 5.2 | 1.4 |
-| Keyset page of 500 ids | 13.3 | 9.1 | 3.8 |
-| Keyset page of 500 ids, restricted | 56.7 | 16.7 | 4.8 |
-| Two-hop neighbourhood of one node | 185.6 | 104.1 | 16.8 |
-| Two-hop neighbourhood, restricted | 205.6 | 120.8 | 26.0 |
-| `count(n)` of a label, restricted | 91.7 | 17.2 | 34.2 |
-| `MATCH (n)-[r:T]->(m) RETURN n, m LIMIT 100`, restricted | 482.4 | 135.2 | 111.8 |
-| `MATCH (n)-[r]->(m) RETURN n, m LIMIT 100`, restricted | 845.1 | 339.2 | 383.2 |
-| `MATCH ()-[r]->() RETURN type(r), count(r)`, restricted | 1,091.3 | 322.9 | 446.3 |
-| 100,000 whole nodes | 890.5 | 900.0 | 852.5 |
-
-The restricted gains come from the SQL ACL predicate, the others from more
-DuckDB threads (5 here) with spilling; the cache wins on anything anchored on
-a key and loses on restricted scans over whole tables, which read its smaller
-row groups. Reading 1,000,000 rows to the end is bound by the client: the
-server used 1.6 to 2.7 s of CPU for 1,000,000 ids while the Python driver used
-3.4 s, and 1,000,000 whole nodes took 9.7 s with the driver's Rust extension
-against 25 s without it. Install `neo4j-rust-ext` (same version as `neo4j`)
-for large reads.
-
-A query that returns whole nodes with a `LIMIT` joins only keys and fetches
-properties for the rows it returns. Results stream to the client in pages of
-1,000 rows, so up to two pages are in memory at a time, and the time spent
-waiting for the client does not count toward the query timeout. Reading the
-1,000,000 whole nodes above kept the server at a peak of about 218 MB resident
-(sampled every second, including the id query). An application adapter suite of
-205 calls against the same graph, including a `read_nodes` of all 1,000,000
-nodes (21 s), ran with no errors.
+Use `EXPLAIN` to see which filters run at the source. Check the configured
+DuckDB memory, temporary disk allowance and query deadline before running a
+large join. See [warehouse limits](warehouse-sources.md#row-cap).
 
 ## 11. Materialize into a stored graph
 
@@ -874,68 +823,9 @@ are rewritten every run, last write wins. Change detection uses DuckDB's
 million node rows and 145 MB per million edge rows, plus the same again while a
 run writes the next state.
 
-**Measured** (release build, laptop, default settings: DuckDB 1 GiB and 2
-threads; 4 labels and 4 relationship types of 1,000,000 rows each, UUID keys,
-ACL lists on every node; one run each, machine under some load):
-
-| Run | Before (first version) | Now | Peak RSS now |
-| --- | --- | --- | --- |
-| First load, 8M rows (bulk loader, `--bulk-memory 2GiB`) | 307 s, failed at 1 GiB (needed 12 GiB) | 15.0 s † | 3.0 GB † |
-| First load, 8M rows, `--bulk-memory 1GiB` (default) | | 16.9 s ‡ | 2.2 GB ‡ |
-| First load, 8M rows, `--bulk-memory 512MiB` | | 16.2 s ‡ | 2.0 GB ‡ |
-| First load, 8M rows, `--no-bulk` | | 115.3 s † | 2.2 GB † |
-| No change | 17.9 s | 4.2 s | 1.3 GB * |
-| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 25.8 s | 6.1 s | 2.2 GB * |
-| `--full` over the loaded graph, 8M rows | not measured | 145.7 s | 2.2 GB |
-
-With change detection (§ "Finding the changes"; medians of three interleaved
-rounds against the hashing build (v0.30.0-beta.1 code), same data and change
-cycle, each round from a fresh data directory; re-measured after the review
-fixes of the feature, on a machine shared with other builds and benchmarks, with a
-load average of 20 to 100, so every figure varies by 2x or more between rounds
-and the per-round values are listed):
-
-| Run | Directory of DuckDB files, hashing | `file_fingerprint` | DuckLake copy, hashing | `ducklake_feed` |
-| --- | --- | --- | --- | --- |
-| No change, 8 tables | 3.51 s, 1.38 GB | 0.11 s, 0.06 GB | 6.26 s, 1.07 GB | 0.14 s, 0.08 GB |
-| 110,000 node upserts, 10,000 deletes, 20,000 edge moves | 13.46 s, 1.99 GB | 6.47 s, 1.93 GB | 9.16 s, 1.96 GB | 6.56 s, 2.09 GB |
-
-Per round (wall seconds): no change, directory 3.51 / 2.32 / 3.88 hashing and
-0.09 / 0.11 / 0.24 fingerprint; DuckLake 6.26 / 9.99 / 2.55 and 0.21 / 0.12 /
-0.14. Change cycle, directory 13.46 / 7.93 / 39.66 and 6.47 / 4.96 / 24.19;
-DuckLake 14.24 / 9.16 / 5.97 and 24.32 / 6.40 / 6.56. The change cycle is
-dominated by the store writes and by the load of the machine: in each round the
-hashing build ran just before the new one, so a round with a heavy load shows up
-in both, and only the no-change runs differ by more than the noise. An earlier
-run on a quieter machine (hashing 5.90 s and 7.53 s, new 5.82 s and 5.99 s)
-showed the change cycle as a small gain on DuckLake and none on DuckDB files;
-the re-measure does not contradict that.
-
-A change run is now mostly the store writes (about 4 s of it, traced) plus
-rewriting the state of the tables it touched. The DuckDB files of the change
-cycle are hashed whole because they changed; the two edge tables whose rows did
-not change are recomputed from the state.
-
-\* Measured before the store budget was capped, with the server's 10 GiB
-RocksDB cache; a cap can only lower them. Without the cap the first load peaked
-at 2.8 GB and `--full` at 5.9 GB.
-
-† Medians of three interleaved rounds against the previous release (v0.29.0-beta.1,
-113.0 s and 2.3 GB for the same first load), each into a fresh data directory,
-measured with `/usr/bin/time -l brainwire vgraph materialize <virtual> --into <target>`
-on a shared laptop. ‡ Medians of three interleaved rounds of the three budgets
-(2 GiB: 15.2 s, 3.05 GB in that series). A smaller budget spills more sorted runs
-at about the same time; its limit is the key maps (about 40 bytes per node: a 128-bit digest of the key
-and its node id, whatever the key's length), so 1 GiB fits about 22 million nodes. The bulk store passes
-`brainwire db check`.
-
-For comparison, the Python DuckLake sync took 125 s, 0.6–0.9 s per table and
-5.5 s for the same three runs. Peak RSS is mostly the two engines' own budgets:
-DuckDB up to its 1 GiB limit plus the 1 GiB RocksDB cache. Counts of the copy
-equal the virtual graph's after the change cycle. `--full` (and recovery after a
-stopped run) rewrites every row of a graph that already holds them, so it is
-slower than a first load; its previous state is read from the graph into a
-DuckDB file in the private scratch directory, under the same DuckDB limits.
+The bulk loader keeps a key map in memory and stages sorted runs on disk. A
+smaller bulk-memory budget may need more runs. Budget for DuckDB, RocksDB and
+the temporary files on the same host when planning a materialization.
 
 **Guarantees.**
 

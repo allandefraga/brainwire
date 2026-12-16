@@ -138,60 +138,6 @@ maintain full-text statistics and identified requests still write alone, after
 the commits queued before them. Query execution, not the WAL, is what limits
 throughput for 1,000-row batches on a fast local disk.
 
-### Measured: concurrent batched merges
-
-Two changes landed together and are measured separately where possible.
-
-**Commit path (group commit), store level.** Measured by the change's
-reviewer with a store micro-benchmark (debug build, base and new binaries, 5
-interleaved rounds, medians, 200-byte values): 1 thread 30.9K vs 31.9K
-commits/s (parity); 4 threads writing one key each, 26.3K to 49.2K commits/s
-(1.9x); 8 threads writing 200 keys each, 1.64K to 2.28K commits/s (1.4x).
-
-**End to end over Bolt** (both changes: group commit, and fewer point reads
-for `SET` on a matched node, updates of an existing relationship and ACL
-stamps). `benchmarks/merge_load.py` replays an ingestion client over Bolt: per 1,000-row
-batch, one transaction reads the batch's nodes (22 properties), MERGEs them
-with 16 `SET` items and stamps their ACLs with `db.setNodeAcls`; edge batches
-read the existing pairs, then `MATCH` both endpoints and `MERGE` the
-relationship. It writes into a release-build store already holding 4,000,000
-nodes and 4,000,000 relationships, 4 sessions with disjoint keys. Rows/s, median
-of three interleaved rounds per build on one Apple Silicon laptop shared with
-other work (v0.29.0-beta.1 against the write-path change alone, before the
-read change below was merged):
-
-| Phase | Before | After |
-| --- | --- | --- |
-| Upsert, new nodes (read + MERGE/SET + ACL) | 92,083 | 96,601 |
-| Upsert, existing nodes | 38,612 | 46,182 |
-| Edges, new (read + MATCH/MERGE/SET) | 119,225 | 149,475 |
-| Edges, existing | 74,373 | 82,537 |
-| `MERGE ... SET n += map`, existing nodes | 202,678 | 234,590 |
-| `MATCH ... MERGE (a)-[e]->(b) SET e += map`, existing | 125,307 | 200,688 |
-
-Client CPU was about 10% of each session's time (the 95%+ spent waiting on
-the server also includes the Python driver's encoding), and a median commit
-took 2–3 ms against 30–90 ms of execution, so neither the client nor the
-commit path limits these batches; group commit is a small part of the end to
-end gains. Most server time on existing rows went to point reads: the read
-statement fetched the stored node once per returned property. The same
-release now reads a looked-up node's row once per binding (see
-[stored-read performance](stored-read-performance.md)); these phases were
-not re-measured with both changes together. The edge phase
-puts `k1`/`k2` in the `MERGE` pattern of a type without a merge key; keyed
-relationships were not measured. With 100-row batches and 8 sessions, one
-3-round run showed the plain `merge` and conflict phases 9–13% slower after
-the change and the others faster; that run could not separate this from
-noise.
-
-```sh
-python benchmarks/merge_load.py setup --uri bolt://127.0.0.1:7687 --database g --user writer
-for phase in upsert upsert edges edges merge merge_edges; do
-  python benchmarks/merge_load.py $phase --rows 200000 --sessions 4 --batch 1000 \
-    --uri bolt://127.0.0.1:7687 --database g --user writer
-done
-```
-
 ## DuckLake: full load, then incremental
 
 `examples/python/ducklake_sync.py` reads a DuckLake table directly and mirrors
@@ -362,91 +308,12 @@ a synchronous commit per row; see the measurement below.
 - **Object storage.** Pass `--init-sql` with a `CREATE SECRET` that reads
   credentials from the environment or a provider chain; extensions must
   already be installed (`--load`). A Postgres catalog with Parquet data in a
-  MinIO bucket was qualified with the workload below (throwaway containers,
+  MinIO bucket was tested with the integration script below (throwaway containers,
   credentials only in environment variables); other object stores and
   managed Postgres services were not.
 
 Each scheduled or manual run synchronizes through a specific target snapshot.
 Readers can see partial progress between committed batches during a run.
-
-## Measured
-
-The historical runs below used a debug build in a Linux container, synthetic
-data, 10 worker processes and 500-row batches. They are smoke measurements,
-not production throughput guarantees.
-
-A newer [100K-node, 100K-edge acceptance](benchmarks/2026-11-14-ducklake-sync-100k.json)
-passed with the guarded v0.21.0-beta.1 native debug build and four workers.
-It checked initial load, changes, deletion, replay, stale-batch refusal and
-the offline audit. This was one local synthetic run; peak memory and
-multi-machine recovery were not measured.
-
-**Concurrent writers** (`concurrent_writers.py`, 20K rows): 10 processes
-writing disjoint keys reached about 51,000 rows/s with no conflicts. Ten
-processes rewriting the same 200 keys, and a mix of edge creation, `DETACH
-DELETE` and re-upserts, produced 26 conflicts in total; every one was retried
-by the driver and succeeded, and the final state was exact. The same 2,000
-rows took 4.2 s as one-row transactions (about 475 rows/s) and 0.05 s in
-batches: row-by-row is roughly 90 times slower. `db check` was clean.
-
-**DuckLake sync** (`ducklake_sync.py`, 100K customers and 100K edges):
-
-| Run | Changes | Seconds |
-| --- | --- | --- |
-| First load, nodes | 100,000 upserts | 2.8 |
-| First load, edges | 100,000 upserts | 3.7 |
-| Incremental, nodes (10% updated, 5% deleted, 5% new, one key change) | 15,001 upserts, 5,001 deletes | 5.0 |
-| Incremental, edges (endpoint moves) | 1,785 upserts, 1,785 deletes | 1.1 |
-| Rerun with no new snapshot | none | 0.4 |
-
-This historical run used managed retries: 11 transient conflicts (deletes
-touching neighbours in other partitions) were retried automatically. Current
-helpers propagate those errors; these timings have not been requalified under
-the one-attempt policy. Afterwards every node, property and edge in the graph
-matched the lake at the target snapshot, the lease was enforced and
-`--break-lease` recovered it. A 20K run also added stray nodes and edges
-directly in the graph; `--full --prune` removed exactly those and the graph
-matched the lake again. `db check` was clean.
-
-**Multi-source workload** (`lake_workload.py`, scale 10,000). The lake has a
-`clean` schema with 10K companies, 30K people and 60K tickets, every row
-carrying tenant ACL columns, plus two foreign-key edge types (person
-`WORKS_AT` company, person `OPENED` ticket). The server is protected: a loader
-principal with write and instance-admin grants, and one restricted reader per
-tenant. The three node tables sync at the same time, then the two edge types,
-each with 4 worker processes (12 processes writing at once):
-
-| Step | Changes | Seconds |
-| --- | --- | --- |
-| First load, 3 node tables with ACL | 100,000 upserts | 4.7 |
-| First load, 2 edge types | 90,000 upserts | 2.0 |
-| Each of 3 change cycles, nodes | ~10,000 upserts, ~2,000 deletes | ~1.5 |
-| Each of 3 change cycles, edges | ~9,000 upserts, ~900 deletes | ~1.0 |
-
-A cycle renames companies, moves 3% of people to another company, shares 1%
-of one tenant's people with the other tenant (ACL change only), closes 10% of
-open tickets, deletes 1% of people with their tickets and 2% of other tickets,
-and inserts new people and tickets. During the cycles the two tenant readers
-ran 420 queries over traversals and indexed filters: no errors, no row from
-the other tenant (p50 30 ms, p95 88 ms). Afterwards every node, property and
-edge matched the lake, each tenant saw exactly the people its group is granted
-(including the shared ones), and `db check` was clean.
-
-**Same workload at scale 100,000, release build** (one local run in a Linux
-container with 10 CPUs, 4 processes per table, 2 cycles):
-
-| Step | Changes | Seconds |
-| --- | --- | --- |
-| First load, 3 node tables with ACL | 1,000,000 upserts | 12.9 |
-| First load, 2 edge types | 900,000 upserts | 6.1 |
-| Change cycle, nodes | ~100,000 upserts, ~21,000 deletes | 4.4–4.7 |
-| Change cycle, edges | ~95,000 upserts, ~9,000 deletes | 1.9–2.1 |
-
-Tenant readers ran 2,464 queries during the cycles with no errors and no
-foreign rows (p50 7 ms, p95 30 ms). The final graph (314K people, 604K
-tickets, 918K edges) matched the lake, per-tenant visibility was exact and
-`db check` was clean. The lake was a local SQLite-catalog DuckLake; a network
-catalog or object store adds its own read time.
 
 ## Reproduce
 

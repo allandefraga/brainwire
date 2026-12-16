@@ -26,7 +26,7 @@ load them once, and from then on apply only what changed, in seconds.
   answers like the same data loaded into a stored graph.
 - **DuckLake sync** (Python example): full load, then the DuckLake change feed,
   in parallel guarded batches with a durable cursor and lease. Measured
-  ([guide](../parallel-ingestion.md#measured)): 1,000,000 nodes with ACL in
+  ([guide](../parallel-ingestion.md#reproduce)): 1,000,000 nodes with ACL in
   12.9 s and 900,000 edges in 6.1 s; a cycle of ~100,000 upserts and ~21,000
   deletes in under 5 s; a rerun with no new snapshot in 0.4 s.
 - **DuckDB sync** (Python example): snapshot comparison for one table.

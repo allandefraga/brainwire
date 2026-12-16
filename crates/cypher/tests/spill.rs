@@ -109,6 +109,7 @@ fn spilled_parallel_label_scan_matches_in_memory() {
     .unwrap();
     tx.commit().unwrap();
     for query in [
+        "MATCH (c:Customer) RETURN c.name AS k, count(c) AS n, count(c.missing) AS absent, collect(c.entity_id)[0..2] AS ids ORDER BY k LIMIT 10",
         "MATCH (c:Customer) RETURN c.name AS name, count(*) AS n, collect(c.entity_id)[0..2] AS s ORDER BY name LIMIT 10",
         "MATCH (c:Customer) RETURN c.name AS name, count(*) AS n, min(c.segment) AS m \
          ORDER BY m DESC, name LIMIT 5",

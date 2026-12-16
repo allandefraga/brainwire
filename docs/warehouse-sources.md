@@ -61,6 +61,16 @@ the warehouse.
 
 ## Credentials
 
+Before calling `dbms.vgraph.setCredentials`, set
+`BRAINWIRE_CREDENTIAL_ENDPOINTS` to a comma-separated list of exact
+`host:port` destinations, such as `db.example:5439,objects.example:9000`.
+Without a list only loopback is accepted for configurable hosts. An explicit
+list replaces this default. The list applies to online secrets, including
+custom S3 endpoints. For a PostgreSQL DuckLake catalog use a single
+`postgres:host=db.example port=5432 dbname=lake` connection string.
+A changed source definition requires setting its credentials again.
+Environment credentials and network egress need separate operator controls.
+
 Never in the mapping, on disk or in the logs. A running server takes them per
 virtual graph with `CALL dbms.vgraph.setCredentials(name, {...})` (see
 [Online administration](hybrid-graphs.md#online-administration)), held in memory
@@ -310,16 +320,15 @@ An aggregate over **one** table reference (`MATCH (n:Label) RETURN count(n)`, a
 grouped count, a sum) is computed by the warehouse, and only the grouped rows
 are fetched, when all of this holds:
 
-- the reader has no visibility rule (an unrestricted reader), **or** the source
-  is Databricks and the reader's ACL can be pushed exactly: the `allow` column
-  is a string array, the reader has no table scope and no deny-all or allow-all
-  rule, and has at most 64 principals and document grants (rendered as
-  `array_contains(...)`, document grants as `exists(...)`). Over 1M rows with
-  half visible, `count(n)` went from 418 to 125 ms and a grouped aggregate from
-  415 to 129 ms, and only the grouped rows cross the wire. Any other restricted
-  reader keeps the local path: the aggregate runs in DuckDB over the candidate
-  rows. On Redshift that is always the case (the ACL is list membership over
-  JSON text; it has no exact pushed form);
+- the reader is unrestricted or the source can enforce the entire ACL.
+  Databricks can match an allow-only string array. Redshift can match an
+  allow-only text column on a single table after a check in the same read
+  transaction. Every non-null value must be a flat JSON array of unescaped
+  ASCII tokens (letters, digits, dot, underscore, colon, @ or hyphen).
+  Spaces between elements are allowed. The predicate matches quoted tokens
+  with a case-sensitive expression. Escaped text, nested arrays, deny columns,
+  table restrictions and document grants stay local on Redshift. The format
+  check can itself scan the source. Validate both statements on your cluster.
 - every `WHERE` condition is pushed exactly, since nothing re-checks it once the
   aggregate is pushed: `=`, `<>`, ranges and `IN` (at most 10,000 values) on
   integer, float and boolean columns, and `IS [NOT] NULL` on any column the
@@ -394,50 +403,16 @@ A reader who sees nothing (`deny_all`) sends no statement at all.
 
 ## Row cap
 
-A scan that would return more than `server.virtual_warehouse_max_rows` rows
-(default 1,000,000; environment `BRAINWIRE_SERVER_VIRTUAL_WAREHOUSE_MAX_ROWS`)
-fails with `Neo.ClientError.Statement.ArgumentError`, naming the table and the
-setting. Add a selective filter (a key, an anchored start), raise the cap, or
-copy the table to files. An aggregate the warehouse computes fetches only its
-grouped rows, so the cap bounds the groups, not the table:
-`MATCH (n:Label) RETURN count(n)` reads one row. An aggregate kept local (a
-restricted reader of a label with ACL columns, a string key) still fetches the
-rows it reads. A label with a table-level ACL (mapping constants)
-pushes the aggregate for every reader who may see it, and reads nothing for a
-reader who may not.
+`server.virtual_warehouse_max_rows` defaults to 1,000,000. A plain scan
+stops above this limit. A query with aggregation or LIMIT can read more
+input rows in pages. The Redshift cursor fetches up to 1,000 rows per page.
+Databricks supplies Arrow chunks. DuckDB stages each page in a temporary
+table and can spill under its configured memory and disk limits.
 
-The detailed message names the table and the cap, so it says how many rows
-exist. A restricted reader (anyone but an unrestricted principal) gets only
-`result too large; add a selective filter`, with the same code; the byte limit
-below answers it the same way.
-
-The cap bounds rows, not bytes: a wide table (long strings, `SUPER`) can use
-rows × row width per scan. Lower `virtual_warehouse_max_rows` for wide tables.
-The bytes of each fetched batch (the text rows or Arrow batches, by their size
-in memory, with 16 bytes per cell) are also charged to the query's memory budget
-(the `[memory]` budget and its shared pool) before DuckDB copies them: once
-for the buffer while it loads, and once each for the staging table and the temp
-table they become. The staging and temp tables' charge is released when the
-tables are really freed (DuckDB frees a dropped table at the next commit), which
-is when the next statement or bind batch of the transaction loads
-its scans, or when the transaction ends. A scan the budget refuses fails with the
-engine's memory-limit error (`Neo.TransientError.General.MemoryPressure`),
-before the row cap if the budget is smaller. A scan also fails once more than
-`server.virtual_duckdb_memory_mib` bytes have been downloaded: on Databricks
-while its Arrow chunks arrive, and the remaining chunks are not fetched; on
-Redshift only once the result has arrived, because the client receives a
-statement's rows whole (bytes are the values' text). On Databricks the count is
-of the bytes downloaded (the Arrow stream after HTTP decoding): if the Arrow
-chunks are compressed, that is the compressed size, and the rows DuckDB holds
-can be several times larger. This build does not decode Arrow streams with
-compressed buffers (LZ4, ZSTD) and fails on them with an error.
-
-The cap does not apply to `vgraph materialize`, which reads whole tables in
-pages ([Materialize](#materialize)).
-
-The cap error is a coarse signal to a restricted reader: it tells them that more
-than the cap of rows match their filter, counting rows they cannot see (the scan
-runs before the ACL filter). A reader who sees nothing sends no scan.
+A large reduction can still fail if the result exceeds the cap, a page
+exceeds available memory, spill space runs out or the deadline expires.
+A restricted reader gets a generic size error. Prefer selective filters
+and check source load before using a large local join.
 
 ## Materialize
 

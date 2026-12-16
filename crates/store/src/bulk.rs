@@ -69,7 +69,15 @@ fn refused(message: impl Into<String>) -> BulkError {
 }
 
 /// Families the loader writes, in ingest order.
-const FAMILIES: [&str; 6] = ["node", "pk", "acl", "idx", "out", "in"];
+const FAMILIES: [&str; 7] = [
+    "node",
+    "pk",
+    "acl",
+    "idx",
+    "out",
+    "in",
+    crate::db::RELATIONSHIP_INDEX_FAMILY,
+];
 const NODE: usize = 0;
 const PK: usize = 1;
 const ACL: usize = 2;
@@ -185,14 +193,14 @@ pub struct BulkLoader {
     typed: bool,
     scratch: PathBuf,
     budget: usize,
-    /// Room the buffers need above the key maps: six chunks.
+    /// Room the buffers need above the key maps: one chunk per active family.
     floor: usize,
     labels: HashMap<String, Label>,
     rels: HashSet<String>,
     first_edge: u64,
     next_edge: u64,
     held: usize,
-    sorters: [Sorter; 6],
+    sorters: [Sorter; FAMILIES.len()],
     repeated_nodes: BTreeMap<NodeId, RepeatedNode>,
     repeated_edges: HashMap<EdgeIdentity, (EdgeId, Row)>,
     files: usize,
@@ -200,7 +208,7 @@ pub struct BulkLoader {
 }
 
 fn counter(db: &Database, key: &[u8], first: u64) -> Result<u64, StoreError> {
-    match db.db.get_cf(db.cf("meta")?, key)? {
+    match db.db.get_cf(&db.cf("meta")?, key)? {
         Some(v) => Ok(u64::from_be_bytes(
             v.as_slice()
                 .try_into()
@@ -224,7 +232,7 @@ fn range_is_empty(db: &Database, family: &'static str, (lo, hi): &(Vec<u8>, Vec<
     let Ok(cf) = db.cf(family) else {
         return false;
     };
-    let mut it = db.db.raw_iterator_cf(cf);
+    let mut it = db.db.raw_iterator_cf(&cf);
     it.seek(lo);
     it.status().is_ok() && it.key().is_none_or(|k| k >= hi.as_slice())
 }
@@ -232,8 +240,7 @@ fn range_is_empty(db: &Database, family: &'static str, (lo, hi): &(Vec<u8>, Vec<
 impl Database {
     /// Start a bulk load of `labels` and keyed relationship types `rels`.
     /// Refuses (`BulkError::Refused`, nothing written) unless the store is a
-    /// standalone store with neither request ledger nor relationship-index
-    /// format, no loaded label declares a full-text index, and no node of a
+    /// standalone store without a request ledger, no loaded label declares a full-text index, and no node of a
     /// loaded label and no relationship of a loaded type exists (for a
     /// relationship type whose source label is outside the load, that walks
     /// the source label's nodes). `publish_bulk` checks again, catalog
@@ -255,9 +262,6 @@ impl Database {
             .is_some()
         {
             return Err(refused("the store is a replicated (quorum) store"));
-        }
-        if self.has_relationship_index_format() {
-            return Err(refused("relationship indexes are not built by the loader"));
         }
         let mut loaded = HashMap::new();
         for &label in labels {
@@ -330,7 +334,7 @@ impl Database {
             typed: self.has_typed_property_format(),
             scratch,
             budget,
-            floor: 6 * chunk,
+            floor: (6 + usize::from(self.has_relationship_index_format())) * chunk,
             labels: loaded,
             rels: rels.iter().map(|r| r.to_string()).collect(),
             first_edge,
@@ -366,7 +370,7 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
     let Some(pending) = db.cf_handle(PENDING_FAMILY) else {
         return Ok(());
     };
-    if let Some(bytes) = db.get_cf(pending, PENDING_KEY)? {
+    if let Some(bytes) = db.get_cf(&pending, PENDING_KEY)? {
         let ranges = parse_ranges(&bytes)?;
         let cf = |name: &'static str| {
             db.cf_handle(name)
@@ -386,26 +390,39 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
         // Node rows, ACLs and adjacency start with the node id.
         for &(lo, hi) in &ids {
             for family in ["node", "acl", "out", "in"] {
-                batch.delete_range_cf(cf(family)?, lo.to_be_bytes(), hi.to_be_bytes());
+                batch.delete_range_cf(&cf(family)?, lo.to_be_bytes(), hi.to_be_bytes());
+            }
+        }
+        // Both directions of a relationship index end in the outgoing edge key.
+        // Match only the source IDs allocated by this interrupted load.
+        if let Some(handle) = db.cf_handle(crate::db::RELATIONSHIP_INDEX_FAMILY) {
+            for item in db.iterator_cf(&handle, rocksdb::IteratorMode::Start) {
+                let (key, _) = item?;
+                let edge = &key[key
+                    .len()
+                    .saturating_sub(crate::relationship_index::EDGE_KEY_BYTES)..];
+                if ours(crate::graph::decode_edge_key(edge)?.0 .0) {
+                    batch.delete_cf(&handle, &key);
+                }
             }
         }
         // Index keys end with the node id, pk values are the node id.
         for (family, id_in_value) in [("idx", false), ("pk", true)] {
             let handle = cf(family)?;
-            for item in db.iterator_cf(handle, rocksdb::IteratorMode::Start) {
+            for item in db.iterator_cf(&handle, rocksdb::IteratorMode::Start) {
                 let (key, value) = item?;
                 let id = if id_in_value { &value } else { &key };
                 let tail = id.get(id.len().saturating_sub(8)..).unwrap_or_default();
                 if let Ok(raw) = <[u8; 8]>::try_from(tail) {
                     if ours(u64::from_be_bytes(raw)) {
-                        batch.delete_cf(handle, &key);
+                        batch.delete_cf(&handle, &key);
                     }
                 }
             }
         }
         let mut opts = rocksdb::WriteOptions::default();
         opts.set_sync(true);
-        batch.delete_cf(pending, PENDING_KEY);
+        batch.delete_cf(&pending, PENDING_KEY);
         db.write_opt(batch, &opts)?;
     }
     db.drop_cf(PENDING_FAMILY)?;
@@ -439,7 +456,7 @@ pub struct PreparedLoad {
     labels: Vec<(TypeId, u64, u64)>,
     first_edge: u64,
     next_edge: u64,
-    runs: [Vec<PathBuf>; 6],
+    runs: [Vec<PathBuf>; FAMILIES.len()],
     scratch: PathBuf,
     published: bool,
 }
@@ -510,7 +527,7 @@ impl Database {
                 sync.set_sync(true);
                 Ok(self
                     .db
-                    .put_cf_opt(self.cf(PENDING_FAMILY)?, PENDING_KEY, record, &sync)?)
+                    .put_cf_opt(&self.cf(PENDING_FAMILY)?, PENDING_KEY, record, &sync)?)
             });
         if let Err(error) = created {
             self.committer.mark_uncertain();
@@ -525,7 +542,7 @@ impl Database {
             for (family, runs) in FAMILIES.iter().zip(&load.runs) {
                 if !runs.is_empty() {
                     db.db
-                        .ingest_external_file_cf_opts(db.cf(family)?, &ingest, runs.clone())?;
+                        .ingest_external_file_cf_opts(&db.cf(family)?, &ingest, runs.clone())?;
                     #[cfg(test)]
                     {
                         ingested += 1;
@@ -540,13 +557,17 @@ impl Database {
             // As transactions: no counter for a label that got no node.
             for &(ty, first, next) in &load.labels {
                 if next != first {
-                    batch.put_cf(meta, crate::alloc::node_counter_key(ty), next.to_be_bytes());
+                    batch.put_cf(
+                        &meta,
+                        crate::alloc::node_counter_key(ty),
+                        next.to_be_bytes(),
+                    );
                 }
             }
             if load.next_edge != load.first_edge {
-                batch.put_cf(meta, EDGE_COUNTER_KEY, load.next_edge.to_be_bytes());
+                batch.put_cf(&meta, EDGE_COUNTER_KEY, load.next_edge.to_be_bytes());
             }
-            batch.delete_cf(db.cf(PENDING_FAMILY)?, PENDING_KEY);
+            batch.delete_cf(&db.cf(PENDING_FAMILY)?, PENDING_KEY);
             Ok(())
         })?;
         // Published. If the empty family cannot be dropped, the load stays
@@ -800,7 +821,7 @@ impl BulkLoader {
 }
 
 fn emit_node(
-    sorters: &mut [Sorter; 6],
+    sorters: &mut [Sorter; FAMILIES.len()],
     ty: &NodeType,
     id: NodeId,
     key: &str,
@@ -821,12 +842,16 @@ fn emit_node(
 }
 
 fn emit_edge(
-    sorters: &mut [Sorter; 6],
+    sorters: &mut [Sorter; FAMILIES.len()],
     et: &EdgeType,
     (src, dst, id): (NodeId, NodeId, EdgeId),
     row: &Row,
 ) {
-    sorters[OUT].put(&edge_key(src, et.id, dst, id), &encode_row(row));
+    let edge = edge_key(src, et.id, dst, id);
+    sorters[OUT].put(&edge, &encode_row(row));
+    crate::relationship_index::bulk_entries(et, &edge, row, |key, value| {
+        sorters[6].put(key, value)
+    });
     sorters[IN].put(&edge_key(dst, et.id, src, id), &[]);
 }
 
@@ -1050,6 +1075,67 @@ mod tests {
     }
 
     #[test]
+    fn lazy_relationship_format_and_bulk_indexes_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (res, mut db, _) = open(dir.path());
+        assert!(!db.has_relationship_index_format());
+        let mut txn = db.begin();
+        assert!(
+            crate::relationship_index::create(&mut txn, "UNKNOWN", "since", None, false).is_err()
+        );
+        assert!(!db.has_relationship_index_format());
+        crate::relationship_index::create(&mut txn, "LIVES_IN", "since", None, false).unwrap();
+        txn.commit().unwrap();
+        assert!(db.has_relationship_index_format());
+        while db.index_step(1024).unwrap() {}
+        let catalog = db.catalog().unwrap().unwrap();
+        let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+        feed(&mut load);
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        check_invariants(&db).unwrap();
+        assert_eq!(
+            db.begin()
+                .scan_prefix(Cf::RelationshipIdx, &[])
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+
+    #[test]
+    fn interrupted_indexed_load_removes_both_index_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (res, mut db, _) = open(dir.path());
+        assert!(!db.has_relationship_index_format());
+        let mut txn = db.begin();
+        assert!(
+            crate::relationship_index::create(&mut txn, "UNKNOWN", "since", None, false).is_err()
+        );
+        assert!(!db.has_relationship_index_format());
+        crate::relationship_index::create(&mut txn, "LIVES_IN", "since", None, false).unwrap();
+        txn.commit().unwrap();
+        assert!(db.has_relationship_index_format());
+        while db.index_step(1024).unwrap() {}
+        let catalog = db.catalog().unwrap().unwrap();
+        let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
+        feed(&mut load);
+        STOP_AFTER_INGESTS.with(|s| s.set(FAMILIES.len()));
+        assert!(db.publish_bulk(load.finish().unwrap()).is_err());
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        check_invariants(&db).unwrap();
+        assert_eq!(
+            db.begin()
+                .scan_prefix(Cf::RelationshipIdx, &[])
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
     fn bulk_and_transactional_loads_store_the_same_content() {
         for budget in [DEFAULT_BUDGET, 1] {
             let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1106,13 +1192,13 @@ mod tests {
         load_by_transactions(&txn_db, &catalog);
         for name in COLUMN_FAMILIES {
             let cf = txn_db.cf(name).unwrap();
-            txn_db.db.flush_cf(cf).unwrap();
+            txn_db.db.flush_cf(&cf).unwrap();
             // Force: a lone file would otherwise be moved down without rewriting.
             let mut compact = rocksdb::CompactOptions::default();
             compact.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::Force);
             txn_db
                 .db
-                .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &compact);
+                .compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &compact);
         }
         let (_rb, mut bulk_db, catalog) = open(b.path());
         let mut load = bulk_loader(&bulk_db, &catalog, DEFAULT_BUDGET);
@@ -1307,14 +1393,12 @@ mod tests {
         )
         .unwrap();
         let catalog = db.apply_ontology(&mapping).unwrap();
-        for labels in [&["City"][..], &[]] {
-            let refusal = db.bulk_loader(&catalog, labels, &[], DEFAULT_BUDGET).err();
-            assert!(
-                matches!(refusal, Some(BulkError::Refused(_))),
-                "{refusal:?}"
-            );
-            db.enable_relationship_index_format(&res).unwrap();
-        }
+        assert!(matches!(
+            db.bulk_loader(&catalog, &["City"], &[], DEFAULT_BUDGET),
+            Err(BulkError::Refused(_))
+        ));
+        db.enable_relationship_index_format(&res).unwrap();
+        assert!(db.bulk_loader(&catalog, &[], &[], DEFAULT_BUDGET).is_ok());
     }
 
     /// Every key and value of every family, nothing blanked.
@@ -1367,7 +1451,7 @@ mod tests {
             let mut opts = Options::default();
             opts.create_if_missing(false);
             let names = rocksdb::DB::list_cf(&opts, dir.path()).unwrap();
-            let mut raw_db = rocksdb::DB::open_cf(&opts, dir.path(), &names).unwrap();
+            let raw_db = rocksdb::DB::open_cf(&opts, dir.path(), &names).unwrap();
             raw_db.create_cf(PENDING_FAMILY, &opts).unwrap();
         }
         let db = Database::open(dir.path(), &res).unwrap();
@@ -1409,7 +1493,7 @@ mod tests {
 
     #[test]
     fn a_publish_stopped_mid_ingest_locks_out_older_binaries_and_is_undone_exactly() {
-        for stop_after in [1, FAMILIES.len()] {
+        for stop_after in [1, IN + 1] {
             let dir = tempfile::tempdir().unwrap();
             let (res, mut db, catalog) = open(dir.path());
             // Data of others: a node of a label outside the load, a note.
@@ -1447,7 +1531,7 @@ mod tests {
                 let id = NodeId::new(0, city, 1 << 30).unwrap();
                 raw_db
                     .put_cf(
-                        raw_db.cf_handle("pk").unwrap(),
+                        &raw_db.cf_handle("pk").unwrap(),
                         pk_key("zz", city),
                         id.0.to_be_bytes(),
                     )

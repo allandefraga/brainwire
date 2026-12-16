@@ -155,6 +155,10 @@ class ReleaseFileTests(unittest.TestCase):
             f"v{next_candidate} documentation <!-- brainwire-release-version -->",
             files[Path("docs-site/index.html")],
         )
+        self.assertIn(
+            f"v{next_candidate} <!-- brainwire-release-version -->",
+            files[Path("docs-site/pt-br.html")],
+        )
         lock = files[Path("Cargo.lock")]
         self.assertEqual(lock.count(f'version = "{next_candidate}"'), release.workspace_member_count())
         self.assertIn(f'version = "{release.python_version(next_candidate)}"',

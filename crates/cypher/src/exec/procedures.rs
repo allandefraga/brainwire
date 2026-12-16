@@ -699,41 +699,39 @@ pub(super) fn run(
         "db.labels" | "db.relationshipTypes" | "db.propertyKeys"
     ) {
         let mut names = BTreeSet::new();
-        match name {
-            "db.labels" => {
-                // A label whose every table the reader's table scope blocks is not listed (L2).
-                let scope = ctx.visibility.filter(|p| p.tables_engaged());
-                for t in &ctx.catalog.node_types {
-                    let hidden = match scope {
-                        Some(p) => ctx
-                            .txn
-                            .label_hidden(t.id, |tables| p.reads_tables(tables))?,
-                        None => false,
-                    };
-                    if !hidden {
-                        names.insert(t.label.clone());
-                    }
+        let visible = visible_schema(ctx)?;
+        if name != "db.relationshipTypes" {
+            for ty in &ctx.catalog.node_types {
+                if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {
+                    continue;
                 }
-                if let Some(run) = ctx.hybrid {
-                    names.extend(run.readable_names(true));
-                }
-            }
-            "db.relationshipTypes" => {
-                names.extend(ctx.catalog.edge_types.iter().map(|t| t.name.clone()));
-                if let Some(run) = ctx.hybrid {
-                    names.extend(run.readable_names(false));
-                }
-            }
-            _ => {
-                names.insert("entity_id".to_string());
-                for ty in &ctx.catalog.node_types {
+                if name == "db.labels" {
+                    names.insert(ty.label.clone());
+                } else {
+                    names.insert("entity_id".to_string());
                     names.extend(ty.columns.iter().map(|c| c.name.clone()));
                 }
-                for ty in &ctx.catalog.edge_types {
+            }
+        }
+        if name != "db.labels" {
+            for ty in &ctx.catalog.edge_types {
+                if visible
+                    .as_ref()
+                    .is_some_and(|v| !v.edges.iter().any(|&(id, _, _)| id == ty.id))
+                {
+                    continue;
+                }
+                if name == "db.relationshipTypes" {
+                    names.insert(ty.name.clone());
+                } else {
                     names.extend(ty.columns.iter().map(|c| c.name.clone()));
                 }
-                names.retain(|n| !graph::acl_property(n));
             }
+        }
+        if name == "db.propertyKeys" {
+            names.retain(|n| !graph::acl_property(n));
+        } else if let Some(run) = ctx.hybrid {
+            names.extend(run.readable_names(name == "db.labels"));
         }
         return names
             .into_iter()
@@ -1225,6 +1223,65 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
 /// keeps on commit, never by scanning. While the store holds no exact counts (written by an
 /// older release, or right after a bulk load, until the background recount ends), `count` is
 /// null and `exact` false. Row visibility is not applied, so a restricted reader is refused.
+#[derive(Default)]
+struct VisibleSchema {
+    nodes: BTreeSet<brainwire_core::ids::TypeId>,
+    edges: BTreeSet<(
+        brainwire_core::ids::EdgeTypeId,
+        brainwire_core::ids::TypeId,
+        brainwire_core::ids::TypeId,
+    )>,
+}
+
+/// Require visible evidence for a stored type before advertising its fields.
+fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecError> {
+    use brainwire_store::{graph as store, txn::Cf};
+    if ctx.catalog.virtual_source.is_some() || ctx.visibility.is_none_or(|v| v.sees_everything()) {
+        return Ok(None);
+    }
+    let mut visible = VisibleSchema::default();
+    for ty in &ctx.catalog.node_types {
+        if ctx.visibility.is_some_and(|v| v.tables_engaged())
+            && ctx
+                .txn
+                .label_hidden(ty.id, |tables| ctx.visibility.unwrap().reads_tables(tables))?
+        {
+            continue;
+        }
+        store::visit_nodes_of_type::<ExecError>(ctx.txn, ty.id, |id| {
+            ctx.budget.tick()?;
+            if !visible.nodes.contains(&ty.id) && graph::indexed_visible(ctx, id)? {
+                visible.nodes.insert(ty.id);
+            }
+            Ok(())
+        })?;
+        if !visible.nodes.contains(&ty.id) {
+            continue;
+        }
+        store::visit_edges_of_label::<ExecError>(ctx.txn, Cf::Out, ty.id, &[], |source, e| {
+            ctx.budget.tick()?;
+            let signature = (e.edge_type, ty.id, e.other.type_id());
+            if !visible.edges.contains(&signature)
+                && graph::indexed_visible(ctx, source)?
+                && graph::indexed_visible(ctx, e.other)?
+                && graph::edge_visible(
+                    ctx,
+                    &Relationship {
+                        source,
+                        target: e.other,
+                        edge_type: e.edge_type,
+                        id: e.id,
+                    },
+                )?
+            {
+                visible.edges.insert(signature);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(Some(visible))
+}
+
 fn counts(ctx: &Context<'_, '_>) -> Result<Vec<Vec<Value>>, ExecError> {
     if ctx.visibility.is_some_and(|v| !v.sees_everything()) {
         return Err(ExecError::Forbidden(

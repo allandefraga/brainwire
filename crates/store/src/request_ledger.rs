@@ -157,7 +157,7 @@ impl Database {
         #[cfg(test)]
         creation_boundary("before_header", state.incarnation);
         let mut batch = rocksdb::WriteBatch::default();
-        batch.put_cf(db.cf(FAMILY)?, HEADER, encode_header(state, 0));
+        batch.put_cf(&db.cf(FAMILY)?, HEADER, encode_header(state, 0));
         let mut options = rocksdb::WriteOptions::default();
         options.set_sync(true);
         db.db.write_opt(batch, &options).map_err(StoreError::from)?;
@@ -212,13 +212,13 @@ impl Database {
         let cf = db.cf(FAMILY)?;
         let bytes = db
             .db
-            .get_cf(cf, HEADER)
+            .get_cf(&cf, HEADER)
             .map_err(StoreError::from)?
             .ok_or_else(|| corrupt("missing header"))?;
         let (state, count) = header(&bytes)?;
         let mut actual = 0u64;
         let latest = db.commit_sequence().unwrap_or(0);
-        for item in db.db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+        for item in db.db.iterator_cf(&cf, rocksdb::IteratorMode::Start) {
             let (key, value) = item.map_err(StoreError::from)?;
             if key.as_ref() == HEADER {
                 continue;
@@ -240,6 +240,7 @@ impl Database {
         if actual != count {
             return Err(corrupt("entry count mismatch").into());
         }
+        drop(cf);
         db.request_ledger = Some(state);
         Ok(db)
     }
@@ -262,7 +263,7 @@ impl Database {
         let state = self.request_ledger.ok_or(LedgerError::Disabled)?;
         self.committer.known_request_read(|| {
             self.db
-                .get_cf(self.cf(FAMILY)?, request.key)
+                .get_cf(&self.cf(FAMILY)?, request.key)
                 .map_err(StoreError::from)?
                 .map(|bytes| {
                     record(&bytes, state).map(|(_, sequence)| CommitReceipt {
@@ -313,7 +314,11 @@ impl Database {
     ) -> Result<CommitReceipt, LedgerError> {
         let state = self.request_ledger.ok_or(LedgerError::Disabled)?;
         let cf = self.cf(FAMILY)?;
-        if let Some(bytes) = self.db.get_cf(cf, &request.key).map_err(StoreError::from)? {
+        if let Some(bytes) = self
+            .db
+            .get_cf(&cf, &request.key)
+            .map_err(StoreError::from)?
+        {
             let (fingerprint, sequence) = record(&bytes, state)?;
             return Err(if fingerprint == request.fingerprint {
                 LedgerError::AlreadyCommitted(sequence)
@@ -323,7 +328,7 @@ impl Database {
         }
         let raw = self
             .db
-            .get_cf(cf, HEADER)
+            .get_cf(&cf, HEADER)
             .map_err(StoreError::from)?
             .ok_or_else(|| corrupt("missing header"))?;
         let (stored, count) = header(&raw)?;
@@ -343,8 +348,8 @@ impl Database {
         value.extend_from_slice(&state.incarnation);
         value.extend_from_slice(&request.fingerprint);
         value.extend_from_slice(&sequence.to_be_bytes());
-        batch.put_cf(cf, &request.key, value);
-        batch.put_cf(cf, HEADER, encode_header(state, next));
+        batch.put_cf(&cf, &request.key, value);
+        batch.put_cf(&cf, HEADER, encode_header(state, next));
         Ok(CommitReceipt {
             incarnation: state.incarnation,
             sequence,
@@ -1010,13 +1015,14 @@ mod tests {
             let db = Database::create_with_request_ledger(&path, &res, limits(4)).unwrap();
             let cf = db.cf(FAMILY).unwrap();
             match scenario {
-                "missing" => db.db.delete_cf(cf, HEADER).unwrap(),
-                "bad" => db.db.put_cf(cf, HEADER, b"bad").unwrap(),
+                "missing" => db.db.delete_cf(&cf, HEADER).unwrap(),
+                "bad" => db.db.put_cf(&cf, HEADER, b"bad").unwrap(),
                 _ => db
                     .db
-                    .put_cf(cf, HEADER, encode_header(db.request_ledger.unwrap(), 1))
+                    .put_cf(&cf, HEADER, encode_header(db.request_ledger.unwrap(), 1))
                     .unwrap(),
             }
+            drop(cf);
             drop(db);
             assert!(Database::open_with_request_ledger(&path, &res).is_err());
         }

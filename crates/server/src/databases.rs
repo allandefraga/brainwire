@@ -23,7 +23,6 @@ pub struct Databases {
     checkpoint_dir: Option<PathBuf>,
     index_workers: AtomicBool,
     request_ledger: bool,
-    relationship_indexes: bool,
     standalone: bool,
     housekeeping: crate::housekeeping::Housekeeping,
     /// Replaced online (`dbms.vgraph.*`): a transaction keeps the `Arc` it began with.
@@ -292,7 +291,6 @@ impl Databases {
             checkpoint_dir: config.server.checkpoint_dir.clone(),
             index_workers: AtomicBool::new(false),
             request_ledger: config.server.request_ledger,
-            relationship_indexes: config.server.relationship_indexes,
             standalone: discover,
             housekeeping: crate::housekeeping::Housekeeping::new(config.housekeeping.clone()),
             #[cfg(feature = "virtual-duckdb-engine")]
@@ -655,7 +653,7 @@ impl Databases {
         {
             return Err("typed properties require standalone storage".into());
         }
-        let mut db = if self.request_ledger {
+        let db = if self.request_ledger {
             let result = if path.exists() {
                 Database::open_with_request_ledger(&path, &self.resources)
             } else {
@@ -675,10 +673,6 @@ impl Databases {
         };
         if !self.standalone && db.has_relationship_index_format() {
             return Err("relationship indexes require standalone storage".into());
-        }
-        if self.relationship_indexes {
-            db.enable_relationship_index_format(&self.resources)
-                .map_err(|error| format!("cannot enable relationship indexes: {error}"))?;
         }
         let db = Arc::new(db);
         if self.index_workers.load(Ordering::SeqCst) {

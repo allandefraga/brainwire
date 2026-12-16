@@ -8,8 +8,8 @@ fn raw_marker(path: &std::path::Path, value: Option<&[u8]>) {
     let raw = rocksdb::DB::open_cf(&rocksdb::Options::default(), path, COLUMN_FAMILIES).unwrap();
     let cf = raw.cf_handle("meta").unwrap();
     match value {
-        Some(v) => raw.put_cf(cf, MARKER, v).unwrap(),
-        None => raw.delete_cf(cf, MARKER).unwrap(),
+        Some(v) => raw.put_cf(&cf, MARKER, v).unwrap(),
+        None => raw.delete_cf(&cf, MARKER).unwrap(),
     }
 }
 
@@ -304,8 +304,12 @@ fn legacy_checkpoint_receipt_is_untracked_and_does_not_create_a_marker() {
     {
         let raw =
             rocksdb::DB::open_cf(&rocksdb::Options::default(), &source, COLUMN_FAMILIES).unwrap();
-        raw.put_cf(raw.cf_handle("note").unwrap(), b"legacy-data", b"preserved")
-            .unwrap();
+        raw.put_cf(
+            &raw.cf_handle("note").unwrap(),
+            b"legacy-data",
+            b"preserved",
+        )
+        .unwrap();
     }
     let db = Database::open(&source, &res).unwrap();
     let destination = dir.path().join("checkpoint");

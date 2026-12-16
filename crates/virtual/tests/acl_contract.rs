@@ -16,8 +16,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-const ALLOW: &str = "_strattum_acl_source_rules";
-const CIDS: &str = "_strattum_acl_connector_ids";
+const ALLOW: &str = "_fixture_acl_source_rules";
+const CIDS: &str = "_fixture_acl_connector_ids";
 
 /// Tickets: (id, priority, allow, connector ids).
 type Row = (
@@ -354,7 +354,7 @@ fn every_read_path_answers_as_the_stored_rule() {
         assert_eq!(text(&got), [want], "{name} aggregates");
         // keys() never lists an ACL column.
         for r in text(&run(&g, v, "MATCH (t:Ticket) RETURN keys(t)").unwrap()) {
-            assert!(!r.contains("_strattum_acl"), "{name}: {r}");
+            assert!(!r.contains("_fixture_acl"), "{name}: {r}");
         }
     }
     assert_eq!(checked, readers().len() * 3);

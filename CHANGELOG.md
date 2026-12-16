@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.40.0
+
+- A matching principal deny takes precedence over all grants. Restricted
+  BM25 scores use visible corpus totals. Stored graph discovery filters
+  relationship types and properties using visible records.
+- Online credentials are tied to the source definition. Configure
+  `BRAINWIRE_CREDENTIAL_ENDPOINTS` before binding non-local credentials.
+- Relationship property indexes create their storage on first declaration.
+  The bulk loader writes the index pairs and can undo an interrupted load.
+- Warehouse reductions can stage pages in DuckDB. Redshift aggregate
+  pushdown is limited to verified allow-only JSON lists.
 
 - **Large group-by, DISTINCT and top-k spill to disk.** On a stored graph, a
   group-by, an aggregate with DISTINCT or a `DISTINCT` projection that outgrows
@@ -9,14 +19,12 @@
   being refused. Rows and their order are the same as in memory; the deadline
   still applies; files go away on success, error and restart.
   `server.query_spill_mib` caps the disk (default 16384; 0 refuses as before).
-  Top 5 users by ticket count over 30M tickets and 5M users: refused at a
-  1.5 GiB budget before, 41 s at a 256 MiB budget now. A single group's
-  DISTINCT set or `collect()` list, and the result itself, must still fit.
-- **Restricted label scans near unrestricted speed.** A restricted reader's
+  A single group's DISTINCT set or `collect()` list, and the result itself,
+  must still fit.
+- **Restricted label scans.** A restricted reader's
   label scan reads ACL rows with a second iterator beside the node rows, in id
   order, instead of a point read per node, and judges each distinct ACL row
-  once per policy. Count by status over 30M tickets: 18.5 s → 4.2 s
-  (unrestricted 2.7 s).
+  once per policy.
 - **Security (audit L2, L4, L5, M6).** A restricted reader of a hybrid graph
   gets source errors as a fixed message with an error id. `db.labels()` leaves
   out labels the reader's table scope hides, and `EXPLAIN` hides the snapshot
@@ -51,9 +59,8 @@
   1 GiB). Explicit values are kept.
 - A node created or merged without an `entity_id` reads it as null; its
   synthetic `~` key is internal.
-- **Docs.** A 100-million-row benchmark against Neo4j 5 CE, a sizing guide for
-  large stores, why relationship indexes stay opt-in, a synthetic graph
-  generator (`crates/store/examples/synth_graph.rs`), and a refreshed README.
+- **Docs.** Updated the installation, deployment and security guides and
+  documented the compatibility limits of relationship indexes.
 
 ## 0.40.0-beta.6 — experimental candidate
 

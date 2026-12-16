@@ -1,9 +1,8 @@
 # Releases
 
-Brainwire uses Semantic Versioning. During the `0.x` beta series, minor
-versions may introduce features and patch versions contain compatible fixes.
-Prereleases use tags such as `v0.7.0-beta.1` and are not production
-certifications.
+Brainwire uses Semantic Versioning. In the `0.x` series, minor releases may
+change APIs and storage compatibility. Patch releases contain compatible
+fixes. Stable tags use `vMAJOR.MINOR.PATCH`; prereleases add `-beta.N` or `-rc.N`.
 
 ## Prepare a version locally
 
@@ -37,20 +36,10 @@ python3 scripts/release.py --bump major
 python3 scripts/release.py --prerelease beta
 ```
 
-After reviewing the preview, prepare the local release commit and annotated
-tag:
-
-```sh
-python3 scripts/release.py --apply --prerelease beta
-git show --stat --oneline HEAD
-git describe --tags --exact-match HEAD
-```
-
-`--apply` requires a clean `main` checkout, updates the workspace version,
-lockfile, both Kubernetes release overlays and marked documentation references,
-runs the release checks, then creates a local commit and tag. It does not push
-or publish. The helper refuses to move
-or reuse an existing tag; publish fixes as a new version.
+Use the preview to review the version bump. Prepare the version files and
+changelog in a release commit. The helper's `--apply` mode also creates a
+local tag, so use the preview and commit manually when CI must pass before
+tag creation. Preserve old version references in the changelog.
 
 ## Check before making a repository public
 
@@ -71,11 +60,20 @@ Review repository history and visibility separately before publishing.
 
 ## Publish a reviewed release
 
-Push the reviewed commit and tag together only after the repository is ready
-for that release:
+Run the full gate before pushing the reviewed commit to `main`.
 
 ```sh
-git push origin main --follow-tags
+scripts/pre_push_gate.sh
+git push origin main
+```
+
+Wait for CI to pass for that exact commit on `main`. Then create an annotated
+tag for the verified commit and push it. Use the actual version and commit in
+the commands below.
+
+```sh
+git tag -a "$release_tag" "$verified_commit" -m "Brainwire $release_tag"
+git push origin "refs/tags/$release_tag"
 ```
 
 The release workflow must pass before treating the version as available. It

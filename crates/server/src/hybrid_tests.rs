@@ -2261,8 +2261,7 @@ fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
             kind == Kind::Redshift,
             &statements[before..]
         );
-        // A restricted reader's aggregate stays local on Redshift (its ACL filter runs in
-        // Rust); on Databricks it goes only with the reader's exact ACL filter.
+        // A restricted aggregate may be pushed only with the warehouse's exact ACL filter.
         let restricted = readers()[1].1.clone();
         let before = warehouse_statements(kind).len();
         let got = run(&fx, "crm", q, &p, restricted.clone()).unwrap();
@@ -2270,9 +2269,14 @@ fn warehouse_single_table_aggregates_are_pushed_through_a_hybrid_graph() {
         // Only this fixture's statements: the stand-ins are shared with tests running alongside.
         let schema = fx.schema.clone().unwrap();
         let unfiltered = warehouse_statements(kind)[before..].iter().any(|s| {
+            let s = s.to_lowercase();
             s.contains(&schema)
-                && s.to_lowercase().contains("count(")
-                && (kind == Kind::Redshift || !s.contains("array_contains("))
+                && s.contains("count(")
+                && match kind {
+                    Kind::Redshift => !s.contains("\"acl_allow\" ~ '\"alice\"'"),
+                    Kind::Databricks => !s.contains("array_contains("),
+                    _ => false,
+                }
         });
         assert!(
             !unfiltered,

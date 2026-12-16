@@ -144,10 +144,14 @@ impl RawAcl {
     /// absent and an empty `source_table` is none.
     fn node_acl(&self) -> Option<NodeAcl> {
         let list = |l: &RawList| -> Vec<String> { l.iter().flatten().flatten().cloned().collect() };
-        self.allow.as_ref()?;
+
         let allow = list(&self.allow);
-        if allow == [""] {
-            return None;
+        if self.allow.is_none() || allow == [""] {
+            let deny = list(&self.deny);
+            return (!deny.is_empty()).then_some(NodeAcl {
+                deny,
+                ..Default::default()
+            });
         }
         Some(NodeAcl {
             allow,
@@ -757,4 +761,28 @@ fn missing_extension_dir_names_the_key_and_the_files() {
         !e.contains("httpfs") && e.contains("ducklake.duckdb_extension"),
         "{e}"
     );
+}
+
+#[test]
+fn explicit_deny_precedes_document_grants_and_missing_allow() {
+    let grant = format!("knowledge-doc:{}", "a".repeat(64));
+    let mut reader = ReadVisibility {
+        principals: s(&["user:x"]),
+        allow_all: true,
+        knowledge_grants: Some(vec![grant.clone()]),
+        ..Default::default()
+    };
+    let mut acl = RawAcl {
+        allow: Some(vec![Some(grant)]),
+        deny: Some(vec![Some("user:x".into())]),
+        connector_ids: None,
+        source_table: None,
+        sources: None,
+    };
+    assert!(!check_visible(&reader, &acl, true));
+    reader.knowledge_grants = None;
+    acl.allow = None;
+    assert!(!check_visible(&reader, &acl, false));
+    acl.deny = None;
+    assert!(check_visible(&reader, &acl, false));
 }

@@ -1257,7 +1257,7 @@ pub(crate) fn rebuild(db: &Database) -> Result<(), StoreError> {
         let snapshot = db.db.snapshot();
         let meta = db.cf(Cf::Meta.name())?;
         let catalog: Option<Catalog> = snapshot
-            .get_cf(meta, crate::graph::CATALOG_KEY)?
+            .get_cf(&meta, crate::graph::CATALOG_KEY)?
             .map(|bytes| serde_json::from_slice(&bytes))
             .transpose()
             .map_err(|error| StoreError::Corrupt(format!("catalog: {error}")))?;
@@ -1269,27 +1269,27 @@ pub(crate) fn rebuild(db: &Database) -> Result<(), StoreError> {
             .flat_map(|ty| &ty.fulltext)
         {
             let persisted = snapshot
-                .get_cf(meta, stats_key(index.id))?
+                .get_cf(&meta, stats_key(index.id))?
                 .and_then(|bytes| decode_stats(&bytes))
                 .filter(|stats| stats.fields.len() == index.fields.len());
             let stats = match persisted {
                 Some(stats) => stats,
                 None => {
                     let stats = count_snapshot(db, &snapshot, index)?;
-                    batch.put_cf(meta, stats_key(index.id), encode_stats(&stats));
+                    batch.put_cf(&meta, stats_key(index.id), encode_stats(&stats));
                     stats
                 }
             };
             table.insert(index.id, stats);
         }
         // Statistics of ids no longer declared.
-        let mut iter = snapshot.raw_iterator_cf(meta);
+        let mut iter = snapshot.raw_iterator_cf(&meta);
         iter.seek(STATS_KEY);
         while let Some(key) = iter.key().filter(|key| key.starts_with(STATS_KEY)) {
             let declared = <[u8; 4]>::try_from(&key[STATS_KEY.len()..])
                 .is_ok_and(|id| table.contains_key(&u32::from_be_bytes(id)));
             if !declared {
-                batch.delete_cf(meta, key);
+                batch.delete_cf(&meta, key);
             }
             iter.next();
         }
@@ -1316,7 +1316,7 @@ fn count_snapshot(
     if let Some(end) = crate::txn::prefix_end(&prefix) {
         options.set_iterate_upper_bound(end);
     }
-    let mut iter = snapshot.raw_iterator_cf_opt(db.cf(Cf::Idx.name())?, options);
+    let mut iter = snapshot.raw_iterator_cf_opt(&db.cf(Cf::Idx.name())?, options);
     iter.seek(&prefix);
     while let (Some(key), Some(value)) = (iter.key(), iter.value()) {
         if !key.starts_with(&prefix) {
@@ -1530,22 +1530,23 @@ mod tests {
             ..IndexStats::sized(1)
         };
         db.db
-            .put_cf(meta, stats_key(index.id), encode_stats(&bogus))
+            .put_cf(&meta, stats_key(index.id), encode_stats(&bogus))
             .unwrap();
+        drop(meta);
         drop(db);
         let (db, _) = open_pages(dir.path());
         assert_eq!(db.fulltext_stats(index.id), bogus);
         assert!(audit(&db).is_err());
         // Missing statistics fall back to a recount, which is persisted.
         db.db
-            .delete_cf(db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
+            .delete_cf(&db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
             .unwrap();
         drop(db);
         let (db, _) = open_pages(dir.path());
         assert_stats_current(&db, &catalog, "recounted");
         assert!(db
             .db
-            .get_cf(db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
+            .get_cf(&db.cf(Cf::Meta.name()).unwrap(), stats_key(index.id))
             .unwrap()
             .is_some());
     }

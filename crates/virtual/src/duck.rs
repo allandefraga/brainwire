@@ -150,11 +150,16 @@ impl VScalar for VisibleWith {
             out[row] = match visibility {
                 None => true,
                 Some(v) => match strings(input, 1, row) {
-                    None => v.is_visible(None, docs[row]),
-                    // DuckDB returns NULL for any NULL argument before calling us, so the
-                    // `bw_visible` macro maps NULL to markers: `[""]` for `allow` means the row
-                    // carries no ACL, `""` for `source_table` means none (ACL text is never empty).
-                    Some(allow) if allow == [""] => v.is_visible(None, docs[row]),
+                    // A missing allow list cannot grant connector access, but its
+                    // explicit denies still apply to readers with allow_all.
+                    allow if allow.as_deref().is_none_or(|a| a == [""]) => v.is_visible(
+                        Some(&NodeAcl {
+                            deny: strings(input, 2, row).unwrap_or_default(),
+                            ..Default::default()
+                        }),
+                        docs[row],
+                    ),
+                    None => unreachable!("missing allow handled above"),
                     Some(allow) => {
                         let mut t = tables[row];
                         let table = Some(DuckString::new(&mut t).as_str().into_owned())
@@ -510,7 +515,7 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
         let items: Vec<String> = l.iter().map(|s| quote(s)).collect();
         format!("[{}]::VARCHAR[]", items.join(","))
     };
-    // A NULL `allow`, or exactly `['']` once NULL elements drop, is a row without ACL: no field
+    // A NULL `allow`, or exactly `['']` once NULL elements drop, retains only denies. No other field
     // of it applies (the connector branch, its tables, its document sources), as
     // `bw_visible_with` and the recheck read it.
     let has_acl = "(a IS NOT NULL AND list_filter(a, lambda x: x IS NOT NULL) <> ['']::VARCHAR[])";
@@ -533,6 +538,16 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
         }
         _ => String::new(),
     };
+    let with_deny = |positive: String| {
+        if v.principals.is_empty() {
+            positive
+        } else {
+            format!(
+                "(NOT coalesce(list_has_any(b, {}), false) AND ({positive}))",
+                lit(&v.principals)
+            )
+        }
+    };
     let ordinary = if v.allow_all {
         if tables.is_empty() {
             "true".to_string()
@@ -544,9 +559,7 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
     } else {
         let p = lit(&v.principals);
         // NULL lists and NULL elements count as absent, as `strings` reads them.
-        let row = format!(
-            "(coalesce(list_has_any(a, {p}), false) AND NOT coalesce(list_has_any(b, {p}), false))"
-        );
+        let row = format!("coalesce(list_has_any(a, {p}), false)");
         match &v.allowed_connectors {
             None => format!("({has_acl} AND {tables}{row})"),
             Some(allowed) => {
@@ -570,7 +583,7 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
         }
     };
     let Some(grants) = &v.knowledge_grants else {
-        return Some(ordinary);
+        return Some(with_deny(ordinary));
     };
     // Document grants are exclusive for a document row: a grant token in `allow`, a document
     // source table or source, or a document id.
@@ -596,9 +609,9 @@ fn visible_sql(v: &ReadVisibility) -> Option<String> {
     } else {
         "false".into()
     };
-    Some(format!(
+    Some(with_deny(format!(
         "(CASE WHEN {doc} THEN {granted} ELSE {ordinary} END)"
-    ))
+    )))
 }
 
 /// Every `*.duckdb` file of `dir`, attached read-only under its file stem (a database name the
@@ -1695,6 +1708,45 @@ impl SourceTxn {
         self.remote.as_ref().map(|s| s.remote().kind())
     }
 
+    /// Replan only an allow-only, single-table reduction. A noncanonical
+    /// spelling can also invalidate the text prefilter (Unicode escapes).
+    pub(crate) fn redshift_reduction(
+        &mut self,
+        plan: &mut crate::translate::Translation,
+        stop: &crate::warehouse::Stop,
+        replan: impl FnOnce(String, String) -> Result<crate::translate::Translation, VirtualError>,
+    ) -> Result<(), VirtualError> {
+        use crate::pushdown::Pred;
+        if self.warehouse_kind() != Some("redshift") || !plan.reduce_locally {
+            return Ok(());
+        }
+        let [scan] = plan.scans.as_mut_slice() else {
+            return Ok(());
+        };
+        let Some(term) = scan.preds.iter().find_map(|p| match p {
+            Pred::AclAny(terms) if terms.len() == 1 => terms.first(),
+            _ => None,
+        }) else {
+            return Ok(());
+        };
+        let candidate = replan(scan.table.clone(), term.column.clone())?;
+        if candidate.scans.len() == 1
+            && candidate.scans[0].aggregate.is_some()
+            && candidate.scans[0]
+                .preds
+                .iter()
+                .any(|p| matches!(p, Pred::AclExact { grants: None, .. }))
+            && self
+                .warehouse()?
+                .exact_json(&scan.table, &term.column, &term.needles, stop)?
+        {
+            *plan = candidate;
+        } else {
+            scan.preds.retain(|p| !matches!(p, Pred::AclAny(_)));
+        }
+        Ok(())
+    }
+
     fn warehouse(&mut self) -> Result<&mut crate::warehouse::Session, VirtualError> {
         self.remote
             .as_mut()
@@ -1817,23 +1869,39 @@ impl SourceTxn {
     /// the scans are fetched again with a batch 32 times larger, then with no batch at all.
     pub fn load_scans(
         &mut self,
-        scans: &[crate::pushdown::Scan],
-        sql: &str,
-        binds: &[Value],
+        plan: &crate::translate::Translation,
         stop: &crate::warehouse::Stop,
         lease: Option<&crate::warehouse::Lease>,
     ) -> Result<(), VirtualError> {
-        let mut scans = std::borrow::Cow::Borrowed(scans);
+        let (sql, binds) = (&plan.sql, &plan.binds);
+        let mut scans = std::borrow::Cow::Borrowed(plan.scans.as_slice());
         loop {
-            let fetched = self.fetch_scans(&scans, stop, lease)?;
+            let fetched = self.fetch_scans(&scans, stop, lease, plan.reduce_locally)?;
+            let finish = |txn: &mut Self| {
+                let cap = crate::warehouse::max_rows();
+                if plan.reduce_locally
+                    && fetched.iter().any(|&n| n > cap)
+                    && txn.count_rows(sql, binds)? > cap
+                {
+                    let message = if txn.restricted {
+                        crate::error::RESULT_TOO_LARGE.to_owned()
+                    } else {
+                        format!(
+                            "warehouse result exceeds server.virtual_warehouse_max_rows ({cap})"
+                        )
+                    };
+                    return Err(VirtualError::TooLarge(message));
+                }
+                Ok(())
+            };
             let Some(i) = scans.iter().position(|s| s.probe.is_some()) else {
-                return Ok(());
+                return finish(self);
             };
             let (want, batch) = (scans[i].probe.unwrap_or(0), scans[i].limit.unwrap_or(0));
             // Fewer rows than the batch are all the table's; more, a fetch the batch did not
             // bound (`Session::fetch`): either way the join has all its rows.
             if fetched[i] != batch || self.count_rows(sql, binds)? >= want {
-                return Ok(());
+                return finish(self);
             }
             let s = &mut scans.to_mut()[i];
             if batch >= crate::pushdown::PROBE_MAX {
@@ -1869,6 +1937,7 @@ impl SourceTxn {
         scans: &[crate::pushdown::Scan],
         stop: &crate::warehouse::Stop,
         lease: Option<&crate::warehouse::Lease>,
+        reduce: bool,
     ) -> Result<Vec<u64>, VirtualError> {
         use crate::pushdown::{Op, Pred};
         let mut fetched = vec![0u64; scans.len()];
@@ -1962,7 +2031,7 @@ impl SourceTxn {
             let session = self.remote.as_mut().expect("checked above");
             let restricted = self.restricted;
             fetched[i] = session
-                .fetch(&self.conn, s, extra, stop, lease)
+                .fetch(&self.conn, s, extra, stop, lease, reduce)
                 .map_err(|e| match e {
                     VirtualError::TooLarge(_) if restricted => {
                         VirtualError::TooLarge(crate::error::RESULT_TOO_LARGE.into())

@@ -462,8 +462,7 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
 
 Not built yet: writes in a statement that reads a virtual label,
 `PROFILE`,
-prefetching the next bind batch while one is joined (measured as not worth it
-yet, see the benchmark README), row-count estimates
+prefetching the next bind batch while one is joined, row-count estimates
 for choosing the start side, the local cache for link tables (they are read
 from the source, and so is a vertex table that is also a link table),
 `EXPLAIN` of a query run whole on the attached graph (it shows the hybrid plan,
@@ -477,21 +476,3 @@ capped at 1/16 of the query memory, but its per-batch key map is not charged
 to the query budget. A filter on the virtual side that is not sent to SQL runs
 after each fragment row is converted, so in a paged RUN every row the fragment
 returns keeps its identity entry, matched or not.
-
-## Benchmark
-
-`benchmarks/hybrid/` runs the design's goals G1 to G6 interleaved: a stored
-label A, a virtual label B and a link L from A to B, against the same query on
-an all-virtual graph, and stored queries with and without the attachment. Its
-README has the numbers measured on a 1,000,000-row dataset, M1 and the current
-build alternating. In short (medians of 3 rounds, load average about 4): one
-stored key to its virtual neighbour about as fast as the all-virtual graph
-(13.2 against 12.1 ms), a lake-first query with `LIMIT 100` faster (31.8
-against 48.4 ms), stored queries unchanged by the attachment, and counting the
-neighbours of 10,000 stored keys faster than on the all-virtual graph (51.9
-against 61.6 ms; M1 took 248.9 ms), now that the stored entity-id lookups are
-batched. Restricted to an ACL, that count takes 91.7 ms, 1.77x the
-unrestricted one (the all-virtual graph: 1.47x). An unanchored count over all
-1,000,000 stored keys takes about 1.5 s (M1: 4.4 s) against about 0.06 s on
-the all-virtual graph: each 65,536-key batch scans the link and B tables
-once. G1 (the local cache) is not measured: link tables are not cached yet.

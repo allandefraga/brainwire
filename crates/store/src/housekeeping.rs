@@ -132,7 +132,8 @@ impl Database {
             .collect();
         let mut options = rocksdb::FlushOptions::default();
         options.set_wait(true);
-        self.db.flush_cfs_opt(&families, &options)?;
+        self.db
+            .flush_cfs_opt(&families.iter().collect::<Vec<_>>(), &options)?;
         Ok(())
     }
 
@@ -196,7 +197,7 @@ impl Database {
         options.set_exclusive_manual_compaction(false);
         options.set_bottommost_level_compaction(rocksdb::BottommostLevelCompaction::ForceOptimized);
         self.db
-            .compact_range_cf_opt(cf, None::<&[u8]>, None::<&[u8]>, &options);
+            .compact_range_cf_opt(&cf, None::<&[u8]>, None::<&[u8]>, &options);
         Ok(())
     }
 

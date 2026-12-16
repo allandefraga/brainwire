@@ -623,7 +623,7 @@ impl Database {
         if in_flight {
             match self
                 .cf("meta")
-                .and_then(|meta| Ok(snapshot.get_pinned_cf(meta, COMMIT_SEQUENCE_KEY)?))
+                .and_then(|meta| Ok(snapshot.get_pinned_cf(&meta, COMMIT_SEQUENCE_KEY)?))
             {
                 Ok(Some(marker)) if marker.len() == 9 && marker[0] == 1 => {
                     let visible = u64::from_be_bytes(marker[1..].try_into().expect("length"));
@@ -693,7 +693,7 @@ impl<'db> Txn<'db> {
         if let Some(v) = self.writes.get(&(cf, key.to_vec())) {
             return Ok(v.clone());
         }
-        Ok(self.snapshot.get_cf(self.db.cf(cf.name())?, key)?)
+        Ok(self.snapshot.get_cf(&self.db.cf(cf.name())?, key)?)
     }
 
     /// Visit one value without copying it before the caller can account for
@@ -712,7 +712,7 @@ impl<'db> Txn<'db> {
         }
         let value = self
             .snapshot
-            .get_pinned_cf(self.db.cf(cf.name())?, key)
+            .get_pinned_cf(&self.db.cf(cf.name())?, key)
             .map_err(StoreError::from)?;
         visit(value.as_deref())
     }
@@ -729,7 +729,7 @@ impl<'db> Txn<'db> {
             cf,
             disk: self
                 .snapshot
-                .raw_iterator_cf_opt(self.db.cf(cf.name())?, options),
+                .raw_iterator_cf_opt(&self.db.cf(cf.name())?, options),
             last: None,
         })
     }
@@ -770,7 +770,7 @@ impl<'db> Txn<'db> {
         let mut disk = self
             .db
             .db
-            .batched_multi_get_cf_opt(self.db.cf(cf.name())?, disk_keys, sorted, &options)
+            .batched_multi_get_cf_opt(&self.db.cf(cf.name())?, disk_keys, sorted, &options)
             .into_iter();
         for (i, hit) in overlay.into_iter().enumerate() {
             match hit {
@@ -848,6 +848,11 @@ impl<'db> Txn<'db> {
     }
 
     fn stage(&mut self, cf: Cf, key: Vec<u8>, value: Option<Vec<u8>>) {
+        // A writer that began before the first relationship index must conflict
+        // with its declaration even though no index family existed at the time.
+        if cf == Cf::Out && !self.has_relationship_index_format() {
+            self.depend(Cf::Meta, crate::graph::CATALOG_KEY);
+        }
         self.touch();
         let bytes = value.as_ref().map_or(0, Vec::len);
         let key_bytes = key.len();
@@ -930,7 +935,7 @@ impl<'db> Txn<'db> {
                 options.fill_cache(false);
                 options.set_readahead_size(LONG_SCAN_READAHEAD);
             }
-            self.snapshot.raw_iterator_cf_opt(handle, options)
+            self.snapshot.raw_iterator_cf_opt(&handle, options)
         };
         let mut disk = iterator(false);
         disk.seek(lo);
@@ -1004,7 +1009,7 @@ impl<'db> Txn<'db> {
         if let Some(upper) = prefix_end(prefix) {
             options.set_iterate_upper_bound(upper);
         }
-        for item in self.snapshot.iterator_cf_opt(handle, options, mode) {
+        for item in self.snapshot.iterator_cf_opt(&handle, options, mode) {
             let (k, v) = item?;
             if !k.starts_with(prefix) {
                 break;
@@ -1041,7 +1046,7 @@ impl<'db> Txn<'db> {
         let mut options = rocksdb::ReadOptions::default();
         options.set_iterate_upper_bound(hi);
         let mode = rocksdb::IteratorMode::From(lo, rocksdb::Direction::Forward);
-        for item in self.snapshot.iterator_cf_opt(handle, options, mode) {
+        for item in self.snapshot.iterator_cf_opt(&handle, options, mode) {
             let (key, value) = item?;
             merged.insert(key.to_vec(), Some(value.to_vec()));
         }
@@ -1212,7 +1217,7 @@ impl<'db> Txn<'db> {
             let mut options = rocksdb::ReadOptions::default();
             options.set_snapshot(&self.snapshot);
             let before = self.db.db.batched_multi_get_cf_opt(
-                self.db.cf(cf.name())?,
+                &self.db.cf(cf.name())?,
                 staged.iter().map(|(key, _)| *key),
                 true,
                 &options,
@@ -1243,7 +1248,7 @@ impl<'db> Txn<'db> {
             Some(delta) => delta,
             None => self.count_delta()?,
         };
-        st.counts.apply(&delta, batch, self.db.cf("meta")?, seq);
+        st.counts.apply(&delta, batch, &self.db.cf("meta")?, seq);
         self.db.committer.sync_counts_flag(st);
         Ok(())
     }
@@ -1334,20 +1339,20 @@ impl<'db> Txn<'db> {
         // Range deletions first, so a put of this batch inside a range survives.
         let idx = db.cf(Cf::Idx.name())?;
         for (from, to) in &self.range_deletes {
-            batch.delete_range_cf(idx, from, to);
+            batch.delete_range_cf(&idx, from, to);
         }
         for ((cf, key), value) in &self.writes {
             let handle = db.cf(cf.name())?;
             match value {
-                Some(v) => batch.put_cf(handle, key, v),
-                None => batch.delete_cf(handle, key),
+                Some(v) => batch.put_cf(&handle, key, v),
+                None => batch.delete_cf(&handle, key),
             }
         }
         // In key order: the memtable inserts a sorted run much faster.
         // A stable sort merges the builder's presorted runs in O(n log runs).
         self.postings.sort();
         for (key, value) in &self.postings {
-            batch.put_cf(idx, key, value);
+            batch.put_cf(&idx, key, value);
         }
         let writes = !self.writes.is_empty() || fulltext_job;
         // Outside the lock: one batched read of every staged node and adjacency key.
@@ -1465,7 +1470,7 @@ impl<'db> Txn<'db> {
             put_marker(db, &mut batch, seq)?;
             self.count(&mut st, &mut batch, delta, seq)?;
             db.fulltext
-                .persist(&self.fulltext, &mut batch, db.cf("meta")?);
+                .persist(&self.fulltext, &mut batch, &db.cf("meta")?);
             #[cfg(test)]
             let syncs = db.wal_syncs();
             let mut opts = rocksdb::WriteOptions::default();
@@ -1508,7 +1513,7 @@ fn put_marker(db: &Database, batch: &mut rocksdb::WriteBatch, seq: u64) -> Resul
     let mut marker = [0; 9];
     marker[0] = 1;
     marker[1..].copy_from_slice(&seq.to_be_bytes());
-    batch.put_cf(db.cf("meta")?, COMMIT_SEQUENCE_KEY, marker);
+    batch.put_cf(&db.cf("meta")?, COMMIT_SEQUENCE_KEY, marker);
     Ok(())
 }
 
@@ -3013,7 +3018,7 @@ mod group_commit_tests {
             until(db, |st| st.writing);
             let publish = scope.spawn(move || {
                 db.committer.publish_external(db, |batch| {
-                    batch.put_cf(db.cf("note")?, b"external", [9]);
+                    batch.put_cf(&db.cf("note")?, b"external", [9]);
                     Ok(())
                 })
             });
@@ -3044,8 +3049,8 @@ mod group_commit_tests {
             .publish_external(&db, |batch| {
                 let mut sync = rocksdb::WriteOptions::default();
                 sync.set_sync(true);
-                db.db.put_cf_opt(note, b"early", [1], &sync)?;
-                batch.put_cf(note, b"external", [9]);
+                db.db.put_cf_opt(&note, b"early", [1], &sync)?;
+                batch.put_cf(&note, b"external", [9]);
                 Ok(())
             })
             .unwrap();
@@ -3060,8 +3065,8 @@ mod group_commit_tests {
         let batches: Vec<_> = (0..3u8)
             .map(|i| {
                 let mut batch = rocksdb::WriteBatch::default();
-                batch.put_cf(note, [i], [i]);
-                batch.put_cf(note, b"last", [i]);
+                batch.put_cf(&note, [i], [i]);
+                batch.put_cf(&note, b"last", [i]);
                 batch
             })
             .collect();

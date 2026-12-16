@@ -154,13 +154,15 @@ def main() -> None:
         parser.error("output directory must be outside docs-site")
     if output.exists() and any(output.iterdir()):
         parser.error("output directory must be empty")
-    shutil.copytree(ROOT / "docs-site", output, dirs_exist_ok=True)
+    shutil.copytree(
+        ROOT / "docs-site", output, dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("*.gif", "*.mp4", "*.webm", "benchmark-*.svg", "brainwire-poster.png"),
+    )
 
     docs_root = ROOT / "docs"
     internal_plans = docs_root / "superpowers" / "plans"
-    docs = sorted(source for source in docs_root.rglob("*.md") if not source.is_relative_to(internal_plans))
-    extra = [ROOT / "BENCHMARKS.md", *ROOT.glob("examples/**/README.md"),
-             ROOT / "benchmarks/comparison/README.md"]
+    docs = sorted(source for source in docs_root.rglob("*.md") if not source.is_relative_to(internal_plans) and not source.is_relative_to(docs_root / "benchmarks"))
+    extra = [ROOT / "SECURITY.md", *ROOT.glob("examples/**/README.md")]
     guides = {source: Path("guides") / source.relative_to(docs_root).with_suffix(".html") for source in docs}
     guides.update({source: Path("reference") / source.relative_to(ROOT).with_suffix(".html") for source in extra})
     markdown = MarkdownIt("commonmark", {"html": False}).enable(["table", "strikethrough"])

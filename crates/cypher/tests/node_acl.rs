@@ -1158,3 +1158,40 @@ fn parallel_acl_scans_preserve_filtered_aggregations_top_k_row_order_and_endpoin
         ]
     );
 }
+
+#[test]
+fn explicit_deny_hides_a_granted_node_and_both_edge_directions() {
+    let (_dir, db) = setup();
+    let grant = format!("knowledge-doc:{}", "a".repeat(64));
+    stamp(&db, "b", vec![&grant, "team"], vec!["alice"]);
+    for allow_all in [false, true] {
+        let v = ReadVisibility {
+            principals: vec!["alice".into(), "team".into()],
+            allow_all,
+            knowledge_grants: Some(vec![grant.clone()]),
+            ..Default::default()
+        };
+        let mut tx = QueryTransaction::begin(&db)
+            .unwrap()
+            .with_read_visibility(v)
+            .unwrap();
+        for query in [
+            "MATCH (b:Doc {entity_id:'b'}) RETURN b",
+            "MATCH (:Doc {entity_id:'a'})-[r:LINK]->(:Doc {entity_id:'b'}) RETURN r",
+            "MATCH (:Doc {entity_id:'b'})-[r:LINK]->(:Doc {entity_id:'a'}) RETURN r",
+        ] {
+            assert!(tx
+                .run_with_access(
+                    query,
+                    &BTreeMap::new(),
+                    QueryAccess {
+                        write: false,
+                        instance_admin: false
+                    }
+                )
+                .unwrap()
+                .rows
+                .is_empty());
+        }
+    }
+}

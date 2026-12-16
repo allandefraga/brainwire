@@ -671,6 +671,47 @@ impl Session {
         &self.remote
     }
 
+    /// Decide whether an allow-only JSON column can be treated as an
+    /// exact list for this statement. Never cache the proof across snapshots.
+    pub(crate) fn exact_json(
+        &mut self,
+        table: &str,
+        column: &str,
+        principals: &[String],
+        stop: &Stop,
+    ) -> Result<bool, VirtualError> {
+        if principals.is_empty()
+            || !principals.iter().all(|p| redshift::simple_token(p))
+            || !self
+                .remote
+                .describe(table)?
+                .iter()
+                .any(|c| c.name == column && c.search == Some(ListSearch::JsonText))
+        {
+            return Ok(false);
+        }
+        let sql = redshift::check_list(self.remote.remote_name(table)?, column);
+        let (Backend::Redshift(r), State::Redshift(session)) =
+            (&self.remote.backend, &mut self.state)
+        else {
+            return Ok(false);
+        };
+        if let Some(reason) = &self.broken {
+            return Err(src(reason.clone()));
+        }
+        if session.is_none() {
+            *session = Some(Box::new(r.begin(stop)?));
+        }
+        let rows = session
+            .as_mut()
+            .expect("opened above")
+            .query(&sql, stop)
+            .inspect_err(|_| {
+                self.broken = Some("warehouse ACL validation failed".into());
+            })?;
+        Ok(matches!(rows,Rows::Text(r) if r.is_empty()))
+    }
+
     /// The scans' temp tables are gone: gives their memory back to the query's budget.
     pub(crate) fn release_scans(&mut self) {
         self.held.clear();
@@ -815,6 +856,7 @@ impl Session {
         extra: Option<Pred>,
         stop: &Stop,
         lease: Option<&Lease>,
+        reduce: bool,
     ) -> Result<u64, VirtualError> {
         if let Some(why) = &self.broken {
             return Err(src(why.clone()));
@@ -870,9 +912,11 @@ impl Session {
                 cols.iter()
                     .any(|w| w.name == t.column && w.search.is_some())
             }),
-            Pred::AclExact { column, .. } => cols
-                .iter()
-                .any(|w| &w.name == column && w.search == Some(ListSearch::Array)),
+            Pred::AclExact { column, .. } => cols.iter().any(|w| {
+                &w.name == column
+                    && (w.search == Some(ListSearch::Array)
+                        || (remote.kind() == "redshift" && w.search == Some(ListSearch::JsonText)))
+            }),
         });
         for p in &mut preds {
             if let Pred::AclAny(terms) = p {
@@ -942,6 +986,62 @@ impl Session {
         for part in parts {
             if let Some(e) = stop.now() {
                 return Err(e);
+            }
+            // The warehouse snapshot lives in the session. Committing DuckDB
+            // between pages frees each dropped staging table and lets its
+            // buffer manager spill the accumulated destination.
+            if reduce && pushed_limit.is_none_or(|n| n > cap) {
+                let (sql, params) = match (&remote.backend, &mut self.state) {
+                    (Backend::Redshift(_), _) => (
+                        redshift::select(&name, scan, &part, limit, false, &widened(&cols)).0,
+                        vec![],
+                    ),
+                    (Backend::Databricks(d), State::Databricks(versions)) => {
+                        let version = match versions.get(&name) {
+                            Some(v) => *v,
+                            None => {
+                                let v = d.version(&name, stop)?;
+                                versions.insert(name.clone(), v);
+                                v
+                            }
+                        };
+                        databricks::select(&name, version, scan, &part, limit, false)
+                    }
+                    _ => unreachable!("backend matches session"),
+                };
+                let sql = match pushed_limit {
+                    Some(n) => format!("{} LIMIT {n}", unlimited(sql)),
+                    None => unlimited(sql),
+                };
+                let dest = format!("temp.main.{}", quote_ident(&scan.temp));
+                let stage = format!("{}_stage", scan.temp);
+                let only = match (split, part.last()) {
+                    (true, Some(Pred::In(c, values))) => {
+                        Some((c.as_str(), &[][..], values.as_slice()))
+                    }
+                    (true, Some(Pred::InNorm(c, f, values))) => {
+                        Some((c.as_str(), f.as_slice(), values.as_slice()))
+                    }
+                    _ => None,
+                };
+                self.stream(&scan.table, &sql, params, stop, &mut |page| {
+                    if let Some(e) = stop.now() {
+                        return Err(e);
+                    }
+                    let bytes = match &page {
+                        Rows::Text(r) => over_bytes(r, 0).unwrap_or(0),
+                        Rows::Arrow(batches, _) => batches
+                            .iter()
+                            .map(|b| b.get_array_memory_size() as u64)
+                            .sum(),
+                    };
+                    let _page = reserve(lease, bytes.saturating_mul(3))?;
+                    total += load(conn, (&scan.table, &dest, &stage), &wanted, page, only)?;
+                    conn.execute_batch("COMMIT; BEGIN TRANSACTION;")
+                        .map_err(|e| src(e.to_string()))?;
+                    Ok(())
+                })?;
+                continue;
             }
             let rows = match (&remote.backend, &mut self.state) {
                 (Backend::Redshift(r), State::Redshift(session)) => {
@@ -1113,6 +1213,7 @@ impl Session {
     /// breaks the session, as a failed scan does.
     fn stream(
         &mut self,
+        table: &str,
         sql: &str,
         params: Vec<serde_json::Value>,
         stop: &Stop,
@@ -1130,10 +1231,7 @@ impl Session {
                 let s = session.as_mut().expect("opened above");
                 s.pages(sql, COPY_PAGE, stop, &mut |rows| {
                     if over_bytes(&rows, max_scan_bytes()).is_some() {
-                        return Err(wh_err(format!(
-                            "a page of {COPY_PAGE} rows is larger than \
-                             server.virtual_duckdb_memory_mib"
-                        )));
+                        return Err(too_many_bytes(table, max_scan_bytes()));
                     }
                     each(Rows::Text(rows))
                 })
@@ -1146,10 +1244,20 @@ impl Session {
                 .map(drop),
             _ => unreachable!("session state matches its backend"),
         };
+        let r = r.map_err(|e| match e {
+            VirtualError::Warehouse(m) if m.starts_with("bytes:") => {
+                too_many_bytes(table, max_scan_bytes())
+            }
+            e => e,
+        });
         // A Redshift failure ends the transaction and its snapshot; a Databricks table keeps
         // its pinned version, so a failed change feed read leaves the session usable.
         if let (Err(e), Backend::Redshift(_)) = (&r, &remote.backend) {
-            self.broken = Some(format!("the warehouse read failed ({e})"));
+            if !matches!(e, VirtualError::Memory(_) | VirtualError::TooLarge(_)) {
+                self.broken = Some(format!(
+                    "the warehouse read failed ({e}); start a new transaction"
+                ));
+            }
         }
         r
     }
@@ -1203,7 +1311,7 @@ impl Session {
             _ => unreachable!("session state matches its backend"),
         };
         let mut total = 0;
-        self.stream(&unlimited(sql), params, stop, &mut |rows| {
+        self.stream(table, &unlimited(sql), params, stop, &mut |rows| {
             total += load(conn, (table, dest, "bw_copy_stage"), &cols, rows, None)?;
             Ok(())
         })?;
@@ -1258,7 +1366,7 @@ impl Session {
         ))
         .map_err(|e| src(e.to_string()))?;
         let mut total = 0;
-        self.stream(&sql, params, stop, &mut |rows| {
+        self.stream(table, &sql, params, stop, &mut |rows| {
             total += load(conn, (table, &raw, "bw_copy_stage"), &cols, rows, None)?;
             Ok(())
         })?;

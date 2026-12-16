@@ -173,3 +173,16 @@ fn a_relationship_from_several_tables_is_readable_when_any_of_them_is() {
         vec![vec![int(1)], vec![int(2)], vec![int(731942)]]
     );
 }
+
+#[test]
+fn discovery_omits_inaccessible_relationships_and_their_properties() {
+    let (_dir, db) = setup();
+    let names = |q| format!("{:?}", read(&db, carla(&["finance.payments"]), q));
+    let types = names("CALL db.relationshipTypes()");
+    let keys = names("CALL db.propertyKeys()");
+    assert!(
+        types.contains("PLACED") && !types.contains("PAID"),
+        "{types}"
+    );
+    assert!(keys.contains("at") && !keys.contains("amount"), "{keys}");
+}

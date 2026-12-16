@@ -5,7 +5,7 @@ for activation and Cypher examples.
 
 ## Storage and format
 
-An opted-in standalone store creates a separate RocksDB column family
+A standalone graph creates a separate RocksDB column family on the first valid declaration,
 named `relationship_index_v1`. Older writers refuse a graph with this
 column family. New binaries detect it when reopening the graph, including
 from a checkpoint. Dropping declarations keeps the column family. Quorum
@@ -16,6 +16,10 @@ physical outgoing edge key. Parallel relationships retain distinct entries
 even when their property values match. A reverse key maps a property and
 edge back to its forward key for updates and deletes. These entries are
 independent of relationship identity and keyed `MERGE`.
+
+The bulk loader emits both entries after merging repeated keys. Recovery of
+an interrupted publication reads the outgoing edge suffix of each entry and
+removes pairs whose source belongs to the unpublished node ranges.
 
 ## Population and writes
 

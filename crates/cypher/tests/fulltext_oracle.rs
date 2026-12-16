@@ -529,10 +529,13 @@ fn read_docs(db: &Database, analyzer: Analyzer) -> Vec<Doc> {
 
 /// Corpus statistics from scratch: documents with a kept token, and per field
 /// the documents holding tokens and the token total.
-fn corpus(docs: &[Doc]) -> (u64, [(u64, u64); 3]) {
+fn corpus(docs: &[Doc], reader: Option<&ReadVisibility>) -> (u64, [(u64, u64); 3]) {
     let mut n = 0;
     let mut f = [(0u64, 0u64); 3];
     for d in docs {
+        if reader.is_some_and(|r| !r.is_visible(d.acl.as_ref(), false)) {
+            continue;
+        }
         if d.toks.iter().any(|t| !t.is_empty()) {
             n += 1;
         }
@@ -574,7 +577,7 @@ fn rank(
             }
         }
     }
-    let (n, fs) = corpus(docs);
+    let (n, fs) = corpus(docs, policy.as_ref());
     let avgdl = |f: usize| {
         if fs[f].0 == 0 {
             1.0
@@ -582,9 +585,7 @@ fn rank(
             fs[f].1 as f64 / fs[f].0 as f64
         }
     };
-    // A restricted reader's document frequency counts the documents it can see (M3), so
-    // hidden documents cannot move its scores. N and avgdl stay corpus-wide: that residual
-    // leak is accepted (M3 partial). An unrestricted reader's df counts every document.
+    // Document frequencies and corpus totals use the same visible population.
     let df = |t: &str| {
         postings.get(t).map_or(0, |p| {
             p.keys()
@@ -747,7 +748,7 @@ fn check(what: &str, db: &Database, analyzer: Analyzer, qs: &[QuerySpec]) {
         "{what}: stats vs recount"
     );
     let docs = read_docs(db, analyzer);
-    let (n, fs) = corpus(&docs);
+    let (n, fs) = corpus(&docs, None);
     assert_eq!(stats.documents, n, "{what}: documents");
     assert_eq!(stats.truncated, 0, "{what}: truncated");
     for (f, field) in stats.fields.iter().enumerate() {

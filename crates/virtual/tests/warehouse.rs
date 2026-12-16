@@ -350,20 +350,34 @@ fn one_snapshot_per_transaction() {
     assert!(next.contains("changed"), "{next}");
 }
 
-/// A string max stays local (collation), so its scan reads every row.
+/// A string max stays local (collation), so the reduction reads every row in pages.
 const FULL_SCAN: &str = "MATCH (c:Customer) RETURN count(c), max(c.name)";
+const PLAIN_SCAN: &str = "MATCH (c:Customer) RETURN c.name";
 
 #[test]
 fn a_scan_over_the_row_cap_fails_with_a_client_error() {
     let Some(e) = env() else { return };
     brainwire_virtual::warehouse::set_max_rows(50);
     type Rows = Result<Vec<Vec<Out>>, String>;
-    let results: Vec<(Rows, Rows, Rows, Rows)> = [e.redshift(), e.databricks()]
+    let results: Vec<(Rows, Rows, Rows, Rows, Rows)> = [e.redshift(), e.databricks()]
         .iter()
         .map(|src| {
             let g = e.graph("cap", src, false).unwrap();
             let run = |q: &str| try_run(&mut g.begin(None).unwrap(), q);
+            assert_eq!(
+                run("MATCH (c:Customer) RETURN c.name ORDER BY c.name LIMIT 3")
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert_eq!(
+                run("MATCH (c:Customer) RETURN count(DISTINCT c.name)")
+                    .unwrap()
+                    .len(),
+                1
+            );
             (
+                run(PLAIN_SCAN),
                 run(FULL_SCAN),
                 run("MATCH (c:Customer {id: 3}) RETURN c.name"),
                 // The warehouse counts: one row comes back, under any cap.
@@ -374,10 +388,14 @@ fn a_scan_over_the_row_cap_fails_with_a_client_error() {
         })
         .collect();
     brainwire_virtual::warehouse::set_max_rows(1_000_000);
-    for (wide, anchored, pushed, groups) in results {
+    for (wide, reduced, anchored, pushed, groups) in results {
         let err = wide.unwrap_err();
         assert!(err.contains("virtual_warehouse_max_rows (50)"), "{err}");
         assert!(err.contains("customers"), "{err}");
+        assert_eq!(
+            format!("{:?}", reduced.unwrap()),
+            "[[Value(Int(300)), Value(Str(\"cust-300\"))]]"
+        );
         assert_eq!(anchored.unwrap().len(), 1);
         assert_eq!(format!("{:?}", pushed.unwrap()), "[[Value(Int(300))]]");
         let err = groups.unwrap_err();
@@ -395,7 +413,7 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
         .map(|src| {
             let g = e.graph("bytes", src, false).unwrap();
             (
-                try_run(&mut g.begin(None).unwrap(), FULL_SCAN),
+                try_run(&mut g.begin(None).unwrap(), PLAIN_SCAN),
                 try_run(
                     &mut g.begin(None).unwrap(),
                     "MATCH (c:Customer {id: 3}) RETURN c.name",
@@ -403,14 +421,14 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
             )
         })
         .collect();
-    // The full scan is a few tens of KB on the wire: under a 200,000-byte limit it must pass,
+    // A plain scan is a few tens of KB on the wire: under a 200,000-byte limit it must pass,
     // however many columns (Arrow buffers) its batches have (R2-1).
     brainwire_virtual::warehouse::set_max_scan_bytes(200_000);
     let under: Vec<_> = [e.redshift(), e.databricks()]
         .iter()
         .map(|src| {
             let g = e.graph("bytes", src, false).unwrap();
-            try_run(&mut g.begin(None).unwrap(), FULL_SCAN)
+            try_run(&mut g.begin(None).unwrap(), PLAIN_SCAN)
         })
         .collect();
     brainwire_virtual::warehouse::set_max_scan_bytes(1 << 30);
@@ -420,8 +438,7 @@ fn a_scan_over_the_byte_limit_fails_with_a_client_error() {
         assert_eq!(anchored.unwrap().len(), 1);
     }
     for r in under {
-        let r = format!("{:?}", r.unwrap());
-        assert!(r.starts_with("[[Value(Int(300)), "), "{r}");
+        assert_eq!(r.unwrap().len(), 300);
     }
 }
 
@@ -858,7 +875,7 @@ fn scan_memory_is_charged_to_the_query_budget_and_released() {
         .unwrap()
     };
     let run = |txn: &mut VirtualTxn, b: &mut ExternalQueryBudget| {
-        txn.run(FULL_SCAN, &BTreeMap::new(), b)
+        txn.run(PLAIN_SCAN, &BTreeMap::new(), b)
             .map_err(|err| err.to_string())
     };
     for src in [e.redshift(), e.databricks()] {

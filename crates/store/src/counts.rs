@@ -153,7 +153,7 @@ impl State {
         &mut self,
         delta: &Delta,
         batch: &mut rocksdb::WriteBatch,
-        meta: &rocksdb::ColumnFamily,
+        meta: &impl rocksdb::AsColumnFamilyRef,
         seq: u64,
     ) {
         match self {
@@ -224,10 +224,10 @@ pub(crate) fn load(db: &rocksdb::DB, sequence: Option<u64>) -> Result<Option<Sta
     let meta = db
         .cf_handle("meta")
         .ok_or(StoreError::MissingColumnFamily("meta"))?;
-    let Some(marker) = db.get_cf(meta, MARKER)? else {
+    let Some(marker) = db.get_cf(&meta, MARKER)? else {
         let empty = ["node", "out"].into_iter().all(|family| {
             db.cf_handle(family).is_some_and(|cf| {
-                let mut it = db.raw_iterator_cf(cf);
+                let mut it = db.raw_iterator_cf(&cf);
                 it.seek_to_first();
                 it.status().is_ok() && !it.valid()
             })
@@ -241,7 +241,7 @@ pub(crate) fn load(db: &rocksdb::DB, sequence: Option<u64>) -> Result<Option<Sta
     for (lo, hi) in [(EDGE, EDGE_END), (NODE, NODE_END), (SOURCES, SOURCES_END)] {
         let mut options = rocksdb::ReadOptions::default();
         options.set_iterate_upper_bound(hi);
-        let mut it = db.raw_iterator_cf_opt(meta, options);
+        let mut it = db.raw_iterator_cf_opt(&meta, options);
         it.seek(lo);
         while let (Some(key), Some(value)) = (it.key(), it.value()) {
             if lo == SOURCES {
@@ -337,7 +337,7 @@ impl Database {
             options.set_snapshot(&snapshot);
             options.fill_cache(false);
             options.set_readahead_size(2 << 20);
-            let mut it = self.db.raw_iterator_cf_opt(self.cf(family)?, options);
+            let mut it = self.db.raw_iterator_cf_opt(&self.cf(family)?, options);
             it.seek_to_first();
             while let Some(key) = it.key() {
                 if cf == Cf::Acl {
@@ -368,16 +368,16 @@ impl Database {
         seq: u64,
     ) -> Result<(), StoreError> {
         let meta = self.cf("meta")?;
-        batch.delete_range_cf(meta, EDGE, EDGE_END);
-        batch.delete_range_cf(meta, NODE, NODE_END);
-        batch.delete_range_cf(meta, SOURCES, SOURCES_END);
+        batch.delete_range_cf(&meta, EDGE, EDGE_END);
+        batch.delete_range_cf(&meta, NODE, NODE_END);
+        batch.delete_range_cf(&meta, SOURCES, SOURCES_END);
         for (counted, n) in &stats.counts {
-            batch.put_cf(meta, counted.key(), n.to_be_bytes());
+            batch.put_cf(&meta, counted.key(), n.to_be_bytes());
         }
         for (ty, sets) in &stats.sources {
-            batch.put_cf(meta, sources_key(*ty), encode_sources(sets));
+            batch.put_cf(&meta, sources_key(*ty), encode_sources(sets));
         }
-        batch.put_cf(meta, MARKER, seq.to_be_bytes());
+        batch.put_cf(&meta, MARKER, seq.to_be_bytes());
         Ok(())
     }
 }

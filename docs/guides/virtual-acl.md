@@ -27,8 +27,8 @@ flowchart LR
 The rule is `ReadVisibility::is_visible`, the same function stored nodes use:
 
 ```text
-visible = NOT deny_all AND TABLES AND (allow_all OR (ENTRY AND (OPEN OR ROW)))
-ROW    = allow ∩ principals ≠ ∅  AND  deny ∩ principals = ∅
+visible = NOT deny_all AND deny ∩ principals = ∅ AND TABLES AND (allow_all OR (ENTRY AND (OPEN OR ROW)))
+ROW    = allow ∩ principals ≠ ∅
 ENTRY  = (no allowed_connectors) OR connector_ids ∩ allowed_connectors ≠ ∅
          (empty connector_ids: passes unless entry_strict)
 OPEN   = connector_ids ≠ ∅ AND connector_ids ⊆ open_connectors
@@ -36,7 +36,7 @@ TABLES = (no table_scope) OR (sources ≠ ∅ AND EVERY table in sources is read
 ```
 
 A document row (a `knowledge-doc:` token in `allow`, a `doc_props__` source, or
-a `document_id`) is decided by the reader's document grants alone when it sends
+a `document_id`) requires a matching document grant after checking explicit denies when the reader sends
 `knowledge_grants`, and then by `TABLES` too.
 
 ### The table axis
@@ -97,12 +97,12 @@ because `c` is hidden.
 with `deny: []` has no deny, so to keep a crawled deny on both sides the writer
 must send it to `setNodeAcl` as it sends it in the virtual mapping.
 
-- A row whose `allow` is NULL has **no ACL**: invisible to every restricted
-  reader, whatever its other fields hold. `allow = []` is an ACL that names
-  nobody: only `OPEN` can show it.
+- A NULL `allow` retains only explicit denies. Open connectors cannot supply
+  missing grants. A matching deny always hides the node and its edges,
+  even with `allow_all`, a team grant or a document grant.
 - An **ungoverned** graph has no ACL at all: invisible to restricted readers.
   Readers that see everything (no visibility, or `allow_all` without
-  `deny_all` and without document grants) read it whole.
+  `deny_all` and without principals, table scope or document grants) read it whole.
 - A relationship (a virtual edge table or a hybrid link) has no ACL of its own:
   it is visible when **both** endpoints are. Counts, `OPTIONAL MATCH`,
   aggregates, `LIMIT`, unlabeled scans and `UNION` all run after the filter.
@@ -127,8 +127,8 @@ JSON array (`'["user:i:ana"]'`) on Redshift or a Databricks `STRING`.
 mapping with the table and the column named:
 
 ```text
-table "tickets" has no column "_strattum_acl_source_rules"
-table "tickets" column "_strattum_acl_source_rules": is String but must be a list of strings
+table "tickets" has no column "acl_source_rules"
+table "tickets" column "acl_source_rules": is String but must be a list of strings
 ```
 
 Names compare **exactly**: send principals and connector ids in the same case
@@ -154,7 +154,7 @@ Both modes are the same mapping fields, so Brainwire needs nothing per mode:
 
 | Source table | Mapping `acl` | Decided |
 | --- | --- | --- |
-| Lake clean table (row grants) | `{"allow": "_strattum_acl_source_rules", "connector_ids": "_strattum_acl_connector_ids"}` | per row |
+| Lake clean table (row grants) | `{"allow": "acl_source_rules", "connector_ids": "acl_connector_ids"}` | per row |
 | Lake raw table (ungoverned) | `{"allow": {"const": []}, "connector_ids": {"const": ["<uuid>"]}}` | once per query |
 | Federated warehouse table (crawled grants) | `{"allow": {"const": [...]}, "deny": {"const": [...]}, "connector_ids": {"const": ["<uuid>"]}}` | once per query |
 | Table open to the org, or to teams | `{"allow": {"const": ["group:i:everyone"]}}` | once per query |
@@ -223,7 +223,7 @@ sequenceDiagram
 
 1. One lake clean table `tickets` with per-row columns:
 
-   | id | `_strattum_acl_source_rules` | `_strattum_acl_connector_ids` |
+   | id | `acl_source_rules` | `acl_connector_ids` |
    | --- | --- | --- |
    | t1 | `[user:i:ana]` | `[lake]` |
    | t2 | `[user:i:ana, group:i:support]` | `[lake]` |
