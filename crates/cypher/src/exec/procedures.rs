@@ -700,38 +700,61 @@ pub(super) fn run(
     ) {
         let mut names = BTreeSet::new();
         let visible = visible_schema(ctx)?;
-        if name != "db.relationshipTypes" {
-            for ty in &ctx.catalog.node_types {
-                if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {
-                    continue;
+        match name {
+            "db.labels" => {
+                // A label whose every table the reader's table scope blocks is not listed.
+                let scope = ctx.visibility.filter(|p| p.tables_engaged());
+                for ty in &ctx.catalog.node_types {
+                    if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {
+                        continue;
+                    }
+                    let hidden = match scope {
+                        Some(policy) => ctx
+                            .txn
+                            .label_hidden(ty.id, |tables| policy.reads_tables(tables))?,
+                        None => false,
+                    };
+                    if !hidden {
+                        names.insert(ty.label.clone());
+                    }
                 }
-                if name == "db.labels" {
-                    names.insert(ty.label.clone());
-                } else {
-                    names.insert("entity_id".to_string());
-                    names.extend(ty.columns.iter().map(|c| c.name.clone()));
+                if let Some(run) = ctx.hybrid {
+                    names.extend(run.readable_names(true));
                 }
             }
-        }
-        if name != "db.labels" {
-            for ty in &ctx.catalog.edge_types {
-                if visible
-                    .as_ref()
-                    .is_some_and(|v| !v.edges.iter().any(|&(id, _, _)| id == ty.id))
-                {
-                    continue;
-                }
-                if name == "db.relationshipTypes" {
+            "db.relationshipTypes" => {
+                for ty in &ctx.catalog.edge_types {
+                    if visible
+                        .as_ref()
+                        .is_some_and(|v| !v.edges.iter().any(|&(id, _, _)| id == ty.id))
+                    {
+                        continue;
+                    }
                     names.insert(ty.name.clone());
-                } else {
-                    names.extend(ty.columns.iter().map(|c| c.name.clone()));
+                }
+                if let Some(run) = ctx.hybrid {
+                    names.extend(run.readable_names(false));
                 }
             }
-        }
-        if name == "db.propertyKeys" {
-            names.retain(|n| !graph::acl_property(n));
-        } else if let Some(run) = ctx.hybrid {
-            names.extend(run.readable_names(name == "db.labels"));
+            _ => {
+                names.insert("entity_id".to_string());
+                for ty in &ctx.catalog.node_types {
+                    if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {
+                        continue;
+                    }
+                    names.extend(ty.columns.iter().map(|column| column.name.clone()));
+                }
+                for ty in &ctx.catalog.edge_types {
+                    if visible
+                        .as_ref()
+                        .is_some_and(|v| !v.edges.iter().any(|&(id, _, _)| id == ty.id))
+                    {
+                        continue;
+                    }
+                    names.extend(ty.columns.iter().map(|column| column.name.clone()));
+                }
+                names.retain(|name| !graph::acl_property(name));
+            }
         }
         return names
             .into_iter()
@@ -1233,24 +1256,39 @@ struct VisibleSchema {
     )>,
 }
 
-/// Require visible evidence for a stored type before advertising its fields.
+/// Apply table-scope discovery filters without hiding catalog entries by row ACL.
 fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecError> {
     use brainwire_store::{graph as store, txn::Cf};
-    if ctx.catalog.virtual_source.is_some() || ctx.visibility.is_none_or(|v| v.sees_everything()) {
+    let Some(policy) = ctx.visibility.filter(|v| v.tables_engaged()) else {
+        return Ok(None);
+    };
+    if ctx.catalog.virtual_source.is_some() {
         return Ok(None);
     }
+    let table_visibility = brainwire_core::acl::ReadVisibility {
+        allow_all: true,
+        table_scope: policy.table_scope.clone(),
+        ..Default::default()
+    };
     let mut visible = VisibleSchema::default();
     for ty in &ctx.catalog.node_types {
-        if ctx.visibility.is_some_and(|v| v.tables_engaged())
-            && ctx
-                .txn
-                .label_hidden(ty.id, |tables| ctx.visibility.unwrap().reads_tables(tables))?
+        if ctx
+            .txn
+            .label_hidden(ty.id, |tables| table_visibility.reads_tables(tables))?
         {
             continue;
         }
         store::visit_nodes_of_type::<ExecError>(ctx.txn, ty.id, |id| {
             ctx.budget.tick()?;
-            if !visible.nodes.contains(&ty.id) && graph::indexed_visible(ctx, id)? {
+            if !visible.nodes.contains(&ty.id)
+                && store::existing_node_visible_with_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    id,
+                    &table_visibility,
+                    |bytes| ctx.budget.charge(bytes),
+                )?
+            {
                 visible.nodes.insert(ty.id);
             }
             Ok(())
@@ -1258,19 +1296,31 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
         if !visible.nodes.contains(&ty.id) {
             continue;
         }
-        store::visit_edges_of_label::<ExecError>(ctx.txn, Cf::Out, ty.id, &[], |source, e| {
+        store::visit_edges_of_label::<ExecError>(ctx.txn, Cf::Out, ty.id, &[], |source, edge| {
             ctx.budget.tick()?;
-            let signature = (e.edge_type, ty.id, e.other.type_id());
+            let signature = (edge.edge_type, ty.id, edge.other.type_id());
             if !visible.edges.contains(&signature)
-                && graph::indexed_visible(ctx, source)?
-                && graph::indexed_visible(ctx, e.other)?
+                && store::existing_node_visible_with_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    source,
+                    &table_visibility,
+                    |bytes| ctx.budget.charge(bytes),
+                )?
+                && store::existing_node_visible_with_control::<ExecError>(
+                    ctx.txn,
+                    ctx.catalog,
+                    edge.other,
+                    &table_visibility,
+                    |bytes| ctx.budget.charge(bytes),
+                )?
                 && graph::edge_visible(
                     ctx,
                     &Relationship {
                         source,
-                        target: e.other,
-                        edge_type: e.edge_type,
-                        id: e.id,
+                        target: edge.other,
+                        edge_type: edge.edge_type,
+                        id: edge.id,
                     },
                 )?
             {
