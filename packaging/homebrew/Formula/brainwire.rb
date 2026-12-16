@@ -4,8 +4,8 @@ require "shellwords"
 class Brainwire < Formula
   desc "Graph database for connected context and agent memory"
   homepage "https://github.com/allandefraga/brainwire"
-  url "https://github.com/allandefraga/brainwire/archive/refs/tags/v0.24.0-beta.2.tar.gz"
-  sha256 "1c7bb8490f0d74f76f3a9cce9d1da0a0e8a81e10b00af9f95f748a85fc150157"
+  url "https://github.com/allandefraga/brainwire/archive/refs/tags/v0.40.0.tar.gz"
+  sha256 "c2b3a356801459b90f00f2572493e81262f8b5ed78aa4091a58a6612478b33e3"
   license "Apache-2.0"
 
   depends_on "pkgconf" => :build
