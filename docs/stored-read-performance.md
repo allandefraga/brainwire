@@ -112,6 +112,8 @@ times out, and at startup. `server.query_spill_mib` caps the total size on
 disk (16 GiB by default; 0 turns spilling off, which brings back the refusal).
 A result on disk is streamed to the client. What still has to fit in memory: one
 group's `collect()` list or `DISTINCT` set, and a result followed by `UNION`.
+One collected list must fit in `memory.query` even when the query slices it
+(`collect(x)[0..N]`); the error names the limit.
 
 `EXPLAIN <query>` now works on stored graphs too: it returns the plan without
 running it, and shows how each pattern finds its nodes (`Scan`, `EntityEq`,

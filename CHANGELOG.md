@@ -11,7 +11,8 @@
 - **`ORDER BY` without `LIMIT` sorts on disk** when it outgrows `memory.query`, and
   such results, also of large group-bys and `DISTINCT`, are streamed to the client.
 - **A `collect()` list that cannot fit in memory** is refused with an error that
-  names the list and the limit.
+  names the limit. One list must fit in `memory.query` even when the query
+  slices it (`collect(x)[0..N]`).
 - **One image.** `ghcr.io/<owner>/brainwire:<tag>` now includes virtual graphs,
   DuckDB and its extensions. `<tag>-virtual` stays as another name of the same
   image. The download grows from about 42 to 190 MiB.
