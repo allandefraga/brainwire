@@ -21,6 +21,8 @@ type ProcessRss = Box<
 const MAX_WAITERS: usize = 128;
 /// Release of RSS or of the shared input ledger notifies nobody, so waiters look again.
 const WAIT_POLL: Duration = Duration::from_millis(50);
+/// What a waiter takes beyond its need when there is room.
+const WAIT_STEP: usize = 64 << 10;
 /// A coordinator taking over its finished workers looks blocked for a moment.
 const STALL_GRACE: Duration = Duration::from_millis(20);
 /// Process memory often falls by itself within this time (the block cache shrinks).
@@ -402,7 +404,13 @@ impl QueryMemoryPool {
                 && self.reserved.load(Ordering::Relaxed) <= line.parked.load(Ordering::Relaxed);
             stalled_since = stalled.then(|| stalled_since.unwrap_or(now));
             let last = now >= wait.until || (wait.gone)();
-            if last || stalled_since.is_some_and(|since| now >= since + STALL_GRACE) {
+            let patient = (wait.until.saturating_duration_since(started) / 2).min(PROCESS_GRACE);
+            // Slow readers may keep the rest for long. One that can start again does not hold
+            // up the others meanwhile.
+            let blocks = class == YIELDING
+                && now >= started + patient
+                && places.iter().any(|other| other.1 != wait.age);
+            if last || blocks || stalled_since.is_some_and(|since| now >= since + STALL_GRACE) {
                 match attempt() {
                     Ok(()) => break Ok(()),
                     // Process memory may fall by itself (the block cache shrinks), so it gets
@@ -410,10 +418,8 @@ impl QueryMemoryPool {
                     Err((error, pool))
                         if last
                             || pool
-                            || (now
-                                >= started
-                                    + (wait.until.saturating_duration_since(started) / 2)
-                                        .min(PROCESS_GRACE)
+                            || blocks
+                            || (now >= started + patient
                                 && running().any(|other| other.1 != wait.age)) =>
                     {
                         wait.gave_way.set(!last);
@@ -622,7 +628,7 @@ impl Reservation {
         if need == 0 && !heavy.texts.contains(&turn.text.load(Ordering::Relaxed)) {
             return Ok(());
         }
-        let need = need.clamp(self.pool.limit / HEAVY_SHARE, self.pool.limit / 2);
+        let need = need.clamp(self.pool.limit / HEAVY_SHARE, self.pool.limit / 4 * 3);
         let until = turn.end.get().map_or(until, |end| until.min(*end));
         let place = (self.age, line.joined.fetch_add(1, Ordering::Relaxed) as u64);
         let full = heavy.places.len() >= MAX_WAITERS;
@@ -739,15 +745,18 @@ impl Reservation {
         };
         self.pool
             .wait(wait, || {
-                self.try_grow(bytes).map_err(|error| {
+                // Some room ahead, so a query does not stand in line again for its next row.
+                let ahead = self.try_grow(bytes.saturating_add(WAIT_STEP));
+                ahead.or_else(|_| self.try_grow(bytes)).map_err(|error| {
                     let pool = matches!(error, ExecError::MemoryPoolExhausted { .. });
                     (error, pool)
                 })
             })
             .inspect_err(|_| {
                 let total = self.turn.bytes.load(Ordering::Relaxed);
-                // Starting again helps only if others hold memory.
-                let others = self.pool.reserved.load(Ordering::Relaxed) > total;
+                // Starting again helps only if others hold memory or wait for it.
+                let others = self.pool.reserved.load(Ordering::Relaxed) > total
+                    || self.pool.line.waiting.load(Ordering::Acquire) > 0;
                 if gave_way.get() {
                     if others && self.turn.give_way(total.saturating_add(bytes)) {
                         return;
@@ -1165,6 +1174,18 @@ impl<'a> Budget<'a> {
         if let Some(reservation) = self.reservation.as_deref() {
             let bytes = reservation.bytes.load(Ordering::Relaxed);
             reservation.give_back(bytes.saturating_sub(self.held()));
+        }
+    }
+    /// After a spill: while others wait, what it freed goes to them instead of being kept for
+    /// later growth.
+    pub(super) fn share(&self) {
+        let wanted = |own: &Reservation| {
+            let line = &own.pool.line;
+            line.waiting.load(Ordering::Acquire) > 0
+                || !line.heavy.lock().expect("heavy queries").places.is_empty()
+        };
+        if self.reservation.as_deref().is_some_and(wanted) {
+            self.trim();
         }
     }
     /// Moves the deadline by time the query spent waiting on its consumer (a lazy

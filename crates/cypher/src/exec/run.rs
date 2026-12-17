@@ -844,6 +844,7 @@ impl Sorter {
         }
         self.runs.push(run.finish()?);
         ctx.budget.release(std::mem::take(&mut self.bytes));
+        ctx.budget.share();
         Ok(())
     }
 
@@ -1127,6 +1128,7 @@ impl<'p> Accumulator<'p> {
             }
         }
         ctx.budget.release(std::mem::take(&mut self.held));
+        ctx.budget.share();
         Ok(())
     }
 
@@ -1314,6 +1316,9 @@ impl<'p> Accumulator<'p> {
             }
             ctx.budget.release(theirs.buffers);
         }
+        // The worker's memory counts here as it did there, and only once: without this the merge
+        // would look short of memory with nothing of its own to spill.
+        let share = other.held / other.group_list.len().max(1);
         for group in other.group_list {
             let _scope = ctx.budget.scope();
             if short(ctx, self.held) {
@@ -1322,8 +1327,12 @@ impl<'p> Accumulator<'p> {
             let key_bytes = group.key.iter().map(Val::bytes).sum::<usize>();
             ctx.budget.charge(key_bytes)?;
             let lookup = Key(group.key.clone());
-            match self.groups.get(&lookup) {
-                Some(&index) => self.held(ctx, |acc| {
+            let known = self.groups.get(&lookup).copied();
+            if known.is_some() {
+                ctx.budget.release(share);
+            }
+            match known {
+                Some(index) => self.held(ctx, |acc| {
                     for (state, incoming) in
                         acc.group_list[index].states.iter_mut().zip(group.states)
                     {
@@ -1336,6 +1345,7 @@ impl<'p> Accumulator<'p> {
                         .saturating_mul(2)
                         .saturating_add(128 * group.states.len().max(1));
                     self.retain(ctx, bytes)?;
+                    self.held = self.held.saturating_add(share);
                     self.group_list.push(group);
                     self.groups.insert(lookup, self.group_list.len() - 1);
                 }
@@ -1343,6 +1353,7 @@ impl<'p> Accumulator<'p> {
         }
         self.out.runs.append(&mut other.out.runs);
         for row in other.out.rows {
+            ctx.budget.release(placed_bytes(&row));
             self.out.push(ctx, row)?;
         }
         Ok(())
@@ -1470,6 +1481,10 @@ impl<'p> Accumulator<'p> {
         let bytes: u64 = runs.iter().map(spill::Run::bytes).sum();
         if bytes == 0 {
             return Ok(());
+        }
+        // The groups need the room more than final rows, which can wait on disk.
+        if out.bytes >= min_spill(ctx) && bytes.saturating_mul(6) > ctx.budget.remaining() as u64 {
+            out.spill(ctx)?;
         }
         let buffers = spill::PARTITIONS * spill::BUFFER;
         let remaining = ctx.budget.remaining();

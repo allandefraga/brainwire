@@ -1418,7 +1418,7 @@ pub fn memory_budget_summary(loaded: &Loaded) -> String {
 
 /// The smallest container that passed the mixed load of docs/memory-defaults.md ("How much
 /// memory"): 1 million nodes, 32 clients, no light query refused.
-const MEASURED_MINIMUM: u64 = 1 << 30;
+const MEASURED_MINIMUM: u64 = 512 << 20;
 
 /// Advisory: a small server works, but heavy queries and many clients wait for a long time.
 pub fn small_memory_warning(loaded: &Loaded) -> Option<String> {

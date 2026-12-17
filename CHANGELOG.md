@@ -11,10 +11,22 @@
   - Autocommit reads that hold more than 1/8 of `memory.query` run two at a time.
     One that finds no slot, or is the youngest when every query waits, gives its
     memory back and starts again by itself, unless a row went out already.
+  - A heavy read that waits for more than 2.5 seconds gives way to the queries
+    behind it, so slow clients that still read results no longer stop the rest.
   - A later RUN of an open transaction no longer waits behind new queries.
   - RESET ends the wait of the query before it.
   - The log and `db.memory()` (`queryLongestWaitMillis`, `queriesWaiting`) show
     how many waited, the longest wait and why.
+- **Grouped `collect()` lists larger than memory together are answered**, as long as
+  each list fits. The merge of parallel workers counted their memory twice and
+  never moved it to disk, and the last merge kept one list of every disk run in
+  memory.
+- **Small servers see their real memory.** With a `memory.limit` up to 4 GiB the
+  server runs without transparent huge pages. The kernel kept charging the
+  container for parts of them that were already free (160 of 512 MB in our test),
+  and queries waited for bytes nobody held.
+- **A warning at startup below 512 MiB of memory**, the smallest size that we
+  measured with many clients (docs/memory-defaults.md).
 - **Every memory refusal has a reason.** Refused logins lacked one, and a full
   spill disk now says `reason=spill`.
 

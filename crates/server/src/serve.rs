@@ -27,6 +27,7 @@ pub fn run(
     if let Some(warning) = config::memory_overcommit_warning(&loaded) {
         eprintln!("warning: {warning}; review explicit budgets before serving");
     }
+    crate::process_memory::avoid_huge_pages(loaded.config.memory.limit.0);
     if let Some(warning) = config::small_memory_warning(&loaded) {
         eprintln!("{warning}");
     }

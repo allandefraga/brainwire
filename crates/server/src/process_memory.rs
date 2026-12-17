@@ -17,6 +17,25 @@ const RELIEVE_EVERY: Duration = Duration::from_secs(1);
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Servers up to this size run without transparent huge pages.
+const SMALL_PAGES_UP_TO: u64 = 4 << 30;
+
+/// The kernel keeps charging a container for a huge page of which only a part is still in use,
+/// until it has to reclaim. On a small server that is a large share of the memory, and queries
+/// would wait for bytes nobody holds. Larger servers keep huge pages, which make scans faster.
+pub(crate) fn avoid_huge_pages(limit: u64) {
+    #[cfg(target_os = "linux")]
+    if limit <= SMALL_PAGES_UP_TO {
+        // SAFETY: changes one flag of this process and takes no pointers.
+        if unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            eprintln!("warning: huge pages stay on ({error}); memory may look used when it is not");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (limit, SMALL_PAGES_UP_TO);
+}
+
 /// Process RSS, sampled; refuses reservations near `memory.limit`.
 pub(crate) struct ProcessMemory {
     limit: u64,

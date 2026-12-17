@@ -134,6 +134,22 @@ so, with the limit, instead of `query allocation guard exceeded`.
 - **Cap.** Sort runs use the same writer as group-by, so the same counter. A
   merge pass needs the space of its 32 inputs a second time while it runs.
 
+## 5. Since 0.41.1
+
+- **Heavy slots.** Two autocommit reads that hold more than 1/8 of the pool run at
+  once. The others wait for a slot and hold nothing, so they cannot starve the two.
+- **Starting again.** An autocommit read that sent no row may give all its memory
+  back and run again. It does so when it needs a slot and none is free, when every
+  query waits and it is the youngest of those that can, or when it waited 2.5
+  seconds with another query behind it. That last rule is for slow clients: they
+  still make progress, so "everybody waits" never becomes true, and a read that
+  holds nearly the whole pool would stop every new query until the time is up.
+- **Giving back.** A query that spills while others wait returns the memory to the
+  pool. Without waiters it keeps it, which saves the next growth.
+- **Huge pages** are off for the process up to 4 GiB of `memory.limit`. The kernel
+  charges a partly freed huge page in full until it reclaims, so the container
+  looked full while nobody held the memory.
+
 ## What is still refused
 
 `M` is `Neo.TransientError.General.MemoryPressure`.
