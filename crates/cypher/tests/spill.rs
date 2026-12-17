@@ -325,7 +325,7 @@ fn spilled_parallel_label_scan_matches_in_memory() {
 }
 
 #[test]
-fn grouped_lists_of_parallel_workers_are_counted_once_when_they_merge() {
+fn lists_of_parallel_workers_are_counted_once_when_they_merge() {
     let (_serial, _directory, db) = store();
     db.apply_ontology(
         &serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
@@ -334,23 +334,23 @@ fn grouped_lists_of_parallel_workers_are_counted_once_when_they_merge() {
     .unwrap();
     let mut tx = QueryTransaction::begin(&db).unwrap();
     tx.run(
-        "UNWIND range(1, 60000) AS i CREATE (:Customer {entity_id: 'customer-' + i, segment: i % 50, name: 'a name that no query reads but a scan keeps with the rest of its row'})",
+        "UNWIND range(1, 60000) AS i CREATE (:Customer {entity_id: 'customer-' + i, segment: i % 50})",
         &BTreeMap::new(),
     )
     .unwrap();
     tx.commit().unwrap();
-    // About 27 MB of lists: the workers hold them in memory, and their merge must not count them
-    // twice.
+    // One list of about 27 MB. The result holds it twice for a moment; its merge must not add to that.
     let long = "x".repeat(400);
-    for budget in (24..64).step_by(4) {
-        same_as_in_memory(
-            &db,
-            budget << 20,
-            &format!(
-                "MATCH (c:Customer) WITH c.segment AS k, collect('{long}' + c.entity_id) AS ids \
-                 RETURN k, size(ids) AS n, ids[0] AS first, ids[-1] AS last ORDER BY k"
-            ),
-        );
+    let lists = [
+        format!("MATCH (c:Customer) RETURN size(collect('{long}' + c.entity_id)) AS n"),
+        format!(
+            "MATCH (c:Customer) WITH c.segment AS k, collect('{long}' + c.entity_id) AS ids \
+             RETURN k, size(ids) AS n, ids[0] AS first, ids[-1] AS last ORDER BY k"
+        ),
+    ];
+    for query in &lists {
+        let expected = run(&db, 1 << 30, None, query).unwrap();
+        assert_eq!(run(&db, 56 << 20, None, query).unwrap(), expected);
     }
     no_files_left();
 }

@@ -1457,13 +1457,15 @@ impl<'p> Accumulator<'p> {
             });
         }
         self.groups = HashMap::new();
-        // Groups give their memory back as they become rows, so both need not fit.
+        // Groups give their memory back as they become rows, so both need not fit: the values
+        // move, so first the group gives back, then the row takes.
         let share = self.held / self.group_list.len().max(1);
         for group in std::mem::take(&mut self.group_list) {
-            if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
+            let row = self.group_row(ctx, group.key, group.states)?;
+            ctx.budget.release(share);
+            if let Some((order, row)) = row {
                 out.push(ctx, (order, group.first, row))?;
             }
-            ctx.budget.release(share);
         }
         self.held = 0;
         Ok(())
@@ -1536,6 +1538,7 @@ impl<'p> Accumulator<'p> {
         runs: &[spill::Run],
         out: &mut Sorter,
     ) -> Result<(), ExecError> {
+        let before = ctx.budget.retained();
         let mut groups: HashMap<Key, usize> = HashMap::new();
         let mut list: Vec<Group> = vec![];
         let mut rows: HashMap<Key, Option<(u64, Row)>> = HashMap::new();
@@ -1581,7 +1584,9 @@ impl<'p> Accumulator<'p> {
                         groups.insert(key, list.len() - 1);
                     }
                     Some(&index) => {
-                        ctx.budget.retain(record.len())?;
+                        // Only while it is folded in; what stays is charged by the fold.
+                        let _scope = ctx.budget.scope();
+                        ctx.budget.charge(record.len())?;
                         let group = &mut list[index];
                         group.first = group.first.min(first);
                         for (((state, mine), incoming), seen) in group
@@ -1613,8 +1618,11 @@ impl<'p> Accumulator<'p> {
             }
         }
         if self.plan.aggregate.is_some() {
+            let share = ctx.budget.retained().saturating_sub(before) / list.len().max(1);
             for group in list {
-                if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
+                let row = self.group_row(ctx, group.key, group.states)?;
+                ctx.budget.release(share);
+                if let Some((order, row)) = row {
                     out.push(ctx, (order, group.first, row))?;
                 }
             }
@@ -1684,6 +1692,7 @@ fn merge_state(
                     .saturating_add(growth),
             )?;
             a.extend(b);
+            budget.release(growth);
         }
         (AggState::Stdev(a), AggState::Stdev(b)) => {
             let growth = merge_capacity_bytes(a, b.len());
@@ -1693,6 +1702,7 @@ fn merge_state(
                     .saturating_add(growth),
             )?;
             a.extend(b);
+            budget.release(growth);
         }
         _ => unreachable!("merged states come from the same aggregate"),
     }
@@ -1700,7 +1710,8 @@ fn merge_state(
 }
 
 // A Vec extension can grow geometrically; account the replacement buffer
-// before extending while the workers' original buffers remain retained.
+// before extending while the workers' original buffers remain retained. The caller
+// gives it back once the old buffer is gone.
 fn merge_capacity_bytes<T>(values: &Vec<T>, additional: usize) -> usize {
     let length = values.len().saturating_add(additional);
     if length <= values.capacity() {
