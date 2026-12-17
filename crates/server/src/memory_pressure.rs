@@ -1729,7 +1729,7 @@ mod tests {
         );
         let used = 12_540_928_000 - 6_283_264 - 1_897_467_904 + 8_192;
         assert_eq!(
-            sample(&groups, &idle),
+            sample(&groups, idle),
             PressureStatus::Available {
                 current: used,
                 limit: 12_884_901_888
@@ -1749,7 +1749,7 @@ mod tests {
         ] {
             let full = read("12540928000", stat);
             assert!(
-                matches!(sample(&groups, &full), PressureStatus::Pressured { .. }),
+                matches!(sample(&groups, full), PressureStatus::Pressured { .. }),
                 "{stat}"
             );
             assert_eq!(
