@@ -11,6 +11,8 @@ use crate::process_memory::{ProcessMemory, ProcessRefusal};
 use brainwire_bolt::session::EngineError;
 
 const PRESSURE_PERCENT: u128 = 95;
+/// Relief started at `PRESSURE_PERCENT` goes on until the cgroup is down to this level.
+const RELIEVED_PERCENT: u128 = 90;
 const ADMISSION_TRACE_LIMIT: usize = 64;
 const HEADROOM_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_HEADROOM_SAMPLE_AGE: Duration = Duration::from_secs(1);
@@ -257,9 +259,9 @@ enum LimitSource {
 struct CgroupReading {
     limit_source: LimitSource,
     raw_bytes: u64,
-    inactive_file_before_bytes: Option<u64>,
-    inactive_file_after_bytes: Option<u64>,
-    inactive_file_bytes: u64,
+    file_cache_before_bytes: Option<u64>,
+    file_cache_after_bytes: Option<u64>,
+    file_cache_bytes: u64,
     effective_bytes: u64,
     limit_bytes: u64,
 }
@@ -325,6 +327,20 @@ impl PressureGuard {
 
     pub(crate) fn status(&self) -> PressureStatus {
         self.observe().status
+    }
+
+    /// Bytes to give back while a visible cgroup refuses RUNs, and from there until it is
+    /// down to `RELIEVED_PERCENT`. A cgroup can fill while process RSS is below the
+    /// warning level of `memory.limit`, and no RUN is admitted to change that.
+    pub(crate) fn excess(&self, relieving: bool) -> Option<u64> {
+        let (current, limit) = match (self.probe)().status {
+            PressureStatus::Pressured { current, limit } => (current, limit),
+            PressureStatus::Available { current, limit } if relieving => (current, limit),
+            _ => return None,
+        };
+        current
+            .checked_sub((u128::from(limit) * RELIEVED_PERCENT / 100) as u64)
+            .filter(|excess| *excess > 0)
     }
 
     fn observe(&self) -> PressureObservation {
@@ -407,7 +423,7 @@ impl PressureGuard {
                             .saturating_add(1);
                         if should_log(count) {
                             eprintln!(
-                                "brainwire memory pressure decision: cgroup_allowed_after_inactive_file count={count} {reading:?} (decision-time sequential readings; not an atomic snapshot or RSS ceiling)"
+                                "brainwire memory pressure decision: cgroup_allowed_after_file_cache count={count} {reading:?} (decision-time sequential readings; not an atomic snapshot or RSS ceiling)"
                             );
                         }
                     }
@@ -553,13 +569,13 @@ fn read_working_set(
     // Bracket the usage read: a changing cache counter must not be fully
     // discounted based on just one side of a non-atomic observation.
     let stat_path = group.directory.join("memory.stat");
-    let before = read(&stat_path).and_then(|stat| inactive_file(&stat, group.v2));
+    let before = read(&stat_path).and_then(|stat| reclaimable_file_cache(&stat, group.v2));
     let raw_current = read(&used_path).and_then(|s| s.trim().parse::<u64>().ok())?;
-    // Approximate working set: inactive file cache may be reclaimable, but can
-    // contain pages that cannot be reclaimed immediately. Raw usage can remain
-    // or written (the kernel reclaims cache only at the limit), so admitting on it
-    // refused every RUN of an idle server whose anonymous memory was a third of it.
-    let after = read(&stat_path).and_then(|stat| inactive_file(&stat, group.v2));
+    // Approximate working set: the kernel drops clean file cache, active or not, before
+    // it kills anything, but only once the limit is hit. Raw usage therefore stays high
+    // on an idle server; admitting on it, or on it minus only the inactive list, refused
+    // every RUN until a restart.
+    let after = read(&stat_path).and_then(|stat| reclaimable_file_cache(&stat, group.v2));
     let reclaimable = before.zip(after).map_or(0, |(a, b)| {
         let smaller = a.min(b);
         if smaller <= raw_current {
@@ -571,25 +587,48 @@ fn read_working_set(
     Some(CgroupReading {
         limit_source,
         raw_bytes: raw_current,
-        inactive_file_before_bytes: before,
-        inactive_file_after_bytes: after,
-        inactive_file_bytes: reclaimable,
+        file_cache_before_bytes: before,
+        file_cache_after_bytes: after,
+        file_cache_bytes: reclaimable,
         effective_bytes: raw_current.saturating_sub(reclaimable),
         limit_bytes: limit,
     })
 }
 
-/// The inactive file cache of a `memory.stat` (hierarchical on v1), if it reports one.
-fn inactive_file(stat: &str, v2: bool) -> Option<u64> {
-    let key = if v2 {
-        "inactive_file"
+/// The file cache of a `memory.stat` (hierarchical on v1) the kernel can drop without
+/// writing: both LRU lists minus dirty and writeback pages. Shared memory is on the
+/// anonymous lists and mlocked pages on the unevictable one, so neither is in it.
+/// `None` without an inactive list: nothing is discounted.
+fn reclaimable_file_cache(stat: &str, v2: bool) -> Option<u64> {
+    let [inactive, active, dirty, writeback] = if v2 {
+        [
+            "inactive_file",
+            "active_file",
+            "file_dirty",
+            "file_writeback",
+        ]
     } else {
-        "total_inactive_file"
+        [
+            "total_inactive_file",
+            "total_active_file",
+            "total_dirty",
+            "total_writeback",
+        ]
     };
-    stat.lines().find_map(|line| {
-        let (name, value) = line.split_once(' ')?;
-        (name == key).then(|| value.trim().parse().ok()).flatten()
-    })
+    let value = |key| {
+        stat.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key)
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+        })
+    };
+    Some(
+        value(inactive)?
+            .saturating_add(value(active).unwrap_or(0))
+            .saturating_sub(value(dirty).unwrap_or(0))
+            .saturating_sub(value(writeback).unwrap_or(0)),
+    )
 }
 
 #[cfg(test)]
@@ -688,9 +727,9 @@ mod tests {
         let reading = CgroupReading {
             limit_source: LimitSource::Max,
             raw_bytes: 99,
-            inactive_file_before_bytes: Some(10),
-            inactive_file_after_bytes: Some(10),
-            inactive_file_bytes: 10,
+            file_cache_before_bytes: Some(10),
+            file_cache_after_bytes: Some(10),
+            file_cache_bytes: 10,
             effective_bytes: 89,
             limit_bytes: 100,
         };
@@ -712,7 +751,7 @@ mod tests {
             "pressure_refused=false",
             "basis=cgroup",
             "raw_bytes: 99",
-            "inactive_file_bytes: 10",
+            "file_cache_bytes: 10",
             "effective_bytes: 89",
             "limit_source: Max",
         ] {
@@ -1437,18 +1476,18 @@ mod tests {
                 reading: Some(CgroupReading {
                     limit_source: LimitSource::Max,
                     raw_bytes: 99,
-                    inactive_file_before_bytes: Some(10),
-                    inactive_file_after_bytes: Some(10),
-                    inactive_file_bytes: 10,
+                    file_cache_before_bytes: Some(10),
+                    file_cache_after_bytes: Some(10),
+                    file_cache_bytes: 10,
                     effective_bytes: 89,
                     limit_bytes: 100,
                 }),
                 cache_reading: Some(CgroupReading {
                     limit_source: LimitSource::Max,
                     raw_bytes: 99,
-                    inactive_file_before_bytes: Some(10),
-                    inactive_file_after_bytes: Some(10),
-                    inactive_file_bytes: 10,
+                    file_cache_before_bytes: Some(10),
+                    file_cache_after_bytes: Some(10),
+                    file_cache_bytes: 10,
                     effective_bytes: 89,
                     limit_bytes: 100,
                 }),
@@ -1505,9 +1544,9 @@ mod tests {
             Some(CgroupReading {
                 limit_source: LimitSource::Max,
                 raw_bytes: 99,
-                inactive_file_before_bytes: Some(90),
-                inactive_file_after_bytes: Some(90),
-                inactive_file_bytes: 90,
+                file_cache_before_bytes: Some(90),
+                file_cache_after_bytes: Some(90),
+                file_cache_bytes: 90,
                 effective_bytes: 9,
                 limit_bytes: 100,
             })
@@ -1554,9 +1593,9 @@ mod tests {
             Some(CgroupReading {
                 limit_source: LimitSource::Max,
                 raw_bytes: 99,
-                inactive_file_before_bytes: Some(10),
-                inactive_file_after_bytes: Some(10),
-                inactive_file_bytes: 10,
+                file_cache_before_bytes: Some(10),
+                file_cache_after_bytes: Some(10),
+                file_cache_bytes: 10,
                 effective_bytes: 89,
                 limit_bytes: 100,
             })
@@ -1576,7 +1615,7 @@ mod tests {
                 limit: 100
             }
         );
-        assert_eq!(missing_stat.reading.unwrap().inactive_file_bytes, 0);
+        assert_eq!(missing_stat.reading.unwrap().file_cache_bytes, 0);
     }
 
     #[test]
@@ -1608,7 +1647,7 @@ mod tests {
                 ("/cg/memory.usage_in_bytes", "99"),
                 (
                     "/cg/memory.stat",
-                    "inactive_file 1\ntotal_inactive_file 60\n",
+                    "inactive_file 1\nactive_file 9\ntotal_inactive_file 40\ntotal_active_file 25\ntotal_dirty 3\ntotal_writeback 2\n",
                 ),
             ],
         );
@@ -1619,7 +1658,7 @@ mod tests {
                 limit: 100
             }
         );
-        // Anonymous memory and active cache still count; a missing stat counts it all.
+        // Anonymous memory still counts; a missing stat counts it all.
         let anon = fixture(
             &[group("/cg", true)],
             &[
@@ -1642,6 +1681,86 @@ mod tests {
             ),
             PressureStatus::Pressured { .. }
         ));
+    }
+
+    /// Measured on an idle 12 GiB container after large scans: 9.0 GB anonymous and 1.9 GB of
+    /// clean page cache on the active list refused every RUN for ten minutes.
+    #[test]
+    fn active_file_cache_does_not_keep_the_gate_shut() {
+        let read = |usage: &'static str, stat: &'static str| {
+            move |path: &Path| {
+                Some(match path.file_name()?.to_str()? {
+                    "memory.max" => "12884901888".to_owned(),
+                    "memory.high" => "max".to_owned(),
+                    "memory.current" => usage.to_owned(),
+                    "memory.stat" => stat.to_owned(),
+                    _ => return None,
+                })
+            }
+        };
+        let groups = [group("/cg", true)];
+        let idle = read(
+            "12540928000",
+            "anon 9024548864\nfile_dirty 8192\nfile_writeback 0\ninactive_file 6283264\nactive_file 1897467904\n",
+        );
+        let used = 12_540_928_000 - 6_283_264 - 1_897_467_904 + 8_192;
+        assert_eq!(
+            sample(&groups, &idle),
+            PressureStatus::Available {
+                current: used,
+                limit: 12_884_901_888
+            }
+        );
+        // Running queries grow by the same measure.
+        let cap = 12_884_901_888 * 95 / 100;
+        assert_eq!(
+            query_headroom(&groups, &mut [false], |path| Ok(idle(path))),
+            Some((cap - used) as usize)
+        );
+        // The same usage the kernel cannot drop (anonymous, shared, dirty) still refuses.
+        for stat in [
+            "anon 12400000000\ninactive_file 6283264\nactive_file 8192\n",
+            "anon 9024548864\nshmem 1897467904\ninactive_file 6283264\nactive_file 0\n",
+            "anon 9024548864\nfile_dirty 1000000000\nfile_writeback 897467904\ninactive_file 6283264\nactive_file 1897467904\n",
+        ] {
+            let full = read("12540928000", stat);
+            assert!(
+                matches!(sample(&groups, &full), PressureStatus::Pressured { .. }),
+                "{stat}"
+            );
+            assert_eq!(
+                query_headroom(&groups, &mut [false], |path| Ok(full(path))),
+                Some(0),
+                "{stat}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_cgroup_asks_for_relief_until_the_gate_reopens() {
+        let used = Arc::new(AtomicUsize::new(80));
+        let seen = Arc::clone(&used);
+        let guard = PressureGuard::fixture(move || {
+            let (current, limit) = (seen.load(Ordering::Relaxed) as u64, 100);
+            if current >= 95 {
+                PressureStatus::Pressured { current, limit }
+            } else {
+                PressureStatus::Available { current, limit }
+            }
+        });
+        assert_eq!(guard.excess(false), None);
+        used.store(97, Ordering::Relaxed);
+        assert!(guard.refusal().is_some());
+        assert_eq!(guard.excess(false), Some(7));
+        used.store(93, Ordering::Relaxed);
+        assert!(guard.refusal().is_none());
+        assert_eq!(guard.excess(true), Some(3));
+        assert_eq!(guard.excess(false), None);
+        used.store(90, Ordering::Relaxed);
+        assert_eq!(guard.excess(true), None);
+        // A host without a visible cgroup never sheds because of one.
+        let absent = PressureGuard::fixture(|| PressureStatus::Unavailable);
+        assert_eq!(absent.excess(true), None);
     }
 
     #[test]

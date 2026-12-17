@@ -398,7 +398,7 @@ def require_pressure_error(name, operation, checks, sample=None, observer=None, 
                 raise
             after_error = error
     evidence = {'before': before, 'after': after,
-                'pressure_basis': 'memory.current minus inactive_file (matching runtime estimate)',
+                'pressure_basis': 'memory.current minus inactive_file (the runtime also discounts clean active_file)',
                 'scope': 'point-in-time samples; no continuous usage guarantee'}
     checks.append(evidence)
     if phase is not None:

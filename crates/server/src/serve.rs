@@ -124,19 +124,20 @@ pub fn run(
                     "cache={cache} memtables={memtables} query_reserved={} query_rejections={}",
                     query.reserved_bytes, query.rejections
                 )
-            }, move |excess| {
+            }, |relieving| crate::memory_pressure::PressureGuard::shared().excess(relieving),
+            move |excess| {
                 let Some(databases) = relieved.upgrade() else { return };
                 match excess {
                     Some(excess) => {
                         let before = databases.resources().shed_bytes();
                         let shed = usize::try_from(excess).unwrap_or(usize::MAX);
                         let capacity = databases.resources().shed_cache(shed);
-                        if databases.resources().shed_bytes() != before { eprintln!("brainwire memory: above 80% of memory.limit; block cache capacity lowered to {capacity} to give memory back"); }
+                        if databases.resources().shed_bytes() != before { eprintln!("brainwire memory: process near memory.limit or cgroup near its limit; block cache capacity lowered to {capacity} to give memory back"); }
                     }
                     None => {
                         if databases.resources().shed_bytes() > 0 {
                             databases.resources().restore_cache();
-                            eprintln!("brainwire memory: back below the warning level; block cache capacity restored");
+                            eprintln!("brainwire memory: pressure cleared; block cache capacity restored");
                         }
                     }
                 }

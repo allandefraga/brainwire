@@ -256,41 +256,34 @@ impl ProcessMemory {
 
     /// Samples RSS every 100 ms on a background thread. On an upward crossing it
     /// logs one line (with `describe()`'s component usage) and purges the allocator.
-    /// While RSS stays above the warning level it calls `relieve(Some(excess))` and
-    /// purges again, at most once per `RELIEVE_EVERY`, so reclaimable memory (the
-    /// block cache) goes back and admission reopens without a restart; `relieve(None)`
-    /// once RSS is back below the warning level.
+    /// While RSS stays above the warning level, or `cgroup_excess` reports a cgroup that
+    /// refuses RUNs, it calls `relieve(Some(excess))` and purges again, at most once per
+    /// `RELIEVE_EVERY`, so reclaimable memory (the block cache) goes back and admission
+    /// reopens without a restart; `relieve(None)` once both are clear.
     pub(crate) fn start(
         self: &Arc<Self>,
         describe: impl Fn() -> String + Send + 'static,
+        cgroup_excess: impl Fn(bool) -> Option<u64> + Send + 'static,
         mut relieve: impl FnMut(Option<u64>) + Send + 'static,
     ) {
         let memory = Arc::clone(self);
         std::thread::Builder::new()
             .name("brainwire-memory".into())
             .spawn(move || {
-                let mut relieved_at: Option<Instant> = None;
-                let mut relieving = false;
+                let mut relief = Relief::default();
                 loop {
                 let sampled_at = Instant::now();
                 let before_sample = memory.sample_generation();
                 if let Some(rss) = resident_bytes() {
                     let crossing = memory.record_sample_at(before_sample, rss, sampled_at);
-                    match memory.excess() {
-                        Some(excess)
-                            if relieved_at
-                                .is_none_or(|at| at.elapsed() >= RELIEVE_EVERY) =>
-                        {
-                            relieve(Some(excess));
+                    let step = relief.step(Instant::now(), crossing.is_some(), |relieving| {
+                        memory.excess().max(cgroup_excess(relieving))
+                    });
+                    if let Some(excess) = step {
+                        relieve(excess);
+                        if excess.is_some() {
                             let _ = purge();
-                            relieved_at = Some(Instant::now());
-                            relieving = true;
                         }
-                        None if relieving => {
-                            relieve(None);
-                            relieving = false;
-                        }
-                        _ => {}
                     }
                     if let Some(crossing) = crossing {
                         let admission_rss = memory.rss.load(Ordering::Relaxed);
@@ -315,6 +308,34 @@ impl ProcessMemory {
                 }
             })
             .expect("cannot start memory sampler");
+    }
+}
+
+/// Paces relief: one check per `RELIEVE_EVERY`, or at once when a level is crossed.
+#[derive(Default)]
+struct Relief {
+    checked_at: Option<Instant>,
+    relieving: bool,
+}
+
+impl Relief {
+    /// What to tell `relieve` now, if anything. `excess` gets whether relief is under way.
+    fn step(
+        &mut self,
+        now: Instant,
+        crossed: bool,
+        excess: impl FnOnce(bool) -> Option<u64>,
+    ) -> Option<Option<u64>> {
+        let due = self
+            .checked_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= RELIEVE_EVERY);
+        if !due && !crossed {
+            return None;
+        }
+        self.checked_at = Some(now);
+        let excess = excess(self.relieving);
+        let was = std::mem::replace(&mut self.relieving, excess.is_some());
+        (was || excess.is_some()).then_some(excess)
     }
 }
 
@@ -425,6 +446,22 @@ mod tests {
         assert!(memory.headroom() > 0);
         memory.record(700);
         assert_eq!(memory.excess(), None);
+    }
+
+    #[test]
+    fn relief_repeats_every_second_and_ends_once() {
+        let mut relief = Relief::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(relief.step(at(0), false, |_| None), None);
+        // Between checks nothing is read; crossing a level does not wait.
+        assert_eq!(relief.step(at(100), false, |_| unreachable!()), None);
+        assert_eq!(relief.step(at(200), true, |_| Some(9)), Some(Some(9)));
+        assert_eq!(relief.step(at(300), false, |_| unreachable!()), None);
+        let under_way = |relieving: bool| relieving.then_some(4);
+        assert_eq!(relief.step(at(1200), false, under_way), Some(Some(4)));
+        assert_eq!(relief.step(at(2200), false, |_| None), Some(None));
+        assert_eq!(relief.step(at(3200), false, under_way), None);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
