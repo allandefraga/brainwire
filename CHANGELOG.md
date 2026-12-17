@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.41.0
 
 - **Queries wait for memory before they are refused.** When the query pool or the
   process is short of memory, a query waits in order for up to
@@ -15,9 +15,6 @@
 - **One image.** `ghcr.io/<owner>/brainwire:<tag>` now includes virtual graphs,
   DuckDB and its extensions. `<tag>-virtual` stays as another name of the same
   image. The download grows from about 42 to 190 MiB.
-
-## 0.40.1
-
 - **Wrong answers from a Delta table, fixed** (`fabric`, `unity` and Delta
   `files` sources; since 0.39). When reading a table's Delta log failed once
   (storage, an expired token) at the first scan of a version, that query
