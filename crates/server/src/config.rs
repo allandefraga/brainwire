@@ -320,7 +320,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 40] = [
+pub(crate) const KEYS: [&str; 41] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",

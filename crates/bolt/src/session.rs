@@ -519,11 +519,11 @@ impl<E: QueryEngine> Session<E> {
         out
     }
 
-    /// Release pending engine state before a transport-level failure is written.
     pub(crate) fn client_gone(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         self.engine.client_gone()
     }
 
+    /// Release pending engine state before a transport-level failure is written.
     pub(crate) fn close(&mut self) {
         let _ = self.cleanup();
         self.state = State::Defunct;
