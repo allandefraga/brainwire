@@ -387,6 +387,7 @@ impl QueryMemoryPool {
         let parked = Parked::new(self, wait.holds.unwrap_or(0));
         let started = Instant::now();
         let mut stalled_since: Option<Instant> = None;
+        let mut youngest_since: Option<Instant> = None;
         let mut short = Short::Process;
         let result = loop {
             if places.first() == Some(&place) {
@@ -400,15 +401,18 @@ impl QueryMemoryPool {
             // Nobody is left to release memory: the youngest running query gives way (one that
             // can start again before any that cannot), so the oldest always goes on.
             let running = || places.range(..(NEW, 0, 0));
-            let stalled = running().next_back() == Some(&place)
+            let youngest = running().next_back() == Some(&place);
+            youngest_since = youngest.then(|| youngest_since.unwrap_or(now));
+            let stalled = youngest
                 && self.reserved.load(Ordering::Relaxed) <= line.parked.load(Ordering::Relaxed);
             stalled_since = stalled.then(|| stalled_since.unwrap_or(now));
             let last = now >= wait.until || (wait.gone)();
             let patient = (wait.until.saturating_duration_since(started) / 2).min(PROCESS_GRACE);
             // Slow readers may keep the rest for long. One that can start again does not hold
-            // up the others meanwhile.
+            // up the others meanwhile. Only the youngest: two that give way together meet again
+            // and lose their work again.
             let blocks = class == YIELDING
-                && now >= started + patient
+                && youngest_since.is_some_and(|since| now >= since + patient)
                 && places.iter().any(|other| other.1 != wait.age);
             if last || blocks || stalled_since.is_some_and(|since| now >= since + STALL_GRACE) {
                 match attempt() {
@@ -2748,6 +2752,33 @@ mod tests {
         assert!(!wait(200));
         drop(rest);
         assert!(wait(200));
+    }
+
+    #[test]
+    fn of_two_reads_that_wait_behind_a_slow_one_only_the_youngest_gives_way() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(2));
+        // It holds memory and does not wait, so the line is not stalled.
+        let slow = patient(&pool, None);
+        slow.charge(40).unwrap();
+        let (old, young) = (patient(&pool, None), patient(&pool, None));
+        for budget in [&old, &young] {
+            budget
+                .reservation
+                .as_deref()
+                .unwrap()
+                .begin_run(Some(7), None);
+            budget.charge(12).unwrap();
+        }
+        std::thread::scope(|scope| {
+            // The oldest waits longest, and still keeps its work.
+            let old = scope.spawn(move || old.charge(45).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 1);
+            std::thread::sleep(Duration::from_millis(100));
+            let young = scope.spawn(move || young.charge(45).is_ok());
+            assert!(!young.join().unwrap());
+            assert!(old.join().unwrap());
+        });
     }
 
     #[test]
