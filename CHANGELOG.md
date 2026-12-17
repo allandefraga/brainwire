@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Queries wait for memory before they are refused.** When the query pool or the
+  process is short of memory, a query waits in order for up to
+  `server.admission_wait_ms` (default 5,000; 0 restores the immediate refusal),
+  never past its timeout and not after its client left. `db.memory()` adds
+  `queryWaits`, `queryWaitMillis` and `queryWaitsRefused`; `poolRejections` counts
+  only final refusals.
+- **`ORDER BY` without `LIMIT` sorts on disk** when it outgrows `memory.query`, and
+  such results, also of large group-bys and `DISTINCT`, are streamed to the client.
+- **A `collect()` list that cannot fit in memory** is refused with an error that
+  names the list and the limit.
+
 ## 0.40.1
 
 - **Wrong answers from a Delta table, fixed** (`fabric`, `unity` and Delta

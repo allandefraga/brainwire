@@ -1,7 +1,10 @@
 //! Cypher/Bolt value conversion and the durable per-connection engine.
 
 use std::collections::BTreeMap;
-use std::sync::{mpsc, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -57,6 +60,28 @@ enum Command {
 /// Rows of one PULL and how many are left (`LAZY_OPEN` while a lazy result runs).
 type PulledRows = (Vec<Vec<PackValue>>, usize, Option<OutputMemory>, usize);
 
+/// What lets a RUN of one connection start.
+#[derive(Clone)]
+pub(crate) struct RunAdmission {
+    pressure: Arc<PressureGuard>,
+    pool: Arc<brainwire_cypher::QueryMemoryPool>,
+    /// The client closed its connection; ends waits, not running work.
+    gone: Arc<AtomicBool>,
+}
+
+impl RunAdmission {
+    /// Ok when process and container memory let a new RUN start, after waiting in the query
+    /// pool's line if they do not and `server.admission_wait_ms` is set.
+    pub(crate) fn admit(&self, deadline: Option<Instant>) -> Result<(), EngineError> {
+        let gone = || self.gone.load(Ordering::Acquire);
+        self.pool
+            .wait_to_start(deadline, &gone, || {
+                self.pressure.check().map_or(Ok(()), Err)
+            })
+            .map_err(|shut| self.pressure.deny(shut))
+    }
+}
+
 /// One worker owns each connection's scoped storage transaction. The worker's
 /// local database handle outlives its transaction, without unsafe lifetimes.
 pub struct DbEngine {
@@ -67,7 +92,9 @@ pub struct DbEngine {
     /// cleanup against statics the process is already destroying (`pthread lock: Invalid
     /// argument`, SIGABRT), and may be the last owner that closes the stores.
     worker: Option<thread::JoinHandle<()>>,
-    pressure: Arc<PressureGuard>,
+    admission: RunAdmission,
+    /// The open transaction's client deadline.
+    deadline: Option<Instant>,
     deferred: usize,
     pull_memory: Option<OutputMemory>,
     last_pull_consumed: Option<usize>,
@@ -131,7 +158,12 @@ impl DbEngine {
         pressure: Arc<PressureGuard>,
     ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel(1);
-        let worker_pressure = Arc::clone(&pressure);
+        let admission = RunAdmission {
+            pressure,
+            pool: databases.query_pool(),
+            gone: Arc::default(),
+        };
+        let worker_admission = admission.clone();
         let worker = thread::Builder::new()
             .name("brainwire-query".into())
             .spawn(move || {
@@ -141,14 +173,15 @@ impl DbEngine {
                     default_database,
                     access,
                     replica,
-                    worker_pressure,
+                    worker_admission,
                 )
             })
             .map_err(|e| format!("cannot start query worker: {e}"))?;
         Ok(Self {
             sender,
             worker: Some(worker),
-            pressure,
+            admission,
+            deadline: None,
             deferred: 0,
             pull_memory: None,
             last_pull_consumed: None,
@@ -183,12 +216,14 @@ impl QueryEngine for DbEngine {
     }
 
     fn begin(&mut self, db: Option<&str>) -> Result<(), EngineError> {
+        self.deadline = None;
         self.ask(|reply| {
             Command::Begin(db.map(str::to_owned), false, None, None, None, false, reply)
         })
     }
 
     fn begin_read_only(&mut self, db: Option<&str>) -> Result<(), EngineError> {
+        self.deadline = None;
         self.ask(|reply| {
             Command::Begin(db.map(str::to_owned), true, None, None, None, false, reply)
         })
@@ -201,6 +236,7 @@ impl QueryEngine for DbEngine {
         request_id: Option<&str>,
         visibility: ReadVisibility,
     ) -> Result<(), EngineError> {
+        self.deadline = None;
         self.ask(|reply| {
             Command::Begin(
                 db.map(str::to_owned),
@@ -220,6 +256,7 @@ impl QueryEngine for DbEngine {
         read_only: bool,
         request_id: Option<&str>,
     ) -> Result<(), EngineError> {
+        self.deadline = None;
         self.ask(|reply| {
             Command::Begin(
                 db.map(str::to_owned),
@@ -244,6 +281,7 @@ impl QueryEngine for DbEngine {
         let timeout = timeout
             .filter(|timeout| !timeout.is_zero())
             .map(|timeout| (Instant::now(), timeout));
+        self.deadline = timeout.and_then(|(started, timeout)| started.checked_add(timeout));
         self.ask(|reply| {
             Command::Begin(
                 db.map(str::to_owned),
@@ -268,6 +306,7 @@ impl QueryEngine for DbEngine {
         let timeout = timeout
             .filter(|timeout| !timeout.is_zero())
             .map(|timeout| (Instant::now(), timeout));
+        self.deadline = timeout.and_then(|(started, timeout)| started.checked_add(timeout));
         self.ask(|reply| {
             Command::Begin(
                 db.map(str::to_owned),
@@ -293,7 +332,7 @@ impl QueryEngine for DbEngine {
     ) -> Result<QueryResult, EngineError> {
         self.deferred = 0;
         self.last_pull_consumed = None;
-        if let Some(refusal) = self.pressure.refusal() {
+        if let Err(refusal) = self.admission.admit(self.deadline) {
             // Direct engine callers also must not commit writes from a failed RUN.
             self.ask(Command::Abort)?;
             return Err(refusal);
@@ -308,6 +347,10 @@ impl QueryEngine for DbEngine {
         })?;
         self.deferred = deferred;
         Ok(result)
+    }
+
+    fn client_gone(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.admission.gone))
     }
 
     fn deferred_rows(&self) -> usize {
@@ -408,7 +451,7 @@ fn worker(
     default_database: String,
     mut access: AccessContext,
     replica: Option<Arc<Replica>>,
-    pressure: Arc<PressureGuard>,
+    admission: RunAdmission,
 ) {
     while let Ok(command) = receiver.recv() {
         match command {
@@ -461,7 +504,7 @@ fn worker(
                         deadline,
                         name,
                         &mut access,
-                        &pressure,
+                        &admission,
                         reply,
                     );
                     continue;
@@ -559,6 +602,7 @@ fn worker(
                         continue;
                     }
                 };
+                transaction.watch_client(Arc::clone(&admission.gone));
                 if let Some(deadline) = deadline {
                     transaction = transaction.with_deadline(deadline);
                     if let Err(err) = transaction.check_transaction_deadline() {
@@ -659,11 +703,9 @@ fn worker(
                                 continue;
                             }
                             stream = None;
-                            let params = if let Some(refusal) = pressure.refusal() {
-                                Err(refusal)
-                            } else {
-                                params_from_pack(&params)
-                            };
+                            let params = admission
+                                .admit(deadline)
+                                .and_then(|()| params_from_pack(&params));
                             let output = match params {
                                 Err(error) => Err(error),
                                 Ok(params) => {
@@ -1436,6 +1478,7 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::ConstraintViolation(_) => "Neo.ClientError.Schema.ConstraintValidationFailed",
         ExecError::MemoryLimit { .. }
         | ExecError::MemoryPoolExhausted { .. }
+        | ExecError::ListTooLarge { .. }
         | ExecError::ProcessMemoryLimit { .. }
         | ExecError::Spill(_) => brainwire_bolt::session::MEMORY_REFUSED,
         ExecError::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
@@ -1485,6 +1528,9 @@ fn execution_error(error: ExecError) -> EngineError {
     };
     match error {
         ExecError::MemoryLimit { limit, attempted } => {
+            return hint("statement_limit", attempted, limit);
+        }
+        ExecError::ListTooLarge { limit, attempted } => {
             return hint("statement_limit", attempted, limit);
         }
         ExecError::MemoryPoolExhausted {
@@ -1589,6 +1635,39 @@ mod tests {
             vec![vec![PackValue::Int(1)]]
         );
         engine.commit().unwrap();
+    }
+
+    #[test]
+    fn a_run_waits_until_the_memory_gate_opens() {
+        let (_dir, databases, mut engine, pressured) = pressure_fixture();
+        let pool = databases.query_pool();
+        pool.set_admission_wait(Duration::from_secs(30));
+        pressured.store(true, Ordering::SeqCst);
+        engine.begin(None).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while pool.usage().waits == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                pressured.store(false, Ordering::SeqCst);
+            });
+            assert_eq!(
+                read_rows(&mut engine, "RETURN 1", &PackValue::Map(vec![])),
+                vec![vec![PackValue::Int(1)]]
+            );
+        });
+        engine.commit().unwrap();
+        // The caller's own timeout ends the wait.
+        pressured.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        engine
+            .begin_autocommit_with_timeout(None, true, None, None, Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(engine
+            .run(None, "RETURN 1", &PackValue::Map(vec![]))
+            .is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        engine.abort().unwrap();
     }
 
     #[test]

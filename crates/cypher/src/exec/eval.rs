@@ -1501,10 +1501,6 @@ pub(super) fn path(nodes: &[NodeId], rels: &[Val]) -> Result<Val, ExecError> {
     Ok(Val::Path(Box::new(path)))
 }
 
-pub(super) fn order_rows<T>(rows: &mut [(Vec<Val>, T)], descending: &[bool]) {
-    rows.sort_by(|a, b| keys_cmp(&a.0, &b.0, descending));
-}
-
 pub(super) fn keys_cmp(a: &[Val], b: &[Val], descending: &[bool]) -> Ordering {
     for ((x, y), desc) in a.iter().zip(b).zip(descending) {
         let ord = val::sort_cmp(x, y);

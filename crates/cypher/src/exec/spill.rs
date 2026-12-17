@@ -1,4 +1,5 @@
-//! Spill files for aggregations and DISTINCT that outgrow the query memory budget.
+//! Spill files for sorts, aggregations and DISTINCT that outgrow the query memory budget.
+//! A sort writes ordered runs and merges them (`Sorter` and `Merge` in `run.rs`).
 //!
 //! A spilling accumulator writes its partial groups to one of [`PARTITIONS`] files chosen by
 //! a hash of the group key, so every partial of one key lands in the same partition; each

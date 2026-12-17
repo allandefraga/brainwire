@@ -279,6 +279,12 @@ pub(crate) struct PressureUsage {
     pub unavailable_samples: usize,
 }
 
+/// Why a new RUN cannot start now.
+pub(crate) struct GateShut {
+    refusal: EngineError,
+    cgroup_reading: Option<CgroupReading>,
+}
+
 pub(crate) struct PressureGuard {
     denied_runs: AtomicUsize,
     unavailable_samples: AtomicUsize,
@@ -368,7 +374,13 @@ impl PressureGuard {
 
     /// The memory refusal for a new RUN, if the process ceiling or a visible cgroup
     /// is at 95% (docs/design/memory-error-contract.md).
+    #[cfg(test)]
     pub(crate) fn refusal(&self) -> Option<EngineError> {
+        self.check().map(|shut| self.deny(shut))
+    }
+
+    /// Whether a new RUN may start. The refusal becomes one only through [`Self::deny`].
+    pub(crate) fn check(&self) -> Option<GateShut> {
         let mut cgroup_reading = None;
         let refusal = if let Some(reason) = (self.process)().and_then(|p| p.refusal()) {
             match reason {
@@ -431,6 +443,18 @@ impl PressureGuard {
                 return None;
             }
         };
+        Some(GateShut {
+            refusal,
+            cgroup_reading,
+        })
+    }
+
+    /// Counts and reports a RUN that did not start.
+    pub(crate) fn deny(&self, shut: GateShut) -> EngineError {
+        let GateShut {
+            refusal,
+            cgroup_reading,
+        } = shut;
         let count = self
             .denied_runs
             .fetch_add(1, Ordering::Relaxed)
@@ -440,7 +464,7 @@ impl PressureGuard {
                 "brainwire memory pressure admission: RUN rejected; denied_runs={count}; cgroup_reading={cgroup_reading:?} (decision-time sequential readings; not an atomic snapshot)"
             );
         }
-        Some(refusal)
+        refusal
     }
 
     #[cfg(test)]

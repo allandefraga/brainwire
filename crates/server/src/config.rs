@@ -169,6 +169,7 @@ pub struct ServerSection {
     pub max_decoded_message: ByteSize,
     pub io_timeout_ms: u64,
     pub query_timeout_ms: u64,
+    pub admission_wait_ms: u64,
     pub shutdown_grace_ms: u64,
     pub auth_file: Option<PathBuf>,
     pub tls_cert_file: Option<PathBuf>,
@@ -217,6 +218,7 @@ impl Default for ServerSection {
             max_decoded_message: ByteSize(64 << 20),
             io_timeout_ms: 300_000,
             query_timeout_ms: 30_000,
+            admission_wait_ms: 5_000,
             // Below Docker's default 10 s stop timeout, so the drain ends first.
             shutdown_grace_ms: 8_000,
             auth_file: None,
@@ -326,6 +328,7 @@ pub(crate) const KEYS: [&str; 40] = [
     "server.max_decoded_message",
     "server.io_timeout_ms",
     "server.query_timeout_ms",
+    "server.admission_wait_ms",
     "server.shutdown_grace_ms",
     "server.auth_file",
     "server.tls_cert_file",
@@ -409,6 +412,8 @@ struct FileServerSection {
     io_timeout_ms: Option<u64>,
     #[serde(default)]
     query_timeout_ms: Option<u64>,
+    #[serde(default)]
+    admission_wait_ms: Option<u64>,
     #[serde(default)]
     shutdown_grace_ms: Option<u64>,
     #[serde(default)]
@@ -657,6 +662,10 @@ fn apply_file(
             Source::File(path.to_path_buf()),
         );
     }
+    if let Some(v) = file.server.admission_wait_ms {
+        config.server.admission_wait_ms = v;
+        sources.insert("server.admission_wait_ms", Source::File(path.to_path_buf()));
+    }
     if let Some(v) = file.server.query_spill_mib {
         config.server.query_spill_mib = v;
         sources.insert("server.query_spill_mib", Source::File(path.to_path_buf()));
@@ -877,6 +886,17 @@ fn apply_env(
                 })?;
         sources.insert("server.virtual_duckdb_spill_mib", Source::Env(var));
     }
+    let var = env_var_name("server.admission_wait_ms");
+    if let Some(value) = env.get(&var) {
+        config.server.admission_wait_ms =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.admission_wait_ms".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.admission_wait_ms", Source::Env(var));
+    }
     let var = env_var_name("server.query_spill_mib");
     if let Some(value) = env.get(&var) {
         config.server.query_spill_mib =
@@ -1091,6 +1111,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.query_timeout_ms must be between 1 and 3600000".into(),
         ));
     }
+    if config.server.admission_wait_ms > 3_600_000 {
+        return Err(ConfigError::Invalid(
+            "server.admission_wait_ms must be at most 3600000".into(),
+        ));
+    }
     if config.server.virtual_duckdb_memory_mib == 0 {
         return Err(ConfigError::Invalid(
             "server.virtual_duckdb_memory_mib must be positive".into(),
@@ -1183,6 +1208,9 @@ pub fn default_file() -> String {
          \n\
          # Cooperative per-RUN deadline; storage calls and commit can overrun.\n\
          query_timeout_ms = {query_timeout_ms}\n\
+         # Longest a RUN waits for memory other queries hold before it is refused, within\n\
+         # its deadline (0 refuses at once).\n\
+         admission_wait_ms = {admission_wait_ms}\n\
          \n\
          # SIGTERM/SIGINT drain: idle sessions close at once; open transactions\n\
          # and result streams get this long before the process exits.\n\
@@ -1210,7 +1238,7 @@ pub fn default_file() -> String {
          # virtual_duckdb_memory_mib = 1024\n\
          # virtual_duckdb_spill_mib = 4096\n\
          # virtual_duckdb_threads = 0\n\
-         # Disk in MiB a stored graph's large group-by, DISTINCT or ORDER BY may spill to\n\
+         # Disk in MiB all stored graphs' large sorts, group-bys and DISTINCT may spill to\n\
          # under data_dir/.spill/query when it outgrows memory.query (0 refuses them).\n\
          # query_spill_mib = 16384\n\
          # Most rows one scan of a Redshift or Databricks table may fetch.\n\
@@ -1269,6 +1297,7 @@ pub fn default_file() -> String {
         max_decoded_message = d.server.max_decoded_message,
         io_timeout_ms = d.server.io_timeout_ms,
         query_timeout_ms = d.server.query_timeout_ms,
+        admission_wait_ms = d.server.admission_wait_ms,
         shutdown_grace_ms = d.server.shutdown_grace_ms,
         cache = d.memory.cache,
         memtables = d.memory.memtables,
@@ -1409,6 +1438,7 @@ fn value_text(config: &Config, key: &str) -> String {
         "server.max_decoded_message" => config.server.max_decoded_message.to_string(),
         "server.io_timeout_ms" => config.server.io_timeout_ms.to_string(),
         "server.query_timeout_ms" => config.server.query_timeout_ms.to_string(),
+        "server.admission_wait_ms" => config.server.admission_wait_ms.to_string(),
         "server.shutdown_grace_ms" => config.server.shutdown_grace_ms.to_string(),
         "server.request_ledger" => config.server.request_ledger.to_string(),
         "server.relationship_indexes" => config.server.relationship_indexes.to_string(),
@@ -2148,6 +2178,24 @@ mod tests {
             assert!(load(None, &env).is_err(), "{bad}");
         }
         assert_eq!(Config::default().server.shutdown_grace_ms, 8_000);
+    }
+
+    #[test]
+    fn admission_wait_reads_file_and_env_and_zero_turns_it_off() {
+        assert_eq!(Config::default().server.admission_wait_ms, 5_000);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("brainwire.toml");
+        std::fs::write(&path, "[server]\nadmission_wait_ms=0\n").unwrap();
+        let loaded = load(Some(&path), &BTreeMap::new()).unwrap();
+        assert_eq!(loaded.config.server.admission_wait_ms, 0);
+        let env = |value: &str| {
+            BTreeMap::from([("BRAINWIRE_SERVER_ADMISSION_WAIT_MS".into(), value.into())])
+        };
+        let loaded = load(Some(&path), &env("250")).unwrap();
+        assert!(describe(&loaded)
+            .iter()
+            .any(|(key, value, _)| *key == "server.admission_wait_ms" && value == "250"));
+        assert!(load(None, &env("3600001")).is_err());
     }
 
     #[test]

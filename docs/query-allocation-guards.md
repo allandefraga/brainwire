@@ -13,8 +13,8 @@ and ungrouped `count` aggregates. LIMIT stops upstream scans, index iterators,
 hops and UNWIND once enough output rows exist. A count still visits every matching
 row. Static validation happens before traversal, including when LIMIT is zero.
 Writes, grouped aggregates, CALL and plans deeper than 64 stages retain eager
-execution. Bolt still materializes final results before PULL; a large result
-can exceed the guard even when its input is processed incrementally.
+execution. Their final result is held in memory before PULL, unless a sort,
+grouping or `DISTINCT` went to disk: that result is read from disk during PULL.
 
 Temporary read-pipeline charges are released on leaving a row scope. Output rows
 and eager collections retain accounting for the RUN. Source text, parameters and
@@ -36,6 +36,15 @@ boundary also release reservations and discard prior writes. Use the driver's
 managed transaction retry policy where appropriate; an outcome-unknown network
 failure still requires separate handling.
 
+## Waiting for memory
+
+In the server, a RUN or a growing query that finds no memory waits in one line
+for `server.admission_wait_ms` (default 5,000 ms, at most 128 waiters), and never
+past its deadline or after its client left. Running queries go before new ones,
+older before younger. If every query waits, the youngest is refused so that the
+others go on. Embedded transactions do not wait.
+([design](design/2026-12-17-no-refusal-queries.md))
+
 ## Observe the running server
 
 ```cypher
@@ -45,6 +54,10 @@ YIELD poolLimitBytes, poolReservedBytes, poolPeakBytes, poolRejections,
 RETURN poolLimitBytes, poolReservedBytes, poolPeakBytes, poolRejections,
        processLimitBytes, processRssBytes
 ```
+
+`queryWaits`, `queryWaitMillis` and `queryWaitsRefused` count the requests that
+waited for memory, the total time they waited and those refused in the end.
+`poolRejections` counts only final refusals.
 
 `processLimitBytes` is the configured `memory.limit` when the process guard is
 installed. `processRssBytes` samples process resident memory when this procedure

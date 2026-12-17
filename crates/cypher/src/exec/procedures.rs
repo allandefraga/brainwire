@@ -72,6 +72,9 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
             "processHeadroomBytes",
             "processLimitBytes",
             "processRssBytes",
+            "queryWaits",
+            "queryWaitMillis",
+            "queryWaitsRefused",
         ]),
         "graph.project" => Ok(&[
             "nodeCount",
@@ -801,6 +804,9 @@ pub(super) fn run(
                 usage.process_headroom_bytes,
                 usage.process_limit_bytes,
                 usage.process_rss_bytes,
+                Some(usage.waits),
+                Some(usize::try_from(usage.wait_millis).unwrap_or(usize::MAX)),
+                Some(usage.waits_refused),
             ]
             .into_iter()
             .map(|n| match n {
@@ -810,7 +816,7 @@ pub(super) fn run(
                     .map_err(|_| semantic("memory counter exceeds Cypher integer capacity")),
             })
             .collect::<Result<Vec<_>, _>>()?,
-            None => vec![value(Value::Null); 7],
+            None => vec![value(Value::Null); 10],
         };
         return Ok(vec![bind(values)?]);
     }

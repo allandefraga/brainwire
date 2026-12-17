@@ -1,8 +1,9 @@
-//! Aggregations and DISTINCT that outgrow the query budget spill to disk and return exactly
-//! the rows an in-memory run returns, in the same order.
+//! Aggregations, DISTINCT and sorts that outgrow the query budget spill to disk and return
+//! exactly the rows an in-memory run returns, in the same order.
+use brainwire_core::acl::ReadVisibility;
 use brainwire_cypher::{
-    configure_spill, spill_bytes, spill_files_created, ExecError, ExecutionLimits, Out,
-    QueryMemoryPool, QueryTransaction,
+    configure_spill, execute, spill_bytes, spill_files_created, ExecError, ExecutionLimits,
+    LazyRun, Out, QueryAccess, QueryMemoryPool, QueryTransaction, RunOutput,
 };
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::{
@@ -52,6 +53,170 @@ fn run(
     );
     assert_eq!(pool.usage().reserved_bytes, 0, "{query}");
     rows
+}
+
+/// Runs `query` as a client does: rows come one by one if the result is on disk.
+fn streamed(
+    db: &Database,
+    budget: usize,
+    timeout: Option<Duration>,
+    reader: Option<&str>,
+    query: &str,
+    mut row: impl FnMut(Vec<Out>) -> bool,
+) -> Result<(), ExecError> {
+    spill_dir();
+    let limits = ExecutionLimits {
+        memory_bytes: budget,
+        timeout,
+    };
+    let pool = Arc::new(QueryMemoryPool::new(budget));
+    let mut tx = QueryTransaction::begin_with_pool(db, limits, Arc::clone(&pool))?;
+    if let Some(reader) = reader {
+        tx = tx.with_read_visibility(ReadVisibility {
+            principals: vec![reader.into()],
+            ..Default::default()
+        })?;
+    }
+    let access = QueryAccess {
+        write: false,
+        instance_admin: false,
+    };
+    let run = tx.run_lazy_with_access(
+        query,
+        &BTreeMap::new(),
+        access,
+        &mut |_| true,
+        &mut |values, _| row(values),
+    )?;
+    match run {
+        LazyRun::Streamed => {}
+        LazyRun::Output(RunOutput::Ready(output)) => {
+            output.rows.into_iter().all(&mut row);
+        }
+        LazyRun::Output(RunOutput::Stream(mut rows)) => {
+            while rows.remaining() > 0 {
+                tx.fetch(&mut rows, 1000)?.into_iter().all(&mut row);
+            }
+        }
+    }
+    drop(tx);
+    assert!(pool.usage().peak_bytes <= budget, "{query}");
+    assert_eq!(pool.usage().reserved_bytes, 0, "{query}");
+    Ok(())
+}
+
+fn same_when_streamed(db: &Database, budget: usize, reader: Option<&str>, query: &str) {
+    let collect = |budget| {
+        let mut rows = vec![];
+        streamed(db, budget, None, reader, query, |row| {
+            rows.push(row);
+            true
+        })
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+        rows
+    };
+    let expected = collect(1 << 30);
+    let files = spill_files_created();
+    assert!(!expected.is_empty(), "{query}");
+    assert!(collect(budget) == expected, "{query}: rows differ");
+    assert!(spill_files_created() > files, "{query}: did not spill");
+}
+
+#[test]
+fn results_larger_than_the_budget_are_sorted_and_streamed_from_disk() {
+    let (_serial, _directory, db) = store();
+    const ROWS: &str = "UNWIND range(0, 399) AS a UNWIND range(1, 500) AS b WITH a * 500 + b AS i ";
+    for tail in [
+        // Ties keep the order of the scan.
+        "RETURN i % 10 AS k, i ORDER BY k DESC",
+        "RETURN toString(i) AS s, i * 2 AS n ORDER BY s SKIP 70000",
+        "RETURN i ORDER BY i % 1000, i DESC SKIP 10 LIMIT 120000",
+        "RETURN DISTINCT i % 150000 AS k",
+        "RETURN i % 100000 AS k, count(*) AS c, collect(i) AS all",
+        "RETURN i % 100000 AS k, max(i) AS m ORDER BY m DESC",
+        // The sort is not the last step.
+        "WITH i ORDER BY i % 7, i WHERE i % 2 = 0 RETURN i, i + 1 AS next",
+        "WITH i ORDER BY i % 7, i UNWIND [i, -i] AS x RETURN x",
+        "WITH i ORDER BY i % 7, i WITH i % 3 AS k, collect(i)[0..4] AS first RETURN k, first",
+        "RETURN i LIMIT 150000",
+    ] {
+        same_when_streamed(&db, SMALL, None, &format!("{ROWS}{tail}"));
+    }
+    // So little memory that the runs need more than one merge pass.
+    same_when_streamed(
+        &db,
+        2 << 20,
+        None,
+        &format!("{ROWS}RETURN i % 10 AS k, i ORDER BY k DESC"),
+    );
+    no_files_left();
+}
+
+#[test]
+fn a_sort_on_disk_keeps_the_readers_rows_only() {
+    let (_serial, _directory, db) = store();
+    db.apply_ontology(
+        &serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let run = |query: &str| execute(&db, query, &BTreeMap::new()).unwrap();
+    run("UNWIND range(1, 60000) AS i CREATE (:Customer {entity_id: 'c' + i, name: 'n' + (i % 3000)})");
+    for (from, to, reader) in [(1, 20000, "ana"), (20001, 40000, "rui")] {
+        let entries: Vec<String> = (from..=to)
+            .map(|i| format!("{{label:'Customer',entityId:'c{i}',allow:['{reader}'],deny:[]}}"))
+            .collect();
+        for entries in entries.chunks(500) {
+            run(&format!(
+                "CALL db.setNodeAcls([{}]) YIELD updated RETURN updated",
+                entries.join(",")
+            ));
+        }
+    }
+    let query = "MATCH (c:Customer) RETURN c, c.name AS name ORDER BY name";
+    same_when_streamed(&db, SMALL, Some("ana"), query);
+    let mut rows = 0;
+    streamed(&db, SMALL, None, Some("ana"), query, |row| {
+        let Out::Node(node) = &row[0] else {
+            panic!("{row:?}")
+        };
+        let brainwire_core::value::Value::Str(id) = &node.props["entity_id"] else {
+            panic!("{row:?}")
+        };
+        assert!(id[1..].parse::<u32>().unwrap() <= 20000, "{id}");
+        rows += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(rows, 20000);
+    no_files_left();
+}
+
+#[test]
+fn a_sort_that_is_stopped_or_times_out_leaves_no_files() {
+    let (_serial, _directory, db) = store();
+    let query = "UNWIND range(0, 1999) AS a UNWIND range(1, 500) AS b RETURN a * 500 + b AS i ORDER BY i % 10";
+    let mut rows = 0;
+    streamed(&db, SMALL, None, None, query, |_| {
+        rows += 1;
+        assert!(spill_bytes() > 0, "the result is read from disk");
+        rows < 5
+    })
+    .unwrap();
+    assert_eq!(rows, 5);
+    no_files_left();
+    let error = streamed(
+        &db,
+        SMALL,
+        Some(Duration::from_millis(50)),
+        None,
+        query,
+        |_| true,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ExecError::TimedOut), "{error}");
+    assert_eq!(spill_bytes(), 0);
+    no_files_left();
 }
 
 fn no_files_left() {
@@ -131,7 +296,7 @@ fn a_spilling_query_stays_bounded_by_its_deadline_and_leaves_no_files() {
     .unwrap_err();
     assert!(matches!(error, ExecError::TimedOut), "{error}");
     no_files_left();
-    // A result too large for the budget is still refused, and leaves nothing behind.
+    // One list larger than the budget is still refused, by name, and leaves nothing behind.
     let error = run(
         &db,
         SMALL,
@@ -139,6 +304,6 @@ fn a_spilling_query_stays_bounded_by_its_deadline_and_leaves_no_files() {
         "UNWIND range(0, 599) AS a UNWIND range(1, 500) AS b WITH a * 500 + b AS i RETURN i % 7 AS k, collect(i) AS all",
     )
     .unwrap_err();
-    assert!(matches!(error, ExecError::MemoryLimit { .. }), "{error}");
+    assert!(matches!(error, ExecError::ListTooLarge { .. }), "{error}");
     no_files_left();
 }

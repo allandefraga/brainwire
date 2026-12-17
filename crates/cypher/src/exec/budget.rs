@@ -4,10 +4,11 @@
 //! it ends; replace with allocator-aware leases when exact live accounting exists.
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,68 @@ type ProcessRss = Box<
     dyn Fn() -> Option<usize> + Send + Sync + std::panic::RefUnwindSafe + std::panic::UnwindSafe,
 >;
 
+/// Waiters past this are refused at once: each holds a thread and a connection, and the
+/// queries that must finish first need threads too.
+const MAX_WAITERS: usize = 128;
+/// Release of RSS or of the shared input ledger notifies nobody, so waiters look again.
+const WAIT_POLL: Duration = Duration::from_millis(50);
+/// A coordinator taking over its finished workers looks blocked for a moment.
+const STALL_GRACE: Duration = Duration::from_millis(20);
+
+/// The line of queries waiting for memory (docs/design/2026-12-17-no-refusal-queries.md).
+#[derive(Default)]
+struct Line {
+    /// How long one RUN may wait; unset or zero refuses at once.
+    patience: OnceLock<Duration>,
+    /// Running queries first, then new ones; inside each the older transaction first.
+    places: Mutex<BTreeSet<Place>>,
+    waiting: AtomicUsize,
+    released: Condvar,
+    ages: AtomicU64,
+    /// Bytes nobody can release now: held by waiters, by a coordinator blocked on its
+    /// workers and by workers that finished before the others.
+    parked: AtomicUsize,
+    joined: AtomicUsize,
+    refused: AtomicUsize,
+    millis: AtomicU64,
+}
+/// (holds nothing yet, age of the transaction, ticket)
+type Place = (bool, u64, u64);
+
+/// What one wait needs to know about its caller.
+struct Wait<'w> {
+    /// Bytes a running query holds; `None` for a new one.
+    holds: Option<usize>,
+    age: u64,
+    until: Instant,
+    gone: &'w dyn Fn() -> bool,
+}
+/// Bytes their owner cannot release until somebody else moves.
+pub(super) struct Parked {
+    pool: Arc<QueryMemoryPool>,
+    bytes: usize,
+}
+impl Parked {
+    fn new(pool: &Arc<QueryMemoryPool>, bytes: usize) -> Self {
+        pool.line.parked.fetch_add(bytes, Ordering::Relaxed);
+        Self {
+            pool: Arc::clone(pool),
+            bytes,
+        }
+    }
+}
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.pool
+            .line
+            .parked
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// Shared accounting for transaction high-water reservations, not allocator RSS.
 pub struct QueryMemoryPool {
+    line: Line,
     process_memory: std::sync::OnceLock<(usize, ProcessRss)>,
     shared_admission: std::sync::OnceLock<Arc<brainwire_core::admission::MemoryAdmission>>,
     limit: usize,
@@ -38,6 +99,10 @@ pub struct QueryMemoryUsage {
     pub rejections: usize,
     /// Bytes the process may still grow before its memory ceiling; None without one.
     pub process_headroom_bytes: Option<usize>,
+    /// Times a query waited for memory, the total of those waits, and how many ended refused.
+    pub waits: usize,
+    pub wait_millis: u64,
+    pub waits_refused: usize,
     /// Configured process guard limit; None without a telemetry provider.
     pub process_limit_bytes: Option<usize>,
     /// On-demand process sample; None if unavailable or no provider is installed.
@@ -46,6 +111,7 @@ pub struct QueryMemoryUsage {
 impl QueryMemoryPool {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
+            line: Line::default(),
             process_memory: std::sync::OnceLock::new(),
             shared_admission: std::sync::OnceLock::new(),
             limit: limit_bytes,
@@ -59,6 +125,116 @@ impl QueryMemoryPool {
     /// Install the same cooperative ledger used by ingress, before serving work.
     pub fn set_shared_admission(&self, ledger: Arc<brainwire_core::admission::MemoryAdmission>) {
         let _ = self.shared_admission.set(ledger);
+    }
+    /// Let a RUN wait up to `patience` for memory before it is refused. Set once, at startup;
+    /// without it (embedded use, tests) a refusal is immediate.
+    pub fn set_admission_wait(&self, patience: Duration) {
+        let _ = self.line.patience.set(patience);
+    }
+    /// A new RUN's wait for a gate outside this pool (process or container memory), in the same
+    /// line as pool waits. `attempt` is `Ok` once the gate is open.
+    pub fn wait_to_start<E>(
+        self: &Arc<Self>,
+        deadline: Option<Instant>,
+        gone: &dyn Fn() -> bool,
+        mut attempt: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.line.waiting.load(Ordering::Acquire) == 0 {
+            match attempt() {
+                Ok(()) => return Ok(()),
+                Err(_) if self.patience().is_some() => {}
+                Err(refused) => return Err(refused),
+            }
+        }
+        let until = Instant::now() + self.patience().unwrap_or_default();
+        let wait = Wait {
+            holds: None,
+            age: self.line.ages.fetch_add(1, Ordering::Relaxed),
+            until: deadline.map_or(until, |deadline| until.min(deadline)),
+            gone,
+        };
+        self.wait(wait, || attempt().map_err(|error| (error, false)))
+    }
+    fn patience(&self) -> Option<Duration> {
+        self.line
+            .patience
+            .get()
+            .copied()
+            .filter(|patience| !patience.is_zero())
+    }
+    /// Stands in line until `attempt` succeeds at the front, the time is up, the caller is gone
+    /// or everybody waits and this is the youngest. Whoever leaves tries once more first.
+    /// `attempt` says with its error whether the pool itself (not process memory) is short.
+    fn wait<E>(
+        self: &Arc<Self>,
+        wait: Wait<'_>,
+        mut attempt: impl FnMut() -> Result<(), (E, bool)>,
+    ) -> Result<(), E> {
+        let line = &self.line;
+        let mut places = line.places.lock().expect("memory line");
+        if places.len() >= MAX_WAITERS {
+            drop(places);
+            return attempt().map_err(|(error, _)| {
+                line.refused.fetch_add(1, Ordering::Relaxed);
+                error
+            });
+        }
+        let ticket = line.joined.fetch_add(1, Ordering::Relaxed) as u64;
+        let place: Place = (wait.holds.is_none(), wait.age, ticket);
+        places.insert(place);
+        line.waiting.store(places.len(), Ordering::Release);
+        let parked = Parked::new(self, wait.holds.unwrap_or(0));
+        let started = Instant::now();
+        let mut stalled_since: Option<Instant> = None;
+        let result = loop {
+            if places.first() == Some(&place) && attempt().is_ok() {
+                break Ok(());
+            }
+            let now = Instant::now();
+            // Nobody is left to release memory: the youngest running query gives way, so the
+            // oldest always goes on.
+            let running = || places.range(..(true, 0, 0));
+            let stalled = running().next_back() == Some(&place)
+                && self.reserved.load(Ordering::Relaxed) <= line.parked.load(Ordering::Relaxed);
+            stalled_since = stalled.then(|| stalled_since.unwrap_or(now));
+            let last = now >= wait.until || (wait.gone)();
+            if last || stalled_since.is_some_and(|since| now >= since + STALL_GRACE) {
+                match attempt() {
+                    Ok(()) => break Ok(()),
+                    // Process memory may fall by itself (the block cache shrinks), so it gets
+                    // half of the wait, and all of it when no other query would profit.
+                    Err((error, pool))
+                        if last
+                            || pool
+                            || (now
+                                >= started + wait.until.saturating_duration_since(started) / 2
+                                && running().any(|other| other.1 != wait.age)) =>
+                    {
+                        break Err(error)
+                    }
+                    Err(_) => {}
+                }
+            }
+            let pause = if stalled { STALL_GRACE } else { WAIT_POLL };
+            places = line
+                .released
+                .wait_timeout(places, pause.min(wait.until.saturating_duration_since(now)))
+                .expect("memory line")
+                .0;
+        };
+        places.remove(&place);
+        line.waiting.store(places.len(), Ordering::Release);
+        drop(places);
+        drop(parked);
+        line.released.notify_all();
+        line.millis.fetch_add(
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        if result.is_err() {
+            line.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
     pub(super) fn new_private(limit_bytes: usize) -> Self {
         Self {
@@ -101,6 +277,9 @@ impl QueryMemoryPool {
             reserved_bytes: self.reserved.load(Ordering::Relaxed),
             peak_bytes: self.peak.load(Ordering::Relaxed),
             rejections: self.rejections.load(Ordering::Relaxed),
+            waits: self.line.joined.load(Ordering::Relaxed),
+            wait_millis: self.line.millis.load(Ordering::Relaxed),
+            waits_refused: self.line.refused.load(Ordering::Relaxed),
             process_headroom_bytes: self.headroom.get().map(|headroom| headroom()),
             process_limit_bytes: self.process_memory.get().map(|(limit, _)| *limit),
             process_rss_bytes: self.process_memory.get().and_then(|(_, rss)| rss()),
@@ -115,6 +294,10 @@ pub(super) struct ReservationInner {
     ledger: Option<Arc<brainwire_core::admission::MemoryAdmission>>,
     bytes: AtomicUsize,
     output: Arc<AtomicUsize>,
+    /// Order of transaction start in this pool; workers and leases share it.
+    age: u64,
+    /// Set when the client that would read the result closed its connection.
+    gone: OnceLock<Arc<AtomicBool>>,
 }
 impl std::ops::Deref for Reservation {
     type Target = ReservationInner;
@@ -126,9 +309,11 @@ impl Reservation {
     pub fn new(pool: Arc<QueryMemoryPool>) -> Self {
         Self(Arc::new(ReservationInner {
             ledger: pool.shared_admission.get().cloned(),
+            age: pool.line.ages.fetch_add(1, Ordering::Relaxed),
             pool,
             bytes: AtomicUsize::new(0),
             output: Arc::new(AtomicUsize::new(0)),
+            gone: OnceLock::new(),
         }))
     }
     fn fork(&self) -> Self {
@@ -137,7 +322,15 @@ impl Reservation {
             ledger: self.ledger.clone(),
             bytes: AtomicUsize::new(0),
             output: Arc::new(AtomicUsize::new(0)),
+            age: self.age,
+            gone: self.gone.clone(),
         }))
+    }
+    pub(super) fn watch_client(&self, gone: Arc<AtomicBool>) {
+        let _ = self.gone.set(gone);
+    }
+    fn park(&self) -> Parked {
+        Parked::new(&self.pool, self.bytes.load(Ordering::Relaxed))
     }
     pub(super) fn output_bytes(&self) -> usize {
         self.output.load(Ordering::Acquire)
@@ -146,6 +339,14 @@ impl Reservation {
         &self,
         bytes: usize,
         limit: usize,
+    ) -> Result<OutputReservation, ExecError> {
+        self.lease_output(bytes, limit, |lease| lease.grow_to(bytes))
+    }
+    fn lease_output(
+        &self,
+        bytes: usize,
+        limit: usize,
+        grow: impl FnOnce(&Reservation) -> Result<(), ExecError>,
     ) -> Result<OutputReservation, ExecError> {
         let base = self.bytes.load(Ordering::Acquire);
         self.output
@@ -158,7 +359,7 @@ impl Reservation {
                 attempted: base.saturating_add(live).saturating_add(bytes),
             })?;
         let reservation = self.fork();
-        if let Err(error) = reservation.grow_to(bytes) {
+        if let Err(error) = grow(&reservation) {
             self.output.fetch_sub(bytes, Ordering::AcqRel);
             return Err(error);
         }
@@ -168,8 +369,47 @@ impl Reservation {
             bytes,
         })
     }
+    /// Grow now or be refused.
+    pub(super) fn grow_to(&self, bytes: usize) -> Result<(), ExecError> {
+        self.try_grow(bytes).inspect_err(|_| {
+            self.pool.rejections.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+    /// Grow after waiting in the pool's line until `until`. `holds` is what the query already
+    /// has in this pool.
+    fn grow_in_line(
+        &self,
+        bytes: usize,
+        holds: usize,
+        until: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), ExecError> {
+        let gone = || {
+            cancelled()
+                || self
+                    .gone
+                    .get()
+                    .is_some_and(|gone| gone.load(Ordering::Acquire))
+        };
+        let wait = Wait {
+            holds: (holds > 0).then_some(holds),
+            age: self.age,
+            until,
+            gone: &gone,
+        };
+        self.pool
+            .wait(wait, || {
+                self.try_grow(bytes).map_err(|error| {
+                    let pool = matches!(error, ExecError::MemoryPoolExhausted { .. });
+                    (error, pool)
+                })
+            })
+            .inspect_err(|_| {
+                self.pool.rejections.fetch_add(1, Ordering::Relaxed);
+            })
+    }
     // Each reservation has one charging executor; workers own separate leases.
-    fn grow_to(&self, bytes: usize) -> Result<(), ExecError> {
+    fn try_grow(&self, bytes: usize) -> Result<(), ExecError> {
         let extra = bytes.saturating_sub(self.bytes.load(Ordering::Relaxed));
         if extra == 0 {
             return Ok(());
@@ -178,13 +418,14 @@ impl Reservation {
         // each spend the same sampled headroom. Already resident reservations count
         // twice deliberately: an epoch-aware allocator lease can relax this later.
         let shared_credit = if let Some(ledger) = &self.ledger {
-            Some(ledger.reserve(extra).ok_or_else(|| {
-                self.pool.rejections.fetch_add(1, Ordering::Relaxed);
-                ExecError::ProcessMemoryLimit {
-                    requested: extra,
-                    available: ledger.available(),
-                }
-            })?)
+            Some(
+                ledger
+                    .reserve(extra)
+                    .ok_or_else(|| ExecError::ProcessMemoryLimit {
+                        requested: extra,
+                        available: ledger.available(),
+                    })?,
+            )
         } else {
             None
         };
@@ -212,7 +453,6 @@ impl Reservation {
                 Ok(())
             }
             Err(reserved) => {
-                self.pool.rejections.fetch_add(1, Ordering::Relaxed);
                 if let Some(headroom) = process_headroom {
                     let available = headroom.saturating_sub(reserved);
                     if extra > available {
@@ -268,6 +508,8 @@ impl Drop for ReservationInner {
         if let Some(ledger) = &self.ledger {
             ledger.release(bytes);
         }
+        // Without the line's lock a waiter may miss this; it looks again within WAIT_POLL.
+        self.pool.line.released.notify_all();
     }
 }
 
@@ -306,6 +548,8 @@ pub(super) struct Budget<'a> {
     ticks: Cell<u32>,
     regex_cache: RefCell<RegexCache>,
     cancellation: RefCell<Option<Arc<AtomicBool>>>,
+    /// What is left of this RUN's wait for memory.
+    patience: Cell<Duration>,
 }
 impl<'a> Budget<'a> {
     pub fn new(limits: ExecutionLimits, reservation: Option<&'a Reservation>) -> Self {
@@ -323,11 +567,19 @@ impl<'a> Budget<'a> {
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
             cancellation: RefCell::new(None),
+            patience: Cell::new(
+                reservation
+                    .and_then(|reservation| reservation.pool.patience())
+                    .unwrap_or_default(),
+            ),
         }
     }
     /// A budget that owns its reservation, for executors outside this crate.
     fn owned(limits: ExecutionLimits, reservation: Reservation) -> Budget<'static> {
         let mut budget = Budget::new(limits, None);
+        budget
+            .patience
+            .set(reservation.pool.patience().unwrap_or_default());
         budget.reservation = Some(std::borrow::Cow::Owned(reservation));
         budget
     }
@@ -349,7 +601,10 @@ impl<'a> Budget<'a> {
         let reservation = self
             .reservation
             .as_deref()
-            .map(|reservation| reservation.reserve_output(bytes, self.limit))
+            .map(|reservation| {
+                let holds = reservation.bytes.load(Ordering::Relaxed).max(1);
+                reservation.lease_output(bytes, self.limit, |lease| self.grow(lease, bytes, holds))
+            })
             .transpose()?;
         if bytes > self.limit {
             return Err(ExecError::MemoryLimit {
@@ -422,11 +677,52 @@ impl<'a> Budget<'a> {
             });
         }
         if let Some(reservation) = self.reservation.as_deref() {
-            reservation.grow_to(execution)?;
+            self.grow(reservation, execution, 0)?;
         }
         self.used.set(used);
         self.peak.set(self.peak.get().max(attempted));
         Ok(())
+    }
+    /// Pool growth with what is left of this RUN's patience. `holds` is what the query already
+    /// has when `reservation` is a new lease of it.
+    fn grow(&self, reservation: &Reservation, bytes: usize, holds: usize) -> Result<(), ExecError> {
+        let patience = self.patience.get();
+        if patience.is_zero() || bytes > reservation.pool.limit {
+            return reservation.grow_to(bytes);
+        }
+        let own = reservation.bytes.load(Ordering::Relaxed);
+        let holds = own.max(holds);
+        // A new query does not pass the ones already waiting.
+        let free = holds > 0 || reservation.pool.line.waiting.load(Ordering::Acquire) == 0;
+        if bytes <= own || free && reservation.try_grow(bytes).is_ok() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let until = started + patience;
+        let until = self.deadline.get().map_or(until, |end| until.min(end));
+        let result = reservation.grow_in_line(bytes, holds, until, &|| self.cancelled());
+        self.patience
+            .set(patience.saturating_sub(started.elapsed()));
+        result
+    }
+    /// `work` with refusals instead of waits, for a caller that can free its own memory.
+    pub(super) fn at_once<T>(&self, work: impl FnOnce() -> T) -> T {
+        let patience = self.patience.replace(Duration::ZERO);
+        let result = work();
+        self.patience.set(patience);
+        result
+    }
+    /// Room in the shared pool for `bytes` more than the query uses, taken now if it is free.
+    pub(super) fn has_room(&self, bytes: usize) -> bool {
+        self.reservation.as_deref().is_none_or(|reservation| {
+            reservation
+                .try_grow(self.held().saturating_add(bytes))
+                .is_ok()
+        })
+    }
+    /// While the caller is blocked on its workers, its memory cannot be released.
+    pub(super) fn park(&self) -> Option<Parked> {
+        self.reservation.as_deref().map(Reservation::park)
     }
     /// Optional raw-row caching must not reject a query that needs only IDs.
     /// Admit growth and replacement overlap together, before changing accounting.
@@ -541,6 +837,7 @@ impl<'a> Budget<'a> {
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
+            patience: Cell::new(self.patience.get()),
         }
     }
     /// Bytes retained so far (kept beyond the current row).
@@ -1949,5 +2246,117 @@ mod tests {
         let other = Reservation::new(tiny);
         assert!(other.reserve_output(20, 100).is_err());
         assert_eq!(other.output_bytes(), 0);
+    }
+
+    fn patient(pool: &Arc<QueryMemoryPool>, timeout: Option<Duration>) -> Budget<'static> {
+        Budget::owned(
+            ExecutionLimits {
+                memory_bytes: 100,
+                timeout,
+            },
+            Reservation::new(Arc::clone(pool)),
+        )
+    }
+    fn until(what: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !what() {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn new_queries_wait_in_order_and_are_served_by_a_release() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let holder = patient(&pool, None);
+        holder.charge(90).unwrap();
+        let order = Mutex::new(vec![]);
+        std::thread::scope(|scope| {
+            for (index, bytes) in [60, 60, 5].into_iter().enumerate() {
+                let (pool, order) = (&pool, &order);
+                scope.spawn(move || {
+                    let budget = patient(pool, None);
+                    budget.charge(bytes).unwrap();
+                    order.lock().unwrap().push(index);
+                });
+                until(|| pool.line.waiting.load(Ordering::Acquire) == index + 1);
+            }
+            // The last one needs only 5 of the 10 free bytes, and still does not pass.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(order.lock().unwrap().is_empty());
+            drop(holder);
+        });
+        assert_eq!(order.lock().unwrap()[0], 0);
+        let usage = pool.usage();
+        assert_eq!(
+            (usage.waits, usage.waits_refused, usage.rejections),
+            (3, 0, 0)
+        );
+        assert_eq!(usage.reserved_bytes, 0);
+    }
+
+    #[test]
+    fn when_every_query_waits_the_youngest_gives_way_and_the_oldest_goes_on() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let (old, middle, young) = (
+            patient(&pool, None),
+            patient(&pool, None),
+            patient(&pool, None),
+        );
+        for budget in [&old, &middle, &young] {
+            budget.charge(30).unwrap();
+        }
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            // The youngest asks first: arrival does not protect it.
+            let young = scope.spawn(move || young.charge(40).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 1);
+            let middle = scope.spawn(move || middle.charge(40).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 2);
+            old.charge(40).unwrap();
+            drop(old);
+            assert!(!young.join().unwrap());
+            assert!(middle.join().unwrap());
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let usage = pool.usage();
+        assert_eq!(
+            (usage.waits, usage.waits_refused, usage.rejections),
+            (3, 1, 1)
+        );
+        assert_eq!(pool.line.parked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_wait_ends_at_the_deadline_or_when_the_client_is_gone() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let holder = patient(&pool, None);
+        holder.charge(90).unwrap();
+        let started = Instant::now();
+        let late = patient(&pool, Some(Duration::from_millis(50)));
+        assert!(late.charge(60).is_err());
+        let left = patient(&pool, None);
+        left.reservation
+            .as_deref()
+            .unwrap()
+            .watch_client(Arc::new(AtomicBool::new(true)));
+        assert!(matches!(
+            left.charge(60),
+            Err(ExecError::MemoryPoolExhausted { .. })
+        ));
+        // Larger than the pool: no wait can help.
+        assert!(left
+            .grow(left.reservation.as_deref().unwrap(), 101, 0)
+            .is_err());
+        // The gate of a new RUN uses the same line.
+        assert_eq!(
+            pool.wait_to_start(Some(started), &|| false, || Err::<(), _>("shut")),
+            Err("shut")
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(pool.usage().waits, 3);
     }
 }

@@ -3,7 +3,7 @@
 //! guard share and accumulator, and the partial results are merged in scan
 //! order on the calling thread. Visibility-restricted scans filter each worker.
 use super::plan::*;
-use super::run::{stream, Accumulator, Flow, Row};
+use super::run::{stream, Accumulator, Flow, Row, Rows};
 use super::*;
 use brainwire_store::graph as store;
 
@@ -16,7 +16,7 @@ pub(super) fn project(
     segment: &[Op],
     projection: &ProjectPlan,
     input: &[Row],
-) -> Result<Option<Vec<Row>>, ExecError> {
+) -> Result<Option<Rows>, ExecError> {
     if input.len() != 1 || projection.distinct || projection.presorted {
         return Ok(None);
     }
@@ -112,7 +112,9 @@ fn split<'p, T: Send>(
     );
     let row = &input[0];
     let work = &work;
-    let partials: Vec<(Result<T, ExecError>, usize)> = std::thread::scope(|scope| {
+    // Memory of this thread, and of each worker that is done, waits for the last worker.
+    let parked = ctx.budget.park();
+    let partials: Vec<_> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranges
             .into_iter()
             .zip(budgets)
@@ -138,7 +140,7 @@ fn split<'p, T: Send>(
                         .clone_row(row)
                         .and_then(|row| work(index, &worker, segment, row));
                     // What still coexists with the merge: a spilled worker gave its peak back.
-                    (result, budget.held())
+                    (result, budget.held(), budget.park())
                 })
             })
             .collect();
@@ -147,15 +149,16 @@ fn split<'p, T: Send>(
             .map(|handle| handle.join().expect("scan worker panicked"))
             .collect()
     });
+    drop(parked);
     if let Err(error) = ctx.budget.absorb_worker_reservations(
         &mut reservations,
-        partials.iter().map(|(_, high_water)| *high_water),
+        partials.iter().map(|(_, high_water, _)| *high_water),
     ) {
         drop(partials);
         return Err(error);
     }
     Ok(Some(
-        partials.into_iter().map(|(result, _)| result).collect(),
+        partials.into_iter().map(|(result, ..)| result).collect(),
     ))
 }
 
@@ -250,6 +253,7 @@ pub(super) fn stream_leased(
     let outputs = super::run::output_slots(&part.outputs);
     let failure = Mutex::new(None);
     let initial = vec![val::Val::Null; vars.len()];
+    let _parked = ctx.budget.park();
     std::thread::scope(|scope| {
         let mut receivers = Vec::with_capacity(workers);
         let mut handles = Vec::with_capacity(workers);
@@ -319,6 +323,8 @@ pub(super) fn stream_leased(
                         }
                     }
                 }
+                // Done, but its memory stays reserved until the last worker is.
+                budget.park()
             }));
         }
         'ranges: for receiver in &receivers {

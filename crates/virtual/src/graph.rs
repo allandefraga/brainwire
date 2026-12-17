@@ -495,6 +495,7 @@ pub(crate) fn exec(e: ExecError) -> VirtualError {
         ExecError::TimedOut => VirtualError::TimedOut,
         e @ (ExecError::MemoryLimit { .. }
         | ExecError::MemoryPoolExhausted { .. }
+        | ExecError::ListTooLarge { .. }
         | ExecError::ProcessMemoryLimit { .. }) => VirtualError::Memory(e),
         e => VirtualError::Semantic(e.to_string()),
     }
@@ -852,6 +853,7 @@ impl VirtualTxn {
                 ExecError::TimedOut
                 | ExecError::MemoryLimit { .. }
                 | ExecError::MemoryPoolExhausted { .. }
+                | ExecError::ListTooLarge { .. }
                 | ExecError::ProcessMemoryLimit { .. } => exec(e),
                 e => VirtualError::Procedure(e),
             });

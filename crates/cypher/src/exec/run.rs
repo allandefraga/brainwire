@@ -178,12 +178,25 @@ pub(super) fn stream_part(
     part: &Part,
     sink: &mut dyn FnMut(Vec<Out>, usize) -> bool,
 ) -> Result<(), ExecError> {
-    *env.cache.0.borrow_mut() = None;
-    let outputs = output_slots(&part.outputs);
-    let row = vec![Val::Null; env.vars.len()];
     if let Some(run) = ctx.hybrid {
         run.set_lazy(&part.ops);
     }
+    let input = Rows::from(vec![vec![Val::Null; env.vars.len()]]);
+    stream_tail(ctx, env, part, 0, input, sink)
+}
+
+/// [`stream_part`] from operator `start` on, over the rows [`run_blocking`] left for it.
+fn stream_tail(
+    ctx: &Context<'_, '_>,
+    env: &Env<'_>,
+    part: &Part,
+    start: usize,
+    mut input: Rows,
+    sink: &mut dyn FnMut(Vec<Out>, usize) -> bool,
+) -> Result<(), ExecError> {
+    clear_caches(env);
+    let ops = &part.ops[start..];
+    let outputs = output_slots(&part.outputs);
     let mut emit = |row| {
         let row = project_output(row, &outputs);
         let out = graph::output_row(ctx, row)?;
@@ -201,10 +214,13 @@ pub(super) fn stream_part(
             Err(Flow::Stop)
         }
     };
-    match stream(ctx, &part.ops, row, &mut emit) {
-        Ok(()) => finish(super::hybrid::flush(ctx, &part.ops, &mut emit)),
-        other => finish(other),
+    while let Some(row) = input.next(ctx.budget)? {
+        match stream(ctx, ops, row, &mut emit) {
+            Ok(()) => {}
+            other => return finish(other),
+        }
     }
+    finish(super::hybrid::flush(ctx, ops, &mut emit))
 }
 
 /// Sequential lazy rows with owned output accounting. Only the callback owns
@@ -215,19 +231,36 @@ pub(super) fn stream_part_leased(
     part: &Part,
     sink: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
 ) -> Result<(), ExecError> {
+    leased(ctx, sink, |sink| stream_part(ctx, env, part, sink))
+}
+
+/// [`stream_tail`] with owned output accounting, for a result that is on disk.
+pub(super) fn stream_tail_leased(
+    ctx: &Context<'_, '_>,
+    env: &Env<'_>,
+    part: &Part,
+    start: usize,
+    input: Rows,
+    sink: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
+) -> Result<(), ExecError> {
+    leased(ctx, sink, |sink| {
+        stream_tail(ctx, env, part, start, input, sink)
+    })
+}
+
+fn leased(
+    ctx: &Context<'_, '_>,
+    sink: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
+    stream: impl FnOnce(&mut dyn FnMut(Vec<Out>, usize) -> bool) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
     let mut error = None;
-    stream_part(
-        ctx,
-        env,
-        part,
-        &mut |row, bytes| match ctx.budget.output_lease(bytes) {
-            Ok(lease) => sink(row, bytes, lease),
-            Err(failed) => {
-                error = Some(failed);
-                false
-            }
-        },
-    )?;
+    stream(&mut |row, bytes| match ctx.budget.output_lease(bytes) {
+        Ok(lease) => sink(row, bytes, lease),
+        Err(failed) => {
+            error = Some(failed);
+            false
+        }
+    })?;
     error.map_or(Ok(()), Err)
 }
 
@@ -297,105 +330,123 @@ pub(super) fn project_output(mut row: Row, outputs: &[(usize, bool)]) -> Row {
         .collect()
 }
 
+// Writes between segments may change any cached node.
+fn clear_caches(env: &Env<'_>) {
+    *env.cache.0.borrow_mut() = None;
+    env.cache.1.borrow_mut().clear();
+    env.cache.2.borrow_mut().clear();
+    env.budget.release(env.cache.3.take());
+}
+
 fn run_part(
     txn: &mut Txn<'_>,
     env: &Env<'_>,
     part: &Part,
     wrote: &mut bool,
 ) -> Result<Vec<Row>, ExecError> {
+    let (start, input) = run_blocking(txn, env, part, wrote)?;
+    run_tail(&env.ctx(txn), env, part, start, input)
+}
+
+/// Runs the segments of `part` up to and including its last blocking operator. Returns where
+/// the rest starts and the rows it reads.
+pub(super) fn run_blocking(
+    txn: &mut Txn<'_>,
+    env: &Env<'_>,
+    part: &Part,
+    wrote: &mut bool,
+) -> Result<(usize, Rows), ExecError> {
     let ops = &part.ops;
-    let outputs = output_slots(&part.outputs);
-    let mut input: Vec<Row> = vec![vec![Val::Null; env.vars.len()]];
+    let mut input = Rows::from(vec![vec![Val::Null; env.vars.len()]]);
     let mut start = 0;
-    loop {
-        // Writes between segments may change any cached node.
-        *env.cache.0.borrow_mut() = None;
-        env.cache.1.borrow_mut().clear();
-        env.cache.2.borrow_mut().clear();
-        env.budget.release(env.cache.3.take());
-        let barrier = (start..ops.len()).find(|&i| ops[i].blocking());
-        let end = barrier.unwrap_or(ops.len());
+    while let Some(end) = (start..ops.len()).find(|&i| ops[i].blocking()) {
+        clear_caches(env);
         let segment = &ops[start..end];
-        match barrier.map(|b| &ops[b]) {
-            None => {
-                let ctx = env.ctx(txn);
-                if let Some(rows) = parallel::collect(&ctx, segment, &input)? {
-                    return Ok(rows
-                        .into_iter()
-                        .map(|row| project_output(row, &outputs))
-                        .collect());
+        if let Op::Project(projection) = &ops[end] {
+            let ctx = env.ctx(txn);
+            if let Some(rows) = parallel::project(&ctx, segment, projection, input.held())? {
+                input = rows;
+                start = end + 1;
+                continue;
+            }
+            let mut acc = Accumulator::new(projection, &ctx)?;
+            let mut stopped = false;
+            while let Some(row) = input.next(ctx.budget)? {
+                match stream(&ctx, segment, row, &mut |row| acc.push(&ctx, row)) {
+                    Ok(()) => {}
+                    Err(Flow::Stop) => {
+                        stopped = true;
+                        break;
+                    }
+                    Err(Flow::Error(error)) => return Err(error),
                 }
-                let mut rows = vec![];
-                let mut sink = |row| {
-                    let row = project_output(row, &outputs);
+            }
+            if !stopped {
+                match super::hybrid::flush(&ctx, segment, &mut |row| acc.push(&ctx, row)) {
+                    Ok(()) | Err(Flow::Stop) => {}
+                    Err(Flow::Error(error)) => return Err(error),
+                }
+            }
+            // The rows it replaces, and their spill files, go first.
+            drop(input);
+            input = acc.finish(&ctx)?;
+        } else {
+            let mut rows = vec![];
+            {
+                let ctx = env.ctx(txn);
+                let mut sink = |row: Row| {
                     env.budget.retain_row(&row)?;
                     rows.push(row);
                     Ok(())
                 };
-                for row in input {
+                while let Some(row) = input.next(ctx.budget)? {
                     finish(stream(&ctx, segment, row, &mut sink))?;
                 }
                 finish(super::hybrid::flush(&ctx, segment, &mut sink))?;
-                return Ok(rows);
             }
-            Some(Op::Project(projection)) => {
-                let ctx = env.ctx(txn);
-                if let Some(rows) = parallel::project(&ctx, segment, projection, &input)? {
-                    input = rows;
-                    start = end + 1;
-                    if start >= ops.len() {
-                        return Ok(input
-                            .into_iter()
-                            .map(|row| project_output(row, &outputs))
-                            .collect());
-                    }
-                    continue;
-                }
-                let mut acc = Accumulator::new(projection, &ctx)?;
-                let mut stopped = false;
-                for row in input {
-                    if stopped {
-                        break;
-                    }
-                    match stream(&ctx, segment, row, &mut |row| acc.push(&ctx, row)) {
-                        Ok(()) => {}
-                        Err(Flow::Stop) => stopped = true,
-                        Err(Flow::Error(error)) => return Err(error),
-                    }
-                }
-                if !stopped {
-                    match super::hybrid::flush(&ctx, segment, &mut |row| acc.push(&ctx, row)) {
-                        Ok(()) | Err(Flow::Stop) => {}
-                        Err(Flow::Error(error)) => return Err(error),
-                    }
-                }
-                input = acc.finish(&ctx)?;
-            }
-            Some(op) => {
-                let mut rows = vec![];
-                {
-                    let ctx = env.ctx(txn);
-                    let mut sink = |row: Row| {
-                        env.budget.retain_row(&row)?;
-                        rows.push(row);
-                        Ok(())
-                    };
-                    for row in input {
-                        finish(stream(&ctx, segment, row, &mut sink))?;
-                    }
-                    finish(super::hybrid::flush(&ctx, segment, &mut sink))?;
-                }
-                input = write::apply(txn, env, op, rows, wrote)?;
-            }
+            input = write::apply(txn, env, &ops[end], rows, wrote)?.into();
         }
         start = end + 1;
-        if start >= ops.len() {
-            return Ok(input
-                .into_iter()
-                .map(|row| project_output(row, &outputs))
-                .collect());
-        }
     }
+    Ok((start, input))
+}
+
+/// Runs the streaming operators after [`run_blocking`] and keeps every output row.
+pub(super) fn run_tail(
+    ctx: &Context<'_, '_>,
+    env: &Env<'_>,
+    part: &Part,
+    start: usize,
+    input: Rows,
+) -> Result<Vec<Row>, ExecError> {
+    let segment = &part.ops[start..];
+    let outputs = output_slots(&part.outputs);
+    let mut input = match input {
+        // Already retained by the operator that made them.
+        Rows::Held(rows) if start > 0 && segment.is_empty() => {
+            return Ok(rows.map(|row| project_output(row, &outputs)).collect());
+        }
+        input => input,
+    };
+    clear_caches(env);
+    if let Some(rows) = parallel::collect(ctx, segment, input.held())? {
+        return Ok(rows
+            .into_iter()
+            .map(|row| project_output(row, &outputs))
+            .collect());
+    }
+    let mut rows = vec![];
+    let mut sink = |row| {
+        let row = project_output(row, &outputs);
+        env.budget.retain_row(&row)?;
+        rows.push(row);
+        Ok(())
+    };
+    while let Some(row) = input.next(env.budget)? {
+        finish(stream(ctx, segment, row, &mut sink))?;
+    }
+    finish(super::hybrid::flush(ctx, segment, &mut sink))?;
+    Ok(rows)
 }
 
 /// Run streaming operators for one row, calling `emit` for each result.
@@ -692,42 +743,246 @@ fn decode_states(input: &mut spill::Cursor<'_>) -> Result<Decoded, ExecError> {
     Ok((states, seen))
 }
 
-/// Final rows of a spilled projection with their ORDER BY values and first-row position,
-/// trimmed to SKIP + LIMIT as they arrive.
-struct Finisher<'d> {
-    rows: Vec<(Vec<Val>, u64, Row)>,
-    keep: usize,
-    descending: &'d [bool],
-    /// Bytes retained for `rows`.
-    bytes: usize,
+/// Bytes an operator must hold before it spills.
+fn min_spill(ctx: &Context<'_, '_>) -> usize {
+    MIN_SPILL_BYTES.min(ctx.budget.limit() / 16)
 }
 
-impl Finisher<'_> {
-    fn sort(&mut self) {
-        let descending = self.descending;
-        self.rows
-            .sort_by(|a, b| eval::keys_cmp(&a.0, &b.0, descending).then_with(|| a.1.cmp(&b.1)));
+/// Whether an operator that holds `held` bytes should move them to disk now.
+fn short(ctx: &Context<'_, '_>, held: usize) -> bool {
+    // Grow the pool share in steps, so a full pool is seen before a value needs it.
+    const STEP: usize = 64 << 10;
+    held >= min_spill(ctx)
+        && spill::enabled()
+        && (ctx.budget.remaining()
+            < (ctx.budget.limit() / 4).max(4 * spill::PARTITIONS * spill::BUFFER)
+            || !ctx.budget.has_room(STEP))
+}
+
+/// Retains `bytes`. `false` means short of memory: spill the `held` bytes and ask again. An
+/// operator with nothing worth spilling waits in the pool's line instead.
+fn retained(ctx: &Context<'_, '_>, held: usize, bytes: usize) -> Result<bool, ExecError> {
+    if held < min_spill(ctx) || !spill::enabled() {
+        return ctx.budget.retain(bytes).map(|()| true);
     }
-    fn push(
-        &mut self,
-        ctx: &Context<'_, '_>,
-        order: Vec<Val>,
-        first: u64,
-        row: Row,
-    ) -> Result<(), ExecError> {
-        let bytes = budget::Budget::row_bytes(&row) + budget::Budget::row_bytes(&order);
-        ctx.budget.retain(bytes)?;
+    match ctx.budget.at_once(|| ctx.budget.retain(bytes)) {
+        Err(error) if memory_error(&error) => Ok(false),
+        result => result.map(|()| true),
+    }
+}
+
+/// A row with its ORDER BY values and its position, which is unique: worker, then row number.
+type Placed = (Vec<Val>, u64, Row);
+
+fn placed_bytes((order, _, row): &Placed) -> usize {
+    budget::Budget::row_bytes(row) + budget::Budget::row_bytes(order)
+}
+
+fn placed_cmp(a: &Placed, b: &Placed, descending: &[bool]) -> std::cmp::Ordering {
+    eval::keys_cmp(&a.0, &b.0, descending).then_with(|| a.1.cmp(&b.1))
+}
+
+/// Output rows of a projection: put in order, cut to SKIP + LIMIT as they arrive, and written
+/// to sorted runs when memory is short.
+#[derive(Default)]
+struct Sorter {
+    rows: Vec<Placed>,
+    keep: usize,
+    descending: Vec<bool>,
+    /// Rows may arrive out of output order.
+    unordered: bool,
+    /// Bytes retained for `rows`.
+    bytes: usize,
+    runs: Vec<spill::Run>,
+}
+
+impl Sorter {
+    fn arrange(&mut self, ctx: &Context<'_, '_>) {
+        if self.unordered {
+            let descending = &self.descending;
+            self.rows.sort_by(|a, b| placed_cmp(a, b, descending));
+        }
+        for row in self.rows.drain(self.keep.min(self.rows.len())..) {
+            let bytes = placed_bytes(&row);
+            ctx.budget.release(bytes);
+            self.bytes -= bytes;
+        }
+    }
+
+    fn push(&mut self, ctx: &Context<'_, '_>, row: Placed) -> Result<(), ExecError> {
+        let bytes = placed_bytes(&row);
+        if short(ctx, self.bytes) {
+            self.spill(ctx)?;
+        }
+        if !retained(ctx, self.bytes, bytes)? {
+            self.spill(ctx)?;
+            ctx.budget.retain(bytes)?;
+        }
         self.bytes += bytes;
-        self.rows.push((order, first, row));
-        if self.keep != usize::MAX && self.rows.len() >= self.keep.saturating_mul(2).max(16) {
-            self.sort();
-            for (order, _, row) in self.rows.drain(self.keep..) {
-                let bytes = budget::Budget::row_bytes(&row) + budget::Budget::row_bytes(&order);
-                ctx.budget.release(bytes);
-                self.bytes -= bytes;
-            }
+        self.rows.push(row);
+        if self.unordered
+            && self.keep != usize::MAX
+            && self.rows.len() >= self.keep.saturating_mul(2).max(64)
+        {
+            self.arrange(ctx);
         }
         Ok(())
+    }
+
+    /// Writes the rows held as one sorted run.
+    fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
+        self.arrange(ctx);
+        let mut run = spill::Writer::create()?;
+        for row in std::mem::take(&mut self.rows) {
+            ctx.budget.tick()?;
+            write_placed(&mut run, &row)?;
+        }
+        self.runs.push(run.finish()?);
+        ctx.budget.release(std::mem::take(&mut self.bytes));
+        Ok(())
+    }
+
+    fn finish(mut self, ctx: &Context<'_, '_>, skip: usize) -> Result<Rows, ExecError> {
+        if self.runs.is_empty() {
+            self.arrange(ctx);
+            let rows: Vec<Row> = self
+                .rows
+                .into_iter()
+                .skip(skip)
+                .map(|(_, _, row)| row)
+                .collect();
+            return Ok(rows.into());
+        }
+        if !self.rows.is_empty() {
+            self.spill(ctx)?;
+        }
+        // Each input keeps a buffer and a row in memory.
+        while self.runs.len() > spill::PARTITIONS {
+            let first = self.runs.drain(..spill::PARTITIONS).collect();
+            let mut merge = Merge::open(ctx.budget, first, &self.descending, self.keep)?;
+            let mut run = spill::Writer::create()?;
+            while let Some(row) = merge.next(ctx.budget)? {
+                write_placed(&mut run, &row)?;
+            }
+            self.runs.push(run.finish()?);
+        }
+        let mut merge = Merge::open(ctx.budget, self.runs, &self.descending, self.keep)?;
+        for _ in 0..skip {
+            if merge.next(ctx.budget)?.is_none() {
+                break;
+            }
+        }
+        Ok(Rows::Sorted(merge))
+    }
+}
+
+fn write_placed(run: &mut spill::Writer, (order, position, row): &Placed) -> Result<(), ExecError> {
+    run.record(|out| {
+        spill::put_vals(out, order);
+        spill::put_u64(out, *position);
+        spill::put_vals(out, row);
+    })
+}
+
+/// Merges sorted runs, one row of each in memory. Its files go when it is dropped.
+pub(super) struct Merge {
+    heads: Vec<(spill::Decoder, Placed)>,
+    _runs: Vec<spill::Run>,
+    descending: Vec<bool>,
+    left: usize,
+    buffers: usize,
+}
+
+impl Merge {
+    fn open(
+        budget: &Budget<'_>,
+        runs: Vec<spill::Run>,
+        descending: &[bool],
+        keep: usize,
+    ) -> Result<Self, ExecError> {
+        let buffers = runs.len() * spill::BUFFER;
+        budget.retain(buffers)?;
+        let mut heads = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let mut input = run.reader()?;
+            if let Some(row) = read_placed(budget, &mut input)? {
+                heads.push((input, row));
+            }
+        }
+        Ok(Self {
+            heads,
+            _runs: runs,
+            descending: descending.to_vec(),
+            left: keep,
+            buffers,
+        })
+    }
+
+    // ponytail: compares every head (at most 32) for each row; a heap if merges show in profiles.
+    fn next(&mut self, budget: &Budget<'_>) -> Result<Option<Placed>, ExecError> {
+        budget.tick()?;
+        let first = (0..self.heads.len())
+            .min_by(|&a, &b| placed_cmp(&self.heads[a].1, &self.heads[b].1, &self.descending))
+            .filter(|_| self.left > 0);
+        let Some(first) = first else {
+            // Nothing more is read: give back what the rest would still hold.
+            for (_, row) in self.heads.drain(..) {
+                budget.release(placed_bytes(&row));
+            }
+            budget.release(std::mem::take(&mut self.buffers));
+            return Ok(None);
+        };
+        self.left -= 1;
+        budget.release(placed_bytes(&self.heads[first].1));
+        let next = read_placed(budget, &mut self.heads[first].0)?;
+        Ok(Some(match next {
+            Some(next) => std::mem::replace(&mut self.heads[first].1, next),
+            None => self.heads.swap_remove(first).1,
+        }))
+    }
+}
+
+fn read_placed(
+    budget: &Budget<'_>,
+    input: &mut spill::Decoder,
+) -> Result<Option<Placed>, ExecError> {
+    let Some(record) = input.next_record()? else {
+        return Ok(None);
+    };
+    let mut cursor = spill::Cursor(&record);
+    let row = (cursor.vals()?, cursor.u64()?, cursor.vals()?);
+    budget.retain(placed_bytes(&row))?;
+    Ok(Some(row))
+}
+
+/// What a blocking operator hands to the next one.
+pub(super) enum Rows {
+    Held(std::vec::IntoIter<Row>),
+    Sorted(Merge),
+}
+
+impl From<Vec<Row>> for Rows {
+    fn from(rows: Vec<Row>) -> Self {
+        Self::Held(rows.into_iter())
+    }
+}
+
+impl Rows {
+    pub(super) fn on_disk(&self) -> bool {
+        matches!(self, Self::Sorted(_))
+    }
+    /// The rows in memory; none for a result on disk.
+    fn held(&self) -> &[Row] {
+        match self {
+            Self::Held(rows) => rows.as_slice(),
+            Self::Sorted(_) => &[],
+        }
+    }
+    pub(super) fn next(&mut self, budget: &Budget<'_>) -> Result<Option<Row>, ExecError> {
+        match self {
+            Self::Held(rows) => Ok(rows.next()),
+            Self::Sorted(merge) => Ok(merge.next(budget)?.map(|(_, _, row)| row)),
+        }
     }
 }
 
@@ -735,15 +990,16 @@ pub(super) struct Accumulator<'p> {
     plan: &'p ProjectPlan,
     skip: usize,
     limit: usize,
-    rows: Vec<(Vec<Val>, Row)>,
+    out: Sorter,
     distinct: HashSet<Key>,
     groups: HashMap<Key, usize>,
     lookup_buffer: Vec<Val>,
     group_list: Vec<Group>,
-    descending: Vec<bool>,
     /// Worker index in the high bits of every row position.
     origin: u64,
     pushed: u64,
+    /// Rows given to `out`, so LIMIT without ORDER BY can stop the scan.
+    kept: usize,
     /// Bytes retained by `distinct` or the groups, given back when they spill.
     held: usize,
     spilled: Option<Spilled>,
@@ -767,14 +1023,19 @@ impl<'p> Accumulator<'p> {
             plan,
             skip,
             limit,
-            rows: vec![],
+            out: Sorter {
+                keep: skip.saturating_add(limit),
+                descending: plan.order.iter().map(|(_, d)| *d).collect(),
+                unordered: !plan.order.is_empty() && !plan.presorted,
+                ..Sorter::default()
+            },
             distinct: HashSet::new(),
             groups: HashMap::new(),
             lookup_buffer: Vec::new(),
             group_list: vec![],
-            descending: plan.order.iter().map(|(_, d)| *d).collect(),
             origin: 0,
             pushed: 0,
+            kept: 0,
             held: 0,
             spilled: None,
         })
@@ -784,10 +1045,6 @@ impl<'p> Accumulator<'p> {
     pub(super) fn with_origin(mut self, worker: usize) -> Self {
         self.origin = (worker as u64) << 40;
         self
-    }
-
-    fn keep(&self) -> usize {
-        self.skip.saturating_add(self.limit)
     }
 
     /// Retained-byte growth of `work`, added to what a spill gives back.
@@ -804,11 +1061,14 @@ impl<'p> Accumulator<'p> {
         result
     }
 
-    fn should_spill(&self, ctx: &Context<'_, '_>) -> bool {
-        self.held >= MIN_SPILL_BYTES.min(ctx.budget.limit() / 16)
-            && ctx.budget.remaining()
-                < (ctx.budget.limit() / 4).max(4 * spill::PARTITIONS * spill::BUFFER)
-            && spill::enabled()
+    /// Retains `bytes` for `distinct` or the groups, spilling them first if memory is short.
+    fn retain(&mut self, ctx: &Context<'_, '_>, bytes: usize) -> Result<(), ExecError> {
+        if !retained(ctx, self.held, bytes)? {
+            self.spill(ctx)?;
+            ctx.budget.retain(bytes)?;
+        }
+        self.held = self.held.saturating_add(bytes);
+        Ok(())
     }
 
     fn spill_state(&mut self, ctx: &Context<'_, '_>) -> Result<&mut Spilled, ExecError> {
@@ -841,7 +1101,7 @@ impl<'p> Accumulator<'p> {
                 })?;
             }
         } else {
-            // Rows of these keys are already in `rows`: write markers that suppress
+            // Rows of these keys are already in `out`: write markers that suppress
             // their later duplicates.
             for key in std::mem::take(&mut self.distinct) {
                 ctx.budget.tick()?;
@@ -862,6 +1122,9 @@ impl<'p> Accumulator<'p> {
         if self.spilled.is_some() {
             self.spill(ctx)?;
         }
+        if !self.out.runs.is_empty() && !self.out.rows.is_empty() {
+            self.out.spill(ctx)?;
+        }
         Ok(())
     }
 
@@ -872,7 +1135,7 @@ impl<'p> Accumulator<'p> {
         let _scope = ctx.budget.scope();
         self.pushed += 1;
         let position = self.origin | self.pushed;
-        if (self.plan.aggregate.is_some() || self.plan.distinct) && self.should_spill(ctx) {
+        if (self.plan.aggregate.is_some() || self.plan.distinct) && short(ctx, self.held) {
             self.spill(ctx)?;
         }
         if let Some(agg) = &self.plan.aggregate {
@@ -895,15 +1158,7 @@ impl<'p> Accumulator<'p> {
                     let bytes = key_bytes
                         .saturating_mul(2)
                         .saturating_add(128 * agg.aggs.len().max(1));
-                    match ctx.budget.retain(bytes) {
-                        Ok(()) => {}
-                        Err(error) if memory_error(&error) && self.held > 0 && spill::enabled() => {
-                            self.spill(ctx)?;
-                            ctx.budget.retain(bytes)?;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                    self.held = self.held.saturating_add(bytes);
+                    self.retain(ctx, bytes)?;
                     let group = Group {
                         key: lookup.0.clone(),
                         first: position,
@@ -980,8 +1235,7 @@ impl<'p> Accumulator<'p> {
                 .0
                 .iter()
                 .fold(0usize, |bytes, value| bytes.saturating_add(value.bytes()));
-            ctx.budget.retain(bytes)?;
-            self.held = self.held.saturating_add(bytes);
+            self.retain(ctx, bytes)?;
             values = key.0.clone();
             let plan = self.plan;
             if let Some(spilled) = &mut self.spilled {
@@ -1017,16 +1271,10 @@ impl<'p> Accumulator<'p> {
             .iter()
             .map(|(expr, _)| eval(expr, &next, ctx))
             .collect::<Result<Vec<_>, _>>()?;
-        ctx.budget.retain_row(&next)?;
-        ctx.budget.retain_row(&order)?;
-        self.rows.push((order, next));
-        let keep = self.keep();
-        if self.plan.order.is_empty() || self.plan.presorted {
-            if self.rows.len() >= keep {
-                return Err(Flow::Stop);
-            }
-        } else if keep != usize::MAX && self.rows.len() >= keep.saturating_mul(2).max(64) {
-            self.trim(ctx, keep);
+        self.out.push(ctx, (order, position, next))?;
+        self.kept += 1;
+        if !self.out.unordered && self.kept >= self.out.keep {
+            return Err(Flow::Stop);
         }
         Ok(())
     }
@@ -1054,7 +1302,7 @@ impl<'p> Accumulator<'p> {
         }
         for group in other.group_list {
             let _scope = ctx.budget.scope();
-            if self.should_spill(ctx) {
+            if short(ctx, self.held) {
                 self.spill(ctx)?;
             }
             let key_bytes = group.key.iter().map(Val::bytes).sum::<usize>();
@@ -1073,26 +1321,17 @@ impl<'p> Accumulator<'p> {
                     let bytes = key_bytes
                         .saturating_mul(2)
                         .saturating_add(128 * group.states.len().max(1));
-                    ctx.budget.retain(bytes)?;
-                    self.held = self.held.saturating_add(bytes);
+                    self.retain(ctx, bytes)?;
                     self.group_list.push(group);
                     self.groups.insert(lookup, self.group_list.len() - 1);
                 }
             }
         }
-        for (order, row) in other.rows {
-            ctx.budget.retain_row(&row)?;
-            self.rows.push((order, row));
+        self.out.runs.append(&mut other.out.runs);
+        for row in other.out.rows {
+            self.out.push(ctx, row)?;
         }
         Ok(())
-    }
-
-    fn trim(&mut self, ctx: &Context<'_, '_>, keep: usize) {
-        eval::order_rows(&mut self.rows, &self.descending);
-        for (order, row) in self.rows.drain(keep.min(self.rows.len())..) {
-            ctx.budget.release_row(&order);
-            ctx.budget.release_row(&row);
-        }
     }
 
     /// The output row of one group, or `None` when the WITH ... WHERE drops it.
@@ -1147,70 +1386,62 @@ impl<'p> Accumulator<'p> {
         Ok(Some((order, row)))
     }
 
-    pub(super) fn finish(mut self, ctx: &Context<'_, '_>) -> Result<Vec<Row>, ExecError> {
-        if self.spilled.is_some() {
-            return self.finish_spilled(ctx);
-        }
-        if let Some(agg) = &self.plan.aggregate {
-            if self.group_list.is_empty() && agg.keys.is_empty() {
-                self.group_list.push(Group {
-                    key: vec![],
-                    first: 0,
-                    states: agg.aggs.iter().map(|spec| initial(&spec.func)).collect(),
-                    seen: vec![],
-                });
-            }
-            for group in std::mem::take(&mut self.group_list) {
-                if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
-                    ctx.budget.retain_row(&row)?;
-                    self.rows.push((order, row));
+    pub(super) fn finish(mut self, ctx: &Context<'_, '_>) -> Result<Rows, ExecError> {
+        let lists = self.plan.aggregate.as_ref().is_some_and(|agg| {
+            agg.aggs.iter().any(|spec| {
+                matches!(
+                    initial(&spec.func),
+                    AggState::Collect(_) | AggState::Discrete(_) | AggState::Stdev(_)
+                )
+            })
+        });
+        let mut out = std::mem::take(&mut self.out);
+        self.finish_groups(ctx, &mut out)
+            .map_err(|error| match error {
+                ExecError::MemoryLimit { limit, attempted } if lists && spill::enabled() => {
+                    ExecError::ListTooLarge { limit, attempted }
                 }
-            }
-        }
-        if !self.plan.order.is_empty() && !self.plan.presorted {
-            eval::order_rows(&mut self.rows, &self.descending);
-        }
-        let keep = self.keep().min(self.rows.len());
-        let skip = self.skip.min(keep);
-        Ok(self
-            .rows
-            .into_iter()
-            .take(keep)
-            .skip(skip)
-            .map(|(_, row)| row)
-            .collect())
+                error => error,
+            })?;
+        out.finish(ctx, self.skip)
     }
 
-    fn finish_spilled(mut self, ctx: &Context<'_, '_>) -> Result<Vec<Row>, ExecError> {
-        self.spill(ctx)?;
-        let mut spilled = self.spilled.take().expect("spilled");
-        spilled.close()?;
-        let descending = std::mem::take(&mut self.descending);
-        let mut out = Finisher {
-            rows: vec![],
-            keep: self.keep(),
-            descending: &descending,
-            bytes: 0,
+    /// Turns the groups and the rows a DISTINCT deferred into output rows.
+    fn finish_groups(&mut self, ctx: &Context<'_, '_>, out: &mut Sorter) -> Result<(), ExecError> {
+        if self.spilled.is_some() {
+            self.spill(ctx)?;
+            let mut spilled = self.spilled.take().expect("spilled");
+            spilled.close()?;
+            // Partitions come in hash order.
+            out.unordered = true;
+            for runs in std::mem::take(&mut spilled.runs) {
+                self.merge_partition(ctx, runs, 0, out)?;
+            }
+            ctx.budget.release(spilled.buffers);
+            return Ok(());
+        }
+        let Some(agg) = &self.plan.aggregate else {
+            return Ok(());
         };
-        // Rows a DISTINCT emitted before it spilled precede every deferred one.
-        for (order, row) in std::mem::take(&mut self.rows) {
-            out.bytes += budget::Budget::row_bytes(&row) + budget::Budget::row_bytes(&order);
-            out.rows.push((order, 0, row));
+        if self.group_list.is_empty() && agg.keys.is_empty() {
+            self.group_list.push(Group {
+                key: vec![],
+                first: 0,
+                states: agg.aggs.iter().map(|spec| initial(&spec.func)).collect(),
+                seen: vec![],
+            });
         }
-        for runs in std::mem::take(&mut spilled.runs) {
-            self.merge_partition(ctx, runs, 0, &mut out)?;
+        self.groups = HashMap::new();
+        // Groups give their memory back as they become rows, so both need not fit.
+        let share = self.held / self.group_list.len().max(1);
+        for group in std::mem::take(&mut self.group_list) {
+            if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
+                out.push(ctx, (order, group.first, row))?;
+            }
+            ctx.budget.release(share);
         }
-        ctx.budget.release(spilled.buffers);
-        out.sort();
-        let keep = out.keep.min(out.rows.len());
-        let skip = self.skip.min(keep);
-        Ok(out
-            .rows
-            .into_iter()
-            .take(keep)
-            .skip(skip)
-            .map(|(_, _, row)| row)
-            .collect())
+        self.held = 0;
+        Ok(())
     }
 
     /// Merges one spill partition inside the budget, splitting it again by another hash
@@ -1220,7 +1451,7 @@ impl<'p> Accumulator<'p> {
         ctx: &Context<'_, '_>,
         runs: Vec<spill::Run>,
         level: u32,
-        out: &mut Finisher<'_>,
+        out: &mut Sorter,
     ) -> Result<(), ExecError> {
         let bytes: u64 = runs.iter().map(spill::Run::bytes).sum();
         if bytes == 0 {
@@ -1274,7 +1505,7 @@ impl<'p> Accumulator<'p> {
         &self,
         ctx: &Context<'_, '_>,
         runs: &[spill::Run],
-        out: &mut Finisher<'_>,
+        out: &mut Sorter,
     ) -> Result<(), ExecError> {
         let mut groups: HashMap<Key, usize> = HashMap::new();
         let mut list: Vec<Group> = vec![];
@@ -1355,13 +1586,13 @@ impl<'p> Accumulator<'p> {
         if self.plan.aggregate.is_some() {
             for group in list {
                 if let Some((order, row)) = self.group_row(ctx, group.key, group.states)? {
-                    out.push(ctx, order, group.first, row)?;
+                    out.push(ctx, (order, group.first, row))?;
                 }
             }
         } else {
             for (first, row) in rows.into_values().flatten() {
                 if let Some((order, row)) = self.order_of(ctx, row)? {
-                    out.push(ctx, order, first, row)?;
+                    out.push(ctx, (order, first, row))?;
                 }
             }
         }
@@ -3227,7 +3458,7 @@ mod merge_budget_tests {
                 acc.distinct.is_empty(),
                 "refused DISTINCT retained its deep-cloned key"
             );
-            assert!(acc.rows.is_empty());
+            assert!(acc.out.rows.is_empty());
         });
     }
 
@@ -3314,7 +3545,7 @@ mod merge_budget_tests {
                 if aggregate {
                     assert!(matches!(acc.group_list[0].states[0], AggState::Count(1)));
                 } else {
-                    assert_eq!(acc.rows.len(), 1);
+                    assert_eq!(acc.out.rows.len(), 1);
                 }
             });
         }

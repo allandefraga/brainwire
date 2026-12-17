@@ -22,10 +22,9 @@ use brainwire_virtual::graph::{Page, Streaming, VirtualGraph, VirtualTxn};
 
 use super::{
     error, execution_error, expired_transaction, forbidden, output_to_bolt, params_from_pack,
-    timeout_error, Command, PulledRows, LAZY_OPEN, LAZY_PAGE,
+    timeout_error, Command, PulledRows, RunAdmission, LAZY_OPEN, LAZY_PAGE,
 };
 use crate::databases::Databases;
-use crate::memory_pressure::PressureGuard;
 
 /// How often the worker looks for a deadline or a command while a query runs.
 const WATCH_SLICE: Duration = Duration::from_millis(10);
@@ -439,7 +438,7 @@ pub(super) fn serve(
     deadline: Option<Instant>,
     name: &str,
     access: &mut AccessContext,
-    pressure: &PressureGuard,
+    admission: &RunAdmission,
     reply: mpsc::Sender<Result<(), EngineError>>,
 ) {
     if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -512,10 +511,9 @@ pub(super) fn serve(
                     let _ = reply.send(Err(forbidden()));
                     return;
                 }
-                let params = match pressure.refusal() {
-                    Some(refusal) => Err(refusal),
-                    None => params_from_pack(&params),
-                };
+                let params = admission
+                    .admit(deadline)
+                    .and_then(|()| params_from_pack(&params));
                 let (started, interrupting) = match params {
                     Err(e) => (Err(e), None),
                     Ok(params) => results.start(receiver, databases, deadline, &query, &params),

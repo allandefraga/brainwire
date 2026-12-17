@@ -337,6 +337,10 @@ pub trait QueryEngine {
     fn take_pull_memory(&mut self) -> Option<OutputMemory> {
         None
     }
+    /// A flag the transport sets when the client closed its connection while the engine works.
+    fn client_gone(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
     /// Actual rows consumed by the most recent pull, including discarded rows.
     /// Lazy engines must report this because their remaining size is unknown.
     fn last_pull_consumed(&self) -> Option<usize> {
@@ -516,6 +520,10 @@ impl<E: QueryEngine> Session<E> {
     }
 
     /// Release pending engine state before a transport-level failure is written.
+    pub(crate) fn client_gone(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.engine.client_gone()
+    }
+
     pub(crate) fn close(&mut self) {
         let _ = self.cleanup();
         self.state = State::Defunct;

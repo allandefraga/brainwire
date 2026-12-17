@@ -91,6 +91,11 @@ pub fn run(
             )
             .map_err(|e| format!("cannot prepare the query spill directory: {e}"))?;
         }
+        databases
+            .query_pool()
+            .set_admission_wait(std::time::Duration::from_millis(
+                loaded.config.server.admission_wait_ms,
+            ));
         crate::housekeeping::start(&databases);
         if !crate::process_memory::init_allocator() {
             eprintln!("warning: allocator background decay unavailable; idle memory returns only on activity");
@@ -121,8 +126,8 @@ pub fn run(
                 let (cache, memtables) = databases.memory_usage();
                 let query = databases.query_pool().usage();
                 format!(
-                    "cache={cache} memtables={memtables} query_reserved={} query_rejections={}",
-                    query.reserved_bytes, query.rejections
+                    "cache={cache} memtables={memtables} query_reserved={} query_rejections={} query_waits={} query_waits_refused={}",
+                    query.reserved_bytes, query.rejections, query.waits, query.waits_refused
                 )
             }, |relieving| crate::memory_pressure::PressureGuard::shared().excess(relieving),
             move |excess| {

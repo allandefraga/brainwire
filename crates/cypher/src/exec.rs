@@ -157,6 +157,11 @@ pub enum ExecError {
         "process memory ceiling reached: requested {requested} additional bytes, {available} available"
     )]
     ProcessMemoryLimit { requested: usize, available: usize },
+    #[error(
+        "a collect() or percentile list does not fit in memory: {attempted} bytes needed, limit {limit} bytes (memory.query); \
+         a list is one value and cannot be read from disk, so return its items as rows or aggregate them"
+    )]
+    ListTooLarge { limit: usize, attempted: usize },
     /// Spilling an aggregation to disk failed or reached the spill space cap.
     #[error("{0}")]
     Spill(String),
@@ -582,6 +587,14 @@ impl<'db> QueryTransaction<'db> {
         Ok(self)
     }
 
+    /// `gone` turns true when the client that would read the results has left: a query of this
+    /// transaction that waits for memory then stops waiting.
+    pub fn watch_client(&self, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        if let Some(reservation) = &self.reservation {
+            reservation.watch_client(gone);
+        }
+    }
+
     /// Attach a hybrid graph's virtual side before the first RUN. Stored-only queries do not
     /// touch it; the attachment pins its source the first time a query reads it.
     pub fn with_attachments(mut self, attachments: Box<dyn hybrid::Attachments>) -> Self {
@@ -777,7 +790,30 @@ impl<'db> QueryTransaction<'db> {
             let mut sinks = sinks.borrow_mut();
             let (fields, rows) = &mut *sinks;
             let Some(part) = run::lazy_part(plan) else {
-                return finish_streaming(txn, env, plan)
+                let [part] = plan.parts.as_slice() else {
+                    return finish_streaming(txn, env, plan)
+                        .map(|(output, wrote)| (LazyRun::Output(output), wrote));
+                };
+                env.budget
+                    .set_cancellation(std::sync::Arc::clone(&cancellation));
+                let mut wrote = false;
+                let (start, input) = run::run_blocking(txn, env, part, &mut wrote)?;
+                if input.on_disk() && !wrote && !part.columns.is_empty() {
+                    // The result did not fit in memory: the client reads it from disk.
+                    if fields(&part.columns) {
+                        let ctx = env.ctx(txn);
+                        let streamed = run::stream_tail_leased(&ctx, env, part, start, input, rows);
+                        if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                            streamed?;
+                        }
+                    }
+                    return Ok((LazyRun::Streamed, false));
+                }
+                let mut rows = run::run_tail(&env.ctx(txn), env, part, start, input)?;
+                if part.columns.is_empty() {
+                    rows.clear();
+                }
+                return finish_rows(txn, env, part.columns.clone(), rows, wrote)
                     .map(|(output, wrote)| (LazyRun::Output(output), wrote));
             };
             env.budget
@@ -1359,6 +1395,16 @@ fn finish_streaming(
     plan: &plan::Plan,
 ) -> Result<(RunOutput, bool), ExecError> {
     let (fields, rows, wrote) = run::execute_rows(txn, env, plan)?;
+    finish_rows(txn, env, fields, rows, wrote)
+}
+
+fn finish_rows(
+    txn: &Txn<'_>,
+    env: &run::Env<'_>,
+    fields: Vec<String>,
+    rows: Vec<run::Row>,
+    wrote: bool,
+) -> Result<(RunOutput, bool), ExecError> {
     // Virtual values live in this RUN's arena: materialize them now.
     if wrote || env.hybrid.is_some() || !rows.iter().any(|row| row.iter().any(val::Val::has_entity))
     {

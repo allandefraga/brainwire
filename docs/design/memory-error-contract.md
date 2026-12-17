@@ -20,11 +20,16 @@ so the caller may retry it. The message ends with a machine-readable hint:
 | reason | what refused | what to do |
 |---|---|---|
 | `statement_limit` | one statement needs more than `memory.query` | split the statement; `available_bytes` is the per-statement limit |
-| `query_pool` | concurrent queries hold the shared pool | retry later or smaller |
+| `query_pool` | concurrent queries still held the shared pool after the wait | retry later or smaller |
 | `process_limit` | process headroom is insufficient or its sample expired during execution | back off; investigate server memory and monitoring |
 | `process_monitor` | a new RUN cannot get a recent process RSS sample | retry later; investigate process memory monitoring |
 | `cgroup` | container working set at 95% | back off; the whole server is busy |
 | `ingress` | shared Bolt input pool | send a smaller message or retry later |
+
+The server first waits for memory, up to `server.admission_wait_ms` (default
+5,000; 0 turns waiting off) and never past the query's deadline. It does not
+wait for a `statement_limit` (the request is larger than the pool) or for
+`ingress`. See [waiting and spilling](2026-12-17-no-refusal-queries.md).
 
 Bolt drivers can retry transient errors inside managed transactions; that is safe
 here because of the rollback guarantee. A client that wants to size its next
@@ -32,11 +37,14 @@ batch reads `requested_bytes` and `available_bytes`.
 
 ## Blocking query operators
 
-`ORDER BY` without a bounded result, `DISTINCT`, grouped aggregation and
-`collect()` retain intermediate state. They do not spill to disk. If that state
-exceeds `memory.query`, the query fails with `MemoryPressure` and
-`reason=statement_limit`; the whole explicit transaction is rolled back.
-A bounded top-k or a single `count(*)` can succeed on the same input.
+`ORDER BY`, `DISTINCT`, grouped aggregation and `collect()` retain intermediate
+state. When it outgrows `memory.query` it goes to disk, within
+`server.query_spill_mib`, and a result on disk is streamed to the client. One
+value must still fit in memory: a `collect()` list that does not fails with
+`MemoryPressure`, `reason=statement_limit` and a message that names the limit.
+Without a spill directory (embedded use, `server.query_spill_mib = 0`) the query
+fails with `reason=statement_limit` as soon as the state does not fit. In every
+case the whole explicit transaction is rolled back.
 
 Output row containers and the temporary adjacency lists and staged removals used
 by `DETACH DELETE` are admitted before construction. Ordinary `DELETE` checks

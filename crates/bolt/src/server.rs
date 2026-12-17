@@ -1,7 +1,7 @@
 //! Accepts TCP connections, negotiates the version, then feeds messages to a
 //! Session and writes its responses back.
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -736,21 +736,37 @@ async fn handle_connection_with_ingress<
                     let mut admission = Some(std::mem::replace(&mut ingress, ingress_pool.lease()));
                     let mut request = Some(req);
                     let mut write_deadline = None;
+                    let gone = session.client_gone();
+                    // Bytes read while the engine worked; `buf` is free until the next read.
+                    let mut ahead = 0;
                     while let Some(req) = request {
                         // RocksDB calls are synchronous. Keep them off Tokio's IO workers.
                         let input = admission.take();
                         let worker_started = tokio::time::Instant::now();
-                        let (next, responses, continuation) =
-                            tokio::task::spawn_blocking(move || {
-                                let _admission = input;
-                                let mut session = session;
-                                let (responses, continuation) = session.handle_page(req);
-                                (session, responses, continuation)
-                            })
-                            .await
-                            .map_err(|err| {
-                                std::io::Error::other(format!("query worker failed: {err}"))
-                            })?;
+                        let mut work = tokio::task::spawn_blocking(move || {
+                            let _admission = input;
+                            let mut session = session;
+                            let (responses, continuation) = session.handle_page(req);
+                            (session, responses, continuation)
+                        });
+                        // Watch the socket meanwhile, so a query of a client that left does
+                        // not keep its place in the memory line. One read ahead at most.
+                        let worked = loop {
+                            let watch = gone
+                                .as_ref()
+                                .filter(|gone| ahead == 0 && !gone.load(Ordering::Acquire));
+                            tokio::select! {
+                                biased;
+                                worked = &mut work => break worked,
+                                read = stream.read(&mut buf), if watch.is_some() => match read {
+                                    Ok(n) if n > 0 => ahead = n,
+                                    _ => watch.expect("watching").store(true, Ordering::Release),
+                                },
+                            }
+                        };
+                        let (next, responses, continuation) = worked.map_err(|err| {
+                            std::io::Error::other(format!("query worker failed: {err}"))
+                        })?;
                         // Authenticated engine work is excluded from the IO budget,
                         // including work between pages of the same PULL.
                         if response_deadline.is_none() {
@@ -782,6 +798,7 @@ async fn handle_connection_with_ingress<
                         }
                         check_io_deadline(&mut session, Some(deadline))?;
                     }
+                    reader.push(&buf[..ahead]);
                     if session.state() == State::Defunct {
                         return Ok(());
                     }
@@ -1896,6 +1913,62 @@ mod tests {
         );
         release.send(()).unwrap();
         reserved_equals(&pool, 0).await;
+    }
+
+    struct WaitingEngine {
+        entered: Arc<tokio::sync::Notify>,
+        gone: Arc<std::sync::atomic::AtomicBool>,
+        left: std::sync::mpsc::Sender<bool>,
+    }
+    impl QueryEngine for WaitingEngine {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), crate::session::EngineError> {
+            self.entered.notify_one();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self.gone.load(Ordering::Acquire) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let _ = self.left.send(self.gone.load(Ordering::Acquire));
+            Ok(())
+        }
+        fn client_gone(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+            Some(Arc::clone(&self.gone))
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, crate::session::EngineError> {
+            unreachable!()
+        }
+        fn commit(&mut self) -> Result<Option<String>, crate::session::EngineError> {
+            Ok(None)
+        }
+        fn abort(&mut self) -> Result<(), crate::session::EngineError> {
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn an_engine_at_work_learns_that_its_client_left() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (left, learned) = std::sync::mpsc::channel();
+        let (server, mut client) = tokio::io::duplex(2048);
+        let task = pooled_connection(
+            server,
+            WaitingEngine {
+                entered: entered.clone(),
+                gone: Arc::default(),
+                left,
+            },
+            IngressPool::new(4096),
+            std::time::Duration::from_secs(5),
+        );
+        login(&mut client).await;
+        send_request(&mut client, 0x11, vec![PackValue::Map(vec![])]).await;
+        entered.notified().await;
+        drop(client);
+        let _ = task.await.unwrap();
+        assert!(learned.recv().unwrap());
     }
 
     // I2 (review finding, 2026-09-25): `is_resource_exhausted` decides

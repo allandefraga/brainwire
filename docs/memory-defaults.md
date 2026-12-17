@@ -65,8 +65,8 @@ outside it are not counted.
 `memory.limit` (default 90% of the detected capacity) is a **sampled admission
 threshold**, not a hard process RSS ceiling. On Linux and macOS, the server
 samples RSS at startup and every 100 ms. Crossing 80% of this threshold warns
-and requests an allocator purge; at 95%, new RUNs and query-pool growth are
-refused. A request may be refused earlier when its shared reservations cannot
+and requests an allocator purge; at 95%, new RUNs and query-pool growth wait up
+to `server.admission_wait_ms` (default 5,000) and are then refused. A request may be refused earlier when its shared reservations cannot
 fit the sampled headroom. RUN admission also samples RSS on demand and uses
 the higher of that sample and the latest periodic sample. On supported RSS
 platforms, a failed reading does not refresh the sample: when no successful
