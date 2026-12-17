@@ -111,6 +111,35 @@ A container's memory limit remains the operating system's enforcement mechanism.
 Cgroup discovery tests alone do not certify a workload under a 4 GiB limit;
 validate representative workloads and concurrent clients separately.
 
+## How much memory
+
+Measured with 0.41.1, the automatic split, 4 CPUs, 1 million nodes and 2 million
+relationships. Every client sends the same 11 queries once, all clients at the same
+time: seven light ones (point reads, hops, counts, a small grouping) and four heavy
+ones (a sort of all nodes, a grouping with almost a million groups, 50 `collect()`
+lists, and one list of every id).
+
+| Container | Clients | Answered | Light: median, worst | Heavy: worst |
+| --- | --- | --- | --- | --- |
+| 512 MiB | 1 | 10 of 11 | TBD |
+| 512 MiB | 8 | 80 of 88 | TBD |
+| 512 MiB | 32 | 320 of 352 | TBD |
+| 1 GiB | 1 | 11 of 11 | 0.2 s, 0.2 s | 12 s |
+| 1 GiB | 8 | 88 of 88 | 0.7 s, 1.1 s | 52 s |
+| 1 GiB | 32 | 352 of 352 | 0.8 s, 2.3 s | 165 s |
+
+No answer was wrong. The median is that of the slowest light query. At 512 MiB the
+only query refused is the list of every id, because one list must fit
+`memory.query`; at 1 GiB it fits, but not with 10% more nodes. The server was also
+killed four times under load: every acknowledged write was there after each start.
+
+- **512 MiB** is the smallest size that we tested; the server warns at startup below
+  it. Light queries are fast, heavy ones are slow with many clients.
+- **1 GiB** is a better start if heavy queries are common.
+- With 32 clients that all send heavy queries, some wait for almost the whole
+  `server.admission_wait_ms`. More data or more clients of that kind need more memory
+  or a longer wait; otherwise the last ones are refused.
+
 ## Check the container before increasing load
 
 The Compose demo sets a 2 GiB Docker limit, a 256 MiB cache, 32 MiB memtables

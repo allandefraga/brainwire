@@ -186,7 +186,7 @@ effective value and its source.
 | `memory.virtual` | `BRAINWIRE_MEMORY_VIRTUAL` | 0 (no shared total) | DuckDB memory every virtual graph and virtual-graph cache build shares (virtual builds). |
 | `memory.total` | `BRAINWIRE_MEMORY_TOTAL` | 0 (unset) | One ceiling for the whole process; see below. |
 | `server.query_timeout_ms` | `BRAINWIRE_SERVER_QUERY_TIMEOUT_MS` | 30,000 | Cooperative query deadline. |
-| `server.admission_wait_ms` | `BRAINWIRE_SERVER_ADMISSION_WAIT_MS` | 5,000 | Longest wait for memory before a query is refused; `0` refuses at once. |
+| `server.admission_wait_ms` | `BRAINWIRE_SERVER_ADMISSION_WAIT_MS` | 120,000 | Longest wait for memory before a query is refused; `0` refuses at once. |
 | `server.fulltext_build_threads` | `BRAINWIRE_SERVER_FULLTEXT_BUILD_THREADS` | 0 (half the cores, at most 4) | Threads of one online full-text build batch. |
 
 Detected memory is the smallest cgroup limit (Linux) or physical memory. With

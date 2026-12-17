@@ -79,21 +79,8 @@ A query can still be refused:
   list does not fit `memory.query`. The code is the same, so a driver may retry
   it, but a retry does not help: give the server more memory or ask for less.
 
-Measured on a 512 MB container with the automatic split (`memory.query` is
-64 MiB), 1 million nodes and 2 million relationships. Every client sends the
-same 11 queries once: seven light ones and four heavy ones (a sort of all nodes, a
-grouping with almost a million groups, 50 `collect()` lists, and one list of
-every id).
-
-| Clients | Answered | Refused |
-|---|---|---|
-| 1 | 8 of 11 | 3: the grouping and both `collect()` queries |
-| 8 | 55 of 88 | 33 |
-| 32 | 98 of 352 | 254, light queries too |
-
-No answer was wrong. So 512 MB suits light queries from a few clients; give the
-server more memory for heavy queries or many clients, and retry with back-off
-(a managed transaction does).
+How much memory a server needs for this, measured with 1, 8 and 32 clients, is in
+[Memory defaults](memory-defaults.md#how-much-memory).
 ([design](design/2026-12-17-queries-wait-for-memory.md))
 
 ## Observe the running server

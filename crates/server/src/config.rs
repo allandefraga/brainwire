@@ -1425,7 +1425,7 @@ pub fn small_memory_warning(loaded: &Loaded) -> Option<String> {
     let limit = loaded.detected_memory.as_ref()?.bytes;
     (limit < MEASURED_MINIMUM).then(|| {
         format!(
-            "warning: {} MiB of memory is below the smallest size measured with many clients \
+            "warning: {} MiB of memory is below the smallest size measured \
              ({} MiB); queries will wait longer and heavy ones may be refused: see \
              docs/memory-defaults.md",
             limit >> 20,
