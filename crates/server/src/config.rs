@@ -2388,6 +2388,7 @@ mod tests {
                 ("BRAINWIRE_SERVER_MAX_DECODED_MESSAGE", "32MiB"),
                 ("BRAINWIRE_SERVER_IO_TIMEOUT_MS", "12000"),
                 ("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "1250"),
+                ("BRAINWIRE_SERVER_ADMISSION_WAIT_MS", "250"),
                 ("BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS", "20000"),
                 ("BRAINWIRE_SERVER_AUTH_FILE", "/run/secrets/policy.json"),
                 ("BRAINWIRE_SERVER_TLS_CERT_FILE", "/run/secrets/chain.pem"),
@@ -2434,6 +2435,7 @@ mod tests {
         assert_eq!(loaded.config.server.max_decoded_message.0, 32 << 20);
         assert_eq!(loaded.config.server.io_timeout_ms, 12000);
         assert_eq!(loaded.config.server.query_timeout_ms, 1250);
+        assert_eq!(loaded.config.server.admission_wait_ms, 250);
         assert_eq!(loaded.config.server.shutdown_grace_ms, 20000);
         assert!(loaded.config.server.relationship_indexes);
         assert_eq!(loaded.config.server.fulltext_build_threads, 3);
