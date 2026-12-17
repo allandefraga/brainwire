@@ -30,6 +30,8 @@
   … ORDER BY id(n) LIMIT k` starts after `$last` and stops after `k` rows, in
   storage order; it read and sorted the whole label. Pages by `entity_id` keep
   working, but step over the ids of other labels, so prefer `id(n)` for an export.
+  On 1M nodes in a 2 GB container a page of 50,000 took 0.4 to 0.5 s, the same
+  page with one optional hop 0.2 s, and the whole label 8.7 s.
 - **Small servers see their real memory.** With a `memory.limit` up to 4 GiB the
   server runs without transparent huge pages. The kernel kept charging the
   container for parts of them that were already free (160 of 512 MB in our test),

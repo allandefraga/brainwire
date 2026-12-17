@@ -558,8 +558,7 @@ impl Reservation {
             turn: Arc::clone(&self.turn),
         }))
     }
-    /// A RUN begins. `text`: it may start again from nothing, and this names the query. What
-    /// this transaction kept for earlier RUNs goes back first: nothing was written.
+    /// A RUN begins. `text`: it may start again from nothing, and this names the query.
     pub(super) fn begin_run(&self, text: Option<u64>, end: Option<Instant>) {
         let turn = &self.turn;
         turn.waited.store(0, Ordering::Relaxed);
@@ -568,9 +567,6 @@ impl Reservation {
         turn.text.store(text.unwrap_or(0), Ordering::Relaxed);
         if let Some(end) = end {
             let _ = turn.end.set(end);
-        }
-        if text.is_some() {
-            self.give_back(self.bytes.load(Ordering::Relaxed));
         }
         let again = text.is_some()
             && self.pool.patience().is_some()
@@ -608,6 +604,10 @@ impl Reservation {
             self.pool.line.refused.fetch_add(1, Ordering::Relaxed);
             Err(self.pool.exhausted(turn.need.load(Ordering::Relaxed)))
         }
+    }
+    /// What a transaction that wrote nothing kept for RUNs whose results are gone.
+    pub(super) fn release_kept(&self) {
+        self.give_back(self.bytes.load(Ordering::Relaxed));
     }
     /// After a RUN: true when it gave way to others and may start again. All its memory is back
     /// in the pool then; nothing of it was sent or written.
@@ -2814,8 +2814,10 @@ mod tests {
         open.begin_run(Some(8), None);
         open.grow_to(10).unwrap();
         open.end_run(true).unwrap();
-        // It keeps that until the next RUN, which does not need it.
+        // It keeps that until its owner says the result is gone.
+        open.begin_run(Some(7), None);
         assert_eq!(pool.usage().reserved_bytes, 10);
+        open.release_kept();
         open.begin_run(Some(7), None);
         assert_eq!(pool.usage().reserved_bytes, 0);
         let wait = || open.wait_turn(Instant::now() + Duration::from_secs(30), &|| false);

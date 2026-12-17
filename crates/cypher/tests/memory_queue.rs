@@ -248,6 +248,8 @@ fn heavy_reads_of_read_transactions_wait_for_a_slot_holding_nothing() {
         let mut open = f.begin(None).read_only();
         if later {
             open.run("RETURN 1", &BTreeMap::new()).unwrap();
+            // As the server does once the result is pulled.
+            open.results_released();
         }
         open
     });
@@ -364,4 +366,35 @@ fn a_read_that_starts_again_keeps_its_readers_visibility_and_snapshot() {
     });
     assert!(f.pool.usage().waits > 0);
     assert_eq!(f.pool.usage().waits_refused, 0);
+}
+
+/// A caller may keep a result while it runs the next query: its memory stays counted.
+#[test]
+fn results_kept_across_runs_stay_counted_until_released() {
+    let f = fixture();
+    let mut write = f.begin(None);
+    write
+        .run(
+            "UNWIND range(1, 3000) AS i CREATE (:T {entity_id: toString(i)})",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    write.commit().unwrap();
+    let mut open = f.begin(None).read_only();
+    let kept = open
+        .run_streaming_with_access(
+            "MATCH (n:T) RETURN n",
+            &BTreeMap::new(),
+            QueryAccess::UNRESTRICTED,
+        )
+        .unwrap();
+    let held = f.pool.usage().reserved_bytes;
+    let list = open.run(HEAVY, &BTreeMap::new()).unwrap();
+    assert!(f.pool.usage().reserved_bytes >= held);
+    // Both results are still here: nothing may be released.
+    assert!(held > 3000 * 8, "{held}");
+    drop((kept, list));
+    open.results_released();
+    assert_eq!(f.pool.usage().reserved_bytes, 0);
+    assert_eq!(f.read(HEAVY), 20_000);
 }

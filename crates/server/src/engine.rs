@@ -728,6 +728,11 @@ fn worker(
                                 continue;
                             }
                             stream = None;
+                            // A RUN is accepted only when the previous result is pulled or
+                            // discarded, so nothing of it is held anymore.
+                            if ran_query {
+                                transaction.results_released();
+                            }
                             let params = admission
                                 .admit(deadline, ran_query.then_some(&transaction))
                                 .and_then(|()| params_from_pack(&params));
@@ -1661,6 +1666,28 @@ mod tests {
             vec![vec![PackValue::Int(1)]]
         );
         engine.commit().unwrap();
+    }
+
+    #[test]
+    fn a_later_run_of_a_read_transaction_starts_without_the_memory_of_the_earlier_one() {
+        let (_dir, databases, mut engine, _pressured) = pressure_fixture();
+        let pool = databases.query_pool();
+        let none = PackValue::Map(vec![]);
+        engine.begin_read_only(None).unwrap();
+        let list = "UNWIND range(1, 20000) AS i WITH collect(i) AS ids RETURN size(ids)";
+        assert_eq!(
+            read_rows(&mut engine, list, &none),
+            vec![vec![PackValue::Int(20_000)]]
+        );
+        let kept = pool.usage().reserved_bytes;
+        assert!(kept > 100_000, "{kept}");
+        assert_eq!(
+            read_rows(&mut engine, "RETURN 1", &none),
+            vec![vec![PackValue::Int(1)]]
+        );
+        assert!(pool.usage().reserved_bytes < kept / 10);
+        engine.commit().unwrap();
+        assert_eq!(pool.usage().reserved_bytes, 0);
     }
 
     #[test]

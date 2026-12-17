@@ -627,6 +627,17 @@ impl<'db> QueryTransaction<'db> {
         self
     }
 
+    /// Every result of earlier RUNs is gone (pulled or discarded, and dropped): if nothing was
+    /// written, what this transaction kept for them goes back, so a later read can wait for a
+    /// heavy slot holding nothing. A caller that still holds a [`QueryOutput`] or a
+    /// [`QueryStream`] of it must not call this: those bytes would no longer be counted.
+    pub fn results_released(&self) {
+        if let (false, None, Some(reservation)) = (self.wrote, &self.attachments, &self.reservation)
+        {
+            reservation.release_kept();
+        }
+    }
+
     /// The memory gate of a later RUN of this open transaction: it holds what others may need,
     /// so it goes before every new query. `attempt` is `Ok` once the gate is open.
     pub fn wait_at_gate<E>(
