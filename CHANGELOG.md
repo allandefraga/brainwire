@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.40.1
+
+- **Wrong answers from a Delta table, fixed** (`fabric`, `unity` and Delta
+  `files` sources; since 0.39). When reading a table's Delta log failed once
+  (storage, an expired token) at the first scan of a version, that query
+  failed, and every later scan of the version silently returned only the files
+  listed before the failure: often no rows at all. Links of a cached
+  attachment showed it as 0 relationships. A version is now listed whole before
+  any query reads it; a failure is reported and the next transaction starts
+  over. Detaching and attaching the graph clears it on older versions.
+- **Links by property.** A link's stored property must be a string or an
+  integer: `attach` refuses a declared float or boolean, and a query that
+  reaches such a value fails instead of finding no relationships.
+- **Memory wedge on page cache, fixed.** A container near its memory limit
+  refused every RUN, `RETURN 1` included, while much of the usage was page cache
+  the kernel lists as active. Clean page cache no longer counts. When a cgroup
+  refuses, the server also shrinks the block cache until usage is at 90% of the
+  limit, so an idle server reopens by itself. Anonymous, shared and dirty
+  memory still close the gate at 95%.
+- **Redshift results in larger round trips.** A result too large for one answer
+  came 1,000 rows per round trip (0.40.0). It now comes in pages of about
+  4 MiB, at most 64,000 rows, with the same limits and cancellation.
+
+- **Full disk.** A commit is refused and rolled back
+  (`Neo.TransientError.General.DiskSpaceExhausted`) when the volume has less free
+  space than the WAL cap (twice `memory.memtables`, at least 64 MiB) plus its
+  batch. Before, the failed WAL write stopped every later write until restart.
+- **Small containers.** One memtable is at most a quarter of `memory.memtables`,
+  and a detected container gives each virtual graph's DuckDB at most a quarter
+  of its memory. Nothing changes from 256 MiB memtables and 4 GiB containers up.
+- **`db check` streams.** It loaded every node, then every relationship, into
+  memory; it now reads them in order and keeps only the node ids.
+
 ## 0.40.0
 
 - A matching principal deny takes precedence over all grants. Restricted

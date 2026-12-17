@@ -2466,12 +2466,12 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
     }
     let ready = scalar_indexes_ready(&txn).map_err(|e| err(&e))?;
     let mut seen = HashSet::new();
-    for (key, value) in txn.scan_prefix(Cf::Pk, &[]).map_err(|e| err(&e))? {
-        let mut input = key.as_slice();
+    check_each(&txn, Cf::Pk, |key, value| {
+        let mut input = key;
         let entity_id =
             String::from_utf8(get_bytes(&mut input).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
         let ty = TypeId(get_u16(&mut input).map_err(|e| err(&e))?);
-        let id = node_id_value(&value).map_err(|e| err(&e))?;
+        let id = node_id_value(value).map_err(|e| err(&e))?;
         if !seen.insert(id) {
             return Err(format!("node id {id:?} is used by two pk entries"));
         }
@@ -2481,10 +2481,11 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
         if stored != entity_id || id.type_id() != ty {
             return Err(format!("pk {entity_id} and node {id:?} disagree"));
         }
-    }
-    for (key, value) in txn.scan_prefix(Cf::Node, &[]).map_err(|e| err(&e))? {
-        let id = node_id_value(&key).map_err(|e| err(&e))?;
-        let (entity_id, row) = decode_node(&value).map_err(|e| err(&e))?;
+        Ok(())
+    })?;
+    check_each(&txn, Cf::Node, |key, value| {
+        let id = node_id_value(key).map_err(|e| err(&e))?;
+        let (entity_id, row) = decode_node(value).map_err(|e| err(&e))?;
         let ty = catalog
             .as_ref()
             .and_then(|c| c.node_types.iter().find(|ty| ty.id == id.type_id()));
@@ -2532,7 +2533,8 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
         if id.seq() >= end {
             return Err(format!("node {id:?} is above its counter {end}"));
         }
-    }
+        Ok(())
+    })?;
     if ready {
         if let Some(catalog) = &catalog {
             for ty in &catalog.node_types {
@@ -2573,14 +2575,14 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
     })
     .map_err(|e| err(&e))?;
     for (cf, mirror) in [(Cf::Out, Cf::In), (Cf::In, Cf::Out)] {
-        for (key, value) in txn.scan_prefix(cf, &[]).map_err(|e| err(&e))? {
-            let (a, ty, b, id) = decode_edge_key(&key).map_err(|e| err(&e))?;
+        check_each(&txn, cf, |key, value| {
+            let (a, ty, b, id) = decode_edge_key(key).map_err(|e| err(&e))?;
             if cf == Cf::Out && typed {
                 let definition = catalog
                     .as_ref()
                     .and_then(|c| c.edge_types.iter().find(|edge| edge.id == ty))
                     .ok_or_else(|| format!("edge {id:?} has no catalog type {ty:?}"))?;
-                let row = decode_row(&value).map_err(|e| err(&e))?;
+                let row = decode_row(value).map_err(|e| err(&e))?;
                 check_property_types(&row, &definition.columns, &definition.name)
                     .map_err(|e| err(&e))?;
             }
@@ -2608,9 +2610,26 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                     mirror.name()
                 ));
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
+}
+
+/// Streams a family, so a check needs no memory for the graph it reads.
+fn check_each(
+    txn: &Txn,
+    cf: Cf,
+    mut check: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    struct Message(String);
+    impl From<StoreError> for Message {
+        fn from(error: StoreError) -> Message {
+            Message(error.to_string())
+        }
+    }
+    txn.visit_prefix(cf, &[], |key, value| check(key, value).map_err(Message))
+        .map_err(|Message(error)| error)
 }
 
 #[cfg(test)]

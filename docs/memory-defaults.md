@@ -80,8 +80,9 @@ a warning and RSS admission remains best effort.
 When RSS falls after a spike, periodic sampling can restore headroom even if
 new RUNs arrive during sampling. A higher concurrent RUN observation is retained
 for that sampling window.
-For cgroup admission, the server reads the inactive file-cache counter on both
-sides of the usage reading and discounts the smaller value. If either cache
+For cgroup admission, the server reads the clean file cache (active and
+inactive, less dirty and writeback pages) on both sides of the usage reading
+and discounts the smaller value. If either cache
 reading is missing or inconsistent, it discounts no cache. These readings are
 not atomic. New RUNs are checked on admission; growth of an active query's
 accounted reservation also uses a sampled margin from the visible cgroups.
@@ -100,8 +101,10 @@ RUN admission fallback below: a RUN may be accepted and then refuse its first
 additional accounted reservation until the files are readable.
 See [the design](design/process-memory-ceiling.md).
 
-The component budgets are accounting budgets. Sampling, admission and
-allocator decay do **not guarantee a global RSS limit or prevent every OOM**.
+The component budgets are accounting budgets. Memtables are a target, not a
+wall: writers are not stalled when flushes lag, and each column family may then
+hold four memtables of 1/4 of `memory.memtables` (at most 64 MiB each). Sampling,
+admission and allocator decay do **not guarantee a global RSS limit or prevent every OOM**.
 RocksDB native allocations, message decoding and encoding, operating system page
 cache, connections and other application allocations consume additional memory.
 A container's memory limit remains the operating system's enforcement mechanism.
@@ -238,10 +241,10 @@ It used the published v0.22.0-beta.3 image, stayed below the memory limit
 and stopped writes before SIGKILL. These are workload-specific results.
 They do not qualify sustained 2/4/8 GiB production use.
 
-Decision logs include the selected cgroup's raw usage, inactive file cache,
+Decision logs include the selected cgroup's raw usage, clean file cache,
 effective working-set estimate and limit when the cgroup check refuses a RUN. If any examined cgroup has raw usage
-at least 95% but subtracting inactive file cache permits admission, a separate
-`cgroup_allowed_after_inactive_file` diagnostic records the first such cgroup's
+at least 95% but subtracting clean file cache permits admission, a separate
+`cgroup_allowed_after_file_cache` diagnostic records the first such cgroup's
 inputs, independently of which cgroup has the largest effective usage ratio.
 No admission diagnostic is emitted if another cgroup rejects the RUN or required
 inputs are unavailable. Each stream
@@ -251,7 +254,7 @@ without additional filesystem I/O. Values come from sequential reads at that
 check, not one atomic kernel snapshot. They explain the cgroup check, not whether
 later authorization, query or storage work succeeds. Missing/unreadable required limit or usage
 inputs remain unavailable and do not manufacture an admission sample. Missing
-inactive-file data retains the existing conservative fallback of zero reclaimable bytes. These
+file-cache data retains the existing conservative fallback of zero reclaimable bytes. These
 logs do not diagnose older receipts retroactively or establish a global RSS cap.
 
 For a short controlled investigation, set `BRAINWIRE_TRACE_CGROUP_ADMISSION=1`
@@ -263,7 +266,7 @@ and memory; leave it off for normal operation. It is not a continuous trace or
 an atomic measurement.
 
 New Bolt RUNs are checked before copying query parameters and again before
-execution. If the working set (controller usage minus the inactive file cache
+execution. If the working set (controller usage minus the clean file cache
 in `memory.stat`, which may be reclaimable) reaches 95% of any
 finite visible cgroup ancestor admission limit, the RUN fails with
 `Neo.TransientError.General.MemoryPressure`; uncommitted writes in its

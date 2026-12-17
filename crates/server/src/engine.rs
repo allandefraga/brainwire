@@ -1427,6 +1427,7 @@ fn output_to_bolt(output: QueryOutput) -> Result<QueryResult, EngineError> {
 }
 
 fn error_code(error: &ExecError) -> &'static str {
+    use brainwire_store::{db::StoreError, graph::GraphError, txn::TxnError};
     match error {
         ExecError::Syntax(_) | ExecError::Unsupported(_) => "Neo.ClientError.Statement.SyntaxError",
         ExecError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
@@ -1440,6 +1441,11 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
         ExecError::Conflict => "Neo.TransientError.Transaction.Outdated",
         ExecError::PreconditionFailed => "Neo.ClientError.Transaction.PreconditionFailed",
+        // Refused before the write, so a driver may retry; it passes once space is back.
+        ExecError::Graph(
+            GraphError::Store(StoreError::DiskFull { .. })
+            | GraphError::Txn(TxnError::Store(StoreError::DiskFull { .. })),
+        ) => "Neo.TransientError.General.DiskSpaceExhausted",
         ExecError::Graph(_) => "Neo.DatabaseError.General.UnknownError",
         ExecError::External { code, .. } => code,
     }
@@ -1874,6 +1880,14 @@ mod tests {
             "commit sequence exhausted".into(),
         )));
         assert!(before_write.message.contains("outcome=rolled_back"));
+        let disk_full = commit_error(ExecError::from(brainwire_store::txn::TxnError::Store(
+            brainwire_store::db::StoreError::DiskFull { free: 1, needed: 2 },
+        )));
+        assert_eq!(
+            disk_full.code,
+            "Neo.TransientError.General.DiskSpaceExhausted"
+        );
+        assert!(disk_full.message.contains("outcome=rolled_back"));
         let dir = tempfile::tempdir().unwrap();
         let Err(rocks) = rocksdb::DB::open(&rocksdb::Options::default(), dir.path().join("absent"))
         else {

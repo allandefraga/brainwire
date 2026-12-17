@@ -257,6 +257,7 @@ impl Committer {
         db: &Database,
         publish: impl FnOnce(&mut rocksdb::WriteBatch) -> Result<(), StoreError>,
     ) -> Result<u64, StoreError> {
+        db.check_free_disk(0)?;
         let mut st = self.lock_quiet();
         if st.unknown_write {
             return Err(StoreError::Corrupt(
@@ -1355,6 +1356,9 @@ impl<'db> Txn<'db> {
             batch.put_cf(&idx, key, value);
         }
         let writes = !self.writes.is_empty() || fulltext_job;
+        if writes || request.is_some() {
+            db.check_free_disk(batch.size_in_bytes())?;
+        }
         // Outside the lock: one batched read of every staged node and adjacency key.
         let delta = if db.committer.counts_tracked() {
             Some(self.count_delta()?)
@@ -2797,6 +2801,43 @@ mod group_commit_tests {
         );
         assert_eq!(txn.get(Cf::Note, b"third").unwrap(), Some(b"3".to_vec()));
         assert_eq!(txn.get(Cf::Note, b"zero").unwrap(), Some(b"after".to_vec()));
+    }
+
+    #[test]
+    fn a_full_disk_refuses_the_commit_and_writes_resume_when_space_is_back() {
+        let (_dir, _res, mut db) = open();
+        let reserve = std::mem::replace(&mut db.disk_reserve, u64::MAX);
+        let mut tx = db.begin();
+        tx.put(Cf::Meta, b"full".to_vec(), vec![1]);
+        assert!(matches!(
+            tx.commit(),
+            Err(TxnError::Store(StoreError::DiskFull { .. }))
+        ));
+        // Reads and empty commits need no space.
+        let tx = db.begin();
+        assert_eq!(tx.get(Cf::Meta, b"full").unwrap(), None);
+        tx.commit().unwrap();
+
+        db.disk_reserve = reserve;
+        let mut tx = db.begin();
+        tx.put(Cf::Meta, b"full".to_vec(), vec![2]);
+        tx.commit().unwrap();
+        let tx = db.begin();
+        assert_eq!(tx.get(Cf::Meta, b"full").unwrap(), Some(vec![2]));
+    }
+
+    #[test]
+    fn memtables_are_a_quarter_of_a_small_budget() {
+        let (dir, _res, _db) = open();
+        let options = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("OPTIONS-"))
+            .max()
+            .unwrap();
+        let options = std::fs::read_to_string(options).unwrap();
+        // 16 MiB budget in `StoreConfig::for_tests`.
+        assert!(options.contains("  write_buffer_size=4194304"), "{options}");
     }
 
     #[test]

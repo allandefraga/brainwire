@@ -484,12 +484,18 @@ fn load_with_limit(
         config.memory.query = ByteSize(limit.bytes / 8);
         config.memory.ingress = ByteSize((limit.bytes / 8).min(512 << 20));
         config.memory.limit = ByteSize(limit.bytes / 10 * 9);
+        // Each virtual graph's DuckDB: never more than a quarter of a small container.
+        config.server.virtual_duckdb_memory_mib = config
+            .server
+            .virtual_duckdb_memory_mib
+            .min((limit.bytes >> 22).max(64));
         for key in [
             "memory.cache",
             "memory.memtables",
             "memory.query",
             "memory.ingress",
             "memory.limit",
+            "server.virtual_duckdb_memory_mib",
         ] {
             sources.insert(
                 key,
@@ -1656,6 +1662,10 @@ mod tests {
             assert_eq!(
                 loaded.config.memory.memtables.0,
                 (gib << 26).min(LIGHT_MEMTABLES)
+            );
+            assert_eq!(
+                loaded.config.server.virtual_duckdb_memory_mib,
+                (gib << 8).min(1024)
             );
             assert!(describe(&loaded)
                 .iter()

@@ -197,6 +197,19 @@ pub enum StoreError {
     /// A commit write that may or may not have reached disk.
     #[error("storage write outcome unknown: {0}")]
     UncertainWrite(String),
+    /// Refused before writing: the volume could not also hold the flush of what memory holds.
+    #[error(
+        "not enough free disk: {free} bytes left, {needed} needed; free space or grow the volume"
+    )]
+    DiskFull { free: u64, needed: u64 },
+}
+
+/// Bytes the WAL may reach before the families pinning it are flushed.
+fn wal_limit(res: &Resources) -> u64 {
+    u64::try_from(res.config.memtable_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2)
+        .max(64 << 20)
 }
 
 pub struct Database {
@@ -208,6 +221,8 @@ pub struct Database {
     pub(crate) request_ledger: Option<request_ledger::LedgerState>,
     pub(crate) fulltext: crate::fulltext::StatsTable,
     pub(crate) build_threads: usize,
+    /// Free bytes a commit must leave on the volume, see [`Database::check_free_disk`].
+    pub(crate) disk_reserve: u64,
     /// Test builds keep the DB options to read RocksDB's WAL sync counter.
     #[cfg(test)]
     pub(crate) statistics: Option<Options>,
@@ -215,6 +230,9 @@ pub struct Database {
 
 fn family_options(res: &Resources) -> Options {
     let mut opts = table_options(Some(&res.cache));
+    // A family holds up to four memtables while flushes lag, and the shared budget does not
+    // stall writers, so a small budget needs smaller memtables than RocksDB's 64 MiB.
+    opts.set_write_buffer_size((res.config.memtable_bytes / 4).clamp(1 << 20, 64 << 20));
     // An SST written with many deletions (an ontology reset, a big DETACH DELETE) is marked
     // for compaction at once, so its tombstones do not linger until the level fills: 2,000
     // deletions in any 10,000 consecutive entries, or half of the file.
@@ -329,12 +347,7 @@ impl Database {
         // in it has flushed, so without a cap the WAL grows to about four
         // times all families' write buffers. Past twice the memtable budget,
         // flush the families that pin the oldest WAL.
-        opts.set_max_total_wal_size(
-            u64::try_from(res.config.memtable_bytes)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(2)
-                .max(64 << 20),
-        );
+        opts.set_max_total_wal_size(wal_limit(res));
         let existing_families = if path.join("CURRENT").is_file() {
             DB::list_cf(&opts, path)?
         } else {
@@ -372,6 +385,7 @@ impl Database {
             request_ledger: None,
             fulltext: Default::default(),
             build_threads: res.config.build_threads(),
+            disk_reserve: wal_limit(res),
             #[cfg(test)]
             statistics: Some(opts),
         };
@@ -659,6 +673,19 @@ pub fn volume_bytes(path: &Path) -> Option<(u64, u64)> {
 }
 
 impl Database {
+    /// Refuses a write of `bytes` while nothing of it is on disk yet. A WAL write that hits
+    /// a full disk has an unknown outcome and stops all writes until reopen; this is a plain
+    /// rollback, and writes resume once space is back.
+    /// ponytail: a check, not a reservation; a compaction or another process can still take
+    /// the space meanwhile, and then the write fails as it always did.
+    pub(crate) fn check_free_disk(&self, bytes: usize) -> Result<(), StoreError> {
+        let needed = self.disk_reserve.saturating_add(bytes as u64);
+        match volume_bytes(self.directory()) {
+            Some((free, _)) if free < needed => Err(StoreError::DiskFull { free, needed }),
+            _ => Ok(()),
+        }
+    }
+
     /// The graph's disk footprint and RocksDB state per column family; see [`StorageReport`].
     pub fn storage_report(&self) -> Result<StorageReport, StoreError> {
         const LEVELS: u32 = 7;

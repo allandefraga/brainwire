@@ -98,6 +98,12 @@ sequenceDiagram
   "uncertain storage write requires reopen" until the process reopens the
   store. The write may or may not be on disk; the client must treat it as an
   unknown outcome, never as a failure to retry blindly.
+- Before any of this, a commit checks the volume's free space. With less than
+  the WAL cap below plus its own batch free, it is refused with
+  `Neo.TransientError.General.DiskSpaceExhausted` and rolled back; nothing was
+  written, reads go on, and writes resume once space is back. The check is not a
+  reservation: if a compaction, a query spill or another process takes the rest,
+  the write fails and the store is quarantined as above.
 
 Because RocksDB applies one write batch atomically, a crash leaves each commit
 (and each group) either fully present or absent.
@@ -235,7 +241,13 @@ flowchart TD
 - A refusal happens before the write reaches the committer, so a refused
   transaction leaves no data (verified below).
 - On Linux the server also refuses at 95% of the visible cgroup limit
-  (`memory_pressure.rs`), discounting inactive page cache.
+  (`memory_pressure.rs`). Clean page cache does not count, whether the kernel
+  lists it as active or inactive: it is dropped before anything is killed.
+  Anonymous memory, shared memory and dirty pages count.
+- Above 80% of `memory.limit`, or when a cgroup refuses, the server shrinks the
+  block cache and purges the allocator every second until RSS is below 75% and
+  the cgroup is at 90% or less, then restores the cache. An idle server reopens
+  by itself.
 
 ### What uses memory under writes
 

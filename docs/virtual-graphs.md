@@ -54,7 +54,7 @@ Optional settings, in the `[server]` table of the config file or as
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `virtual_duckdb_memory_mib` | 1024 | DuckDB memory limit of each virtual graph, carved out of `[memory] virtual` |
+| `virtual_duckdb_memory_mib` | 1024, at most 1/4 of the container | DuckDB memory limit of each virtual graph, carved out of `[memory] virtual` |
 | `virtual_duckdb_spill_mib` | 4096 | Disk each graph's DuckDB may spill to when an operation needs more than its memory; 0 turns spilling off |
 | `virtual_duckdb_threads` | 0 | DuckDB threads per graph; 0 is half the cores, at most 8 |
 | `virtual_duckdb_extension_dir` | unset | Directory holding extension files |
@@ -217,7 +217,9 @@ graph LR
 
   A Delta version is read once: the first transaction that sees it attaches it
   (DuckDB `ATTACH … (TYPE delta, PIN_SNAPSHOT, VERSION n)`), which replays the
-  Delta log, and later transactions on the same version reuse that snapshot. A
+  Delta log and lists every data file, and later transactions on the same
+  version reuse that snapshot. If the log cannot be read whole, the transaction
+  fails and the next one starts over: no query reads a partial list. A
   version no transaction reads any more is detached once a newer one replaces
   it. Filters are not pushed into the Delta reader (it would replay the log for
   each filtered scan to skip files by their log statistics); Parquet row-group
