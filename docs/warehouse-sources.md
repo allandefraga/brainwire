@@ -447,9 +447,10 @@ graph TD
   leave an edge dangling for one run, until the next run reads it back.
 - **Pages, not the row cap.** A table to read whole is copied, only its mapped
   columns, into a DuckDB database file in the run's scratch directory, page by
-  page: a Redshift cursor (`DECLARE ... CURSOR`, `FETCH FORWARD 1000`, the
-  maximum a single-node cluster takes), or one Databricks result chunk at a
-  time. The process holds one page; the copy is on disk; the run's DuckDB keeps
+  page: a Redshift cursor (`DECLARE ... CURSOR`), or one Databricks result
+  chunk at a time. A Redshift page is one round trip with up to 64
+  `FETCH FORWARD 1000` statements (1000 is the maximum a single-node cluster
+  takes), as many as fit in about 4 MiB at the row width seen so far. The process holds one page; the copy is on disk; the run's DuckDB keeps
   the limits of every materialize (`server.virtual_duckdb_memory_mib`, spill),
   and the store side `--bulk-memory`. `server.virtual_warehouse_max_rows` does
   not apply. A page larger than `server.virtual_duckdb_memory_mib` fails. The

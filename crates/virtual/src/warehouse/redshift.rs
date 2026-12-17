@@ -660,6 +660,21 @@ fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// Rows per `FETCH`: the most a single-node cluster takes (a larger count is an error there, and
+/// an error ends the transaction and its snapshot). A page is therefore several `FETCH`es sent
+/// as one message, not one larger `FETCH`.
+const FETCH_ROWS: usize = 1000;
+/// The most `FETCH`es in one page (64,000 rows).
+const MAX_FETCHES: usize = 64;
+
+/// The `FETCH`es of the next page, after a page of `fetches` that held `bytes`: as many as fit in
+/// `target` bytes at that page's row width, at most four times as many (a few narrow rows do not
+/// predict the next ones), and always one.
+fn next_fetches(fetches: usize, bytes: u64, target: u64) -> usize {
+    let fit = target.saturating_mul(fetches as u64) / bytes.max(1);
+    (fit.min(MAX_FETCHES as u64) as usize).clamp(1, fetches * 4)
+}
+
 pub(crate) struct Session {
     /// `None` only while dropping.
     client: Option<Client>,
@@ -722,25 +737,28 @@ impl Session {
         }
     }
 
-    /// Streams `sql` through a cursor of the transaction (its snapshot), `page` rows per `FETCH`,
-    /// handing each page to `each`: the client holds one page, the leader node the result.
-    /// Returns the rows read.
+    /// Streams `sql` through a cursor of the transaction (its snapshot), handing each page to
+    /// `each`: the client holds one page, the leader node the result. A page is one round trip of
+    /// several `FETCH`es of [`FETCH_ROWS`] each, as many as [`next_fetches`] expects to fit in
+    /// `target` bytes. Returns the rows read.
     pub(crate) fn pages(
         &mut self,
         sql: &str,
-        page: usize,
+        target: u64,
         stop: &Stop,
         each: &mut dyn FnMut(TextRows) -> Result<(), VirtualError>,
     ) -> Result<u64, VirtualError> {
         self.query(&format!("DECLARE bw_copy CURSOR FOR {sql}"), stop)?;
         let mut n = 0;
+        let mut fetches = 1;
         loop {
-            let Rows::Text(rows) =
-                self.query(&format!("FETCH FORWARD {page} FROM bw_copy"), stop)?
-            else {
+            let fetch = format!("FETCH FORWARD {FETCH_ROWS} FROM bw_copy;").repeat(fetches);
+            let Rows::Text(rows) = self.query(&fetch, stop)? else {
                 unreachable!("a Redshift query returns text rows")
             };
             let len = rows.len();
+            let page = fetches * FETCH_ROWS;
+            fetches = next_fetches(fetches, super::text_bytes(&rows), target);
             n += len as u64;
             if len > 0 {
                 if let Err(e) = each(rows) {
@@ -779,6 +797,26 @@ mod tests {
     use super::*;
     use crate::pushdown::Op;
     use brainwire_core::value::Value;
+
+    #[test]
+    fn fetch_pages_grow_to_the_byte_target_and_shrink_for_wide_rows() {
+        const TARGET: u64 = 4 << 20;
+        // 100-byte rows: 190,000 of them take 8 round trips, not 190.
+        let (mut fetches, mut rows, mut trips) = (1, 0, 0);
+        while rows < 190_000 {
+            rows += fetches * FETCH_ROWS;
+            trips += 1;
+            fetches = next_fetches(fetches, (fetches * FETCH_ROWS * 100) as u64, TARGET);
+        }
+        assert_eq!((trips, fetches), (8, 41));
+        assert_eq!(next_fetches(40, 40_000, TARGET), MAX_FETCHES);
+        // 10 KB rows: one FETCH is over the target already; a wide page shrinks the next.
+        assert_eq!(next_fetches(1, 10_000_000, TARGET), 1);
+        assert_eq!(next_fetches(64, 64_000_000, TARGET), 4);
+        // An empty page and a zero target stay in range.
+        assert_eq!(next_fetches(1, 0, TARGET), 4);
+        assert_eq!(next_fetches(4, 10, 0), 1);
+    }
 
     #[test]
     fn exact_json_acl_matches_only_whole_unescaped_strings() {

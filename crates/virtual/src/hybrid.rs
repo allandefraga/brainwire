@@ -471,6 +471,14 @@ impl HybridDefinition {
                     ),
                 });
             };
+            if let Some(t @ (ScalarType::Float | ScalarType::Boolean)) = column.property_type {
+                return err(format!(
+                    "link {}: a link matches a string or an integer property; {label}.{} is {}",
+                    l.rel_type,
+                    k.property,
+                    t.name()
+                ));
+            }
             if !k.normalize.is_empty()
                 && column
                     .property_type
@@ -1737,8 +1745,9 @@ mod tests {
                            {"id":2,"name":"ext"},
                            {"id":3,"name":"code","property_type":"integer"},
                            {"id":4,"name":"Mail"},{"id":5,"name":"MAIL"},
-                           {"id":6,"name":"phone","property_type":"string"}],
-                "indexed":["email","ext","code","phone"],"populating":["phone"]}"#,
+                           {"id":6,"name":"phone","property_type":"string"},
+                           {"id":7,"name":"score","property_type":"float"}],
+                "indexed":["email","ext","code","phone","score"],"populating":["phone"]}"#,
         )
         .unwrap();
         let types = |label: &str| (label == "Customer").then(|| customer.clone());
@@ -1780,6 +1789,10 @@ mod tests {
             "a normalizer needs a string property",
         );
         refused(r#","stored_key":{"property":"phone"}"#, "no online index");
+        refused(
+            r#","stored_key":{"property":"score"}"#,
+            "Customer.score is float",
+        );
         refused(
             r#","stored_key":{"property":"email","normalize":["lower","lower"]}"#,
             "listed twice",

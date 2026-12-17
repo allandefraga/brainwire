@@ -103,6 +103,8 @@ the stored label instead, with `stored_key`:
   email give the row two relationships (each relationship's element id carries
   its stored node). A NULL column, or a customer without the property, gives
   none. Values compare as text; an integer property matches its canonical text.
+  The property must be a string or an integer: `attach` refuses a declared float
+  or boolean, and a query that reaches a node with such a value fails.
 - `normalize` (optional) applies `trim` (spaces at both ends) and `lower` to
   the **warehouse** column before it is compared; the stored value is used as
   it is, so store it normalized. The column must be text.

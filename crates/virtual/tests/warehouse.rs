@@ -782,6 +782,60 @@ fn semi_joins_return_the_oracle_rows() {
     }));
 }
 
+/// A reduction read through the cursor answers as one read of the table, in a few round trips:
+/// the pages grow from 1,000 rows, each `FETCH` staying within a single-node cluster's maximum.
+#[test]
+fn a_redshift_reduction_pages_by_bytes_not_by_a_thousand_rows() {
+    let Some(e) = env() else { return };
+    let table = format!("paged_{}", std::process::id());
+    e.pg()
+        .batch_execute(&format!(
+            "CREATE TABLE shop.{table} (id bigint, name varchar(64));
+             INSERT INTO shop.{table} SELECT i, 'n' || lpad(i::text, 6, '0') FROM generate_series(1, 9500) i;"
+        ))
+        .unwrap();
+    let source = format!(
+        r#"{{"kind": "redshift", "host": "127.0.0.1", "port": {}, "database": "postgres",
+           "user": "postgres", "tables": {{"paged": "shop.{table}"}}}}"#,
+        e.pg_port
+    );
+    let m = VirtualMapping::from_json(&format!(
+        r#"{{"version": "1", "source": {source}, "nodes": [{{"label": "Paged", "table": "paged",
+            "key": ["id"], "properties": {{"name": "name"}}}}]}}"#
+    ))
+    .unwrap();
+    let g = VirtualGraph::open("paged", m, &options()).unwrap();
+    let before = e.pg_log().lines().count();
+    let r = try_run(
+        &mut g.begin(None).unwrap(),
+        "MATCH (p:Paged) RETURN count(p), min(p.name), max(p.name)",
+    );
+    let log = e.pg_log();
+    e.pg()
+        .batch_execute(&format!("DROP TABLE shop.{table}"))
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", r.unwrap()),
+        r#"[[Value(Int(9500)), Value(Str("n000001")), Value(Str("n009500"))]]"#
+    );
+    let log: Vec<&str> = log.lines().skip(before).collect();
+    let declared = log
+        .iter()
+        .position(|l| l.contains("DECLARE bw_copy") && l.contains(&table))
+        .expect("the reduction reads through a cursor");
+    // The log is shared with tests running alongside: only this backend's lines.
+    let backend = log[declared].split_once('[').unwrap().1;
+    let backend = format!("[{}]", backend.split_once(']').unwrap().0);
+    let trips: Vec<usize> = log[declared..]
+        .iter()
+        .filter(|l| l.contains(&backend))
+        .take_while(|l| !l.contains("CLOSE bw_copy"))
+        .filter(|l| l.contains("statement: FETCH FORWARD"))
+        .map(|l| l.matches("FETCH FORWARD 1000 ").count())
+        .collect();
+    assert_eq!(trips, [1, 4, 16], "{log:?}");
+}
+
 /// The server opens graphs (and may run queries) on async runtime threads; the PostgreSQL
 /// client starts its own runtime, which must never happen on such a thread.
 #[test]

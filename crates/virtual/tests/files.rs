@@ -272,6 +272,46 @@ fn files_delta_reads_and_pins_version() {
     );
 }
 
+/// A Delta snapshot whose log could not be read whole is never used: the failure is reported,
+/// and once the log is readable again every row comes back. (The extension keeps the files it
+/// listed before the failure and reads only those from then on, without an error.)
+#[test]
+fn a_delta_log_that_failed_once_does_not_lose_rows_later() {
+    let Some(ext) = ext_dir() else { return };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/delta");
+    let d = tempfile::tempdir().unwrap();
+    let table = d.path().join("items");
+    copy_dir(&fixture.join("items"), &table);
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"files","tables":{{"items":{{"format":"delta","path":"{}"}}}}}},
+ "nodes":[{{"label":"Item","table":"items","key":["id"],"properties":{{"n":"n"}}}}]}}"#,
+        table.display()
+    );
+    let m = VirtualMapping::from_json(&json).unwrap();
+    let src = DuckSource::open(&m.source, &options(Some(ext))).unwrap();
+    let first = table.join("_delta_log/00000000000000000000.json");
+    let away = d.path().join("away.json");
+    let rows = |txn: &mut brainwire_virtual::duck::SourceTxn| {
+        txn.query("SELECT id FROM items", &[], &mut no_charge)
+            .map(|rows| rows.len())
+    };
+    // The log cannot be read whole when the version is attached: an error, nothing kept.
+    std::fs::rename(&first, &away).unwrap();
+    assert!(src.begin(None).and_then(|mut t| rows(&mut t)).is_err());
+    std::fs::rename(&away, &first).unwrap();
+    assert_eq!(rows(&mut src.begin(None).unwrap()).unwrap(), 3);
+    // A new version whose log goes away after its columns were read and before its first scan.
+    copy_dir(&fixture.join("v2"), &table);
+    let mut txn = src.begin(None).unwrap();
+    txn.query("DESCRIBE items", &[], &mut no_charge).unwrap();
+    std::fs::rename(&first, &away).unwrap();
+    let during = rows(&mut txn);
+    std::fs::rename(&away, &first).unwrap();
+    assert!(during.is_err() || during.is_ok_and(|n| n == 4));
+    drop(txn);
+    assert_eq!(rows(&mut src.begin(None).unwrap()).unwrap(), 4);
+}
+
 #[test]
 fn files_mapping_errors() {
     let err = |tables: &str| {

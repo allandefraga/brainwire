@@ -1006,6 +1006,11 @@ fn oracle(kind: Kind) {
         );
         return;
     };
+    check_oracle(&fx);
+}
+
+/// Every corpus query, for every reader: the hybrid graph answers as the stored oracle.
+fn check_oracle(fx: &Fx) {
     let params = corpus_params();
     let mut checked = 0;
     for (reader, visibility) in readers() {
@@ -1016,9 +1021,9 @@ fn oracle(kind: Kind) {
             .chain(TWO_HOP_CORPUS)
             .chain(TIMELINE_CORPUS)
         {
-            let want = run(&fx, "oracle", q, &params, visibility.clone())
+            let want = run(fx, "oracle", q, &params, visibility.clone())
                 .unwrap_or_else(|e| panic!("oracle {reader}: {q}: {e}"));
-            let got = run(&fx, "crm", q, &params, visibility.clone())
+            let got = run(fx, "crm", q, &params, visibility.clone())
                 .unwrap_or_else(|e| panic!("hybrid {reader}: {q}: {e}"));
             assert_eq!(got, want, "{reader}: {q}");
             checked += 1;
@@ -1099,6 +1104,30 @@ fn oracle_ducklake() {
 #[test]
 fn oracle_files_delta_and_parquet() {
     oracle(Kind::Files);
+}
+
+/// A link table is never in the attached graph's local cache: once the cache is ready, the
+/// links still read the source, and every query answers as the stored oracle does.
+#[test]
+fn a_cached_attachment_answers_links_from_the_source() {
+    for kind in [Kind::File, Kind::Files] {
+        let Some(mut fx) = fixture(kind) else {
+            eprintln!("skipped: the extension directory is not set");
+            continue;
+        };
+        let dir = fx.config.server.data_dir.clone();
+        let mut m = brainwire_virtual::catalog::load_one(&dir, "lake").unwrap();
+        m.cache = true;
+        brainwire_virtual::catalog::replace(&dir, "lake", &m).unwrap();
+        fx.dbs = None;
+        fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
+        let started = std::time::Instant::now();
+        while !explain(&fx, "MATCH (o:Order) RETURN count(o) AS n").contains("bwcache_") {
+            assert!(started.elapsed().as_secs() < 60, "the cache never came up");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        check_oracle(&fx);
+    }
 }
 
 /// `EXPLAIN` text of a query on the hybrid graph.
@@ -4815,6 +4844,23 @@ fn property_link_accepts_an_undeclared_indexed_property() {
             "Str(\"h7\") | Str(\"a1\")",
         ]
     );
+    // A node whose value has no key text fails the query: zero tickets would be wrong.
+    run_stored(
+        &fx.dbs().get("crm").unwrap(),
+        "CREATE (:Acct {entity_id:'a3', mail:7.0})",
+    );
+    let q = |id: &str| {
+        run(
+            &fx,
+            "crm",
+            &format!("MATCH (a:Acct {{entity_id:'{id}'}}) MATCH (t:Ticket)-[:FILED_UNDECL]->(a) RETURN count(t) AS n"),
+            &BTreeMap::new(),
+            None,
+        )
+    };
+    assert_eq!(q("a2").unwrap(), ["Int(2)"]);
+    let e = q("a3").unwrap_err().to_string();
+    assert!(e.contains("Acct.mail"), "{e}");
 }
 
 /// The normalized key list is pushed to the warehouse whole: `LOWER(TRIM(email)) IN (...)`.

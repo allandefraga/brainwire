@@ -812,11 +812,10 @@ fn stat_glob(conn: &Connection, pattern: &str) -> Result<Vec<(String, i64, i64)>
 /// The second value names what the view reads for the cache token: each local or object-store
 /// Parquet file's size and modification time, so a file overwritten under the same name is a
 /// different token (a Delta version is immutable and the view names it already).
-/// A pinned table's view statement, cache-token stamp, and for a Delta table its version and
-/// the catalog it is attached as.
-type PinnedView = (String, String, Option<(u64, String)>);
+/// A pinned table's view statement, cache-token stamp, and for a Delta table its version, the
+/// catalog it is attached as and the statement that attaches it.
+type PinnedView = (String, String, Option<(u64, String, String)>);
 
-/// A Delta table also returns its version and the catalog it is attached as.
 fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<PinnedView, VirtualError> {
     let view = name.replace('"', "\"\"");
     let base = t.path.trim_end_matches('/');
@@ -847,7 +846,7 @@ fn pin_view(conn: &Connection, name: &str, t: &FileTable) -> Result<PinnedView, 
             return Ok((
                 format!("{attach}CREATE OR REPLACE TEMP VIEW \"{view}\" AS SELECT * FROM {alias};"),
                 stamp,
-                Some((version, alias)),
+                Some((version, alias, attach)),
             ));
         }
         FileFormat::Parquet => {
@@ -917,18 +916,43 @@ struct DeltaPins {
 }
 
 impl DeltaPins {
-    /// The pin of `alias`, shared with the transactions already reading it.
-    fn get(self: &Arc<Self>, alias: String) -> Arc<DeltaPin> {
+    /// The pin of `alias`, shared with the transactions already reading it, or attached now.
+    ///
+    /// The attachment is shared only once its file list is complete. The extension lists a
+    /// pinned snapshot's files on the first scan and keeps the list: when that scan fails
+    /// partway through the log (storage, credentials), it reports the failure once and every
+    /// later scan reads the files listed so far, possibly none, without an error. `EXPLAIN`
+    /// lists them all for its row estimate and reads no data file. A failure here detaches the
+    /// snapshot, and the next transaction starts over.
+    fn get(
+        self: &Arc<Self>,
+        conn: &Connection,
+        alias: String,
+        attach: &str,
+    ) -> Result<Arc<DeltaPin>, VirtualError> {
+        // Held while listing: no other transaction may see the attachment before it is complete.
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pin) = live.get(&alias).and_then(|w| w.upgrade()) {
-            return pin;
+            return Ok(pin);
+        }
+        let detach = format!("DETACH DATABASE IF EXISTS {alias};");
+        // Nobody reads it: what is still attached under this name is a pin being dropped, or
+        // one whose detach failed.
+        conn.execute_batch(&format!("{detach}{attach}"))
+            .map_err(classify)?;
+        let listed = conn
+            .prepare(&format!("EXPLAIN SELECT * FROM {alias}"))
+            .and_then(|mut s| s.query([])?.next().map(|_| ()));
+        if let Err(e) = listed {
+            let _ = conn.execute_batch(&detach);
+            return Err(classify(e));
         }
         let pin = Arc::new(DeltaPin {
             alias: alias.clone(),
             pins: Arc::clone(self),
         });
         live.insert(alias, Arc::downgrade(&pin));
-        pin
+        Ok(pin)
     }
 }
 
@@ -1243,8 +1267,8 @@ impl DuckSource {
         txn.stamps.clear();
         for (name, t) in &self.files {
             let (view, stamp, delta) = pin_view(&txn.conn, name, t)?;
-            if let Some((version, alias)) = delta {
-                let pin = self.delta.get(alias);
+            if let Some((version, alias, attach)) = delta {
+                let pin = self.delta.get(&txn.conn, alias, &attach)?;
                 let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
                 if current.get(name).is_none_or(|(v, _)| *v <= version) {
                     current.insert(name.clone(), (version, Arc::clone(&pin)));

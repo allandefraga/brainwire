@@ -1140,7 +1140,8 @@ fn probe(ctx: &Context<'_, '_>, b: &Boundary, key: &str) -> Result<Vec<NodeId>, 
 }
 
 /// The boundary's key in a bind join's input row: a stored node of the link's label, by its
-/// `entity_id` or the link's property (as text; none when it has no such property).
+/// `entity_id` or the link's property (as text; none when it has no such property). A value
+/// that has no key text is an error: "no relationships" would be a wrong answer.
 fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<String>, ExecError> {
     let Val::Node(id) = &row[b.slot] else {
         return Ok(None);
@@ -1151,8 +1152,14 @@ fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<St
     let property = b.key.as_deref().unwrap_or("entity_id");
     Ok(match graph::node_property(ctx, *id, property)? {
         Value::Str(k) => Some(k),
-        Value::Int(n) if b.key.is_some() => Some(n.to_string()),
-        _ => None,
+        Value::Int(n) => Some(n.to_string()),
+        Value::Null => None,
+        Value::Bool(_) | Value::Float(_) | Value::List(_) | Value::Map(_) => {
+            return Err(ExecError::Semantic(format!(
+                "a link matches {}.{property}, which must be a string or an integer on every node; a node holds another type",
+                b.label
+            )))
+        }
     })
 }
 

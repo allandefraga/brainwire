@@ -49,13 +49,17 @@ pub(crate) fn max_scan_bytes() -> u64 {
     MAX_BYTES.load(Ordering::Relaxed)
 }
 
-/// The size of text rows when it exceeds `max` bytes (a value's length, 16 bytes per cell).
-fn over_bytes(rows: &[Vec<Option<String>>], max: u64) -> Option<u64> {
-    let n: u64 = rows
-        .iter()
+/// The size of text rows: each value's length and 16 bytes per cell.
+fn text_bytes(rows: &[Vec<Option<String>>]) -> u64 {
+    rows.iter()
         .flatten()
         .map(|v| 16 + v.as_ref().map_or(0, |s| s.len() as u64))
-        .sum();
+        .sum()
+}
+
+/// The size of text rows when it exceeds `max` bytes.
+fn over_bytes(rows: &[Vec<Option<String>>], max: u64) -> Option<u64> {
+    let n = text_bytes(rows);
     (n > max).then_some(n)
 }
 
@@ -1129,9 +1133,10 @@ impl Session {
     }
 }
 
-/// Rows per `FETCH` of a materialize copy on Redshift: the documented maximum on a single-node
-/// cluster (`FETCH FORWARD` takes up to 1,000 there).
-const COPY_PAGE: usize = 1000;
+/// The bytes a Redshift cursor page aims for: large enough that a remote client is not bound by
+/// round trips, small next to the memory a query may hold (a page is charged three times over
+/// while it loads).
+const PAGE_BYTES: u64 = 4 << 20;
 
 /// `sql` without the `LIMIT` the scan builders always append.
 fn unlimited(sql: String) -> String {
@@ -1229,7 +1234,10 @@ impl Session {
                     *session = Some(Box::new(r.begin(stop)?));
                 }
                 let s = session.as_mut().expect("opened above");
-                s.pages(sql, COPY_PAGE, stop, &mut |rows| {
+                // An eighth of the byte limit at most, so rows that widen from one page to the next
+                // do not reach it only because the page was large.
+                let target = PAGE_BYTES.min(max_scan_bytes() / 8);
+                s.pages(sql, target, stop, &mut |rows| {
                     if over_bytes(&rows, max_scan_bytes()).is_some() {
                         return Err(too_many_bytes(table, max_scan_bytes()));
                     }
@@ -1264,7 +1272,7 @@ impl Session {
 
     /// Copies `columns` of every row of `table`, at the session's snapshot (Databricks: the
     /// version `pin_marks` pinned), into `dest` (a relation, rendered; created here), in pages:
-    /// a Redshift cursor of `COPY_PAGE` rows per fetch, a Databricks result chunk. Each page goes
+    /// Redshift cursor pages of about `PAGE_BYTES`, a Databricks result chunk. Each page goes
     /// through a staging table that the caller's autocommit frees. Returns the rows copied.
     pub(crate) fn copy(
         &mut self,
