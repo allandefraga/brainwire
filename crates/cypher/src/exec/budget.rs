@@ -925,11 +925,6 @@ impl<'a> Budget<'a> {
         self.retain_row(row)?;
         Ok(row.to_vec())
     }
-    /// Give back what [`Self::retain_row`] retained for a row dropped early.
-    pub fn release_row(&self, row: &[super::val::Val]) {
-        let bytes = Self::row_bytes(row);
-        self.retained.set(self.retained.get().saturating_sub(bytes));
-    }
     pub(super) fn row_bytes(row: &[super::val::Val]) -> usize {
         row.iter()
             .fold(size_of::<Vec<super::val::Val>>() + 32, |sum, value| {
