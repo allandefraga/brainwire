@@ -70,9 +70,11 @@ jobs:
         run: cargo build --locked --offline --workspace --bins
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked --offline
+        # Report every failing suite in one run.
+        run: cargo test --workspace --locked --offline --no-fail-fast
 
       - name: Run Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 
       - name: Report runner disk space after Rust checks
@@ -355,6 +357,7 @@ jobs:
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' hybrid.log
 
       - name: Run Clippy with the virtual features
+        if: ${{ !cancelled() }}
         run: |
           cargo clippy -p brainwire-virtual --features "$VIRTUAL_FEATURES" --all-targets --locked -- -D warnings
           cargo clippy -p brainwire-server --features "$SERVER_FEATURES" --all-targets --locked -- -D warnings
