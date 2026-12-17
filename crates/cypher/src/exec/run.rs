@@ -812,7 +812,12 @@ impl Sorter {
     fn push(&mut self, ctx: &Context<'_, '_>, row: Placed) -> Result<(), ExecError> {
         let bytes = placed_bytes(&row);
         if short(ctx, self.bytes) {
-            self.spill(ctx)?;
+            // Rows past SKIP + LIMIT go first. A run is written only when they are not at
+            // least half: a small top-k needs no disk, nor buffers to merge it back.
+            self.arrange(ctx);
+            if self.bytes >= min_spill(ctx) / 2 {
+                self.spill(ctx)?;
+            }
         }
         if !retained(ctx, self.bytes, bytes)? {
             self.spill(ctx)?;

@@ -152,6 +152,18 @@ fn results_larger_than_the_budget_are_sorted_and_streamed_from_disk() {
     no_files_left();
 }
 
+/// A budget too small for the merge buffers still serves a small top-k, in memory.
+#[test]
+fn a_small_top_k_drops_rows_instead_of_spilling_them() {
+    let (_serial, _directory, db) = store();
+    let query = "UNWIND range(0, 99) AS a UNWIND range(1, 100) AS b \
+                 RETURN toString(a * 100 + b) AS s ORDER BY s DESC LIMIT 2";
+    let expected = run(&db, 1 << 30, None, query).unwrap();
+    let files = spill_files_created();
+    assert_eq!(run(&db, 64 << 10, None, query).unwrap(), expected);
+    assert_eq!(spill_files_created(), files);
+}
+
 #[test]
 fn a_sort_on_disk_keeps_the_readers_rows_only() {
     let (_serial, _directory, db) = store();
