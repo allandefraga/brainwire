@@ -121,16 +121,18 @@ lists, and one list of every id).
 
 | Container | Clients | Answered | Light: median, worst | Heavy: worst |
 | --- | --- | --- | --- | --- |
-| 512 MiB | 1 | 10 of 11 | TBD |
-| 512 MiB | 8 | 80 of 88 | TBD |
-| 512 MiB | 32 | 320 of 352 | TBD |
+| 512 MiB | 1 | 10 of 11 | 0.3 s, 0.3 s | 17 s |
+| 512 MiB | 8 | 80 of 88 | 0.6 s, 2.4 s | 45 s |
+| 512 MiB | 32 | 311 of 352 | 0.7 s, 3.1 s | 130 s |
 | 1 GiB | 1 | 11 of 11 | 0.2 s, 0.2 s | 12 s |
 | 1 GiB | 8 | 88 of 88 | 0.7 s, 1.1 s | 52 s |
 | 1 GiB | 32 | 352 of 352 | 0.8 s, 2.3 s | 165 s |
 
-No answer was wrong. The median is that of the slowest light query. At 512 MiB the
-only query refused is the list of every id, because one list must fit
-`memory.query`; at 1 GiB it fits, but not with 10% more nodes. The server was also
+No answer was wrong. The median is that of the slowest light query. No light query
+was refused. At 512 MiB the list of every id is always refused, because one list must
+fit `memory.query`; at 1 GiB it fits, but not with 10% more nodes. With 32 clients at
+512 MiB, 9 of the other 96 heavy queries also waited too long (none in a second run,
+where one light query took 62 s). The server was also
 killed four times under load: every acknowledged write was there after each start.
 
 - **512 MiB** is the smallest size that we tested; the server warns at startup below
