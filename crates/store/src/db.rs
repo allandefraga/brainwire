@@ -768,6 +768,7 @@ impl Database {
             request_ledger: None,
             fulltext: Default::default(),
             build_threads: StoreConfig::for_tests().build_threads(),
+            disk_reserve: 0,
             statistics: None,
         };
         database
