@@ -1,0 +1,208 @@
+//! Queries queue for memory instead of failing (docs/query-allocation-guards.md).
+use brainwire_core::value::Value;
+use brainwire_cypher::{ExecutionLimits, Out, QueryAccess, QueryMemoryPool, QueryTransaction};
+use brainwire_store::db::{Database, Resources, StoreConfig};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const POOL: usize = 8 << 20;
+/// Holds several times an eighth of the pool before it answers.
+const HEAVY: &str = "UNWIND range(1, 20000) AS i WITH collect(i) AS ids RETURN size(ids)";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db: Database,
+    pool: Arc<QueryMemoryPool>,
+}
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let mapping = r#"{"version":"1","nodes":[{"label":"T"}],"edges":[]}"#;
+    db.apply_ontology(&serde_json::from_str(mapping).unwrap())
+        .unwrap();
+    let pool = Arc::new(QueryMemoryPool::new(POOL));
+    pool.set_admission_wait(Duration::from_secs(60));
+    Fixture {
+        _dir: dir,
+        db,
+        pool,
+    }
+}
+impl Fixture {
+    fn begin(&self, timeout: Option<Duration>) -> QueryTransaction<'_> {
+        let limits = ExecutionLimits {
+            memory_bytes: POOL,
+            timeout,
+        };
+        QueryTransaction::begin_with_pool(&self.db, limits, Arc::clone(&self.pool)).unwrap()
+    }
+    fn read(&self, query: &str) -> i64 {
+        let out = self
+            .begin(None)
+            .autocommit()
+            .run(query, &BTreeMap::new())
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        int(&out.rows[0][0])
+    }
+    /// An open transaction that holds about `bytes` of the pool.
+    fn hold(&self, bytes: usize) -> QueryTransaction<'_> {
+        let mut open = self.begin(None);
+        let text = BTreeMap::from([("t".into(), Value::Str("x".repeat(bytes / 4)))]);
+        open.run("RETURN size($t)", &text).unwrap();
+        open
+    }
+}
+fn int(out: &Out) -> i64 {
+    match out {
+        Out::Value(Value::Int(n)) => *n,
+        other => panic!("{other:?}"),
+    }
+}
+fn until(what: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !what() {
+        assert!(Instant::now() < end, "timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn many_heavy_reads_at_once_are_all_answered_beside_light_reads_and_a_writer() {
+    let f = fixture();
+    // What one of them needs: the twenty below are far more than the pool.
+    assert_eq!(f.read(HEAVY), 20_000);
+    assert!(f.pool.usage().peak_bytes > POOL / 8);
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for index in 0..20 {
+            let (f, done) = (&f, &done);
+            scope.spawn(move || {
+                // Different texts: none is known to be heavy before it runs.
+                let query = format!("{HEAVY} + {index}");
+                for _ in 0..2 {
+                    assert_eq!(f.read(&query), 20_000 + index);
+                }
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let f = &f;
+        scope.spawn(move || {
+            // Holds more than a heavy share and never needs a slot: an open transaction.
+            for index in 0..10 {
+                let mut write = f.begin(None);
+                write
+                    .run(
+                        "UNWIND range(1, 2000) AS i CREATE (:T {entity_id: $b + toString(i)})",
+                        &BTreeMap::from([("b".into(), Value::Str(format!("{index}-")))]),
+                    )
+                    .unwrap();
+                write.commit().unwrap();
+            }
+        });
+        scope.spawn(move || {
+            for _ in 0..200 {
+                assert_eq!(f.read("RETURN 1"), 1);
+            }
+        });
+    });
+    assert_eq!(done.load(Ordering::SeqCst), 20);
+    assert_eq!(f.read("MATCH (n:T) RETURN count(n)"), 20_000);
+    let usage = f.pool.usage();
+    assert_eq!(
+        (usage.reserved_bytes, usage.waits_refused, usage.waiting),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn light_reads_pass_heavy_ones_that_wait_and_a_client_that_leaves_ends_its_wait() {
+    let f = fixture();
+    f.read(HEAVY);
+    // Room for light queries only.
+    let holder = f.hold(POOL * 9 / 10);
+    let held = f.pool.usage().reserved_bytes;
+    assert!(held > POOL / 2 + POOL / 4, "{held}");
+    let gone = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (f, left) = (&f, Arc::clone(&gone));
+        let leaves = scope.spawn(move || {
+            let mut query = f.begin(None).autocommit();
+            query.watch_client(left);
+            query.run(HEAVY, &BTreeMap::new()).is_err()
+        });
+        until(|| f.pool.usage().waiting == 1);
+        let stays = scope.spawn(move || f.read(HEAVY));
+        until(|| f.pool.usage().waiting == 2);
+        // A heavy query that waits holds nothing.
+        assert_eq!(f.pool.usage().reserved_bytes, held);
+        for _ in 0..50 {
+            assert_eq!(f.read("RETURN 1"), 1);
+        }
+        let asked = Instant::now();
+        gone.store(true, Ordering::Release);
+        assert!(leaves.join().unwrap());
+        assert!(asked.elapsed() < Duration::from_secs(2));
+        assert!(!stays.is_finished());
+        drop(holder);
+        assert_eq!(stays.join().unwrap(), 20_000);
+    });
+    let usage = f.pool.usage();
+    assert_eq!((usage.reserved_bytes, usage.waits_refused), (0, 1));
+    assert!(usage.longest_wait_millis > 0);
+}
+
+#[test]
+fn time_in_line_is_not_execution_time_but_counts_for_the_clients_own_deadline() {
+    let f = fixture();
+    f.read(HEAVY);
+    let holder = f.hold(POOL * 9 / 10);
+    std::thread::scope(|scope| {
+        let f = &f;
+        let waits = scope.spawn(move || {
+            f.begin(Some(Duration::from_secs(5)))
+                .autocommit()
+                .run(HEAVY, &BTreeMap::new())
+                .is_ok()
+        });
+        let started = Instant::now();
+        let mut own = f
+            .begin(None)
+            .autocommit()
+            .with_deadline(started + Duration::from_millis(200));
+        assert!(own.run(HEAVY, &BTreeMap::new()).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(6));
+        drop(holder);
+        assert!(waits.join().unwrap());
+    });
+}
+
+#[test]
+fn a_read_that_sent_a_row_is_never_run_again() {
+    let f = fixture();
+    let (mut columns, mut rows) = (0, vec![]);
+    let holders = [f.hold(POOL / 4), f.hold(POOL / 4)];
+    // Streams more than the pool; each row is seen once, in order, and the columns once.
+    f.begin(None)
+        .autocommit()
+        .run_lazy_with_access(
+            "UNWIND range(0, 199) AS a UNWIND range(1, 250) AS b \
+             RETURN a * 250 + b AS i, 'a fairly long text for every row' AS t",
+            &BTreeMap::new(),
+            QueryAccess::UNRESTRICTED,
+            &mut |_| {
+                columns += 1;
+                true
+            },
+            &mut |row, _| {
+                rows.push(int(&row[0]));
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(columns, 1);
+    assert!(rows.iter().enumerate().all(|(i, v)| *v == i as i64 + 1));
+    drop(holders);
+}

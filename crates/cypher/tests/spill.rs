@@ -1,6 +1,6 @@
 //! Aggregations, DISTINCT and sorts that outgrow the query budget spill to disk and return
 //! exactly the rows an in-memory run returns, in the same order.
-use brainwire_core::acl::ReadVisibility;
+use brainwire_core::{acl::ReadVisibility, value::Value};
 use brainwire_cypher::{
     configure_spill, execute, spill_bytes, spill_files_created, ExecError, ExecutionLimits,
     LazyRun, Out, QueryAccess, QueryMemoryPool, QueryTransaction, RunOutput,
@@ -153,6 +153,34 @@ fn results_larger_than_the_budget_are_sorted_and_streamed_from_disk() {
 }
 
 /// A budget too small for the merge buffers still serves a small top-k, in memory.
+/// Lists that each fit, and not together: one at a time is in memory.
+#[test]
+fn grouped_lists_larger_than_the_budget_together_are_read_one_by_one() {
+    let (_serial, _directory, db) = store();
+    let mut groups = 0;
+    streamed(
+        &db,
+        4_000_000,
+        None,
+        None,
+        "UNWIND range(0, 249) AS a UNWIND range(0, 249) AS b \
+         WITH a * 250 + b AS i RETURN i % 50 AS k, collect(i) AS ids",
+        |row| {
+            let [Out::Value(Value::Int(k)), Out::Value(Value::List(ids))] = row.as_slice() else {
+                panic!("{row:?}");
+            };
+            assert_eq!(*k, groups);
+            let expected: Vec<_> = (0..1250).map(|n| Value::Int(n * 50 + k)).collect();
+            assert_eq!(*ids, expected);
+            groups += 1;
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(groups, 50);
+    no_files_left();
+}
+
 #[test]
 fn a_small_top_k_drops_rows_instead_of_spilling_them() {
     let (_serial, _directory, db) = store();

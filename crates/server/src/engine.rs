@@ -72,13 +72,19 @@ pub(crate) struct RunAdmission {
 impl RunAdmission {
     /// Ok when process and container memory let a new RUN start, after waiting in the query
     /// pool's line if they do not and `server.admission_wait_ms` is set.
-    pub(crate) fn admit(&self, deadline: Option<Instant>) -> Result<(), EngineError> {
+    /// An `open` transaction that ran before goes ahead of new queries: they may need what it holds.
+    pub(crate) fn admit(
+        &self,
+        deadline: Option<Instant>,
+        open: Option<&QueryTransaction<'_>>,
+    ) -> Result<(), EngineError> {
         let gone = || self.gone.load(Ordering::Acquire);
-        self.pool
-            .wait_to_start(deadline, &gone, || {
-                self.pressure.check().map_or(Ok(()), Err)
-            })
-            .map_err(|shut| self.pressure.deny(shut))
+        let attempt = || self.pressure.check().map_or(Ok(()), Err);
+        match open {
+            Some(transaction) => transaction.wait_at_gate(deadline, &gone, attempt),
+            None => self.pool.wait_to_start(deadline, &gone, attempt),
+        }
+        .map_err(|shut| self.pressure.deny(shut))
     }
 }
 
@@ -98,6 +104,8 @@ pub struct DbEngine {
     deferred: usize,
     pull_memory: Option<OutputMemory>,
     last_pull_consumed: Option<usize>,
+    /// The open transaction had a successful RUN.
+    ran: bool,
 }
 
 impl DbEngine {
@@ -185,6 +193,7 @@ impl DbEngine {
             deferred: 0,
             pull_memory: None,
             last_pull_consumed: None,
+            ran: false,
         })
     }
 
@@ -332,10 +341,13 @@ impl QueryEngine for DbEngine {
     ) -> Result<QueryResult, EngineError> {
         self.deferred = 0;
         self.last_pull_consumed = None;
-        if let Err(refusal) = self.admission.admit(self.deadline) {
-            // Direct engine callers also must not commit writes from a failed RUN.
-            self.ask(Command::Abort)?;
-            return Err(refusal);
+        // A later RUN of an open transaction is admitted by the worker, which knows its place.
+        if !self.ran {
+            if let Err(refusal) = self.admission.admit(self.deadline, None) {
+                // Direct engine callers also must not commit writes from a failed RUN.
+                self.ask(Command::Abort)?;
+                return Err(refusal);
+            }
         }
         let (result, deferred) = self.ask(|reply| {
             Command::Run(
@@ -345,6 +357,7 @@ impl QueryEngine for DbEngine {
                 reply,
             )
         })?;
+        self.ran = true;
         self.deferred = deferred;
         Ok(result)
     }
@@ -384,12 +397,14 @@ impl QueryEngine for DbEngine {
 
     fn commit(&mut self) -> Result<Option<String>, EngineError> {
         self.deferred = 0;
+        self.ran = false;
         self.last_pull_consumed = None;
         self.ask(Command::Commit)
     }
 
     fn abort(&mut self) -> Result<(), EngineError> {
         self.deferred = 0;
+        self.ran = false;
         self.last_pull_consumed = None;
         self.ask(Command::Abort)
     }
@@ -603,6 +618,9 @@ fn worker(
                     }
                 };
                 transaction.watch_client(Arc::clone(&admission.gone));
+                if autocommit {
+                    transaction = transaction.autocommit();
+                }
                 if let Some(deadline) = deadline {
                     transaction = transaction.with_deadline(deadline);
                     if let Err(err) = transaction.check_transaction_deadline() {
@@ -704,7 +722,7 @@ fn worker(
                             }
                             stream = None;
                             let params = admission
-                                .admit(deadline)
+                                .admit(deadline, ran_query.then_some(&transaction))
                                 .and_then(|()| params_from_pack(&params));
                             let output = match params {
                                 Err(error) => Err(error),
@@ -1542,6 +1560,7 @@ fn execution_error(error: ExecError) -> EngineError {
             requested,
             available,
         } => return hint("process_limit", requested, available),
+        ExecError::Spill(_) => return hint("spill", 0, 0),
         _ => {}
     }
     EngineError {
@@ -1668,6 +1687,48 @@ mod tests {
             .is_err());
         assert!(started.elapsed() < Duration::from_secs(10));
         engine.abort().unwrap();
+    }
+
+    #[test]
+    fn a_later_run_of_an_open_transaction_goes_before_new_queries() {
+        let (_dir, databases, mut open, pressured) = pressure_fixture();
+        let pool = databases.query_pool();
+        pool.set_admission_wait(Duration::from_secs(30));
+        let none = PackValue::Map(vec![]);
+        open.begin(None).unwrap();
+        open.run(None, "CREATE (:Customer {entity_id:'one'})", &none)
+            .unwrap();
+        let leave = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // A new query waits behind a gate that never opens for it.
+            let (pool, leave) = (&pool, &leave);
+            scope.spawn(move || {
+                let gone = || leave.load(Ordering::SeqCst);
+                pool.wait_to_start(None, &gone, || Err::<(), _>(()))
+            });
+            while pool.usage().waiting == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let started = Instant::now();
+            open.run(None, "CREATE (:Customer {entity_id:'two'})", &none)
+                .unwrap();
+            // And it waits for the gate itself, still in front.
+            pressured.store(true, Ordering::SeqCst);
+            let waits = pool.usage().waits;
+            let state = &pressured;
+            scope.spawn(move || {
+                while pool.usage().waits == waits {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                state.store(false, Ordering::SeqCst);
+            });
+            open.run(None, "CREATE (:Customer {entity_id:'three'})", &none)
+                .unwrap();
+            open.commit().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            leave.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 3);
     }
 
     #[test]

@@ -1,16 +1,26 @@
 //! Shared admission for assembled input capacity and decoded storage.
 //! Socket buffers, allocator slack and downstream engine copies are separate.
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 /// Sampled process growth allowance. Called synchronously; keep it bounded and nonblocking.
 pub type ProcessHeadroom = Arc<dyn Fn() -> usize + Send + Sync>;
 
+/// First bytes of every message outside the shared accounting, so RUN, COMMIT, ROLLBACK and RESET
+/// are read whatever the memory pressure. They come out of the pool's own limit, for every
+/// connection there can be: see [`IngressPool::exempting`].
+const EXEMPT_BYTES: usize = 16 << 10;
+
 pub(crate) struct IngressPool {
     limit: usize,
+    exempt: usize,
+    line: Mutex<Line>,
     reserved: AtomicUsize,
+    waiting: AtomicUsize,
     process_headroom: Option<ProcessHeadroom>,
     ledger: Option<Arc<brainwire_core::admission::MemoryAdmission>>,
 }
@@ -26,12 +36,77 @@ impl std::fmt::Debug for IngressPool {
             .finish()
     }
 }
+/// Messages waiting for memory by arrival, with the pool bytes each one holds meanwhile.
+#[derive(Default)]
+struct Line {
+    places: BTreeMap<u64, usize>,
+    joined: u64,
+    refused: u64,
+    longest: Duration,
+    logged: Option<Instant>,
+}
+/// A message's place in that line, until it is read or refused.
+pub(crate) struct Waiting {
+    pool: Arc<IngressPool>,
+    ticket: u64,
+    since: Instant,
+    /// The client may be watched by reading ahead, once.
+    pub(crate) watching: bool,
+    pub(crate) refused: bool,
+}
+impl Waiting {
+    /// Whether the message should stop waiting. One that holds memory waits half as long, since
+    /// queries may wait for what it holds; and when every byte of the pool is held by waiting
+    /// messages, the youngest gives way at once.
+    pub(crate) fn over(&self, patience: Duration) -> bool {
+        let line = self.pool.line.lock().expect("ingress line");
+        let holds = line.places.get(&self.ticket).copied().unwrap_or(0);
+        let patience = if holds > 0 { patience / 2 } else { patience };
+        let parked: usize = line.places.values().sum();
+        let stalled = holds > 0
+            && parked > holds
+            && parked >= self.pool.reserved.load(Ordering::Acquire)
+            && line.places.keys().next_back() == Some(&self.ticket);
+        stalled || self.since.elapsed() >= patience
+    }
+}
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut line = self.pool.line.lock().expect("ingress line");
+        line.places.remove(&self.ticket);
+        self.pool
+            .waiting
+            .store(line.places.len(), Ordering::Release);
+        line.refused += u64::from(self.refused);
+        line.longest = line.longest.max(self.since.elapsed());
+        let quiet = self.since.elapsed() < Duration::from_secs(1) && !self.refused;
+        if quiet
+            || line
+                .logged
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        line.logged = Some(Instant::now());
+        eprintln!(
+            "brainwire memory: messages wait for memory since start: waited={} refused={} \
+             longest_ms={} reason=ingress; more memory, smaller batches or fewer clients \
+             shorten the line",
+            line.joined,
+            line.refused,
+            line.longest.as_millis(),
+        );
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Exhausted;
 #[derive(Debug)]
 pub(crate) struct IngressLease {
     pool: Arc<IngressPool>,
+    /// All of the message's bytes, the exempt ones included.
     bytes: usize,
+    ticket: Option<u64>,
+    hopeless: bool,
 }
 impl IngressPool {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
@@ -43,6 +118,9 @@ impl IngressPool {
     ) -> Arc<Self> {
         Arc::new(Self {
             limit,
+            exempt: 0,
+            line: Mutex::default(),
+            waiting: AtomicUsize::new(0),
             reserved: AtomicUsize::new(0),
             process_headroom,
             ledger: None,
@@ -54,10 +132,22 @@ impl IngressPool {
     ) -> Arc<Self> {
         Arc::new(Self {
             limit,
+            exempt: 0,
+            line: Mutex::default(),
+            waiting: AtomicUsize::new(0),
             reserved: AtomicUsize::new(0),
             process_headroom: None,
             ledger: Some(ledger),
         })
+    }
+    /// Frees the first bytes of each message from the accounting. A connection reads one message
+    /// at a time, so `connections` of them hold at most `connections * exempt` bytes, and the
+    /// limit is lowered by exactly that: pool and exempt bytes together stay inside it.
+    pub(crate) fn exempting(self: Arc<Self>, connections: usize) -> Arc<Self> {
+        let mut pool = Arc::into_inner(self).expect("a new pool");
+        pool.exempt = EXEMPT_BYTES.min(pool.limit / (2 * connections));
+        pool.limit -= pool.exempt * connections;
+        Arc::new(pool)
     }
     fn capacity(&self) -> usize {
         self.process_headroom
@@ -68,6 +158,8 @@ impl IngressPool {
         IngressLease {
             pool: Arc::clone(self),
             bytes: 0,
+            ticket: None,
+            hopeless: false,
         }
     }
     #[cfg(test)]
@@ -76,12 +168,67 @@ impl IngressPool {
     }
 }
 impl IngressLease {
+    fn charged(&self, bytes: usize) -> usize {
+        bytes.saturating_sub(self.pool.exempt)
+    }
+    /// The last refusal was not for a lack of free memory, so a wait cannot help.
+    pub(crate) fn hopeless(&self) -> bool {
+        self.hopeless
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// Takes a place in line for this message, or renews what it holds there.
+    pub(crate) fn stand_in_line(&mut self, waiting: &mut Option<Waiting>) {
+        let mut line = self.pool.line.lock().expect("ingress line");
+        let ticket = match waiting {
+            Some(waiting) => waiting.ticket,
+            None => {
+                line.joined += 1;
+                line.joined
+            }
+        };
+        line.places.insert(ticket, self.charged(self.bytes));
+        self.pool
+            .waiting
+            .store(line.places.len(), Ordering::Release);
+        drop(line);
+        self.ticket = Some(ticket);
+        waiting.get_or_insert_with(|| Waiting {
+            pool: Arc::clone(&self.pool),
+            ticket,
+            since: Instant::now(),
+            watching: true,
+            refused: false,
+        });
+    }
+    /// Messages that already wait go first.
+    fn in_turn(&self) -> bool {
+        self.pool.waiting.load(Ordering::Acquire) == 0
+            || self
+                .pool
+                .line
+                .lock()
+                .expect("ingress line")
+                .places
+                .keys()
+                .next()
+                .is_none_or(|first| Some(*first) == self.ticket)
+    }
     pub(crate) fn grow(&mut self, extra: usize) -> Result<(), Exhausted> {
         // A zero-field recovery message allocates nothing during decoding.
         if extra == 0 {
             return Ok(());
         }
         let bytes = self.bytes.checked_add(extra).ok_or(Exhausted)?;
+        let extra = self.charged(bytes) - self.charged(self.bytes);
+        if extra == 0 {
+            self.bytes = bytes;
+            return Ok(());
+        }
+        if !self.in_turn() {
+            return Err(Exhausted);
+        }
         let credit = self
             .pool
             .ledger
@@ -94,7 +241,11 @@ impl IngressLease {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(extra).filter(|next| *next <= capacity)
             })
-            .map_err(|_| Exhausted)?;
+            .map_err(|used| {
+                // Nobody else held anything: the message is too large for the pool.
+                self.hopeless = used <= self.charged(self.bytes) && capacity == self.pool.limit;
+                Exhausted
+            })?;
         if let Some(credit) = credit {
             credit.commit();
         }
@@ -103,7 +254,9 @@ impl IngressLease {
     }
     pub(crate) fn release(&mut self, bytes: usize) {
         assert!(bytes <= self.bytes);
+        let before = self.charged(self.bytes);
         self.bytes -= bytes;
+        let bytes = before - self.charged(self.bytes);
         self.pool.reserved.fetch_sub(bytes, Ordering::AcqRel);
         if let Some(ledger) = &self.pool.ledger {
             ledger.release(bytes);
@@ -126,10 +279,7 @@ impl IngressLease {
 }
 impl Drop for IngressLease {
     fn drop(&mut self) {
-        self.pool.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
-        if let Some(ledger) = &self.pool.ledger {
-            ledger.release(self.bytes);
-        }
+        self.release(self.bytes);
     }
 }
 #[cfg(test)]
@@ -226,6 +376,28 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
         available.store(10, Ordering::Release);
         pool.lease().grow(10).unwrap();
+    }
+    /// Unauthenticated connections get the exempt bytes too: all of them together, with the pool
+    /// full, stay inside `memory.ingress`.
+    #[test]
+    fn exempt_bytes_of_every_connection_fit_the_configured_limit() {
+        for limit in [512 << 20, 64 << 20, 1 << 20, 4096] {
+            let connections = crate::server::DEFAULT_MAX_CONNECTIONS;
+            let pool = IngressPool::new(limit).exempting(connections);
+            assert!(pool.exempt <= 16 << 10 && pool.exempt > 0);
+            let mut leases: Vec<_> = (0..connections).map(|_| pool.lease()).collect();
+            for lease in &mut leases {
+                lease.grow(pool.exempt).unwrap();
+            }
+            assert_eq!(pool.reserved(), 0);
+            let mut held: usize = leases.iter().map(IngressLease::bytes).sum();
+            while leases[0].grow(1024.min(limit / 64)).is_ok() {
+                held += 1024.min(limit / 64);
+            }
+            assert!(held <= limit && held > limit - 2048, "{held} of {limit}");
+            leases.clear();
+            assert_eq!(pool.reserved(), 0);
+        }
     }
     #[test]
     fn concurrent_leases_respect_exact_cap_and_release_once() {

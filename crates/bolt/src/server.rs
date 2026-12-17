@@ -12,8 +12,8 @@ use tokio_rustls::TlsAcceptor;
 use crate::chunk::encode_message;
 use crate::chunk::{write_packstream_message, ChunkReader, ReadError};
 use crate::handshake::{negotiate, response, MAGIC};
-use crate::ingress::IngressPool;
 pub use crate::ingress::ProcessHeadroom;
+use crate::ingress::{IngressLease, IngressPool, Waiting};
 use crate::message::{parse_request, Response};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
@@ -197,7 +197,7 @@ where
         auth,
         shutdown,
         grace,
-        (process_headroom, None, None),
+        (process_headroom, None, None, std::time::Duration::ZERO),
     )
     .await
 }
@@ -223,7 +223,11 @@ where
         auth,
         shutdown,
         grace,
-        ListenerOptions { ledger, tls: None },
+        ListenerOptions {
+            ledger,
+            tls: None,
+            ingress_wait: std::time::Duration::ZERO,
+        },
     )
     .await
 }
@@ -232,6 +236,8 @@ where
 pub struct ListenerOptions {
     pub ledger: Option<Arc<brainwire_core::admission::MemoryAdmission>>,
     pub tls: Option<TlsAcceptor>,
+    /// How long a message may wait for input memory before it is refused; zero refuses at once.
+    pub ingress_wait: std::time::Duration,
 }
 
 pub async fn serve_with_listener_options<E, F>(
@@ -254,7 +260,7 @@ where
         auth,
         shutdown,
         grace,
-        (None, options.ledger, options.tls),
+        (None, options.ledger, options.tls, options.ingress_wait),
     )
     .await
 }
@@ -263,6 +269,7 @@ type Admission = (
     Option<ProcessHeadroom>,
     Option<Arc<brainwire_core::admission::MemoryAdmission>>,
     Option<TlsAcceptor>,
+    std::time::Duration,
 );
 async fn serve_admitted<E, F>(
     listener: TcpListener,
@@ -271,7 +278,7 @@ async fn serve_admitted<E, F>(
     auth: AuthMode,
     shutdown: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
-    (process_headroom, ledger, tls): Admission,
+    (process_headroom, ledger, tls, ingress_wait): Admission,
 ) -> std::io::Result<usize>
 where
     E: QueryEngine + Send + 'static,
@@ -292,7 +299,8 @@ where
             }
             None => IngressPool::new(limits.ingress_memory_bytes),
         }
-    };
+    }
+    .exempting(DEFAULT_MAX_CONNECTIONS);
     let make_engine = Arc::new(make_engine);
     let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
     let (drain, draining) = watch::channel(false);
@@ -364,7 +372,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    ingress_pool,
+                    (ingress_pool, ingress_wait),
                 )
                 .await;
                 if result.is_ok() {
@@ -382,7 +390,7 @@ where
                 auth,
                 (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                ingress_pool,
+                (ingress_pool, ingress_wait),
             )
             .await;
         });
@@ -556,10 +564,14 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        pool,
+        (pool, std::time::Duration::ZERO),
     )
     .await
 }
+
+const INGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// A RESET message as it is on the wire: one chunk of two bytes and the end marker.
+const RESET_FRAME: [u8; 6] = [0, 2, 0xB0, 0x0F, 0, 0];
 
 fn logged_on(state: State) -> bool {
     matches!(
@@ -591,6 +603,46 @@ async fn write_refusal<S: AsyncRead + AsyncWrite + Unpin, E: QueryEngine>(
     Ok(())
 }
 
+/// Waits a moment for input memory. False: refuse the message now (its time is up, every message
+/// waits and this is the youngest, or its client left).
+async fn wait_for_ingress<S: AsyncRead + Unpin>(
+    (stream, reader, buf): (&mut S, &mut ChunkReader, &mut [u8]),
+    ingress: &mut IngressLease,
+    waiting: &mut Option<Waiting>,
+    patience: std::time::Duration,
+    request_deadline: &mut Option<tokio::time::Instant>,
+) -> bool {
+    if patience.is_zero() {
+        return false;
+    }
+    ingress.stand_in_line(waiting);
+    let place = waiting.as_mut().expect("in line");
+    let mut gone = false;
+    if !ingress.hopeless() && !place.over(patience) {
+        let began = tokio::time::Instant::now();
+        // ponytail: polls, since process memory notifies nobody; one read ahead at most, so a
+        // client that leaves after sending more is noticed only when its time is up.
+        tokio::select! {
+            () = tokio::time::sleep(INGRESS_POLL) => {}
+            read = stream.read(buf), if place.watching => match read {
+                Ok(n) if n > 0 => {
+                    reader.push(&buf[..n]);
+                    place.watching = false;
+                }
+                _ => gone = true,
+            },
+        }
+        if let Some(deadline) = request_deadline {
+            *deadline += began.elapsed();
+        }
+        if !gone {
+            return true;
+        }
+    }
+    place.refused = true;
+    false
+}
+
 async fn handle_connection_with_ingress<
     E: QueryEngine + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -601,7 +653,7 @@ async fn handle_connection_with_ingress<
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
     mut draining: watch::Receiver<bool>,
-    ingress_pool: Arc<IngressPool>,
+    (ingress_pool, ingress_wait): (Arc<IngressPool>, std::time::Duration),
 ) -> std::io::Result<()> {
     let handshake = tokio::time::timeout(handshake_timeout, async {
         let mut hello = [0u8; 20];
@@ -629,19 +681,36 @@ async fn handle_connection_with_ingress<
     let mut ingress = ingress_pool.lease();
     let mut reader = ChunkReader::default();
     let mut buf = vec![0u8; 64 * 1024];
+    // The place in line of the message being read.
+    let mut waiting: Option<Waiting> = None;
     loop {
         loop {
+            reader.patient = !ingress_wait.is_zero()
+                && logged_on(session.state())
+                && !waiting.as_ref().is_some_and(|place| place.refused);
             check_io_deadline(&mut session, authentication_deadline.or(request_deadline))?;
             let payload = match reader
                 .next_message_admitted(limits.max_message_bytes, Some(&mut ingress))
             {
                 Ok(Some(payload)) => payload,
                 Ok(None) => break,
+                Err(ReadError::IngressExhausted { .. }) if reader.patient => {
+                    wait_for_ingress(
+                        (&mut stream, &mut reader, &mut buf),
+                        &mut ingress,
+                        &mut waiting,
+                        ingress_wait,
+                        &mut request_deadline,
+                    )
+                    .await;
+                    continue;
+                }
                 Err(ReadError::IngressExhausted {
                     requested,
                     available,
                 }) if logged_on(session.state()) => {
                     // The reader skips the rest of this message; the session stays usable.
+                    waiting = None;
                     drop(std::mem::replace(&mut ingress, ingress_pool.lease()));
                     let refusal = ingress_refusal(requested, available);
                     write_refusal(&mut stream, &mut session, refusal, limits.io_timeout).await?;
@@ -651,35 +720,55 @@ async fn handle_connection_with_ingress<
                     drop(reader);
                     drop(ingress);
                     session.close();
-                    let message = if matches!(error, ReadError::IngressExhausted { .. }) {
-                        "shared Bolt input memory budget exhausted; request not executed".to_owned()
-                    } else {
-                        format!("message larger than {} bytes", limits.max_message_bytes)
+                    let refusal = match error {
+                        ReadError::IngressExhausted {
+                            requested,
+                            available,
+                        } => ingress_refusal(requested, available),
+                        _ => EngineError {
+                            code: "Neo.ClientError.Request.Invalid".into(),
+                            message: format!(
+                                "message larger than {} bytes",
+                                limits.max_message_bytes
+                            ),
+                        },
                     };
                     io_with_deadline(
                         &mut session,
                         authentication_deadline
                             .or_else(|| Some(tokio::time::Instant::now() + limits.io_timeout)),
-                        write_failure(
-                            &mut stream,
-                            if matches!(error, ReadError::IngressExhausted { .. }) {
-                                crate::session::MEMORY_REFUSED
-                            } else {
-                                "Neo.ClientError.Request.Invalid"
-                            },
-                            &message,
-                        ),
+                        write_failure(&mut stream, &refusal.code, &refusal.message),
                     )
                     .await?;
                     return Ok(());
                 }
             };
-            let mut input = payload.as_slice();
-            let decoded =
-                unpack_admitted(&mut input, limits.max_decoded_message_bytes, &mut ingress);
+            let assembled = ingress.bytes();
+            let (decoded, complete, (requested, available)) = loop {
+                let mut input = payload.as_slice();
+                let decoded =
+                    unpack_admitted(&mut input, limits.max_decoded_message_bytes, &mut ingress);
+                let hint = ingress.hint(payload.len());
+                if !matches!(decoded, Err(PackError::IngressLimit)) || !logged_on(session.state()) {
+                    break (decoded, input.is_empty(), hint);
+                }
+                // Decoding starts again from the assembled message.
+                ingress.release(ingress.bytes() - assembled);
+                if !wait_for_ingress(
+                    (&mut stream, &mut reader, &mut buf),
+                    &mut ingress,
+                    &mut waiting,
+                    ingress_wait,
+                    &mut request_deadline,
+                )
+                .await
+                {
+                    break (decoded, false, hint);
+                }
+            };
+            waiting = None;
             if matches!(decoded, Err(PackError::IngressLimit)) && logged_on(session.state()) {
                 reader.allow_recovery_message();
-                let (requested, available) = ingress.hint(payload.len());
                 drop(payload);
                 drop(std::mem::replace(&mut ingress, ingress_pool.lease()));
                 let refusal = ingress_refusal(requested, available);
@@ -687,6 +776,7 @@ async fn handle_connection_with_ingress<
                 continue;
             }
             if matches!(decoded, Err(PackError::IngressLimit)) {
+                let refusal = ingress_refusal(requested, available);
                 drop(payload);
                 drop(reader);
                 drop(ingress);
@@ -695,18 +785,14 @@ async fn handle_connection_with_ingress<
                     &mut session,
                     authentication_deadline
                         .or_else(|| Some(tokio::time::Instant::now() + limits.io_timeout)),
-                    write_failure(
-                        &mut stream,
-                        crate::session::MEMORY_REFUSED,
-                        "shared Bolt input memory budget exhausted; request not executed",
-                    ),
+                    write_failure(&mut stream, &refusal.code, &refusal.message),
                 )
                 .await?;
                 return Ok(());
             }
             let request = decoded
                 .ok()
-                .filter(|_| input.is_empty())
+                .filter(|_| complete)
                 .and_then(|value| parse_request(value).ok());
             drop(payload);
             match request {
@@ -749,17 +835,25 @@ async fn handle_connection_with_ingress<
                             let (responses, continuation) = session.handle_page(req);
                             (session, responses, continuation)
                         });
-                        // Watch the socket meanwhile, so a query of a client that left does
-                        // not keep its place in the memory line. One read ahead at most.
+                        // Watch the socket meanwhile, so a query whose client left or sent
+                        // RESET does not keep its place in the memory line. The reads ahead
+                        // are bounded by `buf`.
+                        let mut reset = false;
                         let worked = loop {
                             let watch = gone
                                 .as_ref()
-                                .filter(|gone| ahead == 0 && !gone.load(Ordering::Acquire));
+                                .filter(|gone| ahead < buf.len() && !gone.load(Ordering::Acquire));
                             tokio::select! {
                                 biased;
                                 worked = &mut work => break worked,
-                                read = stream.read(&mut buf), if watch.is_some() => match read {
-                                    Ok(n) if n > 0 => ahead = n,
+                                read = stream.read(&mut buf[ahead..]), if watch.is_some() => match read {
+                                    Ok(n) if n > 0 => {
+                                        ahead += n;
+                                        if buf[..ahead].ends_with(&RESET_FRAME) {
+                                            reset = true;
+                                            watch.expect("watching").store(true, Ordering::Release);
+                                        }
+                                    }
                                     _ => watch.expect("watching").store(true, Ordering::Release),
                                 },
                             }
@@ -775,6 +869,9 @@ async fn handle_connection_with_ingress<
                             }
                         }
                         session = next;
+                        if let Some(gone) = gone.as_ref().filter(|_| reset) {
+                            gone.store(false, Ordering::Release);
+                        }
                         request = continuation;
                         check_io_deadline(&mut session, response_deadline)?;
                         // LOGOFF starts a fresh budget before its SUCCESS is written.
@@ -918,6 +1015,16 @@ mod tests {
         pool: Arc<IngressPool>,
         timeout: std::time::Duration,
     ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+        waiting_connection(server, engine, pool, timeout, std::time::Duration::ZERO)
+    }
+
+    fn waiting_connection<E: QueryEngine + Send + 'static>(
+        server: tokio::io::DuplexStream,
+        engine: E,
+        pool: Arc<IngressPool>,
+        timeout: std::time::Duration,
+        wait: std::time::Duration,
+    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
         tokio::spawn(handle_connection_with_ingress(
             server,
             engine,
@@ -925,8 +1032,181 @@ mod tests {
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
             watch::channel(false).1,
-            pool,
+            (pool, wait),
         ))
+    }
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    /// A BEGIN with `items` list items: about 10 decoded bytes or more for each.
+    async fn send_batch<S: AsyncWrite + Unpin>(client: &mut S, items: usize) {
+        let list = PackValue::List(vec![PackValue::Null; items]);
+        let fields = vec![PackValue::Map(vec![("batch".into(), list)])];
+        send_request(client, 0x11, fields).await;
+    }
+
+    /// Batches wait for input memory and then run exactly once; small messages never wait.
+    #[tokio::test]
+    async fn batches_wait_their_turn_while_small_messages_pass_a_full_pool() {
+        let pool = IngressPool::new(4 << 20).exempting(64);
+        let limit = (4 << 20) - 64 * (16 << 10);
+        let mut holder = pool.lease();
+        holder.grow((16 << 10) + limit).unwrap();
+        assert_eq!(pool.reserved(), limit);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut batches = vec![];
+        for _ in 0..3 {
+            let (server, mut client) = tokio::io::duplex(1 << 20);
+            let probe = BeginProbe(calls.clone());
+            let task = waiting_connection(server, probe, pool.clone(), WAIT, WAIT);
+            login(&mut client).await;
+            send_batch(&mut client, 20_000).await;
+            batches.push((client, task));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // BEGIN and ROLLBACK of another connection pass, with no byte of the pool free.
+        let (server, mut client) = tokio::io::duplex(2048);
+        let small =
+            waiting_connection(server, BeginProbe(Arc::default()), pool.clone(), WAIT, WAIT);
+        login(&mut client).await;
+        send_request(&mut client, 0x11, vec![PackValue::Map(vec![])]).await;
+        read_success(&mut client).await;
+        send_request(&mut client, 0x13, vec![]).await;
+        read_success(&mut client).await;
+        drop(client);
+        small.await.unwrap().unwrap();
+        // One whose client leaves never runs, and gives its place back.
+        let (client, task) = batches.remove(0);
+        drop(client);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                .await
+                .is_ok()
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        drop(holder);
+        for (mut client, task) in batches {
+            read_success(&mut client).await;
+            drop(client);
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        reserved_equals(&pool, 0).await;
+    }
+
+    /// Batches that fit alone and not together hold each other's memory: the youngest gives way
+    /// at once and the others finish.
+    #[tokio::test]
+    async fn batches_that_fill_the_pool_together_do_not_lock_each_other() {
+        let pool = IngressPool::new(2 << 20).exempting(64);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut clients = vec![];
+        for _ in 0..6 {
+            let (server, mut client) = tokio::io::duplex(2 << 20);
+            let probe = BeginProbe(calls.clone());
+            let wait = std::time::Duration::from_secs(60);
+            let task = waiting_connection(server, probe, pool.clone(), wait, wait);
+            login(&mut client).await;
+            clients.push((client, task));
+        }
+        let started = std::time::Instant::now();
+        for (client, _) in &mut clients {
+            // The first half of a message of 400 KB; none is complete yet.
+            let chunk = [&60_000u16.to_be_bytes()[..], &[0xC0; 60_000]].concat();
+            for _ in 0..4 {
+                client.write_all(&chunk).await.unwrap();
+            }
+        }
+        for (client, _) in &mut clients {
+            let chunk = [&60_000u16.to_be_bytes()[..], &[0xC0; 60_000]].concat();
+            for _ in 0..3 {
+                client.write_all(&chunk).await.unwrap();
+            }
+            client.write_all(&[0, 0]).await.unwrap();
+        }
+        let mut refused = 0;
+        for (mut client, task) in clients {
+            // Not a valid request: read whole, it ends the session; without memory it is refused.
+            let (code, _) = read_failure(&mut client).await;
+            refused += usize::from(code == crate::session::MEMORY_REFUSED);
+            drop(client);
+            let _ = task.await.unwrap();
+        }
+        assert!(refused < 6, "somebody must get through");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        reserved_equals(&pool, 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_message_larger_than_the_pool_is_refused_without_waiting() {
+        for items in [40_000, 400_000] {
+            let pool = IngressPool::new(1 << 20).exempting(64);
+            let (server, mut client) = tokio::io::duplex(4 << 20);
+            let probe = BeginProbe(Arc::default());
+            let task = waiting_connection(server, probe, pool.clone(), WAIT, WAIT);
+            login(&mut client).await;
+            let started = std::time::Instant::now();
+            send_batch(&mut client, items).await;
+            let (code, _) = read_failure(&mut client).await;
+            assert_eq!(code, crate::session::MEMORY_REFUSED);
+            assert!(started.elapsed() < WAIT / 4);
+            send_request(&mut client, 0x0F, vec![]).await;
+            read_success(&mut client).await;
+            drop(client);
+            task.await.unwrap().unwrap();
+            reserved_equals(&pool, 0).await;
+        }
+    }
+
+    struct WaitsForClient(Arc<std::sync::atomic::AtomicBool>);
+    impl QueryEngine for WaitsForClient {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+            let started = std::time::Instant::now();
+            while !self.0.load(Ordering::Acquire) {
+                assert!(started.elapsed() < WAIT, "RESET must end the wait");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(ingress_refusal(1, 0))
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, EngineError> {
+            unreachable!()
+        }
+        fn commit(&mut self) -> Result<Option<String>, EngineError> {
+            unreachable!()
+        }
+        fn abort(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn client_gone(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_ends_a_wait_at_once_and_the_session_goes_on() {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (server, mut client) = tokio::io::duplex(2048);
+        let engine = WaitsForClient(Arc::clone(&gone));
+        let task = pooled_connection(server, engine, IngressPool::new(4096), WAIT);
+        login(&mut client).await;
+        for _ in 0..2 {
+            send_request(&mut client, 0x11, vec![PackValue::Map(vec![])]).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            send_request(&mut client, 0x0F, vec![]).await;
+            assert_eq!(
+                read_failure(&mut client).await.0,
+                crate::session::MEMORY_REFUSED
+            );
+            read_success(&mut client).await;
+            assert!(!gone.load(Ordering::Acquire));
+        }
+        drop(client);
+        task.await.unwrap().unwrap();
     }
 
     struct EncodingOutputLease(Arc<std::sync::atomic::AtomicBool>);
@@ -1733,21 +2013,22 @@ mod tests {
             listener,
             || StubEngine,
             ConnectionLimits {
-                ingress_memory_bytes: 512,
+                // Half is exempt (512 bytes for each of 64 connections), half is shared.
+                ingress_memory_bytes: 64 << 10,
                 ..ConnectionLimits::default()
             },
             AuthMode::Required(Arc::new(protected_test_policy())),
         ));
         let mut a = TcpStream::connect(address).await.unwrap();
         handshake(&mut a).await;
-        a.write_all(&encode_message(&[0; 500])[..502])
+        a.write_all(&encode_message(&[0; 30_000])[..30_002])
             .await
             .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let mut b = TcpStream::connect(address).await.unwrap();
                 handshake(&mut b).await;
-                b.write_all(&encode_message(&[0; 64])).await.unwrap();
+                b.write_all(&encode_message(&[0; 8_000])).await.unwrap();
                 let mut failure = Vec::new();
                 b.read_to_end(&mut failure).await.unwrap();
                 let code = decode_failure(&failure).0;
@@ -1783,9 +2064,12 @@ mod tests {
                 observed.load(std::sync::atomic::Ordering::Acquire)
             })),
         ));
+        // A small login needs no headroom; a large message before it does, and says why not.
+        login(&mut TcpStream::connect(address).await.unwrap()).await;
         let mut refused = TcpStream::connect(address).await.unwrap();
         handshake(&mut refused).await;
-        send_request(&mut refused, 0x01, vec![PackValue::Map(vec![])]).await;
+        let hello = PackValue::Map(vec![("x".into(), PackValue::String("x".repeat(20_000)))]);
+        send_request(&mut refused, 0x01, vec![hello]).await;
         let mut failure = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -1794,7 +2078,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(decode_failure(&failure).0, crate::session::MEMORY_REFUSED);
+        let (code, message) = decode_failure(&failure);
+        assert_eq!(code, crate::session::MEMORY_REFUSED);
+        assert!(message.contains("reason=ingress"), "{message}");
         available.store(4096, std::sync::atomic::Ordering::Release);
         let mut accepted = TcpStream::connect(address).await.unwrap();
         login(&mut accepted).await;

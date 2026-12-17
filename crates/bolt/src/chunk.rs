@@ -138,6 +138,9 @@ pub struct ChunkReader {
     discarding: bool,
     /// The previous message was refused: admit one small recovery message.
     recovering: bool,
+    /// Without memory, keep the message and fail with `IngressExhausted`: the caller waits and
+    /// asks again. Otherwise the message is refused and skipped.
+    pub(crate) patient: bool,
 }
 
 impl ChunkReader {
@@ -247,6 +250,13 @@ impl ChunkReader {
                             refusal = Some(lease.hint(extra));
                         }
                     }
+                    Err(_) if self.patient => {
+                        let (requested, available) = lease.hint(extra);
+                        return Err(ReadError::IngressExhausted {
+                            requested,
+                            available,
+                        });
+                    }
                     Err(_) => refusal = Some(lease.hint(extra)),
                 }
             }
@@ -267,6 +277,16 @@ impl ChunkReader {
                         let lease = lease.as_deref_mut().unwrap();
                         let overshoot = actual.saturating_sub(capacity);
                         if lease.grow(overshoot).is_err() {
+                            if self.patient {
+                                // The old buffer is gone; only the overshoot is missing.
+                                let (requested, available) = lease.hint(overshoot);
+                                lease.release(self.current_admitted);
+                                self.current_admitted = capacity;
+                                return Err(ReadError::IngressExhausted {
+                                    requested,
+                                    available,
+                                });
+                            }
                             // Keep the replacement charged until it is discarded.
                             refusal = Some(lease.hint(overshoot));
                         } else {

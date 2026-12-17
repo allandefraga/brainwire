@@ -512,7 +512,7 @@ pub(super) fn serve(
                     return;
                 }
                 let params = admission
-                    .admit(deadline)
+                    .admit(deadline, None)
                     .and_then(|()| params_from_pack(&params));
                 let (started, interrupting) = match params {
                     Err(e) => (Err(e), None),

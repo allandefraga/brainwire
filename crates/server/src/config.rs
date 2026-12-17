@@ -218,7 +218,7 @@ impl Default for ServerSection {
             max_decoded_message: ByteSize(64 << 20),
             io_timeout_ms: 300_000,
             query_timeout_ms: 30_000,
-            admission_wait_ms: 5_000,
+            admission_wait_ms: 120_000,
             // Below Docker's default 10 s stop timeout, so the drain ends first.
             shutdown_grace_ms: 8_000,
             auth_file: None,
@@ -1416,6 +1416,24 @@ pub fn memory_budget_summary(loaded: &Loaded) -> String {
     )
 }
 
+/// The smallest container that passed the mixed load of docs/memory-defaults.md ("How much
+/// memory"): 1 million nodes, 32 clients, no light query refused.
+const MEASURED_MINIMUM: u64 = 1 << 30;
+
+/// Advisory: a small server works, but heavy queries and many clients wait for a long time.
+pub fn small_memory_warning(loaded: &Loaded) -> Option<String> {
+    let limit = loaded.detected_memory.as_ref()?.bytes;
+    (limit < MEASURED_MINIMUM).then(|| {
+        format!(
+            "warning: {} MiB of memory is below the smallest size measured with many clients \
+             ({} MiB); queries will wait longer and heavy ones may be refused: see \
+             docs/memory-defaults.md",
+            limit >> 20,
+            MEASURED_MINIMUM >> 20
+        )
+    })
+}
+
 /// Advisory only: do not prevent offline inspection and recovery.
 pub fn memory_overcommit_warning(loaded: &Loaded) -> Option<String> {
     let diagnostic = memory_budget_diagnostic(loaded);
@@ -1622,6 +1640,17 @@ mod tests {
         loaded.config.memory.query = ByteSize(1);
         assert!(memory_budget_summary(&loaded).contains("configured_budget_bytes=overflow"));
         assert!(memory_overcommit_warning(&loaded).is_some());
+    }
+
+    #[test]
+    fn a_server_below_the_measured_memory_says_so() {
+        let warning = |bytes| {
+            let loaded = load_with_limit(None, &env(&[]), limit(bytes)).unwrap();
+            small_memory_warning(&loaded)
+        };
+        assert!(warning(MEASURED_MINIMUM / 2).is_some());
+        assert!(warning(MEASURED_MINIMUM).is_none());
+        assert!(small_memory_warning(&load(None, &env(&[])).unwrap()).is_none());
     }
 
     #[test]
@@ -2182,7 +2211,7 @@ mod tests {
 
     #[test]
     fn admission_wait_reads_file_and_env_and_zero_turns_it_off() {
-        assert_eq!(Config::default().server.admission_wait_ms, 5_000);
+        assert_eq!(Config::default().server.admission_wait_ms, 120_000);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("brainwire.toml");
         std::fs::write(&path, "[server]\nadmission_wait_ms=0\n").unwrap();

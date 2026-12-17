@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.41.1
+
+- **Queries queue instead of being refused.** Work without memory now waits up to
+  `server.admission_wait_ms`, whose default goes from 5,000 to 120,000. A client
+  sees a slow answer, not an error; set a lower value to be refused earlier. Time
+  in line no longer counts as execution time.
+  - Messages wait too. The first 16 KiB of a message are always read, so a small
+    query, COMMIT, ROLLBACK or RESET is no longer refused with `reason=ingress`.
+  - Autocommit reads that hold more than 1/8 of `memory.query` run two at a time.
+    One that finds no slot, or is the youngest when every query waits, gives its
+    memory back and starts again by itself, unless a row went out already.
+  - A later RUN of an open transaction no longer waits behind new queries.
+  - RESET ends the wait of the query before it.
+  - The log and `db.memory()` (`queryLongestWaitMillis`, `queriesWaiting`) show
+    how many waited, the longest wait and why.
+- **Every memory refusal has a reason.** Refused logins lacked one, and a full
+  spill disk now says `reason=spill`.
+
 ## 0.41.0
 
 - **Queries wait for memory before they are refused.** When the query pool or the

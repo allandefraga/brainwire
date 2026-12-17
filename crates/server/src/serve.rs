@@ -27,6 +27,9 @@ pub fn run(
     if let Some(warning) = config::memory_overcommit_warning(&loaded) {
         eprintln!("warning: {warning}; review explicit budgets before serving");
     }
+    if let Some(warning) = config::small_memory_warning(&loaded) {
+        eprintln!("{warning}");
+    }
     let tls = tls_acceptor(&loaded.config.server)?;
     let memory_pressure = crate::memory_pressure::PressureGuard::shared();
     eprintln!(
@@ -194,6 +197,7 @@ pub fn run(
             brainwire_bolt::server::ListenerOptions {
                 ledger: shared_admission,
                 tls,
+                ingress_wait: std::time::Duration::from_millis(loaded.config.server.admission_wait_ms),
             },
         )
         .await

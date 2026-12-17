@@ -21,7 +21,7 @@ Brainwire stores nodes and relationships in RocksDB. Run Cypher directly
 against a local graph or connect an application over Bolt. A separate virtual
 build can query mapped tables in place.
 
-> **v0.41.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
+> **v0.41.1** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
 
 ## Quickstart
 
@@ -35,7 +35,7 @@ The public image includes a small example schema. Run a Cypher query that
 creates two nodes and returns the relationship it created between them.
 
 ```sh
-BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.0 # brainwire-release-version
+BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.1 # brainwire-release-version
 docker run --rm --network none "$BRAINWIRE_IMAGE" cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
   --query "CREATE (c:Customer {entity_id:'customer-1', name:'Ada'})-[r:IN_SEGMENT]->(s:Segment {entity_id:'segment-1', name:'beta'}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment"
@@ -71,9 +71,9 @@ Use Git and Docker with Compose. On macOS, Colima can run the Docker engine.
 With Colima running, run `export DOCKER_CONTEXT=colima` first.
 
 ```sh
-git clone --branch v0.41.0 https://github.com/allandefraga/brainwire.git # brainwire-release-version
+git clone --branch v0.41.1 https://github.com/allandefraga/brainwire.git # brainwire-release-version
 cd brainwire
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.0 # brainwire-release-version
+export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.1 # brainwire-release-version
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml up --no-build --pull always --wait --wait-timeout 900
 ```
 
@@ -249,7 +249,7 @@ space, so keep the persistent volume and leave room for storage to grow.
 | --- | --- |
 | [Cypher](docs/local-cypher.md) | The engine supports a subset of Cypher. Nodes have a single label. Applications record history as events. There are no automatic revisions or `AS OF` reads. |
 | [Search](docs/fulltext.md) | Restricted BM25 searches scan document metadata to compute visible statistics. Phrase queries, stemming, fuzzy matches and native vector search are unavailable. |
-| [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Sorts, grouping and DISTINCT can spill to disk. One large `collect()` list, writes after a large MATCH and UNION results still need memory. A query waits for memory first, and [can still be refused](docs/query-allocation-guards.md#waiting-for-memory) with a retryable error. |
+| [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Sorts, grouping and DISTINCT can spill to disk. One large `collect()` list, writes after a large MATCH and UNION results still need memory. A query queues for memory first, and [can still be refused](docs/query-allocation-guards.md#waiting-for-memory) after that. |
 | [Indexes](docs/relationship-property-indexes.md) | The first valid relationship index declaration upgrades a standalone graph. Bulk loads maintain the index. Quorum replicas and older binaries reject the upgraded format. |
 | [Virtual graphs](docs/virtual-graphs.md) | Read-only on a standalone virtual build. Wide scans have a row cap. Queries with local aggregation or LIMIT can stage pages in DuckDB. Restricted aggregates require an exact ACL for remote execution. Validate against your warehouse before deployment. |
 | [Ingestion](docs/duckdb-sync.md) | Snapshot sync needs a private journal and exclusive ownership of mapped IDs. A multi-batch sync does not publish the entire graph atomically. |

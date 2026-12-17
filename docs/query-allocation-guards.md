@@ -38,22 +38,43 @@ failure still requires separate handling.
 
 ## Waiting for memory
 
-In the server, a RUN or a growing query that finds no memory waits in one line
-for `server.admission_wait_ms` (default 5,000 ms, at most 128 waiters), and never
-past its deadline or after its client left. Running queries go before new ones,
-older before younger. If every query waits, the youngest is refused so that the
-others go on. Embedded transactions do not wait.
+In the server, work that finds no memory waits for up to
+`server.admission_wait_ms` (default 120,000 ms; 0 refuses at once) instead of
+failing. Embedded transactions do not wait. The client sees a slow answer, so a
+client with its own timeout should set that above the wait, or lower the wait.
 
-A query can still be refused, always with a retryable error:
+```mermaid
+flowchart LR
+  M[Message] -->|first 16 KiB always read| R[RUN]
+  M -->|large batch| I[Waits for input memory] --> R
+  R --> G[Waits for process memory] --> X[Runs]
+  X -->|holds over 1/8 of memory.query| H{One of 2 heavy slots free?}
+  H -->|yes| X
+  H -->|no: gives its memory back| W[Waits for a slot, holding nothing] --> X
+```
 
-- **After the wait**, if memory is still short. Full sorts, large groupings and
-  big `collect()` lists from many clients at once are the first to meet it.
-- **Before the line**, with `reason=ingress`: the server reads the message first,
-  and near the process limit it refuses there without waiting. Any query can
-  meet this, also a small one.
-- **At once**, with `reason=statement_limit`, when one value such as a
-  `collect()` list is larger than `memory.query`, or many lists together are.
-  A retry does not help.
+- **Order.** Running queries go before new ones, older before younger. A later
+  RUN of an open transaction goes before every new query. COMMIT, ROLLBACK and
+  RESET never wait behind a query.
+- **Heavy reads run two at a time**, so light ones keep flowing. A query is heavy
+  once it holds more than 1/8 of `memory.query`. The server remembers its text
+  and lets it wait for a slot before it starts the next time.
+- **An autocommit read that must give way starts again by itself**, as long as no
+  row went out. So does the youngest query when every query waits. Writes and
+  open transactions are never run again and need no heavy slot.
+- **Leaving.** A query leaves the line at once when its client disconnects or
+  sends RESET, and at the client's own transaction timeout. Time in line does not
+  count as execution time (`server.query_timeout_ms`).
+
+A query can still be refused:
+
+- **After the wait**, or at once behind 128 waiters, with a retryable error and the
+  reason. A message that holds input memory waits half as long.
+- **When every query waits**, and the youngest is a write or belongs to an open
+  transaction: that one is refused with a retryable error, so the others go on.
+- **At once**, with `reason=statement_limit`, when one value such as a `collect()`
+  list does not fit `memory.query`. The code is the same, so a driver may retry
+  it, but a retry does not help: give the server more memory or ask for less.
 
 Measured on a 512 MB container with the automatic split (`memory.query` is
 64 MiB), 1 million nodes and 2 million relationships. Every client sends the
@@ -82,9 +103,15 @@ RETURN poolLimitBytes, poolReservedBytes, poolPeakBytes, poolRejections,
        processLimitBytes, processRssBytes
 ```
 
-`queryWaits`, `queryWaitMillis` and `queryWaitsRefused` count the requests that
-waited for memory, the total time they waited and those refused in the end.
-`poolRejections` counts only final refusals.
+`queryWaits`, `queryWaitMillis`, `queryLongestWaitMillis` and `queryWaitsRefused`
+count the requests that waited for memory, the total and the longest wait, and
+those refused in the end. `queriesWaiting` is how many wait now.
+`poolRejections` counts only final refusals. The server also logs waits of a
+second or more and refusals, at most every 10 seconds, with the reasons:
+`brainwire memory: queries wait for memory since start: waited=… refused=…
+longest_ms=… reason_query_pool=… reason_process_limit=… reason_heavy_slot=…`, and
+`messages wait for memory …` with `reason=ingress`. If these lines repeat, give
+the container more memory.
 
 `processLimitBytes` is the configured `memory.limit` when the process guard is
 installed. `processRssBytes` samples process resident memory when this procedure

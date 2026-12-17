@@ -1,6 +1,7 @@
 # Queries wait or use the disk before they are refused
 
-Status: in 0.41.0.
+Status: in 0.41.0. 0.41.1 adds waiting messages, slots for heavy reads and reads
+that start again: [current behaviour](../query-allocation-guards.md#waiting-for-memory).
 
 A normal query should not fail because other queries hold the memory at that
 moment, or because its result is larger than `memory.query`. Today it does, at
@@ -147,8 +148,8 @@ so, with the limit, instead of `query allocation guard exceeded`.
 | Process memory still short after the wait | Any query while RSS is near `memory.limit` | M, `process_limit` |
 | No RSS sample | Any new RUN while the monitor fails | M, `process_monitor` |
 | Container at 95% after the wait | Any new RUN | M, `cgroup` |
-| Input pool full, or the process near `memory.limit`, while a message is read | A large message (parameters) beside others; near the limit, any query: it has not reached the line yet | M, `ingress` |
-| Spill cap or spill disk full | A sort, group-by or `DISTINCT` that needs more than `server.query_spill_mib`, alone or with others | M, no reason |
+| Input pool full, or the process near `memory.limit`, after the wait | A message over 16 KiB (parameters) beside others, or one larger than the pool | M, `ingress` |
+| Spill cap or spill disk full | A sort, group-by or `DISTINCT` that needs more than `server.query_spill_mib`, alone or with others | M, `spill` |
 | Volume nearly full | COMMIT with changes | `General.DiskSpaceExhausted` |
 | Virtual graph memory or spill | A source query larger than DuckDB's limits, a scan over the row or byte cap | virtual graph codes |
 | Time | Any query past its deadline | `ExecutionTimedOut` |

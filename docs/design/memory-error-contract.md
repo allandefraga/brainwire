@@ -24,12 +24,13 @@ so the caller may retry it. The message ends with a machine-readable hint:
 | `process_limit` | process headroom is insufficient or its sample expired during execution | back off; investigate server memory and monitoring |
 | `process_monitor` | a new RUN cannot get a recent process RSS sample | retry later; investigate process memory monitoring |
 | `cgroup` | container working set at 95% | back off; the whole server is busy |
-| `ingress` | the message did not fit the shared Bolt input pool or the process headroom while it was read; near the process limit this can be any query | retry later; send a smaller message if it is large |
+| `ingress` | a message over 16 KiB did not fit the shared Bolt input pool or the process headroom after the wait, or is larger than the pool | retry later; send a smaller message if it is large |
+| `spill` | the spill space cap or the disk is full | raise `server.query_spill_mib`, free the disk, or ask for less |
 
 The server first waits for memory, up to `server.admission_wait_ms` (default
-5,000; 0 turns waiting off) and never past the query's deadline. It does not
-wait for a `statement_limit` (the request is larger than the pool) or for
-`ingress`. See [waiting and spilling](2026-12-17-queries-wait-for-memory.md).
+120,000; 0 turns waiting off) and never past the client's transaction timeout. It
+does not wait for a `statement_limit` (the request is larger than the pool) or for
+`spill`. See [what waits and in which order](../query-allocation-guards.md#waiting-for-memory) and [waiting and spilling](2026-12-17-queries-wait-for-memory.md).
 
 Bolt drivers can retry transient errors inside managed transactions; that is safe
 here because of the rollback guarantee. A client that wants to size its next

@@ -177,7 +177,14 @@ charged PackStream storage. Fragmented input reserves the planned buffer
 capacity, including geometric growth slack. During a reallocation it reserves
 both the old and replacement capacity, then releases the old charge after
 growth succeeds. This can refuse a batch whose logical payload would fit but
-whose temporary allocation overlap would not. A request that cannot fit returns
+whose temporary allocation overlap would not.
+
+The first 16 KiB of each message are outside this accounting, so RUN, COMMIT,
+ROLLBACK and RESET are read under any memory pressure, also before
+authentication. A connection reads one message at a time and there are at most 64
+connections, so this is at most 1 MiB, and the pool is smaller by that amount:
+both together stay inside `memory.ingress`. Beyond that a message waits for
+memory, in order, for up to `server.admission_wait_ms`. A request that cannot fit returns
 `Neo.TransientError.General.MemoryPressure` with `reason=ingress` and a size
 hint before it reaches the engine. A logged-on session stays open: the rest of
 the message is skipped, its transaction is rolled back and RESET recovers it;

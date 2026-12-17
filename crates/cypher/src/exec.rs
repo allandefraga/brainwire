@@ -465,6 +465,10 @@ pub struct QueryTransaction<'db> {
     attachments: Option<Box<dyn hybrid::Attachments>>,
     /// The session's cancellation flag during a lazy RUN: it interrupts hybrid fragments.
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The only RUN of this transaction commits with it (autocommit).
+    autocommit: bool,
+    /// Names the text of the current RUN among the heavy ones.
+    text: u64,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -509,6 +513,8 @@ impl<'db> QueryTransaction<'db> {
             checkpoint_dir: None,
             attachments: None,
             cancellation: None,
+            autocommit: false,
+            text: 0,
         })
     }
 
@@ -592,6 +598,27 @@ impl<'db> QueryTransaction<'db> {
     pub fn watch_client(&self, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         if let Some(reservation) = &self.reservation {
             reservation.watch_client(gone);
+        }
+    }
+
+    /// This transaction has one RUN, which no other statement depends on. A read of it that
+    /// must give its memory to others then starts again by itself instead of failing.
+    pub fn autocommit(mut self) -> Self {
+        self.autocommit = true;
+        self
+    }
+
+    /// The memory gate of a later RUN of this open transaction: it holds what others may need,
+    /// so it goes before every new query. `attempt` is `Ok` once the gate is open.
+    pub fn wait_at_gate<E>(
+        &self,
+        deadline: Option<std::time::Instant>,
+        gone: &dyn Fn() -> bool,
+        mut attempt: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        match &self.reservation {
+            Some(reservation) => reservation.wait_at_gate(deadline, gone, attempt),
+            None => attempt(),
         }
     }
 
@@ -762,6 +789,16 @@ impl<'db> QueryTransaction<'db> {
         cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
         rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool,
     ) -> Result<LazyRun, ExecError> {
+        // A RUN may start again until its first row goes out; its columns go out once.
+        let reservation = self.reservation.clone();
+        let mut told = None;
+        let fields: &mut dyn FnMut(&[String]) -> bool =
+            &mut |columns| *told.get_or_insert_with(|| fields(columns));
+        let rows: &mut dyn FnMut(Vec<Out>, usize, QueryOutputLease) -> bool =
+            &mut |row, bytes, lease| {
+                let whole = reservation.as_ref().is_none_or(|own| own.settle());
+                whole && rows(row, bytes, lease)
+            };
         // Either the whole-query statement or the stored executor streams; one borrows the sinks.
         let sinks = std::cell::RefCell::new((fields, rows));
         let mut whole = |run: &hybrid::Run,
@@ -802,6 +839,8 @@ impl<'db> QueryTransaction<'db> {
                     // The result did not fit in memory: the client reads it from disk.
                     if fields(&part.columns) {
                         let ctx = env.ctx(txn);
+                        // A slow client must not keep what the sort or grouping used.
+                        env.budget.trim();
                         let streamed = run::stream_tail_leased(&ctx, env, part, start, input, rows);
                         if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
                             streamed?;
@@ -869,7 +908,7 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         access: QueryAccess,
         whole: Option<Whole<'_, T>>,
-        finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
+        finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
@@ -887,6 +926,12 @@ impl<'db> QueryTransaction<'db> {
             return Err(error);
         }
         let source_bytes = query.len();
+        self.text = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            query.hash(&mut hasher);
+            hasher.finish()
+        };
         match parse(query) {
             Ok(query) => {
                 if let Err(error) = access.authorize(&query) {
@@ -988,8 +1033,8 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
         explain: bool,
-        whole: Option<Whole<'_, T>>,
-        finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
+        mut whole: Option<Whole<'_, T>>,
+        mut finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
@@ -1055,49 +1100,90 @@ impl<'db> QueryTransaction<'db> {
         let query = expanded.as_ref().unwrap_or(query);
         // Refusals first, then the attached graph's grant and availability: a reader without
         // the grant learns nothing about it, and a query naming it never matches nothing.
-        let checked = run.as_ref().map_or(Ok(()), |r| {
-            hybrid::check_predicates(r, &self.catalog, query)?;
-            hybrid::check_catalog_change(r, query, params)?;
-            if hybrid::touches(r, &self.catalog, query) {
-                hybrid::check_touched(r, &self.catalog, query)?;
-            }
-            Ok(())
+        let mut checked = run.as_ref().and_then(|r| {
+            let check = || {
+                hybrid::check_predicates(r, &self.catalog, query)?;
+                hybrid::check_catalog_change(r, query, params)?;
+                if hybrid::touches(r, &self.catalog, query) {
+                    hybrid::check_touched(r, &self.catalog, query)?;
+                }
+                Ok(())
+            };
+            check().err()
         });
-        let result = match &run {
-            _ if checked.is_err() => Err(checked.expect_err("checked above")),
-            Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => match whole {
-                // A lazy RUN streams the statement as a plain virtual graph does.
-                Some(stream) => stream(r, query, params, limits, self.reservation.as_ref()),
-                None => hybrid::run_whole(
-                    r,
-                    query,
-                    params,
-                    limits,
-                    self.reservation.as_ref(),
-                    self.cancellation.clone(),
-                )
-                .map(T::from_output),
-            }
-            .map(|output| (output, false)),
-            _ => run
-                .as_ref()
-                .map_or(Ok(()), |r| hybrid::check_writes(r, &self.catalog, query))
-                .and_then(|()| {
-                    execute_clauses_with(
-                        self.txn.as_mut().expect("active transaction"),
-                        &self.catalog,
-                        query,
-                        params,
-                        limits,
-                        source_bytes,
-                        self.reservation.as_ref(),
-                        self.visibility.as_ref(),
-                        self.checkpoint_dir.as_deref(),
-                        (run.as_ref(), explain, self.cancellation.clone()),
-                        finish,
+        let again = self.autocommit
+            && !self.wrote
+            && run.is_none()
+            && !explain
+            && query
+                .clauses
+                .iter()
+                .chain(query.unions.iter().flat_map(|(_, part)| part))
+                .all(|clause| {
+                    matches!(
+                        clause,
+                        Clause::Match { .. }
+                            | Clause::Unwind { .. }
+                            | Clause::With(_)
+                            | Clause::Return(_)
                     )
-                }),
+                });
+        let reservation = self.reservation.clone().expect("active transaction");
+        reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
+        let until = std::time::Instant::now() + reservation.patience();
+        let cancelled = || {
+            self.cancellation
+                .as_ref()
+                .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire))
         };
+        let result = loop {
+            if let Err(error) = reservation.wait_turn(until, &cancelled) {
+                break Err(error);
+            }
+            let result = match &run {
+                _ if checked.is_some() => Err(checked.take().expect("checked above")),
+                Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
+                    match whole.as_mut() {
+                        // A lazy RUN streams the statement as a plain virtual graph does.
+                        Some(stream) => stream(r, query, params, limits, self.reservation.as_ref()),
+                        None => hybrid::run_whole(
+                            r,
+                            query,
+                            params,
+                            limits,
+                            self.reservation.as_ref(),
+                            self.cancellation.clone(),
+                        )
+                        .map(T::from_output),
+                    }
+                    .map(|output| (output, false))
+                }
+                _ => run
+                    .as_ref()
+                    .map_or(Ok(()), |r| hybrid::check_writes(r, &self.catalog, query))
+                    .and_then(|()| {
+                        execute_clauses_with(
+                            self.txn.as_mut().expect("active transaction"),
+                            &self.catalog,
+                            query,
+                            params,
+                            limits,
+                            source_bytes,
+                            self.reservation.as_ref(),
+                            self.visibility.as_ref(),
+                            self.checkpoint_dir.as_deref(),
+                            (run.as_ref(), explain, self.cancellation.clone()),
+                            &mut finish,
+                        )
+                    }),
+            };
+            if !reservation.start_again(until) {
+                break result;
+            }
+        };
+        let whole = reservation.end_run(result.is_ok());
+        let result = result.and_then(|output| whole.map(|()| output));
+        drop(reservation);
         self.attachments = run.map(hybrid::Run::into_inner);
         match result {
             Ok((output, wrote)) => {
@@ -1351,7 +1437,8 @@ pub fn run_catalog_query(
     }
     let cancellation = budget.cancellation();
     transaction.run_authorized(query, params, access, None, |txn, env, plan| {
-        env.budget.set_cancellation(cancellation);
+        env.budget
+            .set_cancellation(std::sync::Arc::clone(&cancellation));
         run::execute(txn, env, plan)
     })
 }

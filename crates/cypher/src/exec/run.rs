@@ -885,11 +885,12 @@ fn write_placed(run: &mut spill::Writer, (order, position, row): &Placed) -> Res
     run.record(|out| {
         spill::put_vals(out, order);
         spill::put_u64(out, *position);
-        spill::put_vals(out, row);
-    })
+    })?;
+    run.record(|out| spill::put_vals(out, row))
 }
 
-/// Merges sorted runs, one row of each in memory. Its files go when it is dropped.
+/// Merges sorted runs: the next sort key of each is in memory, and one row. A row can be large
+/// (a `collect()` list), so 32 of them may not fit. Its files go when it is dropped.
 pub(super) struct Merge {
     heads: Vec<(spill::Decoder, Placed)>,
     _runs: Vec<spill::Run>,
@@ -910,7 +911,7 @@ impl Merge {
         let mut heads = Vec::with_capacity(runs.len());
         for run in &runs {
             let mut input = run.reader()?;
-            if let Some(row) = read_placed(budget, &mut input)? {
+            if let Some(row) = read_key(budget, &mut input)? {
                 heads.push((input, row));
             }
         }
@@ -932,14 +933,24 @@ impl Merge {
         let Some(first) = first else {
             // Nothing more is read: give back what the rest would still hold.
             for (_, row) in self.heads.drain(..) {
-                budget.release(placed_bytes(&row));
+                budget.release(budget::Budget::row_bytes(&row.0));
             }
             budget.release(std::mem::take(&mut self.buffers));
             return Ok(None);
         };
         self.left -= 1;
-        budget.release(placed_bytes(&self.heads[first].1));
-        let next = read_placed(budget, &mut self.heads[first].0)?;
+        let (input, (_, _, row)) = &mut self.heads[first];
+        let Some(record) = input.next_record()? else {
+            return Err(ExecError::Spill("truncated sorted run".into()));
+        };
+        *row = spill::Cursor(&record).vals()?;
+        drop(record);
+        let bytes = budget::Budget::row_bytes(row);
+        budget.retain(bytes)?;
+        budget.release(bytes);
+        let (order, _, _) = &self.heads[first].1;
+        budget.release(budget::Budget::row_bytes(order));
+        let next = read_key(budget, &mut self.heads[first].0)?;
         Ok(Some(match next {
             Some(next) => std::mem::replace(&mut self.heads[first].1, next),
             None => self.heads.swap_remove(first).1,
@@ -947,17 +958,15 @@ impl Merge {
     }
 }
 
-fn read_placed(
-    budget: &Budget<'_>,
-    input: &mut spill::Decoder,
-) -> Result<Option<Placed>, ExecError> {
+/// The sort key and position of the next row; the row itself is the record after it.
+fn read_key(budget: &Budget<'_>, input: &mut spill::Decoder) -> Result<Option<Placed>, ExecError> {
     let Some(record) = input.next_record()? else {
         return Ok(None);
     };
     let mut cursor = spill::Cursor(&record);
-    let row = (cursor.vals()?, cursor.u64()?, cursor.vals()?);
-    budget.retain(placed_bytes(&row))?;
-    Ok(Some(row))
+    let key = (cursor.vals()?, cursor.u64()?, vec![]);
+    budget.retain(budget::Budget::row_bytes(&key.0))?;
+    Ok(Some(key))
 }
 
 /// What a blocking operator hands to the next one.
