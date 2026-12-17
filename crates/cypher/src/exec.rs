@@ -465,8 +465,10 @@ pub struct QueryTransaction<'db> {
     attachments: Option<Box<dyn hybrid::Attachments>>,
     /// The session's cancellation flag during a lazy RUN: it interrupts hybrid fragments.
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    /// The only RUN of this transaction commits with it (autocommit).
-    autocommit: bool,
+    /// Opened for reading only.
+    read_only: bool,
+    /// No RUN executed yet.
+    fresh: bool,
     /// Names the text of the current RUN among the heavy ones.
     text: u64,
 }
@@ -513,7 +515,8 @@ impl<'db> QueryTransaction<'db> {
             checkpoint_dir: None,
             attachments: None,
             cancellation: None,
-            autocommit: false,
+            read_only: false,
+            fresh: true,
             text: 0,
         })
     }
@@ -617,10 +620,10 @@ impl<'db> QueryTransaction<'db> {
         }
     }
 
-    /// This transaction has one RUN, which no other statement depends on. A read of it that
-    /// must give its memory to others then starts again by itself instead of failing.
-    pub fn autocommit(mut self) -> Self {
-        self.autocommit = true;
+    /// This transaction only reads. Any RUN of it that must give its memory to others starts
+    /// again by itself instead of failing; otherwise only the first RUN does, if it reads.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
         self
     }
 
@@ -1127,7 +1130,10 @@ impl<'db> QueryTransaction<'db> {
             };
             check().err()
         });
-        let again = self.autocommit
+        // The snapshot stays, and nothing of this transaction is in it: a read that starts
+        // again reads the same.
+        let first = std::mem::take(&mut self.fresh);
+        let again = (first || self.read_only)
             && !self.wrote
             && run.is_none()
             && !explain

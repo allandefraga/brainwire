@@ -59,13 +59,18 @@ flowchart LR
 - **Heavy reads run two at a time**, so light ones keep flowing. A query is heavy
   once it holds more than 1/8 of `memory.query` or writes to disk. The server remembers its text
   and lets it wait for a slot before it starts the next time.
-- **An autocommit read that must give way starts again by itself**, as long as no
-  row went out. So does the youngest query when every query waits. Writes and
-  open transactions are never run again and need no heavy slot.
+- **A read that must give way starts again by itself**, as long as no row of it
+  went out, on the same snapshot. So does the youngest query when every query waits.
+  This holds for autocommit, `execute_read`, `execute_query` and every RUN of a
+  transaction opened with access mode READ. A write, and a later RUN of a
+  transaction opened for writing, runs once and needs no heavy slot.
 - **A heavy read does not hold up the others.** One that waits for 2.5 seconds with
   other queries behind it, for example because slow clients still read their
   results, gives its memory back and starts again too. After that it waits until
   three quarters of `memory.query` are free, so that it does not lose its work twice.
+  A transaction that stays open after a large RUN keeps its memory until its next
+  read, COMMIT or ROLLBACK; with more than a quarter of `memory.query` it keeps such
+  reads waiting. Close transactions soon, and give them a timeout.
 - **Leaving.** A query leaves the line at once when its client disconnects or
   sends RESET, and at the client's own transaction timeout, which answers
   `Neo.ClientError.Statement.ExecutionTimedOut` (not retryable). Time in line does not

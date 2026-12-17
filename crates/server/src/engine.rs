@@ -625,8 +625,8 @@ fn worker(
                     }
                 };
                 transaction.watch_client(Arc::clone(&admission.gone));
-                if autocommit {
-                    transaction = transaction.autocommit();
+                if read_only {
+                    transaction = transaction.read_only();
                 }
                 if let Some(deadline) = deadline {
                     transaction = transaction.with_deadline(deadline);

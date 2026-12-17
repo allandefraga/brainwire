@@ -68,14 +68,17 @@ enum Short {
     Heavy,
 }
 /// The slots of heavy queries and who waits for one, the oldest transaction first. A waiter
-/// here holds no query memory, so it cannot starve the ones that run.
+/// here holds no query memory (see [`IDLE_SHARE`]), so it cannot starve the ones that run.
 #[derive(Default)]
 struct Heavy {
     running: usize,
     places: BTreeSet<(u64, u64)>,
     texts: std::collections::VecDeque<u64>,
 }
-/// The RUN runs once: a write, part of an open transaction, or a row of it went out.
+/// Results of earlier RUNs that a transaction may hold while it waits for a slot: 1/1024 of the
+/// pool, so 64 of them leave the two that run 15/16 of it.
+const IDLE_SHARE: usize = 1024;
+/// The RUN runs once: a write, a later RUN of a transaction that may write, or a row went out.
 const ONCE: u8 = 0;
 /// It may still start again from nothing.
 const MAY_AGAIN: u8 = 1;
@@ -555,7 +558,8 @@ impl Reservation {
             turn: Arc::clone(&self.turn),
         }))
     }
-    /// A RUN begins. `text`: it may start again from nothing, and this names the query.
+    /// A RUN begins. `text`: it may start again from nothing, and this names the query. What
+    /// this transaction kept for earlier RUNs goes back first: nothing was written.
     pub(super) fn begin_run(&self, text: Option<u64>, end: Option<Instant>) {
         let turn = &self.turn;
         turn.waited.store(0, Ordering::Relaxed);
@@ -565,7 +569,12 @@ impl Reservation {
         if let Some(end) = end {
             let _ = turn.end.set(end);
         }
-        let again = text.is_some() && self.pool.patience().is_some();
+        if text.is_some() {
+            self.give_back(self.bytes.load(Ordering::Relaxed));
+        }
+        let again = text.is_some()
+            && self.pool.patience().is_some()
+            && turn.bytes.load(Ordering::Relaxed) <= self.pool.limit / IDLE_SHARE;
         turn.again
             .store(if again { MAY_AGAIN } else { ONCE }, Ordering::Release);
     }
@@ -639,6 +648,7 @@ impl Reservation {
         }
         let need = need.clamp(self.pool.limit / HEAVY_SHARE, self.pool.limit / 4 * 3);
         let until = turn.end.get().map_or(until, |end| until.min(*end));
+        let _parked = Parked::new(&self.pool, turn.bytes.load(Ordering::Relaxed));
         let place = (self.age, line.joined.fetch_add(1, Ordering::Relaxed) as u64);
         let full = heavy.places.len() >= MAX_WAITERS;
         heavy.places.insert(place);
@@ -2786,6 +2796,42 @@ mod tests {
         let soon = Instant::now() + Duration::from_secs(30);
         own.wait_turn(soon, &|| false).unwrap();
         last.spilled().unwrap();
+    }
+
+    #[test]
+    fn a_later_read_of_a_transaction_waits_for_a_slot_holding_nothing() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let heavy = [0; HEAVY_SLOTS].map(|_| patient(&pool, None));
+        for read in &heavy {
+            let own = read.reservation.as_deref().unwrap();
+            own.begin_run(Some(7), None);
+            read.spilled().unwrap();
+        }
+        let open = Reservation::new(Arc::clone(&pool));
+        let gone = Arc::new(AtomicBool::new(false));
+        open.watch_client(Arc::clone(&gone));
+        open.begin_run(Some(8), None);
+        open.grow_to(10).unwrap();
+        open.end_run(true).unwrap();
+        // It keeps that until the next RUN, which does not need it.
+        assert_eq!(pool.usage().reserved_bytes, 10);
+        open.begin_run(Some(7), None);
+        assert_eq!(pool.usage().reserved_bytes, 0);
+        let wait = || open.wait_turn(Instant::now() + Duration::from_secs(30), &|| false);
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(wait);
+            until(|| pool.usage().waiting == 1);
+            gone.store(true, Ordering::Release);
+            assert!(waits.join().unwrap().is_err());
+        });
+        assert_eq!(pool.usage().waiting, 0);
+        // A result of an earlier RUN that the client still reads: this one runs once.
+        let result = open.reserve_output(10, 100).unwrap();
+        open.begin_run(Some(7), None);
+        wait().unwrap();
+        assert!(!open.start_again(Instant::now() + Duration::from_secs(30)));
+        drop(result);
     }
 
     #[test]

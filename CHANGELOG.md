@@ -8,10 +8,11 @@
   in line no longer counts as execution time.
   - Messages wait too. The first 16 KiB of a message are always read, so a small
     query, COMMIT, ROLLBACK or RESET is no longer refused with `reason=ingress`.
-  - Autocommit reads that hold more than 1/8 of `memory.query`, or write to disk,
+  - Reads that hold more than 1/8 of `memory.query`, or write to disk,
     run two at a time, so light queries keep flowing beside many heavy ones.
     One that finds no slot, or is the youngest when every query waits, gives its
-    memory back and starts again by itself, unless a row went out already.
+    memory back and starts again by itself, unless a row went out already. This
+    covers autocommit, `execute_read`, `execute_query` and READ transactions.
   - A heavy read that waits for more than 2.5 seconds gives way to the queries
     behind it, so slow clients that still read results no longer stop the rest.
   - A later RUN of an open transaction no longer waits behind new queries.
@@ -23,7 +24,8 @@
 - **Grouped `collect()` lists larger than memory together are answered**, as long as
   each list fits. The merge of parallel workers counted their memory twice and
   never moved it to disk, and the last merge kept one list of every disk run in
-  memory.
+  memory. One `collect()` of everything is still one value, and must fit in
+  `memory.query`; it is refused at once with `reason=statement_limit`.
 - **Paging a label by node id reads only the page.** `MATCH (n:L) WHERE id(n) > $last
   … ORDER BY id(n) LIMIT k` starts after `$last` and stops after `k` rows, in
   storage order; it read and sorted the whole label. Pages by `entity_id` keep
