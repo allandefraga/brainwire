@@ -249,7 +249,7 @@ space, so keep the persistent volume and leave room for storage to grow.
 | --- | --- |
 | [Cypher](docs/local-cypher.md) | The engine supports a subset of Cypher. Nodes have a single label. Applications record history as events. There are no automatic revisions or `AS OF` reads. |
 | [Search](docs/fulltext.md) | Restricted BM25 searches scan document metadata to compute visible statistics. Phrase queries, stemming, fuzzy matches and native vector search are unavailable. |
-| [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Grouping, DISTINCT and top-k can spill to disk. A single large group, WITH intermediates and the final result still need memory. |
+| [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Sorts, grouping and DISTINCT can spill to disk. One large `collect()` list, writes after a large MATCH and UNION results still need memory. A query waits for memory first, and [can still be refused](docs/query-allocation-guards.md#waiting-for-memory) with a retryable error. |
 | [Indexes](docs/relationship-property-indexes.md) | The first valid relationship index declaration upgrades a standalone graph. Bulk loads maintain the index. Quorum replicas and older binaries reject the upgraded format. |
 | [Virtual graphs](docs/virtual-graphs.md) | Read-only on a standalone virtual build. Wide scans have a row cap. Queries with local aggregation or LIMIT can stage pages in DuckDB. Restricted aggregates require an exact ACL for remote execution. Validate against your warehouse before deployment. |
 | [Ingestion](docs/duckdb-sync.md) | Snapshot sync needs a private journal and exclusive ownership of mapped IDs. A multi-batch sync does not publish the entire graph atomically. |

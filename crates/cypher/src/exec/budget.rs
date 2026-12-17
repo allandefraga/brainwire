@@ -24,7 +24,7 @@ const WAIT_POLL: Duration = Duration::from_millis(50);
 /// A coordinator taking over its finished workers looks blocked for a moment.
 const STALL_GRACE: Duration = Duration::from_millis(20);
 
-/// The line of queries waiting for memory (docs/design/2026-12-17-no-refusal-queries.md).
+/// The line of queries waiting for memory (docs/design/2026-12-17-queries-wait-for-memory.md).
 #[derive(Default)]
 struct Line {
     /// How long one RUN may wait; unset or zero refuses at once.

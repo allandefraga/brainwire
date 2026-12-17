@@ -8,6 +8,12 @@
   never past its timeout and not after its client left. `db.memory()` adds
   `queryWaits`, `queryWaitMillis` and `queryWaitsRefused`; `poolRejections` counts
   only final refusals.
+  **Known limits:** a query is still refused, with a retryable error, when memory
+  is short after the wait. `reason=ingress` comes while the message is read,
+  before the line, so it does not wait. Full sorts, large groupings and big
+  `collect()` lists from many clients can exhaust a small server: on 512 MB, with
+  1 million nodes and a heavy mix, 1, 8 and 32 clients got 8 of 11, 55 of 88 and
+  98 of 352 queries answered ([table](docs/query-allocation-guards.md#waiting-for-memory)).
 - **`ORDER BY` without `LIMIT` sorts on disk** when it outgrows `memory.query`, and
   such results, also of large group-bys and `DISTINCT`, are streamed to the client.
 - **A `collect()` list that cannot fit in memory** is refused with an error that

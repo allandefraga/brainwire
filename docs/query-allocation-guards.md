@@ -43,7 +43,34 @@ for `server.admission_wait_ms` (default 5,000 ms, at most 128 waiters), and neve
 past its deadline or after its client left. Running queries go before new ones,
 older before younger. If every query waits, the youngest is refused so that the
 others go on. Embedded transactions do not wait.
-([design](design/2026-12-17-no-refusal-queries.md))
+
+A query can still be refused, always with a retryable error:
+
+- **After the wait**, if memory is still short. Full sorts, large groupings and
+  big `collect()` lists from many clients at once are the first to meet it.
+- **Before the line**, with `reason=ingress`: the server reads the message first,
+  and near the process limit it refuses there without waiting. Any query can
+  meet this, also a small one.
+- **At once**, with `reason=statement_limit`, when one value such as a
+  `collect()` list is larger than `memory.query`, or many lists together are.
+  A retry does not help.
+
+Measured on a 512 MB container with the automatic split (`memory.query` is
+64 MiB), 1 million nodes and 2 million relationships. Every client sends the
+same 11 queries once: seven light ones and four heavy ones (a sort of all nodes, a
+grouping with almost a million groups, 50 `collect()` lists, and one list of
+every id).
+
+| Clients | Answered | Refused |
+|---|---|---|
+| 1 | 8 of 11 | 3: the grouping and both `collect()` queries |
+| 8 | 55 of 88 | 33 |
+| 32 | 98 of 352 | 254, light queries too |
+
+No answer was wrong. So 512 MB suits light queries from a few clients; give the
+server more memory for heavy queries or many clients, and retry with back-off
+(a managed transaction does).
+([design](design/2026-12-17-queries-wait-for-memory.md))
 
 ## Observe the running server
 
