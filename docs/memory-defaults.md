@@ -117,30 +117,44 @@ Measured with 0.41.1, the automatic split, 4 CPUs, 1 million nodes and 2 million
 relationships. Every client sends the same 11 queries once, all clients at the same
 time: seven light ones (point reads, hops, counts, a small grouping) and four heavy
 ones (a sort of all nodes, a grouping with almost a million groups, 50 `collect()`
-lists, and one list of every id).
+lists, and one list of every id). Clients use `execute_read` and READ transactions
+(45% each) and autocommit (10%), with driver retries off.
 
-| Container | Clients | Answered | Light: median, worst | Heavy: worst |
-| --- | --- | --- | --- | --- |
-| 512 MiB | 1 | 10 of 11 | 0.3 s, 0.3 s | 17 s |
-| 512 MiB | 8 | 80 of 88 | 0.6 s, 2.4 s | 45 s |
-| 512 MiB | 32 | 311 of 352 | 0.7 s, 3.1 s | 130 s |
-| 1 GiB | 1 | 11 of 11 | 0.2 s, 0.2 s | 12 s |
-| 1 GiB | 8 | 88 of 88 | 0.7 s, 1.1 s | 52 s |
-| 1 GiB | 32 | 352 of 352 | 0.8 s, 2.3 s | 165 s |
+| Container | Clients | Answered | Light reply: median, worst | Heavy in line: median, worst | Written to disk |
+| --- | --- | --- | --- | --- | --- |
+| 512 MiB | 1 | 10 of 11 | 0.1 s, 0.1 s | 0 s, 0 s | 0.4 GiB |
+| 512 MiB | 8 | 80 of 88 | 0.4 s, 1.1 s | 5 s, 21 s | 3.8 GiB |
+| 512 MiB | 32 | 320 of 352 | 0.5 s, 6.0 s | 45 s, 83 s | 15 GiB |
+| 512 MiB | 64 | 640 of 704 | 0.4 s, 5.7 s | 110 s, 131 s | 31 GiB |
+| 1 GiB | 1 | 11 of 11 | 0.1 s, 0.1 s | 0 s, 0 s | 0.3 GiB |
+| 1 GiB | 8 | 88 of 88 | 0.4 s, 1.3 s | 3 s, 10 s | 3.0 GiB |
+| 1 GiB | 32 | 352 of 352 | 0.5 s, 2.5 s | 43 s, 60 s | 12 GiB |
+| 1 GiB | 64 | 704 of 704 | 0.5 s, 5.7 s | 101 s, 140 s | 24 GiB |
+| 2 GiB | 1 | 11 of 11 | 0.2 s, 0.2 s | 0 s, 0 s | 0.4 GiB |
+| 2 GiB | 8 | 88 of 88 | 0.5 s, 1.0 s | 4 s, 15 s | 2.9 GiB |
+| 2 GiB | 32 | 352 of 352 | 0.4 s, 2.8 s | 36 s, 50 s | 11 GiB |
+| 2 GiB | 64 | 704 of 704 | 0.4 s, 4.9 s | 85 s, 101 s | 22 GiB |
 
-No answer was wrong. The median is that of the slowest light query. No light query
-was refused. At 512 MiB the list of every id is always refused, because one list must
-fit `memory.query`; at 1 GiB it fits, but not with 10% more nodes. With 32 clients at
-512 MiB, 9 of the other 96 heavy queries also waited too long (none in an earlier run,
-where one light query took 62 s). The server was also
-killed four times under load: every acknowledged write was there after each start.
+No answer was wrong, and no container was killed for memory. The light reply median
+is that of the slowest light query. Light queries do not wait in the heavy line.
+At 512 MiB the only refusal is the list of every id, every time, with
+`reason=statement_limit`: one list must fit `memory.query`. At 1 GiB it fits, but
+not with 10% more nodes.
+
+Heavy queries wait for one of two slots, so with many clients they wait long:
+the slowest waited 140 s, well inside the default `server.admission_wait_ms` of
+15 minutes. A client that gives up first, through its own transaction timeout or by
+closing the connection, leaves the line at once; a timeout ends with
+`Neo.ClientError.Statement.ExecutionTimedOut`, never a memory error. With 32 clients
+at 512 MiB and a transaction timeout of 28.5 s, 66 of the 128 heavy queries ended
+that way and light queries still answered within 2.1 s. Large sorts and groupings
+spill to the data directory: keep a few times the table's "Written" free there.
 
 - **512 MiB** is the smallest size that we tested; the server warns at startup below
-  it. Light queries are fast, heavy ones are slow with many clients.
-- **1 GiB** is a better start if heavy queries are common.
-- With 32 clients that all send heavy queries, some wait for almost the whole
-  `server.admission_wait_ms`. More data or more clients of that kind need more memory
-  or a longer wait; otherwise the last ones are refused.
+  it. Light queries stay fast; heavy ones queue.
+- **1 GiB** is a better start if one list can hold every id of a label.
+- More heavy clients make the line longer, not the memory larger. Give clients a
+  timeout that fits the line, or more memory.
 
 ## Check the container before increasing load
 
