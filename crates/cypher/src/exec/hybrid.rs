@@ -4680,6 +4680,7 @@ fn access_detail(a: &Access) -> String {
         Access::IndexRange { field, .. } => format!("IndexRange({field})"),
         Access::IndexPrefix(field, _) => format!("IndexPrefix({field})"),
         Access::NodeId(_) => "NodeId".into(),
+        Access::IdRange(_) => "IdRange".into(),
     }
 }
 

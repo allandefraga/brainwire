@@ -233,3 +233,129 @@ fn unlabelled_limit_does_not_materialize_a_later_large_node() {
         Err(ExecError::MemoryLimit { .. })
     ));
 }
+
+fn int(out: &Out) -> i64 {
+    match out {
+        Out::Value(Value::Int(value)) => *value,
+        other => panic!("unexpected number: {other:?}"),
+    }
+}
+
+#[test]
+fn pages_by_node_id_match_a_full_sort_with_acl_filters_and_deletes() {
+    let (_directory, database) = setup();
+    for (filter, order) in [
+        ("id(n) > $after", "id(n)"),
+        ("$after < id(n) AND n.entity_id ENDS WITH '4'", "i"),
+        ("id(n) >= $after + 1", "i"),
+    ] {
+        let all = restricted(
+            &database,
+            &format!(
+                "MATCH (n:Doc) WHERE {filter} RETURN id(n) AS i, n.entity_id AS e ORDER BY {order}"
+            ),
+            &BTreeMap::from([("after".into(), Value::Int(-1))]),
+        );
+        let query = format!(
+            "MATCH (n:Doc) WHERE {filter} RETURN id(n) AS i, n.entity_id AS e ORDER BY {order} LIMIT 70"
+        );
+        let plan = format!(
+            "{:?}",
+            restricted(
+                &database,
+                &format!("EXPLAIN {query}"),
+                &BTreeMap::from([("after".into(), Value::Int(-1))])
+            )
+        );
+        assert!(plan.contains("IdRange"), "{plan}");
+        let (mut after, mut seen) = (-1, vec![]);
+        loop {
+            let rows = restricted(
+                &database,
+                &query,
+                &BTreeMap::from([("after".into(), Value::Int(after))]),
+            );
+            let Some(last) = rows.last() else { break };
+            after = int(&last[0]);
+            seen.extend(rows);
+        }
+        assert!(seen.len() > 70);
+        assert_eq!(seen, all);
+    }
+    // The last row of a page, the next one and an earlier one are deleted before the next page.
+    let page = |after: i64| {
+        restricted(
+            &database,
+            "MATCH (n:Doc) WHERE id(n) > $after RETURN id(n) AS i ORDER BY i LIMIT 70",
+            &BTreeMap::from([("after".into(), Value::Int(after))]),
+        )
+        .iter()
+        .map(|row| int(&row[0]))
+        .collect::<Vec<_>>()
+    };
+    let first = page(-1);
+    let second = page(first[69]);
+    execute(
+        &database,
+        "UNWIND $ids AS i MATCH (n) WHERE id(n) = i DETACH DELETE n",
+        &BTreeMap::from([(
+            "ids".into(),
+            Value::List([first[3], first[69], second[0]].map(Value::Int).to_vec()),
+        )]),
+    )
+    .unwrap();
+    assert_eq!(page(first[69])[..69], second[1..]);
+    // Past the label, and bounds that are not numbers: what the filter says.
+    assert!(page(i64::MAX).is_empty());
+    for bound in [Value::Null, Value::Str("a".into())] {
+        assert!(restricted(
+            &database,
+            "MATCH (n:Doc) WHERE id(n) > $after RETURN id(n) AS i ORDER BY i LIMIT 5",
+            &BTreeMap::from([("after".into(), bound)]),
+        )
+        .is_empty());
+    }
+}
+
+#[test]
+fn a_page_by_node_id_sees_its_own_writes_and_takes_an_optional_hop() {
+    let directory = tempfile::tempdir().unwrap();
+    let database =
+        Database::open(directory.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let mapping: GraphMapping = serde_json::from_str(
+        r#"{"version":"1","nodes":[{"label":"T","properties":[]},{"label":"U","properties":[]}],
+            "edges":[{"type":"BY","from":{"label":"T"},"to":{"label":"U"},"properties":[]}]}"#,
+    )
+    .unwrap();
+    database.apply_ontology(&mapping).unwrap();
+    let none = BTreeMap::new();
+    execute(
+        &database,
+        "UNWIND range(0, 99) AS i CREATE (t:T {entity_id: toString(i)}) WITH t, i WHERE i % 2 = 0 \
+         CREATE (t)-[:BY]->(:U {entity_id: toString(i)})",
+        &none,
+    )
+    .unwrap();
+    let mut open = QueryTransaction::begin(&database).unwrap();
+    open.run("CREATE (:T {entity_id: 'mine'})", &none).unwrap();
+    let hop = |limit: usize| {
+        format!(
+            "MATCH (t:T) WHERE id(t) > -1 WITH t ORDER BY id(t) LIMIT {limit} \
+             OPTIONAL MATCH (t)-[:BY]->(u:U) RETURN count(t) AS t, count(u.entity_id) AS u"
+        )
+    };
+    let counts = |row: &[Out]| (int(&row[0]), int(&row[1]));
+    assert_eq!(counts(&open.run(&hop(11), &none).unwrap().rows[0]), (11, 6));
+    assert_eq!(
+        counts(&open.run(&hop(1000), &none).unwrap().rows[0]),
+        (101, 50)
+    );
+    let last = open
+        .run(
+            "MATCH (t:T) RETURN t.entity_id AS e ORDER BY id(t) SKIP 99 LIMIT 5",
+            &none,
+        )
+        .unwrap();
+    assert_eq!(last.rows.len(), 2);
+    assert_eq!(last.rows[1], vec![Out::Value(Value::Str("mine".into()))]);
+}

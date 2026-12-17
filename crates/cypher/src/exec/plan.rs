@@ -183,6 +183,8 @@ pub(super) enum Access {
     },
     IndexPrefix(String, Expr),
     NodeId(Expr),
+    /// Node id order on one label, which is storage order, from a lower bound if there is one.
+    IdRange(Option<Expr>),
 }
 
 impl Access {
@@ -195,7 +197,7 @@ impl Access {
             Access::IndexIn(..) => 4,
             Access::EntityRange { .. } => 5,
             Access::IndexPrefix(..) | Access::IndexRange { .. } => 6,
-            Access::Scan => 10,
+            Access::IdRange(_) | Access::Scan => 10,
         }
     }
 }
@@ -227,7 +229,7 @@ pub(super) struct ProjectPlan {
     pub skip: Option<Expr>,
     pub limit: Option<Expr>,
     pub where_: Option<Expr>,
-    /// Rows arrive already in ORDER BY order (an entity id ordered scan),
+    /// Rows arrive already in ORDER BY order (an entity id or node id ordered scan),
     /// so LIMIT can stop the scan early.
     pub presorted: bool,
 }
@@ -811,7 +813,8 @@ impl Planner<'_, '_, '_> {
 
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
     /// the primary key in entity id order and stop after `k` rows, so cursor
-    /// pagination costs one page instead of one label scan.
+    /// pagination costs one page instead of one label scan. `ORDER BY id(n)` does the same in
+    /// storage order, where a page reads its nodes one after another and no other label.
     fn presort(&self, ops: &mut [Op]) {
         let [Op::Match(matched), Op::Project(projection), ..] = ops else {
             return;
@@ -826,7 +829,8 @@ impl Planner<'_, '_, '_> {
         {
             return;
         }
-        let StepKind::Anchor(anchor) = &mut matched.steps[0].kind else {
+        let Step { kind, filters } = &mut matched.steps[0];
+        let StepKind::Anchor(anchor) = kind else {
             return;
         };
         if anchor.bound
@@ -839,10 +843,35 @@ impl Planner<'_, '_, '_> {
             matches!(e, Expr::Prop(base, key) if key == "entity_id"
                 && matches!(base.as_ref(), Expr::Var(v) if self.vars.slot(v) == Some(anchor.slot)))
         };
+        let is_id = |e: &Expr| {
+            matches!(e, Expr::Call { name, args, .. } if name == "id"
+                && matches!(args.as_slice(), [Expr::Var(v)] if self.vars.slot(v) == Some(anchor.slot)))
+        };
         let order = &projection.order[0].0;
-        let sorted = is_entity(order)
-            || matches!(order, Expr::Var(name) if projection.items.iter().any(|(e, slot)| Some(*slot) == self.vars.slot(name) && is_entity(e)));
-        if !sorted {
+        let sorted_by = |is_key: &dyn Fn(&Expr) -> bool| {
+            is_key(order)
+                || matches!(order, Expr::Var(name) if projection.items.iter().any(|(e, slot)| Some(*slot) == self.vars.slot(name) && is_key(e)))
+        };
+        if sorted_by(&is_id) && matches!(anchor.access, Access::Scan) {
+            // The filter stays, so the bound only says where to start.
+            let lower = filters.iter().find_map(|filter| {
+                let Expr::Cmp(a, op, b) = filter else {
+                    return None;
+                };
+                let (id, bound) = match op {
+                    CmpOp::Gt | CmpOp::Ge => (a, b),
+                    CmpOp::Lt | CmpOp::Le => (b, a),
+                    _ => return None,
+                };
+                let mut free = BTreeSet::new();
+                free_vars(bound, &mut free);
+                (is_id(id) && free.is_empty()).then(|| (**bound).clone())
+            });
+            anchor.access = Access::IdRange(lower);
+            projection.presorted = true;
+            return;
+        }
+        if !sorted_by(&is_entity) {
             return;
         }
         if matches!(anchor.access, Access::Scan) {

@@ -2574,17 +2574,25 @@ fn anchor(
             }
         }
         let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
+        let first = match &node.access {
+            Access::IdRange(Some(bound)) => match eval(bound, &row, ctx)? {
+                Val::Int(id) => u64::try_from(id).unwrap_or(0),
+                _ => 0,
+            },
+            _ => 0,
+        };
         // A restricted reader's scan reads each ACL row beside the node row, in id order.
         let policy = ctx.visibility.filter(|p| p.knowledge_grants.is_none());
         for ty in types {
+            let (lo, hi) = match partition {
+                Some((_, lo, hi)) => (lo, hi),
+                None => {
+                    let (lo, hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
+                    (lo, NodeId(hi.0 + 1))
+                }
+            };
+            let lo = NodeId(lo.0.max(first).min(hi.0));
             if let Some(policy) = policy {
-                let (lo, hi) = match partition {
-                    Some((_, lo, hi)) => (lo, hi),
-                    None => {
-                        let (lo, hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
-                        (lo, NodeId(hi.0 + 1))
-                    }
-                };
                 store::visit_nodes_in_range_with_acl::<Flow>(ctx.txn, lo, hi, |id, bytes, acl| {
                     let _scope = ctx.budget.scope();
                     if !store::node_acl_bytes_visible::<ExecError>(bytes, acl, policy, |b| {
@@ -2600,12 +2608,7 @@ fn anchor(
                 continue;
             }
             let mut each = |id: NodeId, bytes: &[u8]| candidate(id, Some(bytes));
-            match partition {
-                Some((_, lo, hi)) => {
-                    store::visit_nodes_in_range_with_values::<Flow>(ctx.txn, lo, hi, &mut each)?
-                }
-                None => store::visit_nodes_of_type_with_values::<Flow>(ctx.txn, ty, &mut each)?,
-            }
+            store::visit_nodes_in_range_with_values::<Flow>(ctx.txn, lo, hi, &mut each)?;
         }
         Ok(())
     };
@@ -2631,7 +2634,7 @@ fn anchor(
             ))
             .into()),
         },
-        Access::Scan => scan(&mut candidate),
+        Access::Scan | Access::IdRange(_) => scan(&mut candidate),
         Access::EntityEq(expr) => {
             let ty = ty.expect("entity access has a label");
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
