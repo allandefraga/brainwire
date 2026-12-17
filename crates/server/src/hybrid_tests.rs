@@ -1122,10 +1122,16 @@ fn a_cached_attachment_answers_links_from_the_source() {
         fx.dbs = None;
         fx.dbs = Some(Arc::new(Databases::open_all(&fx.config).unwrap()));
         let started = std::time::Instant::now();
-        while !explain(&fx, "MATCH (o:Order) RETURN count(o) AS n").contains("bwcache_") {
+        // Item's table is no link table, so it is the one read from the cache.
+        while !explain(&fx, "MATCH (i:Item) RETURN count(i) AS n").contains("bwcache_") {
             assert!(started.elapsed().as_secs() < 60, "the cache never came up");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        let links = explain(
+            &fx,
+            "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.status AS s",
+        );
+        assert!(!links.contains("bwcache_"), "{links}");
         check_oracle(&fx);
     }
 }

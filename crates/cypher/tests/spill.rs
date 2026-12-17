@@ -137,7 +137,7 @@ fn results_larger_than_the_budget_are_sorted_and_streamed_from_disk() {
         // The sort is not the last step.
         "WITH i ORDER BY i % 7, i WHERE i % 2 = 0 RETURN i, i + 1 AS next",
         "WITH i ORDER BY i % 7, i UNWIND [i, -i] AS x RETURN x",
-        "WITH i ORDER BY i % 7, i WITH i % 3 AS k, collect(i)[0..4] AS first RETURN k, first",
+        "WITH i ORDER BY i % 7, i WITH i % 3000 AS k, collect(i)[0..4] AS first RETURN k, first",
         "RETURN i LIMIT 150000",
     ] {
         same_when_streamed(&db, SMALL, None, &format!("{ROWS}{tail}"));
