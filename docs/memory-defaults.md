@@ -131,7 +131,7 @@ lists, and one list of every id).
 No answer was wrong. The median is that of the slowest light query. No light query
 was refused. At 512 MiB the list of every id is always refused, because one list must
 fit `memory.query`; at 1 GiB it fits, but not with 10% more nodes. With 32 clients at
-512 MiB, 9 of the other 96 heavy queries also waited too long (none in a second run,
+512 MiB, 9 of the other 96 heavy queries also waited too long (none in an earlier run,
 where one light query took 62 s). The server was also
 killed four times under load: every acknowledged write was there after each start.
 
