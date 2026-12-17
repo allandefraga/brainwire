@@ -758,7 +758,9 @@ impl Reservation {
                 let others = self.pool.reserved.load(Ordering::Relaxed) > total
                     || self.pool.line.waiting.load(Ordering::Acquire) > 0;
                 if gave_way.get() {
-                    if others && self.turn.give_way(total.saturating_add(bytes)) {
+                    // With only the room it had, it would meet the same queries again and
+                    // throw its work away again.
+                    if others && self.turn.give_way(self.pool.limit) {
                         return;
                     }
                     self.pool.line.refused.fetch_add(1, Ordering::Relaxed);
@@ -2717,6 +2719,35 @@ mod tests {
             (3, 1, 1)
         );
         assert_eq!(pool.line.parked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_read_that_gave_way_for_memory_waits_for_most_of_the_pool_before_it_runs_again() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let (other, read) = (patient(&pool, None), patient(&pool, None));
+        let own = read.reservation.as_deref().unwrap();
+        own.begin_run(Some(7), None);
+        other.charge(70).unwrap();
+        read.charge(15).unwrap();
+        std::thread::scope(|scope| {
+            let grows = scope.spawn(move || other.charge(20).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 1);
+            assert!(read.charge(20).is_err());
+            let soon = Instant::now() + Duration::from_secs(30);
+            assert!(own.start_again(soon));
+            assert!(grows.join().unwrap());
+        });
+        // The 35 bytes it wanted would fit now. It would only meet this query again later.
+        let rest = patient(&pool, None);
+        rest.charge(40).unwrap();
+        let wait = |millis| {
+            own.wait_turn(Instant::now() + Duration::from_millis(millis), &|| false)
+                .is_ok()
+        };
+        assert!(!wait(200));
+        drop(rest);
+        assert!(wait(200));
     }
 
     #[test]

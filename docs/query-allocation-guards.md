@@ -64,7 +64,8 @@ flowchart LR
   open transactions are never run again and need no heavy slot.
 - **A heavy read does not hold up the others.** One that waits for 2.5 seconds with
   other queries behind it, for example because slow clients still read their
-  results, gives its memory back and starts again too.
+  results, gives its memory back and starts again too. After that it waits until
+  three quarters of `memory.query` are free, so that it does not lose its work twice.
 - **Leaving.** A query leaves the line at once when its client disconnects or
   sends RESET, and at the client's own transaction timeout. Time in line does not
   count as execution time (`server.query_timeout_ms`).
