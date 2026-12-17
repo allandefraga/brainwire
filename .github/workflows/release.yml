@@ -12,12 +12,38 @@ permissions:
   contents: read
 
 jobs:
+  # The full verification already ran if CI on main succeeded for this exact commit. Only that
+  # answer skips it: a missing, running or failed run, or an API error, runs it here.
+  ci:
+    name: Look for a green CI run on main
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      green: ${{ steps.ci.outputs.green }}
+    steps:
+      - id: ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          green="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&per_page=100" \
+            | jq -r --arg sha "$GITHUB_SHA" '
+                [.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push")]
+                | max_by(.run_number) | .status == "completed" and .conclusion == "success"')" || green=unknown
+          echo "CI on main for $GITHUB_SHA is green: $green" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "green=$green" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: ci
+    if: ${{ !cancelled() && needs.ci.outputs.green != 'true' }}
     uses: ./.github/workflows/ci.yml
 
   image:
     name: Verify Linux ${{ matrix.arch }} image
-    needs: verify
+    needs: [ci, verify]
+    if: >-
+      ${{ !cancelled() && (needs.verify.result == 'success' ||
+      (needs.verify.result == 'skipped' && needs.ci.outputs.green == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -157,7 +183,8 @@ jobs:
 
   publish:
     name: Publish multi-architecture release
-    needs: [verify, image]
+    needs: image
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
