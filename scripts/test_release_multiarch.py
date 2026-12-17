@@ -49,6 +49,8 @@ class MultiarchManifestTests(unittest.TestCase):
         self.assertLess(workflow.index('name: Verify the exact image and retained-volume recovery'),
                         workflow.index('docker push "$CANDIDATE"'))
         self.assertIn('test "$revision" = "$GITHUB_SHA"', workflow)
+        self.assertLess(workflow.index('virtual_container.py --image "$CANDIDATE"'),
+                        workflow.index('docker push "$CANDIDATE"'))
         # Publication needs both images, and they need a green verification, here or on main.
         self.assertIn("    needs: image\n    if: ${{ !cancelled() && needs.image.result == 'success' }}", workflow)
         self.assertIn("needs.verify.result == 'success' ||\n      (needs.verify.result == 'skipped' && "

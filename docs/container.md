@@ -199,11 +199,16 @@ container runs as UID/GID 10001; bind-mounted data must be writable by that user
 All named graphs live below `/data`. The image includes the CLI and license at
 `/usr/share/licenses/brainwire/LICENSE`.
 
-For [virtual graphs](virtual-graphs.md) and `vgraph materialize`, use the
-`<tag>-virtual` image of the same release instead
-(`ghcr.io/<owner>/brainwire:<tag>-virtual`); the plain tag has neither and is
-unchanged. The `-virtual` image bundles DuckDB but no DuckDB extensions, so
-DuckLake sources need an extension directory.
+The published image, `ghcr.io/<owner>/brainwire:<tag>`, also has
+[virtual graphs](virtual-graphs.md) and `vgraph materialize`. It bundles DuckDB
+and the extensions its sources load (`delta`, `httpfs`, `aws`, `azure`,
+`ducklake`, `sqlite_scanner`, `postgres_scanner`), fetched when the image is
+built and never at run time. `<tag>-virtual` is the same image under its old
+name. Until 0.40 they were two images, and the plain tag had no virtual graphs.
+The download is about 190 MiB (the plain 0.40 image was 42 MiB).
+
+An image you build yourself has them only with
+`--build-arg FEATURES=virtual-duckdb`.
 
 One volume can hold multiple independent named graphs. Stop the server before
 creating another graph, then use the same volume and a different name:

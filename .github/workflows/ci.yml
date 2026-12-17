@@ -268,7 +268,7 @@ jobs:
       CXXFLAGS: -g0
       # The `-engine` features link the official prebuilt libduckdb 2.0.1 (libduckdb-sys
       # downloads it) instead of compiling the bundled C++ (~60 min cold). The bundled build
-      # ships in the image, which release-virtual.yml builds and smoke-tests.
+      # ships in the image, which release.yml builds and smoke-tests.
       VIRTUAL_FEATURES: duckdb-engine
       SERVER_FEATURES: virtual-duckdb-engine
     steps:
@@ -409,7 +409,7 @@ jobs:
       CXXFLAGS: -g0
       # The `-engine` features link the official prebuilt libduckdb 2.0.1 (libduckdb-sys
       # downloads it) instead of compiling the bundled C++ (~60 min cold). The bundled build
-      # ships in the image, which release-virtual.yml builds and smoke-tests.
+      # ships in the image, which release.yml builds and smoke-tests.
       VIRTUAL_FEATURES: duckdb-engine
       SERVER_FEATURES: virtual-duckdb-engine
     steps:

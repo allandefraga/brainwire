@@ -8,9 +8,9 @@ statement, runs it against the source and returns the rows over Bolt. Nothing is
 and no second copy to keep current.
 
 This is experimental (beta). It is **read-only**, runs **pushdown
-queries only** (no local topology index yet), and exists only in a build with
-the `virtual-duckdb` feature: the default build and the plain published image have no
-virtual graphs ([use the `-virtual` image or build one](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
+queries only** (no local topology index yet). The published image has it since 0.41;
+a build from source needs the `virtual-duckdb` feature
+([image or build](#1-build-with-virtual-graphs)). Only a standalone server loads them; cluster and replica nodes
 do not. Definitions load at start; a running server also creates, replaces and
 drops them online with `CALL dbms.vgraph.create/drop` (see
 [online administration](hybrid-graphs.md#online-administration)), while the
@@ -30,22 +30,19 @@ graph LR
 
 ## 1. Build with virtual graphs
 
-DuckDB 2.0.1 is bundled by the `duckdb` crate, so no system DuckDB is needed:
+Use the published image, `ghcr.io/<owner>/brainwire:<tag>`. It has DuckDB 2.0.1
+and the extensions its sources load (`delta`, `httpfs`, `aws`, `azure`,
+`ducklake`, `sqlite_scanner`, `postgres_scanner`) in
+`/opt/brainwire/duckdb-extensions`, the image's default extension directory:
+fetched when the image is built, never at run time. `<tag>-virtual` is the same
+image. Up to 0.40 it was a separate one, and the plain `<tag>` had no virtual
+graphs.
+
+To build it, no system DuckDB is needed, the `duckdb` crate bundles it:
 
 ```sh
 cargo build --release -p brainwire-server --features virtual-duckdb --bins
-```
-
-Or use the published `-virtual` image, `ghcr.io/<owner>/brainwire:<tag>-virtual`
-(the `<tag>` is a release tag, for example one starting with `v0.29`). It is the release built with this
-feature: virtual graphs and `vgraph materialize` on top of the plain image, with
-DuckDB 2.0.1 bundled, and the extensions its sources load (`delta`, `httpfs`,
-`aws`, `azure`, `ducklake`, `sqlite_scanner`, `postgres_scanner`) in
-`/opt/brainwire/duckdb-extensions`, the image's default extension directory:
-fetched when the image is built, never at run time. The plain `<tag>`
-image is unchanged and has neither. Or build the image yourself:
-
-```sh
+# or the image
 docker build --build-arg FEATURES=virtual-duckdb -t brainwire:virtual .
 ```
 

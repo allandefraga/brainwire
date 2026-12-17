@@ -2,7 +2,7 @@
 
 A virtual graph reads DuckDB tables where they are: no rows are copied into a
 stored graph. This example uses three synthetic tables. It needs a build with
-the `virtual-duckdb` feature (the `<tag>-virtual` image, or
+the `virtual-duckdb` feature (the published image, or
 `cargo build --release -p brainwire-server --features virtual-duckdb --bins`),
 the `duckdb` and `neo4j` Python packages, and the checkout installed as in the
 [Python package guide](../../docs/python-package.md). Run the commands from the

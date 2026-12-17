@@ -12,6 +12,9 @@
   such results, also of large group-bys and `DISTINCT`, are streamed to the client.
 - **A `collect()` list that cannot fit in memory** is refused with an error that
   names the list and the limit.
+- **One image.** `ghcr.io/<owner>/brainwire:<tag>` now includes virtual graphs,
+  DuckDB and its extensions. `<tag>-virtual` stays as another name of the same
+  image. The download grows from about 42 to 190 MiB.
 
 ## 0.40.1
 
@@ -35,7 +38,6 @@
 - **Redshift results in larger round trips.** A result too large for one answer
   came 1,000 rows per round trip (0.40.0). It now comes in pages of about
   4 MiB, at most 64,000 rows, with the same limits and cancellation.
-
 - **Full disk.** A commit is refused and rolled back
   (`Neo.TransientError.General.DiskSpaceExhausted`) when the volume has less free
   space than the WAL cap (twice `memory.memtables`, at least 64 MiB) plus its

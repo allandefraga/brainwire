@@ -4,7 +4,8 @@ FROM rust:1.98.1-bookworm AS builder
 ENV RUSTUP_TOOLCHAIN=1.98.1
 # RocksDB's C++ compiler jobs can exhaust a shared Docker Desktop VM.
 ARG CARGO_BUILD_JOBS=2
-# Optional server features, e.g. `virtual-duckdb` for virtual graphs (bundles DuckDB).
+# Optional server features. Published images have `virtual-duckdb` (virtual graphs, bundles
+# DuckDB); it is off here because compiling DuckDB makes a local build much longer.
 ARG FEATURES=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

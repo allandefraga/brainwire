@@ -124,6 +124,8 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
+          # Everything in one image: virtual graphs with their DuckDB extensions included.
+          build-args: FEATURES=virtual-duckdb
           tags: ${{ env.CANDIDATE }}
           labels: ${{ steps.metadata.outputs.labels }}
           provenance: false
@@ -134,8 +136,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install the Bolt acceptance driver
-        run: python -m pip install neo4j==5.28.4
+      - name: Install the acceptance drivers
+        run: python -m pip install neo4j==5.28.4 duckdb==2.0.1
 
       - name: Verify private credential setup as the image user
         run: |
@@ -157,6 +159,10 @@ jobs:
           old_image='ghcr.io/allandefraga/brainwire:v0.23.0-beta.2@sha256:0cd65ecb4d5115b53a045b796bce29163872e715520189d917eaa70429abc9b2'
           docker pull --platform "linux/$ARCH" "$old_image"
           python crates/server/tests/typed_container.py --image "$CANDIDATE" --old-image "$old_image"
+
+      - name: Verify virtual graphs, materialization and write refusal
+        timeout-minutes: 15
+        run: python crates/server/tests/virtual_container.py --image "$CANDIDATE"
 
       - name: Publish only the verified candidate and record its digest
         env:
@@ -246,6 +252,20 @@ jobs:
           printf 'image=%s\ndigest=%s\nsource=%s\nlinux_amd64=%s\nlinux_arm64=%s\n' \
             "$RELEASE_IMAGE" "$digest" "$GITHUB_SHA" "$amd64" "$arm64" > release-metadata.txt
           cat release-metadata.txt >> "$GITHUB_STEP_SUMMARY"
+
+      # Until 0.40 virtual graphs had their own image; deployments that pin its tag keep working.
+      - name: Point the -virtual tag at the same image
+        run: |
+          alias="$RELEASE_IMAGE-virtual"
+          digest="$(sed -n 's/^digest=//p' release-metadata.txt)"
+          if ! docker manifest inspect "$alias" >/dev/null 2> alias-inspect.err; then
+            grep -Eiq 'manifest unknown|no such manifest' alias-inspect.err || {
+              cat alias-inspect.err >&2
+              exit 1
+            }
+            docker buildx imagetools create --tag "$alias" "$IMAGE_REPOSITORY@$digest"
+          fi
+          test "$(docker buildx imagetools inspect "$alias" --format '{{.Manifest.Digest}}')" = "$digest"
 
       - name: Verify public image is accessible without login
         if: github.event.repository.private == false

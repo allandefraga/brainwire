@@ -10,8 +10,8 @@ sent). An aggregate over one table is sent to the warehouse (see
 be attached to a stored graph in a [hybrid graph](hybrid-graphs.md). It is
 read-only: Brainwire never writes to the warehouse, not even temp tables.
 
-This is experimental (beta). It is in builds with the `virtual-duckdb` feature
-(the `-virtual` image). Design: [warehouse sources](design/2026-12-07-warehouse-sources.md).
+This is experimental (beta). It is in the published image and in builds with the
+`virtual-duckdb` feature. Design: [warehouse sources](design/2026-12-07-warehouse-sources.md).
 
 ```mermaid
 flowchart LR
@@ -168,7 +168,7 @@ A table `schema.table` is read at
 `https://storage.azure.com/` with the service principal's client credentials
 (`setCredentials`, or `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
 `AZURE_CLIENT_SECRET`) and gets a new one 5 minutes before it expires. Needs
-the DuckDB `azure` extension (bundled in the `-virtual` image). Tested against
+the DuckDB `azure` extension (bundled in the published image). Tested against
 Azurite (`scripts/lake_it.sh`), not yet against OneLake itself.
 
 ## Types
