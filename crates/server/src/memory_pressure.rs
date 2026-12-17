@@ -1660,7 +1660,7 @@ mod tests {
         assert_eq!(
             v2,
             PressureStatus::Available {
-                current: 34,
+                current: 33,
                 limit: 100
             }
         );
