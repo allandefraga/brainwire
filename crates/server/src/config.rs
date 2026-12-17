@@ -218,7 +218,7 @@ impl Default for ServerSection {
             max_decoded_message: ByteSize(64 << 20),
             io_timeout_ms: 300_000,
             query_timeout_ms: 30_000,
-            admission_wait_ms: 120_000,
+            admission_wait_ms: 900_000,
             // Below Docker's default 10 s stop timeout, so the drain ends first.
             shutdown_grace_ms: 8_000,
             auth_file: None,
@@ -2211,7 +2211,7 @@ mod tests {
 
     #[test]
     fn admission_wait_reads_file_and_env_and_zero_turns_it_off() {
-        assert_eq!(Config::default().server.admission_wait_ms, 120_000);
+        assert_eq!(Config::default().server.admission_wait_ms, 900_000);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("brainwire.toml");
         std::fs::write(&path, "[server]\nadmission_wait_ms=0\n").unwrap();

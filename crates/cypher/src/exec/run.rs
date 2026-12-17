@@ -844,7 +844,7 @@ impl Sorter {
         }
         self.runs.push(run.finish()?);
         ctx.budget.release(std::mem::take(&mut self.bytes));
-        ctx.budget.share();
+        ctx.budget.spilled()?;
         Ok(())
     }
 
@@ -1128,7 +1128,7 @@ impl<'p> Accumulator<'p> {
             }
         }
         ctx.budget.release(std::mem::take(&mut self.held));
-        ctx.budget.share();
+        ctx.budget.spilled()?;
         Ok(())
     }
 

@@ -552,6 +552,22 @@ impl<'db> QueryTransaction<'db> {
         Ok(())
     }
 
+    /// A wait for memory that ended at the client's own deadline is a timeout: sending the
+    /// query again would be for nobody.
+    fn own_deadline(&self, error: ExecError) -> ExecError {
+        let over = self
+            .transaction_deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline);
+        match error {
+            ExecError::MemoryPoolExhausted { .. } | ExecError::ProcessMemoryLimit { .. }
+                if over =>
+            {
+                ExecError::TimedOut
+            }
+            error => error,
+        }
+    }
+
     /// Share conservative transaction reservations across connections/databases.
     /// The reservation lasts through commit, rollback, failure or drop, including
     /// time waiting for a Bolt client to consume its materialized result.
@@ -737,7 +753,7 @@ impl<'db> QueryTransaction<'db> {
             stream.bytes = 0;
             self.fail();
         }
-        result
+        result.map_err(|error| self.own_deadline(error))
     }
 
     /// A read whose plan streams (`run::lazy_part`) and whose rows hold plain values
@@ -1204,7 +1220,7 @@ impl<'db> QueryTransaction<'db> {
             }
             Err(error) => {
                 self.fail();
-                Err(error)
+                Err(self.own_deadline(error))
             }
         }
     }

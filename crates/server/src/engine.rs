@@ -84,7 +84,14 @@ impl RunAdmission {
             Some(transaction) => transaction.wait_at_gate(deadline, &gone, attempt),
             None => self.pool.wait_to_start(deadline, &gone, attempt),
         }
-        .map_err(|shut| self.pressure.deny(shut))
+        .map_err(|shut| {
+            let denied = self.pressure.deny(shut);
+            // The client's own time ended: another try would be for nobody.
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return execution_error(brainwire_cypher::ExecError::TimedOut);
+            }
+            denied
+        })
     }
 }
 
@@ -1682,9 +1689,11 @@ mod tests {
         engine
             .begin_autocommit_with_timeout(None, true, None, None, Some(Duration::from_millis(50)))
             .unwrap();
-        assert!(engine
+        let refused = engine
             .run(None, "RETURN 1", &PackValue::Map(vec![]))
-            .is_err());
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, "Neo.ClientError.Statement.ExecutionTimedOut");
         assert!(started.elapsed() < Duration::from_secs(10));
         engine.abort().unwrap();
     }

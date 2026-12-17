@@ -28,7 +28,8 @@ so the caller may retry it. The message ends with a machine-readable hint:
 | `spill` | the spill space cap or the disk is full | raise `server.query_spill_mib`, free the disk, or ask for less |
 
 The server first waits for memory, up to `server.admission_wait_ms` (default
-120,000; 0 turns waiting off) and never past the client's transaction timeout. It
+900,000; 0 turns waiting off) and never past the client's transaction timeout, which
+answers `Neo.ClientError.Statement.ExecutionTimedOut`. It
 does not wait for a `statement_limit` (the request is larger than the pool) or for
 `spill`. See [what waits and in which order](../query-allocation-guards.md#waiting-for-memory) and [waiting and spilling](2026-12-17-queries-wait-for-memory.md).
 

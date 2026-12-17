@@ -39,7 +39,7 @@ failure still requires separate handling.
 ## Waiting for memory
 
 In the server, work that finds no memory waits for up to
-`server.admission_wait_ms` (default 120,000 ms; 0 refuses at once) instead of
+`server.admission_wait_ms` (default 900,000 ms; 0 refuses at once) instead of
 failing. Embedded transactions do not wait. The client sees a slow answer, so a
 client with its own timeout should set that above the wait, or lower the wait.
 
@@ -48,7 +48,7 @@ flowchart LR
   M[Message] -->|first 16 KiB always read| R[RUN]
   M -->|large batch| I[Waits for input memory] --> R
   R --> G[Waits for process memory] --> X[Runs]
-  X -->|holds over 1/8 of memory.query| H{One of 2 heavy slots free?}
+  X -->|holds over 1/8 of memory.query, or spills| H{One of 2 heavy slots free?}
   H -->|yes| X
   H -->|no: gives its memory back| W[Waits for a slot, holding nothing] --> X
 ```
@@ -57,7 +57,7 @@ flowchart LR
   RUN of an open transaction goes before every new query. COMMIT, ROLLBACK and
   RESET never wait behind a query.
 - **Heavy reads run two at a time**, so light ones keep flowing. A query is heavy
-  once it holds more than 1/8 of `memory.query`. The server remembers its text
+  once it holds more than 1/8 of `memory.query` or writes to disk. The server remembers its text
   and lets it wait for a slot before it starts the next time.
 - **An autocommit read that must give way starts again by itself**, as long as no
   row went out. So does the youngest query when every query waits. Writes and
@@ -67,7 +67,8 @@ flowchart LR
   results, gives its memory back and starts again too. After that it waits until
   three quarters of `memory.query` are free, so that it does not lose its work twice.
 - **Leaving.** A query leaves the line at once when its client disconnects or
-  sends RESET, and at the client's own transaction timeout. Time in line does not
+  sends RESET, and at the client's own transaction timeout, which answers
+  `Neo.ClientError.Statement.ExecutionTimedOut` (not retryable). Time in line does not
   count as execution time (`server.query_timeout_ms`).
 
 A query can still be refused:

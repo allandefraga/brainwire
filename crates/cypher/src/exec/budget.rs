@@ -150,12 +150,17 @@ impl Turn {
         if state == ONCE {
             return Ok(());
         }
-        let total = self.bytes.load(Ordering::Relaxed).saturating_add(extra);
-        let refused = || self.pool.exhausted(extra);
         if state == MUST_AGAIN {
-            return Err(refused());
+            return Err(self.pool.exhausted(extra));
         }
+        let total = self.bytes.load(Ordering::Relaxed).saturating_add(extra);
         if total <= self.pool.limit / HEAVY_SHARE {
+            return Ok(());
+        }
+        self.needs_slot(total)
+    }
+    fn needs_slot(&self, total: usize) -> Result<(), ExecError> {
+        if self.again.load(Ordering::Acquire) == ONCE {
             return Ok(());
         }
         if !self.heavy.swap(true, Ordering::Relaxed) {
@@ -166,7 +171,7 @@ impl Turn {
         if self.take_slot() || !self.give_way(total) {
             return Ok(());
         }
-        Err(refused())
+        Err(self.pool.exhausted(total))
     }
 }
 impl Drop for Turn {
@@ -762,9 +767,10 @@ impl Reservation {
                 let others = self.pool.reserved.load(Ordering::Relaxed) > total
                     || self.pool.line.waiting.load(Ordering::Acquire) > 0;
                 if gave_way.get() {
-                    // With only the room it had, it would meet the same queries again and
-                    // throw its work away again.
-                    if others && self.turn.give_way(self.pool.limit) {
+                    // With only the room it had, a heavy one would meet the same queries again
+                    // and throw its work away again. A light one goes back to this line.
+                    let heavy = self.turn.heavy.load(Ordering::Relaxed);
+                    if others && self.turn.give_way(if heavy { self.pool.limit } else { 0 }) {
                         return;
                     }
                     self.pool.line.refused.fetch_add(1, Ordering::Relaxed);
@@ -1182,9 +1188,14 @@ impl<'a> Budget<'a> {
             reservation.give_back(bytes.saturating_sub(self.held()));
         }
     }
-    /// After a spill: while others wait, what it freed goes to them instead of being kept for
-    /// later growth.
-    pub(super) fn share(&self) {
+    /// After a spill: the query is heavy, however little it holds now, or many that spill early
+    /// would fill the pool together. While others wait, what it freed goes to them instead of
+    /// being kept for later growth.
+    pub(super) fn spilled(&self) -> Result<(), ExecError> {
+        if let Some(own) = self.reservation.as_deref() {
+            own.turn
+                .needs_slot(own.turn.bytes.load(Ordering::Relaxed))?;
+        }
         let wanted = |own: &Reservation| {
             let line = &own.pool.line;
             line.waiting.load(Ordering::Acquire) > 0
@@ -1193,6 +1204,7 @@ impl<'a> Budget<'a> {
         if self.reservation.as_deref().is_some_and(wanted) {
             self.trim();
         }
+        Ok(())
     }
     /// Moves the deadline by time the query spent waiting on its consumer (a lazy
     /// result blocked until the client PULLs), so only execution time counts.
@@ -2752,6 +2764,55 @@ mod tests {
         assert!(!wait(200));
         drop(rest);
         assert!(wait(200));
+    }
+
+    #[test]
+    fn a_read_that_spills_needs_a_heavy_slot_however_little_it_holds() {
+        let pool = Arc::new(QueryMemoryPool::new(1000));
+        pool.set_admission_wait(Duration::from_secs(30));
+        let reads = [0; HEAVY_SLOTS + 1].map(|_| patient(&pool, None));
+        for read in &reads {
+            let own = read.reservation.as_deref().unwrap();
+            own.begin_run(Some(7), None);
+            read.charge(10).unwrap();
+        }
+        let (last, first) = reads.split_last().unwrap();
+        assert!(first.iter().all(|read| read.spilled().is_ok()));
+        assert!(last.spilled().is_err());
+        let own = last.reservation.as_deref().unwrap();
+        assert!(own.start_again(Instant::now() + Duration::from_secs(30)));
+        // One that sent a row is past its blocking work and frees its slot.
+        assert!(first[0].reservation.as_deref().unwrap().settle());
+        let soon = Instant::now() + Duration::from_secs(30);
+        own.wait_turn(soon, &|| false).unwrap();
+        last.spilled().unwrap();
+    }
+
+    #[test]
+    fn a_light_read_that_gave_way_does_not_wait_for_a_heavy_slot() {
+        let pool = Arc::new(QueryMemoryPool::new(100));
+        pool.set_admission_wait(Duration::from_secs(2));
+        let heavy = [0; HEAVY_SLOTS].map(|_| patient(&pool, None));
+        for read in &heavy {
+            let own = read.reservation.as_deref().unwrap();
+            own.begin_run(Some(7), None);
+            read.spilled().unwrap();
+        }
+        let slow = patient(&pool, None);
+        slow.charge(90).unwrap();
+        let light = patient(&pool, None);
+        let own = light.reservation.as_deref().unwrap();
+        own.begin_run(Some(8), None);
+        light.charge(5).unwrap();
+        std::thread::scope(|scope| {
+            let next = patient(&pool, None);
+            scope.spawn(move || next.charge(8).is_ok());
+            until(|| pool.line.waiting.load(Ordering::Acquire) == 1);
+            assert!(light.charge(6).is_err());
+        });
+        assert!(own.start_again(Instant::now() + Duration::from_secs(2)));
+        // Both slots are still taken.
+        own.wait_turn(Instant::now(), &|| false).unwrap();
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Queries queue for memory instead of failing (docs/query-allocation-guards.md).
 use brainwire_core::value::Value;
-use brainwire_cypher::{ExecutionLimits, Out, QueryAccess, QueryMemoryPool, QueryTransaction};
+use brainwire_cypher::{
+    ExecError, ExecutionLimits, Out, QueryAccess, QueryMemoryPool, QueryTransaction,
+};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -171,7 +173,10 @@ fn time_in_line_is_not_execution_time_but_counts_for_the_clients_own_deadline() 
             .begin(None)
             .autocommit()
             .with_deadline(started + Duration::from_millis(200));
-        assert!(own.run(HEAVY, &BTreeMap::new()).is_err());
+        assert!(matches!(
+            own.run(HEAVY, &BTreeMap::new()),
+            Err(ExecError::TimedOut)
+        ));
         assert!(started.elapsed() < Duration::from_secs(5));
         std::thread::sleep(Duration::from_secs(6));
         drop(holder);
