@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.41.3
 
 - **Large writes no longer evict the block cache.** A write clause over 1,000 rows or
   more (a big `UNWIND ... MERGE` batch) reads the nodes and primary keys it merges
