@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.41.2
+
+- **The orphan scan no longer holds the whole store in one transaction.** It reads at
+  most 1,000,000 keys per transaction and checks between chunks whether the server is
+  stopping, so its memory stays bounded on a store of any size and a shutdown no longer
+  waits for it. Before, a scan of a store with hundreds of millions of nodes grew until
+  the container ran out of memory, and a restart started it again.
+- **No full scan at startup.** The first scan runs one `housekeeping.scan_interval_secs`
+  after the server starts, so a restart loop no longer rescans a large store every time.
+  The on-demand procedure still runs one at once, in chunks.
+
 ## 0.41.1
 
 - **Queries queue instead of being refused.** Work without memory now waits up to

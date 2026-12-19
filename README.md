@@ -21,7 +21,7 @@ Brainwire stores nodes and relationships in RocksDB. Run Cypher directly
 against a local graph or connect an application over Bolt. A separate virtual
 build can query mapped tables in place.
 
-> **v0.41.1** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
+> **v0.41.2** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
 
 ## Quickstart
 
@@ -35,7 +35,7 @@ The public image includes a small example schema. Run a Cypher query that
 creates two nodes and returns the relationship it created between them.
 
 ```sh
-BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.1 # brainwire-release-version
+BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.2 # brainwire-release-version
 docker run --rm --network none "$BRAINWIRE_IMAGE" cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
   --query "CREATE (c:Customer {entity_id:'customer-1', name:'Ada'})-[r:IN_SEGMENT]->(s:Segment {entity_id:'segment-1', name:'beta'}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment"
@@ -71,9 +71,9 @@ Use Git and Docker with Compose. On macOS, Colima can run the Docker engine.
 With Colima running, run `export DOCKER_CONTEXT=colima` first.
 
 ```sh
-git clone --branch v0.41.1 https://github.com/allandefraga/brainwire.git # brainwire-release-version
+git clone --branch v0.41.2 https://github.com/allandefraga/brainwire.git # brainwire-release-version
 cd brainwire
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.1 # brainwire-release-version
+export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.41.2 # brainwire-release-version
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml up --no-build --pull always --wait --wait-timeout 900
 ```
 
