@@ -196,6 +196,35 @@ see [memory reference notes](design/memory-reference-notes.md). For a store
 much larger than the cache (for example 8 GiB of cache in front of hundreds of
 GiB), see [reads on a stored graph larger than the cache](stored-read-performance.md).
 
+## The block cache keeps what is hot
+
+Reads fill the shared block cache, so a read that happens once can push out blocks
+queries need again. Brainwire keeps the cache for queries:
+
+- A long scan (over 4,096 keys), the orphan scan and sorted ACL readers read past it.
+- **A write statement over many rows does too.** A clause that writes at least
+  1,000 rows (for example `UNWIND $rows AS r MERGE (n:Item {entity_id: r.id}) ...`
+  with a batch of thousands) reads each merged node and primary key once, so
+  those reads use blocks already cached but do not insert new ones. Smaller
+  writes and every query read still fill the cache. Answers do not change: the
+  transaction's own writes and its snapshot decide them, not the cache.
+
+```mermaid
+flowchart LR
+    Q[query read] -->|fills| C[(block cache)]
+    S[write, under 1,000 rows] -->|fills| C
+    B[write, 1,000 rows or more] -.->|hits only, no insert| C
+    B --> D[(disk)]
+```
+
+`CALL db.memory()` shows whether the cache works: `blockCacheDataHits` and
+`blockCacheDataMisses` (data blocks of this database since it opened; index and
+filter blocks are not counted), `blockCacheUsageBytes` (the shared cache now,
+memtables included) and `blockCacheCapacityBytes` (the configured size). A load
+that leaves the hit rate of your queries unchanged is not evicting them. The
+counters are RocksDB statistics at the `ExceptDetailedTimers` level: atomic
+increments, no timers on the read path.
+
 ## Shared Bolt input admission
 
 `memory.ingress` limits the combined assembled-message buffer capacity and

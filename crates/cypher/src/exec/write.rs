@@ -44,7 +44,25 @@ fn with_edge_write_budget<R>(
     })
 }
 
+/// A write clause over at least this many rows reads nodes and primary keys past the block
+/// cache (`Txn::set_cold_reads`): a bulk load touches each once and must not evict what
+/// queries keep hot. Smaller writes, and every query read, still fill the cache.
+pub const BULK_WRITE_ROWS: usize = 1_000;
+
 pub(super) fn apply(
+    txn: &mut Txn<'_>,
+    env: &Env<'_>,
+    op: &Op,
+    rows: Vec<Row>,
+    wrote: &mut bool,
+) -> Result<Vec<Row>, ExecError> {
+    let previous = txn.set_cold_reads(rows.len() >= BULK_WRITE_ROWS);
+    let result = apply_rows(txn, env, op, rows, wrote);
+    txn.set_cold_reads(previous);
+    result
+}
+
+fn apply_rows(
     txn: &mut Txn<'_>,
     env: &Env<'_>,
     op: &Op,

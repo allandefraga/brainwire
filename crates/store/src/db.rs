@@ -223,9 +223,23 @@ pub struct Database {
     pub(crate) build_threads: usize,
     /// Free bytes a commit must leave on the volume, see [`Database::check_free_disk`].
     pub(crate) disk_reserve: u64,
-    /// Test builds keep the DB options to read RocksDB's WAL sync counter.
-    #[cfg(test)]
+    /// The DB options, kept to read RocksDB's tickers (WAL syncs in tests, block cache
+    /// hits and misses for `db.memory()`); `None` for a database opened by `for_test`.
     pub(crate) statistics: Option<Options>,
+    /// The process-wide block cache this database reads through, and its configured size.
+    cache: Option<(Cache, usize)>,
+}
+
+/// Block-cache effectiveness, as `CALL db.memory()` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlockCacheStats {
+    /// Data-block reads this database served from the cache / had to read from disk,
+    /// since it opened. Index and filter blocks are not counted.
+    pub data_hits: u64,
+    pub data_misses: u64,
+    /// Bytes in the shared cache now (all databases, memtables included) and its configured size.
+    pub usage_bytes: usize,
+    pub capacity_bytes: usize,
 }
 
 fn family_options(res: &Resources) -> Options {
@@ -329,8 +343,11 @@ impl Database {
         create_typed: bool,
     ) -> Result<Database, StoreError> {
         let mut opts = Options::default();
-        #[cfg(test)]
+        // Statistics feed `db.memory()`'s block-cache hit and miss counts. The tickers are
+        // relaxed atomic increments; `ExceptDetailedTimers` skips every timer and histogram
+        // that would add a clock read to the read path, so the cost is a few ns per block.
         opts.enable_statistics();
+        opts.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
         opts.create_if_missing(create);
         opts.create_missing_column_families(create);
         opts.set_write_buffer_manager(&res.write_buffers);
@@ -386,8 +403,8 @@ impl Database {
             fulltext: Default::default(),
             build_threads: res.config.build_threads(),
             disk_reserve: wal_limit(res),
-            #[cfg(test)]
             statistics: Some(opts),
+            cache: Some((res.cache.clone(), res.config.cache_bytes)),
         };
         if !create_typed
             && database
@@ -556,6 +573,28 @@ impl Database {
             Err(e) => return Err(error(e)),
         }
         self.committer.checkpoint(&self.db, &destination)
+    }
+
+    /// Block-cache hits, misses, usage and size (see [`BlockCacheStats`]); zeros for a
+    /// database opened without a shared cache.
+    pub fn block_cache_stats(&self) -> BlockCacheStats {
+        use rocksdb::statistics::Ticker;
+        let (data_hits, data_misses) = self.statistics.as_ref().map_or((0, 0), |o| {
+            (
+                o.get_ticker_count(Ticker::BlockCacheDataHit),
+                o.get_ticker_count(Ticker::BlockCacheDataMiss),
+            )
+        });
+        let (usage_bytes, capacity_bytes) = self
+            .cache
+            .as_ref()
+            .map_or((0, 0), |(cache, size)| (cache.get_usage(), *size));
+        BlockCacheStats {
+            data_hits,
+            data_misses,
+            usage_bytes,
+            capacity_bytes,
+        }
     }
 
     pub fn directory(&self) -> &Path {
@@ -770,6 +809,7 @@ impl Database {
             build_threads: StoreConfig::for_tests().build_threads(),
             disk_reserve: 0,
             statistics: None,
+            cache: None,
         };
         database
             .committer
@@ -840,6 +880,63 @@ mod tests {
         }
         let cached = resources.memory_usage().0.saturating_sub(before);
         assert!(cached > 40 << 20, "plain reads cached only {cached} bytes");
+    }
+
+    #[test]
+    fn a_bulk_write_reads_leave_the_block_cache_to_queries() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(60_000, 256 << 20);
+        let keys: Vec<[u8; 8]> = (0..60_000_u64).map(|i| i.to_be_bytes()).collect();
+        let before = resources.memory_usage().0;
+        let mut txn = db.begin();
+        assert!(!txn.set_cold_reads(true));
+        for key in &keys[..20_000] {
+            assert!(txn.get(Cf::Node, key).unwrap().is_some());
+        }
+        for key in &keys[20_000..40_000] {
+            txn.with_get::<StoreError, _>(Cf::Node, key, |v| {
+                assert!(v.is_some());
+                Ok(())
+            })
+            .unwrap();
+        }
+        let mut found = 0;
+        txn.with_multi_get::<StoreError>(Cf::Node, &keys[40_000..], true, |_, v| {
+            found += usize::from(v.is_some());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found, 20_000);
+        let cold = resources.memory_usage().0.saturating_sub(before);
+        assert!(cold < 12 << 20, "cold reads cached {cold} bytes");
+        // A write staged in the transaction still wins over the snapshot.
+        txn.put(Cf::Node, keys[0].to_vec(), b"new".to_vec());
+        assert_eq!(txn.get(Cf::Node, &keys[0]).unwrap().unwrap(), b"new");
+        // Switched off, the same reads fill the cache (the test measures something).
+        txn.set_cold_reads(false);
+        for key in &keys[1..30_000] {
+            txn.get(Cf::Node, key).unwrap();
+        }
+        let warm = resources.memory_usage().0.saturating_sub(before);
+        assert!(warm > 20 << 20, "plain reads cached only {warm} bytes");
+    }
+
+    #[test]
+    fn block_cache_stats_count_data_hits_and_misses() {
+        use crate::txn::Cf;
+        let (_dir, _resources, db) = flushed_store(5_000, 64 << 20);
+        let before = db.block_cache_stats();
+        let txn = db.begin();
+        for _ in 0..2 {
+            for i in 0..5_000_u64 {
+                txn.get(Cf::Node, &i.to_be_bytes()).unwrap().unwrap();
+            }
+        }
+        let after = db.block_cache_stats();
+        assert!(after.data_misses > before.data_misses);
+        assert!(after.data_hits > before.data_hits);
+        assert_eq!(after.capacity_bytes, 64 << 20);
+        assert!(after.usage_bytes > 0);
     }
 
     #[test]

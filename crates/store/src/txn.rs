@@ -591,6 +591,9 @@ pub struct Txn<'db> {
     replication_valid: bool,
     /// Full-text statistics staged by this transaction's writes.
     pub(crate) fulltext: crate::fulltext::Delta,
+    /// Point reads of the node and primary-key families skip the block cache
+    /// (see [`Txn::set_cold_reads`]).
+    cold_reads: bool,
 }
 
 impl Database {
@@ -654,6 +657,7 @@ impl Database {
             used_standalone_ids: false,
             replication_valid: true,
             fulltext: Default::default(),
+            cold_reads: false,
         }
     }
 }
@@ -690,9 +694,31 @@ impl<'db> Txn<'db> {
         self.estimated_bytes
     }
 
+    /// While on, point reads of the `node` and `pk` families (`get`, `with_get`,
+    /// `with_multi_get`) leave the block cache as they found it: blocks already cached
+    /// are used, blocks read from disk are not inserted. A bulk write that merges
+    /// thousands of nodes by key reads every one of them once, and would otherwise
+    /// push out what queries keep hot. Answers do not change: the write overlay and
+    /// the snapshot decide them, not the cache. Returns the previous setting.
+    pub fn set_cold_reads(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.cold_reads, on)
+    }
+
+    fn cold(&self, cf: Cf) -> bool {
+        self.cold_reads && matches!(cf, Cf::Node | Cf::Pk)
+    }
+
     pub fn get(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if let Some(v) = self.writes.get(&(cf, key.to_vec())) {
             return Ok(v.clone());
+        }
+        if self.cold(cf) {
+            let mut options = rocksdb::ReadOptions::default();
+            options.fill_cache(false);
+            return Ok(self
+                .snapshot
+                .get_pinned_cf_opt(&self.db.cf(cf.name())?, key, options)?
+                .map(|value| value.to_vec()));
         }
         Ok(self.snapshot.get_cf(&self.db.cf(cf.name())?, key)?)
     }
@@ -726,10 +752,15 @@ impl<'db> Txn<'db> {
                 return visit(value.as_deref());
             }
         }
-        let value = self
-            .snapshot
-            .get_pinned_cf(&self.db.cf(cf.name())?, key)
-            .map_err(StoreError::from)?;
+        let value = if self.cold(cf) {
+            let mut options = rocksdb::ReadOptions::default();
+            options.fill_cache(false);
+            self.snapshot
+                .get_pinned_cf_opt(&self.db.cf(cf.name())?, key, options)
+        } else {
+            self.snapshot.get_pinned_cf(&self.db.cf(cf.name())?, key)
+        }
+        .map_err(StoreError::from)?;
         visit(value.as_deref())
     }
 
@@ -783,6 +814,7 @@ impl<'db> Txn<'db> {
             .collect();
         let mut options = rocksdb::ReadOptions::default();
         options.set_snapshot(&self.snapshot);
+        options.fill_cache(!self.cold(cf));
         let mut disk = self
             .db
             .db

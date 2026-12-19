@@ -77,6 +77,10 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
             "queryWaitsRefused",
             "queryLongestWaitMillis",
             "queriesWaiting",
+            "blockCacheDataHits",
+            "blockCacheDataMisses",
+            "blockCacheUsageBytes",
+            "blockCacheCapacityBytes",
         ]),
         "graph.project" => Ok(&[
             "nodeCount",
@@ -797,7 +801,8 @@ pub(super) fn run(
         return Ok(vec![bind(storage(ctx)?)?]);
     }
     if name == "db.memory" {
-        let values = match ctx.budget.pool_usage() {
+        let cache = ctx.txn.database().block_cache_stats();
+        let mut values = match ctx.budget.pool_usage() {
             Some(usage) => [
                 Some(usage.limit_bytes),
                 Some(usage.reserved_bytes),
@@ -822,6 +827,14 @@ pub(super) fn run(
             .collect::<Result<Vec<_>, _>>()?,
             None => vec![value(Value::Null); 12],
         };
+        for n in [
+            cache.data_hits,
+            cache.data_misses,
+            cache.usage_bytes as u64,
+            cache.capacity_bytes as u64,
+        ] {
+            values.push(value(Value::Int(i64::try_from(n).unwrap_or(i64::MAX))));
+        }
         return Ok(vec![bind(values)?]);
     }
     if name == "db.index.fulltext.listAvailableAnalyzers" {

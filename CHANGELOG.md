@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Large writes no longer evict the block cache.** A write clause over 1,000 rows or
+  more (a big `UNWIND ... MERGE` batch) reads the nodes and primary keys it merges
+  without inserting them into the cache, so a long load stops pushing out what
+  queries keep hot. Smaller writes and all query reads cache as before.
+- **`CALL db.memory()` reports the block cache.** New columns `blockCacheDataHits`,
+  `blockCacheDataMisses`, `blockCacheUsageBytes` and `blockCacheCapacityBytes`.
+
 ## 0.41.2
 
 - **The orphan scan no longer holds the whole store in one transaction.** It reads at
