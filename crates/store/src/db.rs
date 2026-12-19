@@ -820,6 +820,29 @@ mod tests {
     }
 
     #[test]
+    fn an_uncached_existence_check_leaves_the_block_cache_to_queries() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(60_000, 256 << 20);
+        let before = resources.memory_usage().0;
+        let txn = db.begin();
+        for i in 0..60_000_u64 {
+            assert!(txn.exists_uncached(Cf::Node, &i.to_be_bytes()).unwrap());
+        }
+        assert!(!txn
+            .exists_uncached(Cf::Node, &u64::MAX.to_be_bytes())
+            .unwrap());
+        let uncached = resources.memory_usage().0.saturating_sub(before);
+        // 60 MiB of values were checked; only index and filter blocks may be cached.
+        assert!(uncached < 12 << 20, "the check cached {uncached} bytes");
+        // The same reads through the cache do fill it: the test measures something.
+        for i in 0..60_000_u64 {
+            txn.get(Cf::Node, &i.to_be_bytes()).unwrap();
+        }
+        let cached = resources.memory_usage().0.saturating_sub(before);
+        assert!(cached > 40 << 20, "plain reads cached only {cached} bytes");
+    }
+
+    #[test]
     fn a_long_scan_does_not_fill_the_block_cache() {
         use crate::txn::Cf;
         let (_dir, resources, db) = flushed_store(60_000, 256 << 20);

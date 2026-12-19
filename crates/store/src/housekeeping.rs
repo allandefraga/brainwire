@@ -104,8 +104,11 @@ impl From<StoreError> for Stop {
     }
 }
 
+/// Whether node `id` exists. The scan asks this for every key it walks, so it reads past
+/// the block cache: a full scan would otherwise load the whole node family and evict what
+/// queries keep hot.
 fn node_exists(txn: &Txn<'_>, id: NodeId) -> Result<bool, StoreError> {
-    Ok(txn.get(Cf::Node, &node_key(id))?.is_some())
+    txn.exists_uncached(Cf::Node, &node_key(id))
 }
 
 /// Ends one chunk early (carries the key the next chunk starts at) or fails.

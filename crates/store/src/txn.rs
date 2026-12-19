@@ -697,6 +697,21 @@ impl<'db> Txn<'db> {
         Ok(self.snapshot.get_cf(&self.db.cf(cf.name())?, key)?)
     }
 
+    /// Whether `key` holds a value, like [`Self::get`], but without filling the block
+    /// cache: a maintenance pass that checks every key once (the orphan scan) must not
+    /// evict the blocks queries keep hot.
+    pub fn exists_uncached(&self, cf: Cf, key: &[u8]) -> Result<bool, StoreError> {
+        if let Some(v) = self.writes.get(&(cf, key.to_vec())) {
+            return Ok(v.is_some());
+        }
+        let mut options = rocksdb::ReadOptions::default();
+        options.fill_cache(false);
+        Ok(self
+            .snapshot
+            .get_pinned_cf_opt(&self.db.cf(cf.name())?, key, options)?
+            .is_some())
+    }
+
     /// Visit one value without copying it before the caller can account for
     /// decoding. Pending writes (including deletes) take precedence over the
     /// transaction's pinned RocksDB snapshot.

@@ -10,6 +10,9 @@
 - **No full scan at startup.** The first scan runs one `housekeeping.scan_interval_secs`
   after the server starts, so a restart loop no longer rescans a large store every time.
   The on-demand procedure still runs one at once, in chunks.
+- **The orphan scan leaves the block cache to queries.** Its check that each node still
+  exists reads past the cache, so a scan of a large store no longer evicts the blocks
+  queries keep hot. Long scans already did this; these point checks did not.
 
 ## 0.41.1
 
