@@ -23,6 +23,8 @@ use crate::txn::{Cf, Txn};
 /// The most orphans of one kind a single verify keeps (and a repair deletes); the rest wait
 /// for the next run, so memory stays bounded on a badly damaged store.
 pub const MAX_ORPHANS: usize = 100_000;
+/// Keys one orphan-scan transaction reads before it ends and the next one resumes.
+pub const ORPHAN_SCAN_CHUNK: usize = 1_000_000;
 /// Orphans deleted per repair transaction.
 const REPAIR_BATCH: usize = 1024;
 /// A family is compacted for tombstones only with at least this many deletions in its SSTs:
@@ -99,6 +101,59 @@ struct Stop;
 impl From<StoreError> for Stop {
     fn from(_: StoreError) -> Self {
         Stop
+    }
+}
+
+fn node_exists(txn: &Txn<'_>, id: NodeId) -> Result<bool, StoreError> {
+    Ok(txn.get(Cf::Node, &node_key(id))?.is_some())
+}
+
+/// Ends one chunk early (carries the key the next chunk starts at) or fails.
+enum Chunk {
+    Next(Vec<u8>),
+    Failed(StoreError),
+}
+
+impl From<StoreError> for Chunk {
+    fn from(e: StoreError) -> Self {
+        Chunk::Failed(e)
+    }
+}
+
+impl Database {
+    /// Visit every key of `cf` (below `hi`, if given) in transactions of at most `chunk` keys
+    /// each, resuming at the first key the previous one did not read; stops between chunks
+    /// when `stop` says so.
+    fn scan_chunks(
+        &self,
+        cf: Cf,
+        hi: Option<&[u8]>,
+        chunk: usize,
+        stop: &dyn Fn() -> bool,
+        mut visit: impl FnMut(&Txn<'_>, &[u8], &[u8]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut from: Vec<u8> = Vec::new();
+        while !stop() {
+            let txn = self.begin();
+            let mut seen = 0;
+            let each = |key: &[u8], value: &[u8]| {
+                if seen == chunk.max(1) {
+                    return Err(Chunk::Next(key.to_vec()));
+                }
+                seen += 1;
+                visit(&txn, key, value).map_err(Chunk::Failed)
+            };
+            let walked = match hi {
+                Some(hi) => txn.visit_range(cf, &from, hi, each),
+                None => txn.visit_from(cf, &from, each),
+            };
+            match walked {
+                Ok(()) => return Ok(()),
+                Err(Chunk::Next(key)) => from = key,
+                Err(Chunk::Failed(e)) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -286,7 +341,17 @@ impl Database {
     /// deletion checks, in its own transaction, that the node is still missing (node ids are
     /// never reused). Edges lose both directions and their relationship-index entries.
     pub fn find_orphans(&self, repair: bool) -> Result<OrphanReport, GraphError> {
-        let txn = self.begin();
+        self.find_orphans_chunked(repair, ORPHAN_SCAN_CHUNK, &|| false)
+    }
+
+    /// `find_orphans`, reading at most `chunk` keys per transaction (so a store of any size
+    /// is walked with bounded memory) and checking `stop` between chunks.
+    pub fn find_orphans_chunked(
+        &self,
+        repair: bool,
+        chunk: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<OrphanReport, GraphError> {
         let mut report = OrphanReport::default();
         let mut orphans: Vec<Orphan> = Vec::new();
         let mut keep = |count: &mut u64, kept: &mut usize, orphan: Orphan| {
@@ -296,15 +361,12 @@ impl Database {
                 orphans.push(orphan);
             }
         };
-        let exists = |id: NodeId| -> Result<bool, StoreError> {
-            Ok(txn.get(Cf::Node, &node_key(id))?.is_some())
-        };
         // Scalar index keys: type id (below 0x10) .. node id; full-text keys start 0xFF.
         let mut kept = 0;
-        txn.visit_range::<StoreError>(Cf::Idx, &[], &[0xFF], |key, _| {
+        self.scan_chunks(Cf::Idx, Some(&[0xFF]), chunk, stop, |txn, key, _| {
             let tail = key.get(key.len().saturating_sub(8)..).unwrap_or_default();
             if let Ok(id) = node_id_value(tail) {
-                if !exists(id)? {
+                if !node_exists(txn, id)? {
                     keep(
                         &mut report.index,
                         &mut kept,
@@ -315,9 +377,9 @@ impl Database {
             Ok(())
         })?;
         let mut kept = 0;
-        txn.visit_prefix::<StoreError>(Cf::Pk, &[], |key, value| {
+        self.scan_chunks(Cf::Pk, None, chunk, stop, |txn, key, value| {
             if let Ok(id) = node_id_value(value) {
-                if !exists(id)? {
+                if !node_exists(txn, id)? {
                     keep(
                         &mut report.pk,
                         &mut kept,
@@ -328,9 +390,9 @@ impl Database {
             Ok(())
         })?;
         let mut kept = 0;
-        txn.visit_prefix::<StoreError>(Cf::Acl, &[], |key, _| {
+        self.scan_chunks(Cf::Acl, None, chunk, stop, |txn, key, _| {
             if let Ok(id) = node_id_value(key) {
-                if !exists(id)? {
+                if !node_exists(txn, id)? {
                     keep(
                         &mut report.acl,
                         &mut kept,
@@ -342,23 +404,24 @@ impl Database {
         })?;
         let mut kept = 0;
         for cf in [Cf::Out, Cf::In] {
-            // Keys are sorted by their own side: remember its last answer.
+            // Keys are sorted by their own side: remember its last answer (it may span a
+            // chunk edge; the cache then simply asks again in the next transaction).
             let mut own: Option<(NodeId, bool)> = None;
             // ponytail: one point read per adjacency key for the far side; a sorted merge
             // with the node family if a full verify gets too slow on billions of edges.
-            txn.visit_prefix::<StoreError>(cf, &[], |key, _| {
+            self.scan_chunks(cf, None, chunk, stop, |txn, key, _| {
                 let (a, ty, b, id) = decode_edge_key(key)?;
                 let a_exists = match own {
                     Some((node, there)) if node == a => there,
                     _ => {
-                        let there = exists(a)?;
+                        let there = node_exists(txn, a)?;
                         own = Some((a, there));
                         there
                     }
                 };
                 let missing = if !a_exists {
                     Some(a)
-                } else if !exists(b)? {
+                } else if !node_exists(txn, b)? {
                     Some(b)
                 } else {
                     None
@@ -376,7 +439,6 @@ impl Database {
                 Ok(())
             })?;
         }
-        drop(txn);
         if repair {
             for batch in orphans.chunks(REPAIR_BATCH) {
                 match self.repair_batch(batch, &mut report.repaired_by_kind) {
@@ -928,7 +990,18 @@ mod tests {
             (found.index, found.pk, found.acl, found.edge, found.repaired),
             (2, 1, 1, 1, 0)
         );
-        let repaired = db.find_orphans(true).unwrap();
+        // One key per transaction walks the same families and finds the same orphans.
+        let tiny = db.find_orphans_chunked(false, 1, &|| false).unwrap();
+        assert_eq!(
+            (tiny.index, tiny.pk, tiny.acl, tiny.edge),
+            (found.index, found.pk, found.acl, found.edge)
+        );
+        // A stop signal ends the scan before the next chunk.
+        assert_eq!(
+            db.find_orphans_chunked(true, 1, &|| true).unwrap().found(),
+            0
+        );
+        let repaired = db.find_orphans_chunked(true, 1, &|| false).unwrap();
         assert_eq!(repaired.repaired, 5);
         assert_eq!(db.find_orphans(false).unwrap().found(), 0);
         check_invariants(&db).unwrap();

@@ -912,6 +912,16 @@ impl<'db> Txn<'db> {
         self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, visit)
     }
 
+    /// Stream every key of a family from `lo` (inclusive) to its end.
+    pub fn visit_from<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        lo: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.visit_matching(cf, lo, None, |_| true, visit)
+    }
+
     fn visit_matching<E: From<StoreError>>(
         &self,
         cf: Cf,

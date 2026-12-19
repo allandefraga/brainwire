@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brainwire_store::housekeeping::{OrphanReport, SchemaItem};
+use brainwire_store::housekeeping::{OrphanReport, SchemaItem, ORPHAN_SCAN_CHUNK};
 
 use crate::config::HousekeepingSection;
 use crate::databases::Databases;
@@ -85,7 +85,12 @@ impl Housekeeping {
     pub(crate) fn new(config: HousekeepingSection) -> Self {
         Self {
             config,
-            memory: Mutex::default(),
+            // The first full scan comes one interval after startup, not at once: a restart
+            // loop must not rescan a huge store every time.
+            memory: Mutex::new(Memory {
+                last_scan: Some(Instant::now()),
+                ..Memory::default()
+            }),
             status: Mutex::default(),
             stop: AtomicBool::new(false),
         }
@@ -187,7 +192,7 @@ impl Housekeeping {
             note("info_logs", files, bytes, String::new());
             if scan && !self.stopping() {
                 let repair = self.config.orphan_repair && databases.maintenance_writes();
-                match db.find_orphans(repair) {
+                match db.find_orphans_chunked(repair, ORPHAN_SCAN_CHUNK, &|| self.stopping()) {
                     Ok(r) => note("orphans", r.found(), 0, orphan_detail(&name, &r)),
                     Err(e) => errors.push(format!("{name}: orphans: {e}")),
                 }
@@ -650,4 +655,19 @@ pub(crate) fn procedure(
             rows
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_does_not_trigger_a_full_scan() {
+        let hk = Housekeeping::new(HousekeepingSection::default());
+        let memory = hk.memory.lock().unwrap();
+        let due = memory
+            .last_scan
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(hk.config.scan_interval_secs));
+        assert!(!due);
+    }
 }
