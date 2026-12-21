@@ -1610,7 +1610,28 @@ fn commit_error(error: ExecError) -> EngineError {
     failure
 }
 
+/// Storage and spill-file errors quote file paths, catalog names and engine internals. A client
+/// gets a fixed message and an id; the detail goes to the server log under that id (H1).
+fn internal_detail(error: &ExecError) -> bool {
+    use brainwire_store::{db::StoreError, graph::GraphError, txn::TxnError};
+    match error {
+        ExecError::Graph(GraphError::Store(e) | GraphError::Txn(TxnError::Store(e))) => {
+            !matches!(e, StoreError::DiskFull { .. })
+        }
+        ExecError::Spill(text) => text.starts_with("spill file:"),
+        _ => false,
+    }
+}
+
 fn execution_error(error: ExecError) -> EngineError {
+    if internal_detail(&error) {
+        let id = uuid::Uuid::new_v4();
+        eprintln!("brainwire internal error {id}: {error}");
+        return EngineError {
+            code: error_code(&error).into(),
+            message: format!("the server could not complete this query (error id {id})"),
+        };
+    }
     let detail = error.to_string();
     let hint = |reason, requested: usize, available: usize| {
         EngineError::memory_refused(reason, requested as u64, available as u64, &detail)
@@ -2101,6 +2122,36 @@ mod tests {
         assert_eq!(
             error_code(&corrupt),
             "Neo.DatabaseError.General.UnknownError"
+        );
+    }
+
+    #[test]
+    fn internal_storage_and_spill_errors_reach_a_client_without_paths_or_detail() {
+        use brainwire_store::db::StoreError;
+        let leaky = [
+            ExecError::from(StoreError::Corrupt(
+                "/var/lib/bw/data/000123.sst bad block".into(),
+            )),
+            ExecError::from(StoreError::Catalog(
+                "table fabric.s.secret at /srv/bw".into(),
+            )),
+            ExecError::from(StoreError::Checkpoint("/srv/bw/ckpt/9 missing".into())),
+            ExecError::Spill("spill file: No such file or directory /tmp/bw-spill/7".into()),
+        ];
+        for error in leaky {
+            let failure = execution_error(error);
+            let m = &failure.message;
+            assert!(m.contains("error id"), "{m}");
+            for secret in ["/var", "/srv", "/tmp", "fabric", ".sst", "spill file"] {
+                assert!(!m.contains(secret), "{secret} leaked: {m}");
+            }
+        }
+        // A refusal the client can act on keeps its text.
+        let full = execution_error(ExecError::from(StoreError::DiskFull { free: 1, needed: 2 }));
+        assert!(
+            full.message.contains("not enough free disk"),
+            "{}",
+            full.message
         );
     }
 
