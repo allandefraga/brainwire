@@ -4,7 +4,34 @@ Use this page to choose a test and find its results. All recorded workloads are
 synthetic. Each result applies to the exact binary, data and environment named
 in its report; an older report does not qualify the current version.
 
-**The current memory qualification is incomplete.** Previous 2, 4 and 8 GiB
+## Memory sizing and matrix results (v0.43)
+
+**Pending.** The v0.43 matrix runs the same loads at 2, 4, 6 and 8 GB of graph
+memory over several ontologies and access modes. The rows below stay empty until
+the runs finish; nothing here is a measurement yet. Each row will name the
+binary, the host and the date.
+
+| Ontology | Volume | Memory GB | First load | Incremental | Peak RSS | p50 / p95 query ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| _pending_ | _pending_ | 2 | _pending_ | _pending_ | _pending_ | _pending_ |
+| _pending_ | _pending_ | 4 | _pending_ | _pending_ | _pending_ | _pending_ |
+| _pending_ | _pending_ | 6 | _pending_ | _pending_ | _pending_ | _pending_ |
+| _pending_ | _pending_ | 8 | _pending_ | _pending_ | _pending_ | _pending_ |
+
+```mermaid
+flowchart LR
+  A[Generate synthetic data] --> B[First load: bulk session]
+  B --> C[Incremental changes]
+  C --> D[Query mix: governed, virtual, hybrid]
+  D --> E[Record peak RSS and p50/p95]
+```
+
+## Older results (labeled by version and date)
+
+Everything in this section was measured on the version and date it names. It
+does not describe v0.42 or later.
+
+**The v0.9-era memory qualification was incomplete.** Previous 2, 4 and 8 GiB
 qualification attempts stopped during loading or reading and did not complete the required
 30-minute workload. They do not prove a safe process-memory ceiling or absence
 of OOM. Start with the [v0.9 report](PRODUCTION-v0.9.md) and
