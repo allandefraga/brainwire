@@ -7,7 +7,8 @@ loader, several times faster than `MERGE`, and the result is the same data,
 including node ACLs.
 
 Instance admins only (or a server without authentication); others get
-`Neo.ClientError.Security.Forbidden`. Every call acts on the database of the
+`Neo.ClientError.Security.Forbidden`. Each call is one statement made of a single
+`CALL`, optionally with `YIELD`; `RETURN`, `WHERE` and `UNION` are refused. Every call acts on the database of the
 Bolt connection. Use it for a first load; for later changes use ordinary
 writes.
 
@@ -86,9 +87,11 @@ sequenceDiagram
 - No loaded label may have a full-text index. Create it after the load.
 - The store must be standalone, without the request ledger.
 - One session per database at a time. A second `begin` names the first.
-- Stream into a database nothing else writes to. If any relationship is
-  written to the database by other means, of any type, or a node of a loaded
-  label, while the session is open, `publish` refuses and the load is lost.
+- Stream into a database nothing else writes to. The server watches online
+  writes while the session is open (it does not scan the store at publish). If
+  any relationship, of any type, or a node of a loaded label is written by
+  other means, `publish` refuses ("changed during the load"), the online row
+  stays and the load is lost.
 
 ## What publish does to the database
 

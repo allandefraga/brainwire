@@ -286,6 +286,12 @@ matches. `OPTIONAL MATCH` preserves the input row with nulls for newly introduce
 bindings; a zero-hop variable-length path can still match its starting node.
 Schema validation remains strict for writes.
 
+**Paths under a restricted reader.** A variable-length pattern, `graph.reachable`
+and `graph.shortestPath` judge every node and every relationship on the path with
+the reader's permissions, so a path never runs through something the reader cannot
+see. The `shortestPath()` pattern form is not supported and is refused with a clear
+message instead of running unjudged; use `CALL graph.shortestPath(...)`.
+
 ## How queries are planned
 
 Each pattern starts from its cheapest node (the anchor), then expands:
