@@ -51,6 +51,10 @@ pub struct HousekeepingSection {
     pub rocksdb_log_keep: u64,
     /// The size a RocksDB info log rotates at; 0 never rotates by size.
     pub rocksdb_log_max_size: ByteSize,
+    /// Seconds an online bulk load session (`db.bulk.*`) may sit unused before it is aborted.
+    pub bulk_session_idle_secs: u64,
+    /// Seconds `db.bulk.publish` waits for running queries on its database to finish.
+    pub bulk_publish_drain_timeout_secs: u64,
 }
 
 impl Default for HousekeepingSection {
@@ -66,6 +70,8 @@ impl Default for HousekeepingSection {
             schema_prune_grace_secs: 86_400,
             rocksdb_log_keep: brainwire_store::db::DEFAULT_INFO_LOG_KEEP as u64,
             rocksdb_log_max_size: ByteSize(brainwire_store::db::DEFAULT_INFO_LOG_MAX_BYTES as u64),
+            bulk_session_idle_secs: 900,
+            bulk_publish_drain_timeout_secs: 60,
         }
     }
 }
@@ -78,7 +84,7 @@ enum Field<'a> {
 
 impl HousekeepingSection {
     /// Every key with its field: the one list parsing, `config show` and env use.
-    fn fields(&mut self) -> [(&'static str, Field<'_>); 10] {
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 12] {
         [
             ("housekeeping.enabled", Field::Bool(&mut self.enabled)),
             (
@@ -116,6 +122,14 @@ impl HousekeepingSection {
             (
                 "housekeeping.rocksdb_log_max_size",
                 Field::Size(&mut self.rocksdb_log_max_size),
+            ),
+            (
+                "housekeeping.bulk_session_idle_secs",
+                Field::U64(&mut self.bulk_session_idle_secs),
+            ),
+            (
+                "housekeeping.bulk_publish_drain_timeout_secs",
+                Field::U64(&mut self.bulk_publish_drain_timeout_secs),
             ),
         ]
     }
@@ -320,7 +334,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 41] = [
+pub(crate) const KEYS: [&str; 43] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
@@ -362,6 +376,8 @@ pub(crate) const KEYS: [&str; 41] = [
     "housekeeping.schema_prune_grace_secs",
     "housekeeping.rocksdb_log_keep",
     "housekeeping.rocksdb_log_max_size",
+    "housekeeping.bulk_session_idle_secs",
+    "housekeeping.bulk_publish_drain_timeout_secs",
 ];
 
 /// The minimum block cache: below this, RocksDB has no room left for the
@@ -1289,7 +1305,11 @@ pub fn default_file() -> String {
          # schema_prune_grace_secs = 86400\n\
          # RocksDB info logs kept per database, and the size one rotates at.\n\
          # rocksdb_log_keep = 10\n\
-         # rocksdb_log_max_size = \"16MiB\"\n",
+         # rocksdb_log_max_size = \"16MiB\"\n\
+         # Online bulk load sessions: abort one unused this long; wait this long for running\n\
+         # queries before publishing.\n\
+         # bulk_session_idle_secs = 900\n\
+         # bulk_publish_drain_timeout_secs = 60\n",
         listen = d.server.listen,
         data_dir = d.server.data_dir.display(),
         default_database = d.server.default_database,
@@ -2449,6 +2469,11 @@ mod tests {
                 ("BRAINWIRE_HOUSEKEEPING_SCHEMA_PRUNE_GRACE_SECS", "5"),
                 ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_KEEP", "3"),
                 ("BRAINWIRE_HOUSEKEEPING_ROCKSDB_LOG_MAX_SIZE", "1MiB"),
+                ("BRAINWIRE_HOUSEKEEPING_BULK_SESSION_IDLE_SECS", "30"),
+                (
+                    "BRAINWIRE_HOUSEKEEPING_BULK_PUBLISH_DRAIN_TIMEOUT_SECS",
+                    "9",
+                ),
                 ("BRAINWIRE_MEMORY_VIRTUAL", "1GiB"),
                 ("BRAINWIRE_MEMORY_TOTAL", "8GiB"),
             ]),

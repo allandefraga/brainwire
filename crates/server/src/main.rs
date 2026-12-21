@@ -2,6 +2,7 @@
 
 mod admin;
 mod auth_setup;
+mod bulk_session;
 mod client_auth;
 mod cluster;
 mod config;

@@ -1,0 +1,466 @@
+//! `db.bulk.*` through the engine as a Bolt session drives it.
+use super::*;
+use crate::engine::DbEngine;
+use brainwire_bolt::auth::{AccessContext, GraphAccess, Principal};
+use brainwire_bolt::session::{EngineError, QueryEngine};
+use brainwire_core::acl::ReadVisibility;
+use brainwire_core::schema::GraphMapping;
+
+const MAPPING: &str = r#"{"version":"1",
+  "nodes":[{"label":"Person","properties":["name","age"],"indexed_fields":["name"]},
+           {"label":"City","properties":["title"]}],
+  "edges":[{"type":"LIVES_IN","from":{"label":"Person"},"to":{"label":"City"},
+            "properties":["edge_key","since"],"merge_key_fields":["edge_key"]}]}"#;
+
+struct Fx {
+    dir: tempfile::TempDir,
+    dbs: Arc<Databases>,
+}
+
+fn fixture(tune: impl FnOnce(&mut crate::config::Config)) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::default();
+    config.server.data_dir = dir.path().join("data");
+    config.memory.cache = crate::size::ByteSize(64 << 20);
+    config.memory.memtables = crate::size::ByteSize(16 << 20);
+    tune(&mut config);
+    let dbs = Arc::new(Databases::open_all(&config).unwrap());
+    let mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
+    for name in ["default", "twin"] {
+        // The handle is let go before any publish waits for one owner.
+        let db = dbs.create(name).unwrap();
+        db.apply_ontology(&mapping).unwrap();
+    }
+    Fx { dir, dbs }
+}
+
+fn engine(fx: &Fx) -> DbEngine {
+    DbEngine::new(Arc::clone(&fx.dbs), "default".into()).unwrap()
+}
+
+fn s(x: &str) -> PackValue {
+    PackValue::String(x.into())
+}
+
+fn map(pairs: &[(&str, PackValue)]) -> PackValue {
+    PackValue::Map(
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+fn list(items: Vec<PackValue>) -> PackValue {
+    PackValue::List(items)
+}
+
+type Rows = Vec<Vec<PackValue>>;
+
+/// One autocommit statement on `db`.
+fn q(
+    e: &mut DbEngine,
+    db: &str,
+    query: &str,
+    p: &[(&str, PackValue)],
+) -> Result<Rows, EngineError> {
+    e.begin(Some(db))?;
+    match e.run(Some(db), query, &map(p)) {
+        Ok(result) => {
+            let mut rows = result.rows;
+            while e.deferred_rows() > 0 {
+                rows.extend(e.pull(1000, false)?);
+            }
+            e.commit()?;
+            Ok(rows)
+        }
+        Err(error) => {
+            let _ = e.abort();
+            Err(error)
+        }
+    }
+}
+
+fn ok(e: &mut DbEngine, db: &str, query: &str, p: &[(&str, PackValue)]) -> Rows {
+    q(e, db, query, p).unwrap_or_else(|x| panic!("{query}: {} {}", x.code, x.message))
+}
+
+fn begin(
+    e: &mut DbEngine,
+    db: &str,
+    labels: &[&str],
+    rels: &[&str],
+) -> Result<String, EngineError> {
+    let names = |v: &[&str]| list(v.iter().map(|x| s(x)).collect());
+    q(
+        e,
+        db,
+        "CALL db.bulk.begin($labels, $rels, $budget) YIELD session",
+        &[
+            ("labels", names(labels)),
+            ("rels", names(rels)),
+            ("budget", PackValue::Int(0)),
+        ],
+    )
+    .map(|rows| match &rows[0][0] {
+        PackValue::String(id) => id.clone(),
+        other => panic!("{other:?}"),
+    })
+}
+
+fn person(key: &str, name: &str, age: i64, allow: Option<&str>) -> PackValue {
+    map(&[
+        ("key", s(key)),
+        (
+            "props",
+            map(&[("name", s(name)), ("age", PackValue::Int(age))]),
+        ),
+        (
+            "acl",
+            match allow {
+                Some(u) => map(&[("allow", list(vec![s(&format!("user:{u}"))]))]),
+                None => PackValue::Null,
+            },
+        ),
+    ])
+}
+
+fn nodes(e: &mut DbEngine, db: &str, session: &str, label: &str, rows: Vec<PackValue>) -> Rows {
+    ok(
+        e,
+        db,
+        "CALL db.bulk.nodes($session, $label, $rows) YIELD accepted",
+        &[
+            ("session", s(session)),
+            ("label", s(label)),
+            ("rows", list(rows)),
+        ],
+    )
+}
+
+fn edge(key: &str, src: &str, dst: &str, since: i64) -> PackValue {
+    map(&[
+        ("src", s(src)),
+        ("dst", s(dst)),
+        (
+            "props",
+            map(&[("edge_key", s(key)), ("since", PackValue::Int(since))]),
+        ),
+    ])
+}
+
+fn publish(e: &mut DbEngine, db: &str, session: &str) -> Result<Rows, EngineError> {
+    q(
+        e,
+        db,
+        "CALL db.bulk.publish($session) YIELD nodes, edges, millis",
+        &[("session", s(session))],
+    )
+}
+
+fn reader(fx: &Fx, db: &str, visible_to: &str) -> DbEngine {
+    let mut e = DbEngine::new_protected(Arc::clone(&fx.dbs), "default".into()).unwrap();
+    e.set_access(AccessContext::Authenticated(Principal {
+        id: "reader".into(),
+        graphs: BTreeMap::from([
+            ("default".into(), GraphAccess::Write),
+            ("twin".into(), GraphAccess::Write),
+            (db.into(), GraphAccess::Write),
+        ]),
+        instance_admin: false,
+        node_visibility: Some(ReadVisibility {
+            principals: vec![format!("user:{visible_to}")],
+            ..ReadVisibility::default()
+        }),
+        visibility_delegate: false,
+    }))
+    .unwrap();
+    e
+}
+
+const PEOPLE: &str =
+    "MATCH (p:Person) RETURN p.entity_id AS id, p.name AS name, p.age AS age ORDER BY id";
+const LIVES: &str = "MATCH (a:Person)-[e:LIVES_IN]->(c:City) RETURN a.entity_id AS p, c.entity_id AS c, e.edge_key AS k, e.since AS since ORDER BY k";
+
+#[test]
+fn a_bulk_session_loads_what_merge_and_set_node_acls_write() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let people = [
+        person("p1", "Ann", 30, Some("a")),
+        person("p2", "Bo", 40, Some("b")),
+        person("p3", "Cy", 1, None),
+        person("p4", "Di", 7, Some("a")),
+        person("p5", "Ed", 9, None),
+    ];
+
+    // The session: two labels, three batches of people, one of cities, then edges.
+    let session = begin(&mut admin, "default", &["Person", "City"], &["LIVES_IN"]).unwrap();
+    for batch in people.chunks(2) {
+        nodes(&mut admin, "default", &session, "Person", batch.to_vec());
+    }
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "City",
+        vec![
+            map(&[("key", s("c1")), ("props", map(&[("title", s("Rio"))]))]),
+            map(&[("key", s("c2")), ("props", map(&[("title", s("Sao"))]))]),
+        ],
+    );
+    let edges = vec![
+        edge("e1", "p1", "c1", 2020),
+        edge("e2", "p2", "c1", 2021),
+        edge("e3", "p3", "c2", 2022),
+        // Its source exists nowhere: counted, skipped.
+        edge("e4", "nobody", "c1", 1),
+    ];
+    let rows = ok(
+        &mut admin,
+        "default",
+        "CALL db.bulk.edges($session, 'LIVES_IN', 'Person', 'City', $rows) YIELD accepted, missing",
+        &[("session", s(&session)), ("rows", list(edges))],
+    );
+    assert_eq!(rows, vec![vec![PackValue::Int(3), PackValue::Int(1)]]);
+    let status = ok(&mut admin, "default", "CALL db.bulk.status()", &[]);
+    assert_eq!(status.len(), 1);
+    assert_eq!(
+        status[0][4],
+        PackValue::Int(10),
+        "rows: 5 people, 2 cities, 3 edges"
+    );
+    let published = publish(&mut admin, "default", &session).unwrap();
+    assert_eq!(published[0][..2], [PackValue::Int(7), PackValue::Int(3)]);
+    assert!(ok(&mut admin, "default", "CALL db.bulk.status()", &[]).is_empty());
+
+    // The same data through MERGE and db.setNodeAcls in another database.
+    let rows: Vec<PackValue> = people
+        .iter()
+        .map(|p| {
+            let PackValue::Map(m) = p else { unreachable!() };
+            let get = |k: &str| m.iter().find(|(n, _)| n == k).unwrap().1.clone();
+            let PackValue::Map(props) = get("props") else {
+                unreachable!()
+            };
+            let prop = |k: &str| props.iter().find(|(n, _)| n == k).unwrap().1.clone();
+            map(&[
+                ("key", get("key")),
+                ("name", prop("name")),
+                ("age", prop("age")),
+            ])
+        })
+        .collect();
+    ok(
+        &mut admin,
+        "twin",
+        "UNWIND $rows AS r MERGE (n:Person {entity_id: r.key}) SET n.name = r.name, n.age = r.age",
+        &[("rows", list(rows))],
+    );
+    ok(
+        &mut admin,
+        "twin",
+        "UNWIND ['c1','c2'] AS k MERGE (c:City {entity_id: k}) SET c.title = CASE k WHEN 'c1' THEN 'Rio' ELSE 'Sao' END",
+        &[],
+    );
+    let acls = ["p1", "p2", "p4"].map(|k| {
+        let user = match k {
+            "p2" => "b",
+            _ => "a",
+        };
+        map(&[
+            ("label", s("Person")),
+            ("entityId", s(k)),
+            ("allow", list(vec![s(&format!("user:{user}"))])),
+        ])
+    });
+    ok(
+        &mut admin,
+        "twin",
+        "CALL db.setNodeAcls($acls)",
+        &[("acls", list(acls.to_vec()))],
+    );
+    for (k, a, c, since) in [
+        ("e1", "p1", "c1", 2020),
+        ("e2", "p2", "c1", 2021),
+        ("e3", "p3", "c2", 2022),
+    ] {
+        ok(
+            &mut admin,
+            "twin",
+            "MATCH (a:Person {entity_id: $a}), (c:City {entity_id: $c}) MERGE (a)-[e:LIVES_IN {edge_key: $k}]->(c) SET e.since = $since",
+            &[("a", s(a)), ("c", s(c)), ("k", s(k)), ("since", PackValue::Int(since))],
+        );
+    }
+
+    // Same keys, properties and edges, unfiltered and as a governed reader sees them.
+    for query in [
+        PEOPLE,
+        LIVES,
+        "MATCH (c:City) RETURN c.entity_id AS id, c.title AS t ORDER BY id",
+    ] {
+        let bulk = ok(&mut admin, "default", query, &[]);
+        assert!(!bulk.is_empty(), "{query}");
+        assert_eq!(bulk, ok(&mut admin, "twin", query, &[]), "{query}");
+    }
+    for user in ["a", "b"] {
+        let mut r = reader(&fx, "twin", user);
+        let bulk = ok(&mut r, "default", PEOPLE, &[]);
+        assert_eq!(bulk, ok(&mut r, "twin", PEOPLE, &[]), "user {user}");
+        assert!(bulk.len() < 5, "the ACL filters: {bulk:?}");
+        assert_eq!(
+            ok(&mut r, "default", LIVES, &[]),
+            ok(&mut r, "twin", LIVES, &[]),
+            "user {user}"
+        );
+    }
+
+    // A label with data is refused, with the store's words, and nothing changes.
+    let refused = begin(&mut admin, "default", &["Person"], &[]).unwrap_err();
+    assert!(
+        refused.message.starts_with("bulk load not possible:"),
+        "{}",
+        refused.message
+    );
+    assert!(ok(&mut admin, "default", "CALL db.bulk.status()", &[]).is_empty());
+}
+
+#[test]
+fn one_session_per_database_and_abort_frees_it() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let first = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    let second = begin(&mut admin, "default", &["City"], &[]).unwrap_err();
+    assert!(second.message.contains(&first), "{}", second.message);
+    // Another database is not in the way.
+    let other = begin(&mut admin, "twin", &["City"], &[]).unwrap();
+    ok(
+        &mut admin,
+        "twin",
+        "CALL db.bulk.abort($s)",
+        &[("s", s(&other))],
+    );
+    // A session answers only on its own database.
+    let wrong = q(
+        &mut admin,
+        "twin",
+        "CALL db.bulk.abort($s)",
+        &[("s", s(&first))],
+    )
+    .unwrap_err();
+    assert!(
+        wrong.message.contains("belongs to database"),
+        "{}",
+        wrong.message
+    );
+    ok(
+        &mut admin,
+        "default",
+        "CALL db.bulk.abort($s)",
+        &[("s", s(&first))],
+    );
+    assert!(!fx.dir.path().join("data/default/bulk-load.tmp").exists());
+    let again = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    assert_ne!(again, first);
+}
+
+#[test]
+fn an_abandoned_session_expires_and_frees_the_database() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let first = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &first,
+        "Person",
+        vec![person("p1", "Ann", 1, None)],
+    );
+    assert!(fx.dir.path().join("data/default/bulk-load.tmp").exists());
+    assert_eq!(fx.dbs.bulk().expire(Duration::from_secs(3600)), 0);
+    assert_eq!(fx.dbs.bulk().expire(Duration::ZERO), 1);
+    assert!(!fx.dir.path().join("data/default/bulk-load.tmp").exists());
+    let gone = q(
+        &mut admin,
+        "default",
+        "CALL db.bulk.abort($s)",
+        &[("s", s(&first))],
+    )
+    .unwrap_err();
+    assert!(
+        gone.message.contains("ended or expired"),
+        "{}",
+        gone.message
+    );
+    begin(&mut admin, "default", &["Person"], &[]).unwrap();
+}
+
+#[test]
+fn only_an_instance_admin_may_load() {
+    let fx = fixture(|_| {});
+    let mut user = reader(&fx, "default", "a");
+    let denied = q(
+        &mut user,
+        "default",
+        "CALL db.bulk.begin(['Person'], [], 0)",
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(denied.code, "Neo.ClientError.Security.Forbidden");
+    let mut admin = engine(&fx);
+    assert!(ok(&mut admin, "default", "CALL db.bulk.status()", &[]).is_empty());
+}
+
+#[test]
+fn a_publish_that_cannot_drain_leaves_the_database_untouched_and_other_databases_serving() {
+    let fx = fixture(|c| c.housekeeping.bulk_publish_drain_timeout_secs = 1);
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "Person",
+        vec![person("p1", "Ann", 30, None)],
+    );
+
+    // A transaction that stays open on the database: the publish cannot get it alone.
+    let mut held = engine(&fx);
+    held.begin(Some("default")).unwrap();
+    let id = session.clone();
+    let publisher = std::thread::spawn(move || {
+        let result = publish(&mut admin, "default", &id);
+        (admin, result)
+    });
+    let mut other = engine(&fx);
+    std::thread::sleep(Duration::from_millis(300));
+    let transient = q(&mut other, "default", "RETURN 1", &[]).unwrap_err();
+    assert_eq!(
+        transient.code,
+        "Neo.TransientError.Database.DatabaseUnavailable"
+    );
+    assert!(transient.message.contains("bulk publish in progress"));
+    assert_eq!(
+        ok(&mut other, "twin", "RETURN 1 AS one", &[]),
+        vec![vec![PackValue::Int(1)]]
+    );
+
+    let (mut admin, result) = publisher.join().unwrap();
+    let failed = result.unwrap_err();
+    assert!(failed.message.contains("waited 1 s"), "{}", failed.message);
+    // Back in service, nothing written, the session still there.
+    assert!(ok(&mut other, "default", PEOPLE, &[]).is_empty());
+    assert_eq!(
+        ok(&mut other, "default", "CALL db.bulk.status()", &[]).len(),
+        1
+    );
+
+    // The blocker lets go; the same session publishes.
+    held.abort().unwrap();
+    let rows = publish(&mut admin, "default", &session).unwrap();
+    assert_eq!(rows[0][0], PackValue::Int(1));
+    assert_eq!(
+        ok(&mut other, "default", PEOPLE, &[]),
+        vec![vec![s("p1"), s("Ann"), PackValue::Int(30)]]
+    );
+}

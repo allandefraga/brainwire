@@ -376,6 +376,8 @@ pub(crate) fn start(databases: &Arc<Databases>) {
                 if hk.stopping() {
                     return;
                 }
+                // Cheap: a pass over the open bulk sessions, not over data.
+                databases.bulk().sweep();
                 if Instant::now() >= next {
                     hk.run(&databases, false);
                     next = Instant::now() + interval;

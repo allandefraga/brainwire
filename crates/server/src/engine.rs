@@ -475,7 +475,10 @@ fn worker(
     replica: Option<Arc<Replica>>,
     admission: RunAdmission,
 ) {
+    // A `db.bulk.publish` ended the transaction; its COMMIT or ABORT still succeeds.
+    let mut bulk_ended = false;
     while let Ok(command) = receiver.recv() {
+        let ended = std::mem::take(&mut bulk_ended);
         match command {
             Command::SetAccess(next, reply) => {
                 access = next;
@@ -587,10 +590,17 @@ fn worker(
                     None
                 };
                 let Some(database) = databases.get(name) else {
-                    let _ = reply.send(Err(error(
-                        "Neo.ClientError.Database.DatabaseNotFound",
-                        format!("database {name:?} not found"),
-                    )));
+                    let _ = reply.send(Err(if databases.bulk_publishing(name) {
+                        error(
+                            "Neo.TransientError.Database.DatabaseUnavailable",
+                            format!("bulk publish in progress on database {name:?}; retry"),
+                        )
+                    } else {
+                        error(
+                            "Neo.ClientError.Database.DatabaseNotFound",
+                            format!("database {name:?} not found"),
+                        )
+                    }));
                     continue;
                 };
                 if let Some((scope, seed)) = &standalone_request {
@@ -788,6 +798,24 @@ fn worker(
                                             Ok(None) => {}
                                         }
                                     }
+                                    if online_admin::ends_transaction(&query) {
+                                        // The publish needs this database to have one owner: end
+                                        // this transaction and let go of the handle first. The
+                                        // statement is the transaction's last; a COMMIT after it
+                                        // is accepted (`bulk_ended`).
+                                        transaction.rollback();
+                                        drop(stream);
+                                        drop(transaction);
+                                        drop(_writer_permit);
+                                        drop(database);
+                                        let result = online_admin::call(
+                                            &query, &params, &access, restricted, &databases, name,
+                                        )
+                                        .expect("a bulk publish call");
+                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        bulk_ended = true;
+                                        break;
+                                    }
                                     if let Some(result) = online_admin::call(
                                         &query, &params, &access, restricted, &databases, name,
                                     ) {
@@ -983,10 +1011,14 @@ fn worker(
                 )));
             }
             Command::Commit(reply) => {
-                let _ = reply.send(Err(error(
-                    "Neo.ClientError.Transaction.TransactionNotFound",
-                    "no active transaction",
-                )));
+                let _ = reply.send(if ended {
+                    Ok(None)
+                } else {
+                    Err(error(
+                        "Neo.ClientError.Transaction.TransactionNotFound",
+                        "no active transaction",
+                    ))
+                });
             }
         }
     }

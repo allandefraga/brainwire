@@ -25,6 +25,9 @@ pub struct Databases {
     request_ledger: bool,
     standalone: bool,
     housekeeping: crate::housekeeping::Housekeeping,
+    /// Online bulk load sessions (`db.bulk.*`) and the databases being published.
+    bulk: crate::bulk_session::Sessions,
+    publishing: Mutex<std::collections::BTreeSet<String>>,
     /// Replaced online (`dbms.vgraph.*`): a transaction keeps the `Arc` it began with.
     #[cfg(feature = "virtual-duckdb-engine")]
     virtuals: RwLock<BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>>,
@@ -293,6 +296,11 @@ impl Databases {
             request_ledger: config.server.request_ledger,
             standalone: discover,
             housekeeping: crate::housekeeping::Housekeeping::new(config.housekeeping.clone()),
+            bulk: crate::bulk_session::Sessions::new(
+                Duration::from_secs(config.housekeeping.bulk_session_idle_secs),
+                Duration::from_secs(config.housekeeping.bulk_publish_drain_timeout_secs),
+            ),
+            publishing: Mutex::default(),
             #[cfg(feature = "virtual-duckdb-engine")]
             virtuals: RwLock::default(),
             #[cfg(feature = "virtual-duckdb-engine")]
@@ -613,6 +621,73 @@ impl Databases {
         self.resources.memory_usage()
     }
 
+    pub(crate) fn bulk(&self) -> &crate::bulk_session::Sessions {
+        &self.bulk
+    }
+
+    /// Is `name` out of the registry for a bulk publish? Its queries then fail, retryably.
+    pub(crate) fn bulk_publishing(&self, name: &str) -> bool {
+        self.publishing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(name)
+    }
+
+    /// Takes `name` out of service for a bulk publish: new work on it fails until
+    /// [`Self::restore_after_bulk`] or [`Self::reopen_after_bulk`].
+    pub(crate) fn take_for_bulk(&self, name: &str) -> Result<Arc<Database>, String> {
+        let mut databases = self
+            .databases
+            .lock()
+            .map_err(|_| "database registry lock poisoned")?;
+        let mut publishing = self.publishing.lock().unwrap_or_else(|p| p.into_inner());
+        if publishing.contains(name) {
+            return Err(format!("a bulk publish is already running on {name}"));
+        }
+        let db = databases
+            .remove(name)
+            .ok_or_else(|| format!("database {name:?} not found"))?;
+        publishing.insert(name.to_owned());
+        Ok(db)
+    }
+
+    /// Puts a database taken by [`Self::take_for_bulk`] back in service.
+    pub(crate) fn restore_after_bulk(&self, name: &str, db: Arc<Database>) {
+        let mut databases = self.databases.lock().unwrap_or_else(|p| p.into_inner());
+        // The old index worker ended with the old handle; this one also recounts after a
+        // bulk publish, once idle.
+        if self.index_workers.load(Ordering::SeqCst) {
+            spawn_index_worker(name, &db);
+        }
+        databases.insert(name.to_owned(), db);
+        self.publishing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
+    }
+
+    /// After a publish that failed past the point of no return: opens `name` again from disk
+    /// (which runs the load's recovery) and puts it back in service. The caller dropped the
+    /// old handle. On failure the database stays out of the registry until a restart.
+    pub(crate) fn reopen_after_bulk(&self, name: &str) -> Result<(), String> {
+        let path = self.data_dir.join(name);
+        let opened = Database::open(&path, &self.resources)
+            .map_err(|e| format!("cannot reopen database {name}: {e}"));
+        match opened {
+            Ok(db) => {
+                self.restore_after_bulk(name, Arc::new(db));
+                Ok(())
+            }
+            Err(e) => {
+                self.publishing
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(name);
+                Err(e)
+            }
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<Database>> {
         self.databases.lock().ok()?.get(name).cloned()
     }
@@ -629,6 +704,9 @@ impl Databases {
     pub fn create(&self, name: &str) -> Result<Arc<Database>, String> {
         if !valid_name(name) {
             return Err(format!("invalid database name {name:?}"));
+        }
+        if self.bulk_publishing(name) {
+            return Err(format!("bulk publish in progress on database {name:?}"));
         }
         let mut databases = self
             .databases
