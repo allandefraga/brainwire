@@ -10,7 +10,9 @@ const MAPPING: &str = r#"{"version":"1",
   "nodes":[{"label":"Person","properties":["name","age"],"indexed_fields":["name"]},
            {"label":"City","properties":["title"]}],
   "edges":[{"type":"LIVES_IN","from":{"label":"Person"},"to":{"label":"City"},
-            "properties":["edge_key","since"],"merge_key_fields":["edge_key"]}]}"#;
+            "properties":["edge_key","since"],"merge_key_fields":["edge_key"]},
+           {"type":"VISITED","from":{"label":"Person"},"to":{"label":"City"},
+            "properties":["since","note"]}]}"#;
 
 struct Fx {
     dir: tempfile::TempDir,
@@ -570,4 +572,138 @@ fn calls_on_a_publishing_session_fail_fast_and_the_publish_completes() {
     held.abort().unwrap();
     let rows = publisher.join().unwrap().unwrap();
     assert_eq!(rows[0][0], PackValue::Int(1));
+}
+
+/// What a Bolt session does for a publish: RUN, then PULL (which first checks the transaction),
+/// then COMMIT. The caller must get the row and no error after the swap.
+#[test]
+fn publish_answers_a_bolt_pull_and_commit_in_both_transaction_shapes() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    // A label loads once, so each shape publishes its own.
+    for (autocommit, label) in [(true, "City"), (false, "Person")] {
+        let session = begin(&mut admin, "default", &[label], &[]).unwrap();
+        let row = if label == "Person" {
+            person("p1", "Ann", 30, None)
+        } else {
+            map(&[("key", s("c1")), ("props", map(&[("title", s("Rio"))]))])
+        };
+        nodes(&mut admin, "default", &session, label, vec![row]);
+        if autocommit {
+            admin
+                .begin_autocommit_with_timeout(Some("default"), false, None, None, None)
+                .unwrap();
+        } else {
+            admin.begin(Some("default")).unwrap();
+        }
+        let result = admin
+            .run(
+                Some("default"),
+                "CALL db.bulk.publish($s) YIELD nodes, edges, millis",
+                &map(&[("s", s(&session))]),
+            )
+            .unwrap();
+        assert_eq!(result.rows[0][..2], [PackValue::Int(1), PackValue::Int(0)]);
+        assert_eq!(admin.deferred_rows(), 0);
+        // The PULL's first step, then the commit that closes the transaction.
+        admin.check_transaction().unwrap();
+        admin.commit().unwrap();
+        // The connection is usable afterwards.
+        ok(&mut admin, "default", "RETURN 1", &[]);
+    }
+}
+
+fn visit(src: &str, dst: &str, since: i64, repeated: bool) -> PackValue {
+    map(&[
+        ("src", s(src)),
+        ("dst", s(dst)),
+        ("props", map(&[("since", PackValue::Int(since))])),
+        ("repeated", PackValue::Bool(repeated)),
+    ])
+}
+
+const VISITS: &str = "MATCH (a:Person)-[e:VISITED]->(c:City) RETURN a.entity_id AS p, c.entity_id AS c, e.since AS since ORDER BY p, c";
+
+/// A relationship type without a merge key is accepted by begin and edges: one relationship per
+/// pair, the last write's props, and the same graph the online MERGE builds.
+#[test]
+fn a_keyless_relationship_type_loads_like_the_online_merge() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person", "City"], &["VISITED"]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "Person",
+        vec![person("p1", "Ann", 30, None), person("p2", "Bob", 31, None)],
+    );
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "City",
+        vec![map(&[
+            ("key", s("c1")),
+            ("props", map(&[("title", s("Rio"))])),
+        ])],
+    );
+    let rows = ok(
+        &mut admin,
+        "default",
+        "CALL db.bulk.edges($session, 'VISITED', 'Person', 'City', $rows) YIELD accepted, missing, missingIndex",
+        &[
+            ("session", s(&session)),
+            (
+                "rows",
+                list(vec![
+                    visit("p1", "c1", 1, true),
+                    visit("p2", "c1", 2, false),
+                    visit("p1", "c1", 3, true),
+                    visit("nobody", "c1", 9, false),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(
+        rows,
+        vec![vec![
+            PackValue::Int(3),
+            PackValue::Int(1),
+            list(vec![PackValue::Int(3)])
+        ]]
+    );
+    publish(&mut admin, "default", &session).unwrap();
+    let bulk = ok(&mut admin, "default", VISITS, &[]);
+    assert_eq!(
+        bulk,
+        vec![
+            vec![s("p1"), s("c1"), PackValue::Int(3)],
+            vec![s("p2"), s("c1"), PackValue::Int(2)],
+        ]
+    );
+    // The same writes online, in another database.
+    for (name, label) in [("p1", "Ann"), ("p2", "Bob")] {
+        ok(
+            &mut admin,
+            "twin",
+            "MERGE (:Person {entity_id: $k, name: $n})",
+            &[("k", s(name)), ("n", s(label))],
+        );
+    }
+    ok(
+        &mut admin,
+        "twin",
+        "MERGE (:City {entity_id: 'c1', title: 'Rio'})",
+        &[],
+    );
+    for (p, since) in [("p1", 1), ("p2", 2), ("p1", 3)] {
+        ok(
+            &mut admin,
+            "twin",
+            "MATCH (a:Person {entity_id: $a}), (c:City {entity_id: 'c1'}) MERGE (a)-[e:VISITED]->(c) SET e.since = $since",
+            &[("a", s(p)), ("since", PackValue::Int(since))],
+        );
+    }
+    assert_eq!(ok(&mut admin, "twin", VISITS, &[]), bulk);
 }
