@@ -606,6 +606,11 @@ impl Database {
 }
 
 impl BulkLoader {
+    /// Bytes the loader holds now (key maps and buffered rows), against its budget.
+    pub fn held_bytes(&self) -> usize {
+        self.held + self.sorters.iter().map(Sorter::bytes).sum::<usize>()
+    }
+
     /// Add one node row, as `merge_node` then (`acl`) `set_node_acl` would.
     /// A key seen before must have been declared `repeated` at its first row:
     /// such rows merge in memory (last write wins) and are written at finish.

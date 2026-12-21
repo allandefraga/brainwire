@@ -97,6 +97,18 @@ fn names(v: Vec<String>) -> PackValue {
     PackValue::List(v.into_iter().map(PackValue::String).collect())
 }
 
+/// Does `query` call `db.bulk.publish`? Publishing takes the database exclusively, so the
+/// engine ends the caller's transaction (which keeps the database open) before running it.
+pub(super) fn ends_transaction(query: &str) -> bool {
+    query.contains("db.bulk.publish")
+        && brainwire_cypher::parse(query).is_ok_and(|parsed| {
+            parsed
+                .clauses
+                .iter()
+                .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
+        })
+}
+
 /// `None` when `query` calls none of these procedures; otherwise its result. `graph` is the
 /// session's database (`db.hybrid.*` act on it).
 pub(super) fn call(
@@ -112,6 +124,7 @@ pub(super) fn call(
     if !query.contains("dbms.vgraph.")
         && !query.contains("db.hybrid.")
         && !query.contains("dbms.housekeeping.")
+        && !query.contains("db.bulk.")
     {
         return None;
     }
@@ -126,6 +139,7 @@ pub(super) fn call(
         Clause::Call { name, .. } => PROCEDURES
             .iter()
             .chain(crate::housekeeping::PROCEDURES.iter())
+            .chain(crate::bulk_session::PROCEDURES.iter())
             .find(|(p, _)| p == name)
             .copied(),
         _ => None,
@@ -196,6 +210,16 @@ fn run(
     let rows: Vec<Vec<PackValue>> = match name {
         name if name.starts_with("dbms.housekeeping.") => {
             crate::housekeeping::procedure(name, &args, databases, graph).map_err(failed)?
+        }
+        name if name.starts_with("db.bulk.") => {
+            use crate::bulk_session::Refusal;
+            crate::bulk_session::procedure(name, &args, databases, graph).map_err(|r| match r {
+                Refusal::Failed(m) => failed(m),
+                Refusal::Argument(m) => argument(m),
+                Refusal::Transient(m) => {
+                    error("Neo.TransientError.Database.DatabaseUnavailable", m)
+                }
+            })?
         }
         #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.create" => {
