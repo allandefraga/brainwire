@@ -12,6 +12,12 @@
 //! `housekeeping.bulk_publish_drain_timeout_secs`), publishes through `&mut Database`, and
 //! puts it back. The engine ends the calling transaction first (see `engine.rs`), because the
 //! call's own transaction is one of those owners.
+//!
+//! Publish refuses (and the load is lost) if anything else wrote a relationship to the
+//! database, of any type, or a node of a loaded label, while the session was open: the store
+//! checks its id counters at publish. Stream into a database nothing else writes to.
+//! The session mutex is never held while draining: a session being published answers
+//! `nodes`, `edges` and `abort` with an immediate error.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,10 +31,13 @@ use brainwire_store::bulk::{BulkError, BulkLoader, PreparedLoad, DEFAULT_BUDGET}
 
 use crate::databases::Databases;
 
+/// Most bytes of memory one load may ask for (16 GiB); the default is 1 GiB.
+const MAX_BUDGET: i64 = 16 << 30;
+
 pub(crate) const PROCEDURES: [(&str, &[&str]); 6] = [
     ("db.bulk.begin", &["session"]),
     ("db.bulk.nodes", &["accepted"]),
-    ("db.bulk.edges", &["accepted", "missing"]),
+    ("db.bulk.edges", &["accepted", "missing", "missingIndex"]),
     ("db.bulk.publish", &["nodes", "edges", "millis"]),
     ("db.bulk.abort", &["session"]),
     (
@@ -64,6 +73,8 @@ enum State {
     Open(Box<BulkLoader>),
     /// Finished, waiting for a publish that could not drain; the client may retry or abort.
     Prepared(Box<PreparedLoad>),
+    /// A publish is draining the database or ingesting; the loader is out of the mutex.
+    Publishing,
     Done,
 }
 
@@ -150,6 +161,9 @@ impl Sessions {
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => continue,
             };
+            if matches!(*state, State::Publishing) {
+                continue;
+            }
             *state = State::Done;
             self.map().remove(&session.id);
             ended += 1;
@@ -288,6 +302,9 @@ pub(crate) fn procedure(
             let budget = match args.get(2) {
                 None | Some(Value::Null) => DEFAULT_BUDGET,
                 Some(Value::Int(n)) if *n <= 0 => DEFAULT_BUDGET,
+                Some(Value::Int(n)) if *n > MAX_BUDGET => {
+                    return Err(Argument(format!("budgetBytes may be at most {MAX_BUDGET}")))
+                }
                 Some(Value::Int(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
                 Some(_) => return Err(Argument("budgetBytes must be an integer".into())),
             };
@@ -345,7 +362,7 @@ pub(crate) fn procedure(
             let mut state = session.lock();
             let State::Open(loader) = &mut *state else {
                 return Err(Failed(
-                    "the session is publishing; publish or abort it".into(),
+                    "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
                 ));
             };
             let mut accepted = 0u64;
@@ -380,18 +397,19 @@ pub(crate) fn procedure(
             let Value::List(rows) = &args[4] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
-            // Held for this call only: an idle session must not keep the database open.
-            let db = databases
-                .get(graph)
-                .ok_or_else(|| Failed(format!("database {graph:?} is unavailable")))?;
             let mut state = session.lock();
             let State::Open(loader) = &mut *state else {
                 return Err(Failed(
-                    "the session is publishing; publish or abort it".into(),
+                    "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
                 ));
             };
-            let (mut accepted, mut missing) = (0u64, 0u64);
-            let result = rows.iter().try_for_each(|r| {
+            // Held for this call only, and taken after the state check: an idle or refused
+            // session must not keep the database open.
+            let db = databases
+                .get(graph)
+                .ok_or_else(|| Failed(format!("database {graph:?} is unavailable")))?;
+            let (mut accepted, mut missing) = (0u64, vec![]);
+            let result = rows.iter().enumerate().try_for_each(|(i, r)| {
                 let m = row(r, "edge", &["src", "dst", "props", "repeated"])?;
                 let src = text(m.get("src").unwrap_or(&Value::Null), "src")?;
                 let dst = text(m.get("dst").unwrap_or(&Value::Null), "dst")?;
@@ -405,7 +423,7 @@ pub(crate) fn procedure(
                 ) {
                     Ok(()) => accepted += 1,
                     // Skipped, as the transactional path skips an edge whose end is absent.
-                    Err(BulkError::MissingEndpoint { .. }) => missing += 1,
+                    Err(BulkError::MissingEndpoint { .. }) => missing.push(i as u64),
                     Err(e) => return Err(bulk_failed(e)),
                 }
                 Ok(())
@@ -421,7 +439,11 @@ pub(crate) fn procedure(
                 )),
                 other => other,
             })?;
-            Ok(vec![vec![int(accepted), int(missing)]])
+            Ok(vec![vec![
+                int(accepted),
+                int(missing.len() as u64),
+                PackValue::List(missing.into_iter().map(int).collect()),
+            ]])
         }
         "db.bulk.publish" => {
             arity(name, args, 1..=1)?;
@@ -432,13 +454,20 @@ pub(crate) fn procedure(
             arity(name, args, 1..=1)?;
             let id = text(&args[0], "session")?;
             let session = sessions.find(&id, graph)?;
-            match session.state.try_lock() {
-                Ok(mut state) => *state = State::Done,
-                Err(TryLockError::Poisoned(p)) => *p.into_inner() = State::Done,
+            let mut state = match session.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => {
                     return Err(Failed("the session is busy; try again".into()))
                 }
+            };
+            if matches!(*state, State::Publishing) {
+                return Err(Failed(
+                    "the session is publishing; it cannot be aborted".into(),
+                ));
             }
+            *state = State::Done;
+            drop(state);
             sessions.map().remove(&id);
             Ok(vec![vec![PackValue::String(id)]])
         }
@@ -466,28 +495,48 @@ pub(crate) fn procedure(
 fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue>>, Refusal> {
     let sessions = databases.bulk();
     let name = session.database.as_str();
-    let mut state = session.lock();
-    if matches!(*state, State::Open(_)) {
-        let State::Open(loader) = std::mem::replace(&mut *state, State::Done) else {
-            unreachable!("checked above")
-        };
-        match (*loader).finish() {
-            Ok(prepared) => *state = State::Prepared(Box::new(prepared)),
-            Err(e) => {
-                sessions.map().remove(&session.id);
-                return Err(bulk_failed(e));
+    let load = {
+        let mut state = session.lock();
+        if matches!(*state, State::Open(_)) {
+            let State::Open(loader) = std::mem::replace(&mut *state, State::Done) else {
+                unreachable!("checked above")
+            };
+            match (*loader).finish() {
+                Ok(prepared) => *state = State::Prepared(Box::new(prepared)),
+                Err(e) => {
+                    sessions.map().remove(&session.id);
+                    return Err(bulk_failed(e));
+                }
             }
         }
-    }
-    if matches!(*state, State::Done) {
-        return Err(Failed("the session has ended".into()));
-    }
+        match std::mem::replace(&mut *state, State::Publishing) {
+            State::Prepared(load) => load,
+            other @ (State::Publishing | State::Done) => {
+                let why = if matches!(other, State::Publishing) {
+                    "the session is already publishing"
+                } else {
+                    "the session has ended"
+                };
+                *state = other;
+                return Err(Failed(why.into()));
+            }
+            State::Open(_) => unreachable!("finished above"),
+        }
+        // The mutex is released here: the drain below must not block other calls on it.
+    };
     let started = Instant::now();
     // Out of service: new work on the database fails, retryably, until it is put back.
-    let mut arc = databases.take_for_bulk(name).map_err(|e| match e {
-        e if e.contains("already running") => Refusal::Transient(e),
-        e => Failed(e),
-    })?;
+    let mut arc = match databases.take_for_bulk(name) {
+        Ok(arc) => arc,
+        Err(e) => {
+            *session.lock() = State::Prepared(load);
+            return Err(if e.contains("already running") {
+                Refusal::Transient(e)
+            } else {
+                Failed(e)
+            });
+        }
+    };
     let deadline = started + sessions.drain_timeout;
     let mut db = loop {
         match Arc::try_unwrap(arc) {
@@ -495,7 +544,9 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
             Err(back) => {
                 arc = back;
                 if Instant::now() >= deadline {
-                    databases.restore_after_bulk(name, arc);
+                    // The same handle, its index worker still running: no new one.
+                    databases.restore_after_bulk(name, arc, false);
+                    *session.lock() = State::Prepared(load);
                     return Err(Failed(format!(
                         "bulk publish waited {} s for running queries and transactions on {name:?} \
                          to end; nothing was written and the session is kept: retry \
@@ -507,23 +558,26 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
             }
         }
     };
-    let State::Prepared(load) = std::mem::replace(&mut *state, State::Done) else {
-        unreachable!("prepared above")
-    };
-    let published = db.publish_bulk(*load);
+    // A panic in the store leaves the handle uncertain, like an error past the point of no return.
+    let published =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.publish_bulk(*load)));
     let result = match published {
-        Ok(_) => {
-            databases.restore_after_bulk(name, Arc::new(db));
+        Ok(Ok(_)) => {
+            databases.restore_after_bulk(name, Arc::new(db), true);
             Ok(())
         }
         // Refused before anything was written: the handle is sound.
-        Err(e @ BulkError::Refused(_)) => {
-            databases.restore_after_bulk(name, Arc::new(db));
+        Ok(Err(e @ BulkError::Refused(_))) => {
+            databases.restore_after_bulk(name, Arc::new(db), true);
             Err(bulk_failed(e))
         }
         // Past the point of no return the handle is uncertain: reopen runs the recovery.
-        Err(e) => {
+        other => {
             drop(db);
+            let e = match other {
+                Ok(Err(e)) => e.to_string(),
+                _ => "the publish panicked".to_string(),
+            };
             Err(match databases.reopen_after_bulk(name) {
                 Ok(()) => Failed(format!(
                     "{e}; the database was reopened and recovered, nothing was published"
@@ -532,6 +586,7 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
             })
         }
     };
+    *session.lock() = State::Done;
     sessions.map().remove(&session.id);
     result?;
     Ok(vec![vec![
