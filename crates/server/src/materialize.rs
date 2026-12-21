@@ -2212,7 +2212,7 @@ impl Run<'_> {
                             row.source.unwrap_or_default(),
                             row.target.unwrap_or_default(),
                         );
-                        load.edge(&e.rel_type, (sl, &s), (tl, &t), &props, again)
+                        load.edge(db, &e.rel_type, (sl, &s), (tl, &t), &props, again)
                     },
                 )?;
             } else if changed > 0 {
