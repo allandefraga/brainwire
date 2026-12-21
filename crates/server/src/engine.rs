@@ -589,19 +589,22 @@ fn worker(
                 } else {
                     None
                 };
-                let Some(database) = databases.get(name) else {
-                    let _ = reply.send(Err(if databases.bulk_publishing(name) {
-                        error(
-                            "Neo.TransientError.Database.DatabaseUnavailable",
-                            format!("bulk publish in progress on database {name:?}; retry"),
-                        )
-                    } else {
-                        error(
-                            "Neo.ClientError.Database.DatabaseNotFound",
-                            format!("database {name:?} not found"),
-                        )
-                    }));
-                    continue;
+                let database = match databases.lookup(name) {
+                    Ok(database) => database,
+                    Err(publishing) => {
+                        let _ = reply.send(Err(if publishing {
+                            error(
+                                "Neo.TransientError.Database.DatabaseUnavailable",
+                                format!("bulk publish in progress on database {name:?}; retry"),
+                            )
+                        } else {
+                            error(
+                                "Neo.ClientError.Database.DatabaseNotFound",
+                                format!("database {name:?} not found"),
+                            )
+                        }));
+                        continue;
+                    }
                 };
                 if let Some((scope, seed)) = &standalone_request {
                     match database.request_receipt(scope, seed) {
@@ -798,7 +801,24 @@ fn worker(
                                             Ok(None) => {}
                                         }
                                     }
-                                    if online_admin::ends_transaction(&query) {
+                                    if online_admin::ends_transaction(&query)
+                                        && online_admin::is_admin(&access)
+                                        && !restricted
+                                        && ran_query
+                                    {
+                                        // Ending a transaction that already ran statements would
+                                        // discard them while the client's COMMIT succeeds.
+                                        let _ = reply.send(Err(error(
+                                            "Neo.ClientError.Statement.NotSupported",
+                                            "db.bulk.publish must be the first statement of its \
+                                             transaction (or run on its own)",
+                                        )));
+                                        continue;
+                                    }
+                                    if online_admin::ends_transaction(&query)
+                                        && online_admin::is_admin(&access)
+                                        && !restricted
+                                    {
                                         // The publish needs this database to have one owner: end
                                         // this transaction and let go of the handle first. The
                                         // statement is the transaction's last; a COMMIT after it

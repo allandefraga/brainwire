@@ -97,6 +97,14 @@ fn names(v: Vec<String>) -> PackValue {
     PackValue::List(v.into_iter().map(PackValue::String).collect())
 }
 
+pub(super) fn is_admin(access: &AccessContext) -> bool {
+    match access {
+        AccessContext::Unrestricted => true,
+        AccessContext::Authenticated(p) => p.instance_admin,
+        AccessContext::Unauthenticated => false,
+    }
+}
+
 /// Does `query` call `db.bulk.publish`? Publishing takes the database exclusively, so the
 /// engine ends the caller's transaction (which keeps the database open) before running it.
 pub(super) fn ends_transaction(query: &str) -> bool {
@@ -161,12 +169,7 @@ fn run(
     databases: &Databases,
     graph: &str,
 ) -> Result<QueryResult, EngineError> {
-    let admin = match access {
-        AccessContext::Unrestricted => true,
-        AccessContext::Authenticated(p) => p.instance_admin,
-        AccessContext::Unauthenticated => false,
-    };
-    if !admin {
+    if !is_admin(access) {
         return Err(forbidden());
     }
     let [Clause::Call {

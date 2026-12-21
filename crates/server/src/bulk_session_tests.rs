@@ -219,10 +219,17 @@ fn a_bulk_session_loads_what_merge_and_set_node_acls_write() {
     let rows = ok(
         &mut admin,
         "default",
-        "CALL db.bulk.edges($session, 'LIVES_IN', 'Person', 'City', $rows) YIELD accepted, missing",
+        "CALL db.bulk.edges($session, 'LIVES_IN', 'Person', 'City', $rows) YIELD accepted, missing, missingIndex",
         &[("session", s(&session)), ("rows", list(edges))],
     );
-    assert_eq!(rows, vec![vec![PackValue::Int(3), PackValue::Int(1)]]);
+    assert_eq!(
+        rows,
+        vec![vec![
+            PackValue::Int(3),
+            PackValue::Int(1),
+            list(vec![PackValue::Int(3)])
+        ]]
+    );
     let status = ok(&mut admin, "default", "CALL db.bulk.status()", &[]);
     assert_eq!(status.len(), 1);
     assert_eq!(
@@ -463,4 +470,104 @@ fn a_publish_that_cannot_drain_leaves_the_database_untouched_and_other_databases
         ok(&mut other, "default", PEOPLE, &[]),
         vec![vec![s("p1"), s("Ann"), PackValue::Int(30)]]
     );
+}
+
+#[test]
+fn publish_does_not_discard_an_explicit_transaction_and_needs_an_admin() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "Person",
+        vec![person("p1", "Ann", 30, None)],
+    );
+    // An explicit transaction that already ran a statement: refused, the transaction intact.
+    admin.begin(Some("default")).unwrap();
+    admin
+        .run(
+            Some("default"),
+            "MERGE (:City {entity_id: 'c9'})",
+            &map(&[]),
+        )
+        .unwrap();
+    let refused = admin
+        .run(
+            Some("default"),
+            "CALL db.bulk.publish($s)",
+            &map(&[("s", s(&session))]),
+        )
+        .err()
+        .unwrap();
+    assert!(
+        refused.message.contains("first statement"),
+        "{}",
+        refused.message
+    );
+    admin.commit().unwrap();
+    assert_eq!(
+        ok(
+            &mut admin,
+            "default",
+            "MATCH (c:City) RETURN c.entity_id",
+            &[]
+        ),
+        vec![vec![s("c9")]]
+    );
+    // A non-admin is refused before anything is rolled back.
+    let mut user = reader(&fx, "default", "a");
+    user.begin(Some("default")).unwrap();
+    let denied = user
+        .run(
+            Some("default"),
+            "CALL db.bulk.publish($s)",
+            &map(&[("s", s(&session))]),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(denied.code, "Neo.ClientError.Security.Forbidden");
+    let _ = user.abort();
+    assert_eq!(
+        ok(&mut admin, "default", "CALL db.bulk.status()", &[]).len(),
+        1
+    );
+    // The session is still publishable by an admin.
+    publish(&mut admin, "default", &session).unwrap();
+}
+
+#[test]
+fn calls_on_a_publishing_session_fail_fast_and_the_publish_completes() {
+    let fx = fixture(|c| c.housekeeping.bulk_publish_drain_timeout_secs = 5);
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "Person",
+        vec![person("p1", "Ann", 30, None)],
+    );
+    let mut held = engine(&fx);
+    held.begin(Some("default")).unwrap();
+    let id = session.clone();
+    let publisher = std::thread::spawn(move || publish(&mut admin, "default", &id));
+    std::thread::sleep(Duration::from_millis(300));
+    // A call already past the engine's database check reaches the procedure directly.
+    let started = Instant::now();
+    let arg = |v: Vec<Value>| v;
+    let args = arg(vec![
+        Value::Str(session.clone()),
+        Value::Str("Person".into()),
+        Value::List(vec![]),
+    ]);
+    let nodes_call = procedure("db.bulk.nodes", &args, &fx.dbs, "default");
+    assert!(matches!(nodes_call, Err(Failed(m)) if m.contains("not open for rows")));
+    let abort = procedure("db.bulk.abort", &args[..1], &fx.dbs, "default");
+    assert!(matches!(abort, Err(Failed(m)) if m.contains("publishing")));
+    assert!(started.elapsed() < Duration::from_millis(250));
+    held.abort().unwrap();
+    let rows = publisher.join().unwrap().unwrap();
+    assert_eq!(rows[0][0], PackValue::Int(1));
 }

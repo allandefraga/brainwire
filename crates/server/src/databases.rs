@@ -652,11 +652,13 @@ impl Databases {
     }
 
     /// Puts a database taken by [`Self::take_for_bulk`] back in service.
-    pub(crate) fn restore_after_bulk(&self, name: &str, db: Arc<Database>) {
+    pub(crate) fn restore_after_bulk(&self, name: &str, db: Arc<Database>, respawn: bool) {
         let mut databases = self.databases.lock().unwrap_or_else(|p| p.into_inner());
         // The old index worker ended with the old handle; this one also recounts after a
         // bulk publish, once idle.
-        if self.index_workers.load(Ordering::SeqCst) {
+        // `respawn` is false when the same handle goes back (a publish that did not run): its
+        // worker is still alive.
+        if respawn && self.index_workers.load(Ordering::SeqCst) {
             spawn_index_worker(name, &db);
         }
         databases.insert(name.to_owned(), db);
@@ -675,7 +677,7 @@ impl Databases {
             .map_err(|e| format!("cannot reopen database {name}: {e}"));
         match opened {
             Ok(db) => {
-                self.restore_after_bulk(name, Arc::new(db));
+                self.restore_after_bulk(name, Arc::new(db), true);
                 Ok(())
             }
             Err(e) => {
@@ -685,6 +687,16 @@ impl Databases {
                     .remove(name);
                 Err(e)
             }
+        }
+    }
+
+    /// Like [`Self::get`], but `Err(true)` says the database is out for a bulk publish (retry),
+    /// judged under the registry lock that take and restore hold, so it cannot be a stale answer.
+    pub(crate) fn lookup(&self, name: &str) -> Result<Arc<Database>, bool> {
+        let databases = self.databases.lock().unwrap_or_else(|p| p.into_inner());
+        match databases.get(name) {
+            Some(db) => Ok(Arc::clone(db)),
+            None => Err(self.bulk_publishing(name)),
         }
     }
 
@@ -705,13 +717,13 @@ impl Databases {
         if !valid_name(name) {
             return Err(format!("invalid database name {name:?}"));
         }
-        if self.bulk_publishing(name) {
-            return Err(format!("bulk publish in progress on database {name:?}"));
-        }
         let mut databases = self
             .databases
             .lock()
             .map_err(|_| "database registry lock poisoned")?;
+        if self.bulk_publishing(name) {
+            return Err(format!("bulk publish in progress on database {name:?}"));
+        }
         if let Some(db) = databases.get(name) {
             return Ok(Arc::clone(db));
         }
