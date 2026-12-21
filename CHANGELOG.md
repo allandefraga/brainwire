@@ -12,10 +12,11 @@
   `housekeeping.bulk_session_idle_secs` (default 900). The labels and types must be empty
   and have no full-text index, and any relationship written to the database during a session
   makes publish refuse. Relationship types without a merge key load too, one relationship
-per pair of end nodes with properties merged as the online `MERGE ... SET r += $props`
-does. `db.bulk.publish` now returns its `nodes, edges, millis` row to the client; before,
-the Bolt transaction it ended made the caller's request fail with `TransactionNotFound`
-even though the load was published. See `docs/online-bulk-load.md`.
+  per pair of end nodes with properties merged as the online `MERGE ... SET r += $props`
+  does. `db.bulk.publish` now returns its `nodes, edges, millis` row to the client; before,
+  the Bolt transaction it ended made the caller's request fail with `TransactionNotFound`
+  even though the load was published. A keyless pair sent twice without `repeated: true`
+  makes the load refuse instead of shadowing a row. See `docs/online-bulk-load.md`.
 
 ## 0.41.3
 

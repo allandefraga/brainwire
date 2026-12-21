@@ -228,6 +228,8 @@ pub struct Database {
     pub(crate) statistics: Option<Options>,
     /// The process-wide block cache this database reads through, and its configured size.
     cache: Option<(Cache, usize)>,
+    /// Relationship types written while a bulk load is open, see [`crate::bulk::BulkWatch`].
+    pub(crate) bulk_watch: std::sync::Arc<crate::bulk::BulkWatch>,
 }
 
 /// Block-cache effectiveness, as `CALL db.memory()` reports it.
@@ -405,6 +407,7 @@ impl Database {
             disk_reserve: wal_limit(res),
             statistics: Some(opts),
             cache: Some((res.cache.clone(), res.config.cache_bytes)),
+            bulk_watch: Default::default(),
         };
         if !create_typed
             && database
@@ -810,6 +813,7 @@ impl Database {
             disk_reserve: 0,
             statistics: None,
             cache: None,
+            bulk_watch: Default::default(),
         };
         database
             .committer
