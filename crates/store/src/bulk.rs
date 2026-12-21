@@ -29,6 +29,7 @@ use crate::graph::{
     encode_node_acl, index_field_prefix, index_key, key_error, node_key, pk_key, property_value,
     GraphError,
 };
+use crate::txn::Cf;
 
 /// The loader's scratch directory inside the store; removed at every open.
 pub const SCRATCH_DIR: &str = "bulk-load.tmp";
@@ -197,6 +198,8 @@ pub struct BulkLoader {
     floor: usize,
     labels: HashMap<String, Label>,
     rels: HashSet<String>,
+    /// Endpoints resolved from the store (primary-key entry -> id), re-checked at publish.
+    external: HashMap<Vec<u8>, NodeId>,
     first_edge: u64,
     next_edge: u64,
     held: usize,
@@ -337,6 +340,7 @@ impl Database {
             floor: (6 + usize::from(self.has_relationship_index_format())) * chunk,
             labels: loaded,
             rels: rels.iter().map(|r| r.to_string()).collect(),
+            external: HashMap::new(),
             first_edge,
             next_edge: first_edge,
             held: 0,
@@ -456,6 +460,7 @@ pub struct PreparedLoad {
     labels: Vec<(TypeId, u64, u64)>,
     first_edge: u64,
     next_edge: u64,
+    external: HashMap<Vec<u8>, NodeId>,
     runs: [Vec<PathBuf>; FAMILIES.len()],
     scratch: PathBuf,
     published: bool,
@@ -503,6 +508,21 @@ impl Database {
                 || !range_is_empty(self, "node", &type_range(ty)?)
             {
                 return Err(refused("a loaded label changed during the load"));
+            }
+        }
+        // Counters do not move when a node is deleted, so each endpoint taken from the
+        // store is re-read: one point lookup per distinct endpoint, cheaper than holding
+        // a snapshot (which would pin the store's compaction for the whole load). The
+        // publish is exclusive, so nothing can change the entries after this check.
+        {
+            let txn = self.begin();
+            for (pk, id) in &load.external {
+                let current = txn.with_get(Cf::Pk, pk, |v| {
+                    v.map(crate::graph::node_id_value).transpose()
+                })?;
+                if current != Some(*id) {
+                    return Err(refused("a node an edge points to changed during the load"));
+                }
             }
         }
         if counter(self, EDGE_COUNTER_KEY, 1)? != load.first_edge {
@@ -642,25 +662,13 @@ impl BulkLoader {
         self.within_budget()
     }
 
-    fn resolve(&self, label: &str, key: &str) -> Result<NodeId, BulkError> {
-        let l = self
-            .labels
-            .get(label)
-            .ok_or_else(|| refused(format!("endpoint label {label} is not part of the load")))?;
-        l.keys
-            .get(&digest(key))
-            .copied()
-            .ok_or_else(|| BulkError::MissingEndpoint {
-                label: label.into(),
-                key: key.into(),
-            })
-    }
-
     /// Add one keyed relationship row, as `merge_keyed_edge` (one direction)
-    /// would. Endpoints are nodes of this load. A merge key that may repeat
+    /// would. Endpoints are nodes of this load or nodes already in the store
+    /// (`db` is the store the loader was created on). A merge key that may repeat
     /// must be declared `repeated` on every one of its rows.
     pub fn edge(
         &mut self,
+        db: &Database,
         rel: &str,
         (src_label, src_key): (&str, &str),
         (dst_label, dst_key): (&str, &str),
@@ -680,8 +688,16 @@ impl BulkLoader {
                 return Err(key_error(field).into());
             }
         }
-        let src = self.resolve(src_label, src_key)?;
-        let dst = self.resolve(dst_label, dst_key)?;
+        let [src, dst] = [(src_label, src_key), (dst_label, dst_key)].map(|(label, key)| {
+            resolve(
+                (&self.catalog, &self.labels),
+                (&mut self.external, &mut self.held),
+                db,
+                label,
+                key,
+            )
+        });
+        let (src, dst) = (src?, dst?);
         if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
             return Err(GraphError::BadSignature(et.name.clone()).into());
         }
@@ -813,11 +829,43 @@ impl BulkLoader {
                 .collect(),
             first_edge: self.first_edge,
             next_edge: self.next_edge,
+            external: std::mem::take(&mut self.external),
             runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
             scratch: self.scratch.clone(),
             published: false,
         })
     }
+}
+
+/// A label of the load resolves through the load's own keys. A label declared in the
+/// catalog but outside the load resolves through the store's primary-key entry, read
+/// now and remembered (`external`, charged to `held`) for the publish check.
+fn resolve(
+    (catalog, labels): (&Catalog, &HashMap<String, Label>),
+    (external, held): (&mut HashMap<Vec<u8>, NodeId>, &mut usize),
+    db: &Database,
+    label: &str,
+    key: &str,
+) -> Result<NodeId, BulkError> {
+    let missing = || BulkError::MissingEndpoint {
+        label: label.into(),
+        key: key.into(),
+    };
+    if let Some(l) = labels.get(label) {
+        return l.keys.get(&digest(key)).copied().ok_or_else(missing);
+    }
+    let ty = catalog
+        .node_type(label)
+        .ok_or_else(|| GraphError::UnknownLabel(label.into()))?
+        .id;
+    let pk = pk_key(key, ty);
+    if let Some(id) = external.get(&pk) {
+        return Ok(*id);
+    }
+    let id = crate::graph::find_typed_entity_id(&db.begin(), key, ty)?.ok_or_else(missing)?;
+    *held += pk.len() + KEY_COST;
+    external.insert(pk, id);
+    Ok(id)
 }
 
 fn emit_node(
@@ -1028,7 +1076,7 @@ mod tests {
             .unwrap()
     }
 
-    fn feed(load: &mut BulkLoader) {
+    fn feed(db: &Database, load: &mut BulkLoader) {
         let all = nodes();
         for (label, key, p, a) in &all {
             let repeated = all.iter().filter(|n| n.1 == *key).count() > 1;
@@ -1038,6 +1086,7 @@ mod tests {
         for (key, src, dst, since) in &all {
             let repeated = all.iter().filter(|e| e.0 == *key).count() > 1;
             load.edge(
+                db,
                 "LIVES_IN",
                 ("Person", src),
                 ("City", dst),
@@ -1090,7 +1139,7 @@ mod tests {
         while db.index_step(1024).unwrap() {}
         let catalog = db.catalog().unwrap().unwrap();
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
+        feed(&db, &mut load);
         db.publish_bulk(load.finish().unwrap()).unwrap();
         drop(db);
         let db = Database::open(dir.path(), &res).unwrap();
@@ -1120,7 +1169,7 @@ mod tests {
         while db.index_step(1024).unwrap() {}
         let catalog = db.catalog().unwrap().unwrap();
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
+        feed(&db, &mut load);
         STOP_AFTER_INGESTS.with(|s| s.set(FAMILIES.len()));
         assert!(db.publish_bulk(load.finish().unwrap()).is_err());
         drop(db);
@@ -1145,7 +1194,7 @@ mod tests {
             let before = bulk_db.commit_sequence().unwrap();
             // A tiny budget spills runs of a few rows: overlapping runs in one ingest.
             let mut load = bulk_loader(&bulk_db, &catalog, budget.max(4096));
-            feed(&mut load);
+            feed(&bulk_db, &mut load);
             let prepared = load.finish().unwrap();
             assert_eq!(bulk_db.publish_bulk(prepared).unwrap(), before + 1);
             assert_eq!(bulk_db.commit_sequence(), Some(before + 1));
@@ -1202,7 +1251,7 @@ mod tests {
         }
         let (_rb, mut bulk_db, catalog) = open(b.path());
         let mut load = bulk_loader(&bulk_db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
+        feed(&bulk_db, &mut load);
         let prepared = load.finish().unwrap();
         bulk_db.publish_bulk(prepared).unwrap();
         let (expected, actual) = (sst_properties(a.path()), sst_properties(b.path()));
@@ -1216,7 +1265,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_res, mut db, catalog) = open(dir.path());
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
+        feed(&db, &mut load);
         // A reader or writer begun before cannot outlive this: publish takes `&mut`.
         let prepared = load.finish().unwrap();
         db.publish_bulk(prepared).unwrap();
@@ -1370,7 +1419,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_res, mut db, catalog) = open(dir.path());
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
+        feed(&db, &mut load);
         let prepared = load.finish().unwrap();
         let mut mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
         mapping.nodes[1].indexed_fields.push("title".into());
@@ -1419,7 +1468,7 @@ mod tests {
         let (res, db, catalog) = open(dir.path());
         let before = raw(&db);
         let mut load = bulk_loader(&db, &catalog, 4096);
-        feed(&mut load);
+        feed(&db, &mut load);
         std::mem::forget(load);
         assert!(dir.path().join(SCRATCH_DIR).exists());
         drop(db);
@@ -1440,7 +1489,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (res, mut db, catalog) = open(dir.path());
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-        feed(&mut load);
+        feed(&db, &mut load);
         let prepared = load.finish().unwrap();
         db.publish_bulk(prepared).unwrap();
         let published = raw(&db);
@@ -1468,7 +1517,7 @@ mod tests {
             let (res, mut db, catalog) = open(dir.path());
             let before = raw(&db);
             let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-            feed(&mut load);
+            feed(&db, &mut load);
             let prepared = load.finish().unwrap();
             FAIL_AT.with(|f| f.set(point));
             let published = db.publish_bulk(prepared);
@@ -1510,7 +1559,7 @@ mod tests {
             txn.commit().unwrap();
             let before = raw(&db);
             let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-            feed(&mut load);
+            feed(&db, &mut load);
             let prepared = load.finish().unwrap();
             STOP_AFTER_INGESTS.with(|s| s.set(stop_after));
             assert!(db.publish_bulk(prepared).is_err());
@@ -1559,10 +1608,127 @@ mod tests {
             txn.commit().unwrap();
             check_invariants(&db).unwrap();
             let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
-            feed(&mut load);
+            feed(&db, &mut load);
             let prepared = load.finish().unwrap();
             db.publish_bulk(prepared).unwrap();
             check_invariants(&db).unwrap();
         }
+    }
+
+    fn out_edges(db: &Database) -> usize {
+        db.begin().scan_prefix(Cf::Out, &[]).unwrap().len()
+    }
+
+    fn publish_labels(db: &mut Database, catalog: &Catalog, labels: &[&str]) {
+        let mut load = db
+            .bulk_loader(catalog, labels, &[], DEFAULT_BUDGET)
+            .unwrap();
+        let all = nodes();
+        for (label, key, p, a) in all.iter().filter(|n| labels.contains(&n.0)) {
+            let repeated = all.iter().filter(|n| n.1 == *key).count() > 1;
+            load.node(label, key, p, a.as_ref(), repeated).unwrap();
+        }
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn edge_to_existing_node_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        publish_labels(&mut db, &catalog, &["Person"]);
+        let mut load = db
+            .bulk_loader(&catalog, &["City"], &["LIVES_IN"], DEFAULT_BUDGET)
+            .unwrap();
+        load.node("City", "c1", &props(&[("title", s("Rio"))]), None, false)
+            .unwrap();
+        load.edge(
+            &db,
+            "LIVES_IN",
+            ("Person", "p1"),
+            ("City", "c1"),
+            &edge_props("e1", &Value::Int(1)),
+            false,
+        )
+        .unwrap();
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        check_invariants(&db).unwrap();
+        assert_eq!(out_edges(&db), 1);
+    }
+
+    #[test]
+    fn edge_between_existing_nodes_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        publish_labels(&mut db, &catalog, &["Person", "City"]);
+        let mut load = db
+            .bulk_loader(&catalog, &[], &["LIVES_IN"], DEFAULT_BUDGET)
+            .unwrap();
+        load.edge(
+            &db,
+            "LIVES_IN",
+            ("Person", "p2"),
+            ("City", "c2"),
+            &edge_props("e1", &Value::Int(1)),
+            false,
+        )
+        .unwrap();
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        check_invariants(&db).unwrap();
+        assert_eq!(out_edges(&db), 1);
+    }
+
+    #[test]
+    fn edge_to_absent_store_node_is_missing_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        publish_labels(&mut db, &catalog, &["Person"]);
+        let mut load = db
+            .bulk_loader(&catalog, &["City"], &["LIVES_IN"], DEFAULT_BUDGET)
+            .unwrap();
+        let err = load
+            .edge(
+                &db,
+                "LIVES_IN",
+                ("Person", "nobody"),
+                ("City", "c1"),
+                &edge_props("e1", &Value::Int(1)),
+                false,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BulkError::MissingEndpoint { .. }), "{err}");
+    }
+
+    #[test]
+    fn publish_refuses_when_a_resolved_store_node_was_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        publish_labels(&mut db, &catalog, &["Person"]);
+        let mut load = db
+            .bulk_loader(&catalog, &["City"], &["LIVES_IN"], DEFAULT_BUDGET)
+            .unwrap();
+        load.node("City", "c1", &props(&[("title", s("Rio"))]), None, false)
+            .unwrap();
+        load.edge(
+            &db,
+            "LIVES_IN",
+            ("Person", "p1"),
+            ("City", "c1"),
+            &edge_props("e1", &Value::Int(1)),
+            false,
+        )
+        .unwrap();
+        let prepared = load.finish().unwrap();
+        let mut txn = db.begin();
+        let person = catalog.node_type("Person").unwrap().id;
+        let id = crate::graph::find_typed_entity_id(&txn, "p1", person)
+            .unwrap()
+            .unwrap();
+        detach_delete(&mut txn, id).unwrap();
+        txn.commit().unwrap();
+        assert!(matches!(
+            db.publish_bulk(prepared),
+            Err(BulkError::Refused(_))
+        ));
+        assert_eq!(out_edges(&db), 0);
     }
 }

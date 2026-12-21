@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             let other = mix(i * FOLLOWS + k + (1 << 50)) % users;
             let edge = BTreeMap::from([("edge_key".to_string(), Value::Str(format!("f{i}.{k}")))]);
             let (from, to) = (format!("u{i}"), format!("u{other}"));
-            load.edge("FOLLOWS", ("User", &from), ("User", &to), &edge, false)?;
+            load.edge(&db, "FOLLOWS", ("User", &from), ("User", &to), &edge, false)?;
         }
     }
     for i in 0..tickets {
@@ -111,6 +111,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let owner = if i % 1000 == 0 { 0 } else { mix(i) % users };
         let edge = BTreeMap::from([("edge_key".to_string(), Value::Str(key.clone()))]);
         load.edge(
+            &db,
             "OPENED_BY",
             ("Ticket", &key),
             ("User", &format!("u{owner}")),
