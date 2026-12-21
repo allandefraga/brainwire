@@ -74,7 +74,15 @@ schema_prune = false            # drop empty labels/types automatically
 schema_prune_grace_secs = 86400 # ...after they stayed empty this long
 rocksdb_log_keep = 10
 rocksdb_log_max_size = "16MiB"
+bulk_session_idle_secs = 900          # drop an online bulk session with no call for this long
+bulk_publish_drain_timeout_secs = 60  # how long a bulk publish waits for running work
 ```
+
+`bulk_session_idle_secs` and `bulk_publish_drain_timeout_secs` belong to
+[online bulk load sessions](../online-bulk-load.md): the first removes a session
+and its scratch files after that many seconds without a call (checked every
+few hundred milliseconds and at each `db.bulk.begin`); the second bounds how long
+a publish waits for running work before it gives the database back untouched.
 
 The grace period protects the window between an ontology apply and the first
 load: a label is not dropped the moment it is declared. It counts from when

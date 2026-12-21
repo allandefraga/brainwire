@@ -205,6 +205,9 @@ authentication); others get `Neo.ClientError.Security.Forbidden`. Each is one
 Definitions are written to the data directory, so a restart loads them;
 credentials never are.
 
+For loading a large batch of nodes and edges online, see
+[online bulk load sessions](online-bulk-load.md) (`db.bulk.*`).
+
 A client that pushes its mappings at every start need not rescan its sources:
 
 ```mermaid

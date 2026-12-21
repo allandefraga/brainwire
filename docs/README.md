@@ -27,6 +27,7 @@ storage fit together.
 | I want to… | Guide |
 | --- | --- |
 | Define node types and relationships | [Ontology and online catalog](online-catalog.md) |
+| Load a large first batch into a running server | [Online bulk load sessions](online-bulk-load.md) |
 | Enforce scalar types in a new standalone graph | [Typed properties](typed-properties.md) |
 | Query relationships | [Supported Cypher and CLI](local-cypher.md) |
 | Inspect a running graph | [Connected terminal workspace](connected-status.md) |

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Online bulk load sessions.** `db.bulk.begin`, `nodes`, `edges`, `publish`, `abort` and
+  `status` (instance admins) stream a first load into a running server and ingest it with
+  the SST bulk loader instead of transactional writes. Edges may point at nodes already in
+  the database; skipped edges are reported with their positions. Publish takes only that
+  database out of service for a moment (queries get a retryable error), waits up to
+  `housekeeping.bulk_publish_drain_timeout_secs` (default 60) and, if work is still running,
+  gives the database back untouched and keeps the session. Idle sessions are dropped after
+  `housekeeping.bulk_session_idle_secs` (default 900). The labels and types must be empty
+  and have no full-text index, and any relationship written to the database during a session
+  makes publish refuse. See `docs/online-bulk-load.md`.
+
 ## 0.41.3
 
 - **Large writes no longer evict the block cache.** A write clause over 1,000 rows or
