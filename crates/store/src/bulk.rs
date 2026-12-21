@@ -241,7 +241,7 @@ fn range_is_empty(db: &Database, family: &'static str, (lo, hi): &(Vec<u8>, Vec<
 }
 
 impl Database {
-    /// Start a bulk load of `labels` and keyed relationship types `rels`.
+    /// Start a bulk load of `labels` and relationship types `rels`.
     /// Refuses (`BulkError::Refused`, nothing written) unless the store is a
     /// standalone store without a request ledger, no loaded label declares a full-text index, and no node of a
     /// loaded label and no relationship of a loaded type exists (for a
@@ -295,32 +295,7 @@ impl Database {
             let et = catalog
                 .edge_type(rel)
                 .ok_or_else(|| GraphError::UnknownEdgeType(rel.into()))?;
-            if et.merge_key_fields.is_empty() {
-                return Err(refused(format!("{rel} has no merge key")));
-            }
-            // A source outside the load may already hold edges of this type.
-            for (src, _) in &et.signatures {
-                if types.contains(src) {
-                    continue;
-                }
-                let txn = self.begin();
-                let mut found = false;
-                crate::graph::visit_nodes_of_type::<GraphError>(&txn, *src, |id| {
-                    crate::graph::visit_edges_of_type::<GraphError>(
-                        &txn,
-                        crate::txn::Cf::Out,
-                        id,
-                        et.id,
-                        |_| {
-                            found = true;
-                            Ok(())
-                        },
-                    )
-                })?;
-                if found {
-                    return Err(refused(format!("{rel} already holds relationships")));
-                }
-            }
+            check_rel_is_empty(self, et, &types)?;
         }
         let scratch = self.directory().join(SCRATCH_DIR);
         remove_scratch(&scratch).map_err(StoreError::Corrupt)?;
@@ -354,6 +329,49 @@ impl Database {
             finished: false,
         })
     }
+}
+
+/// A source outside the load may already hold edges of this type: the loader writes only
+/// into types that are empty (a keyless edge writes no counter, so publish asks again).
+fn check_rel_is_empty(
+    db: &Database,
+    et: &EdgeType,
+    loaded: &HashSet<TypeId>,
+) -> Result<(), BulkError> {
+    for (src, _) in &et.signatures {
+        if loaded.contains(src) {
+            continue;
+        }
+        let txn = db.begin();
+        let mut found = false;
+        crate::graph::visit_nodes_of_type::<GraphError>(&txn, *src, |id| {
+            crate::graph::visit_edges_of_type::<GraphError>(
+                &txn,
+                crate::txn::Cf::Out,
+                id,
+                et.id,
+                |_| {
+                    found = true;
+                    Ok(())
+                },
+            )
+        })?;
+        if found {
+            return Err(refused(format!("{} already holds relationships", et.name)));
+        }
+    }
+    Ok(())
+}
+
+/// A keyed relationship takes the next id; a keyless one is the pair's single
+/// relationship, `EdgeId::MERGED`, as the online MERGE stores it (no counter moves).
+fn edge_id(next: &mut u64, keyless: bool) -> Result<EdgeId, BulkError> {
+    if keyless {
+        return Ok(EdgeId::MERGED);
+    }
+    let id = EdgeId::new(0, *next).map_err(GraphError::from)?;
+    *next += 1;
+    Ok(id)
 }
 
 fn remove_scratch(dir: &Path) -> Result<(), String> {
@@ -460,6 +478,8 @@ pub struct PreparedLoad {
     labels: Vec<(TypeId, u64, u64)>,
     first_edge: u64,
     next_edge: u64,
+    /// Keyless relationship types of the load: their online writes move no counter.
+    keyless: Vec<String>,
     external: HashMap<Vec<u8>, NodeId>,
     runs: [Vec<PathBuf>; FAMILIES.len()],
     scratch: PathBuf,
@@ -527,6 +547,15 @@ impl Database {
         }
         if counter(self, EDGE_COUNTER_KEY, 1)? != load.first_edge {
             return Err(refused("relationships were written during the load"));
+        }
+        // A keyless MERGE moves no counter: ask the store itself.
+        let loaded: HashSet<TypeId> = load.labels.iter().map(|&(ty, _, _)| ty).collect();
+        for rel in &load.keyless {
+            if let Some(et) = load.catalog.edge_type(rel) {
+                if check_rel_is_empty(self, et, &loaded).is_err() {
+                    return Err(refused("relationships were written during the load"));
+                }
+            }
         }
         let record = serde_json::Value::from(
             load.labels
@@ -667,10 +696,11 @@ impl BulkLoader {
         self.within_budget()
     }
 
-    /// Add one keyed relationship row, as `merge_keyed_edge` (one direction)
-    /// would. Endpoints are nodes of this load or nodes already in the store
-    /// (`db` is the store the loader was created on). A merge key that may repeat
-    /// must be declared `repeated` on every one of its rows.
+    /// Add one relationship row, as `merge_keyed_edge` (keyed type) or `merge_edge`
+    /// (keyless type: one relationship per source and target, props merged) would, one direction. Endpoints are nodes of this load or nodes already in the store
+    /// (`db` is the store the loader was created on). A merge key (for a keyless type,
+    /// a source and target pair) that may repeat must be declared `repeated` on every one of
+    /// its rows.
     pub fn edge(
         &mut self,
         db: &Database,
@@ -706,6 +736,7 @@ impl BulkLoader {
         if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
             return Err(GraphError::BadSignature(et.name.clone()).into());
         }
+        let keyless = et.merge_key_fields.is_empty();
         let new_row = || -> Result<Row, BulkError> {
             let mut row = Row {
                 schema_version: self.catalog.version,
@@ -739,14 +770,12 @@ impl BulkLoader {
                 return Ok(());
             }
             let row = new_row()?;
-            let id = EdgeId::new(0, self.next_edge).map_err(GraphError::from)?;
-            self.next_edge += 1;
+            let id = edge_id(&mut self.next_edge, keyless)?;
             self.held += 1024;
             self.repeated_edges.insert(identity, (id, row));
         } else {
             let row = new_row()?;
-            let id = EdgeId::new(0, self.next_edge).map_err(GraphError::from)?;
-            self.next_edge += 1;
+            let id = edge_id(&mut self.next_edge, keyless)?;
             emit_edge(&mut self.sorters, et, (src, dst, id), &row);
         }
         self.within_budget()
@@ -834,6 +863,16 @@ impl BulkLoader {
                 .collect(),
             first_edge: self.first_edge,
             next_edge: self.next_edge,
+            keyless: self
+                .rels
+                .iter()
+                .filter(|r| {
+                    self.catalog
+                        .edge_type(r)
+                        .is_some_and(|et| et.merge_key_fields.is_empty())
+                })
+                .cloned()
+                .collect(),
             external: std::mem::take(&mut self.external),
             runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
             scratch: self.scratch.clone(),
@@ -921,8 +960,8 @@ mod tests {
     use super::*;
     use crate::db::{Resources, StoreConfig, COLUMN_FAMILIES};
     use crate::graph::{
-        check_invariants, clear_node_acl, detach_delete, find_typed_entity_id, merge_keyed_edge,
-        merge_node, set_node_acl,
+        check_invariants, clear_node_acl, detach_delete, find_typed_entity_id, merge_edge,
+        merge_keyed_edge, merge_node, set_node_acl,
     };
     use crate::txn::Cf;
     use brainwire_core::schema::GraphMapping;
@@ -933,7 +972,9 @@ mod tests {
                {"label":"City","properties":["title"]},
                {"label":"Tag","properties":["name"],"indexed_fields":["name"]}],
       "edges":[{"type":"LIVES_IN","from":{"label":"Person"},"to":{"label":"City"},
-                "properties":["edge_key","since"],"merge_key_fields":["edge_key"]}]}"#;
+                "properties":["edge_key","since"],"merge_key_fields":["edge_key"]},
+               {"type":"VISITED","from":{"label":"Person"},"to":{"label":"City"},
+                "properties":["since","note"]}]}"#;
 
     type Props = BTreeMap<String, Value>;
 
@@ -1735,5 +1776,159 @@ mod tests {
             Err(BulkError::Refused(_))
         ));
         assert_eq!(out_edges(&db), 0);
+    }
+    /// (source, target, props): the pair (p1, c1) repeats and merges like `SET r += $props`.
+    fn visits() -> Vec<(&'static str, &'static str, Props)> {
+        vec![
+            (
+                "p1",
+                "c1",
+                props(&[("since", Value::Int(1)), ("note", s("a"))]),
+            ),
+            ("p2", "c1", props(&[("since", Value::Int(2))])),
+            ("p1", "c1", props(&[("since", Value::Int(3))])),
+            ("p3", "c2", props(&[("note", s("z"))])),
+        ]
+    }
+
+    fn visit_loader(db: &Database, catalog: &Catalog) -> BulkLoader {
+        db.bulk_loader(catalog, &["Person", "City"], &["VISITED"], DEFAULT_BUDGET)
+            .unwrap()
+    }
+
+    fn feed_visits(db: &Database, load: &mut BulkLoader) {
+        let all = visits();
+        for (label, key, p, a) in &nodes() {
+            let repeated = nodes().iter().filter(|n| n.1 == *key).count() > 1;
+            load.node(label, key, p, a.as_ref(), repeated).unwrap();
+        }
+        for (src, dst, p) in &all {
+            let repeated = all.iter().filter(|v| (v.0, v.1) == (*src, *dst)).count() > 1;
+            load.edge(db, "VISITED", ("Person", src), ("City", dst), p, repeated)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn keyless_relationships_store_what_the_online_merge_stores() {
+        for budget in [DEFAULT_BUDGET, 1] {
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (_ra, txn_db, catalog) = open(a.path());
+            // The same nodes through transactions, the edges through the online MERGE.
+            for chunk in nodes().chunks(2) {
+                let mut txn = txn_db.begin();
+                for (label, key, p, acl) in chunk {
+                    let id = merge_node(&mut txn, &catalog, label, key, p).unwrap();
+                    match acl {
+                        Some(acl) => set_node_acl(&mut txn, id, acl).unwrap(),
+                        None => clear_node_acl(&mut txn, id).unwrap(),
+                    }
+                }
+                txn.commit().unwrap();
+            }
+            let mut txn = txn_db.begin();
+            for (src, dst, p) in visits() {
+                let find = |label, key| {
+                    let ty = catalog.node_type(label).unwrap().id;
+                    find_typed_entity_id(&txn, key, ty).unwrap().unwrap()
+                };
+                let (src, dst) = (find("Person", src), find("City", dst));
+                merge_edge(&mut txn, &catalog, src, "VISITED", dst, &p).unwrap();
+            }
+            txn.commit().unwrap();
+            let (_rb, mut bulk_db, catalog) = open(b.path());
+            let mut load = bulk_db
+                .bulk_loader(
+                    &catalog,
+                    &["Person", "City"],
+                    &["VISITED"],
+                    budget.max(4096),
+                )
+                .unwrap();
+            feed_visits(&bulk_db, &mut load);
+            bulk_db.publish_bulk(load.finish().unwrap()).unwrap();
+            let (expected, actual) = (content(&txn_db), content(&bulk_db));
+            for name in COLUMN_FAMILIES {
+                assert_eq!(
+                    expected[name], actual[name],
+                    "family {name}, budget {budget}"
+                );
+            }
+            // One relationship per pair, three pairs; the edge counter never moved.
+            assert_eq!(out_edges(&bulk_db), 3);
+            assert_eq!(
+                counter(&bulk_db, EDGE_COUNTER_KEY, 1).unwrap(),
+                counter(&txn_db, EDGE_COUNTER_KEY, 1).unwrap()
+            );
+            check_invariants(&bulk_db).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_repeated_keyless_pair_merges_its_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        let mut load = visit_loader(&db, &catalog);
+        feed_visits(&db, &mut load);
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        let txn = db.begin();
+        let ty = catalog.edge_type("VISITED").unwrap();
+        let p1 = find_typed_entity_id(&txn, "p1", catalog.node_type("Person").unwrap().id)
+            .unwrap()
+            .unwrap();
+        let c1 = find_typed_entity_id(&txn, "c1", catalog.node_type("City").unwrap().id)
+            .unwrap()
+            .unwrap();
+        let row = crate::graph::edge_row_with_control::<GraphError>(
+            &txn,
+            (p1, ty.id, c1, EdgeId::MERGED),
+            |_| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            crate::graph::row_property(&row, ty, "since"),
+            Some(&Value::Int(3))
+        );
+        assert_eq!(crate::graph::row_property(&row, ty, "note"), Some(&s("a")));
+    }
+
+    #[test]
+    fn publish_refuses_a_keyless_type_that_got_online_writes_during_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        publish_labels(&mut db, &catalog, &["Person", "City"]);
+        let mut load = db
+            .bulk_loader(&catalog, &[], &["VISITED"], DEFAULT_BUDGET)
+            .unwrap();
+        load.edge(
+            &db,
+            "VISITED",
+            ("Person", "p1"),
+            ("City", "c1"),
+            &props(&[("since", Value::Int(1))]),
+            false,
+        )
+        .unwrap();
+        let prepared = load.finish().unwrap();
+        // An online MERGE moves no counter; the store itself must notice it.
+        let mut txn = db.begin();
+        let find = |label, key| {
+            let ty = catalog.node_type(label).unwrap().id;
+            find_typed_entity_id(&txn, key, ty).unwrap().unwrap()
+        };
+        let (src, dst) = (find("Person", "p2"), find("City", "c2"));
+        merge_edge(&mut txn, &catalog, src, "VISITED", dst, &props(&[])).unwrap();
+        txn.commit().unwrap();
+        let before = content(&db);
+        let refusal = db.publish_bulk(prepared).err();
+        assert!(
+            matches!(refusal, Some(BulkError::Refused(_))),
+            "{refusal:?}"
+        );
+        assert_eq!(content(&db), before);
+        // And a type that already holds relationships is refused at the start.
+        let again = db.bulk_loader(&catalog, &[], &["VISITED"], DEFAULT_BUDGET);
+        assert!(matches!(again.err(), Some(BulkError::Refused(_))));
     }
 }

@@ -26,6 +26,15 @@ does. `missing` counts them and `missingIndex` lists their positions in the
 (`null` removes one), because a repeated key merges like consecutive writes;
 set `repeated: true` on a row whose key may already appear in the session.
 
+Relationship types with and without a merge key both load. A type without one
+holds a single relationship per pair of end nodes, as `MERGE (a)-[r:T]->(b)
+SET r += $props` writes it: rows for the same pair merge their properties
+(last write wins), so set `repeated: true` on every row of a pair that may
+come more than once.
+
+`publish` answers with its `nodes, edges, millis` row and ends the session;
+the client's request completes normally, with no error after the swap.
+
 ## Example
 
 ```cypher

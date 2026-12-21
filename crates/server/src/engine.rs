@@ -475,16 +475,17 @@ fn worker(
     replica: Option<Arc<Replica>>,
     admission: RunAdmission,
 ) {
-    // A `db.bulk.publish` ended the transaction; its COMMIT or ABORT still succeeds.
+    // A `db.bulk.publish` ended the transaction; the client's PULL (which checks it first) and its
+    // COMMIT or ABORT still succeed. Only the next BEGIN or the COMMIT / ABORT closes it.
     let mut bulk_ended = false;
     while let Ok(command) = receiver.recv() {
-        let ended = std::mem::take(&mut bulk_ended);
         match command {
             Command::SetAccess(next, reply) => {
                 access = next;
                 let _ = reply.send(Ok(()));
             }
             Command::Begin(name, read_only, request_id, delegated, timeout, autocommit, reply) => {
+                bulk_ended = false;
                 let name = name.as_deref().unwrap_or(&default_database);
                 let visibility = match transaction_visibility(&access, delegated) {
                     Ok(visibility) => visibility,
@@ -1010,13 +1011,18 @@ fn worker(
                 }
             }
             Command::Abort(reply) => {
+                bulk_ended = false;
                 let _ = reply.send(Ok(()));
             }
             Command::Check(reply) => {
-                let _ = reply.send(Err(error(
-                    "Neo.ClientError.Transaction.TransactionNotFound",
-                    "no active transaction",
-                )));
+                let _ = reply.send(if bulk_ended {
+                    Ok(())
+                } else {
+                    Err(error(
+                        "Neo.ClientError.Transaction.TransactionNotFound",
+                        "no active transaction",
+                    ))
+                });
             }
             Command::Run(_, _, _, reply) => {
                 let _ = reply.send(Err(error(
@@ -1031,6 +1037,7 @@ fn worker(
                 )));
             }
             Command::Commit(reply) => {
+                let ended = std::mem::take(&mut bulk_ended);
                 let _ = reply.send(if ended {
                     Ok(None)
                 } else {
