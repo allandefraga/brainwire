@@ -1993,6 +1993,7 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
     if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
         return Err(GraphError::BadSignature(et.name.clone()).into());
     }
+    txn.database().bulk_watch.note(et.id);
     let out = edge_key(src, et.id, dst, id);
     txn.depend(Cf::Out, &out);
     let previous = txn.with_get(Cf::Out, &out, |bytes| {

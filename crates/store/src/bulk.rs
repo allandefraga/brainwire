@@ -69,6 +69,43 @@ fn refused(message: impl Into<String>) -> BulkError {
     BulkError::Refused(message.into())
 }
 
+/// Relationship types written (through any transaction, committed or not) while a bulk load is
+/// open on the database. A keyless MERGE moves no id counter, so this is how publish learns
+/// that a loaded type got online writes without scanning the store.
+#[derive(Default)]
+pub struct BulkWatch {
+    armed: std::sync::atomic::AtomicBool,
+    types: std::sync::Mutex<HashSet<u16>>,
+}
+
+impl BulkWatch {
+    pub(crate) fn note(&self, ty: EdgeTypeId) {
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.types
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(ty.0);
+        }
+    }
+
+    fn arm(&self) {
+        self.types.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn disarm(&self) {
+        self.armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn written(&self, ty: EdgeTypeId) -> bool {
+        self.types
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&ty.0)
+    }
+}
+
 /// Families the loader writes, in ingest order.
 const FAMILIES: [&str; 7] = [
     "node",
@@ -85,6 +122,9 @@ const ACL: usize = 2;
 const IDX: usize = 3;
 const OUT: usize = 4;
 const IN: usize = 5;
+
+/// Builds the refusal for an equal key found while sorting a run.
+type DuplicateError<'a> = dyn Fn(&[u8]) -> BulkError + 'a;
 
 /// Unsorted key/value pairs of one family, buffered in chunks and written
 /// as one sorted SST file (a run) when the load's budget is reached.
@@ -128,7 +168,11 @@ impl Sorter {
     // L0, which RocksDB compacts after the load; past ~64 overlapping runs per
     // family (data far above the budget) later writes stall until it catches
     // up. A k-way merge of the runs is the upgrade if that matters.
-    fn spill(&mut self, path: PathBuf) -> Result<(), StoreError> {
+    fn spill(
+        &mut self,
+        path: PathBuf,
+        duplicate: Option<&DuplicateError>,
+    ) -> Result<(), BulkError> {
         if self.entries.is_empty() {
             return Ok(());
         }
@@ -138,6 +182,11 @@ impl Sorter {
             &chunks[c as usize][at as usize..(at + k) as usize]
         };
         entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+        if let Some(duplicate) = duplicate {
+            if let Some(pair) = entries.windows(2).find(|w| key(&w[0]) == key(&w[1])) {
+                return Err(duplicate(key(&pair[0])));
+            }
+        }
         let opts = sst_options();
         let mut writer = rocksdb::SstFileWriter::create(&opts);
         writer.open(&path)?;
@@ -206,6 +255,9 @@ pub struct BulkLoader {
     sorters: [Sorter; FAMILIES.len()],
     repeated_nodes: BTreeMap<NodeId, RepeatedNode>,
     repeated_edges: HashMap<EdgeIdentity, (EdgeId, Row)>,
+    /// Edge rows emitted per keyless type, to check for duplicate pairs across runs.
+    keyless_rows: HashMap<u16, u64>,
+    watch: std::sync::Arc<BulkWatch>,
     files: usize,
     finished: bool,
 }
@@ -266,6 +318,9 @@ impl Database {
         {
             return Err(refused("the store is a replicated (quorum) store"));
         }
+        // Armed before the checks below, so a write between them and the publish is seen.
+        let watch = std::sync::Arc::clone(&self.bulk_watch);
+        watch.arm();
         let mut loaded = HashMap::new();
         for &label in labels {
             let ty = catalog
@@ -325,6 +380,8 @@ impl Database {
             }),
             repeated_nodes: BTreeMap::new(),
             repeated_edges: HashMap::new(),
+            keyless_rows: HashMap::new(),
+            watch,
             files: 0,
             finished: false,
         })
@@ -372,6 +429,32 @@ fn edge_id(next: &mut u64, keyless: bool) -> Result<EdgeId, BulkError> {
     let id = EdgeId::new(0, *next).map_err(GraphError::from)?;
     *next += 1;
     Ok(id)
+}
+
+fn edge_family(family: usize) -> bool {
+    matches!(family, OUT | IN | 6)
+}
+
+/// The refusal for an equal key in an edge family: one pair written twice.
+fn duplicate_pair(catalog: &Catalog, family: usize, key: &[u8]) -> BulkError {
+    let decoded = (family != 6)
+        .then(|| crate::graph::decode_edge_key(key).ok())
+        .flatten();
+    match decoded {
+        Some((a, ty, b, _)) => {
+            let (src, dst) = if family == IN { (b, a) } else { (a, b) };
+            let name = catalog
+                .edge_types
+                .iter()
+                .find(|et| et.id == ty)
+                .map_or("?", |et| et.name.as_str());
+            refused(format!(
+                "{name} got the pair (node {}, node {}) twice without repeated=true",
+                src.0, dst.0
+            ))
+        }
+        None => refused("a relationship pair was given twice without repeated=true"),
+    }
 }
 
 fn remove_scratch(dir: &Path) -> Result<(), String> {
@@ -480,6 +563,7 @@ pub struct PreparedLoad {
     next_edge: u64,
     /// Keyless relationship types of the load: their online writes move no counter.
     keyless: Vec<String>,
+    watch: std::sync::Arc<BulkWatch>,
     external: HashMap<Vec<u8>, NodeId>,
     runs: [Vec<PathBuf>; FAMILIES.len()],
     scratch: PathBuf,
@@ -488,6 +572,7 @@ pub struct PreparedLoad {
 
 impl Drop for PreparedLoad {
     fn drop(&mut self) {
+        self.watch.disarm();
         if !self.published {
             let _ = remove_scratch(&self.scratch);
         }
@@ -548,13 +633,14 @@ impl Database {
         if counter(self, EDGE_COUNTER_KEY, 1)? != load.first_edge {
             return Err(refused("relationships were written during the load"));
         }
-        // A keyless MERGE moves no counter: ask the store itself.
-        let loaded: HashSet<TypeId> = load.labels.iter().map(|&(ty, _, _)| ty).collect();
+        // A keyless MERGE moves no counter: the watch armed at `bulk_loader` saw it instead.
         for rel in &load.keyless {
-            if let Some(et) = load.catalog.edge_type(rel) {
-                if check_rel_is_empty(self, et, &loaded).is_err() {
-                    return Err(refused("relationships were written during the load"));
-                }
+            if load
+                .catalog
+                .edge_type(rel)
+                .is_some_and(|et| load.watch.written(et.id))
+            {
+                return Err(refused("relationships were written during the load"));
             }
         }
         let record = serde_json::Value::from(
@@ -776,9 +862,56 @@ impl BulkLoader {
         } else {
             let row = new_row()?;
             let id = edge_id(&mut self.next_edge, keyless)?;
+            if keyless {
+                *self.keyless_rows.entry(et.id.0).or_default() += 1;
+            }
             emit_edge(&mut self.sorters, et, (src, dst, id), &row);
         }
         self.within_budget()
+    }
+
+    /// Runs of the outgoing family may overlap, and an overlapping run silently shadows
+    /// the keys of an older one. A keyless pair given twice produces one key twice: within a
+    /// run the spill refuses it; across runs only a count can tell, so the runs are read
+    /// back through a scratch database (shadowed keys vanish) and each keyless type's
+    /// distinct keys compared with the rows emitted for it. No per-pair memory is kept.
+    fn check_keyless_pairs(&self) -> Result<(), BulkError> {
+        let runs = &self.sorters[OUT].runs;
+        if runs.len() < 2 || self.keyless_rows.is_empty() {
+            return Ok(());
+        }
+        let dir = self.scratch.join("duplicate-check");
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        let db = rocksdb::DB::open(&opts, &dir).map_err(StoreError::from)?;
+        let mut ingest = IngestExternalFileOptions::default();
+        ingest.set_move_files(false);
+        db.ingest_external_file_opts(&ingest, runs.clone())
+            .map_err(StoreError::from)?;
+        let mut seen: HashMap<u16, u64> = HashMap::new();
+        for item in db.iterator(rocksdb::IteratorMode::Start) {
+            let (key, _) = item.map_err(StoreError::from)?;
+            let (_, ty, _, _) = crate::graph::decode_edge_key(&key)?;
+            if self.keyless_rows.contains_key(&ty.0) {
+                *seen.entry(ty.0).or_default() += 1;
+            }
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        for (ty, rows) in &self.keyless_rows {
+            if seen.get(ty).copied().unwrap_or(0) != *rows {
+                let name = self
+                    .catalog
+                    .edge_types
+                    .iter()
+                    .find(|et| et.id.0 == *ty)
+                    .map_or("?", |et| et.name.as_str());
+                return Err(refused(format!(
+                    "{name} got the same pair twice without repeated=true"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn run_path(&mut self, family: usize) -> PathBuf {
@@ -817,7 +950,9 @@ impl BulkLoader {
                 )));
             }
             let path = self.run_path(largest);
-            self.sorters[largest].spill(path)?;
+            let catalog = &self.catalog;
+            let duplicate = |key: &[u8]| duplicate_pair(catalog, largest, key);
+            self.sorters[largest].spill(path, edge_family(largest).then_some(&duplicate))?;
         }
     }
 
@@ -835,24 +970,31 @@ impl BulkLoader {
         }
         for ((src, ty, dst, _), (id, row)) in std::mem::take(&mut self.repeated_edges) {
             let et = self.catalog.edge_types.iter().find(|t| t.id == ty);
-            emit_edge(
-                &mut self.sorters,
-                et.expect("loaded type"),
-                (src, dst, id),
-                &row,
-            );
+            let et = et.expect("loaded type");
+            if et.merge_key_fields.is_empty() {
+                *self.keyless_rows.entry(et.id.0).or_default() += 1;
+            }
+            emit_edge(&mut self.sorters, et, (src, dst, id), &row);
         }
         let paths: Vec<PathBuf> = (0..FAMILIES.len()).map(|f| self.run_path(f)).collect();
+        let catalog = &self.catalog;
         std::thread::scope(|s| {
             let jobs: Vec<_> = self
                 .sorters
                 .iter_mut()
                 .zip(paths)
-                .map(|(sorter, path)| s.spawn(move || sorter.spill(path)))
+                .enumerate()
+                .map(|(family, (sorter, path))| {
+                    s.spawn(move || {
+                        let duplicate = |key: &[u8]| duplicate_pair(catalog, family, key);
+                        sorter.spill(path, edge_family(family).then_some(&duplicate))
+                    })
+                })
                 .collect();
             jobs.into_iter()
                 .try_for_each(|j| j.join().expect("spill thread"))
         })?;
+        self.check_keyless_pairs()?;
         self.finished = true;
         Ok(PreparedLoad {
             catalog: self.catalog.clone(),
@@ -873,6 +1015,7 @@ impl BulkLoader {
                 })
                 .cloned()
                 .collect(),
+            watch: std::sync::Arc::clone(&self.watch),
             external: std::mem::take(&mut self.external),
             runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
             scratch: self.scratch.clone(),
@@ -950,6 +1093,7 @@ fn emit_edge(
 impl Drop for BulkLoader {
     fn drop(&mut self) {
         if !self.finished {
+            self.watch.disarm();
             let _ = remove_scratch(&self.scratch);
         }
     }
@@ -1930,5 +2074,75 @@ mod tests {
         // And a type that already holds relationships is refused at the start.
         let again = db.bulk_loader(&catalog, &[], &["VISITED"], DEFAULT_BUDGET);
         assert!(matches!(again.err(), Some(BulkError::Refused(_))));
+    }
+
+    /// 200 people x 3 cities of unflagged keyless pairs, then (p0, c0) again. Returns the
+    /// number of outgoing runs spilled before `finish` and what `finish` answered.
+    fn unflagged_duplicate(budget: usize, indexed: bool) -> (usize, Result<(), BulkError>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, mut catalog) = open(dir.path());
+        if indexed {
+            let mut txn = db.begin();
+            crate::relationship_index::create(&mut txn, "VISITED", "since", None, false).unwrap();
+            txn.commit().unwrap();
+            while db.index_step(1024).unwrap() {}
+            catalog = db.catalog().unwrap().unwrap();
+        }
+        let mut load = db
+            .bulk_loader(&catalog, &["Person", "City"], &["VISITED"], budget)
+            .unwrap();
+        for i in 0..200 {
+            let p = props(&[("name", s(&format!("n{i}")))]);
+            load.node("Person", &format!("p{i}"), &p, None, false)
+                .unwrap();
+        }
+        for c in 0..3 {
+            let p = props(&[("title", s("t"))]);
+            load.node("City", &format!("c{c}"), &p, None, false)
+                .unwrap();
+        }
+        let pair = |load: &mut BulkLoader, i: usize, c: usize| {
+            let p = props(&[("since", Value::Int(i as i64))]);
+            load.edge(
+                &db,
+                "VISITED",
+                ("Person", &format!("p{i}")),
+                ("City", &format!("c{c}")),
+                &p,
+                false,
+            )
+        };
+        for i in 0..200 {
+            for c in 0..3 {
+                pair(&mut load, i, c).unwrap();
+            }
+        }
+        let spilled = load.sorters[OUT].runs.len();
+        let result = pair(&mut load, 0, 0).and_then(|()| load.finish().map(|_| ()));
+        let _ = &mut db;
+        (spilled, result)
+    }
+
+    #[test]
+    fn an_unflagged_duplicate_keyless_pair_is_refused_in_one_run_and_across_runs() {
+        for indexed in [false, true] {
+            // One run: the spill sees the equal key.
+            let (spilled, result) = unflagged_duplicate(DEFAULT_BUDGET, indexed);
+            assert_eq!(spilled, 0);
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("VISITED got the pair (node")
+                    && message.contains("twice without repeated=true"),
+                "{message}"
+            );
+            // Several runs: the pair sits in an early run and again in the last.
+            let (spilled, result) = unflagged_duplicate(40_000, indexed);
+            assert!(spilled > 1, "the load must really spill: {spilled}");
+            let message = result.unwrap_err().to_string();
+            assert!(
+                message.contains("VISITED got the same pair twice without repeated=true"),
+                "{message}"
+            );
+        }
     }
 }

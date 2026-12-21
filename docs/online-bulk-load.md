@@ -30,7 +30,9 @@ Relationship types with and without a merge key both load. A type without one
 holds a single relationship per pair of end nodes, as `MERGE (a)-[r:T]->(b)
 SET r += $props` writes it: rows for the same pair merge their properties
 (last write wins), so set `repeated: true` on every row of a pair that may
-come more than once.
+come more than once. A pair sent twice without the flag makes the load refuse
+(`bulk load not possible: ... twice without repeated=true`) when the session
+finishes; nothing is published and the session can be aborted.
 
 `publish` answers with its `nodes, edges, millis` row and ends the session;
 the client's request completes normally, with no error after the swap.
