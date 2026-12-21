@@ -2189,6 +2189,7 @@ impl Run<'_> {
             };
             let names = &self.names[&table];
             let ordered = self.ordered;
+            let db = w.db;
             if let (true, Some(load)) = (changed > 0, w.bulk.as_mut()) {
                 let repeated = repeated_keys(self.stxn, &self.current_of(&table))?;
                 let order = scan_order(&repeated);
