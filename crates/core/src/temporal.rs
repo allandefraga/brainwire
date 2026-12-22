@@ -1000,7 +1000,7 @@ fn write_fraction(f: &mut fmt::Formatter<'_>, nanos: u64) -> fmt::Result {
     if value == 0 {
         return Ok(());
     }
-    while value % 10 == 0 {
+    while value.is_multiple_of(10) {
         value /= 10;
         width -= 1;
     }
@@ -1039,7 +1039,7 @@ impl fmt::Display for Temporal {
                     write!(f, "{sign}{value}{unit}")?;
                 }
             }
-            if whole % 60 != 0 || rest != 0 {
+            if !whole.is_multiple_of(60) || rest != 0 {
                 write!(f, "{sign}{}", whole % 60)?;
                 write_fraction(f, rest)?;
                 f.write_str("S")?;
