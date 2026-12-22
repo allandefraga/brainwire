@@ -4,6 +4,8 @@ use brainwire_core::fulltext::Analyzer;
 use brainwire_store::graph::{
     sparse_projection_with_visibility_and_control, ProjectionError, ProjectionOptions,
 };
+mod algo;
+mod falkor;
 mod fulltext;
 mod knowledge;
 mod schema;
@@ -13,6 +15,9 @@ fn semantic(message: impl Into<String>) -> ExecError {
 }
 
 pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
+    if let Some(found) = falkor::fields(name) {
+        return Ok(found);
+    }
     match name {
         "db.schema" => Ok(&["version", "nodes", "relationships", "indexesReady"]),
         "db.commitState" => Ok(&["sequence", "tracked", "scope"]),
@@ -296,7 +301,9 @@ pub(super) fn validate(
             "physical relationship scan counts are unavailable with read visibility",
         ));
     }
-    if name == "db.setNodeAcl" {
+    if crate::procnames::is_falkor(name) {
+        falkor::validate(name, args)?;
+    } else if name == "db.setNodeAcl" {
         acl_options(args, ctx)?;
     } else if name == "db.setNodeAcls" {
         acl_batch(args, ctx)?;
@@ -668,6 +675,21 @@ fn value(value: Value) -> Binding {
 }
 fn int(value: usize) -> Binding {
     Binding::Int(value as i64)
+}
+
+/// `run`, with the arguments of a FalkorDB-style call evaluated against the current row.
+pub(super) fn run_in_row(
+    name: &str,
+    args: &[Expr],
+    yields: &[YieldItem],
+    ctx: &Context<'_, '_>,
+    row: &[Binding],
+) -> Result<Vec<Bindings>, ExecError> {
+    if crate::procnames::is_falkor(name) {
+        falkor::run(name, args, yields, ctx, row)
+    } else {
+        run(name, args, yields, ctx)
+    }
 }
 
 pub(super) fn run(

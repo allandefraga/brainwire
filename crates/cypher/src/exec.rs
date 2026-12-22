@@ -432,6 +432,8 @@ impl QueryAccess {
                     | "db.relationshipTypes"
                     | "db.propertyKeys"
                     | "dbms.components" => {}
+                    // FalkorDB names, all read-only (see `procnames`).
+                    name if crate::procnames::is_falkor(name) => {}
                     "db.memory" | "db.storage" | "db.checkpoint" | "db.nodeAcls" => {
                         if !self.instance_admin {
                             return Err(ExecError::Forbidden(

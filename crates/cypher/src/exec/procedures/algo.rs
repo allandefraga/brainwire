@@ -1,0 +1,1003 @@
+//! FalkorDB's `algo.*` procedures, over the caller's visible subgraph only.
+//!
+//! Whole-graph algorithms load the visible nodes and relationships once into a small
+//! in-memory network (every node judged by `graph::visible`, every relationship by
+//! `graph::edge_visible`, hidden ones never counted or hinted at). BFS and the path
+//! searches walk from the start node instead and touch only what they reach.
+use super::*;
+use brainwire_core::{
+    ids::EdgeTypeId,
+    sparse::{SparseMatrix, SparseMatrixError},
+};
+use brainwire_store::graph as store;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
+use val::{PathVal, Val};
+
+type Map = BTreeMap<String, Val>;
+type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
+const EPS: f64 = 1e-12;
+
+pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "algo.pageRank" | "algo.betweenness" => &["node", "score"],
+        "algo.BFS" => &["nodes", "edges"],
+        "algo.SPpaths" | "algo.SSpaths" => &["path", "pathWeight", "pathCost"],
+        "algo.WCC" => &["node", "componentId"],
+        "algo.labelPropagation" => &["node", "communityId"],
+        "algo.HarmonicCentrality" => &["node", "score", "reachable"],
+        "algo.MSF" => &["edges", "nodes"],
+        "algo.maxFlow" => &["nodes", "edges", "edgeFlows", "maxFlow"],
+        _ => return None,
+    })
+}
+
+/// Accepted argument counts, as FalkorDB's.
+pub(super) fn arity(name: &str) -> (usize, usize) {
+    match name {
+        "algo.pageRank" => (2, 2),
+        "algo.BFS" => (3, 3),
+        "algo.SPpaths" | "algo.SSpaths" | "algo.maxFlow" => (1, 1),
+        _ => (0, 1),
+    }
+}
+
+fn config(name: &str, args: &[Val], allowed: &[&str]) -> Result<Map, ExecError> {
+    let map = match args.first() {
+        None | Some(Val::Null) => Map::new(),
+        Some(Val::Map(map)) => map.clone(),
+        Some(_) => return Err(semantic(format!("{name} takes a configuration map"))),
+    };
+    let common = ["maxNodes", "maxRelationships"];
+    if let Some(key) = map
+        .keys()
+        .find(|k| !allowed.contains(&k.as_str()) && !common.contains(&k.as_str()))
+    {
+        return Err(semantic(format!("unknown option {key} for {name}")));
+    }
+    Ok(map)
+}
+
+fn names(map: &Map, key: &str) -> Result<Option<Vec<String>>, ExecError> {
+    match map.get(key) {
+        None | Some(Val::Null) => Ok(None),
+        Some(Val::List(items)) => items
+            .iter()
+            .map(|v| match v {
+                Val::Str(s) => Ok(s.clone()),
+                _ => Err(semantic(format!("{key} must be a list of strings"))),
+            })
+            .collect::<Result<_, _>>()
+            .map(Some),
+        Some(_) => Err(semantic(format!("{key} must be a list of strings"))),
+    }
+}
+
+fn text(map: &Map, key: &str) -> Result<Option<String>, ExecError> {
+    match map.get(key) {
+        None | Some(Val::Null) => Ok(None),
+        Some(Val::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(semantic(format!("{key} must be a string"))),
+    }
+}
+
+fn count(map: &Map, key: &str, default: usize, max: usize) -> Result<usize, ExecError> {
+    match map.get(key) {
+        None | Some(Val::Null) => Ok(default),
+        Some(Val::Int(n)) if *n >= 0 && (*n as u64) <= max as u64 => Ok(*n as usize),
+        Some(_) => Err(semantic(format!(
+            "{key} must be an integer between 0 and {max}"
+        ))),
+    }
+}
+
+fn number(map: &Map, key: &str) -> Result<Option<f64>, ExecError> {
+    match map.get(key) {
+        None | Some(Val::Null) => Ok(None),
+        Some(Val::Int(n)) => Ok(Some(*n as f64)),
+        Some(Val::Float(f)) if f.is_finite() => Ok(Some(*f)),
+        Some(_) => Err(semantic(format!("{key} must be a finite number"))),
+    }
+}
+
+/// Labels a config names; an unknown label matches nothing, as in FalkorDB.
+fn label_ids(ctx: &Context<'_, '_>, labels: Option<Vec<String>>) -> Option<Vec<TypeId>> {
+    labels.map(|l| {
+        l.iter()
+            .filter_map(|l| ctx.catalog.node_type(l).map(|t| t.id))
+            .collect()
+    })
+}
+fn type_ids(ctx: &Context<'_, '_>, types: Option<Vec<String>>) -> Option<Vec<EdgeTypeId>> {
+    types.map(|l| {
+        l.iter()
+            .filter_map(|l| ctx.catalog.edge_type(l).map(|t| t.id))
+            .collect()
+    })
+}
+
+fn too_large(who: &str, what: &str, limit: usize) -> ExecError {
+    semantic(format!(
+        "{who}: more than {limit} visible {what}; restrict it with nodeLabels/relationshipTypes or raise {} (the memory budget still applies)",
+        if what == "nodes" { "maxNodes" } else { "maxRelationships" }
+    ))
+}
+
+fn rel_weight(ctx: &Context<'_, '_>, rel: &Relationship, property: &str) -> Result<f64, ExecError> {
+    match graph::edge_property(ctx, rel, property)? {
+        Value::Int(n) => Ok(n as f64),
+        Value::Float(f) if f.is_finite() => Ok(f),
+        _ => Err(semantic(format!(
+            "relationship property {property} must be a finite number on every relationship used"
+        ))),
+    }
+}
+
+fn num(x: f64) -> Val {
+    if x.fract() == 0.0 && x.abs() < 9e15 {
+        Val::Int(x as i64)
+    } else {
+        Val::Float(x)
+    }
+}
+
+struct Edge {
+    rel: Relationship,
+    from: usize,
+    to: usize,
+}
+/// The visible subgraph: nodes in id order, relationships with both ends in it.
+struct Net {
+    ids: Vec<NodeId>,
+    edges: Vec<Edge>,
+    out: Vec<Vec<usize>>,
+    inn: Vec<Vec<usize>>,
+}
+
+fn load(
+    ctx: &Context<'_, '_>,
+    who: &str,
+    map: &Map,
+    labels: Option<Vec<TypeId>>,
+    types: Option<Vec<EdgeTypeId>>,
+) -> Result<Net, ExecError> {
+    let max_nodes = count(map, "maxNodes", 100_000, 1_000_000)?;
+    let max_edges = count(map, "maxRelationships", 1_000_000, 10_000_000)?;
+    if max_nodes == 0 || max_edges == 0 {
+        return Err(semantic(format!(
+            "{} must be at least 1",
+            if max_nodes == 0 {
+                "maxNodes"
+            } else {
+                "maxRelationships"
+            }
+        )));
+    }
+    let mut ids = Vec::new();
+    for ty in &ctx.catalog.node_types {
+        if labels.as_ref().is_some_and(|l| !l.contains(&ty.id)) {
+            continue;
+        }
+        store::visit_nodes_of_type::<ExecError>(ctx.txn, ty.id, |id| {
+            ctx.budget.tick()?;
+            if graph::visible(ctx, id)? {
+                if ids.len() == max_nodes {
+                    return Err(too_large(who, "nodes", max_nodes));
+                }
+                ctx.budget.charge(128)?;
+                ids.push(id);
+            }
+            Ok(())
+        })?;
+    }
+    ids.sort_unstable();
+    let mut edges = Vec::new();
+    for (from, &source) in ids.iter().enumerate() {
+        ctx.budget.tick()?;
+        store::visit_edges::<ExecError>(ctx.txn, Cf::Out, source, |e| {
+            ctx.budget.tick()?;
+            if types.as_ref().is_some_and(|t| !t.contains(&e.edge_type)) {
+                return Ok(());
+            }
+            let Ok(to) = ids.binary_search(&e.other) else {
+                return Ok(());
+            };
+            let rel = Relationship {
+                source,
+                edge_type: e.edge_type,
+                target: e.other,
+                id: e.id,
+            };
+            if !graph::edge_visible(ctx, &rel)? {
+                return Ok(());
+            }
+            if edges.len() == max_edges {
+                return Err(too_large(who, "relationships", max_edges));
+            }
+            ctx.budget.charge(96)?;
+            edges.push(Edge { rel, from, to });
+            Ok(())
+        })?;
+    }
+    let mut out = vec![Vec::new(); ids.len()];
+    let mut inn = vec![Vec::new(); ids.len()];
+    for (i, e) in edges.iter().enumerate() {
+        out[e.from].push(i);
+        inn[e.to].push(i);
+    }
+    Ok(Net {
+        ids,
+        edges,
+        out,
+        inn,
+    })
+}
+
+fn sparse(error: SparseMatrixError) -> ExecError {
+    match error {
+        SparseMatrixError::Interrupted => ExecError::TimedOut,
+        e => semantic(e.to_string()),
+    }
+}
+
+pub(super) fn run(
+    name: &str,
+    args: &[Val],
+    ctx: &Context<'_, '_>,
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    match name {
+        "algo.pageRank" => page_rank(ctx, args, bind),
+        "algo.BFS" => bfs(ctx, args, bind),
+        "algo.SPpaths" | "algo.SSpaths" => paths(name, ctx, args, bind),
+        "algo.WCC" => wcc(ctx, args, bind),
+        "algo.labelPropagation" => label_propagation(ctx, args, bind),
+        "algo.betweenness" => betweenness(ctx, args, bind),
+        "algo.HarmonicCentrality" => harmonic(ctx, args, bind),
+        "algo.MSF" => msf(ctx, args, bind),
+        "algo.maxFlow" => max_flow(ctx, args, bind),
+        _ => unreachable!("validated procedure"),
+    }
+}
+
+fn selection(
+    ctx: &Context<'_, '_>,
+    map: &Map,
+) -> Result<(Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>), ExecError> {
+    Ok((
+        label_ids(ctx, names(map, "nodeLabels")?),
+        type_ids(ctx, names(map, "relationshipTypes")?),
+    ))
+}
+
+fn page_rank(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let one = |v: &Val| match v {
+        Val::Null => Ok(None),
+        Val::Str(s) => Ok(Some(vec![s.clone()])),
+        _ => Err(semantic(
+            "algo.pageRank takes a label and a relationship type, or null",
+        )),
+    };
+    let net = load(
+        ctx,
+        "algo.pageRank",
+        &Map::new(),
+        label_ids(ctx, one(&args[0])?),
+        type_ids(ctx, one(&args[1])?),
+    )?;
+    // The adjacency is boolean, as FalkorDB's: parallel relationships count once.
+    let mut pairs: Vec<_> = net.edges.iter().map(|e| (e.from, e.to)).collect();
+    ctx.budget.charge(pairs.len() * 16 + net.ids.len() * 48)?;
+    pairs.sort_unstable();
+    pairs.dedup();
+    let matrix = SparseMatrix::from_entries(
+        net.ids.len(),
+        net.ids.len(),
+        pairs.into_iter().map(|(a, b)| (a, b, 1.0)),
+    )
+    .map_err(sparse)?;
+    let ranks = matrix.pagerank_until(100, 0.85, 1e-4).map_err(sparse)?;
+    net.ids
+        .iter()
+        .zip(ranks.scores)
+        .map(|(id, score)| bind(vec![Val::Node(*id), Val::Float(score)]))
+        .collect()
+}
+
+fn wcc(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindings>, ExecError> {
+    let map = config("algo.WCC", args, &["nodeLabels", "relationshipTypes"])?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.WCC", &map, labels, types)?;
+    ctx.budget
+        .charge(net.ids.len() * 128 + net.edges.len() * 16)?;
+    let matrix = SparseMatrix::from_entries(
+        net.ids.len(),
+        net.ids.len(),
+        net.edges.iter().map(|e| (e.from, e.to, 1.0)),
+    )
+    .map_err(sparse)?;
+    let result = matrix
+        .weak_components_with_check(|| ctx.budget.check_deadline().is_err())
+        .map_err(sparse)?;
+    // The component id is `id()` of its first node, like FalkorDB's internal id.
+    net.ids
+        .iter()
+        .zip(&result.components)
+        .map(|(id, rep)| bind(vec![Val::Node(*id), Val::Int(net.ids[*rep].0 as i64)]))
+        .collect()
+}
+
+fn label_propagation(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.labelPropagation",
+        args,
+        &["nodeLabels", "relationshipTypes", "maxIterations"],
+    )?;
+    let rounds = count(&map, "maxIterations", 10, 1000)?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.labelPropagation", &map, labels, types)?;
+    let n = net.ids.len();
+    ctx.budget.charge(n * 24)?;
+    let mut label: Vec<i64> = net.ids.iter().map(|id| id.0 as i64).collect();
+    let mut next = label.clone();
+    let mut seen: Vec<i64> = Vec::new();
+    // Synchronous (LDBC Graphalytics) propagation: the most frequent label among in- and
+    // out-neighbours, the smallest one on a tie. It can oscillate, like FalkorDB's.
+    for _ in 0..rounds {
+        let mut changed = false;
+        for v in 0..n {
+            ctx.budget.tick()?;
+            seen.clear();
+            seen.extend(net.out[v].iter().map(|&e| label[net.edges[e].to]));
+            seen.extend(net.inn[v].iter().map(|&e| label[net.edges[e].from]));
+            seen.sort_unstable();
+            let (mut best, mut best_count, mut i) = (label[v], 0, 0);
+            while i < seen.len() {
+                let j = seen[i..].partition_point(|x| *x == seen[i]) + i;
+                if j - i > best_count {
+                    (best, best_count) = (seen[i], j - i);
+                }
+                i = j;
+            }
+            changed |= best != label[v];
+            next[v] = best;
+        }
+        std::mem::swap(&mut label, &mut next);
+        if !changed {
+            break;
+        }
+    }
+    net.ids
+        .iter()
+        .zip(label)
+        .map(|(id, l)| bind(vec![Val::Node(*id), Val::Int(l)]))
+        .collect()
+}
+
+/// Breadth-first distances from `source` along out-edges; `None` where unreachable.
+fn distances(
+    ctx: &Context<'_, '_>,
+    net: &Net,
+    source: usize,
+    queue: &mut Vec<usize>,
+    dist: &mut [i64],
+) -> Result<(), ExecError> {
+    dist.fill(-1);
+    queue.clear();
+    dist[source] = 0;
+    queue.push(source);
+    let mut head = 0;
+    while head < queue.len() {
+        ctx.budget.tick()?;
+        let u = queue[head];
+        head += 1;
+        for &e in &net.out[u] {
+            let v = net.edges[e].to;
+            if dist[v] < 0 {
+                dist[v] = dist[u] + 1;
+                queue.push(v);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn betweenness(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.betweenness",
+        args,
+        &[
+            "nodeLabels",
+            "relationshipTypes",
+            "samplingSize",
+            "samplingSeed",
+        ],
+    )?;
+    let sample = count(&map, "samplingSize", 32, 1_000_000)?;
+    let seed = match map.get("samplingSeed") {
+        None | Some(Val::Null) => 0,
+        Some(Val::Int(n)) => *n,
+        Some(_) => return Err(semantic("samplingSeed must be an integer")),
+    };
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.betweenness", &map, labels, types)?;
+    let n = net.ids.len();
+    ctx.budget.charge(n * 80)?;
+    let mut sources: Vec<usize> = (0..n).collect();
+    if sample < n {
+        // Partial Fisher-Yates with xorshift64; seed 0 means "any".
+        let mut state = if seed == 0 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64)
+        } else {
+            seed as u64
+        } | 1;
+        for i in 0..sample {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            sources.swap(i, i + (state % (n - i) as u64) as usize);
+        }
+        sources.truncate(sample);
+    }
+    let mut score = vec![0.0f64; n];
+    let (mut dist, mut sigma, mut delta) = (vec![-1i64; n], vec![0.0f64; n], vec![0.0f64; n]);
+    let mut order: Vec<usize> = Vec::new();
+    for s in sources {
+        distances(ctx, &net, s, &mut order, &mut dist)?;
+        sigma.fill(0.0);
+        delta.fill(0.0);
+        sigma[s] = 1.0;
+        for &u in &order {
+            for &e in &net.out[u] {
+                let v = net.edges[e].to;
+                if dist[v] == dist[u] + 1 {
+                    sigma[v] += sigma[u];
+                }
+            }
+        }
+        for &w in order.iter().rev() {
+            ctx.budget.tick()?;
+            for &e in &net.inn[w] {
+                let v = net.edges[e].from;
+                if dist[v] >= 0 && dist[w] == dist[v] + 1 {
+                    delta[v] += sigma[v] / sigma[w] * (1.0 + delta[w]);
+                }
+            }
+            if w != s {
+                score[w] += delta[w];
+            }
+        }
+    }
+    net.ids
+        .iter()
+        .zip(score)
+        .map(|(id, s)| bind(vec![Val::Node(*id), Val::Float(s)]))
+        .collect()
+}
+
+fn harmonic(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.HarmonicCentrality",
+        args,
+        &["nodeLabels", "relationshipTypes"],
+    )?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.HarmonicCentrality", &map, labels, types)?;
+    let n = net.ids.len();
+    // Exact (FalkorDB estimates with sketches): one search per node.
+    let work = n.saturating_mul(n + net.edges.len());
+    if work > 400_000_000 {
+        return Err(semantic(format!(
+            "algo.HarmonicCentrality: {n} nodes is too many for the exact computation; restrict it with nodeLabels/relationshipTypes"
+        )));
+    }
+    ctx.budget.charge(n * 24)?;
+    let (mut dist, mut queue) = (vec![-1i64; n], Vec::new());
+    let mut rows = Vec::with_capacity(n);
+    for u in 0..n {
+        distances(ctx, &net, u, &mut queue, &mut dist)?;
+        let score = dist
+            .iter()
+            .filter(|d| **d > 0)
+            .fold(0.0, |sum, d| sum + 1.0 / *d as f64);
+        let reachable = dist.iter().filter(|d| **d > 0).count();
+        rows.push(bind(vec![
+            Val::Node(net.ids[u]),
+            Val::Float(score),
+            Val::Int(reachable as i64),
+        ])?);
+    }
+    Ok(rows)
+}
+
+fn bfs(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindings>, ExecError> {
+    let start = match &args[0] {
+        Val::Node(id) => *id,
+        Val::Null => return Ok(vec![]),
+        _ => return Err(semantic("Source must be a node or null")),
+    };
+    let depth = match &args[1] {
+        Val::Int(n) => *n,
+        _ => return Err(semantic("algo.BFS max depth must be an integer")),
+    };
+    let types = match &args[2] {
+        Val::Null => None,
+        Val::Str(s) => type_ids(ctx, Some(vec![s.clone()])),
+        _ => {
+            return Err(semantic(
+                "algo.BFS relationship type must be a string or null",
+            ))
+        }
+    };
+    if !graph::visible(ctx, start)? {
+        return Ok(vec![]);
+    }
+    let mut seen = HashSet::from([start]);
+    let mut level = vec![start];
+    let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+    let mut reached = 0;
+    while !level.is_empty() && (depth < 0 || reached < depth) {
+        // Ascending id within a level; the lowest-id parent claims a node.
+        let mut next: BTreeMap<NodeId, Relationship> = BTreeMap::new();
+        for &u in &level {
+            ctx.budget.tick()?;
+            store::visit_edges::<ExecError>(ctx.txn, Cf::Out, u, |e| {
+                ctx.budget.tick()?;
+                if types.as_ref().is_some_and(|t| !t.contains(&e.edge_type))
+                    || seen.contains(&e.other)
+                    || next.contains_key(&e.other)
+                {
+                    return Ok(());
+                }
+                let rel = Relationship {
+                    source: u,
+                    edge_type: e.edge_type,
+                    target: e.other,
+                    id: e.id,
+                };
+                if graph::visible(ctx, e.other)? && graph::edge_visible(ctx, &rel)? {
+                    ctx.budget.charge(160)?;
+                    next.insert(e.other, rel);
+                }
+                Ok(())
+            })?;
+        }
+        level = next.keys().copied().collect();
+        for (node, rel) in next {
+            seen.insert(node);
+            nodes.push(Val::Node(node));
+            edges.push(Val::Rel(rel));
+        }
+        reached += 1;
+    }
+    Ok(vec![bind(vec![Val::List(nodes), Val::List(edges)])?])
+}
+
+struct Partial {
+    weight: f64,
+    cost: f64,
+    seq: u64,
+    nodes: Vec<NodeId>,
+    rels: Vec<Relationship>,
+}
+impl PartialEq for Partial {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Partial {}
+impl PartialOrd for Partial {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Partial {
+    /// Reversed: the heap pops the lightest, then shortest, then oldest path.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .weight
+            .total_cmp(&self.weight)
+            .then(other.rels.len().cmp(&self.rels.len()))
+            .then(other.seq.cmp(&self.seq))
+    }
+}
+
+/// `algo.SPpaths` / `algo.SSpaths`: simple paths in order of increasing weight
+/// (best-first search), at most `pathCount`; 0 means every path of the lightest weight.
+fn paths(
+    name: &str,
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let single = name == "algo.SSpaths";
+    let map = config(
+        name,
+        args,
+        &[
+            "sourceNode",
+            "targetNode",
+            "relTypes",
+            "weightProp",
+            "costProp",
+            "maxCost",
+            "maxLen",
+            "relDirection",
+            "pathCount",
+        ],
+    )?;
+    let node = |key: &str| match map.get(key) {
+        Some(Val::Node(id)) => Ok(Some(*id)),
+        None | Some(Val::Null) => Ok(None),
+        Some(_) => Err(semantic(format!("{key} must be a node"))),
+    };
+    let source = node("sourceNode")?;
+    let target = node("targetNode")?;
+    let Some(source) = source else {
+        return Err(semantic(if single {
+            "sourceNode is required"
+        } else {
+            "sourceNode and targetNode are required"
+        }));
+    };
+    if !single && target.is_none() {
+        return Err(semantic("sourceNode and targetNode are required"));
+    }
+    let target = if single { None } else { target };
+    let types = type_ids(ctx, names(&map, "relTypes")?);
+    let (weight_prop, cost_prop) = (text(&map, "weightProp")?, text(&map, "costProp")?);
+    let max_cost = number(&map, "maxCost")?;
+    let max_len = count(&map, "maxLen", usize::MAX >> 1, usize::MAX >> 1)?;
+    let wanted = count(&map, "pathCount", 1, 1_000_000)?;
+    let families: &[Cf] = match text(&map, "relDirection")?.as_deref() {
+        None | Some("outgoing") => &[Cf::Out],
+        Some("incoming") => &[Cf::In],
+        Some("both") => &[Cf::Out, Cf::In],
+        Some(_) => return Err(semantic("relDirection must be outgoing, incoming or both")),
+    };
+    if !graph::visible(ctx, source)?
+        || target.is_some_and(|t| graph::visible(ctx, t).ok() != Some(true))
+    {
+        return Ok(vec![]);
+    }
+    let mut heap = BinaryHeap::new();
+    heap.push(Partial {
+        weight: 0.0,
+        cost: 0.0,
+        seq: 0,
+        nodes: vec![source],
+        rels: vec![],
+    });
+    let mut seq = 1;
+    let (mut rows, mut best) = (Vec::new(), None::<f64>);
+    while let Some(path) = heap.pop() {
+        ctx.budget.tick()?;
+        let tip = *path.nodes.last().expect("a path has a node");
+        if path.nodes.len() > 1 && target.is_none_or(|t| t == tip) {
+            if wanted == 0 && best.is_some_and(|b| path.weight > b + EPS) {
+                break;
+            }
+            best.get_or_insert(path.weight);
+            let cost = if cost_prop.is_some() {
+                path.cost
+            } else if weight_prop.is_none() {
+                path.weight
+            } else {
+                0.0
+            };
+            rows.push(bind(vec![
+                Val::Path(Box::new(PathVal {
+                    nodes: path.nodes.clone(),
+                    rels: path.rels.clone(),
+                })),
+                num(path.weight),
+                num(cost),
+            ])?);
+            if wanted > 0 && rows.len() == wanted {
+                break;
+            }
+            if target.is_some() {
+                continue;
+            }
+        }
+        if path.rels.len() >= max_len {
+            continue;
+        }
+        for &cf in families {
+            store::visit_edges::<ExecError>(ctx.txn, cf, tip, |e| {
+                ctx.budget.tick()?;
+                if types.as_ref().is_some_and(|t| !t.contains(&e.edge_type))
+                    || path.nodes.contains(&e.other)
+                {
+                    return Ok(());
+                }
+                let rel = if cf == Cf::Out {
+                    Relationship {
+                        source: tip,
+                        edge_type: e.edge_type,
+                        target: e.other,
+                        id: e.id,
+                    }
+                } else {
+                    Relationship {
+                        source: e.other,
+                        edge_type: e.edge_type,
+                        target: tip,
+                        id: e.id,
+                    }
+                };
+                if !graph::visible(ctx, e.other)? || !graph::edge_visible(ctx, &rel)? {
+                    return Ok(());
+                }
+                let step = match &weight_prop {
+                    Some(p) => rel_weight(ctx, &rel, p)?,
+                    None => 1.0,
+                };
+                let spent = match &cost_prop {
+                    Some(p) => rel_weight(ctx, &rel, p)?,
+                    None => 0.0,
+                };
+                if step < 0.0 || spent < 0.0 {
+                    return Err(semantic("weights and costs must be non-negative"));
+                }
+                let cost = path.cost + spent;
+                if max_cost.is_some_and(|m| cost > m) {
+                    return Ok(());
+                }
+                ctx.budget.charge(96 + 40 * (path.rels.len() + 1))?;
+                let mut nodes = path.nodes.clone();
+                nodes.push(e.other);
+                let mut rels = path.rels.clone();
+                rels.push(rel);
+                seq += 1;
+                heap.push(Partial {
+                    weight: path.weight + step,
+                    cost,
+                    seq,
+                    nodes,
+                    rels,
+                });
+                Ok(())
+            })?;
+        }
+    }
+    Ok(rows)
+}
+
+fn find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.MSF",
+        args,
+        &[
+            "nodeLabels",
+            "relationshipTypes",
+            "objective",
+            "weightAttribute",
+        ],
+    )?;
+    let maximize = match text(&map, "objective")?.as_deref() {
+        None | Some("minimize") => false,
+        Some("maximize") => true,
+        Some(_) => return Err(semantic("objective must be minimize or maximize")),
+    };
+    let weight = text(&map, "weightAttribute")?;
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.MSF", &map, labels, types)?;
+    let n = net.ids.len();
+    ctx.budget.charge(net.edges.len() * 16 + n * 16)?;
+    let mut order: Vec<(f64, usize)> = Vec::with_capacity(net.edges.len());
+    for (i, e) in net.edges.iter().enumerate() {
+        ctx.budget.tick()?;
+        let w = match &weight {
+            Some(p) => rel_weight(ctx, &e.rel, p)?,
+            None => 0.0,
+        };
+        order.push((if maximize { -w } else { w }, i));
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut parent: Vec<usize> = (0..n).collect();
+    let mut chosen = Vec::new();
+    for (_, i) in order {
+        let (a, b) = (
+            find(&mut parent, net.edges[i].from),
+            find(&mut parent, net.edges[i].to),
+        );
+        if a != b {
+            parent[a] = b;
+            chosen.push(i);
+        }
+    }
+    // One row per tree, an isolated node being a tree of its own, as FalkorDB.
+    let mut trees: BTreeMap<usize, (Vec<Val>, BTreeSet<usize>)> = BTreeMap::new();
+    for v in 0..n {
+        let root = find(&mut parent, v);
+        trees.entry(root).or_default().1.insert(v);
+    }
+    for i in chosen {
+        let root = find(&mut parent, net.edges[i].from);
+        trees
+            .entry(root)
+            .or_default()
+            .0
+            .push(Val::Rel(net.edges[i].rel));
+    }
+    trees
+        .into_values()
+        .map(|(edges, nodes)| {
+            let nodes = nodes.into_iter().map(|v| Val::Node(net.ids[v])).collect();
+            bind(vec![Val::List(edges), Val::List(nodes)])
+        })
+        .collect()
+}
+
+fn max_flow(
+    ctx: &Context<'_, '_>,
+    args: &[Val],
+    bind: Bind<'_>,
+) -> Result<Vec<Bindings>, ExecError> {
+    let map = config(
+        "algo.maxFlow",
+        args,
+        &[
+            "sourceNodes",
+            "targetNodes",
+            "relationshipTypes",
+            "capacityProperty",
+            "nodeLabels",
+        ],
+    )?;
+    let ends = |key: &str| match map.get(key) {
+        Some(Val::List(items)) if !items.is_empty() => items
+            .iter()
+            .map(|v| match v {
+                Val::Node(id) => Ok(*id),
+                _ => Err(semantic(format!("{key} must be an array of nodes"))),
+            })
+            .collect::<Result<Vec<_>, _>>(),
+        _ => Err(semantic(format!("{key} must be an array of nodes"))),
+    };
+    let (sources, targets) = (ends("sourceNodes")?, ends("targetNodes")?);
+    if names(&map, "relationshipTypes")?.is_none_or(|t| t.len() != 1) {
+        return Err(semantic(
+            "relationshipTypes is required and must contain exactly one type",
+        ));
+    }
+    let capacity = text(&map, "capacityProperty")?.unwrap_or_else(|| "capacity".into());
+    let (labels, types) = selection(ctx, &map)?;
+    let net = load(ctx, "algo.maxFlow", &map, labels, types)?;
+    let (n, m) = (net.ids.len(), net.edges.len());
+    let index = |ids: &[NodeId]| -> Vec<usize> {
+        ids.iter()
+            .filter_map(|id| net.ids.binary_search(id).ok())
+            .collect()
+    };
+    let (sources, targets) = (index(&sources), index(&targets));
+    if sources.iter().any(|s| targets.contains(s)) {
+        return Err(semantic("a node cannot be both a source and a target"));
+    }
+    // Arc 2k is relationship k, arc 2k+1 its reverse; the super source/sink are n and n+1.
+    let (s, t) = (n, n + 1);
+    let mut cap: Vec<f64> = Vec::with_capacity(2 * (m + n));
+    let mut arcs: Vec<(usize, usize)> = Vec::with_capacity(2 * (m + n));
+    ctx.budget.charge(2 * (m + n) * 40 + (n + 2) * 48)?;
+    for e in &net.edges {
+        let c = match graph::edge_property(ctx, &e.rel, &capacity)? {
+            Value::Int(c) if c >= 0 => c as f64,
+            Value::Float(c) if c.is_finite() && c >= 0.0 => c,
+            Value::Null => 0.0,
+            _ => {
+                return Err(semantic(format!(
+                    "{capacity} must be a non-negative number"
+                )))
+            }
+        };
+        arcs.extend([(e.from, e.to), (e.to, e.from)]);
+        cap.extend([c, 0.0]);
+    }
+    for &x in &sources {
+        arcs.extend([(s, x), (x, s)]);
+        cap.extend([f64::INFINITY, 0.0]);
+    }
+    for &x in &targets {
+        arcs.extend([(x, t), (t, x)]);
+        cap.extend([f64::INFINITY, 0.0]);
+    }
+    let mut adjacent = vec![Vec::new(); n + 2];
+    for (a, &(from, _)) in arcs.iter().enumerate() {
+        adjacent[from].push(a);
+    }
+    let original = cap.clone();
+    let mut total = 0.0;
+    loop {
+        let mut level = vec![-1i32; n + 2];
+        level[s] = 0;
+        let mut queue = VecDeque::from([s]);
+        while let Some(u) = queue.pop_front() {
+            ctx.budget.tick()?;
+            for &a in &adjacent[u] {
+                if cap[a] > EPS && level[arcs[a].1] < 0 {
+                    level[arcs[a].1] = level[u] + 1;
+                    queue.push_back(arcs[a].1);
+                }
+            }
+        }
+        if level[t] < 0 {
+            break;
+        }
+        let mut next = vec![0usize; n + 2];
+        let (mut u, mut stack): (usize, Vec<usize>) = (s, vec![]);
+        loop {
+            ctx.budget.tick()?;
+            if u == t {
+                let push = stack.iter().map(|&a| cap[a]).fold(f64::INFINITY, f64::min);
+                for &a in &stack {
+                    cap[a] -= push;
+                    cap[a ^ 1] += push;
+                }
+                total += push;
+                (u, stack) = (s, vec![]);
+                continue;
+            }
+            let found = (next[u]..adjacent[u].len()).find(|&i| {
+                let a = adjacent[u][i];
+                cap[a] > EPS && level[arcs[a].1] == level[u] + 1
+            });
+            match found {
+                Some(i) => {
+                    next[u] = i;
+                    stack.push(adjacent[u][i]);
+                    u = arcs[adjacent[u][i]].1;
+                }
+                None if u == s => break,
+                None => {
+                    level[u] = -1;
+                    let a = stack.pop().expect("not at the source");
+                    u = arcs[a].0;
+                    next[u] += 1;
+                }
+            }
+        }
+    }
+    let (mut nodes, mut edges, mut flows) = (BTreeSet::new(), Vec::new(), Vec::new());
+    for (k, e) in net.edges.iter().enumerate() {
+        let flow = original[2 * k] - cap[2 * k];
+        if flow > EPS {
+            nodes.extend([e.from, e.to]);
+            edges.push(Val::Rel(e.rel));
+            flows.push(Val::Float(flow));
+        }
+    }
+    let nodes = nodes.into_iter().map(|v| Val::Node(net.ids[v])).collect();
+    Ok(vec![bind(vec![
+        Val::List(nodes),
+        Val::List(edges),
+        Val::List(flows),
+        num(total),
+    ])?])
+}
