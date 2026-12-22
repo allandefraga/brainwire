@@ -17,7 +17,17 @@ const REGEX_PROGRAM_BYTES: usize = 64 << 10;
 #[cfg(test)]
 std::thread_local! { static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+mod fns_parity;
+
 fn compile_regex(pattern: &str) -> Result<regex_automata::meta::Regex, ExecError> {
+    compile_regex_mode(pattern, true)
+}
+
+/// `anchored`: match the whole text (`=~`); otherwise search for matches inside it.
+fn compile_regex_mode(
+    pattern: &str,
+    anchored: bool,
+) -> Result<regex_automata::meta::Regex, ExecError> {
     #[cfg(test)]
     REGEX_COMPILATIONS.with(|count| count.set(count.get() + 1));
     // Validate before adding anchors: raw text could escape the wrapper or
@@ -29,7 +39,11 @@ fn compile_regex(pattern: &str) -> Result<regex_automata::meta::Regex, ExecError
         .build()
         .parse(pattern)
         .map_err(|_| semantic("invalid or unsupported regular expression"))?;
-    let pattern = format!(r"\A(?:{parsed})\z");
+    let pattern = if anchored {
+        format!(r"\A(?:{parsed})\z")
+    } else {
+        format!("(?:{parsed})")
+    };
     regex_automata::meta::Regex::builder()
         .configure(
             regex_automata::meta::Regex::config()
@@ -1459,6 +1473,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 .into(),
             )
         }
+        _ if crate::functions::extra(name) => return fns_parity::call(name, args, ctx),
         _ => {
             args.clear();
             return Err(ExecError::Unsupported(format!("function {name}")));

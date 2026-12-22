@@ -56,14 +56,67 @@ pub const SCALAR: &[&str] = &[
     "valuetype",
     "lower",
     "upper",
+    "pi",
+    "e",
+    "rand",
 ];
 
+/// Parity functions, evaluated in `exec/eval/fns_parity.rs`, with their `(min, max)` arity.
+const EXTRA: &[(&str, usize, usize)] = &[
+    ("||", 2, 2),
+    ("string.join", 1, 2),
+    ("string.matchregex", 2, 2),
+    ("string.replaceregex", 3, 3),
+    ("tostringlist", 1, 1),
+    ("intern", 1, 1),
+    ("btrim", 1, 2),
+    ("char_length", 1, 1),
+    ("character_length", 1, 1),
+    ("haslabels", 2, 2),
+    ("typeof", 1, 1),
+    ("list.sort", 1, 2),
+    ("list.dedup", 1, 1),
+    ("list.remove", 2, 3),
+    ("list.insert", 3, 4),
+    ("list.insertlistelements", 3, 4),
+    ("pow", 2, 2),
+    ("atan2", 2, 2),
+    ("sin", 1, 1),
+    ("cos", 1, 1),
+    ("tan", 1, 1),
+    ("cot", 1, 1),
+    ("asin", 1, 1),
+    ("acos", 1, 1),
+    ("atan", 1, 1),
+    ("degrees", 1, 1),
+    ("radians", 1, 1),
+    ("haversin", 1, 1),
+    ("log2", 1, 1),
+    ("isnan", 1, 1),
+    ("randomuuid", 0, 0),
+    ("tojson", 1, 1),
+    ("indegree", 1, usize::MAX),
+    ("outdegree", 1, usize::MAX),
+    ("point", 1, 1),
+    ("distance", 2, 2),
+    ("vecf32", 1, 1),
+    ("vec.euclideandistance", 2, 2),
+    ("vec.cosinedistance", 2, 2),
+];
+
+pub fn extra(name: &str) -> bool {
+    EXTRA.iter().any(|(n, ..)| *n == name)
+}
+
 pub fn known(name: &str) -> bool {
-    SCALAR.contains(&name) || crate::ast::AGGREGATES.contains(&name)
+    extra(name) || SCALAR.contains(&name) || crate::ast::AGGREGATES.contains(&name)
 }
 
 /// Accepted argument counts `(min, max)` for a known function.
 pub fn arity(name: &str) -> (usize, usize) {
+    if let Some((_, min, max)) = EXTRA.iter().find(|(n, ..)| *n == name) {
+        return (*min, *max);
+    }
     match name {
         "coalesce" => (1, usize::MAX),
         "timestamp" | "rand" | "pi" | "e" => (0, 0),

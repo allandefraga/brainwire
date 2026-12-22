@@ -419,6 +419,39 @@ trigger to refine it. Cooperative deadlines are checked before/after conversion;
 one standard-library conversion can overshoot the deadline. No hard RSS or
 immediate-cancellation guarantee is added.
 
+## More functions, chained comparisons, label alternatives
+
+**Chained comparisons.** `20 < p.x < 36` means `20 < p.x AND p.x < 36`. Any mix of
+`= <> < <= > >=` works. The middle value must not be random (`rand()`), so it is
+the same in both halves; that is refused with an error.
+
+**Label alternatives.** `MATCH (n:Person|Company)` matches a node with either
+label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
+
+**Names.** Function names are not case sensitive. Dotted names such as
+`string.join` work. `pi()`, `e()` and `rand()` work.
+
+| Group | Functions |
+|---|---|
+| Text | `string.join(list[, sep])`, `string.matchRegEx(text, re)` (all matches, each a list: whole match, then groups), `string.replaceRegEx(text, re, with)` (replaces every match; `with` is literal), `toStringList`, `btrim(text[, chars])`, `char_length`, `character_length`, `a \|\| b` (text only), `intern` |
+| Lists | `list.sort(l[, ascending])`, `list.dedup`, `list.remove(l, index[, count])`, `list.insert(l, index, value[, allowDuplicates])`, `list.insertListElements(l, values, index[, allowDuplicates])`. A negative index counts from the end; out of range changes nothing. |
+| Math | `pow`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin`, `log2`, `isNaN` |
+| Other | `typeOf`, `randomUUID`, `toJSON`, `hasLabels(n, [labels])` |
+| Graph | `inDegree(n[, type, ...])`, `outDegree(n[, type, ...])`: count only relationships you may read, to nodes you may read |
+| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance` |
+
+A null argument gives null. A wrong type or a bad argument is an error. Regular
+expressions follow the same limits as `=~` (see [regular expressions](cypher-regex.md)).
+
+**Differences from FalkorDB.** A point is a map with `latitude` and `longitude`
+(`typeOf` says `Point`); `vecf32` returns a list of floats, so `typeOf` says
+`List` and there is no vector type. `||` and `btrim`/`log2` are not in FalkorDB;
+they follow openCypher. `inDegree`/`outDegree` of a node you cannot see is null,
+and edges of virtual (attached SQL) nodes are not counted.
+
+**Not supported.** Points in 2D or 3D cartesian form, `point.withinBBox`,
+`point.distance`, and a random value in the middle of a chained comparison.
+
 ## Nullable values with coalesce
 
 `coalesce(expr, ...)` returns the first non-null argument, evaluated left-to-right.
