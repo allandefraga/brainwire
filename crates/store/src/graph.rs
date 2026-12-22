@@ -1232,6 +1232,43 @@ impl AclDecisions {
     }
 }
 
+/// Node ids one [`visible_page`] judges.
+pub const VISIBLE_PAGE: u64 = 1024;
+
+/// Judges the [`VISIBLE_PAGE`] ids from `lo` with one pass over their ACL rows, instead of a
+/// point read each: bit `i` is the verdict [`existing_node_visible_with_control`] gives
+/// `lo + i`, so ask only about ids known to exist. Not for document grants, which read the
+/// node row. `control` sees each row's decoding cost.
+pub fn visible_page<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    lo: NodeId,
+    policy: &ReadVisibility,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<[u64; VISIBLE_PAGE as usize / 64], E> {
+    debug_assert!(policy.knowledge_grants.is_none());
+    policy.validate().map_err(GraphError::from)?;
+    let decide =
+        |acl: Option<&[u8]>| ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl));
+    let mut page = [if decide(None)? { u64::MAX } else { 0 }; VISIBLE_PAGE as usize / 64];
+    txn.visit_range::<E>(
+        Cf::Acl,
+        &lo.0.to_be_bytes(),
+        &(lo.0 + VISIBLE_PAGE).to_be_bytes(),
+        |key, acl| {
+            control(estimate_acl_allocation(acl)?)?;
+            let at = (node_id_value(key).map_err(GraphError::from)?.0 - lo.0) as usize;
+            let bit = 1 << (at % 64);
+            if decide(Some(acl))? {
+                page[at / 64] |= bit;
+            } else {
+                page[at / 64] &= !bit;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(page)
+}
+
 /// Lists nodes of one type in partition zero by their encoded id order.
 pub fn nodes_of_type(txn: &Txn, ty: TypeId) -> Result<Vec<NodeId>, GraphError> {
     let mut nodes = Vec::new();
@@ -1561,34 +1598,41 @@ pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
     Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
 }
 
-/// [`visit_edges_of_label`] restricted to owner ids in `[lo, hi)`.
+/// [`visit_edges_of_label`] restricted to owner ids in `[lo, hi)`. `visit` also gets the
+/// stored value: the relationship's property row in `out`, empty in `in`.
 pub fn visit_edges_in_range<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     cf: Cf,
     lo: NodeId,
     hi: NodeId,
     edge_types: &[EdgeTypeId],
-    mut visit: impl FnMut(NodeId, EdgeRef) -> Result<(), E>,
+    mut visit: impl FnMut(NodeId, EdgeRef, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     if !matches!(cf, Cf::Out | Cf::In) {
         return Err(
             StoreError::Corrupt("adjacency requires out or in column family".into()).into(),
         );
     }
-    txn.visit_range::<E>(cf, &lo.0.to_be_bytes(), &hi.0.to_be_bytes(), |key, _| {
-        let (owner, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
-        if edge_types.is_empty() || edge_types.contains(&edge_type) {
-            visit(
-                owner,
-                EdgeRef {
-                    edge_type,
-                    other,
-                    id,
-                },
-            )?;
-        }
-        Ok(())
-    })
+    txn.visit_range::<E>(
+        cf,
+        &lo.0.to_be_bytes(),
+        &hi.0.to_be_bytes(),
+        |key, value| {
+            let (owner, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
+            if edge_types.is_empty() || edge_types.contains(&edge_type) {
+                visit(
+                    owner,
+                    EdgeRef {
+                        edge_type,
+                        other,
+                        id,
+                    },
+                    value,
+                )?;
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn node_exists(txn: &Txn, id: NodeId) -> Result<bool, StoreError> {
@@ -1709,7 +1753,7 @@ pub fn visit_edges_of_label<E: From<GraphError> + From<StoreError>>(
     cf: Cf,
     ty: TypeId,
     edge_types: &[EdgeTypeId],
-    mut visit: impl FnMut(NodeId, EdgeRef) -> Result<(), E>,
+    mut visit: impl FnMut(NodeId, EdgeRef, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     if !matches!(cf, Cf::Out | Cf::In) {
         return Err(
@@ -1718,7 +1762,7 @@ pub fn visit_edges_of_label<E: From<GraphError> + From<StoreError>>(
     }
     let (lo, inclusive_hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
     let hi = (inclusive_hi.0 + 1).to_be_bytes();
-    txn.visit_range::<E>(cf, &lo.0.to_be_bytes(), &hi, |key, _| {
+    txn.visit_range::<E>(cf, &lo.0.to_be_bytes(), &hi, |key, value| {
         let (owner, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
         if edge_types.is_empty() || edge_types.contains(&edge_type) {
             visit(
@@ -1728,6 +1772,7 @@ pub fn visit_edges_of_label<E: From<GraphError> + From<StoreError>>(
                     other,
                     id,
                 },
+                value,
             )?;
         }
         Ok(())
@@ -2065,15 +2110,48 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
 pub fn edge_row_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     (source, edge_type, target, id): (NodeId, EdgeTypeId, NodeId, EdgeId),
-    mut control: impl FnMut(usize) -> Result<(), E>,
+    control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<Row>, E> {
-    txn.with_get(Cf::Out, &edge_key(source, edge_type, target, id), |bytes| {
-        let Some(bytes) = bytes else {
-            return Ok(None);
-        };
-        control(estimate_row_allocation(bytes).map_err(StoreError::from)?)?;
-        Ok(Some(decode_row(bytes).map_err(StoreError::from)?))
+    with_edge_bytes(txn, (source, edge_type, target, id), |bytes| {
+        bytes
+            .map(|bytes| decode_edge_row_with_control(bytes, control))
+            .transpose()
     })
+}
+
+/// Visit one directed relationship's stored property row, encoded.
+pub fn with_edge_bytes<E: From<StoreError>, R>(
+    txn: &Txn,
+    (source, edge_type, target, id): (NodeId, EdgeTypeId, NodeId, EdgeId),
+    visit: impl FnOnce(Option<&[u8]>) -> Result<R, E>,
+) -> Result<R, E> {
+    txn.with_get(Cf::Out, &edge_key(source, edge_type, target, id), visit)
+}
+
+/// Decode a whole stored relationship row; `control` admits its allocation first.
+pub fn decode_edge_row_with_control<E: From<StoreError>>(
+    bytes: &[u8],
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Row, E> {
+    control(estimate_row_allocation(bytes).map_err(StoreError::from)?)?;
+    Ok(decode_row(bytes).map_err(StoreError::from)?)
+}
+
+/// Decode one property of a stored relationship row; `Value::Null` when absent.
+pub fn decode_edge_field_with_control<E: From<StoreError>>(
+    bytes: &[u8],
+    column: Option<u16>,
+    name: &str,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<Value, E> {
+    let located = locate_row_field(bytes, column, name).map_err(StoreError::from)?;
+    if let Some(estimate) = located.estimate {
+        control(estimate)?;
+    }
+    Ok(located
+        .decode()
+        .map_err(StoreError::from)?
+        .unwrap_or(Value::Null))
 }
 
 /// The reserved relationship property naming the source tables a relationship was loaded
@@ -2113,6 +2191,29 @@ pub fn edge_row_readable(
         Some(Value::Str(s)) => policy.reads_tables(std::slice::from_ref(s)),
         Some(_) => false,
     }
+}
+
+/// [`edge_row_readable`] for an encoded row: most rows declare no tables, which takes no
+/// decoding to see. `control` admits decoding one that does.
+pub fn edge_bytes_readable<E: From<StoreError>>(
+    catalog: &Catalog,
+    edge_type: EdgeTypeId,
+    bytes: &[u8],
+    policy: &ReadVisibility,
+    control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    let column = catalog
+        .edge_types
+        .iter()
+        .find(|t| t.id == edge_type)
+        .and_then(|t| t.columns.iter().find(|c| c.name == EDGE_SOURCES))
+        .map(|c| c.id);
+    let located = locate_row_field(bytes, column, EDGE_SOURCES).map_err(StoreError::from)?;
+    if located.estimate.is_none() {
+        return Ok(true);
+    }
+    let row = decode_edge_row_with_control(bytes, control)?;
+    Ok(edge_row_readable(Some(catalog), edge_type, &row, policy))
 }
 
 /// Stream directional adjacency without copying stored edge property values.

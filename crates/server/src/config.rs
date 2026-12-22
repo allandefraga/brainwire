@@ -270,14 +270,15 @@ pub struct MemorySection {
     /// total: opt in, so a server that opens many graphs today keeps opening them.
     pub virtual_graphs: ByteSize,
     /// One ceiling for the whole process (`memory.total`; 0, the default, is unset). When
-    /// set, every budget not set explicitly is a share of it: cache 1/4 up to 2 GiB (memtables 1/16 up to 256 MiB,
+    /// set, every budget not set explicitly is a share of it: cache 1/4 (memtables 1/16 up to 256 MiB,
     /// inside it), query 1/8, ingress 1/8 (at most 512 MiB), virtual 1/4 (each graph at most
     /// a quarter of that), and the RSS guard (`limit`) at 9/10. Explicit budgets must fit in it.
     pub total: ByteSize,
 }
 
-/// Derived defaults stay light whatever the host: a store larger than memory is read
-/// through the OS page cache (compressed SST blocks), and RSS stays small and predictable.
+/// Defaults derived from a host's physical memory stay light: a store larger than memory is
+/// read through the OS page cache (compressed SST blocks), and RSS stays small and
+/// predictable. In a container, or under `memory.total`, the cache is a quarter of the limit.
 /// Explicit `memory.cache` / `memory.memtables` values are never capped.
 pub const LIGHT_CACHE: u64 = 2 << 30;
 pub const LIGHT_MEMTABLES: u64 = 256 << 20;
@@ -500,7 +501,11 @@ fn load_with_limit(
         KEYS.iter().map(|&key| (key, Source::Default)).collect();
 
     if let Some(limit) = &limit {
-        config.memory.cache = ByteSize((limit.bytes / 4).min(LIGHT_CACHE));
+        // A container's limit is memory given to this process: the cache follows it. A
+        // host's physical memory is shared with whatever else runs there.
+        let shared = limit.kind == memory_defaults::MemoryCapacityKind::HostPhysical;
+        let cap = if shared { LIGHT_CACHE } else { u64::MAX };
+        config.memory.cache = ByteSize((limit.bytes / 4).min(cap));
         config.memory.memtables = ByteSize((limit.bytes / 16).min(LIGHT_MEMTABLES));
         config.memory.query = ByteSize(limit.bytes / 8);
         config.memory.ingress = ByteSize((limit.bytes / 8).min(512 << 20));
@@ -566,7 +571,7 @@ fn split_total(
     };
     let m = &mut config.memory;
     for (key, slot, value) in [
-        ("memory.cache", &mut m.cache, (t / 4).min(LIGHT_CACHE)),
+        ("memory.cache", &mut m.cache, t / 4),
         (
             "memory.memtables",
             &mut m.memtables,
@@ -1736,7 +1741,19 @@ mod tests {
     fn detected_defaults_size_shared_budgets_and_report_source() {
         for gib in [1, 2, 4, 16, 64] {
             let loaded = load_with_limit(None, &env(&[]), limit(gib << 30)).unwrap();
-            assert_eq!(loaded.config.memory.cache.0, (gib << 28).min(LIGHT_CACHE));
+            assert_eq!(loaded.config.memory.cache.0, gib << 28);
+            // Nothing the budgets add up to reaches the admission threshold (95% of 90%).
+            let m = &loaded.config.memory;
+            assert!(m.cache.0 + m.query.0 + m.ingress.0 <= (gib << 30) / 2);
+            let host = memory_defaults::MemoryLimit {
+                kind: memory_defaults::MemoryCapacityKind::HostPhysical,
+                ..limit(gib << 30).unwrap()
+            };
+            let host = load_with_limit(None, &env(&[]), Some(host)).unwrap();
+            assert_eq!(host.config.memory.cache.0, (gib << 28).min(LIGHT_CACHE));
+            let total = env(&[("BRAINWIRE_MEMORY_TOTAL", &format!("{gib}GiB"))]);
+            let total = load_with_limit(None, &total, limit(gib << 30)).unwrap();
+            assert_eq!(total.config.memory.cache.0, gib << 28);
             assert_eq!(loaded.config.memory.query.0, gib << 27);
             assert_eq!(
                 loaded.config.memory.memtables.0,

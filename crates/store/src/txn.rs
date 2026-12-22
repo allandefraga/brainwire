@@ -781,6 +781,17 @@ impl<'db> Txn<'db> {
         })
     }
 
+    /// [`Self::sorted_reader`] for keys that may be far apart (the owners of an edge scan):
+    /// through the block cache, with no fixed readahead per seek.
+    pub fn sparse_reader(&self, cf: Cf) -> Result<SortedReader<'_, 'db>, StoreError> {
+        Ok(SortedReader {
+            txn: self,
+            cf,
+            disk: self.snapshot.raw_iterator_cf(&self.db.cf(cf.name())?),
+            last: None,
+        })
+    }
+
     /// Read many keys of one family in one batched RocksDB call, with exactly
     /// the semantics of `with_get` per key: a pending write or delete wins
     /// over the pinned snapshot. `visit` gets each key's index and value, in

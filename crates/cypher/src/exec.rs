@@ -278,7 +278,30 @@ struct NodeCache(
     /// Budget bytes admitted for the two maps above, as an optional cache;
     /// given back when they are cleared.
     std::cell::Cell<usize>,
+    /// What the reader may see, judged a page of nodes at a time; shared by the RUN's workers.
+    std::sync::Arc<graph::Verdicts>,
+    /// The last relationship row read, encoded and at most `graph::KEPT_ROW_BYTES`: the
+    /// properties of one relationship decode it instead of reading it again each.
+    std::cell::RefCell<(Option<Relationship>, Vec<u8>)>,
+    /// The owner an edge scan is positioned on, and whether a property of an owner was read
+    /// by a point read: the scan then brings the owners' rows along (into the first field).
+    std::cell::Cell<(Option<NodeId>, bool)>,
 );
+
+impl NodeCache {
+    /// A parallel worker's own cache, sharing the verdicts of the query's.
+    fn worker(verdicts: std::sync::Arc<graph::Verdicts>) -> NodeCache {
+        NodeCache(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            verdicts,
+            Default::default(),
+            Default::default(),
+        )
+    }
+}
 
 /// Trusted prepared bytes; the caller must obtain quorum and apply before acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq)]
