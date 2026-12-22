@@ -225,26 +225,43 @@ fn take(args: &mut [Val], i: usize) -> Val {
 
 fn regex_arg<'a>(args: &'a [Val], at: usize, what: &str) -> Result<Option<&'a str>, ExecError> {
     let pattern = str_arg(&args[at], what)?;
-    if pattern.is_some_and(|p| p.len() > REGEX_PATTERN_BYTES) {
+    pattern.map(check_length).transpose()?;
+    Ok(pattern)
+}
+
+pub(super) fn check_length(pattern: &str) -> Result<(), ExecError> {
+    if pattern.len() > REGEX_PATTERN_BYTES {
         return Err(semantic(
             "regular expression exceeds the 4096-byte pattern limit",
         ));
     }
-    Ok(pattern)
+    Ok(())
 }
 
-/// The unanchored regex for `pattern`: the previous row's when the pattern repeats, else compiled.
-fn search_regex(
+/// The unanchored regex for `pattern`: the previous row's when the pattern repeats, else
+/// compiled. The one kept for the next row counts against the query budget, as `=~`'s does.
+pub(super) fn search_regex(
     pattern: &str,
-    ctx: &Context<'_, '_>,
+    budget: &Budget<'_>,
 ) -> Result<regex_automata::meta::Regex, ExecError> {
-    if let Some(regex) = ctx.budget.cached_search_regex(pattern) {
+    if let Some(regex) = budget.cached_search_regex(pattern) {
         return Ok(regex);
     }
-    let _scope = ctx.budget.scope();
-    ctx.budget.charge(REGEX_TEMPORARY_BYTES)?;
-    let regex = compile_regex_mode(pattern, false)?;
-    ctx.budget.store_search_regex(pattern, &regex);
+    budget.drop_search_regex();
+    let credit = REGEX_TEMPORARY_BYTES + pattern.len() + 256;
+    let keep = budget.try_retain_cache(credit, 0)?;
+    let _scope = budget.scope();
+    if !keep {
+        budget.charge(REGEX_TEMPORARY_BYTES)?;
+    }
+    let regex = compile_regex_mode(pattern, false).inspect_err(|_| {
+        if keep {
+            budget.release_cache(credit);
+        }
+    })?;
+    if keep {
+        budget.store_search_regex(pattern, &regex, credit);
+    }
     Ok(regex)
 }
 
@@ -292,12 +309,12 @@ pub(super) fn call(
             Val::Str(out)
         }
         "string.matchregex" => {
-            let (Some(text), Some(pattern)) =
-                (str_arg(&args[0], name)?, regex_arg(&args, 1, name)?)
-            else {
+            let (text, pattern) = (str_arg(&args[0], name)?, regex_arg(&args, 1, name)?);
+            // Checked before the text is: a bad pattern fails whatever the text holds.
+            let regex = pattern.map(|p| search_regex(p, ctx.budget)).transpose()?;
+            let (Some(text), Some(regex)) = (text, regex) else {
                 return Ok(Val::Null);
             };
-            let regex = search_regex(pattern, ctx)?;
             let groups = regex
                 .group_info()
                 .group_len(regex_automata::PatternID::ZERO);
@@ -319,14 +336,15 @@ pub(super) fn call(
             Val::List(matches)
         }
         "string.replaceregex" => {
-            let (Some(text), Some(pattern), Some(with)) = (
+            let (text, pattern, with) = (
                 str_arg(&args[0], name)?,
                 regex_arg(&args, 1, name)?,
                 str_arg(&args[2], name)?,
-            ) else {
+            );
+            let regex = pattern.map(|p| search_regex(p, ctx.budget)).transpose()?;
+            let (Some(text), Some(regex), Some(with)) = (text, regex, with) else {
                 return Ok(Val::Null);
             };
-            let regex = search_regex(pattern, ctx)?;
             let mut out = String::new();
             let mut last = 0;
             for m in regex.find_iter(text) {

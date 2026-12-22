@@ -8,6 +8,12 @@ look-around or backreferences; invalid, unsupported and oversized patterns
 return a semantic client error and roll back staged writes. Unicode case
 folding and regex syntax can differ from the Java regex dialect.
 
+A pattern made of constants and parameters is checked before the first row is
+read, also inside `CASE`, subqueries, `string.matchRegEx` and
+`string.replaceRegEx`: a bad one always fails, whatever the graph holds. A
+pattern taken from the row is checked for every row evaluated, also when the
+left side is null.
+
 The original expression is parsed as a bounded regex-syntax AST before
 normalization and absolute anchoring. This prevents unmatched group delimiters
 or extended-mode trailing comments from changing whole-string matching.
@@ -27,6 +33,9 @@ returns its exact retained credit before compilation, then disables refill
 for the rest of that RUN. Varying-pattern queries therefore still compile
 per row and can be expensive. New RUNs and workers start with empty caches;
 reservation high-water accounting follows the existing query-pool contract.
+
+`string.matchRegEx` and `string.replaceRegEx` keep the last compiled pattern,
+charged the same way and given back when another pattern replaces it.
 
 Verification: 51 Cypher library tests and 12 dedicated integration tests
 passed; one opt-in diagnostic is ignored during ordinary tests. All-targets

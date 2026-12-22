@@ -933,7 +933,8 @@ pub(super) struct Budget<'a> {
     regex_cache: RefCell<RegexCache>,
     /// The last unanchored pattern `string.matchRegEx` / `replaceRegEx` compiled: one slot, so the
     /// pattern of the previous row is reused. It holds at most one program (`REGEX_PROGRAM_BYTES`).
-    search_regex: RefCell<Option<(String, regex_automata::meta::Regex)>>,
+    /// The last pattern a `string.*RegEx` function used, with the bytes retained for it.
+    search_regex: RefCell<Option<(String, regex_automata::meta::Regex, usize)>>,
     cancellation: RefCell<Option<Arc<AtomicBool>>>,
     /// What is left of this RUN's wait for memory.
     patience: Cell<Duration>,
@@ -1056,11 +1057,29 @@ impl<'a> Budget<'a> {
     pub fn cached_search_regex(&self, pattern: &str) -> Option<regex_automata::meta::Regex> {
         let slot = self.search_regex.borrow();
         slot.as_ref()
-            .filter(|(p, _)| p == pattern)
-            .map(|(_, r)| r.clone())
+            .filter(|(p, _, _)| p == pattern)
+            .map(|(_, r, _)| r.clone())
     }
-    pub fn store_search_regex(&self, pattern: &str, regex: &regex_automata::meta::Regex) {
-        *self.search_regex.borrow_mut() = Some((pattern.to_owned(), regex.clone()));
+    /// `credit` is what [`Self::try_retain_cache`] admitted for it.
+    pub fn store_search_regex(
+        &self,
+        pattern: &str,
+        regex: &regex_automata::meta::Regex,
+        credit: usize,
+    ) {
+        self.drop_search_regex();
+        *self.search_regex.borrow_mut() = Some((pattern.to_owned(), regex.clone(), credit));
+    }
+    pub fn drop_search_regex(&self) {
+        if let Some((_, regex, credit)) = self.search_regex.take() {
+            drop(regex);
+            self.release_cache(credit);
+        }
+    }
+    /// Whether `=~` holds this pattern compiled. Unlike [`Self::cached_regex_match`], another
+    /// pattern keeps its place.
+    pub fn holds_regex(&self, pattern: &str) -> bool {
+        matches!(&*self.regex_cache.borrow(), RegexCache::Cached { pattern: p, .. } if p == pattern)
     }
     pub fn regex_cache_empty(&self) -> bool {
         matches!(*self.regex_cache.borrow(), RegexCache::Empty)

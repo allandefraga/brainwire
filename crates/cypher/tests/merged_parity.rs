@@ -994,3 +994,69 @@ fn an_aggregate_feeds_a_list_comprehension() {
         assert!(error.contains(why), "{q}: {error}");
     }
 }
+
+#[test]
+fn an_invalid_regular_expression_fails_whether_or_not_a_value_exists() {
+    let (_d, db) = items();
+    let params = BTreeMap::from([
+        ("bad".to_string(), Value::Str("[".into())),
+        ("ok".to_string(), Value::Str("a.*".into())),
+        ("long".to_string(), Value::Str("a".repeat(5000))),
+        ("none".to_string(), Value::Null),
+    ]);
+    let ask = |q: &str| {
+        execute(&db, q, &params)
+            .map(|o| table(o.rows))
+            .map_err(|e| e.to_string())
+    };
+    let bad = [
+        "MATCH (n:Item) WHERE n.name =~ $bad RETURN n.name",
+        "MATCH (n:Item) WHERE n.name =~ '[' RETURN n.name",
+        "MATCH (n:Item) WHERE n.name =~ '(' + '?=x)' RETURN n.name",
+        "MATCH (n:Item) WHERE n.name =~ $long RETURN n.name",
+        "MATCH (n:Item) WHERE n.gone = 1 AND n.name =~ $bad RETURN n.name",
+        "MATCH (n:Item) WHERE n.name =~ $ok OR n.name =~ $bad RETURN n.name",
+        "MATCH (n:Item) RETURN CASE WHEN n.name = 'zz' THEN n.name =~ $bad ELSE false END",
+        "MATCH (n:Item) RETURN count(n.name =~ $bad)",
+        "MATCH (n:Item) RETURN [x IN [n.name] WHERE x =~ $bad | x]",
+        "MATCH (n:Item) WHERE EXISTS { (n)-[:NEXT]->(m) WHERE m.name =~ $bad } RETURN n.name",
+        "MATCH (n:Item) CALL { WITH n MATCH (n)-[:NEXT]->(m) WHERE m.name =~ $bad RETURN m } RETURN n.name",
+        "MATCH (n:Item) RETURN string.matchRegEx(n.name, $bad)",
+        "MATCH (n:Item) RETURN string.replaceRegEx(n.name, $bad, 'x')",
+        "MATCH (n:Item) RETURN string.replaceRegEx(n.name, $long, 'x')",
+        "MATCH (n:Nope) WHERE n.name =~ $bad RETURN n.name",
+    ];
+    let good = [
+        "MATCH (n:Item) WHERE n.name =~ $ok RETURN n.name",
+        "MATCH (n:Item) WHERE n.name =~ $none RETURN n.name",
+        "MATCH (n:Item) WHERE string.matchRegEx(n.name, $none) IS NOT NULL RETURN n.name",
+    ];
+    let mut before: Option<Vec<_>> = None;
+    // No node, then a node without the property, then one with it.
+    for create in [
+        "RETURN 1",
+        "CREATE (:Item {entity_id:'x'})",
+        "CREATE (:Item {entity_id:'y', name:'abc'})",
+    ] {
+        run(&db, create);
+        let errors: Vec<_> = bad
+            .iter()
+            .map(|q| match ask(q) {
+                Err(e) if e.contains("regular expression") => e,
+                other => panic!("{create}: {q}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(*before.get_or_insert(errors.clone()), errors);
+        for q in good {
+            ask(q).unwrap_or_else(|e| panic!("{create}: {q}: {e}"));
+        }
+    }
+    assert_eq!(ask(good[0]).unwrap(), [["abc"]]);
+    // A pattern taken from the row is judged for every row, also one without a text.
+    for left in ["null", "1", "'a'"] {
+        for q in ["L =~ re", "string.matchRegEx(null, re)"] {
+            let q = format!("UNWIND ['a', '['] AS re RETURN {}", q.replace('L', left));
+            assert!(ask(&q).unwrap_err().contains("regular expression"), "{q}");
+        }
+    }
+}

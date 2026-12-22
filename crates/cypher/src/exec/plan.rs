@@ -579,6 +579,11 @@ impl Planner<'_, '_, '_> {
             ));
         }
         self.check_params(e)?;
+        let ctx = Context {
+            vars: &self.vars,
+            ..*self.ctx
+        };
+        eval::check_regexes(e, &ctx)?;
         self.check_constants(e, false)
     }
 
@@ -1347,9 +1352,7 @@ impl Planner<'_, '_, '_> {
         let Some(e) = e else {
             return Ok(None);
         };
-        let mut free = BTreeSet::new();
-        free_vars(e, &mut free);
-        if e.reads_graph() || e.has_aggregate() || e.is_random() || !free.is_empty() {
+        if !row_independent(e) {
             return Err(semantic(format!(
                 "{what} must be row-independent: only constants, parameters and functions of them, no variable, aggregate, random value, pattern or subquery"
             )));
@@ -2089,6 +2092,13 @@ pub(super) fn step_binds(step: &Step) -> Vec<usize> {
         StepKind::Path { slot, .. } => vec![*slot],
         StepKind::Shortest(step) => std::iter::once(step.rel).chain(step.path).collect(),
     }
+}
+
+/// Whether `e` uses only constants, parameters and functions of them.
+pub(super) fn row_independent(e: &Expr) -> bool {
+    let mut free = BTreeSet::new();
+    free_vars(e, &mut free);
+    free.is_empty() && !e.reads_graph() && !e.has_aggregate() && !e.is_random()
 }
 
 /// What an expression next to an aggregate may read: the grouping keys and its own loop
