@@ -528,8 +528,8 @@ pub(super) fn stream(
             let _scope = ctx.budget.scope();
             for produced in procedures::run_in_row(name, args, yields, ctx, &row)? {
                 let mut next = row.clone();
-                for (item, slot) in yields.iter().zip(slots) {
-                    next[*slot] = produced.get(&item.alias).cloned().unwrap_or(Val::Null);
+                for (value, slot) in produced.into_iter().zip(slots) {
+                    next[*slot] = value;
                 }
                 if let Some(test) = where_ {
                     if !predicate(test, &next, ctx)? {

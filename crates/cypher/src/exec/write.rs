@@ -161,8 +161,8 @@ fn apply_rows(
                 *wrote = true;
                 for produced in produced {
                     let mut next = row.clone();
-                    for (item, slot) in yields.iter().zip(slots) {
-                        next[*slot] = produced.get(&item.alias).cloned().unwrap_or(Val::Null);
+                    for (value, slot) in produced.into_iter().zip(slots) {
+                        next[*slot] = value;
                     }
                     out.push(next);
                 }

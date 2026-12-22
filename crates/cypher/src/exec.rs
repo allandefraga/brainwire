@@ -218,7 +218,8 @@ impl From<StoreError> for ExecError {
 }
 /// Procedure rows by YIELD alias.
 type Binding = val::Val;
-type Bindings = BTreeMap<String, Binding>;
+/// One result row of a procedure: a value for each `YIELD` item, in order.
+type Bindings = Vec<Binding>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Relationship {
     source: NodeId,

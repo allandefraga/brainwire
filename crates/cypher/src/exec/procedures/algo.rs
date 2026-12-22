@@ -295,6 +295,7 @@ fn read(
     let mut out = vec![Vec::new(); ids.len()];
     let mut inn = vec![Vec::new(); ids.len()];
     for (i, e) in edges.iter().enumerate() {
+        ctx.budget.tick()?;
         out[e.from].push(i);
         inn[e.to].push(i);
     }
@@ -305,6 +306,9 @@ fn read(
         inn,
     })
 }
+
+/// Bytes per entry while [`SparseMatrix::from_entries`] sorts and merges its copies.
+const MATRIX_ENTRY: usize = 48;
 
 fn sparse(error: SparseMatrixError) -> ExecError {
     match error {
@@ -367,9 +371,11 @@ fn page_rank(
     )?;
     // The adjacency is boolean, as FalkorDB's: parallel relationships count once.
     let mut pairs: Vec<_> = net.edges.iter().map(|e| (e.from, e.to)).collect();
-    ctx.budget.charge(pairs.len() * 16 + net.ids.len() * 48)?;
+    ctx.budget
+        .charge(net.edges.len() * (16 + MATRIX_ENTRY) + net.ids.len() * 48)?;
     pairs.sort_unstable();
     pairs.dedup();
+    ctx.budget.check_deadline()?;
     let matrix = SparseMatrix::from_entries(
         net.ids.len(),
         net.ids.len(),
@@ -391,7 +397,7 @@ fn wcc(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     let (labels, types) = selection(ctx, &map)?;
     let net = load(ctx, "algo.WCC", &map, labels, types)?;
     ctx.budget
-        .charge(net.ids.len() * 128 + net.edges.len() * 16)?;
+        .charge(net.ids.len() * 128 + net.edges.len() * MATRIX_ENTRY)?;
     let matrix = SparseMatrix::from_entries(
         net.ids.len(),
         net.ids.len(),
@@ -540,6 +546,7 @@ fn betweenness(
         delta.fill(0.0);
         sigma[s] = 1.0;
         for &u in &order {
+            ctx.budget.tick()?;
             for &e in &net.out[u] {
                 let v = net.edges[e].to;
                 if dist[v] == dist[u] + 1 {
@@ -960,6 +967,9 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
+/// A tree of the forest, at the place of its root: its relationships and its nodes.
+type Tree = (Vec<Val>, Vec<Val>);
+
 fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindings>, ExecError> {
     let map = config(
         "algo.MSF",
@@ -980,7 +990,10 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     let (labels, types) = selection(ctx, &map)?;
     let net = load(ctx, "algo.MSF", &map, labels, types)?;
     let n = net.ids.len();
-    ctx.budget.charge(net.edges.len() * 16 + n * 16)?;
+    // A union-find entry, a chosen relationship and a tree's two lists per node, and what the
+    // lists hold, which can have twice the room they need.
+    let per_node = 16 + size_of::<Tree>() + 4 * size_of::<Val>();
+    ctx.budget.charge(net.edges.len() * 16 + n * per_node)?;
     let mut order: Vec<(f64, usize)> = Vec::with_capacity(net.edges.len());
     for (i, e) in net.edges.iter().enumerate() {
         ctx.budget.tick()?;
@@ -990,10 +1003,12 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
         };
         order.push((if maximize { -w } else { w }, i));
     }
-    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    ctx.budget.check_deadline()?;
     let mut parent: Vec<usize> = (0..n).collect();
     let mut chosen = Vec::new();
     for (_, i) in order {
+        ctx.budget.tick()?;
         let (a, b) = (
             find(&mut parent, net.edges[i].from),
             find(&mut parent, net.edges[i].to),
@@ -1004,25 +1019,20 @@ fn msf(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
         }
     }
     // One row per tree, an isolated node being a tree of its own, as FalkorDB.
-    let mut trees: BTreeMap<usize, (Vec<Val>, BTreeSet<usize>)> = BTreeMap::new();
+    let mut trees = vec![Tree::default(); n];
     for v in 0..n {
-        let root = find(&mut parent, v);
-        trees.entry(root).or_default().1.insert(v);
+        ctx.budget.tick()?;
+        trees[find(&mut parent, v)].1.push(Val::Node(net.ids[v]));
     }
     for i in chosen {
+        ctx.budget.tick()?;
         let root = find(&mut parent, net.edges[i].from);
-        trees
-            .entry(root)
-            .or_default()
-            .0
-            .push(Val::Rel(net.edges[i].rel));
+        trees[root].0.push(Val::Rel(net.edges[i].rel));
     }
     trees
-        .into_values()
-        .map(|(edges, nodes)| {
-            let nodes = nodes.into_iter().map(|v| Val::Node(net.ids[v])).collect();
-            bind(vec![Val::List(edges), Val::List(nodes)])
-        })
+        .into_iter()
+        .filter(|(_, nodes)| !nodes.is_empty())
+        .map(|(edges, nodes)| bind(vec![Val::List(edges), Val::List(nodes)]))
         .collect()
 }
 
@@ -1075,7 +1085,7 @@ fn max_flow(
     let (s, t) = (n, n + 1);
     let mut cap: Vec<f64> = Vec::with_capacity(2 * (m + n));
     let mut arcs: Vec<(usize, usize)> = Vec::with_capacity(2 * (m + n));
-    ctx.budget.charge(2 * (m + n) * 40 + (n + 2) * 48)?;
+    ctx.budget.charge(2 * (m + n) * 48 + (n + 2) * 48)?;
     for e in &net.edges {
         let c = match graph::edge_property(ctx, &e.rel, &capacity)? {
             Value::Int(c) if c >= 0 => c as f64,
@@ -1100,6 +1110,7 @@ fn max_flow(
     }
     let mut adjacent = vec![Vec::new(); n + 2];
     for (a, &(from, _)) in arcs.iter().enumerate() {
+        ctx.budget.tick()?;
         adjacent[from].push(a);
     }
     let original = cap.clone();
@@ -1156,6 +1167,7 @@ fn max_flow(
     }
     let (mut nodes, mut edges, mut flows) = (BTreeSet::new(), Vec::new(), Vec::new());
     for (k, e) in net.edges.iter().enumerate() {
+        ctx.budget.tick()?;
         let flow = original[2 * k] - cap[2 * k];
         if flow > EPS {
             nodes.extend([e.from, e.to]);

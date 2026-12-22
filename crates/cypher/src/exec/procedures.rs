@@ -631,11 +631,8 @@ pub(super) fn prepare_node_acls(
             .ok_or_else(|| semantic(format!("node not found: {label} {entity_id:?}")))?;
         stamps.push((id, acl));
     }
-    let row: Bindings = yields
-        .iter()
-        .map(|item| (item.alias.clone(), int(stamps.len())))
-        .collect();
-    ctx.budget.bindings(&row)?;
+    let row: Bindings = yields.iter().map(|_| int(stamps.len())).collect();
+    ctx.budget.row(&row)?;
     Ok((stamps, vec![row]))
 }
 
@@ -650,11 +647,8 @@ pub(super) fn prepare_node_acl(
         .first()
         .copied()
         .ok_or_else(|| semantic("node not found"))?;
-    let row: Bindings = yields
-        .iter()
-        .map(|item| (item.alias.clone(), Binding::Bool(true)))
-        .collect();
-    ctx.budget.bindings(&row)?;
+    let row: Bindings = yields.iter().map(|_| Binding::Bool(true)).collect();
+    ctx.budget.row(&row)?;
     Ok((id, acl, vec![row]))
 }
 
@@ -701,17 +695,17 @@ pub(super) fn run(
 ) -> Result<Vec<Bindings>, ExecError> {
     let available = fields(name)?;
     let bind = |values: Vec<Binding>| -> Result<Bindings, ExecError> {
-        let row = yields
+        let row: Bindings = yields
             .iter()
             .map(|item| {
                 let index = available
                     .iter()
                     .position(|field| *field == item.field)
                     .expect("validated field");
-                (item.alias.clone(), values[index].clone())
+                values[index].clone()
             })
             .collect();
-        ctx.budget.bindings(&row)?;
+        ctx.budget.row(&row)?;
         Ok(row)
     };
     if name == "db.schema" {

@@ -1385,13 +1385,6 @@ impl<'a> Budget<'a> {
                     .map_or(0, Reservation::output_bytes),
             )
     }
-    pub fn bindings(&self, row: &Bindings) -> Result<(), ExecError> {
-        self.charge(row.iter().fold(size_of::<Bindings>(), |sum, (key, value)| {
-            sum.saturating_add(128)
-                .saturating_add(key.len())
-                .saturating_add(value.bytes())
-        }))
-    }
     /// Transient charge for one slot row.
     pub fn row(&self, row: &[super::val::Val]) -> Result<(), ExecError> {
         self.charge(Self::row_bytes(row))

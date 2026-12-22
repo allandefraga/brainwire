@@ -156,17 +156,17 @@ pub(super) fn run(
 ) -> Result<Vec<Bindings>, ExecError> {
     let available = fields(name).expect("validated procedure");
     let bind = |values: Vec<Binding>| -> Result<Bindings, ExecError> {
-        let out = yields
+        let out: Bindings = yields
             .iter()
             .map(|item| {
                 let at = available
                     .iter()
                     .position(|field| *field == item.field)
                     .expect("validated field");
-                (item.alias.clone(), values[at].clone())
+                values[at].clone()
             })
             .collect();
-        ctx.budget.bindings(&out)?;
+        ctx.budget.row(&out)?;
         Ok(out)
     };
     let values = args
