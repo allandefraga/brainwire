@@ -1234,17 +1234,21 @@ impl AclDecisions {
 
 /// Node ids one [`visible_page`] judges.
 pub const VISIBLE_PAGE: u64 = 1024;
+/// Bytes of node rows a page may read to learn which ids exist: past about 1 KiB a row (long
+/// texts, embeddings) a point read of the few nodes a query asks about costs less.
+const VISIBLE_PAGE_ROWS: usize = 1 << 20;
 
 /// Judges the [`VISIBLE_PAGE`] ids from `lo` with one pass over their node and ACL rows,
 /// instead of point reads for each: bit `i` is the verdict [`node_visible_with_control`] gives
-/// `lo + i`, `false` for an id without a node row. Not for document grants, which need the
-/// node's properties. `control` sees each row's decoding cost.
+/// `lo + i`, `false` for an id without a node row. `None` when the rows are too wide for a
+/// pass to be worth it. Not for document grants, which need the node's properties. `control`
+/// sees each row's decoding cost.
 pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     lo: NodeId,
     policy: &ReadVisibility,
     mut control: impl FnMut(usize) -> Result<(), E>,
-) -> Result<[u64; VISIBLE_PAGE as usize / 64], E> {
+) -> Result<Option<[u64; VISIBLE_PAGE as usize / 64]>, E> {
     debug_assert!(policy.knowledge_grants.is_none());
     policy.validate().map_err(GraphError::from)?;
     let decide =
@@ -1256,13 +1260,22 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     // A relationship can outlive its node (damage the orphan scan repairs), and so can an ACL
     // row: neither makes the node visible.
     let mut exists = [0u64; VISIBLE_PAGE as usize / 64];
-    txn.visit_range::<E>(Cf::Node, &from, &to, |key, node| {
+    let mut bytes = 0;
+    let rows = txn.visit_range::<E>(Cf::Node, &from, &to, |key, node| {
         control(0)?;
+        bytes += node.len();
+        if bytes > VISIBLE_PAGE_ROWS {
+            return Err(StoreError::Corrupt("stops this pass only".into()).into());
+        }
         estimate_node_allocation(node)?;
         let at = place(key)?;
         exists[at / 64] |= 1 << (at % 64);
         Ok(())
-    })?;
+    });
+    if bytes > VISIBLE_PAGE_ROWS {
+        return Ok(None);
+    }
+    rows?;
     let mut page = [if decide(None)? { u64::MAX } else { 0 }; VISIBLE_PAGE as usize / 64];
     txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
         control(estimate_acl_allocation(acl)?)?;
@@ -1278,7 +1291,7 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     for (page, exists) in page.iter_mut().zip(exists) {
         *page &= exists;
     }
-    Ok(page)
+    Ok(Some(page))
 }
 
 /// Lists nodes of one type in partition zero by their encoded id order.

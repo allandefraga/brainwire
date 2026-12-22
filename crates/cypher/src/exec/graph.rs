@@ -4,7 +4,7 @@ use super::val::Val;
 use super::*;
 use brainwire_store::graph::*;
 use std::sync::{
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     OnceLock,
 };
 
@@ -147,7 +147,13 @@ pub(super) struct Verdicts {
     /// Nodes judged by point reads before any page table existed.
     judged: AtomicU32,
     /// By type id; `None` when memory was refused.
-    types: OnceLock<Vec<OnceLock<Option<Vec<Page>>>>>,
+    types: OnceLock<Vec<OnceLock<Option<Pages>>>>,
+}
+
+struct Pages {
+    list: Vec<Page>,
+    /// Rows of this type are too wide to read a page of them: judge its nodes one by one.
+    wide: AtomicBool,
 }
 
 #[derive(Default)]
@@ -197,18 +203,24 @@ fn page_verdict(
                     + std::mem::size_of::<[u64; VISIBLE_PAGE as usize / 64]>(),
             );
             let admitted = ctx.budget.try_retain_cache(bytes, 0)?;
-            ty.get_or_init(|| admitted.then(|| (0..count).map(|_| Page::default()).collect()))
+            ty.get_or_init(|| {
+                admitted.then(|| Pages {
+                    list: (0..count).map(|_| Page::default()).collect(),
+                    wide: AtomicBool::new(false),
+                })
+            })
         }
     };
-    let Some(page) = pages
-        .as_ref()
-        .and_then(|pages| pages.get((id.seq() / VISIBLE_PAGE) as usize))
-    else {
+    let Some(pages) = pages else {
+        return Ok(None);
+    };
+    let Some(page) = pages.list.get((id.seq() / VISIBLE_PAGE) as usize) else {
         return Ok(None);
     };
     let at = (id.seq() % VISIBLE_PAGE) as usize;
     let visible = match page.visible.get() {
         Some(visible) => visible,
+        None if pages.wide.load(Ordering::Relaxed) => return Ok(None),
         None => {
             if !scan && page.judged.fetch_add(1, Ordering::Relaxed) < PAGE_AFTER {
                 return Ok(None);
@@ -219,7 +231,11 @@ fn page_verdict(
                     ctx.budget.charge(bytes)
                 });
             let filled = match filled {
-                Ok(filled) => Some(Box::new(filled)),
+                Ok(Some(filled)) => Some(Box::new(filled)),
+                Ok(None) => {
+                    pages.wide.store(true, Ordering::Relaxed);
+                    None
+                }
                 Err(ExecError::TimedOut) => return Err(ExecError::TimedOut),
                 // A neighbor's row this query cannot read is not this node's problem: its own
                 // point read answers, or fails, for it.

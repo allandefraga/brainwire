@@ -64,7 +64,7 @@ fn fixture(a: i64, b: i64) -> Fixture {
     let catalog = db
         .apply_ontology(
             &serde_json::from_value(serde_json::json!({"version": "1",
-                "nodes": [{"label": "A", "properties": ["n"]}, {"label": "B", "properties": ["n"]}],
+                "nodes": [{"label": "A", "properties": ["n", "e"]}, {"label": "B", "properties": ["n", "e"]}],
                 "edges": [
                     {"type": "R", "from": {"label": "A"}, "to": {"label": "B"}, "properties": ["w"]},
                     {"type": "S", "from": {"label": "B"}, "to": {"label": "A"}, "properties": ["w"]}]}))
@@ -474,4 +474,30 @@ fn distinct_sums_do_not_depend_on_the_workers() {
     for _ in 0..4 {
         assert_eq!(run(floats), once);
     }
+}
+
+/// Rows too wide to read a page of them (a long text, an embedding): judged one by one, with
+/// the same answers.
+#[test]
+fn wide_rows_give_the_same_answers() {
+    let mut f = fixture(3_000, 2_500);
+    let mut tx = f.db.begin();
+    let catalog = f.db.catalog().unwrap().unwrap();
+    let wide = Value::List((0..300).map(|i| Value::Float(i as f64 / 7.0)).collect());
+    for (label, nodes) in [("A", &mut f.a), ("B", &mut f.b)] {
+        for node in nodes.iter_mut() {
+            let props =
+                BTreeMap::from([("n".into(), Value::Int(node.n)), ("e".into(), wide.clone())]);
+            let id = merge_node(
+                &mut tx,
+                &catalog,
+                label,
+                &format!("{label}{}", node.n),
+                &props,
+            );
+            assert_eq!(id.unwrap(), node.id);
+        }
+    }
+    tx.commit().unwrap();
+    check(&f);
 }
