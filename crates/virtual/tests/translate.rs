@@ -2219,3 +2219,44 @@ fn a_relationship_on_its_nodes_own_row_reads_the_table_once() {
     assert!(cached.contains("JOIN"), "{cached}");
     assert!(cached.matches("orders").count() >= 2, "{cached}");
 }
+
+/// The planner's cost grows with the square of these and it ignores the deadline, so a query
+/// past the bound is refused before it reaches DuckDB; one at the bound still translates.
+#[test]
+fn a_query_with_too_many_patterns_or_clauses_is_refused_before_planning() {
+    let hops = |n: usize| {
+        format!(
+            "MATCH (c:Customer){} RETURN count(*) AS n",
+            "-[:KNOWS]->(:Customer)".repeat(n)
+        )
+    };
+    let nodes = |n: usize| {
+        let patterns: Vec<_> = (0..n).map(|i| format!("(c{i}:Customer)")).collect();
+        format!("MATCH {} RETURN count(*) AS n", patterns.join(", "))
+    };
+    let withs = |n: usize| {
+        format!(
+            "MATCH (c:Customer) {}RETURN count(c) AS n",
+            "WITH c ".repeat(n)
+        )
+    };
+    let union = |n: usize| vec![hops(64); n].join(" UNION ALL ");
+    let at_the_bound = [hops(64), nodes(128), withs(998), union(4)];
+    let past_it = [hops(65), nodes(129), withs(999)];
+    // The server's query threads have this much stack; a debug build needs it at the bound.
+    let query_thread = std::thread::Builder::new().stack_size(32 << 20);
+    let checks = move || {
+        for q in at_the_bound {
+            assert!(run(&q, &[]).is_ok(), "{}", &q[..60]);
+        }
+        for q in past_it {
+            let refused = run(&q, &[]);
+            assert!(
+                matches!(refused, Err(TranslateError::Unsupported { .. })),
+                "{}",
+                &q[..60]
+            );
+        }
+    };
+    query_thread.spawn(checks).unwrap().join().unwrap();
+}
