@@ -169,7 +169,8 @@ jobs:
           ALREADY_EXISTS: ${{ steps.candidate.outputs.exists }}
         run: |
           if [[ "$ALREADY_EXISTS" != "true" ]]; then
-            docker push "$CANDIDATE"
+            # The registry sometimes refuses a layer it already has; a failed push here costs a 40-minute rebuild.
+            docker push "$CANDIDATE" || { sleep 30; docker push "$CANDIDATE"; } || { sleep 60; docker push "$CANDIDATE"; }
           fi
           docker pull --platform "linux/$ARCH" "$CANDIDATE"
           repository_digest="$(docker image inspect "$CANDIDATE" --format '{{index .RepoDigests 0}}')"
