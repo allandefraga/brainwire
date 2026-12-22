@@ -4,19 +4,29 @@ Use this page to choose a test and find its results. All recorded workloads are
 synthetic. Each result applies to the exact binary, data and environment named
 in its report; an older report does not qualify the current version.
 
-## Memory sizing and matrix results (v0.43)
+## Memory sizing and matrix results
 
-**Pending.** The v0.43 matrix runs the same loads at 2, 4, 6 and 8 GB of graph
-memory over several ontologies and access modes. The rows below stay empty until
-the runs finish; nothing here is a measurement yet. Each row will name the
-binary, the host and the date.
+One million elements (434,781 nodes and 579,710 relationships): one label fed by three
+sources and merged by two identifiers, a self relationship and a relationship with
+properties. Loaded by a real data pipeline, not by a bulk file. Measured on 2026-12-22 with
+the v0.42.0 image on an Apple M5 with 32 GB, container limited to 3 CPUs; v0.43 changes only
+the text of storage and spill errors in the engine.
 
-| Ontology | Volume | Memory GB | First load | Incremental | Peak RSS | p50 / p95 query ms |
+**Other builds and tests shared the machine.** Read the times as an order of magnitude; the
+memory peaks and the pass or fail results do not depend on it.
+
+| Memory limit | First load | Peak RSS, load | Incremental 1 | Peak RSS, all | p50 / p95 idle | p50 / p95 during a load |
 | --- | --- | --- | --- | --- | --- | --- |
-| _pending_ | _pending_ | 2 | _pending_ | _pending_ | _pending_ | _pending_ |
-| _pending_ | _pending_ | 4 | _pending_ | _pending_ | _pending_ | _pending_ |
-| _pending_ | _pending_ | 6 | _pending_ | _pending_ | _pending_ | _pending_ |
-| _pending_ | _pending_ | 8 | _pending_ | _pending_ | _pending_ | _pending_ |
+| 2 GB | 408 s | 479 MB | 316 s | 695 MB | 234 / 4,282 ms | 273 / 5,189 ms |
+| 8 GB | 342 s | 641 MB | 339 s | 1,202 MB | 108 / 1,305 ms | 195 / 4,441 ms |
+
+- **Incremental 1** changes about 22,000 rows and splits 725 merged nodes; the splits take
+  most of its time. An identical second run writes nothing and takes 12 to 17 s.
+- Dropping a label with 57,971 nodes took 30 s at 8 GB and 260 s at 2 GB.
+- No out-of-memory stop at either size. 64 hostile reads from restricted callers returned no
+  hidden row and no internal detail.
+
+The 4 and 6 GB rows and the other data models are not measured yet at this volume.
 
 ```mermaid
 flowchart LR
