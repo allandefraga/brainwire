@@ -80,6 +80,7 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
         toks,
         pos: 0,
         depth: 0,
+        alts: None,
     };
     let clauses = p.parse_part()?;
     let mut unions = Vec::new();
@@ -117,6 +118,9 @@ struct Parser<'a> {
     /// Bracket-only nesting depth (parens/list/map/function args), capped at
     /// `MAX_NESTING`. Bounds the parser's own recursion.
     depth: usize,
+    /// Inside a MATCH pattern: label alternatives `(n:A|B)` met so far, as `(variable, labels)`.
+    /// `None` elsewhere, where they are refused.
+    alts: Option<Vec<(String, Vec<String>)>>,
 }
 
 impl<'a> Parser<'a> {
@@ -323,12 +327,27 @@ impl<'a> Parser<'a> {
 
     fn parse_match(&mut self, optional: bool) -> Result<Clause, ParseError> {
         self.advance(); // MATCH
-        let patterns = self.parse_patterns()?;
-        let where_ = if self.eat_keyword("WHERE") {
+        self.alts = Some(vec![]);
+        let patterns = self.parse_patterns();
+        let alts = self.alts.take().unwrap_or_default();
+        let patterns = patterns?;
+        let mut where_ = if self.eat_keyword("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
         };
+        // `(n:A|B)` is `(n) WHERE n:A OR n:B`; a node has one label, so this is exact.
+        for (var, labels) in alts {
+            let any = labels
+                .into_iter()
+                .map(|l| Expr::HasLabels(Box::new(Expr::Var(var.clone())), vec![l]))
+                .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
+                .expect("at least two alternatives");
+            where_ = Some(match where_ {
+                Some(w) => Expr::And(Box::new(any), Box::new(w)),
+                None => any,
+            });
+        }
         Ok(Clause::Match {
             optional,
             patterns,
@@ -863,8 +882,28 @@ impl<'a> Parser<'a> {
     fn parse_node(&mut self) -> Result<NodePat, ParseError> {
         self.with_nesting(|p| {
             p.expect(Tok::LParen, "'('")?;
-            let var = p.try_var();
-            let labels = p.parse_labels()?;
+            let mut var = p.try_var();
+            let mut labels = p.parse_labels()?;
+            if p.check(&Tok::Pipe) {
+                let mut alternatives = std::mem::take(&mut labels);
+                while p.check(&Tok::Pipe) {
+                    p.advance();
+                    if p.check(&Tok::Colon) {
+                        p.advance();
+                    }
+                    alternatives.push(p.expect_ident("a label")?);
+                }
+                let Some(alts) = p.alts.as_mut() else {
+                    return Err(p.error_here("label alternatives are only supported in MATCH"));
+                };
+                if alternatives.len() < 2 {
+                    return Err(p.error_here("expected a label after '|'"));
+                }
+                let name = var
+                    .get_or_insert_with(|| format!("__alt{}", alts.len()))
+                    .clone();
+                alts.push((name, alternatives));
+            }
             let props = p.parse_optional_map()?;
             p.expect(Tok::RParen, "')'")?;
             Ok(NodePat { var, labels, props })
@@ -1083,7 +1122,7 @@ impl<'a> Parser<'a> {
     fn parse_cmp(&mut self) -> Result<ParsedExpr, ParseError> {
         let mut left = self.parse_additive()?;
         // Right operand of the comparison just parsed: `a < b < c` is `a < b AND b < c`.
-        let mut chain: Option<Expr> = None;
+        let mut chain: Option<Box<Expr>> = None;
         loop {
             let offset = self.current_span().0;
             let prev = chain.take();
@@ -1153,28 +1192,59 @@ impl<'a> Parser<'a> {
             };
             self.advance();
             let right = self.parse_additive()?;
-            let rhs = right.expr.clone();
-            let expr = match prev {
-                None => Expr::Cmp(Box::new(left.expr), op, Box::new(right.expr)),
-                Some(mid) => {
-                    if nondeterministic(&mid) {
-                        return Err(self.error_at(
-                            offset,
-                            "a chained comparison cannot have a random value in the middle",
-                        ));
-                    }
-                    let next = Expr::Cmp(Box::new(mid), op, Box::new(right.expr));
-                    Expr::And(Box::new(left.expr), Box::new(next))
-                }
-            };
+            let (parsed, rhs) = self.chain_cmp(left, prev, op, right, offset)?;
             chain = Some(rhs);
-            left = self.wrap(&[left.depth, right.depth], offset, expr)?;
+            left = parsed;
         }
+    }
+
+    /// One comparison of a chain; returns it and its right operand, the next link's left one.
+    /// Out of line: this runs inside the recursive descent, whose frames must stay small.
+    #[inline(never)]
+    fn chain_cmp(
+        &self,
+        left: ParsedExpr,
+        prev: Option<Box<Expr>>,
+        op: CmpOp,
+        right: ParsedExpr,
+        offset: usize,
+    ) -> Result<(ParsedExpr, Box<Expr>), ParseError> {
+        let rhs = Box::new(right.expr.clone());
+        let expr = match prev {
+            None => Expr::Cmp(Box::new(left.expr), op, Box::new(right.expr)),
+            Some(mid) => {
+                if nondeterministic(&mid) {
+                    return Err(self.error_at(
+                        offset,
+                        "a chained comparison cannot have a random value in the middle",
+                    ));
+                }
+                let next = Expr::Cmp(mid, op, Box::new(right.expr));
+                Expr::And(Box::new(left.expr), Box::new(next))
+            }
+        };
+        Ok((self.wrap(&[left.depth, right.depth], offset, expr)?, rhs))
     }
 
     fn parse_additive(&mut self) -> Result<ParsedExpr, ParseError> {
         let mut left = self.parse_multiplicative()?;
         loop {
+            if self.check(&Tok::Pipe) && self.peek_at(1) == Some(&Tok::Pipe) {
+                let offset = self.current_span().0;
+                self.advance();
+                self.advance();
+                let right = self.parse_multiplicative()?;
+                left = self.wrap(
+                    &[left.depth, right.depth],
+                    offset,
+                    Expr::Call {
+                        name: "||".into(),
+                        distinct: false,
+                        args: vec![left.expr, right.expr],
+                    },
+                )?;
+                continue;
+            }
             let op = match self.peek() {
                 Tok::Plus => ArithOp::Add,
                 Tok::Minus => ArithOp::Sub,
