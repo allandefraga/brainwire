@@ -1628,3 +1628,10 @@ fn a_bound_relationship_is_not_used_twice() {
         assert_eq!(names(run(&db, &format!("{start}{q}"))), want, "{q}");
     }
 }
+
+#[test]
+fn a_type_named_twice_counts_once_in_a_degree() {
+    let (_d, db) = diamond();
+    let q = "MATCH (a:Item {name:'a'}) RETURN outDegree(a, 'NEXT', 'NEXT'), outDegree(a, 'NEXT'), inDegree(a, 'NEXT', 'NEXT')";
+    assert_eq!(names(run(&db, q)), ["2|2|0"]);
+}

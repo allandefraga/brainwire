@@ -162,7 +162,7 @@ fn degree(
     ctx: &Context<'_, '_>,
     node: NodeId,
     cf: Cf,
-    types: &[EdgeTypeId],
+    types: &BTreeSet<EdgeTypeId>,
     all_types: bool,
 ) -> Result<i64, ExecError> {
     let mut count = 0i64;
@@ -207,7 +207,8 @@ fn degree_fn(name: &str, args: &[Val], ctx: &Context<'_, '_>) -> Result<Val, Exe
     if !graph::visible(ctx, id)? {
         return Ok(Val::Null);
     }
-    let mut types = vec![];
+    // A set: a type named twice counts once.
+    let mut types = BTreeSet::new();
     for t in &args[1..] {
         match t {
             Val::Str(s) => types.extend(ctx.catalog.edge_type(s).map(|t| t.id)),
