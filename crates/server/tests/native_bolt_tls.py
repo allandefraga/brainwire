@@ -96,10 +96,14 @@ def run(binary):
                            "--timeout-ms", str(timeout))
 
         def start_server(settings):
-            return subprocess.Popen(
-                [binary, "serve"], env=settings, cwd=root, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            with (root / "server.log").open("ab") as log:
+                return subprocess.Popen(
+                    [binary, "serve"], env=settings, cwd=root, stdout=subprocess.DEVNULL,
+                    stderr=log,
+                )
+
+        def log_tail():
+            return (root / "server.log").read_text(errors="replace")[-2000:]
 
         def wait_for_handshake(server, settings, timeout=8):
             deadline = time.monotonic() + timeout
@@ -207,7 +211,8 @@ def run(binary):
                 time.sleep(.1)
                 before = time.monotonic()
                 server.terminate()
-                assert server.wait(timeout=3) == 0, "TLS handshake did not drain"
+                code = server.wait(timeout=3)
+                assert code == 0, f"exit {code} while draining a TLS handshake:\n{log_tail()}"
                 assert time.monotonic() - before < 3
                 # A server-initiated close may report a reset instead of EOF.
                 try:
