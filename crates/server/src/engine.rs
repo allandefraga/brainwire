@@ -1426,9 +1426,11 @@ fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError
                 })
                 .collect::<Result<_, _>>()?,
         ),
-        PackValue::Bytes(_) | PackValue::Struct { .. } => {
-            return Err(type_error("unsupported parameter value type"));
-        }
+        PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(*tag, fields) {
+            Some(value) => Value::Temporal(value.map_err(type_error)?),
+            None => return Err(type_error("unsupported parameter value type")),
+        },
+        PackValue::Bytes(_) => return Err(type_error("unsupported parameter value type")),
     })
 }
 
@@ -1455,6 +1457,7 @@ fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
                 .map(|(key, item)| value_to_pack(item, depth + 1).map(|item| (key, item)))
                 .collect::<Result<_, _>>()?,
         ),
+        Value::Temporal(t) => crate::temporal_pack::to_pack(&t),
     })
 }
 
