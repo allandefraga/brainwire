@@ -8,7 +8,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    pids_limit: 512
+    pids_limit: 4096  # threads count; a busy server has several hundred
     ports:
       - "127.0.0.1:${BRAINWIRE_BIND_PORT:-7687}:7687"
     environment:
