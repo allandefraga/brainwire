@@ -1107,14 +1107,15 @@ def apply_changes(root, fx):
 
 
 def source_rows(root, fx):
-    """Row count of the fixture's count table, read from its source file."""
+    """Rows with a whole key in the fixture's count table, read from its source file."""
     import duckdb
     per_file = getattr(fx, "per_file", False)
     t = fx.count_table
     con = duckdb.connect(str(root / f"{fx.name}_files" / f"{t}.duckdb" if per_file else root / f"{fx.name}.duckdb"),
                          read_only=True)
     try:
-        return con.execute(f'SELECT count(*) FROM {"w." if per_file else ""}"{t}"').fetchone()[0]
+        keyed = " AND ".join(f'"{k}" IS NOT NULL' for n in fx.nodes if n["table"] == t for k in n["key"])
+        return con.execute(f'SELECT count(*) FROM {"w." if per_file else ""}"{t}" WHERE {keyed}').fetchone()[0]
     finally:
         con.close()
 

@@ -805,6 +805,7 @@ fn worker(
                                     if online_admin::ends_transaction(&query)
                                         && online_admin::is_admin(&access)
                                         && !restricted
+                                        && query_access.write
                                         && ran_query
                                     {
                                         // Ending a transaction that already ran statements would
@@ -819,6 +820,7 @@ fn worker(
                                     if online_admin::ends_transaction(&query)
                                         && online_admin::is_admin(&access)
                                         && !restricted
+                                        && query_access.write
                                     {
                                         // The publish needs this database to have one owner: end
                                         // this transaction and let go of the handle first. The
@@ -830,7 +832,13 @@ fn worker(
                                         drop(_writer_permit);
                                         drop(database);
                                         let result = online_admin::call(
-                                            &query, &params, &access, restricted, &databases, name,
+                                            &query,
+                                            &params,
+                                            &access,
+                                            restricted,
+                                            query_access.write,
+                                            &databases,
+                                            name,
                                         )
                                         .expect("a bulk publish call");
                                         let _ = reply.send(result.map(|result| (result, 0)));
@@ -838,7 +846,13 @@ fn worker(
                                         break;
                                     }
                                     if let Some(result) = online_admin::call(
-                                        &query, &params, &access, restricted, &databases, name,
+                                        &query,
+                                        &params,
+                                        &access,
+                                        restricted,
+                                        query_access.write,
+                                        &databases,
+                                        name,
                                     ) {
                                         ran_query = true;
                                         if result.is_err() {
