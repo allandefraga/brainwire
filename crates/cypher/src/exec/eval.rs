@@ -123,7 +123,7 @@ pub(super) fn check_regexes(expr: &Expr, ctx: &Context<'_, '_>) -> Result<(), Ex
         {
             check_regex(&args[1], false, ctx)?
         }
-        Expr::Exists(pattern) => {
+        Expr::Exists(pattern, _) => {
             for (_, value) in pattern.props() {
                 check_regexes(value, ctx)?;
             }
@@ -536,7 +536,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             }
             Val::Map(out)
         }
-        Expr::Exists(pattern) => Val::Bool(pattern::exists(ctx, row, pattern)?),
+        Expr::Exists(pattern, at) => Val::Bool(pattern::exists(ctx, row, pattern, *at)?),
         Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
     };
     ctx.budget.charge(value.bytes())?;

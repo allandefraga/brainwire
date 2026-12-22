@@ -9,7 +9,8 @@ use super::val::Val;
 use super::*;
 use brainwire_core::ids::{EdgeTypeId, NodeId};
 use brainwire_store::graph as store;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 /// As deep as a variable-length MATCH goes.
 const MAX_DEPTH: u32 = 1024;
@@ -24,14 +25,11 @@ enum Held<'r> {
     Is(&'r Val),
 }
 
-fn held<'r>(ctx: &Context<'_, '_>, row: &'r [Val], name: Option<&str>) -> Held<'r> {
-    let Some(name) = name else {
+fn held<'r>(ctx: &Context<'_, '_>, row: &'r [Val], name: Option<&str>, at: SubqueryId) -> Held<'r> {
+    let Some(name) = name.filter(|name| !ctx.vars.free.contains(&(at.0, name.to_string()))) else {
         return Held::Free;
     };
     match ctx.vars.slot(name).and_then(|slot| row.get(slot)) {
-        // ponytail: by name, not by pattern: a null `x` still matches anything when another
-        // predicate of the same statement uses an `x` with no value; key it by pattern if met.
-        Some(Val::Null) | None if ctx.vars.is_free(name) => Held::Free,
         Some(Val::Null) | None => Held::Null,
         Some(value) => Held::Is(value),
     }
@@ -57,16 +55,19 @@ struct Walk<'a, 'db> {
     row: &'a [Val],
     nodes: Vec<End>,
     hops: Vec<Hop<'a>>,
+    /// [`Walk::can`], for each (hop, relationships into it, node) asked so far.
+    known: RefCell<HashMap<(usize, u32, NodeId), bool>>,
 }
 
 pub(super) fn exists(
     ctx: &Context<'_, '_>,
     row: &[Val],
     pattern: &Pattern,
+    at: SubqueryId,
 ) -> Result<bool, ExecError> {
     let mut nodes = vec![];
     for node in std::iter::once(&pattern.start).chain(pattern.hops.iter().map(|(_, n)| n)) {
-        let id = match held(ctx, row, node.var.as_deref()) {
+        let id = match held(ctx, row, node.var.as_deref(), at) {
             Held::Free => None,
             Held::Null => return Ok(false),
             Held::Is(Val::Node(id)) => Some(*id),
@@ -92,7 +93,7 @@ pub(super) fn exists(
     let mut hops = vec![];
     for (rel, _) in &pattern.hops {
         let name = rel.var.as_deref();
-        let fixed = match held(ctx, row, name) {
+        let fixed = match held(ctx, row, name, at) {
             Held::Free => None,
             Held::Null => return Ok(false),
             Held::Is(Val::Rel(rel_id)) if rel.length.is_none() => Some(*rel_id),
@@ -134,7 +135,10 @@ pub(super) fn exists(
         row,
         nodes,
         hops,
+        known: Default::default(),
     };
+    // What the walk remembers goes with it.
+    let _scope = ctx.budget.scope();
     let from = |id: NodeId| -> Result<bool, Flow> {
         Ok(walk.at(0, id)? && walk.hop(0, id, 0, &mut vec![])?)
     };
@@ -189,6 +193,11 @@ impl Walk<'_, '_> {
         };
         self.ctx.budget.check_deadline()?;
         let (min, max) = hop.rel.length.unwrap_or((1, Some(1)));
+        // The last relationship is looked at once either way.
+        let last = index + 1 == self.hops.len() && max == Some(1);
+        if !last && !self.can(index, depth, current)? {
+            return Ok(false);
+        }
         if depth >= min && self.at(index + 1, current)? && self.hop(index + 1, current, 0, used)? {
             return Ok(true);
         }
@@ -223,6 +232,78 @@ impl Walk<'_, '_> {
         });
         finish(result)?;
         Ok(found)
+    }
+
+    /// Whether the rest of the pattern matches from `node`, `depth` relationships into hop
+    /// `index`, when it may repeat relationships: `false` rules the exact search out. At depth
+    /// 0 `node` itself has to fit too. Each question is answered once, level by level, so a
+    /// dense part with no way out costs its relationships and not its paths.
+    fn can(&self, index: usize, depth: u32, node: NodeId) -> Result<bool, Flow> {
+        let hop = self.hops.get(index);
+        let (min, max) = hop.and_then(|hop| hop.rel.length).unwrap_or((1, Some(1)));
+        // With no upper bound, all depths past the lower one are the same.
+        let key = (
+            index,
+            if max.is_none() { depth.min(min) } else { depth },
+            node,
+        );
+        if let Some(known) = self.known.borrow().get(&key) {
+            return Ok(*known);
+        }
+        let budget = self.ctx.budget;
+        let before = self.known.borrow().len();
+        let answer = {
+            let _scope = budget.scope();
+            (depth > 0 || self.at(index, node)?)
+                && hop.map_or(Ok(true), |hop| self.leads_on(hop, key, (min, max)))?
+        };
+        self.known.borrow_mut().insert(key, answer);
+        // The answers on the way are kept too, and the scope above gave their charge back.
+        budget.charge((self.known.borrow().len() - before) * 64)?;
+        Ok(answer)
+    }
+
+    fn leads_on(
+        &self,
+        hop: &Hop<'_>,
+        (index, mut depth, start): (usize, u32, NodeId),
+        (min, max): (u32, Option<u32>),
+    ) -> Result<bool, Flow> {
+        if depth >= min && self.can(index + 1, 0, start)? {
+            return Ok(true);
+        }
+        let mut level = vec![start];
+        let mut seen = HashSet::new();
+        while !level.is_empty() && max.is_none_or(|max| depth < max) {
+            depth = depth.saturating_add(1);
+            // Below the lower bound a node counts again at each depth.
+            if depth <= min {
+                seen.clear();
+            }
+            let mut next = vec![];
+            let mut found = false;
+            for node in level {
+                self.ctx.budget.check_deadline()?;
+                let result = self.edges(hop, node, &mut vec![], &mut |other, _, _| {
+                    if !seen.insert(other) {
+                        return Ok(());
+                    }
+                    self.ctx.budget.charge(64)?;
+                    if depth >= min && self.can(index + 1, 0, other)? {
+                        found = true;
+                        return Err(Flow::Stop);
+                    }
+                    next.push(other);
+                    Ok(())
+                });
+                finish(result)?;
+                if found {
+                    return Ok(true);
+                }
+            }
+            level = next;
+        }
+        Ok(false)
     }
 
     /// Whether the last hop, of one relationship or more, reaches its node: level by level,

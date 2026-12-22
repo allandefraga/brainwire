@@ -4547,7 +4547,7 @@ impl<'a> Cx<'a> {
             }
             Expr::Reduce { .. } => unsup("reduce"),
             Expr::MapProjection { var, items } => self.map_projection(var, items),
-            Expr::Exists(_) => unsup("EXISTS"),
+            Expr::Exists(..) => unsup("EXISTS"),
             Expr::Subquery { .. } => unsup("a subquery or shortestPath"),
         }
     }

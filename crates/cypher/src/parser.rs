@@ -1489,7 +1489,10 @@ impl<'a> Parser<'a> {
             }
             Tok::LParen => {
                 if let Some(pattern) = self.try_pattern_predicate()? {
-                    return Ok(ParsedExpr::leaf(Expr::Exists(Box::new(pattern))));
+                    return Ok(ParsedExpr::leaf(Expr::Exists(
+                        Box::new(pattern),
+                        SubqueryId(start),
+                    )));
                 }
                 self.with_nesting(|p| {
                     p.expect(Tok::LParen, "'('")?;
@@ -1732,7 +1735,10 @@ impl<'a> Parser<'a> {
                 "exists" if p.check(&Tok::LParen) => {
                     if let Some(pattern) = p.try_pattern_predicate()? {
                         p.expect(Tok::RParen, "')'")?;
-                        return Ok(ParsedExpr::leaf(Expr::Exists(Box::new(pattern))));
+                        return Ok(ParsedExpr::leaf(Expr::Exists(
+                            Box::new(pattern),
+                            SubqueryId(start),
+                        )));
                     }
                 }
                 "all" | "any" | "none" | "single" => {
@@ -2083,8 +2089,8 @@ mod tests {
         else {
             panic!()
         };
-        assert!(matches!(a.as_ref(), Expr::Exists(_)));
-        assert!(matches!(b.as_ref(), Expr::Exists(_)));
+        assert!(matches!(a.as_ref(), Expr::Exists(..)));
+        assert!(matches!(b.as_ref(), Expr::Exists(..)));
         let items = &only_return(&q).items;
         assert!(
             matches!(&items[0].expr, Expr::Call { name, distinct: true, .. } if name == "count")

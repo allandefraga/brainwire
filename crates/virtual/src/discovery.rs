@@ -66,7 +66,7 @@ fn reads_graph(e: &Expr) -> bool {
     let any = |l: &[Expr]| l.iter().any(reads_graph);
     let opt = |o: &Option<Box<Expr>>| o.as_deref().is_some_and(reads_graph);
     match e {
-        Expr::Exists(_) | Expr::Subquery { .. } => true,
+        Expr::Exists(..) | Expr::Subquery { .. } => true,
         Expr::Literal(_) | Expr::Param(_) | Expr::Var(_) | Expr::CountStar => false,
         Expr::Prop(a, _) | Expr::Neg(a) | Expr::IsNull(a, _) | Expr::Not(a) => reads_graph(a),
         Expr::HasLabels(a, _) => reads_graph(a),

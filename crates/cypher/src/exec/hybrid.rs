@@ -1837,7 +1837,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
                 _ => None,
             })
             .collect(),
-        Expr::Exists(p) => pattern_exprs(p),
+        Expr::Exists(p, _) => pattern_exprs(p),
         Expr::Subquery { query, .. } => query_exprs(query),
     }
 }
@@ -1857,7 +1857,7 @@ fn pattern_exprs(p: &Pattern) -> Vec<&Expr> {
 /// outermost first.
 fn predicates<'a>(e: &'a Expr, out: &mut Vec<&'a Pattern>) {
     match e {
-        Expr::Exists(p) => out.push(p),
+        Expr::Exists(p, _) => out.push(p),
         Expr::Subquery { query, .. } => subquery_patterns(query, true, out),
         _ => {}
     }

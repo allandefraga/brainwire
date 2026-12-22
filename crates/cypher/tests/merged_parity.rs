@@ -1517,6 +1517,16 @@ fn new_constructs_agree_with_older_ones_on_random_graphs() {
          "MATCH (a:Item)-[:NEXT]-(b:Item) RETURN DISTINCT a.entity_id, b.entity_id"),
         ("MATCH (a:Item), (b:Item) WHERE (a)-[:NEXT*2..3]-(b) RETURN a.entity_id, b.entity_id",
          "MATCH (a:Item)-[:NEXT*2..3]-(b:Item) RETURN DISTINCT a.entity_id, b.entity_id"),
+        ("MATCH (a:Item) WHERE (a)-[:NEXT]-()-[:NEXT*1..3]->()-[:NEXT]-(:Item {name:'c'}) RETURN a.entity_id",
+         "MATCH (a:Item)-[:NEXT]-()-[:NEXT*1..3]->()-[:NEXT]-(:Item {name:'c'}) RETURN DISTINCT a.entity_id"),
+        ("MATCH (a:Item) WHERE (a)-[:NEXT*2..]-(:Item {name:'b'})-[:NEXT]->() RETURN a.entity_id",
+         "MATCH (a:Item)-[:NEXT*2..]-(:Item {name:'b'})-[:NEXT]->() RETURN DISTINCT a.entity_id"),
+        ("MATCH (a:Item), (b:Item) WHERE EXISTS { (a)-[:NEXT*0..2]->()-[:NEXT*2..3]-(b) } RETURN a.entity_id, b.entity_id",
+         "MATCH (a:Item)-[:NEXT*0..2]->()-[:NEXT*2..3]-(b:Item) RETURN DISTINCT a.entity_id, b.entity_id"),
+        ("MATCH ()-[r:NEXT]->() MATCH (q)-[r]-(a)-[z]-(w) RETURN q.entity_id, a.entity_id, w.entity_id",
+         "MATCH (q)-[r:NEXT]-(a)-[z]-(w) RETURN q.entity_id, a.entity_id, w.entity_id"),
+        ("MATCH ()-[r:NEXT]->() RETURN r.w, COUNT { (q)-[z]-(a)-[r]-(w) }, EXISTS { MATCH (q)-[r]-(a)-[z]-(w) }",
+         "MATCH (s)-[r:NEXT]->(t) OPTIONAL MATCH (x)-[z]-(y) WHERE (x = s OR x = t) AND z <> r WITH r, s, t, count(z) AS n RETURN r.w, n, n > 0"),
         ("MATCH (a:Item) WHERE (a)-[:NEXT]->()-[:NEXT]->(a) RETURN a.entity_id",
          "MATCH (a:Item)-[:NEXT]->()-[:NEXT]->(a) RETURN DISTINCT a.entity_id"),
         ("MATCH (a:Item) RETURN a.entity_id, COUNT { (a)-[:NEXT]->() }",
@@ -1610,6 +1620,48 @@ fn different_temporal_types_are_never_equal_and_have_no_order() {
     assert_eq!(names(run(&db, q)), ["false|false|true|null|null"]);
 }
 
+/// Every node reaches every other, and none reaches the end the pattern asks for: a walk that
+/// tried each way in turn would need millions of years.
+#[test]
+fn a_pattern_with_no_match_in_a_dense_part_ends_at_once() {
+    use brainwire_cypher::{execute_with_limits, ExecutionLimits};
+    let (_d, db) = items();
+    run(
+        &db,
+        "UNWIND range(1, 15) AS i CREATE (:Item {entity_id: toString(i), name: 'n'})",
+    );
+    run(
+        &db,
+        "MATCH (a:Item), (b:Item) WHERE a <> b CREATE (a)-[:NEXT]->(b)",
+    );
+    let steps = "-[:NEXT]->()".repeat(12);
+    for pattern in [
+        format!("(a){steps}-[:NEXT]->(:Other)"),
+        "(a)-[:NEXT*..12]->()-[:NEXT]->(:Other)".into(),
+        "(a)-[:NEXT*]->()-[:NEXT]->(:Item {name: 'x'})".into(),
+        "(a)-[:NEXT*3..12]-(:Other)".into(),
+        "(a)-[:NEXT*3..]-()-[:NEXT]->(:Other)".into(),
+    ] {
+        for test in [pattern.clone(), format!("EXISTS {{ {pattern} }}")] {
+            let limits = ExecutionLimits {
+                memory_bytes: 1 << 20,
+                timeout: Some(std::time::Duration::from_secs(20)),
+            };
+            let q = format!("MATCH (a:Item) WHERE {test} RETURN a.name");
+            let out = execute_with_limits(&db, &q, &BTreeMap::new(), limits)
+                .unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert!(out.rows.is_empty(), "{q}");
+        }
+    }
+}
+
+#[test]
+fn a_type_named_twice_counts_once_in_a_degree() {
+    let (_d, db) = diamond();
+    let q = "MATCH (a:Item {name:'a'}) RETURN outDegree(a, 'NEXT', 'NEXT'), outDegree(a, 'NEXT'), inDegree(a, 'NEXT', 'NEXT')";
+    assert_eq!(names(run(&db, q)), ["2|2|0"]);
+}
+
 /// A relationship from an earlier clause is one of the pattern's: no other part of it may be
 /// the same one, and the properties the pattern asks for are checked.
 #[test]
@@ -1629,9 +1681,30 @@ fn a_bound_relationship_is_not_used_twice() {
     }
 }
 
+/// A name with no value in one predicate matches anything there, and only there.
 #[test]
-fn a_type_named_twice_counts_once_in_a_degree() {
+fn a_name_is_free_only_in_the_predicate_that_has_no_value_for_it() {
     let (_d, db) = diamond();
-    let q = "MATCH (a:Item {name:'a'}) RETURN outDegree(a, 'NEXT', 'NEXT'), outDegree(a, 'NEXT'), inDegree(a, 'NEXT', 'NEXT')";
-    assert_eq!(names(run(&db, q)), ["2|2|0"]);
+    for (predicate, exists) in [
+        ("NOT (x)<--()", "NOT EXISTS { (x)<--() }"),
+        ("(x)<--()", "EXISTS { (x)<--() }"),
+    ] {
+        let q = |test: &str| {
+            format!("MATCH (a:Item) WHERE NOT (a)-[:NEXT]->(x) WITH a OPTIONAL MATCH (a)-[:NEXT]->(x:Other) WITH a, x WHERE {test} RETURN a.name")
+        };
+        assert_eq!(
+            names(run(&db, &q(predicate))),
+            names(run(&db, &q(exists))),
+            "{predicate}"
+        );
+    }
+    let q = "MATCH (a:Item) WHERE NOT (a)-[:NEXT]->(x) WITH a OPTIONAL MATCH (a)-[:NEXT]->(x:Other) WITH a, x WHERE NOT (x)<--() RETURN a.name";
+    assert!(!run(&db, q).is_empty());
+    // A value the row held under this name before `WITH` dropped it is not one either.
+    for test in ["(a)-[:NEXT]->(x)", "EXISTS { (a)-[:NEXT]->(x) }"] {
+        let q = format!(
+            "MATCH (x:Item {{name:'a'}}), (a:Item) WITH a WITH a WHERE {test} RETURN a.name"
+        );
+        assert_eq!(names(run(&db, &q)), ["a", "b", "c"], "{test}");
+    }
 }

@@ -42,6 +42,44 @@ pub(super) enum Place<'s> {
     },
 }
 
+/// The pattern of `EXISTS { pattern }`, and its names with no value in `scope`, when a pattern
+/// predicate answers the same: more than one relationship (it remembers where there is no way
+/// on), from an end the row holds (the plan finds others by index), and nothing else asked.
+fn bare<'q>(
+    kind: SubqueryKind,
+    query: &'q Query,
+    scope: &Scope,
+) -> Option<(&'q Pattern, Vec<String>)> {
+    let (
+        SubqueryKind::Exists,
+        [],
+        [Clause::Match {
+            optional: false,
+            patterns,
+            where_: None,
+        }],
+    ) = (kind, query.unions.as_slice(), query.clauses.as_slice())
+    else {
+        return None;
+    };
+    let [pattern] = patterns.as_slice() else {
+        return None;
+    };
+    let (last, end) = pattern.hops.last()?;
+    let held = |node: &NodePat| node.var.as_ref().is_some_and(|v| scope.contains_key(v));
+    let mut new = vec![];
+    pattern_vars(pattern, &mut new);
+    new.retain(|name| !scope.contains_key(name));
+    // A new name used twice is a condition a predicate does not check.
+    let distinct = new.iter().collect::<BTreeSet<_>>().len() == new.len();
+    (pattern.path.is_none()
+        && pattern.shortest.is_none()
+        && (pattern.hops.len() > 1 || last.length.is_some())
+        && (held(&pattern.start) || held(end))
+        && distinct)
+        .then_some((pattern, new))
+}
+
 impl Planner<'_, '_, '_> {
     /// Plans every subquery of `e`; `scope` is what `e` sees.
     pub(super) fn plan_subqueries(&mut self, e: &Expr, scope: &Scope) -> Result<(), ExecError> {
@@ -65,9 +103,14 @@ impl Planner<'_, '_, '_> {
                     return Err(semantic("COLLECT { } must return exactly one column"));
                 }
                 self.vars.subqueries.insert(id.0, (*kind, plan));
+                if let Some((pattern, new)) = bare(*kind, query, scope) {
+                    let new = new.into_iter().map(|name| (id.0, name));
+                    self.vars.free.extend(new);
+                    self.vars.bare.insert(id.0, pattern.clone());
+                }
                 Ok(())
             }
-            Expr::Exists(pattern) => pattern
+            Expr::Exists(pattern, _) => pattern
                 .props()
                 .into_iter()
                 .try_for_each(|(_, e)| self.plan_subqueries(e, scope)),
@@ -406,6 +449,9 @@ pub(super) fn join(
 
 /// The value of a subquery expression for one row.
 pub(super) fn value(ctx: &Context<'_, '_>, id: usize, row: &[Val]) -> Result<Val, ExecError> {
+    if let Some(pattern) = ctx.vars.bare.get(&id) {
+        return super::pattern::exists(ctx, row, pattern, SubqueryId(id)).map(Val::Bool);
+    }
     let (kind, plan) = ctx
         .vars
         .subqueries

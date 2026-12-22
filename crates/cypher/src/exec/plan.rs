@@ -20,8 +20,11 @@ pub(crate) struct Vars {
     names: HashMap<String, usize>,
     /// The planned subquery expressions, by their place in the query text.
     pub(super) subqueries: BTreeMap<usize, (SubqueryKind, SubPlan)>,
-    /// Names a pattern predicate uses without a value in scope: they match anything.
-    free: BTreeSet<String>,
+    /// The names each pattern predicate uses without a value in scope, by its place in the
+    /// query text: they match anything.
+    pub(super) free: BTreeSet<(usize, String)>,
+    /// The `EXISTS { pattern }` subqueries that ask no more than a pattern predicate does.
+    pub(super) bare: BTreeMap<usize, Pattern>,
 }
 
 impl Vars {
@@ -34,9 +37,6 @@ impl Vars {
     }
     pub fn len(&self) -> usize {
         self.names.len()
-    }
-    pub(super) fn is_free(&self, name: &str) -> bool {
-        self.free.contains(name)
     }
 }
 
@@ -350,21 +350,29 @@ pub(super) struct Planner<'c, 'a, 'db> {
 /// Variables an expression reads (excluding list-comprehension locals), with every name its
 /// patterns and subqueries mention.
 pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
-    vars_of(expr, true, out);
+    vars_of(expr, true, &mut |name, _| {
+        out.insert(name.into());
+    });
 }
 
-/// [`free_vars`], leaving out what only a subquery mentions unless `nested`.
-fn vars_of(expr: &Expr, nested: bool, out: &mut BTreeSet<String>) {
-    fn walk(expr: &Expr, nested: bool, locals: &mut Vec<String>, out: &mut BTreeSet<String>) {
+/// [`free_vars`], leaving out what only a subquery mentions unless `nested`. A name comes with
+/// the pattern predicate it is a node or a relationship of, if any.
+fn vars_of(expr: &Expr, nested: bool, out: &mut dyn FnMut(&str, Option<SubqueryId>)) {
+    fn walk(
+        expr: &Expr,
+        nested: bool,
+        locals: &mut Vec<String>,
+        out: &mut dyn FnMut(&str, Option<SubqueryId>),
+    ) {
         match expr {
             Expr::Var(name) => {
                 if !locals.contains(name) {
-                    out.insert(name.clone());
+                    out(name, None);
                 }
             }
             Expr::MapProjection { var, items } => {
                 if !locals.contains(var) {
-                    out.insert(var.clone());
+                    out(var, None);
                 }
                 for item in items {
                     if let MapItem::Entry(_, e) = item {
@@ -411,12 +419,12 @@ fn vars_of(expr: &Expr, nested: bool, out: &mut BTreeSet<String>) {
                 locals.pop();
                 locals.pop();
             }
-            Expr::Exists(pattern) => {
+            Expr::Exists(pattern, at) => {
                 let mut names = vec![];
                 pattern_vars(pattern, &mut names);
                 for name in names {
                     if !locals.contains(&name) {
-                        out.insert(name);
+                        out(&name, Some(*at));
                     }
                 }
                 for (_, e) in pattern.props() {
@@ -427,7 +435,9 @@ fn vars_of(expr: &Expr, nested: bool, out: &mut BTreeSet<String>) {
                 if nested {
                     let mut names = BTreeSet::new();
                     clause_vars(query.all_clauses(), &mut names);
-                    out.extend(names.into_iter().filter(|name| !locals.contains(name)));
+                    for name in names.iter().filter(|name| !locals.contains(name)) {
+                        out(name, None);
+                    }
                 }
             }
             other => {
@@ -456,7 +466,7 @@ fn local_vars(expr: &Expr, out: &mut Vec<String>) {
             out.push(acc.clone());
             out.push(var.clone());
         }
-        Expr::Exists(pattern) => pattern_vars(pattern, out),
+        Expr::Exists(pattern, _) => pattern_vars(pattern, out),
         _ => {}
     }
     for child in expr.children() {
@@ -558,8 +568,10 @@ impl Planner<'_, '_, '_> {
         }
         // A subquery's own names were checked with its plan.
         let mut free = BTreeSet::new();
-        vars_of(e, false, &mut free);
-        for name in free {
+        vars_of(e, false, &mut |name, at| {
+            free.insert((name.to_string(), at.map(|at| at.0)));
+        });
+        for (name, at) in free {
             if !scope.contains_key(&name) {
                 // Pattern predicates may introduce new anonymous-style names.
                 if !pattern_names(e).contains(&name) {
@@ -570,7 +582,7 @@ impl Planner<'_, '_, '_> {
                         "{name} has no value here and is used twice in one pattern; write EXISTS {{ ... }}"
                     )));
                 }
-                self.vars.free.insert(name);
+                self.vars.free.extend(at.map(|at| (at, name)));
             }
         }
         if !aggregates && e.has_aggregate() {
@@ -630,7 +642,7 @@ impl Planner<'_, '_, '_> {
                 return Err(ExecError::ParameterMissing(name.clone()));
             }
         }
-        if let Expr::Exists(pattern) = e {
+        if let Expr::Exists(pattern, _) = e {
             for (_, value) in pattern.props() {
                 self.check_params(value)?;
             }
@@ -1433,7 +1445,7 @@ impl Planner<'_, '_, '_> {
                 });
                 Expr::Var(self.slot_name(slot))
             }
-            Expr::Subquery { .. } | Expr::Exists(_) => {
+            Expr::Subquery { .. } | Expr::Exists(..) => {
                 let mut read = BTreeSet::new();
                 free_vars(&expr, &mut read);
                 let lost = |name: &&String| {
@@ -2034,7 +2046,7 @@ fn fuse_set_into_merge(ops: &mut [Op], items: &[SetPlan], vars: &Vars) -> bool {
         let mut free = BTreeSet::new();
         free_vars(e, &mut free);
         free.iter().any(|v| vars.slot(v) == Some(node.slot))
-            || matches!(e, Expr::Exists(_))
+            || matches!(e, Expr::Exists(..))
             || e.has_subquery()
     };
     let fusible = items.iter().all(|item| {
@@ -2065,7 +2077,7 @@ fn flip(op: CmpOp) -> CmpOp {
 fn pattern_names(e: &Expr) -> Vec<String> {
     let mut out = vec![];
     fn walk(e: &Expr, out: &mut Vec<String>) {
-        if let Expr::Exists(pattern) = e {
+        if let Expr::Exists(pattern, _) = e {
             pattern_vars(pattern, out);
         }
         for child in e.children() {
@@ -2077,7 +2089,7 @@ fn pattern_names(e: &Expr) -> Vec<String> {
 }
 
 fn repeated_in_pattern(e: &Expr, name: &str) -> bool {
-    let twice = matches!(e, Expr::Exists(pattern) if {
+    let twice = matches!(e, Expr::Exists(pattern, _) if {
         let mut names = vec![];
         pattern_vars(pattern, &mut names);
         names.iter().filter(|n| *n == name).count() > 1

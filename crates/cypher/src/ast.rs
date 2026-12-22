@@ -248,7 +248,7 @@ pub enum Expr {
         items: Vec<MapItem>,
     },
     /// `exists(pattern)` or a bare pattern used as a predicate.
-    Exists(Box<Pattern>),
+    Exists(Box<Pattern>, SubqueryId),
     /// `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern comprehension or `shortestPath`.
     Subquery {
         kind: SubqueryKind,
@@ -268,7 +268,8 @@ pub enum SubqueryKind {
     Collect,
 }
 
-/// Where a subquery stands in the query text: the key of its plan. Two subqueries with the same
+/// Where a subquery or a pattern predicate stands in the query text: the key of what the
+/// planner found out about it. Two subqueries with the same
 /// content are equal wherever they stand.
 #[derive(Debug, Clone, Copy)]
 pub struct SubqueryId(pub usize);
@@ -352,14 +353,14 @@ impl Expr {
     pub fn has_subquery(&self) -> bool {
         matches!(self, Expr::Subquery { .. })
             || self.children().into_iter().any(Expr::has_subquery)
-            || matches!(self, Expr::Exists(pattern)
+            || matches!(self, Expr::Exists(pattern, _)
                 if pattern.props().into_iter().any(|(_, e)| e.has_subquery()))
     }
 
     /// Whether evaluating this expression reads the graph: a pattern predicate or a subquery,
     /// at any depth.
     pub fn reads_graph(&self) -> bool {
-        matches!(self, Expr::Exists(_) | Expr::Subquery { .. })
+        matches!(self, Expr::Exists(..) | Expr::Subquery { .. })
             || self.children().into_iter().any(Expr::reads_graph)
     }
 
@@ -431,7 +432,7 @@ impl Expr {
             | Expr::Param(_)
             | Expr::Var(_)
             | Expr::CountStar
-            | Expr::Exists(_)
+            | Expr::Exists(..)
             | Expr::Subquery { .. } => vec![],
         }
     }
