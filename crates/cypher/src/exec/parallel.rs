@@ -21,6 +21,16 @@ pub(super) fn project(
         return Ok(None);
     }
     match &projection.aggregate {
+        // The distinct values of two workers merge in no particular order, which these do not
+        // depend on (a collect keeps its own). A sum does: it can overflow on the way, and
+        // floats round differently.
+        Some(agg)
+            if agg.aggs.iter().any(|a| {
+                a.distinct && !matches!(a.func.as_str(), "count" | "min" | "max" | "collect")
+            }) =>
+        {
+            return Ok(None)
+        }
         Some(_) => {}
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}

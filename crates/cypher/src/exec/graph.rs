@@ -153,7 +153,8 @@ pub(super) struct Verdicts {
 #[derive(Default)]
 struct Page {
     judged: AtomicU32,
-    visible: OnceLock<Box<[u64; VISIBLE_PAGE as usize / 64]>>,
+    /// `None` when an ACL row of the page could not be read: its nodes are judged one by one.
+    visible: OnceLock<Option<Box<[u64; VISIBLE_PAGE as usize / 64]>>>,
 }
 
 /// Point judgments of a RUN before it starts filling pages.
@@ -161,7 +162,7 @@ const FIRST_PAGE_AFTER: u32 = 1024;
 /// Point judgments in one page before it is filled: reading it costs about as much.
 const PAGE_AFTER: u32 = 32;
 
-/// The verdict on an existing node from its page, or `None` to judge it by its own ACL row.
+/// The verdict on a node (`false` when it does not exist) from its page, or `None` to judge it by its own ACL row.
 /// `scan` asks for nodes in id order, so its pages are worth filling at once.
 fn page_verdict(
     ctx: &Context<'_, '_>,
@@ -217,13 +218,18 @@ fn page_verdict(
                     let _scope = ctx.budget.scope();
                     ctx.budget.charge(bytes)
                 });
-            // A neighbor's row this query cannot read is not this node's problem: its own
-            // point read answers, or fails, for it.
-            let Ok(filled) = filled else {
-                return Ok(None);
+            let filled = match filled {
+                Ok(filled) => Some(Box::new(filled)),
+                Err(ExecError::TimedOut) => return Err(ExecError::TimedOut),
+                // A neighbor's row this query cannot read is not this node's problem: its own
+                // point read answers, or fails, for it.
+                Err(_) => None,
             };
-            page.visible.get_or_init(|| Box::new(filled))
+            page.visible.get_or_init(|| filled)
         }
+    };
+    let Some(visible) = visible else {
+        return Ok(None);
     };
     Ok(Some(visible[at / 64] >> (at % 64) & 1 == 1))
 }

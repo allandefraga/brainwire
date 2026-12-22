@@ -1235,10 +1235,10 @@ impl AclDecisions {
 /// Node ids one [`visible_page`] judges.
 pub const VISIBLE_PAGE: u64 = 1024;
 
-/// Judges the [`VISIBLE_PAGE`] ids from `lo` with one pass over their ACL rows, instead of a
-/// point read each: bit `i` is the verdict [`existing_node_visible_with_control`] gives
-/// `lo + i`, so ask only about ids known to exist. Not for document grants, which read the
-/// node row. `control` sees each row's decoding cost.
+/// Judges the [`VISIBLE_PAGE`] ids from `lo` with one pass over their node and ACL rows,
+/// instead of point reads for each: bit `i` is the verdict [`node_visible_with_control`] gives
+/// `lo + i`, `false` for an id without a node row. Not for document grants, which need the
+/// node's properties. `control` sees each row's decoding cost.
 pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     lo: NodeId,
@@ -1249,23 +1249,35 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     policy.validate().map_err(GraphError::from)?;
     let decide =
         |acl: Option<&[u8]>| ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl));
+    let (from, to) = (lo.0.to_be_bytes(), (lo.0 + VISIBLE_PAGE).to_be_bytes());
+    let place = |key: &[u8]| -> Result<usize, E> {
+        Ok((node_id_value(key).map_err(GraphError::from)?.0 - lo.0) as usize)
+    };
+    // A relationship can outlive its node (damage the orphan scan repairs), and so can an ACL
+    // row: neither makes the node visible.
+    let mut exists = [0u64; VISIBLE_PAGE as usize / 64];
+    txn.visit_range::<E>(Cf::Node, &from, &to, |key, node| {
+        control(0)?;
+        estimate_node_allocation(node)?;
+        let at = place(key)?;
+        exists[at / 64] |= 1 << (at % 64);
+        Ok(())
+    })?;
     let mut page = [if decide(None)? { u64::MAX } else { 0 }; VISIBLE_PAGE as usize / 64];
-    txn.visit_range::<E>(
-        Cf::Acl,
-        &lo.0.to_be_bytes(),
-        &(lo.0 + VISIBLE_PAGE).to_be_bytes(),
-        |key, acl| {
-            control(estimate_acl_allocation(acl)?)?;
-            let at = (node_id_value(key).map_err(GraphError::from)?.0 - lo.0) as usize;
-            let bit = 1 << (at % 64);
-            if decide(Some(acl))? {
-                page[at / 64] |= bit;
-            } else {
-                page[at / 64] &= !bit;
-            }
-            Ok(())
-        },
-    )?;
+    txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
+        control(estimate_acl_allocation(acl)?)?;
+        let at = place(key)?;
+        let bit = 1 << (at % 64);
+        if decide(Some(acl))? {
+            page[at / 64] |= bit;
+        } else {
+            page[at / 64] &= !bit;
+        }
+        Ok(())
+    })?;
+    for (page, exists) in page.iter_mut().zip(exists) {
+        *page &= exists;
+    }
     Ok(page)
 }
 

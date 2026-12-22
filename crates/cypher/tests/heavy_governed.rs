@@ -355,3 +355,123 @@ fn one_worker_matches_judging_each_relationship() {
 fn several_workers_match_judging_each_relationship() {
     check(&fixture(50_500, 2_500));
 }
+
+#[test]
+fn a_governed_query_stops_at_its_deadline() {
+    use std::time::{Duration, Instant};
+    let f = fixture(50_500, 50_500);
+    let query = "MATCH (a:A)-[r:R]->(b:B) RETURN count(r)";
+    let alice = ReadVisibility {
+        principals: strings(&["alice"]),
+        ..Default::default()
+    };
+    let tx = || {
+        QueryTransaction::begin(&f.db)
+            .unwrap()
+            .with_read_visibility(alice.clone())
+            .unwrap()
+    };
+    let started = Instant::now();
+    tx().run(query, &BTreeMap::new()).unwrap();
+    let whole = started.elapsed();
+    for part in [20, 8, 3] {
+        let started = Instant::now();
+        let result = tx()
+            .with_deadline(started + whole / part)
+            .run(query, &BTreeMap::new());
+        assert!(matches!(result, Err(brainwire_cypher::ExecError::TimedOut)));
+        // Generous: a busy machine may double a run, a swallowed deadline took 15 times one.
+        assert!(started.elapsed() < whole * 2 + Duration::from_millis(200));
+    }
+}
+
+/// Damage the orphan scan repairs: a node's row is lost, its relationships and maybe its ACL
+/// row are not. Whoever reads, such a node does not exist.
+#[test]
+fn relationships_of_a_lost_node_stay_hidden() {
+    use brainwire_store::txn::Cf;
+    let f = fixture(6_000, 2_500);
+    let mut tx = f.db.begin();
+    let lost: BTreeSet<NodeId> = f.b.iter().step_by(7).map(|b| b.id).collect();
+    for (at, id) in lost.iter().enumerate() {
+        tx.delete(Cf::Node, id.0.to_be_bytes().to_vec());
+        if at % 2 == 0 {
+            tx.delete(Cf::Acl, id.0.to_be_bytes().to_vec());
+        }
+    }
+    tx.commit().unwrap();
+    let open = ReadVisibility {
+        allow_all: true,
+        principals: strings(&["alice"]),
+        ..Default::default()
+    };
+    for (name, policy) in policies().into_iter().chain([("open", open)]) {
+        let r: Vec<_> = seen(&policy, &f.r, &f.a, &f.b)
+            .into_iter()
+            .filter(|(_, b, _)| !lost.contains(&b.id))
+            .collect();
+        for (query, expected) in [
+            ("MATCH (a:A)-[r:R]->(b:B) RETURN count(r)", r.len() as i64),
+            ("MATCH (b:B)<-[r:R]-(a:A) RETURN count(r)", r.len() as i64),
+            ("MATCH (a:A)-[r:R]->(b:B) RETURN count(b.n)", r.len() as i64),
+            (
+                "MATCH (a:A)-[r:R]->(b:B) RETURN sum(b.n)",
+                r.iter().map(|(_, b, _)| b.n).sum(),
+            ),
+        ] {
+            let mut tx = QueryTransaction::begin(&f.db)
+                .unwrap()
+                .with_read_visibility(policy.clone())
+                .unwrap();
+            let rows = ints(tx.run(query, &BTreeMap::new()).unwrap().rows);
+            assert_eq!(rows, vec![vec![expected]], "{name}: {query}");
+        }
+    }
+}
+
+/// Distinct values of several workers: an order of their own could overflow a sum half way, or
+/// round a float another way each time.
+#[test]
+fn distinct_sums_do_not_depend_on_the_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let catalog = db
+        .apply_ontology(
+            &serde_json::from_value(serde_json::json!({"version": "1",
+                "nodes": [{"label": "A", "properties": ["k", "f"]}], "edges": []}))
+            .unwrap(),
+        )
+        .unwrap();
+    let count = 60_000i64;
+    for first in (0..count).step_by(10_000) {
+        let mut tx = db.begin();
+        for n in first..first + 10_000 {
+            let k = if n % 2 == 0 {
+                i64::MAX / 4 - n
+            } else {
+                n - 1 - i64::MAX / 4 - 1
+            };
+            let f = (n as f64 + 0.1) * 10f64.powi((n % 30) as i32 - 15);
+            let props =
+                BTreeMap::from([("k".into(), Value::Int(k)), ("f".into(), Value::Float(f))]);
+            merge_node(&mut tx, &catalog, "A", &format!("a{n}"), &props).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let run = |query: &str| {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        tx.run(query, &BTreeMap::new()).unwrap().rows
+    };
+    assert_eq!(
+        run("MATCH (a:A) RETURN sum(DISTINCT a.k), count(DISTINCT a.k)"),
+        vec![vec![
+            Out::Value(Value::Int(-count / 2)),
+            Out::Value(Value::Int(count)),
+        ]]
+    );
+    let floats = "MATCH (a:A) RETURN sum(DISTINCT a.f), avg(DISTINCT a.f), stdev(DISTINCT a.f)";
+    let once = run(floats);
+    for _ in 0..4 {
+        assert_eq!(run(floats), once);
+    }
+}
