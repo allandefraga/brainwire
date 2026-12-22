@@ -18,8 +18,25 @@
 </p>
 
 Brainwire stores nodes and relationships in RocksDB. Run Cypher directly
-against a local graph or connect an application over Bolt. A separate virtual
-build can query mapped tables in place.
+against a local graph or connect an application over Bolt. The same image
+also queries mapped tables in place.
+
+What it does today:
+
+- **Stored graphs** in RocksDB with Cypher (a documented subset) over Bolt, a
+  write-ahead log that is synced before a write is acknowledged, and recovery
+  after a crash.
+- **Online bulk load sessions** (`db.bulk.*`): stream a first load into a
+  running server and publish it with the SST bulk loader, in one short pause of
+  that database. [Bulk load](docs/online-bulk-load.md)
+- **Governed reads**: node, relationship and table permissions, with a deny that
+  always wins. Variable-length paths, `graph.reachable` and `graph.shortestPath`
+  judge every node and relationship on the path. [Node ACL](docs/node-acl.md)
+- **Virtual and hybrid graphs** over DuckDB, DuckLake, Parquet, Delta and
+  warehouses (Redshift, Databricks), read in place or joined with stored nodes.
+- **Memory that bends instead of breaking**: a query waits for memory, big
+  sorts, group-bys and `DISTINCT` spill to disk, and a full disk refuses a
+  commit instead of stopping writes.
 
 > **v0.42.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
 
@@ -173,6 +190,7 @@ memories than fit in one response.
 | Application writes | Upsert nodes and relationships in batches from [Python](https://allandefraga.github.io/brainwire/guides/python-client.html). |
 | DuckDB | Load a local table, then compare snapshots with a resumable journal. [DuckDB sync](https://allandefraga.github.io/brainwire/guides/duckdb-sync.html) |
 | DuckLake | Load a mapped table and apply changes between pinned versions. [DuckLake sync](https://allandefraga.github.io/brainwire/guides/parallel-ingestion.html#ducklake-full-load-then-incremental) |
+| Large first load into a running server | Open a session with `db.bulk.begin`, stream nodes and relationships with `db.bulk.nodes` and `db.bulk.edges`, then `db.bulk.publish`. Instance admins only; the labels and types must be empty. [Online bulk load](docs/online-bulk-load.md) |
 | Virtual graph (DuckDB file or directory, DuckLake, Parquet, Delta, Unity Catalog and Fabric Delta tables; Redshift and Databricks read live) | Query tables in place, read-only, without copying rows, from Cypher, Python, MCP or the terminal. In the published image since 0.41 (until 0.40, the `<tag>-virtual` image); a build from source needs the `virtual-duckdb` feature (`docker build --build-arg FEATURES=virtual-duckdb`). [Virtual graphs](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html) · [warehouse sources](https://allandefraga.github.io/brainwire/guides/warehouse-sources.html) · [ACL on virtual graphs](https://allandefraga.github.io/brainwire/guides/guides/virtual-acl.html) |
 | Hybrid graph (stored + attached virtual graphs) | Keep curated entities in RocksDB, leave the facts in the lake or warehouse, and read both in one Cypher statement joined on a key. Counts, sums and other aggregates over the attached side run at the source, including eligible restricted reads on Databricks and Redshift. [Hybrid graphs](https://allandefraga.github.io/brainwire/guides/hybrid-graphs.html) |
 | Copy a virtual graph | `brainwire vgraph materialize` writes a virtual graph into a stored graph; later runs write only what changed. [Materialize](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html#11-materialize-into-a-stored-graph) |
@@ -249,9 +267,10 @@ space, so keep the persistent volume and leave room for storage to grow.
 | --- | --- |
 | [Cypher](docs/local-cypher.md) | The engine supports a subset of Cypher. Nodes have a single label. Applications record history as events. There are no automatic revisions or `AS OF` reads. |
 | [Search](docs/fulltext.md) | Restricted BM25 searches scan document metadata to compute visible statistics. Phrase queries, stemming, fuzzy matches and native vector search are unavailable. |
-| [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Sorts, grouping and DISTINCT can spill to disk. One large `collect()` list, writes after a large MATCH and UNION results still need memory. A query queues for memory first, and [can still be refused](docs/query-allocation-guards.md#waiting-for-memory) after that. |
+| [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Sorts, grouping and DISTINCT can spill to disk (`server.query_spill_mib`, default 16 GiB). One large `collect()` list, writes after a large MATCH and UNION results still need memory. A query waits up to `server.admission_wait_ms` (default 900,000) and [can still be refused](docs/query-allocation-guards.md#waiting-for-memory) after that. Sizing: [memory defaults](docs/memory-defaults.md), [benchmarks](BENCHMARKS.md#memory-sizing-and-matrix-results). |
+| [Bulk load](docs/online-bulk-load.md) | A session holds its keys in memory (`budgetBytes`, default 1 GiB, at most 16 GiB) and is dropped after 900 s without calls. Publish takes that database out of service for a moment. Any other write to the loaded labels, or any relationship, during the session makes publish refuse. |
 | [Indexes](docs/relationship-property-indexes.md) | The first valid relationship index declaration upgrades a standalone graph. Bulk loads maintain the index. Quorum replicas and older binaries reject the upgraded format. |
-| [Virtual graphs](docs/virtual-graphs.md) | Read-only on a standalone virtual build. Wide scans have a row cap. Queries with local aggregation or LIMIT can stage pages in DuckDB. Restricted aggregates require an exact ACL for remote execution. Validate against your warehouse before deployment. |
+| [Virtual graphs](docs/virtual-graphs.md) | Read-only, on a standalone server only. Wide scans have a row cap. Queries with local aggregation or LIMIT can stage pages in DuckDB. Restricted aggregates require an exact ACL for remote execution. Validate against your warehouse before deployment. |
 | [Ingestion](docs/duckdb-sync.md) | Snapshot sync needs a private journal and exclusive ownership of mapped IDs. A multi-batch sync does not publish the entire graph atomically. |
 | [Access](SECURITY.md) | A matching explicit deny overrides every reader grant. The demo has no authentication. Shared deployments require service credentials and verified transport. Both endpoints must be visible to read a relationship. |
 | [Recovery](docs/checkpoints.md) | Test a restore before relying on a deployment. Standard templates run one instance. Three-voter replication is experimental. |

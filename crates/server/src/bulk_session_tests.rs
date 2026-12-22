@@ -707,3 +707,91 @@ fn a_keyless_relationship_type_loads_like_the_online_merge() {
     }
     assert_eq!(ok(&mut admin, "twin", VISITS, &[]), bulk);
 }
+
+/// An online write to a loaded label while a session is open makes publish refuse; the online
+/// row stays, the load is lost, and the database serves as before.
+#[test]
+fn an_online_write_during_a_session_makes_publish_refuse() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "Person",
+        vec![person("p1", "Ann", 30, None)],
+    );
+    ok(
+        &mut admin,
+        "default",
+        "CREATE (:Person {entity_id: 'online', name: 'Zed', age: 1})",
+        &[],
+    );
+    let refused = publish(&mut admin, "default", &session).unwrap_err();
+    assert!(
+        refused.message.contains("changed during the load"),
+        "{}",
+        refused.message
+    );
+    // The load never landed; the online row did; the database is writable again.
+    assert_eq!(
+        ok(&mut admin, "default", PEOPLE, &[]),
+        vec![vec![s("online"), s("Zed"), PackValue::Int(1)]]
+    );
+    ok(
+        &mut admin,
+        "default",
+        "CREATE (:Person {entity_id: 'later', name: 'Yan', age: 2})",
+        &[],
+    );
+}
+
+/// A keyless pair sent twice without `repeated` is refused rather than shadowed.
+#[test]
+fn a_keyless_pair_sent_twice_without_the_flag_is_refused() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let session = begin(&mut admin, "default", &["Person", "City"], &["VISITED"]).unwrap();
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "Person",
+        vec![person("p1", "Ann", 30, None)],
+    );
+    nodes(
+        &mut admin,
+        "default",
+        &session,
+        "City",
+        vec![map(&[
+            ("key", s("c1")),
+            ("props", map(&[("title", s("Rio"))])),
+        ])],
+    );
+    let sent = q(
+        &mut admin,
+        "default",
+        "CALL db.bulk.edges($session, 'VISITED', 'Person', 'City', $rows) YIELD accepted, missing, missingIndex",
+        &[
+            ("session", s(&session)),
+            (
+                "rows",
+                list(vec![visit("p1", "c1", 1, false), visit("p1", "c1", 2, false)]),
+            ),
+        ],
+    );
+    let refused = match sent {
+        Err(e) => e,
+        Ok(_) => publish(&mut admin, "default", &session).unwrap_err(),
+    };
+    assert!(
+        refused.message.to_lowercase().contains("repeated")
+            || refused.message.to_lowercase().contains("twice")
+            || refused.message.to_lowercase().contains("duplicate"),
+        "{}",
+        refused.message
+    );
+    assert!(ok(&mut admin, "default", VISITS, &[]).is_empty());
+}

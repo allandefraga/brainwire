@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Storage and spill errors of a query no longer leak paths.** A client gets a fixed
+  message and an error id; the detail goes to the server log. Instance administrators
+  still see the raw text from `db.bulk.*` and `dbms.housekeeping.*`.
+- **Governed paths are covered by tests.** Variable-length patterns, `graph.reachable` and
+  `graph.shortestPath` judge every node and relationship for a restricted reader; the
+  `shortestPath()` pattern form stays refused instead of running unjudged.
+
+## 0.42.0
+
 - **Online bulk load sessions.** `db.bulk.begin`, `nodes`, `edges`, `publish`, `abort` and
   `status` (instance admins) stream a first load into a running server and ingest it with
   the SST bulk loader instead of transactional writes. Edges may point at nodes already in

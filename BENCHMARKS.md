@@ -4,7 +4,44 @@ Use this page to choose a test and find its results. All recorded workloads are
 synthetic. Each result applies to the exact binary, data and environment named
 in its report; an older report does not qualify the current version.
 
-**The current memory qualification is incomplete.** Previous 2, 4 and 8 GiB
+## Memory sizing and matrix results
+
+One million elements (434,781 nodes and 579,710 relationships): one label fed by three
+sources and merged by two identifiers, a self relationship and a relationship with
+properties. Loaded by a real data pipeline, not by a bulk file. Measured on 2026-12-22 with
+the v0.42.0 image on an Apple M5 with 32 GB, container limited to 3 CPUs; v0.43 changes only
+the text of storage and spill errors in the engine.
+
+**Other builds and tests shared the machine.** Read the times as an order of magnitude; the
+memory peaks and the pass or fail results do not depend on it.
+
+| Memory limit | First load | Peak RSS, load | Incremental 1 | Peak RSS, all | p50 / p95 idle | p50 / p95 during a load |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2 GB | 408 s | 479 MB | 316 s | 695 MB | 234 / 4,282 ms | 273 / 5,189 ms |
+| 8 GB | 342 s | 641 MB | 339 s | 1,202 MB | 108 / 1,305 ms | 195 / 4,441 ms |
+
+- **Incremental 1** changes about 22,000 rows and splits 725 merged nodes; the splits take
+  most of its time. An identical second run writes nothing and takes 12 to 17 s.
+- Dropping a label with 57,971 nodes took 30 s at 8 GB and 260 s at 2 GB.
+- No out-of-memory stop at either size. 64 hostile reads from restricted callers returned no
+  hidden row and no internal detail.
+
+The 4 and 6 GB rows and the other data models are not measured yet at this volume.
+
+```mermaid
+flowchart LR
+  A[Generate synthetic data] --> B[First load: bulk session]
+  B --> C[Incremental changes]
+  C --> D[Query mix: governed, virtual, hybrid]
+  D --> E[Record peak RSS and p50/p95]
+```
+
+## Older results (labeled by version and date)
+
+Everything in this section was measured on the version and date it names. It
+does not describe v0.42 or later.
+
+**The v0.9-era memory qualification was incomplete.** Previous 2, 4 and 8 GiB
 qualification attempts stopped during loading or reading and did not complete the required
 30-minute workload. They do not prove a safe process-memory ceiling or absence
 of OOM. Start with the [v0.9 report](PRODUCTION-v0.9.md) and
