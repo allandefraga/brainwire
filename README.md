@@ -17,34 +17,28 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2255e6?style=flat-square" alt="Apache 2.0 license"></a>
 </p>
 
-Brainwire stores nodes and relationships in RocksDB. Run Cypher directly
-against a local graph or connect an application over Bolt. The same image
-also queries mapped tables in place.
+Brainwire stores nodes and relationships in RocksDB and answers Cypher (a
+documented subset) over Bolt. The same image can also read mapped tables in
+place, without copying them.
 
-What it does today:
+**Use it when** you want a small graph server you run yourself: a knowledge
+graph, a company graph that links decisions to their sources, or context for an
+AI agent, with per-reader permissions and a write-ahead log that is synced
+before a write is acknowledged.
 
-- **Stored graphs** in RocksDB with Cypher (a documented subset) over Bolt, a
-  write-ahead log that is synced before a write is acknowledged, and recovery
-  after a crash.
-- **Online bulk load sessions** (`db.bulk.*`): stream a first load into a
-  running server and publish it with the SST bulk loader, in one short pause of
-  that database. [Bulk load](docs/online-bulk-load.md)
-- **Governed reads**: node, relationship and table permissions, with a deny that
-  always wins. Variable-length paths, `graph.reachable` and `graph.shortestPath`
-  judge every node and relationship on the path. [Node ACL](docs/node-acl.md)
-- **Virtual and hybrid graphs** over DuckDB, DuckLake, Parquet, Delta and
-  warehouses (Redshift, Databricks), read in place or joined with stored nodes.
-- **Memory that bends instead of breaking**: a query waits for memory, big
-  sorts, group-bys and `DISTINCT` spill to disk, and a full disk refuses a
-  commit instead of stopping writes.
+**Look elsewhere when** you need automatic failover (the standard deployment is
+one instance; the three-voter replication is experimental), full Cypher
+(subqueries, `LOAD CSV` and temporal types are not supported), native vector
+search, or history with `AS OF` reads. See [Current limits](#current-limits).
 
 > **v0.42.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
 
 ## Quickstart
 
-Try a query with [Docker](#try-a-connection-with-docker) or use the
-[native CLI on macOS](#open-a-local-graph-with-homebrew). To connect a client or
-keep your graph across restarts, [start the Docker server](#start-the-docker-server).
+Two minutes, one command, no install beyond [Docker](#try-a-connection-with-docker).
+Prefer macOS without Docker? Use the [native CLI](#open-a-local-graph-with-homebrew).
+To connect a client or keep your graph across restarts,
+[start the Docker server](#start-the-docker-server).
 
 ### Try a connection with Docker
 
@@ -159,6 +153,40 @@ To stop the demo while keeping its volume:
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml down
 ```
 
+## From data to answers
+
+```mermaid
+flowchart LR
+  L["1. Load<br/>bulk session, Python batches,<br/>DuckDB or DuckLake table"] --> I["2. Keep current<br/>snapshot or version sync,<br/>materialize writes only changes"]
+  I --> Q["3. Query<br/>Cypher over Bolt,<br/>indexes, hybrid joins"]
+  Q --> P["4. Permissions<br/>node, relationship and table ACL,<br/>a deny always wins"]
+```
+
+| Step | What to use | Guide |
+| --- | --- | --- |
+| Load | First load into a running server: `db.bulk.*`. Application writes: Python batches. Tables in place: virtual graph. | [Bulk load](docs/online-bulk-load.md) · [Python](docs/python-client.md) · [Virtual graphs](docs/virtual-graphs.md) |
+| Keep current | DuckDB snapshots compared with a resumable journal; DuckLake changes between pinned versions; `vgraph materialize` writes only what changed. | [DuckDB sync](docs/duckdb-sync.md) · [DuckLake sync](docs/parallel-ingestion.md#ducklake-full-load-then-incremental) |
+| Query | Cypher over Bolt or `brainwire cypher`; scalar indexes; one statement over stored and attached data. | [Cypher](docs/local-cypher.md) · [Indexes](docs/indexes.md) · [Hybrid graphs](docs/hybrid-graphs.md) |
+| Permissions | Service tokens for who may read or write; node ACLs for what a reader sees. | [Bolt authentication](docs/bolt-auth.md) · [Node ACL](docs/node-acl.md) |
+
+### Choose memory
+
+Set no memory option to start: the server reads the container's limit and sizes
+itself. Check what it chose with `brainwire config show`. For 1, 2 and 4 GiB
+(measured with `docker run --memory`):
+
+| Container memory | Block cache | Memtables (inside the cache) | Query budget | Bolt ingress |
+| --- | --- | --- | --- | --- |
+| 1 GiB | 256 MiB | 64 MiB | 128 MiB | 128 MiB |
+| 2 GiB | 512 MiB | 128 MiB | 256 MiB | 256 MiB |
+| 4 GiB | 1 GiB | 256 MiB | 512 MiB | 512 MiB |
+
+Override with `BRAINWIRE_MEMORY_CACHE`, `BRAINWIRE_MEMORY_MEMTABLES`,
+`BRAINWIRE_MEMORY_QUERY` or `BRAINWIRE_MEMORY_TOTAL`. These are budgets, not a
+guarantee against running out of memory: [memory defaults](docs/memory-defaults.md)
+explains what is and is not enforced, and [BENCHMARKS.md](BENCHMARKS.md) has
+the measured runs.
+
 ## Use cases
 
 | Use case | What to build |
@@ -170,10 +198,8 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml down
 
 ### Try agent context
 
-The company graph is also available to agents through the Python examples.
 An application can retrieve a project's decisions alongside their sources,
-or request a bounded view of connected records. A trusted writer can also save
-the example's decision, source and node permissions together in one transaction.
+or request a bounded view of connected records, through the Python examples.
 [Agent context guide](https://allandefraga.github.io/brainwire/guides/agent-context-quickstart.html) · [Context API](https://allandefraga.github.io/brainwire/guides/context-api.html)
 
 For MCP clients, the optional Python adapter exposes bounded, read-only node,
@@ -191,7 +217,7 @@ memories than fit in one response.
 | DuckDB | Load a local table, then compare snapshots with a resumable journal. [DuckDB sync](https://allandefraga.github.io/brainwire/guides/duckdb-sync.html) |
 | DuckLake | Load a mapped table and apply changes between pinned versions. [DuckLake sync](https://allandefraga.github.io/brainwire/guides/parallel-ingestion.html#ducklake-full-load-then-incremental) |
 | Large first load into a running server | Open a session with `db.bulk.begin`, stream nodes and relationships with `db.bulk.nodes` and `db.bulk.edges`, then `db.bulk.publish`. Instance admins only; the labels and types must be empty. [Online bulk load](docs/online-bulk-load.md) |
-| Virtual graph (DuckDB file or directory, DuckLake, Parquet, Delta, Unity Catalog and Fabric Delta tables; Redshift and Databricks read live) | Query tables in place, read-only, without copying rows, from Cypher, Python, MCP or the terminal. In the published image since 0.41 (until 0.40, the `<tag>-virtual` image); a build from source needs the `virtual-duckdb` feature (`docker build --build-arg FEATURES=virtual-duckdb`). [Virtual graphs](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html) · [warehouse sources](https://allandefraga.github.io/brainwire/guides/warehouse-sources.html) · [ACL on virtual graphs](https://allandefraga.github.io/brainwire/guides/guides/virtual-acl.html) |
+| Virtual graph (DuckDB file or directory, DuckLake, Parquet, Delta, Unity Catalog and Fabric Delta tables; Redshift and Databricks read live) | Query tables in place, read-only, without copying rows, from Cypher, Python, MCP or the terminal. In the published image; a build from source needs the `virtual-duckdb` feature (`docker build --build-arg FEATURES=virtual-duckdb`). [Virtual graphs](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html) · [warehouse sources](https://allandefraga.github.io/brainwire/guides/warehouse-sources.html) · [ACL on virtual graphs](https://allandefraga.github.io/brainwire/guides/guides/virtual-acl.html) |
 | Hybrid graph (stored + attached virtual graphs) | Keep curated entities in RocksDB, leave the facts in the lake or warehouse, and read both in one Cypher statement joined on a key. Counts, sums and other aggregates over the attached side run at the source, including eligible restricted reads on Databricks and Redshift. [Hybrid graphs](https://allandefraga.github.io/brainwire/guides/hybrid-graphs.html) |
 | Copy a virtual graph | `brainwire vgraph materialize` writes a virtual graph into a stored graph; later runs write only what changed. [Materialize](https://allandefraga.github.io/brainwire/guides/virtual-graphs.html#11-materialize-into-a-stored-graph) |
 | Obsidian | Preview a small Markdown vault and import notes and wikilinks once into an empty graph. [Obsidian example](examples/obsidian/README.md) |
@@ -246,19 +272,20 @@ flowchart LR
 
 ### How RocksDB stores the graph
 
-RocksDB stores Brainwire's records and indexes as key/value data. Writes first
-enter a **write-ahead log (WAL)** on disk and a **memtable** in memory. A flush
-writes the memtable into sorted, immutable **SST files**.
+```mermaid
+flowchart LR
+  W["commit"] -->|"fsync"| L[("WAL")]
+  W --> M["memtable"]
+  M -->|"flush"| S0["SST files, L0"]
+  S0 -->|"compaction"| S1["L1 and deeper levels"]
+  R["read"] --> M
+  R --> C["block cache"] --> S0
+  C --> S1
+```
 
-- **L0** receives new files; their key ranges can overlap.
-- **L1 and deeper levels** organize files into non-overlapping key ranges within
-  each level. Deeper levels normally hold more data.
-- **Compaction** merges files, keeping the versions still needed by reads and
-  eventually reclaiming obsolete values and deletion markers.
-
-Reads combine memory and the relevant SST files. A shared block cache can
-avoid disk reads. Compaction uses CPU, disk bandwidth and temporary disk
-space, so keep the persistent volume and leave room for storage to grow.
+Writes enter the write-ahead log and a memtable; a flush writes sorted, immutable
+SST files, and compaction merges them. Compaction uses CPU, disk bandwidth and
+temporary space, so keep the persistent volume and leave room to grow.
 [Storage details](https://allandefraga.github.io/brainwire/guides/architecture.html#rocksdb-files-levels-and-compaction)
 
 ## Current limits

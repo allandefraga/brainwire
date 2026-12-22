@@ -22,6 +22,20 @@ guides.
 [Architecture](architecture.md) explains how queries, transactions, memory and
 storage fit together.
 
+## Your path: load, keep current, query, permissions
+
+```mermaid
+flowchart LR
+  A["Load<br/>online-bulk-load<br/>python-client<br/>virtual-graphs"] --> B["Keep current<br/>duckdb-sync<br/>parallel-ingestion"]
+  B --> C["Query<br/>local-cypher<br/>indexes<br/>hybrid-graphs"]
+  C --> D["Permissions<br/>bolt-auth<br/>node-acl"]
+```
+
+The same four steps, with one line each, are in the
+[README](../README.md#from-data-to-answers). To size memory for your container,
+start with the [table in the README](../README.md#choose-memory) and then read
+[memory budgets](memory-defaults.md).
+
 ## Model, query and explore
 
 | I want to… | Guide |
