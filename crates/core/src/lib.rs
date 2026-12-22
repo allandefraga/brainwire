@@ -8,6 +8,7 @@ pub mod ids;
 pub mod keys;
 pub mod schema;
 pub mod sparse;
+pub mod temporal;
 pub mod value;
 
 #[cfg(test)]
