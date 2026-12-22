@@ -1,6 +1,5 @@
 //! Paths under a governed read: every node AND every relationship of a variable-length path,
-//! `graph.reachable` and `graph.shortestPath` is judged. `shortestPath(...)` in Cypher is
-//! refused with a clear message instead of running unjudged.
+//! `graph.reachable`, `graph.shortestPath` and Cypher `shortestPath(...)` is judged.
 use std::collections::BTreeMap;
 
 use brainwire_core::acl::{ReadVisibility, TableScope};
@@ -122,12 +121,8 @@ fn reachable_and_shortest_path_judge_every_node_and_edge() {
 }
 
 #[test]
-fn cypher_shortest_path_is_refused_with_a_clear_message_for_a_governed_reader() {
+fn cypher_shortest_path_takes_the_visible_detour() {
     let (_dir, db) = setup();
-    let error = read(
-        &db,
-        "MATCH p = shortestPath((a:Item {entity_id:'n1'})-[:NEXT*]->(b:Item {entity_id:'n4'})) RETURN p",
-    )
-    .unwrap_err();
-    assert!(error.contains("graph.shortestPath"), "{error}");
+    let query = "MATCH p = shortestPath((a:Item {entity_id:'n1'})-[:NEXT*]->(b:Item {entity_id:'n4'})) UNWIND nodes(p) AS n RETURN n.entity_id";
+    assert_eq!(ids(read(&db, query).unwrap()), ["n1", "n4", "n5"]);
 }

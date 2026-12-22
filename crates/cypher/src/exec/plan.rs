@@ -2,7 +2,9 @@
 //! validate shapes before any row can disappear, choose how each pattern is
 //! anchored (bound variable, entity id, index, label scan) and push WHERE
 //! conjuncts down to the earliest step that binds their variables.
+use super::subquery::{clause_vars, Place, SubPlan};
 use super::*;
+use crate::ast::{Shortest, SubqueryKind};
 use std::collections::HashMap;
 
 fn semantic(s: impl Into<String>) -> ExecError {
@@ -13,9 +15,11 @@ fn unsupported(s: impl Into<String>) -> ExecError {
 }
 
 /// One slot per variable name; rows are `Vec<Val>` indexed by slot.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Vars {
     names: HashMap<String, usize>,
+    /// The planned subquery expressions, by their place in the query text.
+    pub(super) subqueries: BTreeMap<usize, (SubqueryKind, SubPlan)>,
 }
 
 impl Vars {
@@ -86,6 +90,8 @@ pub(super) enum Op {
     /// A hybrid graph's `MATCH` whose unlabeled nodes or untyped relationships range over
     /// several backings: one branch per backing, each row through every branch.
     Alternatives(Box<super::hybrid::AlternativesPlan>),
+    /// `CALL { ... }`.
+    Subquery(Box<SubPlan>),
 }
 
 impl Op {
@@ -134,6 +140,8 @@ pub(super) enum StepKind {
         nodes: Vec<usize>,
         rels: Vec<usize>,
     },
+    /// `shortestPath` or `allShortestPaths` between two nodes bound by earlier steps.
+    Shortest(Box<super::shortest::ShortestStep>),
 }
 
 pub(super) struct NodeStep {
@@ -330,11 +338,19 @@ pub(super) struct Planner<'c, 'a, 'db> {
     pub(super) remotes: usize,
     /// Hybrid graphs: the properties each variable name is read for (`None`: read whole).
     pub(super) needs: super::hybrid::Needs,
+    /// Inside a subquery: the outer variables that a `WITH` does not hide.
+    pub(super) outer: Scope,
 }
 
-/// Variables an expression reads (excluding list-comprehension locals).
+/// Variables an expression reads (excluding list-comprehension locals), with every name its
+/// patterns and subqueries mention.
 pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
-    fn walk(expr: &Expr, locals: &mut Vec<String>, out: &mut BTreeSet<String>) {
+    vars_of(expr, true, out);
+}
+
+/// [`free_vars`], leaving out what only a subquery mentions unless `nested`.
+fn vars_of(expr: &Expr, nested: bool, out: &mut BTreeSet<String>) {
+    fn walk(expr: &Expr, nested: bool, locals: &mut Vec<String>, out: &mut BTreeSet<String>) {
         match expr {
             Expr::Var(name) => {
                 if !locals.contains(name) {
@@ -347,7 +363,7 @@ pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
                 }
                 for item in items {
                     if let MapItem::Entry(_, e) = item {
-                        walk(e, locals, out);
+                        walk(e, nested, locals, out);
                     }
                 }
             }
@@ -357,10 +373,10 @@ pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
                 filter,
                 map,
             } => {
-                walk(list, locals, out);
+                walk(list, nested, locals, out);
                 locals.push(var.clone());
                 for e in filter.iter().chain(map.iter()) {
-                    walk(e, locals, out);
+                    walk(e, nested, locals, out);
                 }
                 locals.pop();
             }
@@ -370,9 +386,9 @@ pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
                 predicate,
                 ..
             } => {
-                walk(list, locals, out);
+                walk(list, nested, locals, out);
                 locals.push(var.clone());
-                walk(predicate, locals, out);
+                walk(predicate, nested, locals, out);
                 locals.pop();
             }
             Expr::Reduce {
@@ -382,11 +398,11 @@ pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
                 list,
                 expr,
             } => {
-                walk(init, locals, out);
-                walk(list, locals, out);
+                walk(init, nested, locals, out);
+                walk(list, nested, locals, out);
                 locals.push(acc.clone());
                 locals.push(var.clone());
-                walk(expr, locals, out);
+                walk(expr, nested, locals, out);
                 locals.pop();
                 locals.pop();
             }
@@ -398,35 +414,33 @@ pub(super) fn free_vars(expr: &Expr, out: &mut BTreeSet<String>) {
                         out.insert(name);
                     }
                 }
-                for (_, e) in pattern_props(pattern) {
-                    walk(e, locals, out);
+                for (_, e) in pattern.props() {
+                    walk(e, nested, locals, out);
+                }
+            }
+            Expr::Subquery { query, .. } => {
+                if nested {
+                    let mut names = BTreeSet::new();
+                    clause_vars(query.all_clauses(), &mut names);
+                    out.extend(names.into_iter().filter(|name| !locals.contains(name)));
                 }
             }
             other => {
                 for child in other.children() {
-                    walk(child, locals, out);
+                    walk(child, nested, locals, out);
                 }
             }
         }
     }
-    walk(expr, &mut vec![], out);
+    walk(expr, nested, &mut vec![], out);
 }
 
-fn pattern_vars(pattern: &Pattern, out: &mut Vec<String>) {
+pub(super) fn pattern_vars(pattern: &Pattern, out: &mut Vec<String>) {
     out.extend(pattern.start.var.clone());
     for (rel, node) in &pattern.hops {
         out.extend(rel.var.clone());
         out.extend(node.var.clone());
     }
-}
-
-fn pattern_props(pattern: &Pattern) -> Vec<&(String, Expr)> {
-    let mut out: Vec<&(String, Expr)> = pattern.start.props.iter().collect();
-    for (rel, node) in &pattern.hops {
-        out.extend(rel.props.iter());
-        out.extend(node.props.iter());
-    }
-    out
 }
 
 /// Local variables introduced inside expressions need slots too.
@@ -468,11 +482,19 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
         } else {
             Default::default()
         },
+        outer: Scope::new(),
     };
-    let mut parts = vec![planner.part(&query.clauses, query.unions.is_empty())?];
+    let place = || {
+        if query.unions.is_empty() {
+            Place::Single
+        } else {
+            Place::Union
+        }
+    };
+    let mut parts = vec![planner.part(&query.clauses, place())?];
     let mut union_all = vec![];
     for (all, clauses) in &query.unions {
-        let part = planner.part(clauses, false)?;
+        let part = planner.part(clauses, place())?;
         if part.columns != parts[0].columns {
             return Err(semantic(
                 "all UNION branches must return the same column names",
@@ -510,21 +532,28 @@ pub(super) fn plan(query: &Query, ctx: &Context<'_, '_>) -> Result<Plan, ExecErr
 }
 
 impl Planner<'_, '_, '_> {
-    fn hidden(&mut self, what: &str) -> usize {
+    pub(super) fn hidden(&mut self, what: &str) -> usize {
         self.hidden += 1;
         let name = format!(" {what}{}", self.hidden);
         self.vars.add(&name)
     }
 
-    fn expr(&mut self, e: &Expr, scope: &Scope, aggregates: bool) -> Result<(), ExecError> {
+    pub(super) fn expr(
+        &mut self,
+        e: &Expr,
+        scope: &Scope,
+        aggregates: bool,
+    ) -> Result<(), ExecError> {
         self.check_virtual_predicates(e)?;
+        self.plan_subqueries(e, scope)?;
         let mut locals = vec![];
         local_vars(e, &mut locals);
         for name in &locals {
             self.vars.add(name);
         }
+        // A subquery's own names were checked with its plan.
         let mut free = BTreeSet::new();
-        free_vars(e, &mut free);
+        vars_of(e, false, &mut free);
         for name in free {
             if !scope.contains_key(&name) {
                 // Pattern predicates may introduce new anonymous-style names.
@@ -549,7 +578,7 @@ impl Planner<'_, '_, '_> {
         free_vars(e, &mut free);
         let mut locals = vec![];
         local_vars(e, &mut locals);
-        if free.is_empty() && locals.is_empty() && !e.has_aggregate() {
+        if free.is_empty() && locals.is_empty() && !e.has_aggregate() && !e.has_subquery() {
             let value = eval::eval(e, &[], self.ctx)?;
             if boolean {
                 eval::boolean(value)?;
@@ -586,7 +615,7 @@ impl Planner<'_, '_, '_> {
             }
         }
         if let Expr::Exists(pattern) = e {
-            for (_, value) in pattern_props(pattern) {
+            for (_, value) in pattern.props() {
                 self.check_params(value)?;
             }
         }
@@ -602,8 +631,30 @@ impl Planner<'_, '_, '_> {
         Ok(())
     }
 
-    fn part(&mut self, clauses: &[Clause], single: bool) -> Result<Part, ExecError> {
-        let mut scope = Scope::new();
+    pub(super) fn part(&mut self, clauses: &[Clause], place: Place<'_>) -> Result<Part, ExecError> {
+        let Place::Subquery { scope, keeps, .. } = &place else {
+            return self.part_from(clauses, place, Scope::new());
+        };
+        let (scope, kept) = (
+            (*scope).clone(),
+            if *keeps {
+                (*scope).clone()
+            } else {
+                Scope::new()
+            },
+        );
+        let outer = std::mem::replace(&mut self.outer, kept);
+        let part = self.part_from(clauses, place, scope);
+        self.outer = outer;
+        part
+    }
+
+    fn part_from(
+        &mut self,
+        clauses: &[Clause],
+        place: Place<'_>,
+        mut scope: Scope,
+    ) -> Result<Part, ExecError> {
         let mut ops = vec![];
         let mut columns = vec![];
         let mut outputs = vec![];
@@ -643,6 +694,9 @@ impl Planner<'_, '_, '_> {
                     where_,
                 } => {
                     for argument in args {
+                        if argument.has_subquery() {
+                            return Err(unsupported("a subquery as a procedure argument"));
+                        }
                         self.expr(argument, &Scope::new(), false)?;
                     }
                     let introspection = matches!(
@@ -733,9 +787,47 @@ impl Planner<'_, '_, '_> {
                     });
                 }
                 Clause::With(projection) => {
-                    let (plan, next, _, _) = self.projection(projection, &scope, false)?;
+                    if let Some(item) = projection.items.iter().find(|item| {
+                        self.outer.contains_key(item.name())
+                            && !matches!(&item.expr, Expr::Var(v) if v == item.name())
+                    }) {
+                        return Err(semantic(format!(
+                            "{} hides a variable of the outer scope: use another name",
+                            item.name()
+                        )));
+                    }
+                    let (mut plan, next, _, _) = self.projection(projection, &scope, false)?;
+                    // Grouping does not carry the outer variables: a WHERE that reads one
+                    // tests the grouped rows after they come back.
+                    let after = plan.where_.take_if(|test| {
+                        let mut read = BTreeSet::new();
+                        free_vars(test, &mut read);
+                        plan.aggregate.is_some()
+                            && read.iter().any(|name| {
+                                self.outer.contains_key(name) && !next.contains_key(name)
+                            })
+                    });
                     scope = next;
+                    for (name, kind) in &self.outer {
+                        scope.entry(name.clone()).or_insert(*kind);
+                    }
                     ops.push(Op::Project(Box::new(plan)));
+                    if after.is_some() {
+                        ops.push(Op::Project(Box::new(ProjectPlan {
+                            items: vec![],
+                            aggregate: None,
+                            distinct: false,
+                            order: vec![],
+                            skip: None,
+                            limit: None,
+                            where_: after,
+                            presorted: false,
+                        })));
+                    }
+                }
+                Clause::Subquery { imports, query } => {
+                    let op = self.call_subquery(imports, query, &mut scope)?;
+                    ops.push(op);
                 }
                 Clause::Return(projection) => {
                     if !last {
@@ -796,12 +888,25 @@ impl Planner<'_, '_, '_> {
         self.presort(&mut ops);
         let returns = matches!(clauses.last(), Some(Clause::Return(_)));
         let writes = ops.iter().any(Op::is_write);
+        match place {
+            Place::Subquery { returns: true, .. } if !returns => {
+                return Err(semantic("this subquery must end with RETURN"));
+            }
+            Place::Subquery { .. } => {
+                return Ok(Part {
+                    ops,
+                    columns,
+                    outputs,
+                });
+            }
+            _ => {}
+        }
         if !returns && !writes && !call_only {
             return Err(semantic(
                 "a query must end with RETURN, a write or a procedure call",
             ));
         }
-        if !single && !returns {
+        if matches!(place, Place::Union) && !returns {
             return Err(semantic("every UNION branch must end with RETURN"));
         }
         Ok(Part {
@@ -955,6 +1060,9 @@ impl Planner<'_, '_, '_> {
         scope: &mut Scope,
         create: bool,
     ) -> Result<WritePattern, ExecError> {
+        if pattern.shortest.is_some() {
+            return Err(unsupported("shortestPath in a write"));
+        }
         let mut nodes = vec![];
         let mut rels = vec![];
         let node = |planner: &mut Self,
@@ -1059,8 +1167,11 @@ impl Planner<'_, '_, '_> {
     ) -> Result<(ProjectPlan, Scope, Vec<String>, Vec<usize>), ExecError> {
         let mut items: Vec<ReturnItem> = vec![];
         if projection.star {
-            let visible: Vec<&String> = scope.keys().filter(|k| !k.starts_with(' ')).collect();
-            if visible.is_empty() {
+            let visible: Vec<&String> = scope
+                .keys()
+                .filter(|k| !k.starts_with(' ') && !self.outer.contains_key(*k))
+                .collect();
+            if visible.is_empty() && self.outer.is_empty() {
                 return Err(semantic("RETURN * needs variables in scope"));
             }
             for name in visible {
@@ -1111,6 +1222,9 @@ impl Planner<'_, '_, '_> {
                 order_scope.entry(k.clone()).or_insert(*v);
             }
         }
+        for (k, v) in &self.outer {
+            order_scope.entry(k.clone()).or_insert(*v);
+        }
         let mut aggregate = None;
         if aggregating {
             let mut aggs = vec![];
@@ -1159,6 +1273,9 @@ impl Planner<'_, '_, '_> {
         }
         for (e, what) in [(&projection.skip, "SKIP"), (&projection.limit, "LIMIT")] {
             if let Some(e) = e {
+                if e.has_subquery() {
+                    return Err(semantic(format!("{what} must be row-independent")));
+                }
                 self.expr(e, &Scope::new(), false)
                     .map_err(|_| semantic(format!("{what} must be row-independent")))?;
                 eval::limit(e, self.ctx)?;
@@ -1245,6 +1362,16 @@ impl Planner<'_, '_, '_> {
                 });
                 Expr::Var(self.slot_name(slot))
             }
+            Expr::Subquery { .. } => {
+                let mut read = BTreeSet::new();
+                free_vars(&expr, &mut read);
+                if let Some(name) = read.iter().find(|name| scope.contains_key(*name)) {
+                    return Err(semantic(format!(
+                        "a subquery that reads {name} cannot be used next to an aggregate: compute it in a WITH first"
+                    )));
+                }
+                expr
+            }
             Expr::Var(name) => {
                 return Err(semantic(format!(
                     "{name} must be a grouping key to be used next to an aggregate"
@@ -1265,7 +1392,7 @@ impl Planner<'_, '_, '_> {
         })
     }
 
-    fn slot_name(&self, slot: usize) -> String {
+    pub(super) fn slot_name(&self, slot: usize) -> String {
         self.vars
             .names
             .iter()
@@ -1323,6 +1450,24 @@ impl Planner<'_, '_, '_> {
             self.predicate(predicate, scope)?;
             conjuncts(predicate.clone(), &mut conjunct_list);
         }
+        // Filtering the one path found is not finding the shortest path that passes.
+        for pattern in patterns {
+            if pattern.shortest != Some(Shortest::One) {
+                continue;
+            }
+            let found: BTreeSet<&String> = (pattern.path.iter())
+                .chain(pattern.hops.iter().filter_map(|(rel, _)| rel.var.as_ref()))
+                .collect();
+            for conjunct in &conjunct_list {
+                let mut read = BTreeSet::new();
+                free_vars(conjunct, &mut read);
+                if let Some(name) = read.iter().find(|name| found.contains(name)) {
+                    return Err(unsupported(format!(
+                        "WHERE on {name} in the MATCH of shortestPath; filter the path found with WITH {name} WHERE ..."
+                    )));
+                }
+            }
+        }
         let mut steps: Vec<Step> = vec![];
         let mut bound: BTreeSet<String> = before.keys().cloned().collect();
         let mut binds = vec![];
@@ -1345,7 +1490,8 @@ impl Planner<'_, '_, '_> {
             free_vars(&conjunct, &mut free);
             let needed: Vec<usize> = free
                 .iter()
-                .filter(|v| !before.contains_key(*v))
+                // A name out of scope is a pattern's or a subquery's own.
+                .filter(|v| scope.contains_key(*v) && !before.contains_key(*v))
                 .filter_map(|v| self.vars.slot(v))
                 .collect();
             let position = steps.iter().position(|_| true).and_then(|_| {
@@ -1379,7 +1525,7 @@ impl Planner<'_, '_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pattern_steps(
+    pub(super) fn pattern_steps(
         &mut self,
         pattern: &Pattern,
         before: &Scope,
@@ -1389,6 +1535,18 @@ impl Planner<'_, '_, '_> {
         binds: &mut Vec<usize>,
         clause_rels: &mut Vec<usize>,
     ) -> Result<(), ExecError> {
+        if let Some(shortest) = pattern.shortest {
+            return self.shortest_steps(
+                pattern,
+                shortest == Shortest::All,
+                before,
+                bound,
+                conjunct_list,
+                steps,
+                binds,
+                clause_rels,
+            );
+        }
         let chain: Vec<&NodePat> = std::iter::once(&pattern.start)
             .chain(pattern.hops.iter().map(|(_, n)| n))
             .collect();
@@ -1718,7 +1876,9 @@ fn fuse_set_into_merge(ops: &mut [Op], items: &[SetPlan], vars: &Vars) -> bool {
     let reads_node = |e: &Expr| {
         let mut free = BTreeSet::new();
         free_vars(e, &mut free);
-        free.iter().any(|v| vars.slot(v) == Some(node.slot)) || matches!(e, Expr::Exists(_))
+        free.iter().any(|v| vars.slot(v) == Some(node.slot))
+            || matches!(e, Expr::Exists(_))
+            || e.has_subquery()
     };
     let fusible = items.iter().all(|item| {
         matches!(item, SetPlan::Prop { slot, prop, value } if *slot == node.slot && prop != "entity_id" && !reads_node(value))
@@ -1764,6 +1924,7 @@ pub(super) fn step_binds(step: &Step) -> Vec<usize> {
         StepKind::Anchor(node) => vec![node.slot],
         StepKind::Expand(expand) => vec![expand.rel, expand.to.slot],
         StepKind::Path { slot, .. } => vec![*slot],
+        StepKind::Shortest(step) => std::iter::once(step.rel).chain(step.path).collect(),
     }
 }
 
