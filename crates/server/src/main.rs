@@ -8,6 +8,7 @@ mod cluster;
 mod config;
 mod cypher;
 mod databases;
+mod disk_reserve;
 mod engine;
 mod housekeeping;
 #[cfg(feature = "virtual-duckdb-engine")]

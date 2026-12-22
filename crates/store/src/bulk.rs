@@ -553,7 +553,10 @@ fn delete_matching(
         if ours(&key, &value)? {
             batch.delete_cf(cf, &key);
             if batch.size_in_bytes() >= UNDO_BATCH {
-                db.write(std::mem::take(batch))?;
+                // Synced: a power loss must not tear one batch and keep a later one.
+                let mut opts = rocksdb::WriteOptions::default();
+                opts.set_sync(true);
+                db.write_opt(std::mem::take(batch), &opts)?;
             }
         }
     }
