@@ -2756,6 +2756,31 @@ fn subqueries_with_a_virtual_part_are_refused_and_stored_ones_match_the_oracle()
     }
 }
 
+/// A degree and a graph algorithm read stored relationships only: where a virtual one could
+/// be missing they are refused, never answered short.
+#[test]
+fn degrees_and_algorithms_that_would_miss_a_virtual_part_are_refused() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::from([("t".to_string(), Value::Str("KNOWS".into()))]);
+    for q in [
+        "MATCH (c:Customer) RETURN inDegree(c) AS n",
+        "MATCH (c:Customer) RETURN inDegree(c, 'PLACED_BY') AS n",
+        "MATCH (c:Customer) RETURN inDegree(c, 'KNOWS', 'PLACED_BY') AS n",
+        "MATCH (c:Customer) WHERE 1 + outDegree(c) > 0 RETURN c.name AS n",
+        "MATCH (c:Customer) RETURN outDegree(c, $t) AS n",
+        "MATCH (o:Order) RETURN outDegree(o) AS n",
+        "CALL algo.WCC() YIELD node RETURN count(node) AS n",
+        "MATCH (c:Customer) CALL algo.BFS(c, 2, null) YIELD nodes RETURN size(nodes) AS n",
+    ] {
+        not_supported(run(&fx, "crm", q, &p, None), "stored");
+    }
+    let q = "MATCH (c:Customer) RETURN c.entity_id AS c, inDegree(c, 'KNOWS') AS i, outDegree(c, 'KNOWS') AS o ORDER BY c";
+    for (reader, v) in readers() {
+        let want = run(&fx, "oracle", q, &p, v.clone()).unwrap();
+        assert_eq!(run(&fx, "crm", q, &p, v).unwrap(), want, "{reader}: {q}");
+    }
+}
+
 /// Reopens the fixture's server state after `damage` changed the data directory, and checks
 /// that the attachment is kept in a failed state: stored-only queries run, queries reading
 /// the attached graph fail with DatabaseUnavailable (never match nothing).

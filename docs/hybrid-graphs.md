@@ -467,7 +467,10 @@ Refused with `Neo.ClientError.Statement.NotSupported`, message
   `OPTIONAL MATCH (c)-[]-(m)-[]-(n)`, answers);
 - `EXISTS` and pattern predicates (`WHERE (c)<-[:PLACED_BY]-()`) whose pattern
   names a virtual label or link, has an untyped relationship, or starts from a
-  virtual variable;
+  virtual variable; the same holds for `COUNT { }`, `COLLECT { }`, `CALL { }`, pattern
+  comprehensions and `shortestPath`;
+- `inDegree` and `outDegree` without types, with a virtual type or with a type that is not
+  written as text, and every `algo.*` call: they read stored relationships only;
 - a virtual variable bound by an earlier clause used again in a pattern;
 - `OPTIONAL MATCH` that binds new stored and virtual variables together;
 - non-constant property maps on virtual nodes.

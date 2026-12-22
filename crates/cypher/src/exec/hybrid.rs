@@ -1966,7 +1966,51 @@ pub(super) fn check_predicates(
     {
         return Err(predicate_refusal());
     }
+    let calls = query_exprs(query)
+        .into_iter()
+        .find_map(|e| partial_degree(run, catalog, e));
+    if let Some(name) = calls {
+        return Err(unsupported(format!(
+            "{name} counts stored relationships only: name each type as text, and only stored ones"
+        )));
+    }
+    if let Some(name) = whole_graph_call(query) {
+        return Err(unsupported(format!(
+            "{name}, which reads the stored part only"
+        )));
+    }
     Ok(())
+}
+
+/// `inDegree` or `outDegree` in `e` whose count could miss a virtual relationship.
+fn partial_degree<'a>(run: &Run, catalog: &Catalog, e: &'a Expr) -> Option<&'a str> {
+    if let Expr::Call { name, args, .. } = e {
+        let stored = |t: &Expr| match t {
+            Expr::Literal(Value::Str(t)) => {
+                attached_type(run, catalog, t).is_none() && !run.public.values().any(|p| p == t)
+            }
+            _ => false,
+        };
+        if (name == "indegree" || name == "outdegree")
+            && (args.len() < 2 || !args[1..].iter().all(stored))
+        {
+            return Some(name);
+        }
+    }
+    children(e)
+        .into_iter()
+        .find_map(|e| partial_degree(run, catalog, e))
+}
+
+fn whole_graph_call(query: &Query) -> Option<&str> {
+    let parts = std::iter::once(&query.clauses).chain(query.unions.iter().map(|(_, c)| c));
+    parts.flatten().find_map(|c| match c {
+        Clause::Call { name, .. } if name.to_ascii_lowercase().starts_with("algo.") => {
+            Some(name.as_str())
+        }
+        Clause::Subquery { query, .. } => whole_graph_call(query),
+        _ => None,
+    })
 }
 
 impl Planner<'_, '_, '_> {
