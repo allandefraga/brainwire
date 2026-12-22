@@ -14,6 +14,45 @@ pub fn required(name: &str) -> String {
     format!("{REQUIRED} {name}")
 }
 
+/// Is `error` a refused login or a failed connection, which is about the credentials (or the
+/// address they go to)? Anything else a source or a mapping says is not.
+pub fn refused(error: &str) -> bool {
+    const SIGNS: [&str; 27] = [
+        // This crate's own refusals.
+        "rejected the login",
+        "rejected the credentials",
+        "rejected the oauth client",
+        "refused the service principal",
+        "no password for",
+        "no databricks credentials",
+        "no fabric credentials",
+        "credentials are sent only to",
+        "credentials are not for",
+        "token request failed",
+        "databricks request failed",
+        // The PostgreSQL client and DuckDB's readers.
+        "authentication failed",
+        "authentication error",
+        "authenticationfailed",
+        "error connecting to",
+        "unable to connect to",
+        "could not connect to",
+        "could not establish connection",
+        "tls handshake",
+        "communicating with the server",
+        // Object storage.
+        "http 401",
+        "http 403",
+        "403 (forbidden)",
+        "accessdenied",
+        "invalidaccesskeyid",
+        "signaturedoesnotmatch",
+        "expiredtoken",
+    ];
+    let error = error.to_ascii_lowercase();
+    SIGNS.iter().any(|s| error.contains(s))
+}
+
 #[derive(Clone, PartialEq)]
 pub enum Credentials {
     Redshift {
@@ -199,6 +238,25 @@ pub fn check_endpoints(source: &crate::mapping::SourceSpec, allowed: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_login_or_a_connection_is_about_the_credentials() {
+        for e in [
+            "warehouse: redshift rejected the login (password authentication failed for user \"a\")",
+            "warehouse: databricks rejected the credentials (HTTP 403): no",
+            "source error: redshift: error connecting to server",
+            "source error: HTTP GET error on 's3://b/k' (HTTP 403)",
+        ] {
+            assert!(refused(e), "{e}");
+        }
+        for e in [
+            "mapping error: table \"connections\" has duplicate values in key (id)",
+            "source error: redshift: permission denied for relation credentials (42501)",
+            "source error: databricks statement FAILED: TABLE_OR_VIEW_NOT_FOUND",
+        ] {
+            assert!(!refused(e), "{e}");
+        }
+    }
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs

@@ -812,11 +812,13 @@ mod tests {
         let preds = vec![
             Pred::Cmp("name".into(), Op::Eq, Value::Str("a\\b'".into())),
             Pred::In("id".into(), vec![Value::Int(1), Value::Int(2)]),
+            Pred::Null("id".into(), true),
         ];
         let (sql, params) = select("sales.t", Some(4), &scan, &preds, 9, false);
         assert_eq!(
             sql,
-            "SELECT `id` FROM `sales`.`t` VERSION AS OF 4 WHERE `name` = :p0 AND `id` IN (:p1, :p2) LIMIT 9"
+            "SELECT `id` FROM `sales`.`t` VERSION AS OF 4 WHERE `name` = :p0 AND `id` IN (:p1, :p2) \
+             AND `id` IS NOT NULL LIMIT 9"
         );
         assert_eq!(params[0]["value"], "a\\b'");
         assert_eq!(params[2]["type"], "BIGINT");

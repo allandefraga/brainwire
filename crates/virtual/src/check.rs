@@ -1,4 +1,5 @@
 //! Validates a mapping against its source: tables, columns, types, keys, dangling edges.
+use crate::credentials::refused;
 use crate::duck::{ColumnType, DuckSource, SourceTxn};
 use crate::error::VirtualError;
 use crate::mapping::{AclColumns, VirtualMapping};
@@ -9,10 +10,27 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceReport {
     pub snapshot: Option<u64>,
-    /// Row count per table.
+    /// Rows with a whole key, per table.
     pub rows: BTreeMap<String, u64>,
-    /// Edge rows whose source or target key matches no vertex row, per relationship type.
+    /// Rows left out for a NULL in a key column, per node label and relationship type. They are
+    /// no nodes and no relationships: every reference to a table reads `key IS NOT NULL`
+    /// (`translate`), and a source may gain such rows at any time.
+    pub rows_without_key: BTreeMap<String, u64>,
+    /// Keyed edge rows whose source or target key matches no vertex row, per relationship type.
     pub dangling_edges: BTreeMap<String, u64>,
+}
+
+impl SourceReport {
+    /// The rows left out for a NULL in their key, in words; `None` when there are none.
+    pub fn left_out(&self) -> Option<String> {
+        let some: Vec<String> = self
+            .rows_without_key
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(name, n)| format!("{name} {n}"))
+            .collect();
+        (!some.is_empty()).then(|| format!("rows left out (NULL in the key): {}", some.join(", ")))
+    }
 }
 
 fn bad(msg: String) -> VirtualError {
@@ -75,7 +93,8 @@ struct Wanted<'a> {
 
 fn check_columns(txn: &SourceTxn, table: &str, wanted: &[Wanted]) -> Result<(), VirtualError> {
     let actual = txn.columns(table).map_err(|e| match e {
-        VirtualError::Source(m) => bad(format!("table \"{table}\": {m}")),
+        // A login or connection failure is not the mapping's.
+        VirtualError::Source(m) if !refused(&m) => bad(format!("table \"{table}\": {m}")),
         e => e,
     })?;
     for w in wanted {
@@ -136,29 +155,32 @@ fn acl_wanted(a: &AclColumns) -> Vec<Wanted<'_>> {
     v
 }
 
+/// The key columns' `IS NOT NULL`, as `translate` filters every reference.
+fn keyed(on: On, key: &[String], prefix: &str) -> String {
+    key.iter()
+        .map(|c| format!("{prefix}{} IS NOT NULL", on.q(c)))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+/// The rows with a whole key, which must be unique, and the rows without one.
 fn check_key(
     on: On,
     txn: &mut SourceTxn,
     table: &str,
     key: &[String],
-) -> Result<u64, VirtualError> {
+) -> Result<(u64, u64), VirtualError> {
     let t = on.qt(table)?;
-    let any_null = key
-        .iter()
-        .map(|c| format!("{} IS NULL", on.q(c)))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    if on.count(txn, &format!("SELECT count(*) FROM {t} WHERE {any_null}"))? > 0 {
-        return Err(bad(format!(
-            "table \"{table}\" has null values in key ({})",
-            key.join(", ")
-        )));
-    }
-    let rows = on.count(txn, &format!("SELECT count(*) FROM {t}"))?;
+    let keyed = keyed(on, key, "");
+    let without = on.count(
+        txn,
+        &format!("SELECT count(*) FROM {t} WHERE NOT ({keyed})"),
+    )?;
+    let rows = on.count(txn, &format!("SELECT count(*) FROM {t} WHERE {keyed}"))?;
     let distinct = on.count(
         txn,
         &format!(
-            "SELECT count(*) FROM (SELECT DISTINCT {} FROM {t}) AS d",
+            "SELECT count(*) FROM (SELECT DISTINCT {} FROM {t} WHERE {keyed}) AS d",
             on.cols(key, "")
         ),
     )?;
@@ -168,7 +190,7 @@ fn check_key(
             key.join(", ")
         )));
     }
-    Ok(rows)
+    Ok((rows, without))
 }
 
 pub fn check_source(
@@ -182,6 +204,7 @@ pub fn check_source(
     let mut report = SourceReport {
         snapshot: txn.snapshot(),
         rows: BTreeMap::new(),
+        rows_without_key: BTreeMap::new(),
         dangling_edges: BTreeMap::new(),
     };
     for n in &mapping.nodes {
@@ -205,8 +228,9 @@ pub fn check_source(
             wanted.extend(acl_wanted(a));
         }
         check_columns(&txn, &n.table, &wanted)?;
-        let rows = check_key(on, &mut txn, &n.table, &n.key)?;
+        let (rows, without) = check_key(on, &mut txn, &n.table, &n.key)?;
         report.rows.insert(n.table.clone(), rows);
+        report.rows_without_key.insert(n.label.clone(), without);
     }
     for e in &mapping.edges {
         let mut wanted: Vec<Wanted> = e
@@ -233,8 +257,12 @@ pub fn check_source(
                 }),
         );
         check_columns(&txn, &e.table, &wanted)?;
-        let rows = check_key(on, &mut txn, &e.table, &e.key)?;
+        let (rows, without) = check_key(on, &mut txn, &e.table, &e.key)?;
         report.rows.insert(e.table.clone(), rows);
+        *report
+            .rows_without_key
+            .entry(e.rel_type.clone())
+            .or_default() += without;
         let mut dangling = Vec::new();
         for ep in [&e.source, &e.target] {
             // Validated: the label exists and its key has as many columns as the endpoint.
@@ -256,8 +284,9 @@ pub fn check_source(
         let n = on.count(
             &mut txn,
             &format!(
-                "SELECT count(*) FROM {} e WHERE {}",
+                "SELECT count(*) FROM {} e WHERE {} AND ({})",
                 on.qt(&e.table)?,
+                keyed(on, &e.key, "e."),
                 dangling.join(" OR ")
             ),
         )?;

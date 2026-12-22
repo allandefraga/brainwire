@@ -462,7 +462,6 @@ fn table(s: &str) -> String {
     s.split('.').map(ident).collect::<Vec<_>>().join(".")
 }
 
-/// Each cache table: its name, the mapped source table, the columns copied and the sort order.
 /// A digest of what [`copies`] builds from `m` (in-process: tokens are never persisted).
 fn fingerprint(m: &VirtualMapping) -> String {
     use std::hash::{Hash, Hasher};
@@ -471,7 +470,12 @@ fn fingerprint(m: &VirtualMapping) -> String {
     format!("{:016x}", h.finish())
 }
 
-pub(crate) fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[String])> {
+/// Each cache table: its name, the mapped source table, the columns copied, the key (a row with a
+/// NULL in it is not copied) and the sort order.
+#[allow(clippy::type_complexity)]
+pub(crate) fn copies(
+    m: &VirtualMapping,
+) -> Vec<(String, &str, Vec<&String>, &[String], &[String])> {
     fn distinct<'a>(cols: impl IntoIterator<Item = &'a String>) -> Vec<&'a String> {
         let mut out: Vec<&String> = vec![];
         for c in cols {
@@ -490,6 +494,7 @@ pub(crate) fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[S
             v.table.as_str(),
             cols,
             &v.key[..],
+            &v.key[..],
         ));
     }
     for e in &m.edges {
@@ -504,12 +509,14 @@ pub(crate) fn copies(m: &VirtualMapping) -> Vec<(String, &str, Vec<&String>, &[S
             cache_edge_table(e, false),
             e.table.as_str(),
             cols.clone(),
+            &e.key[..],
             &e.source.columns[..],
         ));
         out.push((
             cache_edge_table(e, true),
             e.table.as_str(),
             cols,
+            &e.key[..],
             &e.target.columns[..],
         ));
     }
@@ -591,14 +598,19 @@ fn build_snapshot(shared: &Shared, request: &Request) -> Result<Arc<Snapshot>, V
         "ATTACH {} AS {BUILD} (ROW_GROUP_SIZE 4096);",
         quote(&tmp.to_string_lossy())
     );
-    for (name, source, cols, order) in copies(&shared.mapping) {
+    for (name, source, cols, key, order) in copies(&shared.mapping) {
         let cols: Vec<String> = cols.iter().map(|c| ident(c)).collect();
+        let keyed: Vec<String> = key
+            .iter()
+            .map(|c| format!("{} IS NOT NULL", ident(c)))
+            .collect();
         let order: Vec<String> = order.iter().map(|c| ident(c)).collect();
         sql += &format!(
-            "CREATE TABLE {BUILD}.main.{} AS SELECT {} FROM {} ORDER BY {};",
+            "CREATE TABLE {BUILD}.main.{} AS SELECT {} FROM {} WHERE {} ORDER BY {};",
             ident(&name),
             cols.join(", "),
             table(source),
+            keyed.join(" AND "),
             order.join(", ")
         );
     }

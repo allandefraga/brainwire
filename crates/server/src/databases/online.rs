@@ -3,8 +3,10 @@
 //! as `vgraph create` and `hgraph attach`; credentials live in this process only. A running
 //! transaction keeps the graphs it began with: changes replace the registry's `Arc`s.
 use super::Databases;
+use brainwire_virtual::check::SourceReport;
 use brainwire_virtual::credentials::{self, Credentials};
 use brainwire_virtual::duck::DuckOptions;
+use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::VirtualGraph;
 use brainwire_virtual::hybrid::{self, HybridDefinition, Opener};
 use brainwire_virtual::mapping::{SourceSpec, VirtualMapping};
@@ -28,7 +30,8 @@ pub(super) struct Online {
 }
 
 /// Opens `name` with its online credentials, if any. A source that needs credentials, has none
-/// set and does not open (no environment fallback either) is `credentials required ...`.
+/// set and does not open (no environment fallback either) is `credentials required ...`, unless
+/// the mapping is what is wrong.
 fn open_graph(
     name: &str,
     mut mapping: VirtualMapping,
@@ -44,7 +47,7 @@ fn open_graph(
     let online = mapping.credentials.is_some();
     let needs = mapping.source.needs_credentials();
     VirtualGraph::open_with_cache(name, mapping, options, Some(cache_root)).map_err(|e| {
-        if needs && !online {
+        if needs && !online && !matches!(e, VirtualError::Mapping(_)) {
             eprintln!("virtual graph {name}: {e}");
             credentials::required(name)
         } else {
@@ -268,12 +271,13 @@ impl Databases {
 
     /// `dbms.vgraph.create`: the CLI's checks, then stored and served (or waiting for
     /// credentials). `replace` replaces an existing definition; attached graphs pick it up.
+    /// Returns the status and what the check left out ([`SourceReport::left_out`]).
     pub(crate) fn vgraph_create(
         &self,
         name: &str,
         mapping: &str,
         replace: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         let _admin = self.admin();
         let (options, _) = self.online.serving()?;
         if self.get(name).is_some() {
@@ -295,7 +299,7 @@ impl Databases {
             })
             && self.virtuals.read().expect("registry").contains_key(name)
         {
-            return Ok("unchanged".into());
+            return Ok(("unchanged".into(), None));
         }
         let source = VirtualMapping::from_json(mapping)
             .map_err(|e| e.to_string())?
@@ -321,6 +325,7 @@ impl Databases {
         }
         .map_err(|e| e.to_string())?;
         self.online.set_credentials(name, credentials);
+        let detail = report.as_ref().and_then(SourceReport::left_out);
         let status = if report.is_some() {
             self.serve(name, parsed)
         } else {
@@ -329,7 +334,7 @@ impl Databases {
             "credentials_required".into()
         };
         self.reload_attachments_of(name)?;
-        Ok(status)
+        Ok((status, detail))
     }
 
     /// `dbms.vgraph.drop`: refused while a stored graph attaches it.
@@ -393,12 +398,13 @@ impl Databases {
         Ok(rows)
     }
 
-    /// `dbms.vgraph.setCredentials`: kept only once the source opens with them.
+    /// `dbms.vgraph.setCredentials`: kept only once the source opens with them. Returns the
+    /// status and what the check left out, as `vgraph_create`.
     pub(crate) fn vgraph_set_credentials(
         &self,
         name: &str,
         values: &BTreeMap<String, String>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, Option<String>), String> {
         let _admin = self.admin();
         let serving = self.online.serving()?;
         let mapping = brainwire_virtual::catalog::load_one(&self.data_dir, name)
@@ -410,21 +416,30 @@ impl Databases {
         )?;
         // Kept only if the source opens and checks with them (a warehouse logs in on its first
         // statement, so opening alone proves nothing).
-        brainwire_virtual::duck::DuckSource::open_with(
+        let report = brainwire_virtual::duck::DuckSource::open_with(
             &mapping.source,
             &serving.0,
             brainwire_virtual::warehouse::list_columns(&mapping),
             Some(&given),
         )
         .and_then(|source| brainwire_virtual::check::check_source(&mapping, &source))
-        .map_err(|e| format!("virtual graph {name}: the credentials did not open it: {e}"))?;
+        .map_err(|e| {
+            // Blamed only for a login or a connection: a mapping or source error is its own.
+            let why =
+                if !matches!(e, VirtualError::Mapping(_)) && credentials::refused(&e.to_string()) {
+                    "the credentials did not open it: "
+                } else {
+                    ""
+                };
+            format!("virtual graph {name}: {why}{e}")
+        })?;
         let given = (mapping.source.clone(), given);
         let trial: Creds = Arc::new(RwLock::new(BTreeMap::from([(
             name.to_string(),
             given.clone(),
         )])));
         let graph = open_graph(name, mapping, &trial, serving)
-            .map_err(|e| format!("virtual graph {name}: the credentials did not open it: {e}"))?;
+            .map_err(|e| format!("virtual graph {name}: {e}"))?;
         self.online.set_credentials(name, Some(given));
         self.virtuals
             .write()
@@ -432,7 +447,7 @@ impl Databases {
             .insert(name.to_string(), Arc::new(graph));
         self.online.served(name);
         self.reload_attachments_of(name)?;
-        Ok("ok".into())
+        Ok(("ok".into(), report.left_out()))
     }
 
     /// `db.hybrid.attach`: the CLI's checks against the live catalog, then stored and served.

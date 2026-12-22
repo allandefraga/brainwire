@@ -19,13 +19,13 @@ const PROCEDURES: [(&str, &[&str]); 0] = [];
 
 #[cfg(feature = "virtual-duckdb-engine")]
 const PROCEDURES: [(&str, &[&str]); 7] = [
-    ("dbms.vgraph.create", &["name", "status"]),
+    ("dbms.vgraph.create", &["name", "status", "detail"]),
     ("dbms.vgraph.drop", &["name"]),
     (
         "dbms.vgraph.list",
         &["name", "kind", "status", "credentials", "mapping_digest"],
     ),
-    ("dbms.vgraph.setCredentials", &["name", "status"]),
+    ("dbms.vgraph.setCredentials", &["name", "status", "detail"]),
     ("db.hybrid.attach", &["graph", "attached"]),
     ("db.hybrid.detach", &["graph", "attached"]),
     ("db.hybrid.status", &["graph", "vgraph", "status", "detail"]),
@@ -90,6 +90,11 @@ fn strings(v: &Value, what: &str) -> Result<BTreeMap<String, String>, EngineErro
 #[cfg(feature = "virtual-duckdb-engine")]
 fn s(v: impl Into<String>) -> PackValue {
     PackValue::String(v.into())
+}
+
+#[cfg(feature = "virtual-duckdb-engine")]
+fn nullable(v: Option<String>) -> PackValue {
+    v.map_or(PackValue::Null, PackValue::String)
 }
 
 #[cfg(feature = "virtual-duckdb-engine")]
@@ -246,10 +251,10 @@ fn run(
                 }
                 Some(_) => return Err(argument("options must be a map")),
             }
-            let status = databases
+            let (status, detail) = databases
                 .vgraph_create(&vgraph, &mapping, replace)
                 .map_err(failed)?;
-            vec![vec![s(vgraph), s(status)]]
+            vec![vec![s(vgraph), s(status), nullable(detail)]]
         }
         #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.drop" => {
@@ -281,10 +286,10 @@ fn run(
             arity(2..=2)?;
             let vgraph = text(&args[0], "name")?;
             let credentials = strings(&args[1], "credentials")?;
-            let status = databases
+            let (status, detail) = databases
                 .vgraph_set_credentials(&vgraph, &credentials)
                 .map_err(failed)?;
-            vec![vec![s(vgraph), s(status)]]
+            vec![vec![s(vgraph), s(status), nullable(detail)]]
         }
         #[cfg(feature = "virtual-duckdb-engine")]
         "db.hybrid.attach" => {
@@ -310,14 +315,7 @@ fn run(
             databases
                 .hybrid_status(graph)
                 .into_iter()
-                .map(|r| {
-                    vec![
-                        s(graph),
-                        s(r.vgraph),
-                        s(r.status),
-                        r.detail.map_or(PackValue::Null, PackValue::String),
-                    ]
-                })
+                .map(|r| vec![s(graph), s(r.vgraph), s(r.status), nullable(r.detail)])
                 .collect()
         }
     };

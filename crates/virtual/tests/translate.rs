@@ -1914,6 +1914,67 @@ mod warehouse {
         assert_eq!(s.limit, None);
     }
 
+    /// A row without a whole key is no node or relationship: the warehouse is asked for keyed
+    /// rows only, whatever the shape of the query, beside the reader's ACL filter.
+    #[test]
+    fn every_scan_asks_for_rows_with_a_whole_key() {
+        let keys = |table: &str| -> &[&str] {
+            match table {
+                "customers" => &["customer_id"],
+                "products" => &["sku"],
+                "order_lines" => &["line_id"],
+                "regions" => &["country", "code"],
+                t => panic!("{t}"),
+            }
+        };
+        for (q, governed) in [
+            ("MATCH (c:Customer) RETURN c", true),
+            ("MATCH (c:Customer) RETURN count(*)", true),
+            ("MATCH (c:Customer) WITH c LIMIT 3 RETURN c.name", true),
+            ("MATCH (c:Customer {customer_id: 1}) RETURN c.name", true),
+            ("MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN r", true),
+            ("MATCH (p:Product)<-[r:BOUGHT]-(c) RETURN count(r)", true),
+            ("MATCH (c:Customer) RETURN count(*)", false),
+            ("MATCH (c:Customer) RETURN c.name LIMIT 3", false),
+            ("MATCH (g:Region) RETURN g", false),
+            ("MATCH (g:Region) RETURN count(*)", false),
+            ("MATCH (g:Region) RETURN g.title LIMIT 3", false),
+            (
+                "MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN c.name, p.name",
+                false,
+            ),
+            (
+                "MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN count(*)",
+                false,
+            ),
+            (
+                "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p) RETURN count(p)",
+                false,
+            ),
+        ] {
+            let t = wh(q, &[], governed);
+            assert!(!t.scans.is_empty(), "{q}");
+            for s in &t.scans {
+                let tables = match &s.join {
+                    Some(j) => j.tables.clone(),
+                    None => vec![s.table.clone()],
+                };
+                for (i, table) in tables.iter().enumerate() {
+                    for k in keys(table) {
+                        let k = match &s.join {
+                            Some(_) => brainwire_virtual::pushdown::part_column(i, k),
+                            None => k.to_string(),
+                        };
+                        assert!(
+                            s.preds.contains(&Pred::Null(k.clone(), true)),
+                            "{q}: {k} of {table}: {s:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_integer_group_key_groups_in_the_warehouse() {
         let t = wh(

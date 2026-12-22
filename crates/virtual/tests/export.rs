@@ -387,3 +387,31 @@ fn rows_carry_constant_acl_and_its_hash() {
         assert_eq!(acl.connector_ids, ["i1"]);
     }
 }
+
+/// A row with a NULL in any key column is no node or relationship, as the virtual graph reads it.
+#[test]
+fn a_row_without_a_whole_key_is_not_exported() {
+    let f = fixture();
+    exec(
+        &f.path,
+        "INSERT INTO stores(country, code, name) VALUES ('BR', NULL, 'ghost'), (NULL, 3, 'ghost');
+         INSERT INTO products VALUES (NULL, 'ghost');
+         INSERT INTO stocked VALUES (NULL, 'BR', 1, 'A-1', 1);",
+    );
+    let source = DuckSource::open(&f.mapping.source, &options()).unwrap();
+    let mut txn = source.begin(None).unwrap();
+    for (table, want) in [
+        (Table::Vertex(&f.mapping.nodes[0]), 2),
+        (Table::Vertex(&f.mapping.nodes[1]), 2),
+        (Table::Edge(&f.mapping.edges[0]), 2),
+    ] {
+        assert_eq!(keys(&mut txn, &f.mapping, table).unwrap().len(), want);
+        let mut n = 0;
+        full_rows(&mut txn, table, None, &mut |_| {
+            n += 1;
+            Ok::<_, VirtualError>(())
+        })
+        .unwrap();
+        assert_eq!(n, want);
+    }
+}

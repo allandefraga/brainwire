@@ -7,7 +7,7 @@ use crate::duck::{ColumnType, SourceTxn};
 use crate::error::VirtualError;
 use crate::graph::property_type;
 use crate::mapping::{AclColumns, EdgeTable, VertexTable, VirtualMapping};
-use crate::sql::{render, Select, SelectItem, SqlExpr, SqlQuery, TableRef};
+use crate::sql::{render, BinOp, Select, SelectItem, SqlExpr, SqlQuery, TableRef};
 use crate::translate::{bx, call, col, entity_id_sql, select_of};
 use brainwire_core::acl::NodeAcl;
 use brainwire_core::schema::{GraphMapping, ScalarType};
@@ -224,8 +224,8 @@ fn named(e: SqlExpr, name: &str) -> SelectItem {
     SelectItem::Expr(e, Some(name.into()))
 }
 
-/// Every source row with a key, as the virtual graph sees it (a NULL first key column is an
-/// absent node), with the given items.
+/// Every source row with a key, as the virtual graph sees it (a NULL in any key column is
+/// no node and no relationship), with the given items.
 fn keyed_select(
     txn: &SourceTxn,
     table: Table<'_>,
@@ -234,7 +234,11 @@ fn keyed_select(
     items: Vec<SelectItem>,
 ) -> Select {
     let mut sel = select_of(items, from(txn, table.name(), relation));
-    sel.where_ = Some(SqlExpr::IsNull(bx(r.col(&table.key()[0])), true));
+    sel.where_ = table
+        .key()
+        .iter()
+        .map(|c| SqlExpr::IsNull(bx(r.col(c)), true))
+        .reduce(|a, b| SqlExpr::Bin(BinOp::And, bx(a), bx(b)));
     sel
 }
 
