@@ -8,6 +8,10 @@
 - **Governed paths are covered by tests.** Variable-length patterns, `graph.reachable` and
   `graph.shortestPath` judge every node and relationship for a restricted reader; the
   `shortestPath()` pattern form stays refused instead of running unjudged.
+- **A row with an empty key no longer closes a virtual graph.** It is left out and counted
+  (`rows_without_key`; `dbms.vgraph.create` and `setCredentials` also return `detail`). Export
+  and materialize leave out a row with a NULL in any column of its key. Only a login or a
+  connection failure is blamed on the credentials now.
 - **Containers run with fewer rights.** The Compose and Swarm profiles use a read-only root
   filesystem, drop all capabilities and set `no-new-privileges`. A data volume the server
   cannot write to is refused with the user it needs (UID 10001).
