@@ -246,9 +246,17 @@ fn read_as(
             ..Default::default()
         }
     };
+    read_with(db, &visibility, q)
+}
+
+fn read_with(
+    db: &Database,
+    visibility: &ReadVisibility,
+    q: &str,
+) -> Result<Vec<Vec<String>>, String> {
     let mut tx = QueryTransaction::begin(db)
         .unwrap()
-        .with_read_visibility(visibility)
+        .with_read_visibility(visibility.clone())
         .unwrap();
     let rows = tx
         .run_with_access(
@@ -459,4 +467,226 @@ fn deepest(stack: usize, chains: bool) {
             ),
         }
     }
+}
+
+/// `(id, allow, deny, connector, source table)` of every node of the permission matrix.
+const NODES: [(&str, &str, &str, &str, &str); 8] = [
+    ("n1", "carla", "", "c1", "pub.items"),
+    ("n2", "other", "", "c1", "pub.items"),
+    ("n3", "carla", "", "c2", "pub.items"),
+    ("n4", "carla", "", "c1", "pub.items"),
+    ("n5", "carla", "carla", "c1", "pub.items"),
+    ("n6", "carla", "", "c1", "pub.items"),
+    ("n7", "carla", "", "c1", "pub.items"),
+    ("n8", "carla", "", "c1", "secret.items"),
+];
+const LINKS: [(&str, &str, &str); 13] = [
+    ("n1", "n2", "pub.links"),
+    ("n2", "n4", "pub.links"),
+    ("n1", "n5", "pub.links"),
+    ("n5", "n4", "pub.links"),
+    ("n1", "n3", "pub.links"),
+    ("n3", "n4", "pub.links"),
+    ("n1", "n4", "secret.links"),
+    ("n4", "n6", "pub.links"),
+    ("n1", "n7", "secret.links"),
+    ("n6", "n7", "pub.links"),
+    ("n7", "n1", "pub.links"),
+    ("n1", "n8", "pub.links"),
+    ("n8", "n6", "pub.links"),
+];
+
+/// The matrix graph, or only the part of it `keep` names: what one reader may see, stored
+/// alone with no permission at all.
+fn matrix_graph(keep: Option<(&[&str], bool)>) -> (tempfile::TempDir, Database) {
+    let (d, db) = items();
+    let kept = |id: &str| keep.is_none_or(|(nodes, _)| nodes.contains(&id));
+    for (id, allow, deny, connector, source) in NODES.into_iter().filter(|n| kept(n.0)) {
+        run(
+            &db,
+            &format!("CREATE (:Item {{entity_id:'{id}', name:'alpha {id}'}})"),
+        );
+        if keep.is_none() {
+            let deny = if deny.is_empty() { "" } else { "'carla'" };
+            run(&db, &format!("CALL db.setNodeAcl({{label:'Item',entityId:'{id}',allow:['{allow}'],deny:[{deny}],connectorIds:['{connector}'],sources:['{source}']}}) YIELD updated RETURN updated"));
+        }
+    }
+    for (a, b, source) in LINKS {
+        if !kept(a) || !kept(b) || (source == "secret.links" && keep.is_some_and(|k| !k.1)) {
+            continue;
+        }
+        let sources = match keep {
+            None => format!(", acl_sources:['{source}']"),
+            Some(_) => String::new(),
+        };
+        run(&db, &format!("MATCH (a:Item {{entity_id:'{a}'}}), (b:Item {{entity_id:'{b}'}}) CREATE (a)-[:NEXT {{w:1{sources}}}]->(b)"));
+    }
+    run(
+        &db,
+        "CREATE FULLTEXT INDEX item_names FOR (n:Item) ON EACH [n.name]",
+    );
+    db.build_pending_indexes().unwrap();
+    (d, db)
+}
+
+/// Every construct that walks the graph, for every kind of reader. The answer must be the one
+/// an unrestricted reader gets from a graph that never held the hidden nodes and
+/// relationships: so no count, order, length, score or error can show them.
+#[test]
+fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
+    let (_d, db) = matrix_graph(None);
+    let scope = || {
+        Some(TableScope {
+            names: vec!["secret.links".into(), "secret.items".into()],
+            allow: false,
+        })
+    };
+    let reader = |who: &str, connectors: Option<&[&str]>, scoped: bool| ReadVisibility {
+        principals: vec![who.into()],
+        allowed_connectors: connectors.map(|c| c.iter().map(|s| s.to_string()).collect()),
+        table_scope: if scoped { scope() } else { None },
+        ..Default::default()
+    };
+    let all = |principals: &[&str], scoped: bool| ReadVisibility {
+        allow_all: true,
+        principals: principals.iter().map(|s| s.to_string()).collect(),
+        table_scope: if scoped { scope() } else { None },
+        ..Default::default()
+    };
+    // (reader, visibility, nodes it may see, whether it sees `secret.links`)
+    let profiles: Vec<(&str, ReadVisibility, &[&str], bool)> = vec![
+        ("no access", reader("nobody", None, false), &[], true),
+        (
+            "deny all",
+            ReadVisibility {
+                deny_all: true,
+                ..reader("carla", None, false)
+            },
+            &[],
+            true,
+        ),
+        (
+            "no connector allowed",
+            reader("carla", Some(&[]), false),
+            &[],
+            true,
+        ),
+        (
+            "one connector of two",
+            reader("carla", Some(&["c1"]), false),
+            &["n1", "n4", "n6", "n7", "n8"],
+            true,
+        ),
+        (
+            "a deny and a hidden middle",
+            reader("carla", None, false),
+            &["n1", "n3", "n4", "n6", "n7", "n8"],
+            true,
+        ),
+        (
+            "table scope",
+            reader("carla", None, true),
+            &["n1", "n3", "n4", "n6", "n7"],
+            false,
+        ),
+        (
+            "one connector and table scope",
+            reader("carla", Some(&["c1"]), true),
+            &["n1", "n4", "n6", "n7"],
+            false,
+        ),
+        (
+            "allow_all",
+            all(&[], false),
+            &["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8"],
+            true,
+        ),
+        (
+            "allow_all with a deny",
+            all(&["carla"], false),
+            &["n1", "n2", "n3", "n4", "n6", "n7", "n8"],
+            true,
+        ),
+        (
+            "allow_all with a table scope",
+            all(&[], true),
+            &["n1", "n2", "n3", "n4", "n5", "n6", "n7"],
+            false,
+        ),
+    ];
+    let queries = [
+        // Reads and predicates.
+        "MATCH (a:Item)-[r:NEXT]->(b) RETURN a.name, r.w, b.name",
+        "MATCH (a:Item)--(b) RETURN a.name, count(b)",
+        "MATCH (a:Item) WHERE (a)-[:NEXT]->() RETURN a.name",
+        "MATCH (a:Item) WHERE NOT (a)-[:NEXT]->()-[:NEXT]->() RETURN a.name",
+        "MATCH (a:Item) RETURN a.name, outDegree(a), inDegree(a), outDegree(a, 'NEXT')",
+        "MATCH (b:Item {entity_id:'n4'}) WHERE (:Item)-[:NEXT]->(b) RETURN b.name",
+        // EXISTS, COUNT, COLLECT.
+        "MATCH (a:Item) WHERE EXISTS { (a)-[:NEXT]->(b) } RETURN a.name",
+        "MATCH (a:Item) WHERE EXISTS { (a)-[:NEXT]->()-[:NEXT]->(:Item {entity_id:'n4'}) } RETURN a.name",
+        "MATCH (a:Item) RETURN a.name, EXISTS { MATCH (a)-[r:NEXT]->(b) WHERE b.name ENDS WITH '2' OR b.name ENDS WITH '5' }",
+        "RETURN EXISTS { (:Item {entity_id:'n2'}) }, EXISTS { (:Item {entity_id:'n5'}) }",
+        "MATCH (a:Item) RETURN a.name, COUNT { (a)-[:NEXT]->() }, COUNT { (a)<-[:NEXT]-() }",
+        "RETURN COUNT { (:Item) }, COUNT { ()-[:NEXT]->() }, COUNT { MATCH (a)-[:NEXT*1..3]->(b) RETURN a, b }",
+        "MATCH (a:Item) RETURN a.name, COLLECT { MATCH (a)-[:NEXT]->(b) RETURN b.name ORDER BY b.name }",
+        "RETURN COLLECT { MATCH (b:Item) RETURN b.name ORDER BY b.name DESC LIMIT 3 }",
+        // Pattern comprehension.
+        "MATCH (a:Item) RETURN a.name, list.sort([(a)-[:NEXT]->(b) | b.name])",
+        "MATCH (a:Item) RETURN a.name, size([(a)-[:NEXT]->()-[:NEXT]->(c) | c])",
+        "MATCH (a:Item) RETURN a.name, size([p = (a)-[:NEXT*1..3]->(c) | p])",
+        // CALL {}.
+        "MATCH (a:Item) CALL { WITH a MATCH (a)-[:NEXT]->(b) RETURN count(b) AS c } RETURN a.name, c",
+        "CALL { MATCH (a:Item) RETURN a.name AS n UNION MATCH ()-[:NEXT]->(b) RETURN b.name AS n } RETURN n",
+        "MATCH (a:Item) CALL { WITH a OPTIONAL MATCH (a)-[:NEXT]->(b)-[:NEXT]->(c) RETURN c.name AS c ORDER BY c LIMIT 1 } RETURN a.name, c",
+        // Variable length.
+        "MATCH (a:Item {entity_id:'n1'})-[:NEXT*1..3]->(b) RETURN b.name",
+        "MATCH p = (a:Item)-[:NEXT*2..3]->(b) RETURN [n IN nodes(p) | n.name], length(p)",
+        "MATCH (a:Item {entity_id:'n1'})-[:NEXT*0..2]-(b) RETURN b.name",
+        "MATCH (a:Item {entity_id:'n1'}) RETURN EXISTS { (a)-[:NEXT*2..2]->(:Item {entity_id:'n4'}) }",
+        // Shortest paths.
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item) WHERE a <> b MATCH p = shortestPath((a)-[:NEXT*..5]->(b)) RETURN b.name, length(p)",
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item {entity_id:'n4'}) MATCH p = allShortestPaths((a)-[:NEXT*..5]->(b)) RETURN [n IN nodes(p) | n.name]",
+        "MATCH (a:Item {entity_id:'n3'}), (b:Item {entity_id:'n1'}) MATCH p = shortestPath((a)-[:NEXT*..5]-(b)) RETURN length(p), [n IN nodes(p) | n.name]",
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item {entity_id:'n6'}) RETURN length(shortestPath((a)-[:NEXT*..5]->(b)))",
+        // algo.*
+        "CALL algo.WCC() YIELD node, componentId WITH componentId, count(node) AS c RETURN c",
+        "CALL algo.pageRank('Item', 'NEXT') YIELD node, score RETURN node.name, round(score * 1000)",
+        "CALL algo.labelPropagation() YIELD node, communityId WITH communityId, count(node) AS c RETURN c",
+        "CALL algo.betweenness() YIELD node, score RETURN node.name, round(score * 1000)",
+        "CALL algo.HarmonicCentrality() YIELD node, score, reachable RETURN node.name, round(score * 1000), reachable",
+        "CALL algo.MSF() YIELD nodes, edges RETURN size(nodes), size(edges)",
+        "MATCH (a:Item {entity_id:'n1'}) CALL algo.BFS(a, 0, 'NEXT') YIELD nodes, edges RETURN list.sort([n IN nodes | n.name]), size(edges)",
+        "MATCH (a:Item {entity_id:'n1'}) CALL algo.BFS(a, 1, null) YIELD nodes RETURN list.sort([n IN nodes | n.name])",
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item {entity_id:'n4'}) CALL algo.SPpaths({sourceNode:a, targetNode:b, relTypes:['NEXT'], maxLen:4, pathCount:0}) YIELD path, pathWeight RETURN [n IN nodes(path) | n.name], pathWeight",
+        "MATCH (a:Item {entity_id:'n1'}) CALL algo.SSpaths({sourceNode:a, relTypes:['NEXT'], maxLen:3, pathCount:20}) YIELD path RETURN [n IN nodes(path) | n.name]",
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item {entity_id:'n6'}) CALL algo.maxFlow({sourceNodes:[a], targetNodes:[b], relationshipTypes:['NEXT'], capacityProperty:'w'}) YIELD maxFlow, nodes RETURN maxFlow, list.sort([n IN nodes | n.name])",
+        // Full-text.
+        "CALL db.idx.fulltext.queryNodes('Item', 'alpha') YIELD node, score RETURN node.name, score",
+        "CALL db.index.fulltext.queryNodes('item_names', 'alpha', {limit: 2}) YIELD node, score RETURN score",
+        "CALL db.index.fulltext.queryNodes('item_names', 'n2 n5') YIELD node, score RETURN node.name, score",
+    ];
+    let everyone = ReadVisibility {
+        allow_all: true,
+        ..Default::default()
+    };
+    let mut wrong = vec![];
+    for (who, visibility, nodes, links) in &profiles {
+        let (_m, mirror) = matrix_graph(Some((nodes, *links)));
+        for q in queries {
+            let (got, want) = (
+                read_with(&db, visibility, q).map(names),
+                read_with(&mirror, &everyone, q).map(names),
+            );
+            if got != want {
+                wrong.push(format!("{who}: {q}\n   got {got:?}\n  want {want:?}"));
+            }
+            if *who == "allow_all" {
+                if let Err(e) = &want {
+                    wrong.push(format!("the query itself fails: {q}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
