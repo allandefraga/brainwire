@@ -70,6 +70,13 @@ brainwire cypher --database "$graph_dir/graph" \
       <p>Um adaptador MCP opcional permite que agentes consultem nós, vizinhos e fontes, ou filtrem IDs explícitos por texto. Ele usa as permissões de um leitor em um grafo configurado. <a href="https://allandefraga.github.io/brainwire/guides/agent-mcp.pt-BR.html">Configurar MCP →</a></p>
       <p><strong>Grafos virtuais.</strong> Consulte com Cypher tabelas em DuckDB, DuckLake, Parquet ou Delta (inclusive tabelas do Databricks lidas direto do storage e exportações do Redshift via <code>UNLOAD</code>) sem copiar os dados, ou as tabelas Delta do Unity Catalog e do Microsoft Fabric (OneLake) no lugar, ou leia ao vivo um cluster Redshift ou um SQL warehouse do Databricks, com filtros, chaves e agregações de uma tabela enviados ao warehouse. Cada transação lê um snapshot fixo, e as permissões de cada leitor valem linha a linha. Um cache local opcional acelera as travessias, e <code>vgraph materialize</code> copia o grafo para o armazenamento nativo. <a href="index.html#virtual" hreflang="en">Grafos virtuais →</a></p>
       <p><strong>Grafos híbridos.</strong> Combine dados locais e tabelas virtuais por uma chave compartilhada. Consulte o plano com <code>EXPLAIN</code>.</p>
+      <p><strong>Consultas Cypher.</strong> Subconsultas, datas e algoritmos de grafo funcionam. Exemplos:</p>
+      <pre><code>MATCH (a:Page) WHERE EXISTS { (a)-[:LINK]-&gt;(b) WHERE b.score &gt; 1 } RETURN a
+
+MATCH (c:Contract) WHERE date(c.ends_at) &lt; date() + duration('P30D') RETURN c.name
+
+MATCH (a:Page {entity_id: 'home'}) CALL algo.BFS(a, 2, null) YIELD nodes RETURN nodes</code></pre>
+      <p>Um nó tem um só rótulo. Uma data não é gravada como propriedade: grave o texto com <code>toString()</code>. Fusos horários só por deslocamento, como <code>-03:00</code>. <a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md" hreflang="en">Cypher suportado →</a></p>
       <p><strong>Busca textual.</strong> Índices BM25 sobre propriedades de nós, com a sintaxe do Neo4j, respeitando o snapshot e a visibilidade de cada leitor. <a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md" hreflang="en">Guia de busca textual →</a></p>
     </section>
 

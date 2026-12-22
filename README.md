@@ -28,7 +28,7 @@ before a write is acknowledged.
 
 **Look elsewhere when** you need automatic failover (the standard deployment is
 one instance; the three-voter replication is experimental), full Cypher
-(subqueries, `LOAD CSV` and temporal properties are not supported), native vector
+(`LOAD CSV`, `FOREACH`, writes inside subqueries, temporal properties and nodes with several labels are not supported), native vector
 search, or history with `AS OF` reads. See [Current limits](#current-limits).
 
 > **v0.45.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
