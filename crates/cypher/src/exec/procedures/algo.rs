@@ -12,6 +12,7 @@ use brainwire_core::{
 use brainwire_store::graph as store;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::rc::Rc;
 use val::{PathVal, Val};
 
 type Map = BTreeMap<String, Val>;
@@ -148,20 +149,42 @@ struct Edge {
     to: usize,
 }
 /// The visible subgraph: nodes in id order, relationships with both ends in it.
-struct Net {
+pub(in crate::exec) struct Net {
     ids: Vec<NodeId>,
     edges: Vec<Edge>,
     out: Vec<Vec<usize>>,
     inn: Vec<Vec<usize>>,
 }
 
+/// What defines a projection: the labels, the types and the two size limits.
+type Projection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>, usize, usize);
+
+/// The last projection loaded, for a CALL that runs once per row, with the bytes retained
+/// for it. Kept only when the query budget has room.
+#[derive(Default)]
+pub(in crate::exec) struct KeptNet(std::cell::RefCell<Option<(Projection, Rc<Net>, usize)>>);
+
+impl KeptNet {
+    pub(in crate::exec) fn clear(&self, budget: &Budget<'_>) {
+        if let Some((_, net, credit)) = self.0.take() {
+            drop(net);
+            budget.release_cache(credit);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn load(
     ctx: &Context<'_, '_>,
     who: &str,
     map: &Map,
-    labels: Option<Vec<TypeId>>,
-    types: Option<Vec<EdgeTypeId>>,
-) -> Result<Net, ExecError> {
+    mut labels: Option<Vec<TypeId>>,
+    mut types: Option<Vec<EdgeTypeId>>,
+) -> Result<Rc<Net>, ExecError> {
     let max_nodes = count(map, "maxNodes", 100_000, 1_000_000)?;
     let max_edges = count(map, "maxRelationships", 1_000_000, 10_000_000)?;
     if max_nodes == 0 || max_edges == 0 {
@@ -174,6 +197,45 @@ fn load(
             }
         )));
     }
+    if let Some(labels) = &mut labels {
+        labels.sort_unstable();
+    }
+    if let Some(types) = &mut types {
+        types.sort_unstable();
+    }
+    let projection = (labels, types, max_nodes, max_edges);
+    let kept = ctx.cache.map(|cache| &cache.7);
+    if let Some(kept) = kept {
+        if let Some((found, net, _)) = &*kept.0.borrow() {
+            if *found == projection {
+                return Ok(Rc::clone(net));
+            }
+        }
+        kept.clear(ctx.budget);
+    }
+    let (net, bytes) = {
+        let _scope = ctx.budget.scope();
+        let net = Rc::new(read(ctx, who, &projection)?);
+        let bytes = net.ids.len() * 128 + net.edges.len() * 96;
+        (net, bytes)
+    };
+    match kept {
+        Some(kept) if ctx.budget.try_retain_cache(bytes, 0)? => {
+            *kept.0.borrow_mut() = Some((projection, Rc::clone(&net), bytes));
+        }
+        _ => ctx.budget.charge(bytes)?,
+    }
+    Ok(net)
+}
+
+fn read(
+    ctx: &Context<'_, '_>,
+    who: &str,
+    (labels, types, max_nodes, max_edges): &Projection,
+) -> Result<Net, ExecError> {
+    #[cfg(test)]
+    LOADS.with(|n| n.set(n.get() + 1));
+    let (max_nodes, max_edges) = (*max_nodes, *max_edges);
     let mut ids = Vec::new();
     for ty in &ctx.catalog.node_types {
         if labels.as_ref().is_some_and(|l| !l.contains(&ty.id)) {
@@ -304,7 +366,9 @@ fn page_rank(
         pairs.into_iter().map(|(a, b)| (a, b, 1.0)),
     )
     .map_err(sparse)?;
-    let ranks = matrix.pagerank_until(100, 0.85, 1e-4).map_err(sparse)?;
+    let ranks = matrix
+        .pagerank_with_check(100, 0.85, 1e-4, || ctx.budget.check_deadline().is_err())
+        .map_err(sparse)?;
     net.ids
         .iter()
         .zip(ranks.scores)
@@ -677,10 +741,10 @@ fn paths(
         Some("both") => &[Cf::Out, Cf::In],
         Some(_) => return Err(semantic("relDirection must be outgoing, incoming or both")),
     };
-    if !graph::visible(ctx, source)?
-        || target.is_some_and(|t| graph::visible(ctx, t).ok() != Some(true))
-    {
-        return Ok(vec![]);
+    for end in std::iter::once(source).chain(target) {
+        if !graph::visible(ctx, end)? {
+            return Ok(vec![]);
+        }
     }
     let mut heap = BinaryHeap::new();
     heap.push(Partial {
@@ -1004,4 +1068,62 @@ fn max_flow(
         Val::List(flows),
         num(total),
     ])?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brainwire_store::db::{Resources, StoreConfig};
+
+    #[test]
+    fn a_call_after_a_match_loads_each_projection_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        db.apply_ontology(
+            &serde_json::from_value(serde_json::json!({
+                "version": "1",
+                "nodes": [{"label":"A"}, {"label":"B"}],
+                "edges": [{"type":"T","from":{"label":"A"},"to":{"label":"A"}}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let run = |q: &str| {
+            LOADS.with(|n| n.set(0));
+            let rows = execute(&db, q, &BTreeMap::new())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .rows;
+            (
+                LOADS.with(|n| n.get()),
+                rows.first().cloned().unwrap_or_default(),
+            )
+        };
+        run("UNWIND range(1, 50) AS i CREATE (:A {entity_id: toString(i)})");
+        run("MATCH (a:A {entity_id:'1'}), (b:A {entity_id:'2'}) CREATE (a)-[:T]->(b)");
+        let rows = |n: i64| vec![Out::Value(Value::Int(n))];
+        for call in [
+            "algo.WCC()",
+            "algo.pageRank('A', 'T')",
+            "algo.pageRank(null, null)",
+            "algo.labelPropagation({nodeLabels:['A', 'B'], relationshipTypes:['T']})",
+            "algo.betweenness({samplingSeed: 7})",
+            "algo.HarmonicCentrality()",
+        ] {
+            let q = format!("MATCH (a:A) CALL {call} YIELD node RETURN count(node)");
+            assert_eq!(run(&q), (1, rows(2500)), "{call}");
+        }
+        assert_eq!(
+            run("MATCH (a:A) CALL algo.MSF() YIELD nodes RETURN count(nodes)"),
+            (1, rows(50 * 49))
+        );
+        assert_eq!(
+            run("MATCH (a:A), (b:A {entity_id:'2'}) WHERE a <> b CALL algo.maxFlow({sourceNodes:[a], targetNodes:[b], relationshipTypes:['T']}) YIELD maxFlow RETURN count(maxFlow)"),
+            (1, rows(49))
+        );
+        // Another projection is another graph.
+        assert_eq!(
+            run("UNWIND ['A', 'A', 'B', 'B'] AS l CALL algo.pageRank(l, null) YIELD node RETURN count(node)"),
+            (2, rows(100))
+        );
+    }
 }

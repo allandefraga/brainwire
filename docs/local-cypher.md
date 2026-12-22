@@ -452,6 +452,9 @@ graph for each row they follow, so call them first or once.
   in another order.
 - `edgeFlows` are floats and `maxFlow` an integer when whole, as FalkorDB's.
 - A relationship that lacks the numeric property a call needs is an error, never a zero.
+- After a `MATCH` the call runs once per row. The visible graph is loaded once for calls
+  with the same labels, types and limits, when the query budget has room to keep it.
+  The algorithm itself still runs for each row.
 - `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
   undeclared property is stored in the row, and finding its name would scan the graph.
 - Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`

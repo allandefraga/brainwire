@@ -1082,7 +1082,10 @@ fn text_holds(out: &Out, needle: &str) -> bool {
 #[test]
 fn no_function_or_operator_writes_an_entity_as_text_or_shows_a_reserved_name() {
     let (_d, db) = items();
-    run(&db, "CREATE (:Item {entity_id:'a', name:'marker'}), (:Item {entity_id:'b', name:'marker'})");
+    run(
+        &db,
+        "CREATE (:Item {entity_id:'a', name:'marker'}), (:Item {entity_id:'b', name:'marker'})",
+    );
     run(&db, "MATCH (a:Item {entity_id:'a'}), (b:Item {entity_id:'b'}) CREATE (a)-[:NEXT {at:'marker', acl_sources:['t.hush']}]->(b)");
     for id in ["a", "b"] {
         run(&db, &format!("CALL db.setNodeAcl({{label:'Item',entityId:'{id}',allow:['hush'],deny:['hush2'],connectorIds:['hush3'],sources:['t.hush']}}) YIELD updated RETURN updated"));
@@ -1209,5 +1212,116 @@ fn no_function_or_operator_writes_an_entity_as_text_or_shows_a_reserved_name() {
         "MATCH ()-[r:NEXT]->() SET r.ACL_Note = 'x'",
     ] {
         assert!(fails(&db, q).contains("reserved"), "{q}");
+    }
+}
+
+/// Names a client writes in its own code: changing one breaks it.
+#[test]
+fn names_a_client_depends_on_stay_the_same() {
+    let (_d, db) = diamond();
+    let a = "MATCH (a:Item {name:'a'}), (d:Item {name:'d'}) ";
+    for (q, want) in [
+        // Path searches say relTypes; whole-graph algorithms say relationshipTypes.
+        ("CALL algo.SPpaths({sourceNode:a, targetNode:d, relTypes:['NEXT'], maxLen:4, pathCount:1}) YIELD path, pathWeight, pathCost RETURN length(path), pathWeight", "2|2"),
+        ("CALL algo.SSpaths({sourceNode:a, relTypes:['NEXT'], maxLen:1, pathCount:9}) YIELD path, pathWeight, pathCost RETURN count(path)", "2"),
+        ("CALL algo.maxFlow({sourceNodes:[a], targetNodes:[d], relationshipTypes:['NEXT'], capacityProperty:'w'}) YIELD nodes, edges, edgeFlows, maxFlow RETURN maxFlow", "3"),
+        ("CALL algo.WCC({nodeLabels:['Item'], relationshipTypes:['NEXT']}) YIELD node, componentId RETURN count(node), count(DISTINCT componentId)", "4|1"),
+        ("CALL algo.labelPropagation({nodeLabels:['Item'], relationshipTypes:['NEXT'], maxIterations:3}) YIELD node, communityId RETURN count(node)", "4"),
+        ("CALL algo.betweenness({nodeLabels:['Item'], relationshipTypes:['NEXT'], samplingSize:9, samplingSeed:1}) YIELD node, score RETURN count(score)", "4"),
+        ("CALL algo.HarmonicCentrality({nodeLabels:['Item'], relationshipTypes:['NEXT']}) YIELD node, score, reachable RETURN max(reachable)", "3"),
+        ("CALL algo.MSF({nodeLabels:['Item'], relationshipTypes:['NEXT'], weightAttribute:'w', objective:'minimize'}) YIELD edges, nodes RETURN size(edges), size(nodes)", "3|4"),
+        // Positional: algo.pageRank(label, type) and algo.BFS(node, depth, type).
+        ("CALL algo.pageRank('Item', 'NEXT') YIELD node, score RETURN count(node)", "4"),
+        ("CALL algo.pageRank(null, null) YIELD node, score RETURN count(node)", "5"),
+        ("CALL algo.BFS(a, 1, 'NEXT') YIELD nodes, edges RETURN size(nodes), size(edges)", "2|2"),
+        ("CALL algo.BFS(a, 0, null) YIELD nodes, edges RETURN size(nodes)", "0"),
+        ("CALL algo.BFS(a, -1, 'NEXT') YIELD nodes, edges RETURN size(nodes)", "3"),
+        // CALL ... YIELD after a MATCH also takes WHERE and an alias.
+        ("CALL algo.WCC() YIELD node AS n WHERE n.name = a.name RETURN n.name, d.name", "a|d"),
+    ] {
+        let got = names(run(&db, &format!("{a}{q}")));
+        assert_eq!(got, [want], "{q}");
+    }
+    for (q, wrong) in [
+        ("CALL algo.SPpaths({sourceNode:a, targetNode:d, relationshipTypes:['NEXT']}) YIELD path RETURN path", "relationshipTypes"),
+        ("CALL algo.WCC({relTypes:['NEXT']}) YIELD node RETURN node", "relTypes"),
+    ] {
+        let error = fails(&db, &format!("{a}{q}"));
+        assert!(error.contains("unknown option") && error.contains(wrong), "{error}");
+    }
+    let out = execute(
+        &db,
+        "CALL dbms.components() YIELD name, versions, edition RETURN name, versions, edition",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    assert_eq!(out.fields, ["name", "versions", "edition"]);
+    assert_eq!(
+        table(out.rows),
+        [[
+            "Brainwire".to_string(),
+            format!("[{}]", env!("CARGO_PKG_VERSION")),
+            "community".to_string()
+        ]]
+    );
+}
+
+#[test]
+fn the_deadline_holds_through_union_call_and_algorithms() {
+    use brainwire_cypher::{execute_with_limits, ExecError, ExecutionLimits};
+    use std::time::{Duration, Instant};
+    let (_d, db) = items();
+    run(
+        &db,
+        "UNWIND range(1, 150) AS i CREATE (:Item {entity_id: toString(i), name: toString(i)})",
+    );
+    run(
+        &db,
+        "MATCH (a:Item), (b:Item) WHERE a <> b CREATE (a)-[:NEXT {w: 1}]->(b)",
+    );
+    let slow = "UNWIND range(1, 100000) AS x UNWIND range(1, 100000) AS y";
+    let pair = "MATCH (a:Item {entity_id:'1'}), (b:Item {entity_id:'2'})";
+    let queries = [
+        format!("RETURN 1 AS n UNION {slow} RETURN count(*) AS n"),
+        format!("{slow} RETURN count(*) AS n UNION ALL RETURN 1 AS n"),
+        format!("CALL {{ {slow} RETURN count(*) AS n }} RETURN n"),
+        format!("UNWIND [1, 2] AS i CALL {{ WITH i {slow} WITH i, x WHERE x < 0 RETURN x }} RETURN x"),
+        format!("CALL {{ RETURN 1 AS n UNION {slow} RETURN count(*) AS n }} RETURN n"),
+        format!("RETURN COUNT {{ {slow} RETURN x }} AS n"),
+        "MATCH (a:Item)-[:NEXT*4..4]->(b) RETURN count(*)".into(),
+        "MATCH (a:Item), (b:Item) WHERE (a)-[:NEXT*5..5]->(b:Other) RETURN count(*)".into(),
+        // Each algorithm is called for ever, so only the deadline can end the query.
+        format!("{slow} CALL algo.WCC() YIELD node RETURN count(*)"),
+        format!("{slow} CALL algo.pageRank(null, null) YIELD node RETURN count(*)"),
+        format!("{slow} CALL algo.labelPropagation() YIELD node RETURN count(*)"),
+        format!("{slow} CALL algo.betweenness() YIELD node RETURN count(*)"),
+        format!("{slow} CALL algo.HarmonicCentrality() YIELD node RETURN count(*)"),
+        format!("{slow} CALL algo.MSF() YIELD nodes RETURN count(*)"),
+        format!("{pair} {slow} CALL algo.BFS(a, -1, null) YIELD nodes RETURN count(*)"),
+        format!("{pair} {slow} CALL algo.maxFlow({{sourceNodes:[a], targetNodes:[b], relationshipTypes:['NEXT'], capacityProperty:'w'}}) YIELD maxFlow RETURN count(*)"),
+        // These never end by themselves on a dense graph.
+        format!("{pair} CALL algo.SPpaths({{sourceNode:a, targetNode:b, pathCount:1000000}}) YIELD path RETURN count(*)"),
+        format!("{pair} CALL algo.SSpaths({{sourceNode:a, pathCount:1000000}}) YIELD path RETURN count(*)"),
+    ];
+    for q in queries {
+        let started = Instant::now();
+        let result = execute_with_limits(
+            &db,
+            &q,
+            &BTreeMap::new(),
+            ExecutionLimits {
+                memory_bytes: 1 << 30,
+                timeout: Some(Duration::from_millis(150)),
+            },
+        );
+        assert!(
+            matches!(result, Err(ExecError::TimedOut)),
+            "{q}: {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{q}: {:?}",
+            started.elapsed()
+        );
     }
 }

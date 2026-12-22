@@ -290,6 +290,8 @@ struct NodeCache(
     /// The owner an edge scan is positioned on, and whether a property of an owner was read
     /// by a point read: the scan then brings the owners' rows along (into the first field).
     std::cell::Cell<(Option<NodeId>, bool)>,
+    /// The projection the last whole-graph `algo.*` call loaded.
+    procedures::KeptNet,
 );
 
 impl NodeCache {
@@ -301,6 +303,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
         )

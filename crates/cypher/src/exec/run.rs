@@ -337,6 +337,7 @@ fn clear_caches(env: &Env<'_>) {
     env.cache.2.borrow_mut().clear();
     env.cache.5.borrow_mut().0 = None;
     env.cache.6.take();
+    env.cache.7.clear(env.budget);
     env.budget.release_cache(env.cache.3.take());
 }
 
@@ -524,6 +525,7 @@ pub(super) fn stream(
             slots,
             where_,
         } => {
+            let _scope = ctx.budget.scope();
             for produced in procedures::run_in_row(name, args, yields, ctx, &row)? {
                 let mut next = row.clone();
                 for (item, slot) in yields.iter().zip(slots) {

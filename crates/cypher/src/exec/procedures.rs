@@ -5,6 +5,7 @@ use brainwire_store::graph::{
     sparse_projection_with_visibility_and_control, ProjectionError, ProjectionOptions,
 };
 mod algo;
+pub(super) use algo::KeptNet;
 mod falkor;
 mod fulltext;
 mod knowledge;
