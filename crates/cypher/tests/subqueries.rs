@@ -346,6 +346,17 @@ fn call_subqueries_join_their_rows_to_the_outer_row() {
         "MATCH (a:P {n:1}) CALL { WITH a MATCH (a)-->(b) RETURN count(b) AS c } SET a.n = 100 + c",
     );
     check(&db, "MATCH (a:P {entity_id:'p1'}) RETURN a.n", &["102"]);
+    // The value reads the merged node and the relationship just written.
+    check(
+        &db,
+        "MATCH (b:P {n:6}) MERGE (a:P {entity_id:'p1'}) MERGE (a)-[:T]->(b) SET a.n = COUNT { (a)-->() } RETURN a.n",
+        &["3"],
+    );
+    check(
+        &db,
+        "MERGE (a:P {entity_id:'p1'}) SET a.n = COUNT { (a)-->() } + 1 RETURN a.n",
+        &["4"],
+    );
 }
 
 #[test]
