@@ -47,6 +47,12 @@ pub const MAX_EXPR_DEPTH: usize = 1024;
 /// Upper bound accepted for a variable-length relationship.
 pub const MAX_VAR_LENGTH: u32 = 64;
 
+/// Whether evaluating `e` twice could give two answers (a chained comparison evaluates its middle once).
+fn nondeterministic(e: &Expr) -> bool {
+    matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"))
+        || e.children().into_iter().any(nondeterministic)
+}
+
 struct ParsedExpr {
     expr: Expr,
     depth: usize,
@@ -1076,8 +1082,11 @@ impl<'a> Parser<'a> {
 
     fn parse_cmp(&mut self) -> Result<ParsedExpr, ParseError> {
         let mut left = self.parse_additive()?;
+        // Right operand of the comparison just parsed: `a < b < c` is `a < b AND b < c`.
+        let mut chain: Option<Expr> = None;
         loop {
             let offset = self.current_span().0;
+            let prev = chain.take();
             if self.check_keyword("IS") {
                 self.advance();
                 let negated = self.eat_keyword("NOT");
@@ -1144,11 +1153,22 @@ impl<'a> Parser<'a> {
             };
             self.advance();
             let right = self.parse_additive()?;
-            left = self.wrap(
-                &[left.depth, right.depth],
-                offset,
-                Expr::Cmp(Box::new(left.expr), op, Box::new(right.expr)),
-            )?;
+            let rhs = right.expr.clone();
+            let expr = match prev {
+                None => Expr::Cmp(Box::new(left.expr), op, Box::new(right.expr)),
+                Some(mid) => {
+                    if nondeterministic(&mid) {
+                        return Err(self.error_at(
+                            offset,
+                            "a chained comparison cannot have a random value in the middle",
+                        ));
+                    }
+                    let next = Expr::Cmp(Box::new(mid), op, Box::new(right.expr));
+                    Expr::And(Box::new(left.expr), Box::new(next))
+                }
+            };
+            chain = Some(rhs);
+            left = self.wrap(&[left.depth, right.depth], offset, expr)?;
         }
     }
 
