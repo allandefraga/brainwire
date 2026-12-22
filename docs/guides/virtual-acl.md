@@ -32,7 +32,7 @@ ROW    = allow ∩ principals ≠ ∅
 ENTRY  = (no allowed_connectors) OR connector_ids ∩ allowed_connectors ≠ ∅
          (empty connector_ids: passes unless entry_strict)
 OPEN   = connector_ids ≠ ∅ AND connector_ids ⊆ open_connectors
-TABLES = (no table_scope) OR (sources ≠ ∅ AND EVERY table in sources is readable)
+TABLES = (no table_scope) OR (sources ≠ ∅ AND ANY table in sources is readable)
 ```
 
 A document row (a `knowledge-doc:` token in `allow`, a `doc_props__` source, or
@@ -45,10 +45,10 @@ A reader may carry `table_scope: {names: [...], allow: bool}` in
 `brainwire_visibility`: `allow: true` reads only `names`, `allow: false`
 every table but `names`. Each node's tables are its ACL `sources` (stored with
 `db.setNodeAcl(..., sources: [...])`, or a virtual label's `sources` field,
-usually a constant naming its table). A node is readable only when **every**
-one of its tables is: a node merged from an allowed and a blocked table is
-hidden whole, since its properties may come from the blocked one (fail-closed;
-per-property hiding is not implemented). `*` (untracked) is never a table, and
+usually a constant naming its table). A node is readable when **any** of its
+tables is: a node merged from an allowed and a blocked table is shown with all
+its properties, including those the blocked table wrote (per-property hiding is
+not implemented). A virtual row has one table, so a blocked table hides it. `*` (untracked) is never a table, and
 a node without tables is hidden while the scope restricts anything. Names
 compare in one canonical form on both sides (spaces trimmed, `"` and backtick
 quoting dropped, `/` read as `.`, lower case), so `fabric/s/atendente` and
