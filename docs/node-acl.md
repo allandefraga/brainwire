@@ -17,8 +17,8 @@ Add `node_visibility` to a service principal in the protected auth policy:
   "graphs":{"tickets":"read"},
   "instance_admin":false,
   "node_visibility":{
-    "principals":["user:zendesk-main:alice"],
-    "allowed_connectors":["zendesk-main"],
+    "principals":["user:ticket-source:alice"],
+    "allowed_connectors":["ticket-source"],
     "open_connectors":[],
     "entry_strict":true,
     "knowledge_grants":[]
@@ -88,8 +88,7 @@ For a reader with a visibility policy, evaluate the following rules in order.
 Comparisons are exact; canonicalization belongs to the trusted claim/stamp
 producer. Lists cap at 5000 nonempty strings of at most 256 UTF-8 bytes; node ACL
 encoding caps at 8 MiB. Knowledge grant syntax is `knowledge-doc:` plus 64
-lowercase hex characters. external application's larger grant limits are not yet supported;
-oversized claims fail closed.
+lowercase hex characters. Larger claims are not supported: oversized claims fail closed.
 
 ## Enforcement and mutations
 
@@ -107,8 +106,8 @@ policy, including `allow_all: true`, forbids mutations:
 
 ```cypher
 CALL db.setNodeAcl({label:'Ticket',entityId:'t-42',
-                   allow:['user:zendesk-main:alice'],deny:[],
-                   connectorIds:['zendesk-main'],sources:['tickets']})
+                   allow:['user:ticket-source:alice'],deny:[],
+                   connectorIds:['ticket-source'],sources:['tickets']})
 YIELD updated RETURN updated
 ```
 

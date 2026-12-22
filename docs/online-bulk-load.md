@@ -3,8 +3,8 @@
 Load a large first batch of nodes and relationships into a running server
 without transactional writes. A client opens a session, streams rows in
 batches, and publishes. Publish ingests the rows with the store's SST bulk
-loader, several times faster than `MERGE`, and the result is the same data,
-including node ACLs.
+loader, and the result is the same data `MERGE` would write, including node
+ACLs.
 
 Instance admins only (or a server without authentication); others get
 `Neo.ClientError.Security.Forbidden`. Each call is one statement made of a single
@@ -41,6 +41,11 @@ the client's request completes normally, with no error after the swap.
 ## Example
 
 ```cypher
+// once, on an empty database (see "Before you start")
+CALL db.createLabel('Customer');
+CALL db.createLabel('Order');
+CALL db.createRelationshipType('PLACED', 'Customer', 'Order');
+
 CALL db.bulk.begin(['Customer', 'Order'], ['PLACED']) YIELD session;
 // session = 'b7f3...'
 
@@ -83,7 +88,8 @@ sequenceDiagram
 
 - The labels and relationship types must hold no data yet. `begin` refuses
   otherwise and names the one that does. Declare them first with
-  [`db.createLabel` and `db.createRelationshipType`](online-catalog.md).
+  [`db.createLabel('L')` and `db.createRelationshipType('T', 'FromLabel', 'ToLabel')`](online-catalog.md)
+  (the relationship call needs its two end labels).
 - No loaded label may have a full-text index. Create it after the load.
 - The store must be standalone, without the request ledger.
 - One session per database at a time. A second `begin` names the first.
