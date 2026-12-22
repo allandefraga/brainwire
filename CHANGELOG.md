@@ -17,6 +17,8 @@
   do not.
 - **Size limits for virtual-graph queries.** One part of a query (between `UNION`s) is refused
   above 1000 clauses, 128 patterns or 64 relationships.
+- **Dependencies with published advisories updated:** serde_json, rustls, rustls-webpki,
+  libz-sys, tokio and rustix, each to its patch release.
 - **Containers run with fewer rights.** The Compose and Swarm profiles use a read-only root
   filesystem, drop all capabilities and set `no-new-privileges`. A data volume the server
   cannot write to is refused with the user it needs (UID 10001).
