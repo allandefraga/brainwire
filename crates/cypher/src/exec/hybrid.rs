@@ -1948,7 +1948,7 @@ fn virtual_pattern(run: &Run, catalog: &Catalog, p: &Pattern) -> bool {
         })
 }
 
-fn predicate_refusal() -> ExecError {
+pub(super) fn predicate_refusal() -> ExecError {
     unsupported("EXISTS, pattern predicates and subqueries with a virtual part")
 }
 

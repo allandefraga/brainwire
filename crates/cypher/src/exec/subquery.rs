@@ -167,14 +167,20 @@ impl Planner<'_, '_, '_> {
                     returns,
                 },
             )?;
-            let reads = |op: &Op| {
-                !op.is_write()
-                    && !matches!(op, Op::Call { .. } | Op::Remote(_) | Op::Alternatives(_))
-            };
-            if !part.ops.iter().all(reads) {
-                return Err(ExecError::Unsupported(
-                    "a subquery only takes read clauses over the stored graph".into(),
-                ));
+            let ops = &part.ops;
+            // What the pattern check of the whole query does not see: an unlabeled node.
+            if ops
+                .iter()
+                .any(|op| matches!(op, Op::Remote(_) | Op::Alternatives(_)))
+            {
+                return Err(super::hybrid::predicate_refusal());
+            }
+            // The parser takes read clauses only.
+            if ops
+                .iter()
+                .any(|op| op.is_write() || matches!(op, Op::Call { .. }))
+            {
+                return Err(semantic("a subquery only takes read clauses"));
             }
             if parts
                 .first()

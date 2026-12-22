@@ -2700,7 +2700,7 @@ fn pattern_predicates_with_a_virtual_part_are_refused_and_delete_nothing() {
         "MATCH (c:Customer) WHERE NOT (c)<-[:PLACED_BY]-(:Order) DETACH DELETE c RETURN count(*) AS n",
         "MATCH (c:Customer) SET c.flag = exists((c)<-[:PLACED_BY]-()) RETURN count(*) AS n",
     ] {
-        not_supported(run(&fx, "crm", q, &p, None), "pattern predicates with a virtual part");
+        not_supported(run(&fx, "crm", q, &p, None), "pattern predicates");
     }
     let count = "MATCH (c:Customer) WHERE c.flag IS NULL RETURN count(c) AS n";
     assert_eq!(run(&fx, "crm", count, &p, None).unwrap(), ["Int(5)"]);
