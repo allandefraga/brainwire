@@ -191,7 +191,12 @@ fn load(
     mut types: Option<Vec<EdgeTypeId>>,
 ) -> Result<Rc<Net>, ExecError> {
     let max_nodes = count(map, "maxNodes", MAX_NODES, MAX_NODES)?;
-    let max_edges = count(map, "maxRelationships", MAX_RELATIONSHIPS, MAX_RELATIONSHIPS)?;
+    let max_edges = count(
+        map,
+        "maxRelationships",
+        MAX_RELATIONSHIPS,
+        MAX_RELATIONSHIPS,
+    )?;
     if max_nodes == 0 || max_edges == 0 {
         return Err(semantic(format!(
             "{} must be at least 1",
