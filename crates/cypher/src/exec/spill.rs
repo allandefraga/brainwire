@@ -234,6 +234,10 @@ pub(super) fn put_val(out: &mut Vec<u8>, value: &Val) {
             out.push(8);
             put_rel(out, rel);
         }
+        Val::Temporal(t) => {
+            out.push(10);
+            super::temporal::encode(t, out);
+        }
         Val::Path(path) => {
             out.push(9);
             put_u64(out, path.nodes.len() as u64);
@@ -323,6 +327,13 @@ impl Cursor<'_> {
                 let rels = (0..n).map(|_| self.rel()).collect::<Result<_, _>>()?;
                 Val::Path(Box::new(PathVal { nodes, rels }))
             }
+            10 => {
+                let raw = self.take(super::temporal::ENCODED)?;
+                Val::Temporal(
+                    super::temporal::decode(raw)
+                        .ok_or_else(|| ExecError::Spill("corrupt spill value".into()))?,
+                )
+            }
             _ => return Err(ExecError::Spill("corrupt spill value".into())),
         })
     }
@@ -331,6 +342,7 @@ impl Cursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use brainwire_core::temporal::Temporal;
 
     #[test]
     fn values_round_trip() {
@@ -351,6 +363,23 @@ mod tests {
                 Val::Map(BTreeMap::from([("k".into(), Val::Null)])),
             ]),
             Val::Node(NodeId(9)),
+            Val::Temporal(Temporal::Date(-719_162)),
+            Val::Temporal(Temporal::LocalTime(86_399_999_999_999)),
+            Val::Temporal(Temporal::LocalDateTime {
+                seconds: -5,
+                nanos: 999_999_999,
+            }),
+            Val::Temporal(Temporal::DateTime {
+                seconds: i64::MAX,
+                nanos: 1,
+                offset: -3600,
+            }),
+            Val::Temporal(Temporal::Duration {
+                months: i32::MIN,
+                days: i32::MAX,
+                seconds: -1,
+                nanos: 7,
+            }),
             Val::Rel(rel),
             Val::Path(Box::new(PathVal {
                 nodes: vec![NodeId(1), NodeId(u64::MAX)],

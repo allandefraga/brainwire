@@ -19,6 +19,7 @@ mod plan;
 mod procedures;
 mod run;
 mod spill;
+mod temporal;
 pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;

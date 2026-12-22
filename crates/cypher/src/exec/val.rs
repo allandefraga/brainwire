@@ -1,5 +1,6 @@
 //! Runtime values: stored property values plus graph entities and paths.
 use super::*;
+use brainwire_core::temporal::Temporal;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
@@ -15,6 +16,7 @@ pub(crate) enum Val {
     Node(NodeId),
     Rel(Relationship),
     Path(Box<PathVal>),
+    Temporal(Temporal),
 }
 
 /// A path: `rels[i]` joins `nodes[i]` and `nodes[i + 1]`.
@@ -34,6 +36,7 @@ impl From<Value> for Val {
             Value::Str(s) => Val::Str(s),
             Value::List(items) => Val::List(items.into_iter().map(Val::from).collect()),
             Value::Map(map) => Val::Map(map.into_iter().map(|(k, v)| (k, Val::from(v))).collect()),
+            Value::Temporal(t) => Val::Temporal(t),
         }
     }
 }
@@ -49,7 +52,7 @@ impl Val {
         matches!(self, Val::Null)
     }
 
-    /// A storable property value; graph entities cannot be stored.
+    /// The plain value; graph entities have none. To write a property use [`Self::into_stored`].
     pub fn into_value(self) -> Result<Value, ExecError> {
         Ok(match self {
             Val::Null => Value::Null,
@@ -68,12 +71,25 @@ impl Val {
                     .map(|(k, v)| Ok((k, v.into_value()?)))
                     .collect::<Result<_, ExecError>>()?,
             ),
+            Val::Temporal(t) => Value::Temporal(t),
             Val::Node(_) | Val::Rel(_) | Val::Path(_) => {
                 return Err(ExecError::Semantic(
                     "nodes, relationships and paths cannot be used as property values".into(),
                 ));
             }
         })
+    }
+
+    /// A value a property or a procedure takes: the disk format has no temporal types.
+    pub fn into_stored(self) -> Result<Value, ExecError> {
+        let value = self.into_value()?;
+        match value.temporal() {
+            Some(t) => Err(ExecError::Semantic(format!(
+                "a {} cannot be stored in a property or passed to a procedure: use its ISO text, toString(...)",
+                t.type_name()
+            ))),
+            None => Ok(value),
+        }
     }
 
     pub fn has_entity(&self) -> bool {
@@ -118,6 +134,7 @@ impl Val {
             Val::Node(_) => "node",
             Val::Rel(_) => "relationship",
             Val::Path(_) => "path",
+            Val::Temporal(t) => t.type_name(),
         }
     }
 }
@@ -134,6 +151,7 @@ pub(crate) fn compare(a: &Val, b: &Val) -> Option<Ordering> {
         (Val::Bool(a), Val::Bool(b)) => Some(a.cmp(b)),
         (Val::Node(a), Val::Node(b)) => Some(a.cmp(b)),
         (Val::Rel(a), Val::Rel(b)) => Some(a.cmp(b)),
+        (Val::Temporal(a), Val::Temporal(b)) => a.compare(b),
         (Val::List(a), Val::List(b)) => {
             for (x, y) in a.iter().zip(b) {
                 match compare(x, y)? {
@@ -217,7 +235,7 @@ fn int_float(i: i64, f: f64) -> Option<Ordering> {
 }
 
 /// `ORDER BY` order across types: map < node < relationship < list < path <
-/// string < boolean < number, and null last ascending.
+/// temporal < string < boolean < number, and null last ascending.
 fn rank(v: &Val) -> u8 {
     match v {
         Val::Map(_) => 0,
@@ -225,10 +243,11 @@ fn rank(v: &Val) -> u8 {
         Val::Rel(_) => 2,
         Val::List(_) => 3,
         Val::Path(_) => 4,
-        Val::Str(_) => 5,
-        Val::Bool(_) => 6,
-        Val::Int(_) | Val::Float(_) => 7,
-        Val::Null => 8,
+        Val::Temporal(_) => 5,
+        Val::Str(_) => 6,
+        Val::Bool(_) => 7,
+        Val::Int(_) | Val::Float(_) => 8,
+        Val::Null => 9,
     }
 }
 
@@ -238,6 +257,7 @@ pub(crate) fn sort_cmp(a: &Val, b: &Val) -> Ordering {
         (Val::Float(x), Val::Float(y)) if x.is_nan() || y.is_nan() => x.is_nan().cmp(&y.is_nan()),
         (Val::Float(x), Val::Int(_)) if x.is_nan() => Ordering::Greater,
         (Val::Int(_), Val::Float(y)) if y.is_nan() => Ordering::Less,
+        (Val::Temporal(x), Val::Temporal(y)) => x.sort(y),
         (Val::List(x), Val::List(y)) => {
             for (p, q) in x.iter().zip(y) {
                 match sort_cmp(p, q) {
@@ -323,6 +343,7 @@ fn hash_val<H: Hasher>(v: &Val, state: &mut H) {
         }
         Val::Node(id) => (7u8, id.0).hash(state),
         Val::Rel(rel) => (8u8, rel).hash(state),
+        Val::Temporal(t) => (10u8, t).hash(state),
         Val::Path(path) => {
             9u8.hash(state);
             for id in &path.nodes {

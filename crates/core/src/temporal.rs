@@ -145,7 +145,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// `(year, month, day)` of a day number.
-fn civil(days: i64) -> (i64, i64, i64) {
+pub fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -167,7 +167,7 @@ fn month_length(year: i64, month: i64) -> i64 {
 }
 
 /// Monday is 1, Sunday is 7.
-fn weekday(days: i64) -> i64 {
+pub fn weekday(days: i64) -> i64 {
     (days + 3).rem_euclid(7) + 1
 }
 
@@ -178,7 +178,7 @@ fn first_week(year: i64) -> i64 {
 }
 
 /// ISO `(week year, week)`.
-fn iso_week(days: i64) -> (i64, i64) {
+pub fn iso_week(days: i64) -> (i64, i64) {
     let thursday = days - weekday(days) + 4;
     let year = civil(thursday).0;
     (year, (thursday - days_from_civil(year, 1, 1)) / 7 + 1)
