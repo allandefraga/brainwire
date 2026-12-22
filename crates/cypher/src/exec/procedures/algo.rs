@@ -15,6 +15,7 @@ use std::collections::{BinaryHeap, HashSet, VecDeque};
 use val::{PathVal, Val};
 
 type Map = BTreeMap<String, Val>;
+type Selection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>);
 type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
 const EPS: f64 = 1e-12;
 
@@ -246,6 +247,12 @@ pub(super) fn run(
     ctx: &Context<'_, '_>,
     bind: Bind<'_>,
 ) -> Result<Vec<Bindings>, ExecError> {
+    // A virtual graph's nodes live in its source, not in the store these read.
+    if ctx.hybrid.is_some() || ctx.catalog.virtual_source.is_some() {
+        return Err(ExecError::Unsupported(format!(
+            "{name} is not available on a virtual graph"
+        )));
+    }
     match name {
         "algo.pageRank" => page_rank(ctx, args, bind),
         "algo.BFS" => bfs(ctx, args, bind),
@@ -260,10 +267,7 @@ pub(super) fn run(
     }
 }
 
-fn selection(
-    ctx: &Context<'_, '_>,
-    map: &Map,
-) -> Result<(Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>), ExecError> {
+fn selection(ctx: &Context<'_, '_>, map: &Map) -> Result<Selection, ExecError> {
     Ok((
         label_ids(ctx, names(map, "nodeLabels")?),
         type_ids(ctx, names(map, "relationshipTypes")?),

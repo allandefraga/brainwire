@@ -275,6 +275,9 @@ fn bfs_and_paths_match_falkordb() {
             ["14", "3"]
         ]
     );
+    // A path comes back as a path value.
+    let lengths = rows(&db, "MATCH (a:C {entity_id:'A'}) CALL algo.SSpaths({sourceNode:a, weightProp:'dist', pathCount:3}) YIELD path RETURN length(path)");
+    assert_eq!(lengths, [["1"], ["1"], ["2"]]);
     let one = rows(&db, "MATCH (a:C {entity_id:'A'}) CALL algo.SSpaths({sourceNode:a, weightProp:'dist'}) YIELD pathWeight RETURN pathWeight");
     assert_eq!(one, [["2"]]);
     for (q, message) in [
@@ -745,6 +748,20 @@ fn a_reader_may_call_each_new_name_and_nothing_else_became_reachable() {
                 "{q}: {error}"
             );
             assert!(!error.to_string().contains("access"), "{q}: {error}");
+        }
+    }
+    // `dbms.procedures` lists only what a reader may really call.
+    for name in col(
+        rows(&db, "CALL dbms.procedures() YIELD name RETURN name"),
+        0,
+    ) {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        if let Err(error) = tx.run_with_access(&format!("CALL {name}()"), &BTreeMap::new(), READ) {
+            let error = error.to_string();
+            assert!(
+                !error.contains("not authorized") && !error.contains("access required"),
+                "{name}: {error}"
+            );
         }
     }
     // Everything that writes or administers is still refused for a reader, and so is any
