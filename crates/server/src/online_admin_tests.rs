@@ -344,7 +344,7 @@ fn online_changes_need_a_write_grant_and_a_write_transaction() {
         "CALL db.bulk.publish('x')",
         "CALL dbms.housekeeping.run()",
     ];
-    let mut denied = |engine: &mut DbEngine, q: &str| {
+    let denied = |engine: &mut DbEngine, q: &str| {
         let e = engine.run(None, q, &PackValue::Map(vec![])).err().unwrap();
         assert_eq!(
             e.code, "Neo.ClientError.Security.Forbidden",
