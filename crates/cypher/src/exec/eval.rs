@@ -1563,6 +1563,28 @@ mod regex_cache_tests {
         assert_eq!(REGEX_COMPILATIONS.with(|count| count.get()), 1);
     }
 
+    #[test]
+    fn repeated_search_pattern_compiles_once_for_both_string_regex_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        REGEX_COMPILATIONS.with(|count| count.set(0));
+        let output = execute(
+            &db,
+            "UNWIND range(1,1000) AS n RETURN count(string.matchRegEx('a1b2', '[0-9]')), \
+             count(string.replaceRegEx('a1b2', '[0-9]', 'x'))",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.rows,
+            vec![vec![
+                Out::Value(Value::Int(1000)),
+                Out::Value(Value::Int(1000))
+            ]]
+        );
+        assert_eq!(REGEX_COMPILATIONS.with(|count| count.get()), 1);
+    }
+
     #[cfg(test)]
     mod in_index {
         use super::super::*;

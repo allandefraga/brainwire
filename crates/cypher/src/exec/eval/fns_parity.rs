@@ -233,6 +233,21 @@ fn regex_arg<'a>(args: &'a [Val], at: usize, what: &str) -> Result<Option<&'a st
     Ok(pattern)
 }
 
+/// The unanchored regex for `pattern`: the previous row's when the pattern repeats, else compiled.
+fn search_regex(
+    pattern: &str,
+    ctx: &Context<'_, '_>,
+) -> Result<regex_automata::meta::Regex, ExecError> {
+    if let Some(regex) = ctx.budget.cached_search_regex(pattern) {
+        return Ok(regex);
+    }
+    let _scope = ctx.budget.scope();
+    ctx.budget.charge(REGEX_TEMPORARY_BYTES)?;
+    let regex = compile_regex_mode(pattern, false)?;
+    ctx.budget.store_search_regex(pattern, &regex);
+    Ok(regex)
+}
+
 /// Kept out of line: inlined into `function` it would grow the stack frame of every nested call.
 #[inline(never)]
 pub(super) fn call(
@@ -282,9 +297,7 @@ pub(super) fn call(
             else {
                 return Ok(Val::Null);
             };
-            let _scope = ctx.budget.scope();
-            ctx.budget.charge(REGEX_TEMPORARY_BYTES)?;
-            let regex = compile_regex_mode(pattern, false)?;
+            let regex = search_regex(pattern, ctx)?;
             let groups = regex
                 .group_info()
                 .group_len(regex_automata::PatternID::ZERO);
@@ -313,9 +326,7 @@ pub(super) fn call(
             ) else {
                 return Ok(Val::Null);
             };
-            let _scope = ctx.budget.scope();
-            ctx.budget.charge(REGEX_TEMPORARY_BYTES)?;
-            let regex = compile_regex_mode(pattern, false)?;
+            let regex = search_regex(pattern, ctx)?;
             let mut out = String::new();
             let mut last = 0;
             for m in regex.find_iter(text) {

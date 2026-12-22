@@ -931,6 +931,9 @@ pub(super) struct Budget<'a> {
     deadline: Cell<Option<Instant>>,
     ticks: Cell<u32>,
     regex_cache: RefCell<RegexCache>,
+    /// The last unanchored pattern `string.matchRegEx` / `replaceRegEx` compiled: one slot, so the
+    /// pattern of the previous row is reused. It holds at most one program (`REGEX_PROGRAM_BYTES`).
+    search_regex: RefCell<Option<(String, regex_automata::meta::Regex)>>,
     cancellation: RefCell<Option<Arc<AtomicBool>>>,
     /// What is left of this RUN's wait for memory.
     patience: Cell<Duration>,
@@ -954,6 +957,7 @@ impl<'a> Budget<'a> {
             ),
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
+            search_regex: RefCell::new(None),
             cancellation: RefCell::new(None),
             patience: Cell::new(
                 reservation
@@ -1048,6 +1052,15 @@ impl<'a> Budget<'a> {
             );
         }
         None
+    }
+    pub fn cached_search_regex(&self, pattern: &str) -> Option<regex_automata::meta::Regex> {
+        let slot = self.search_regex.borrow();
+        slot.as_ref()
+            .filter(|(p, _)| p == pattern)
+            .map(|(_, r)| r.clone())
+    }
+    pub fn store_search_regex(&self, pattern: &str, regex: &regex_automata::meta::Regex) {
+        *self.search_regex.borrow_mut() = Some((pattern.to_owned(), regex.clone()));
     }
     pub fn regex_cache_empty(&self) -> bool {
         matches!(*self.regex_cache.borrow(), RegexCache::Empty)
@@ -1281,6 +1294,7 @@ impl<'a> Budget<'a> {
             deadline: Cell::new(self.deadline.get()),
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
+            search_regex: RefCell::new(None),
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
             patience: Cell::new(self.patience.get()),
             clock: self.clock,

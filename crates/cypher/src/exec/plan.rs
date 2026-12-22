@@ -805,13 +805,29 @@ impl Planner<'_, '_, '_> {
                     let (mut plan, next, _, _) = self.projection(projection, &scope, false)?;
                     // Grouping and DISTINCT do not carry the outer variables: a WHERE that
                     // reads one tests their rows after it comes back.
+                    // WITH ... SKIP/LIMIT ... WHERE filters the rows the limit kept (openCypher).
+                    let limited = plan.skip.is_some() || plan.limit.is_some();
+                    if limited {
+                        if let Some(test) = &plan.where_ {
+                            let mut read = BTreeSet::new();
+                            free_vars(test, &mut read);
+                            if read.iter().any(|name| {
+                                !next.contains_key(name) && !self.outer.contains_key(name)
+                            }) {
+                                return Err(semantic(
+                                    "a WHERE after SKIP or LIMIT can only read the variables the WITH returns",
+                                ));
+                            }
+                        }
+                    }
                     let after = plan.where_.take_if(|test| {
                         let mut read = BTreeSet::new();
                         free_vars(test, &mut read);
-                        (plan.aggregate.is_some() || plan.distinct)
-                            && read.iter().any(|name| {
-                                self.outer.contains_key(name) && !next.contains_key(name)
-                            })
+                        limited
+                            || ((plan.aggregate.is_some() || plan.distinct)
+                                && read.iter().any(|name| {
+                                    self.outer.contains_key(name) && !next.contains_key(name)
+                                }))
                     });
                     scope = next;
                     for (name, kind) in &self.outer {

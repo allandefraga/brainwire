@@ -930,7 +930,7 @@ impl<'a> Parser<'a> {
                     return Err(p.error_here("expected a label after '|'"));
                 }
                 let name = var
-                    .get_or_insert_with(|| format!("__alt{}", alts.len()))
+                    .get_or_insert_with(|| format!(" alt{}", alts.len()))
                     .clone();
                 alts.push((name, alternatives));
             }

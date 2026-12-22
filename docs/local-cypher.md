@@ -617,3 +617,9 @@ is skipped or MATCH returns no rows. Existing nesting and allocation guards rema
 Protected Bolt sessions also check the complete parsed query against graph and
 operation grants before execution. A read-only token cannot hide MERGE/SET behind
 UNWIND or MATCH. See [service-token permissions](bolt-auth.md).
+
+## Behaviour change: `WITH ... SKIP/LIMIT ... WHERE`
+
+The `WHERE` of a `WITH` that has `SKIP` or `LIMIT` now filters the rows the limit kept
+(openCypher and Neo4j). Before, it filtered first and the limit then counted only the
+survivors. Such a `WHERE` can only read the variables the `WITH` returns.

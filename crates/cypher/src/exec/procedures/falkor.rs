@@ -189,12 +189,10 @@ pub(super) fn run(
                 ])
             })
             .collect(),
-        "dbms.functions" => crate::functions::SCALAR
-            .iter()
-            .chain(crate::ast::AGGREGATES.iter())
+        "dbms.functions" => crate::functions::callable()
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|n| bind(vec![value(Value::Str((*n).into()))]))
+            .map(|n| bind(vec![value(Value::Str(n.into()))]))
             .collect(),
         "db.idx.fulltext.queryNodes" => fulltext_by_label(ctx, &values, &bind),
         _ => algo::run(name, &values, ctx, &bind),

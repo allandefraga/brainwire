@@ -149,6 +149,16 @@ fn temporal_arity(name: &str) -> (usize, usize) {
     }
 }
 
+/// Every function a query can call by name (the `||` operator is not one), for `dbms.functions`.
+pub fn callable() -> impl Iterator<Item = &'static str> {
+    SCALAR
+        .iter()
+        .copied()
+        .chain(EXTRA.iter().map(|(n, ..)| *n).filter(|n| *n != "||"))
+        .chain(TEMPORAL.iter().copied())
+        .chain(crate::ast::AGGREGATES.iter().copied())
+}
+
 pub fn known(name: &str) -> bool {
     extra(name)
         || SCALAR.contains(&name)
@@ -171,5 +181,46 @@ pub fn arity(name: &str) -> (usize, usize) {
         "round" => (1, 2),
         _ if TEMPORAL.contains(&name) => temporal_arity(name),
         _ => (1, 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brainwire_store::db::{Database, Resources, StoreConfig};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// `dbms.functions` is the registry itself: every name it lists is callable, and every
+    /// name `known()` accepts is listed.
+    #[test]
+    fn dbms_functions_equals_the_callable_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        let listed: BTreeSet<String> = crate::execute(
+            &db,
+            "CALL dbms.functions() YIELD name RETURN name",
+            &BTreeMap::new(),
+        )
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| format!("{:?}", r[0]).split('"').nth(1).unwrap().to_string())
+        .collect();
+        let callable: BTreeSet<String> = callable().map(String::from).collect();
+        assert_eq!(listed, callable);
+        for name in &callable {
+            assert!(known(name), "{name} is listed but not known");
+            let q = format!("RETURN {name}({})", vec!["null"; arity(name).0].join(", "));
+            if let Err(e) = crate::execute(&db, &q, &BTreeMap::new()) {
+                let m = e.to_string().to_lowercase();
+                assert!(
+                    !m.contains("unknown function") && !m.contains("unsupported"),
+                    "{q}: {m}"
+                );
+            }
+        }
+        for extra in EXTRA.iter().map(|(n, ..)| *n).filter(|n| *n != "||") {
+            assert!(callable.contains(extra), "{extra}");
+        }
     }
 }
