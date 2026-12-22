@@ -8,6 +8,15 @@
 - **Governed paths are covered by tests.** Variable-length patterns, `graph.reachable` and
   `graph.shortestPath` judge every node and relationship for a restricted reader; the
   `shortestPath()` pattern form stays refused instead of running unjudged.
+- **Hardened against hostile clients.** A very deeply nested query on a virtual graph fails as
+  one query instead of stopping the server. Connections that have not logged on give way when
+  every place is taken, and their messages are limited to 64 KiB. Upgrade if untrusted
+  clients can reach the server.
+- **Online administration needs a write grant.** The `dbms.vgraph.*`, `db.hybrid.*` and
+  `db.bulk.*` procedures that change something also need a write transaction; list and status
+  do not.
+- **Size limits for virtual-graph queries.** One part of a query (between `UNION`s) is refused
+  above 1000 clauses, 128 patterns or 64 relationships.
 - **Containers run with fewer rights.** The Compose and Swarm profiles use a read-only root
   filesystem, drop all capabilities and set `no-new-privileges`. A data volume the server
   cannot write to is refused with the user it needs (UID 10001).

@@ -855,6 +855,9 @@ the temporary files on the same host when planning a materialization.
 
 ## 12. Limits
 
+One part of a query (between `UNION`s) holds at most 1000 clauses, 128 comma-separated
+patterns and 64 relationships; a larger one is refused before it is planned.
+
 - Pushdown only: multi-hop patterns run as SQL joins, with no topology index
   and no cost guard yet. The local cache (section 13) makes those joins prune by
   sorted row groups; it is not an adjacency index.

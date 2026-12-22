@@ -187,7 +187,8 @@ read at BEGIN.
 
 A running server creates, replaces and drops virtual graphs, and attaches and
 detaches them, without a restart. Instance admins only (or a server without
-authentication); others get `Neo.ClientError.Security.Forbidden`. Each is one
+authentication), and calls that change something need a write grant on the session's
+graph and a write transaction; others get `Neo.ClientError.Security.Forbidden`. Each is one
 `CALL`, optionally with `YIELD`:
 
 | Call | Does | Yields |
