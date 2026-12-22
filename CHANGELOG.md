@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- **Storage and spill errors no longer leak paths.** A client gets a fixed message and an
-  error id; the detail goes to the server log.
+- **Storage and spill errors of a query no longer leak paths.** A client gets a fixed
+  message and an error id; the detail goes to the server log. Instance administrators
+  still see the raw text from `db.bulk.*` and `dbms.housekeeping.*`.
 - **Governed paths are covered by tests.** Variable-length patterns, `graph.reachable` and
   `graph.shortestPath` judge every node and relationship for a restricted reader; the
   `shortestPath()` pattern form stays refused instead of running unjudged.
