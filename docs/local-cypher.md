@@ -270,7 +270,8 @@ the catalog calls `db.createLabel` and `db.createRelationshipType`
 the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
 `dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
 and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
-`graph.reachable`, `graph.shortestPath` and `knowledge.rank`. See
+`graph.reachable`, `graph.shortestPath`, `knowledge.rank` and the
+[FalkorDB-named calls](#falkordb-procedure-names). See
 [sparse analytics](sparse-analytics.md) and
 [explainable knowledge ranking](knowledge-ranking.md).
 
@@ -342,6 +343,69 @@ and `graph.shortestPath` judge every node and every relationship on the path wit
 the reader's permissions, so a path never runs through something the reader cannot
 see. The `shortestPath()` pattern form is not supported and is refused with a clear
 message instead of running unjudged; use `CALL graph.shortestPath(...)`.
+
+## FalkorDB procedure names
+
+These run FalkorDB's `algo.*` calls and a few catalog calls with the same names,
+arguments and `YIELD` columns. Names are case-insensitive. All are read-only and a
+reader can call them; they follow the [reader's visibility](#supported-cypher): a node or
+relationship the reader cannot see is not loaded, counted or hinted at, and a path
+or component never crosses one. They may follow a `MATCH` and take its variables
+(`MATCH (a:Person {entity_id: 'x'}) CALL algo.BFS(a, 2, null) YIELD nodes, edges ...`),
+and run once per row.
+
+```mermaid
+flowchart LR
+  Q[CALL algo.X] --> V{visible node / edge?}
+  V -- no --> S[skipped, never counted]
+  V -- yes --> N[small in-memory network]
+  N --> A[algorithm] --> R[rows]
+```
+
+| Call | Arguments | Yields |
+| --- | --- | --- |
+| `algo.pageRank(label, type)` | a label and a type, or `null` for all | `node, score` |
+| `algo.BFS(start, maxDepth, type)` | a node, depth (`-1` = no limit), a type or `null` | `nodes, edges` |
+| `algo.SPpaths({...})` | `sourceNode, targetNode, relTypes, weightProp, costProp, maxCost, maxLen, relDirection, pathCount` | `path, pathWeight, pathCost` |
+| `algo.SSpaths({...})` | as above, without `targetNode` | `path, pathWeight, pathCost` |
+| `algo.WCC({...})` | `nodeLabels, relationshipTypes` | `node, componentId` |
+| `algo.labelPropagation({...})` | the same, plus `maxIterations` (10) | `node, communityId` |
+| `algo.betweenness({...})` | the same, plus `samplingSize` (32), `samplingSeed` | `node, score` |
+| `algo.HarmonicCentrality({...})` | `nodeLabels, relationshipTypes` | `node, score, reachable` |
+| `algo.MSF({...})` | the same, plus `objective`, `weightAttribute` | `edges, nodes` (one row per tree) |
+| `algo.maxFlow({...})` | `sourceNodes, targetNodes, relationshipTypes` (one), `capacityProperty` (`capacity`), `nodeLabels` | `nodes, edges, edgeFlows, maxFlow` |
+| `db.constraints()` | none | `type, label, properties, entitytype, status` (no rows: there are no constraints) |
+| `db.meta.stats()` | none | `labels, relTypes, relCount, nodeCount, labelCount, relTypeCount, propertyKeyCount` |
+| `dbms.procedures()`, `dbms.functions()` | none | `name, mode` / `name` |
+| `db.idx.fulltext.queryNodes(label, query)` | a label with one full-text index | `node, score` |
+
+Path searches return simple paths by increasing weight. `pathCount` is how many (default 1);
+`0` means every path of the lightest weight. The weight is `weightProp` summed, or the
+number of relationships; `maxCost` bounds the sum of `costProp`.
+
+**Size.** The visible nodes and relationships are loaded into memory first. Above
+`maxNodes` (100000) or `maxRelationships` (1000000) the call is refused with a message
+instead of running; raise them in the config map (both are Brainwire additions), or restrict
+with `nodeLabels` and `relationshipTypes`. The query memory budget and deadline apply
+as well. BFS and the path searches load only what they reach. Whole-graph calls reload the
+graph for each row they follow, so call them first or once.
+
+**Differences from FalkorDB.**
+- `componentId` and `communityId` are `id()` of the first node of the group, not
+  FalkorDB's own internal id. Group membership is the same.
+- `labelPropagation` is the synchronous one, so a pair of nodes can swap labels each
+  round, as in FalkorDB. `betweenness` sampling is unscaled, as in FalkorDB, but the random
+  choice of sources differs; without sampling the scores are the same.
+- `algo.HarmonicCentrality` is exact; FalkorDB estimates it (about 0.2% off) and
+  is refused here above 400 million steps (nodes times nodes plus relationships).
+- Ties between equal paths, and which edges an unweighted `algo.MSF` picks, may come out
+  in another order.
+- `edgeFlows` are floats and `maxFlow` an integer when whole, as FalkorDB's.
+- A relationship that lacks the numeric property a call needs is an error, never a zero.
+- `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
+  undeclared property is stored in the row, and finding its name would scan the graph.
+- Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`
+  and `drop` (use `CREATE FULLTEXT INDEX`), and any `algo.*` on a [virtual graph](hybrid-graphs.md).
 
 ## How queries are planned
 

@@ -642,8 +642,14 @@ impl Planner<'_, '_, '_> {
                     yields,
                     where_,
                 } => {
+                    // FalkorDB-style procedures take bound variables and may follow a MATCH.
+                    let falkor = crate::procnames::is_falkor(name);
                     for argument in args {
-                        self.expr(argument, &Scope::new(), false)?;
+                        self.expr(
+                            argument,
+                            &if falkor { scope.clone() } else { Scope::new() },
+                            false,
+                        )?;
                     }
                     let introspection = matches!(
                         name.as_str(),
@@ -652,7 +658,7 @@ impl Planner<'_, '_, '_> {
                             | "db.propertyKeys"
                             | "dbms.components"
                     );
-                    if !introspection && !is_admin_call(name) && index != 0 {
+                    if !introspection && !falkor && !is_admin_call(name) && index != 0 {
                         return Err(unsupported(format!(
                             "{name} must be the first clause of its query"
                         )));

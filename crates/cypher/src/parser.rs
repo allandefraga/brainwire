@@ -390,7 +390,7 @@ impl<'a> Parser<'a> {
         }
         let (yields, where_) = self.parse_yield()?;
         Ok(Clause::Call {
-            name: parts.join("."),
+            name: crate::procnames::canonical(parts.join(".")),
             args,
             yields,
             where_,

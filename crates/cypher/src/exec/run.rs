@@ -520,7 +520,7 @@ pub(super) fn stream(
             slots,
             where_,
         } => {
-            for produced in procedures::run(name, args, yields, ctx)? {
+            for produced in procedures::run_in_row(name, args, yields, ctx, &row)? {
                 let mut next = row.clone();
                 for (item, slot) in yields.iter().zip(slots) {
                     next[*slot] = produced.get(&item.alias).cloned().unwrap_or(Val::Null);
