@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Behaviour change: comparisons chain.** `a < b < c` means `a < b AND b < c`, as in
+  openCypher; it used to compare the truth value of `a < b` with `c`. `0 = (0) = 0` was
+  `false` and is `true`. Write the parentheses to keep the old reading.
+
 ## 0.44.0
 
 - **Storage and spill errors of a query no longer leak paths.** A client gets a fixed

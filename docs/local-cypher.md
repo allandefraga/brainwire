@@ -283,8 +283,8 @@ ORDER BY days_left
   `duration.inDays` or `duration.inSeconds`.
 - `date.truncate('month', d)`, and the same for the other three types, from
   `millennium` to `microsecond`; a third argument sets the finer components.
-- Values of one type compare and sort in time order; across types a comparison is
-  `null`. Datetimes compare by instant, then by offset. Durations are only equal or
+- Values of one type compare and sort in time order; across types `=` is
+  `false`, `<>` is `true`, and `<` or `>` is `null`. Datetimes compare by instant, then by offset. Durations are only equal or
   not (`P1M` has no fixed number of days); `ORDER BY`, `min` and `max` use their mean
   length.
 - Drivers receive and send native values (`neo4j.time.Date` in Python). The CLI's
@@ -430,7 +430,8 @@ flowchart LR
 | `db.idx.fulltext.queryNodes(label, query)` | a label with one full-text index | `node, score` |
 
 Path searches return simple paths by increasing weight. `pathCount` is how many (default 1);
-`0` means every path of the lightest weight. The weight is `weightProp` summed, or the
+`0` means every path of the lightest weight. With `pathCount: 1` each node is expanded once,
+unless a `maxCost`, or a `maxLen` with a weight, is set; more paths can take far longer. The weight is `weightProp` summed, or the
 number of relationships; `maxCost` bounds the sum of `costProp`.
 
 **Size.** The visible nodes and relationships are loaded into memory first. Above
@@ -586,8 +587,13 @@ immediate-cancellation guarantee is added.
 ## More functions, chained comparisons, label alternatives
 
 **Chained comparisons.** `20 < p.x < 36` means `20 < p.x AND p.x < 36`. Any mix of
-`= <> < <= > >=` works. The middle value must not be random (`rand()`), so it is
-the same in both halves; that is refused with an error.
+`= <> < <= > >=` works, and each value is computed once, so a middle value can be
+`rand()` or a `COUNT { ... }`.
+
+> **Behaviour change.** A chain used to be read from the left, as `(20 < p.x) < 36`.
+> Results can change: `0 = (0) = 0` was `false` (`true = 0`) and is now `true`.
+> Write the parentheses to get the old reading. On a virtual graph, a chain with a
+> computed middle (`1 < v.x + 1 < 9`) is refused; write it as two comparisons.
 
 **Label alternatives.** `MATCH (n:Person|Company)` matches a node with either
 label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
@@ -611,10 +617,11 @@ expressions follow the same limits as `=~` (see [regular expressions](cypher-reg
 (`typeOf` says `Point`); `vecf32` returns a list of floats, so `typeOf` says
 `List` and there is no vector type. `||` and `btrim`/`log2` are not in FalkorDB;
 they follow openCypher. `inDegree`/`outDegree` of a node you cannot see is null,
-and edges of virtual (attached SQL) nodes are not counted.
+and on a [hybrid graph](hybrid-graphs.md) every type must be written as text and be a stored
+one (`inDegree(n, 'KNOWS')`): a count that could miss a virtual relationship is refused.
 
 **Not supported.** Points in 2D or 3D cartesian form, `point.withinBBox`,
-`point.distance`, and a random value in the middle of a chained comparison.
+and `point.distance`.
 
 ## Nullable values with coalesce
 

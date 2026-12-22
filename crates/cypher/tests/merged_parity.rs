@@ -1446,3 +1446,166 @@ fn unnamed_label_alternatives_are_separate_nodes() {
         ["a"]
     );
 }
+
+/// Work that grows with the product of two arguments, or with the number of paths, is either
+/// linear now or stops at the deadline.
+#[test]
+fn large_arguments_to_new_functions_stay_fast() {
+    let (_d, db) = items();
+    for (q, want) in [
+        ("WITH range(1, 60000) AS a RETURN size(list.insertListElements(a, range(30001, 90000), 0, false))", "90000"),
+        ("WITH range(1, 60000) AS a, reduce(s = 'x', i IN range(1, 17) | s || s) AS t RETURN size(btrim(t, string.join(toStringList(a)) || 'x'))", "0"),
+        ("RETURN list.insertListElements([1, 'a', null], [1.0, 'a', 2, 2, null, null, [null], [null]], 3, false)", "[1,a,null,2,null,null,[null],[null]]"),
+        ("RETURN list.insert([1, 2], 0, 2, false)", "[1,2]"),
+    ] {
+        let started = std::time::Instant::now();
+        let got = names(run(&db, q));
+        assert_eq!(got, [want], "{q}");
+        assert!(started.elapsed().as_secs() < 5, "{q}: {:?}", started.elapsed());
+    }
+}
+
+/// One path is a plain shortest path, and an unreachable target ends the search at once: this
+/// graph has 4^12 simple paths of the lightest weight.
+#[test]
+fn one_shortest_path_does_not_try_every_path() {
+    let (_d, db) = items();
+    run(&db, "UNWIND range(0, 12) AS l UNWIND range(0, 3) AS i CREATE (:Item {entity_id: toString(l) + '-' + toString(i), name: toString(l)})");
+    run(&db, "CREATE (:Item {entity_id: 'alone', name: 'alone'})");
+    run(&db, "MATCH (a:Item), (b:Item) WHERE a.name <> 'alone' AND b.name <> 'alone' AND toInteger(b.name) = toInteger(a.name) + 1 CREATE (a)-[:NEXT {w: 1}]->(b)");
+    let ends = "MATCH (a:Item {entity_id:'0-0'}), (z:Item {entity_id:'12-3'}), (n:Item {entity_id:'alone'})";
+    let started = std::time::Instant::now();
+    for (options, want) in [
+        ("targetNode:z", "12|12|12"),
+        ("targetNode:z, weightProp:'w'", "12|12|0"),
+        (
+            "targetNode:z, weightProp:'w', costProp:'w', pathCount:1",
+            "12|12|12",
+        ),
+        ("targetNode:z, maxLen:12", "12|12|12"),
+        ("targetNode:z, relDirection:'both'", "12|12|12"),
+    ] {
+        let q = format!("{ends} CALL algo.SPpaths({{sourceNode:a, {options}}}) YIELD path, pathWeight, pathCost RETURN length(path), pathWeight, pathCost");
+        assert_eq!(names(run(&db, &q)), [want], "{options}");
+    }
+    for options in [
+        "targetNode:n",
+        "targetNode:n, pathCount:0",
+        "targetNode:n, weightProp:'w', pathCount:5",
+        "targetNode:n, weightProp:'w', maxLen:40",
+        "targetNode:z, maxLen:11",
+        "targetNode:a",
+    ] {
+        let q =
+            format!("{ends} CALL algo.SPpaths({{sourceNode:a, {options}}}) YIELD path RETURN path");
+        assert!(run(&db, &q).is_empty(), "{options}");
+    }
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+/// New constructs against the older query that means the same, on small random graphs (self
+/// loops, parallel relationships, unconnected nodes), as an unrestricted and as a restricted
+/// reader. The seed is fixed: a failure prints the graph's number.
+#[test]
+fn new_constructs_agree_with_older_ones_on_random_graphs() {
+    let pairs = [
+        ("MATCH (a:Item) WHERE EXISTS { (a)-[:NEXT]->(b) WHERE b.name > 'c' } RETURN a.entity_id",
+         "MATCH (a:Item)-[:NEXT]->(b) WHERE b.name > 'c' RETURN DISTINCT a.entity_id"),
+        ("MATCH (a:Item) WHERE NOT EXISTS { (a)<-[:NEXT]-() } RETURN a.entity_id",
+         "MATCH (a:Item) OPTIONAL MATCH (a)<-[r:NEXT]-() WITH a, count(r) AS n WHERE n = 0 RETURN a.entity_id"),
+        ("MATCH (a:Item), (b:Item) WHERE (a)-[:NEXT]-(b) RETURN a.entity_id, b.entity_id",
+         "MATCH (a:Item)-[:NEXT]-(b:Item) RETURN DISTINCT a.entity_id, b.entity_id"),
+        ("MATCH (a:Item), (b:Item) WHERE (a)-[:NEXT*2..3]-(b) RETURN a.entity_id, b.entity_id",
+         "MATCH (a:Item)-[:NEXT*2..3]-(b:Item) RETURN DISTINCT a.entity_id, b.entity_id"),
+        ("MATCH (a:Item) WHERE (a)-[:NEXT]->()-[:NEXT]->(a) RETURN a.entity_id",
+         "MATCH (a:Item)-[:NEXT]->()-[:NEXT]->(a) RETURN DISTINCT a.entity_id"),
+        ("MATCH (a:Item) RETURN a.entity_id, COUNT { (a)-[:NEXT]->() }",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[r:NEXT]->() RETURN a.entity_id, count(r)"),
+        ("MATCH (a:Item) RETURN a.entity_id, COUNT { (a)-[:NEXT]->()-[:NEXT]->(c) WHERE c <> a }",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[:NEXT]->()-[r:NEXT]->(c) WHERE c <> a RETURN a.entity_id, count(r)"),
+        ("MATCH (a:Item) RETURN a.entity_id, outDegree(a), inDegree(a, 'NEXT')",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[r:NEXT]->() WITH a, count(r) AS o OPTIONAL MATCH (a)<-[s:NEXT]-() RETURN a.entity_id, o, count(s)"),
+        ("MATCH (a:Item) RETURN a.entity_id, size([(a)-[:NEXT*1..3]->(b) | b])",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[:NEXT*1..3]->(b) RETURN a.entity_id, count(b)"),
+        ("MATCH (a:Item) RETURN a.entity_id, list.sort([(a)-[:NEXT]->(b) WHERE b.name <> 'd' | b.name])",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[:NEXT]->(b) WHERE b.name <> 'd' WITH a, b.name AS n ORDER BY n RETURN a.entity_id, collect(n)"),
+        ("MATCH (a:Item) RETURN a.entity_id, COLLECT { MATCH (a)-[:NEXT]->(b) RETURN b.name ORDER BY b.name }",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[:NEXT]->(b) WITH a, b.name AS n ORDER BY n RETURN a.entity_id, collect(n)"),
+        ("MATCH (a:Item) CALL { WITH a MATCH (a)-[:NEXT]->(b) RETURN max(b.name) AS m } RETURN a.entity_id, m",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[:NEXT]->(b) RETURN a.entity_id, max(b.name)"),
+        ("MATCH p = shortestPath((a:Item)-[:NEXT*..5]->(b:Item)) WHERE a <> b RETURN a.entity_id, b.entity_id, length(p)",
+         "MATCH (a:Item)-[r:NEXT*1..5]->(b:Item) WHERE a <> b RETURN a.entity_id, b.entity_id, min(size(r))"),
+        ("MATCH (a:Item), (b:Item) WHERE a <> b CALL algo.SPpaths({sourceNode:a, targetNode:b}) YIELD pathWeight RETURN a.entity_id, b.entity_id, pathWeight",
+         "MATCH (a:Item)-[r:NEXT*1..5]->(b:Item) WHERE a <> b RETURN a.entity_id, b.entity_id, min(size(r))"),
+        ("MATCH (a:Item), (b:Item) WHERE a <> b CALL algo.SPpaths({sourceNode:a, targetNode:b, weightProp:'w'}) YIELD path, pathWeight RETURN a.entity_id, b.entity_id, pathWeight, reduce(s = 0, r IN relationships(path) | s + r.w)",
+         "MATCH (a:Item)-[r:NEXT*1..5]->(b:Item) WHERE a <> b WITH a, b, min(reduce(s = 0, x IN r | s + x.w)) AS m RETURN a.entity_id, b.entity_id, m, m"),
+        ("MATCH (a:Item), (b:Item) WHERE a <> b CALL algo.SPpaths({sourceNode:a, targetNode:b, relDirection:'both', pathCount:0}) YIELD path RETURN a.entity_id, b.entity_id, count(path)",
+         "MATCH p = allShortestPaths((a:Item)-[:NEXT*..5]-(b:Item)) WHERE a <> b RETURN a.entity_id, b.entity_id, count(p)"),
+        ("MATCH (a:Item) CALL algo.BFS(a, 2, 'NEXT') YIELD nodes UNWIND nodes AS b RETURN a.entity_id, b.entity_id",
+         "MATCH (a:Item)-[:NEXT*1..2]->(b) WHERE a <> b RETURN DISTINCT a.entity_id, b.entity_id"),
+        ("CALL algo.WCC({nodeLabels:['Item']}) YIELD node, componentId WITH componentId, collect(node.entity_id) AS l UNWIND l AS e RETURN e, reduce(m = e, x IN l | CASE WHEN x < m THEN x ELSE m END)",
+         "MATCH (a:Item) OPTIONAL MATCH (a)-[:NEXT*1..5]-(b) WITH a.entity_id AS e, min(b.entity_id) AS m RETURN e, CASE WHEN m < e THEN m ELSE e END"),
+        ("MATCH (a:Item|Other) WHERE 'a' < a.name <= 'd' RETURN a.entity_id",
+         "MATCH (a:Item) WHERE a.name > 'a' AND a.name <= 'd' RETURN a.entity_id UNION MATCH (a:Other) WHERE a.name > 'a' AND a.name <= 'd' RETURN a.entity_id"),
+        ("MATCH (:Item|Other)-[:NEXT]->(b:Item) RETURN b.entity_id",
+         "MATCH ()-[:NEXT]->(b:Item) RETURN b.entity_id"),
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) % n
+    };
+    let restricted = ReadVisibility {
+        principals: vec!["carla".into()],
+        table_scope: Some(TableScope {
+            names: vec!["secret.links".into()],
+            allow: false,
+        }),
+        ..Default::default()
+    };
+    let (mut rows, mut fewer) = (0, 0);
+    for graph in 0..30 {
+        let (_d, db) = items();
+        for i in 0..6 {
+            let name = ["a", "b", "c", "d"][random(4) as usize];
+            run(
+                &db,
+                &format!("CREATE (:Item {{entity_id:'{i}', name:'{name}'}})"),
+            );
+            let (allow, deny) = match random(5) {
+                0 => ("other", ""),
+                1 => ("carla", "'carla'"),
+                _ => ("carla", ""),
+            };
+            run(&db, &format!("CALL db.setNodeAcl({{label:'Item',entityId:'{i}',allow:['{allow}'],deny:[{deny}],connectorIds:['c1'],sources:['pub.items']}}) YIELD updated RETURN updated"));
+        }
+        run(&db, "CREATE (:Other {entity_id:'o', name:'b'})");
+        for _ in 0..random(9) + 2 {
+            let (a, b, w) = (random(6), random(6), random(4));
+            let source = if random(4) == 0 { "secret" } else { "pub" };
+            run(&db, &format!("MATCH (a:Item {{entity_id:'{a}'}}), (b:Item {{entity_id:'{b}'}}) CREATE (a)-[:NEXT {{w:{w}, acl_sources:['{source}.links']}}]->(b)"));
+        }
+        for (new, old) in pairs {
+            let open = |q: &str| names(run(&db, q));
+            let closed = |q: &str| {
+                names(read_with(&db, &restricted, q).unwrap_or_else(|e| panic!("{q}: {e}")))
+            };
+            let (all, some) = (open(new), closed(new));
+            assert_eq!(all, open(old), "graph {graph}, everything\n{new}\n{old}");
+            assert_eq!(some, closed(old), "graph {graph}, restricted\n{new}\n{old}");
+            rows += all.len();
+            fewer += usize::from(some != all);
+        }
+    }
+    // The graphs are neither empty nor all visible.
+    assert!(rows > 2000 && fewer > 200, "{rows} {fewer}");
+}
+
+#[test]
+fn different_temporal_types_are_never_equal_and_have_no_order() {
+    let (_d, db) = items();
+    let q = "WITH date('2026-01-10') AS d RETURN d = duration('P1D'), d = localdatetime('2026-01-10T00:00:00'), d <> localtime('10:00'), d < localdatetime('2026-01-11T00:00:00'), d = null";
+    assert_eq!(names(run(&db, q)), ["false|false|true|null|null"]);
+}
