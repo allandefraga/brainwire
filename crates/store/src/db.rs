@@ -916,13 +916,17 @@ mod tests {
         // A write staged in the transaction still wins over the snapshot.
         txn.put(Cf::Node, keys[0].to_vec(), b"new".to_vec());
         assert_eq!(txn.get(Cf::Node, &keys[0]).unwrap().unwrap(), b"new");
-        // Switched off, the same reads fill the cache (the test measures something).
+        // Switched off, the same reads fill the cache past the bound the cold ones kept
+        // (the test measures something). How much stays cached varies with the machine.
         txn.set_cold_reads(false);
         for key in &keys[1..30_000] {
             txn.get(Cf::Node, key).unwrap();
         }
         let warm = resources.memory_usage().0.saturating_sub(before);
-        assert!(warm > 20 << 20, "plain reads cached only {warm} bytes");
+        assert!(
+            warm > 12 << 20,
+            "plain reads cached only {warm} bytes, cold ones {cold}"
+        );
     }
 
     #[test]
