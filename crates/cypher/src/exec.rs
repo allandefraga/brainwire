@@ -18,8 +18,10 @@ mod parallel;
 mod plan;
 mod procedures;
 mod run;
+mod shortest;
 mod spill;
 mod temporal;
+mod subquery;
 pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;
@@ -448,6 +450,7 @@ impl QueryAccess {
                 | Clause::Unwind { .. }
                 | Clause::With(_)
                 | Clause::Return(_) => {}
+                Clause::Subquery { query, .. } => self.authorize(query)?,
             }
         }
         Ok(())
@@ -1185,6 +1188,7 @@ impl<'db> QueryTransaction<'db> {
                             | Clause::Unwind { .. }
                             | Clause::With(_)
                             | Clause::Return(_)
+                            | Clause::Subquery { .. }
                     )
                 });
         let reservation = self.reservation.clone().expect("active transaction");

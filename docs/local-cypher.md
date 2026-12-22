@@ -165,6 +165,41 @@ map projection, list indexing and slicing, `+ - * / % ^` on numbers, strings
 and lists, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IN`, `XOR`, `n:Label`,
 `IS [NOT] NULL`, parameters and three-valued logic.
 
+**Subqueries.** A subquery runs once per row and reads that row's variables.
+
+```cypher
+MATCH (a:Page) WHERE EXISTS { (a)-[:LINK]->(b) WHERE b.score > 1 } RETURN a
+MATCH (a:Page) RETURN a, COUNT { (a)-[:LINK]->() } AS links
+MATCH (a:Page) RETURN COLLECT { MATCH (a)-[:LINK]->(b) RETURN b ORDER BY b.score } AS l
+MATCH (a:Page) RETURN [p = (a)-[:LINK]->(b) WHERE b.score > 1 | b.title] AS titles
+MATCH (a:Page) CALL { WITH a MATCH (a)-[:LINK]->(b) RETURN count(b) AS n } RETURN a, n
+MATCH (a:Page) CALL (a) { MATCH (a)-[:LINK]->(b) RETURN b LIMIT 3 } RETURN a, b
+```
+
+- `EXISTS { }`, `COUNT { }` and `COLLECT { }` take a pattern with an optional
+  `MATCH` and `WHERE` (not `COLLECT`), or whole read clauses with `UNION`. They
+  work where an expression does, except in `SKIP`, `LIMIT` and procedure
+  arguments. `EXISTS` stops at the first row. All outer variables are visible.
+- `CALL { }` sees only what its first `WITH` names, which can only name
+  variables; `CALL (a, b) { }` and `CALL (*) { }` import without a `WITH`. It
+  must end with `RETURN`, under names the outer query does not use. An outer
+  row for which it returns no row is dropped.
+- Inside: `MATCH`, `OPTIONAL MATCH`, `UNWIND`, `WITH`, `RETURN` and `CALL { }`.
+  No writes and no procedures. Subqueries nest 8 deep.
+- A subquery that reads a variable cannot stand next to an aggregate in the same
+  `RETURN`: compute it in a `WITH` first. Inside an aggregate it can.
+- The memory limit, the deadline and the reader's permissions apply inside.
+
+**Shortest paths.** `shortestPath((a)-[:LINK*..5]->(b))` is the path with the
+fewest relationships, or null; `allShortestPaths(...)` is every path of that
+length. Both work in an expression, where both nodes are bound first, and as
+`MATCH p = shortestPath(...)`. They take one relationship, in any direction,
+with optional types, properties and upper bound. The lower bound is 0 or 1. A
+node has no path to itself, except the empty one with `*0..`. A `WHERE` on the
+path of `MATCH p = shortestPath(...)` is refused, because it would test one path
+and not look for another: use `WITH p WHERE ...`. With `allShortestPaths` it
+filters the paths found.
+
 **Functions.** `id`, `elementId`, `labels`, `type`, `properties`, `keys`,
 `startNode`, `endNode`, `nodes`, `relationships`, `length`, `size`,
 `coalesce`, `head`, `last`, `tail`, `range`, `reverse`, `exists`, `isEmpty`,
@@ -298,11 +333,11 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   the same properties find the same node. `CREATE` without `entity_id`
   generates one.
 
-**Not supported.** `CALL { }` subqueries, `EXISTS { }` subquery syntax (use
-`exists(pattern)` or a pattern predicate), pattern comprehensions,
-`FOREACH`, `LOAD CSV`, temporal properties (temporal values work in queries), spatial types, and aggregates
-inside `size()`. For shortest paths, use `CALL graph.shortestPath(...)`;
-the `shortestPath()` and `allShortestPaths()` pattern forms are unsupported.
+**Not supported.** Writes and procedures inside a subquery, `CALL { } IN
+TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
+queries), spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
+a pattern comprehension or a shortest path that can read a virtual label is refused,
+and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and
 [relationship indexes](relationship-property-indexes.md).
 
@@ -338,11 +373,11 @@ matches. `OPTIONAL MATCH` preserves the input row with nulls for newly introduce
 bindings; a zero-hop variable-length path can still match its starting node.
 Schema validation remains strict for writes.
 
-**Paths under a restricted reader.** A variable-length pattern, `graph.reachable`
-and `graph.shortestPath` judge every node and every relationship on the path with
-the reader's permissions, so a path never runs through something the reader cannot
-see. The `shortestPath()` pattern form is not supported and is refused with a clear
-message instead of running unjudged; use `CALL graph.shortestPath(...)`.
+**Paths under a restricted reader.** A variable-length pattern, `shortestPath`,
+`allShortestPaths`, `graph.reachable` and `graph.shortestPath` judge every node and
+every relationship on the path with the reader's permissions, so a path never runs
+through something the reader cannot see. The shortest path is the shortest one the
+reader can see. A subquery counts, collects and tests only what the reader can see.
 
 ## FalkorDB procedure names
 

@@ -2700,7 +2700,7 @@ fn pattern_predicates_with_a_virtual_part_are_refused_and_delete_nothing() {
         "MATCH (c:Customer) WHERE NOT (c)<-[:PLACED_BY]-(:Order) DETACH DELETE c RETURN count(*) AS n",
         "MATCH (c:Customer) SET c.flag = exists((c)<-[:PLACED_BY]-()) RETURN count(*) AS n",
     ] {
-        not_supported(run(&fx, "crm", q, &p, None), "pattern predicates with a virtual part");
+        not_supported(run(&fx, "crm", q, &p, None), "pattern predicates");
     }
     let count = "MATCH (c:Customer) WHERE c.flag IS NULL RETURN count(c) AS n";
     assert_eq!(run(&fx, "crm", count, &p, None).unwrap(), ["Int(5)"]);
@@ -2708,6 +2708,46 @@ fn pattern_predicates_with_a_virtual_part_are_refused_and_delete_nothing() {
     for q in [
         "MATCH (c:Customer) WHERE (c)-[:KNOWS]->(:Customer) RETURN c.entity_id AS c ORDER BY c",
         "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE NOT (c)<-[:KNOWS]-(:Customer) RETURN o.entity_id AS o ORDER BY o",
+    ] {
+        for (reader, v) in readers() {
+            let want = run(&fx, "oracle", q, &p, v.clone()).unwrap();
+            assert_eq!(run(&fx, "crm", q, &p, v).unwrap(), want, "{reader}: {q}");
+        }
+    }
+}
+
+/// A subquery, a pattern comprehension and a shortest path read the stored graph only: over a
+/// virtual part they are refused, never answered without it.
+#[test]
+fn subqueries_with_a_virtual_part_are_refused_and_stored_ones_match_the_oracle() {
+    let fx = fixture(Kind::File).unwrap();
+    let p = BTreeMap::new();
+    for q in [
+        "MATCH (c:Customer) WHERE EXISTS { (c)<-[:PLACED_BY]-(:Order) } RETURN c.entity_id AS c",
+        "MATCH (c:Customer) RETURN COUNT { (c)<-[:PLACED_BY]-(:Order) } AS n",
+        "MATCH (c:Customer) RETURN COUNT { (c)--() } AS n",
+        "MATCH (c:Customer) RETURN COUNT { MATCH (o:Order) RETURN o } AS n",
+        "MATCH (c:Customer) RETURN [(c)<-[:PLACED_BY]-(o) | o.status] AS l",
+        "MATCH (c:Customer) RETURN [(c)-[:KNOWS]->(d) | EXISTS { (d)<-[:PLACED_BY]-() }] AS l",
+        "MATCH (c:Customer) CALL { WITH c MATCH (c)<-[:PLACED_BY]-(o:Order) RETURN count(o) AS n } RETURN n",
+        "MATCH (c:Customer) CALL { MATCH (n) RETURN count(n) AS n } RETURN n",
+        "CALL { CALL { MATCH (o:Order) RETURN o.status AS s } RETURN s } RETURN s",
+        "MATCH (a:Customer {entity_id:'c1'}), (b:Customer {entity_id:'c2'}) RETURN shortestPath((a)-[*]-(b)) AS p",
+        "MATCH p = shortestPath((a:Customer)-[:KNOWS|PLACED_BY*]-(b:Customer)) RETURN length(p) AS n",
+        "MATCH p = shortestPath((a:Order)-[*]-(b:Customer)) RETURN length(p) AS n",
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WHERE EXISTS { (c)-[:KNOWS]->(:Customer) } RETURN o.entity_id AS o",
+    ] {
+        not_supported(run(&fx, "crm", q, &p, None), "virtual");
+    }
+    for q in [
+        "MATCH (c:Customer) WHERE EXISTS { (c)-[:KNOWS]->(:Customer) } RETURN c.entity_id AS c ORDER BY c",
+        "MATCH (c:Customer) RETURN c.entity_id AS c, COUNT { (c)-[:KNOWS]-(:Customer) } AS n ORDER BY c",
+        "MATCH (c:Customer) CALL { WITH c MATCH (c)-[:KNOWS]->(d:Customer) RETURN d.name AS d } RETURN c.name AS c, d ORDER BY c, d",
+        "MATCH (a:Customer {entity_id:'c1'}), (b:Customer {entity_id:'c2'}) RETURN length(shortestPath((a)-[:KNOWS*]-(b))) AS n",
+        // Before and after a virtual MATCH; the subquery reads properties of its rows.
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) WITH c, o WHERE EXISTS { (c)-[:KNOWS]->(:Customer) } RETURN o.entity_id AS o ORDER BY o",
+        "MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o.entity_id AS o, COUNT { MATCH (d:Customer) WHERE d.entity_id = c.entity_id AND o.amount > 20 RETURN d } AS n ORDER BY o",
+        "MATCH (o:Order) CALL { WITH o MATCH (c:Customer) WHERE c.entity_id = 'c1' RETURN o.status + c.name AS s } RETURN s, count(*) AS n ORDER BY s",
     ] {
         for (reader, v) in readers() {
             let want = run(&fx, "oracle", q, &p, v.clone()).unwrap();

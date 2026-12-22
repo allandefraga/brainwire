@@ -11,6 +11,26 @@ pub struct Query {
     pub unions: Vec<(bool, Vec<Clause>)>,
 }
 
+impl Query {
+    /// The clauses of every `UNION` branch, not those of nested subqueries.
+    pub fn all_clauses(&self) -> impl Iterator<Item = &Clause> + Clone {
+        self.clauses
+            .iter()
+            .chain(self.unions.iter().flat_map(|(_, clauses)| clauses))
+    }
+}
+
+/// The outer variables a `CALL` subquery sees.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Imports {
+    /// `CALL { WITH x, y ... }`: what each branch's leading `WITH` names.
+    With,
+    /// `CALL (x, y) { ... }`.
+    Names(Vec<String>),
+    /// `CALL (*) { ... }`.
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Clause {
     Call {
@@ -43,6 +63,11 @@ pub enum Clause {
     },
     With(Projection),
     Return(Projection),
+    /// `CALL { ... }`: the nested query once per row, each of its rows joined to that row.
+    Subquery {
+        imports: Imports,
+        query: Query,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,12 +95,34 @@ pub struct YieldItem {
     pub alias: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortest {
+    /// `shortestPath`: one path of the least number of relationships.
+    One,
+    /// `allShortestPaths`: every path of that length.
+    All,
+}
+
 /// `[p =] (start)-[rel]->(node)...`; a chain of zero or more hops.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pattern {
     pub path: Option<String>,
+    /// `[p =] shortestPath((start)-[rel]->(node))`: always one hop.
+    pub shortest: Option<Shortest>,
     pub start: NodePat,
     pub hops: Vec<(RelPat, NodePat)>,
+}
+
+impl Pattern {
+    /// The property expressions of its nodes and relationships.
+    pub fn props(&self) -> Vec<&(String, Expr)> {
+        let mut out: Vec<&(String, Expr)> = self.start.props.iter().collect();
+        for (rel, node) in &self.hops {
+            out.extend(rel.props.iter());
+            out.extend(node.props.iter());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +246,34 @@ pub enum Expr {
     },
     /// `exists(pattern)` or a bare pattern used as a predicate.
     Exists(Box<Pattern>),
+    /// `EXISTS { }`, `COUNT { }`, `COLLECT { }`, a pattern comprehension or `shortestPath`.
+    Subquery {
+        kind: SubqueryKind,
+        id: SubqueryId,
+        query: Box<Query>,
+    },
+}
+
+/// What a subquery expression makes of its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubqueryKind {
+    /// Whether there is a row; the search stops at the first.
+    Exists,
+    /// The number of rows.
+    Count,
+    /// The list of values of its one column.
+    Collect,
+}
+
+/// Where a subquery stands in the query text: the key of its plan. Two subqueries with the same
+/// content are equal wherever they stand.
+#[derive(Debug, Clone, Copy)]
+pub struct SubqueryId(pub usize);
+
+impl PartialEq for SubqueryId {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -270,7 +345,15 @@ impl Expr {
         }
     }
 
-    /// Direct subexpressions (patterns inside `Exists` are not included).
+    /// Whether this expression contains a subquery with a plan of its own.
+    pub fn has_subquery(&self) -> bool {
+        matches!(self, Expr::Subquery { .. })
+            || self.children().into_iter().any(Expr::has_subquery)
+            || matches!(self, Expr::Exists(pattern)
+                if pattern.props().into_iter().any(|(_, e)| e.has_subquery()))
+    }
+
+    /// Direct subexpressions (patterns inside `Exists` and nested queries are not included).
     pub fn children(&self) -> Vec<&Expr> {
         match self {
             Expr::Prop(e, _) | Expr::Neg(e) | Expr::Not(e) | Expr::IsNull(e, _) => vec![&**e],
@@ -329,7 +412,8 @@ impl Expr {
             | Expr::Param(_)
             | Expr::Var(_)
             | Expr::CountStar
-            | Expr::Exists(_) => vec![],
+            | Expr::Exists(_)
+            | Expr::Subquery { .. } => vec![],
         }
     }
 }

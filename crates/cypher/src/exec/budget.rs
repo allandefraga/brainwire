@@ -924,6 +924,8 @@ pub(super) struct Budget<'a> {
     limit: usize,
     used: Cell<usize>,
     retained: Cell<usize>,
+    /// The part of `retained` that optional caches hold: they outlive the operator that fills them.
+    cached: Cell<usize>,
     peak: Cell<usize>,
     reservation: Option<std::borrow::Cow<'a, Reservation>>,
     deadline: Cell<Option<Instant>>,
@@ -942,6 +944,7 @@ impl<'a> Budget<'a> {
             limit: limits.memory_bytes,
             used: Cell::new(0),
             retained: Cell::new(0),
+            cached: Cell::new(0),
             peak: Cell::new(0),
             reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(
@@ -1036,6 +1039,7 @@ impl<'a> Budget<'a> {
         {
             drop(regex);
             drop(pattern);
+            self.cached.set(self.cached.get().saturating_sub(credit));
             self.retained.set(
                 self.retained
                     .get()
@@ -1159,6 +1163,7 @@ impl<'a> Budget<'a> {
             }
         }
         self.retained.set(retained.expect("checked above"));
+        self.cached.set(self.cached.get().saturating_add(growth));
         self.peak.set(self.peak.get().max(attempted));
         Ok(true)
     }
@@ -1242,6 +1247,15 @@ impl<'a> Budget<'a> {
     pub fn release(&self, bytes: usize) {
         self.retained.set(self.retained.get().saturating_sub(bytes));
     }
+    /// [`Self::release`] for bytes [`Self::try_retain_cache`] admitted.
+    pub fn release_cache(&self, bytes: usize) {
+        self.cached.set(self.cached.get().saturating_sub(bytes));
+        self.release(bytes);
+    }
+    /// Bytes operators retained, without the caches.
+    pub(super) fn working(&self) -> usize {
+        self.retained.get().saturating_sub(self.cached.get())
+    }
     /// Restore only temporary accounting when this row leaves the pipeline.
     /// Output rows and eager collections use `retain` and survive this scope.
     pub fn scope(&self) -> Scope<'_> {
@@ -1261,6 +1275,7 @@ impl<'a> Budget<'a> {
             limit: self.remaining() / parts.max(1),
             used: Cell::new(0),
             retained: Cell::new(0),
+            cached: Cell::new(0),
             peak: Cell::new(0),
             reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(self.deadline.get()),

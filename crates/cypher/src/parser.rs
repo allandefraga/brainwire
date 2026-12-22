@@ -35,6 +35,10 @@ use brainwire_core::value::Value;
 use crate::ast::*;
 use crate::lexer::{tokenize, Spanned, Tok};
 
+mod subquery;
+pub use subquery::MAX_SUBQUERY_NESTING;
+pub(crate) use subquery::PATH_VAR;
+
 /// Parentheses, lists, maps and function arguments may nest this
 /// many levels deep before parsing gives up; see the module docs.
 const MAX_NESTING: usize = 64;
@@ -81,17 +85,10 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
         pos: 0,
         depth: 0,
         alts: None,
+        subqueries: 0,
+        deepest: 0,
     };
-    let clauses = p.parse_part()?;
-    let mut unions = Vec::new();
-    while p.check_keyword("UNION") {
-        p.advance();
-        let all = p.check_keyword("ALL");
-        if all {
-            p.advance();
-        }
-        unions.push((all, p.parse_part()?));
-    }
+    let Query { clauses, unions } = p.parse_union()?;
     if p.check(&Tok::Semicolon) {
         p.advance();
     }
@@ -121,6 +118,11 @@ struct Parser<'a> {
     /// Inside a MATCH pattern: label alternatives `(n:A|B)` met so far, as `(variable, labels)`.
     /// `None` elsewhere, where they are refused.
     alts: Option<Vec<(String, Vec<String>)>>,
+    /// Subqueries open at the cursor.
+    subqueries: usize,
+    /// Depth of the deepest expression a clause or a pattern held so far: what a subquery
+    /// adds to the depth of the expression around it.
+    deepest: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -262,9 +264,23 @@ impl<'a> Parser<'a> {
 
     // -- clauses ------------------------------------------------------------
 
+    fn parse_union(&mut self) -> Result<Query, ParseError> {
+        let clauses = self.parse_part()?;
+        let mut unions = Vec::new();
+        while self.eat_keyword("UNION") {
+            let all = self.eat_keyword("ALL");
+            unions.push((all, self.parse_part()?));
+        }
+        Ok(Query { clauses, unions })
+    }
+
     fn parse_part(&mut self) -> Result<Vec<Clause>, ParseError> {
         let mut clauses = Vec::new();
-        while !self.is_eof() && !self.check(&Tok::Semicolon) && !self.check_keyword("UNION") {
+        while !self.is_eof()
+            && !self.check(&Tok::Semicolon)
+            && !self.check_keyword("UNION")
+            && !(self.subqueries > 0 && self.check(&Tok::RBrace))
+        {
             clauses.push(self.parse_clause()?);
         }
         if clauses.is_empty() {
@@ -327,6 +343,11 @@ impl<'a> Parser<'a> {
 
     fn parse_match(&mut self, optional: bool) -> Result<Clause, ParseError> {
         self.advance(); // MATCH
+        self.parse_match_body(optional)
+    }
+
+    /// `pattern [, pattern] [WHERE expr]`.
+    fn parse_match_body(&mut self, optional: bool) -> Result<Clause, ParseError> {
         self.alts = Some(vec![]);
         let patterns = self.parse_patterns();
         let alts = self.alts.take().unwrap_or_default();
@@ -366,8 +387,8 @@ impl<'a> Parser<'a> {
 
     fn parse_call(&mut self) -> Result<Clause, ParseError> {
         self.advance();
-        if self.check(&Tok::LBrace) {
-            return Err(self.error_here("not supported yet: CALL subqueries"));
+        if matches!(self.peek(), Tok::LBrace | Tok::LParen) {
+            return self.parse_call_subquery();
         }
         let mut parts = vec![self.expect_ident("a procedure name")?];
         while self.check(&Tok::Dot) {
@@ -860,10 +881,14 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if self.check_keyword("shortestPath") || self.check_keyword("allShortestPaths") {
-            return Err(self.error_here(
-                "not supported yet: shortestPath patterns; use CALL graph.shortestPath",
-            ));
+        for (name, shortest) in [
+            ("shortestPath", Shortest::One),
+            ("allShortestPaths", Shortest::All),
+        ] {
+            if self.eat_keyword(name) {
+                let pattern = self.parse_shortest_pattern(shortest)?;
+                return Ok(Pattern { path, ..pattern });
+            }
         }
         let start = self.parse_node()?;
         let mut hops = vec![];
@@ -872,7 +897,12 @@ impl<'a> Parser<'a> {
             let end = self.parse_node()?;
             hops.push((rel, end));
         }
-        Ok(Pattern { path, start, hops })
+        Ok(Pattern {
+            path,
+            shortest: None,
+            start,
+            hops,
+        })
     }
 
     fn at_rel_start(&self) -> bool {
@@ -1008,7 +1038,9 @@ impl<'a> Parser<'a> {
 
     fn parse_optional_map(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
         if self.check(&Tok::LBrace) {
-            Ok(self.parse_map()?.0)
+            let (items, depth) = self.parse_map()?;
+            self.deepest = self.deepest.max(depth);
+            Ok(items)
         } else if self.check(&Tok::Dollar) {
             Err(self.error_here(
                 "not supported yet: a parameter map in a pattern; use {key: $param.key}",
@@ -1054,7 +1086,9 @@ impl<'a> Parser<'a> {
     // -- expressions ------------------------------------------------------
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        Ok(self.parse_expr_depth()?.expr)
+        let parsed = self.parse_expr_depth()?;
+        self.deepest = self.deepest.max(parsed.depth);
+        Ok(parsed.expr)
     }
 
     fn parse_expr_depth(&mut self) -> Result<ParsedExpr, ParseError> {
@@ -1472,6 +1506,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_list_or_comprehension(&mut self, start: usize) -> Result<ParsedExpr, ParseError> {
+        if self.at_pattern_comprehension() {
+            return self.parse_pattern_comprehension(start);
+        }
         let comprehension = matches!(self.peek_at(1), Some(Tok::Ident(_) | Tok::QuotedIdent(_)))
             && matches!(self.peek_at(2), Some(Tok::Ident(kw)) if kw.eq_ignore_ascii_case("IN"));
         self.with_nesting(|p| {
@@ -1545,6 +1582,9 @@ impl<'a> Parser<'a> {
             "CASE" => return self.parse_case(start),
             _ => {}
         }
+        if let Some(kind) = self.subquery_kind(&upper) {
+            return self.parse_subquery_expr(start, kind);
+        }
         // Namespaced function names: `a.b(...)`.
         let mut ahead = 1;
         let mut qualified = name.clone();
@@ -1561,6 +1601,11 @@ impl<'a> Parser<'a> {
         if self.peek_at(ahead) == Some(&Tok::LParen) {
             for _ in 0..ahead {
                 self.advance();
+            }
+            match upper.as_str() {
+                "SHORTESTPATH" => return self.parse_shortest_expr(start, Shortest::One),
+                "ALLSHORTESTPATHS" => return self.parse_shortest_expr(start, Shortest::All),
+                _ => {}
             }
             return self.parse_function(start, qualified.to_ascii_lowercase());
         }
@@ -1818,6 +1863,7 @@ mod tests {
             q.clauses,
             vec![Clause::Create(vec![Pattern {
                 path: None,
+                shortest: None,
                 start: NodePat {
                     var: Some("c".into()),
                     labels: vec!["Customer".into()],
@@ -2437,6 +2483,7 @@ mod tests {
             q.clauses,
             vec![Clause::Create(vec![Pattern {
                 path: None,
+                shortest: None,
                 start: NodePat {
                     var: None,
                     labels: vec![],

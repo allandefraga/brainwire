@@ -141,7 +141,7 @@ pub(super) fn execute_rows(
     Ok((plan.parts[0].columns.clone(), rows, wrote))
 }
 
-fn retain_union_key(
+pub(super) fn retain_union_key(
     seen: &mut HashSet<Key>,
     row: Row,
     budget: &Budget<'_>,
@@ -337,7 +337,7 @@ fn clear_caches(env: &Env<'_>) {
     env.cache.2.borrow_mut().clear();
     env.cache.5.borrow_mut().0 = None;
     env.cache.6.take();
-    env.budget.release(env.cache.3.take());
+    env.budget.release_cache(env.cache.3.take());
 }
 
 fn run_part(
@@ -371,24 +371,7 @@ pub(super) fn run_blocking(
                 start = end + 1;
                 continue;
             }
-            let mut acc = Accumulator::new(projection, &ctx)?;
-            let mut stopped = false;
-            while let Some(row) = input.next(ctx.budget)? {
-                match stream(&ctx, segment, row, &mut |row| acc.push(&ctx, row)) {
-                    Ok(()) => {}
-                    Err(Flow::Stop) => {
-                        stopped = true;
-                        break;
-                    }
-                    Err(Flow::Error(error)) => return Err(error),
-                }
-            }
-            if !stopped {
-                match super::hybrid::flush(&ctx, segment, &mut |row| acc.push(&ctx, row)) {
-                    Ok(()) | Err(Flow::Stop) => {}
-                    Err(Flow::Error(error)) => return Err(error),
-                }
-            }
+            let acc = accumulate(&ctx, segment, projection, &mut || input.next(ctx.budget))?;
             // The rows it replaces, and their spill files, go first.
             drop(input);
             input = acc.finish(&ctx)?;
@@ -411,6 +394,27 @@ pub(super) fn run_blocking(
         start = end + 1;
     }
     Ok((start, input))
+}
+
+/// Runs `segment` over the rows `next` hands out, into the projection that ends it.
+pub(super) fn accumulate<'p>(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    projection: &'p ProjectPlan,
+    next: &mut dyn FnMut() -> Result<Option<Row>, ExecError>,
+) -> Result<Accumulator<'p>, ExecError> {
+    let mut acc = Accumulator::new(projection, ctx)?;
+    while let Some(row) = next()? {
+        match stream(ctx, segment, row, &mut |row| acc.push(ctx, row)) {
+            Ok(()) => {}
+            Err(Flow::Stop) => return Ok(acc),
+            Err(Flow::Error(error)) => return Err(error),
+        }
+    }
+    finish(super::hybrid::flush(ctx, segment, &mut |row| {
+        acc.push(ctx, row)
+    }))?;
+    Ok(acc)
 }
 
 /// Runs the streaming operators after [`run_blocking`] and keeps every output row.
@@ -551,6 +555,9 @@ pub(super) fn stream(
                 }
             }
             stream(ctx, rest, next, emit)
+        }
+        Op::Subquery(plan) => {
+            super::subquery::join(ctx, plan, row, &mut |row| stream(ctx, rest, row, emit))
         }
         _ => unreachable!("blocking operators end a segment"),
     }
@@ -2004,7 +2011,7 @@ fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
         let node = match &step.kind {
             StepKind::Anchor(node) => node,
             StepKind::Expand(expand) => &expand.to,
-            StepKind::Path { .. } => continue,
+            StepKind::Path { .. } | StepKind::Shortest(_) => continue,
         };
         if !node.bound {
             for label in &node.labels {
@@ -2088,6 +2095,7 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
             steps(ctx, rest, row, emit)
         }),
         StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
+        StepKind::Shortest(shortest) => super::shortest::step(ctx, shortest, row, &mut next),
         StepKind::Path { slot, nodes, rels } => {
             let mut ids = vec![];
             for node in nodes {
@@ -2620,7 +2628,7 @@ fn release_unwind_cache(ctx: &Context<'_, '_>) {
     if let Some(cache) = ctx.cache {
         cache.1.borrow_mut().clear();
         cache.2.borrow_mut().clear();
-        ctx.budget.release(cache.3.take());
+        ctx.budget.release_cache(cache.3.take());
     }
 }
 
@@ -3025,7 +3033,7 @@ fn rel_used(row: &[Val], slots: &[usize], rel: &Relationship) -> bool {
     })
 }
 
-fn relationship(from: NodeId, edge: &EdgeRef, cf: Cf) -> Relationship {
+pub(super) fn relationship(from: NodeId, edge: &EdgeRef, cf: Cf) -> Relationship {
     let (source, target) = if cf == Cf::Out {
         (from, edge.other)
     } else {
@@ -3039,7 +3047,7 @@ fn relationship(from: NodeId, edge: &EdgeRef, cf: Cf) -> Relationship {
     }
 }
 
-fn rel_props_ok(
+pub(super) fn rel_props_ok(
     ctx: &Context<'_, '_>,
     props: &[(String, Expr)],
     rel: &Relationship,
@@ -3130,7 +3138,7 @@ fn bind_node(
     result
 }
 
-fn adjacency(
+pub(super) fn adjacency(
     ctx: &Context<'_, '_>,
     node: NodeId,
     direction: Direction,
@@ -3425,6 +3433,7 @@ pub(super) fn pattern_exists(
             let (rel, _) = &pattern.hops[0];
             let reversed = Pattern {
                 path: None,
+                shortest: None,
                 start: chain[1].clone(),
                 hops: vec![(
                     RelPat {

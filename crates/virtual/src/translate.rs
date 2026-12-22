@@ -1151,6 +1151,9 @@ fn check_size(query: &Query) -> Res<()> {
         let (mut patterns, mut relationships) = (0, 0);
         for clause in clauses {
             if let Clause::Match { patterns: p, .. } = clause {
+                if p.iter().any(|p| p.shortest.is_some()) {
+                    return unsup("shortestPath");
+                }
                 patterns += p.len();
                 relationships += p.iter().map(|p| p.hops.len()).sum::<usize>();
             }
@@ -1277,7 +1280,7 @@ impl<'a> Cx<'a> {
                     patterns, where_, ..
                 } => self.match_clause(patterns, where_.as_ref())?,
                 Clause::With(p) => self.with_clause(p)?,
-                Clause::Call { .. } => return unsup("CALL"),
+                Clause::Call { .. } | Clause::Subquery { .. } => return unsup("CALL"),
                 Clause::Unwind { expr, var } => self.unwind(expr, var)?,
                 Clause::Merge { .. }
                 | Clause::Create(_)
@@ -4540,6 +4543,7 @@ impl<'a> Cx<'a> {
             Expr::Reduce { .. } => unsup("reduce"),
             Expr::MapProjection { var, items } => self.map_projection(var, items),
             Expr::Exists(_) => unsup("EXISTS"),
+            Expr::Subquery { .. } => unsup("a subquery or shortestPath"),
         }
     }
 
