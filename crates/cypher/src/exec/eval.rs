@@ -235,6 +235,29 @@ fn with_var(
     Ok(next)
 }
 
+/// `a < b <= c`: like the `AND` of its pairs, with each operand evaluated once. Out of line:
+/// `eval` recurses, and its frame must stay small.
+#[inline(never)]
+fn chain(
+    first: &Expr,
+    rest: &[(CmpOp, Expr)],
+    row: &[Val],
+    ctx: &Context<'_, '_>,
+) -> Result<Val, ExecError> {
+    let mut left = eval(first, row, ctx)?;
+    let mut all = Some(true);
+    for (op, right) in rest {
+        let right = eval(right, row, ctx)?;
+        all = match (all, cmp(&left, *op, &right)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        left = right;
+    }
+    Ok(truth(all))
+}
+
 pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
     let value = match expr {
         Expr::Literal(v) => {
@@ -289,6 +312,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             let (a, b) = (eval(a, row, ctx)?, eval(b, row, ctx)?);
             return Ok(truth(cmp(&a, *op, &b)));
         }
+        Expr::Chain(first, rest) => return chain(first, rest, row, ctx),
         Expr::Arith(a, op, b) => arith(eval(a, row, ctx)?, *op, eval(b, row, ctx)?)?,
         Expr::Neg(a) => match eval(a, row, ctx)? {
             Val::Null => Val::Null,

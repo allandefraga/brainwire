@@ -64,9 +64,14 @@ fn chained_comparison_filters_rows() {
 }
 
 #[test]
-fn random_middle_of_a_chain_is_refused() {
+fn a_chain_computes_its_middle_once() {
     let (_d, db) = database();
-    assert!(execute(&db, "RETURN 0 < rand() < 2", &BTreeMap::new()).is_err());
+    // Two draws would sometimes fall on the two sides of each other.
+    let got = one(
+        &db,
+        "RETURN all(i IN range(1, 500) WHERE 0 <= rand() < 1 AND NOT (0.5 < rand() < 0.5)), 1 < 1 + 1 < 3, 1 < null + 1 < 3, 3 < 1 + 1 < null",
+    );
+    assert_eq!(got, vec![b(true), b(true), null(), b(false)]);
 }
 
 #[test]

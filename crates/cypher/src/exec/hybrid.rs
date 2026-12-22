@@ -1801,6 +1801,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
         | Expr::Or(a, b)
         | Expr::Xor(a, b)
         | Expr::Index(a, b) => vec![a, b],
+        Expr::Chain(..) => e.children(),
         Expr::Call { args, .. } | Expr::List(args) => args.iter().collect(),
         Expr::Map(entries) => entries.iter().map(|(_, v)| v).collect(),
         Expr::Slice(a, b, c) => std::iter::once(a.as_ref())

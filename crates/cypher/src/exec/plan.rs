@@ -2151,6 +2151,12 @@ fn map_children(
         Expr::IsNull(e, n) => Expr::IsNull(b(e)?, n),
         Expr::HasLabels(e, l) => Expr::HasLabels(b(e)?, l),
         Expr::Cmp(x, op, y) => Expr::Cmp(b(x)?, op, b(y)?),
+        Expr::Chain(x, rest) => Expr::Chain(
+            b(x)?,
+            rest.into_iter()
+                .map(|(op, e)| Ok((op, *b(Box::new(e))?)))
+                .collect::<Result<_, ExecError>>()?,
+        ),
         Expr::Arith(x, op, y) => Expr::Arith(b(x)?, op, b(y)?),
         Expr::Text(x, op, y) => Expr::Text(b(x)?, op, b(y)?),
         Expr::In(x, y) => Expr::In(b(x)?, b(y)?),

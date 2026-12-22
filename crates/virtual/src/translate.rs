@@ -456,6 +456,9 @@ fn with_aliases(e: &Expr, aliases: &[(&str, &Expr)]) -> Expr {
         },
         Expr::List(xs) => Expr::List(xs.iter().map(|a| with_aliases(a, aliases)).collect()),
         Expr::Cmp(a, op, b) => Expr::Cmp(w(a), *op, w(b)),
+        Expr::Chain(a, rest) => {
+            Expr::Chain(w(a), rest.iter().map(|(op, b)| (*op, *w(b))).collect())
+        }
         Expr::Arith(a, op, b) => Expr::Arith(w(a), *op, w(b)),
         Expr::Text(a, op, b) => Expr::Text(w(a), *op, w(b)),
         Expr::Neg(x) => Expr::Neg(w(x)),
@@ -4279,6 +4282,8 @@ impl<'a> Cx<'a> {
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
                 self.cmp(*op, a, b)
             }
+            // Only a chain with a computed middle is still one here; SQL would compute it twice.
+            Expr::Chain(..) => unsup("chained comparison with a computed middle value"),
             Expr::Arith(a, op, b) => {
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
                 self.arith(*op, a, b)

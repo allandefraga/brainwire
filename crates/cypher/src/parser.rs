@@ -51,10 +51,32 @@ pub const MAX_EXPR_DEPTH: usize = 1024;
 /// Upper bound accepted for a variable-length relationship.
 pub const MAX_VAR_LENGTH: u32 = 64;
 
-/// Whether evaluating `e` twice could give two answers (a chained comparison evaluates its middle once).
-fn nondeterministic(e: &Expr) -> bool {
-    matches!(e, Expr::Call { name, .. } if matches!(name.as_str(), "rand" | "randomuuid"))
-        || e.children().into_iter().any(nondeterministic)
+/// `a < b < c` as `a < b AND b < c`, which the index choice and the push-down read, when every
+/// middle operand is a name, a constant or a property of a name. Any other middle stays in the
+/// chain: written twice at each nesting level it would double the tree every time.
+#[inline(never)]
+fn split_chain(chain: Expr) -> Expr {
+    let plain = |e: &Expr| match e {
+        Expr::Var(_) | Expr::Param(_) | Expr::Literal(_) => true,
+        Expr::Prop(base, _) => matches!(**base, Expr::Var(_)),
+        _ => false,
+    };
+    let Expr::Chain(first, rest) = chain else {
+        return chain;
+    };
+    if !rest[..rest.len() - 1].iter().all(|(_, e)| plain(e)) {
+        return Expr::Chain(first, rest);
+    }
+    let mut left = *first;
+    let mut pairs = vec![];
+    for (op, right) in rest {
+        pairs.push(Expr::Cmp(Box::new(left), op, Box::new(right.clone())));
+        left = right;
+    }
+    pairs
+        .into_iter()
+        .reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+        .expect("a chain has a comparison")
 }
 
 struct ParsedExpr {
@@ -924,15 +946,15 @@ impl<'a> Parser<'a> {
                     }
                     alternatives.push(p.expect_ident("a label")?);
                 }
+                // The position names it: one name in two patterns would join them.
+                let at = p.current_span().0;
                 let Some(alts) = p.alts.as_mut() else {
                     return Err(p.error_here("label alternatives are only supported in MATCH"));
                 };
                 if alternatives.len() < 2 {
                     return Err(p.error_here("expected a label after '|'"));
                 }
-                let name = var
-                    .get_or_insert_with(|| format!(" alt{}", alts.len()))
-                    .clone();
+                let name = var.get_or_insert_with(|| format!(" alt{at}")).clone();
                 alts.push((name, alternatives));
             }
             let props = p.parse_optional_map()?;
@@ -1156,11 +1178,29 @@ impl<'a> Parser<'a> {
 
     fn parse_cmp(&mut self) -> Result<ParsedExpr, ParseError> {
         let mut left = self.parse_additive()?;
-        // Right operand of the comparison just parsed: `a < b < c` is `a < b AND b < c`.
-        let mut chain: Option<Box<Expr>> = None;
+        // Whether `left` is a comparison the next operator continues (`a < b < c`).
+        let mut linked = false;
         loop {
             let offset = self.current_span().0;
-            let prev = chain.take();
+            let op = match self.peek() {
+                Tok::Eq => Some(CmpOp::Eq),
+                Tok::Ne => Some(CmpOp::Ne),
+                Tok::Lt => Some(CmpOp::Lt),
+                Tok::Le => Some(CmpOp::Le),
+                Tok::Gt => Some(CmpOp::Gt),
+                Tok::Ge => Some(CmpOp::Ge),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                let right = self.parse_additive()?;
+                left = self.link(left, linked, op, right, offset)?;
+                linked = true;
+                continue;
+            }
+            if std::mem::take(&mut linked) {
+                left.expr = split_chain(left.expr);
+            }
             if self.check_keyword("IS") {
                 self.advance();
                 let negated = self.eat_keyword("NOT");
@@ -1216,49 +1256,31 @@ impl<'a> Parser<'a> {
                 )?;
                 continue;
             }
-            let op = match self.peek() {
-                Tok::Eq => CmpOp::Eq,
-                Tok::Ne => CmpOp::Ne,
-                Tok::Lt => CmpOp::Lt,
-                Tok::Le => CmpOp::Le,
-                Tok::Gt => CmpOp::Gt,
-                Tok::Ge => CmpOp::Ge,
-                _ => return Ok(left),
-            };
-            self.advance();
-            let right = self.parse_additive()?;
-            let (parsed, rhs) = self.chain_cmp(left, prev, op, right, offset)?;
-            chain = Some(rhs);
-            left = parsed;
+            return Ok(left);
         }
     }
 
-    /// One comparison of a chain; returns it and its right operand, the next link's left one.
-    /// Out of line: this runs inside the recursive descent, whose frames must stay small.
+    /// One comparison, or one more link of the chain in `left`. Out of line: this runs inside
+    /// the recursive descent, whose frames must stay small.
     #[inline(never)]
-    fn chain_cmp(
+    fn link(
         &self,
         left: ParsedExpr,
-        prev: Option<Box<Expr>>,
+        linked: bool,
         op: CmpOp,
         right: ParsedExpr,
         offset: usize,
-    ) -> Result<(ParsedExpr, Box<Expr>), ParseError> {
-        let rhs = Box::new(right.expr.clone());
-        let expr = match prev {
-            None => Expr::Cmp(Box::new(left.expr), op, Box::new(right.expr)),
-            Some(mid) => {
-                if nondeterministic(&mid) {
-                    return Err(self.error_at(
-                        offset,
-                        "a chained comparison cannot have a random value in the middle",
-                    ));
-                }
-                let next = Expr::Cmp(mid, op, Box::new(right.expr));
-                Expr::And(Box::new(left.expr), Box::new(next))
+    ) -> Result<ParsedExpr, ParseError> {
+        let depths = [left.depth, right.depth];
+        let expr = match left.expr {
+            Expr::Cmp(a, first, b) if linked => Expr::Chain(a, vec![(first, *b), (op, right.expr)]),
+            Expr::Chain(a, mut rest) if linked => {
+                rest.push((op, right.expr));
+                Expr::Chain(a, rest)
             }
+            left => Expr::Cmp(Box::new(left), op, Box::new(right.expr)),
         };
-        Ok((self.wrap(&[left.depth, right.depth], offset, expr)?, rhs))
+        self.wrap(&depths, offset, expr)
     }
 
     fn parse_additive(&mut self) -> Result<ParsedExpr, ParseError> {

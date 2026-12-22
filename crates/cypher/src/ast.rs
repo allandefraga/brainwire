@@ -196,6 +196,9 @@ pub enum Expr {
     List(Vec<Expr>),
     Map(Vec<(String, Expr)>),
     Cmp(Box<Expr>, CmpOp, Box<Expr>),
+    /// `a < b <= c`: true when every neighbouring pair compares true. Each operand is held,
+    /// and evaluated, once.
+    Chain(Box<Expr>, Vec<(CmpOp, Expr)>),
     Arith(Box<Expr>, ArithOp, Box<Expr>),
     Neg(Box<Expr>),
     /// `STARTS WITH`, `ENDS WITH`, `CONTAINS`.
@@ -379,6 +382,9 @@ impl Expr {
             | Expr::Or(a, b)
             | Expr::Xor(a, b)
             | Expr::Index(a, b) => vec![&**a, &**b],
+            Expr::Chain(a, rest) => std::iter::once(&**a)
+                .chain(rest.iter().map(|(_, e)| e))
+                .collect(),
             Expr::Slice(a, b, c) => {
                 let mut out = vec![a.as_ref()];
                 out.extend(b.as_deref());

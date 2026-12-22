@@ -622,6 +622,10 @@ fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
         "MATCH (a:Item) WHERE NOT (a)-[:NEXT]->()-[:NEXT]->() RETURN a.name",
         "MATCH (a:Item) RETURN a.name, outDegree(a), inDegree(a), outDegree(a, 'NEXT')",
         "MATCH (b:Item {entity_id:'n4'}) WHERE (:Item)-[:NEXT]->(b) RETURN b.name",
+        "MATCH (a:Item) WHERE (a)-[:NEXT*2..2]->(:Item {entity_id:'n4'}) RETURN a.name",
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item) WHERE (a)-[:NEXT*..3]->(b) RETURN b.name",
+        "MATCH (a:Item {entity_id:'n1'}), (b:Item) WHERE (b)-[:NEXT*2..3]-(a) RETURN b.name",
+        "MATCH (a:Item)-[r:NEXT]->(b) WHERE (a)-[r]->()-[:NEXT]->() RETURN a.name, b.name",
         // EXISTS, COUNT, COLLECT.
         "MATCH (a:Item) WHERE EXISTS { (a)-[:NEXT]->(b) } RETURN a.name",
         "MATCH (a:Item) WHERE EXISTS { (a)-[:NEXT]->()-[:NEXT]->(:Item {entity_id:'n4'}) } RETURN a.name",
@@ -1324,4 +1328,121 @@ fn the_deadline_holds_through_union_call_and_algorithms() {
             started.elapsed()
         );
     }
+}
+
+/// Each level used to hold its middle operand twice, so the tree doubled per level.
+#[test]
+fn nested_chained_comparisons_stay_small() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20) // the server's query stack
+        .spawn(nested_chains)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn nested_chains() {
+    use brainwire_cypher::{execute_with_limits, parse, ExecutionLimits};
+    let (_d, db) = items();
+    let nested = |levels: usize, open: &str, close: &str| {
+        format!("{}0{}", open.repeat(levels), close.repeat(levels))
+    };
+    let deepest = |open: &str, close: &str| {
+        (1..100)
+            .rev()
+            .find(|n| parse(&format!("RETURN {} AS x", nested(*n, open, close))).is_ok())
+            .expect("some nesting parses")
+    };
+    for (open, close) in [
+        ("0 = (", ") = 0"),
+        ("0 < abs(", ") < 9"),
+        ("0 = [", "][0] = 0"),
+        ("0 = CASE ", " WHEN 0 THEN 0 ELSE 1 END = 0"),
+        ("0 = {k: ", "}.k = 0"),
+        ("0 IN [0, ", "] IN [true]"),
+        ("[x IN [", "] | x][0]"),
+        ("reduce(a = 0, x IN [", "] | a + x)"),
+        ("COUNT { UNWIND [", "] AS x RETURN x }"),
+        ("COLLECT { RETURN ", " AS x }[0]"),
+        ("sum(", ")"),
+        ("1 + sum(1) + COUNT { UNWIND [", "] AS x RETURN x }"),
+    ] {
+        let levels = deepest(open, close);
+        assert!(levels >= 8, "{open}: {levels}");
+        let started = std::time::Instant::now();
+        let q = format!("RETURN {} AS x", nested(levels, open, close));
+        // The printed tree grows with the text, not with its square or a power of it.
+        let size = format!("{:?}", parse(&q).unwrap()).len();
+        assert!(size < 400 * q.len(), "{open}: {size} for {}", q.len());
+        let limits = ExecutionLimits {
+            memory_bytes: 1 << 20,
+            timeout: Some(std::time::Duration::from_secs(5)),
+        };
+        let _ = execute_with_limits(&db, &q, &BTreeMap::new(), limits);
+        // Planning and evaluation do not double per level either.
+        let took = started.elapsed();
+        assert!(took.as_secs() < 5, "{open} {levels}: {took:?}");
+    }
+    assert_eq!(
+        names(run(
+            &db,
+            "RETURN 0 = (0 = (0) = 0) = 0, 1 < COUNT { (:Item) } < 9"
+        ))
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn a_chained_range_still_uses_its_index() {
+    use brainwire_cypher::parse;
+    let parsed = |q: &str| {
+        let q = format!("MATCH (n:Item) WHERE {q} RETURN n");
+        format!("{:?}", parse(&q).unwrap().clauses[0])
+    };
+    assert_eq!(
+        parsed("1 < n.name <= $p < 9"),
+        parsed("1 < n.name AND n.name <= $p AND $p < 9")
+    );
+}
+
+/// Unnamed nodes with label alternatives had one hidden name per clause, so two clauses joined.
+#[test]
+fn unnamed_label_alternatives_are_separate_nodes() {
+    let (_d, db) = items();
+    run(&db, "CREATE (:Item {entity_id:'a', name:'a'}), (:Item {entity_id:'b', name:'b'}), (:Item {entity_id:'x', name:'x'}), (:Other {entity_id:'o'})");
+    run(
+        &db,
+        "MATCH (a:Item), (x:Item {name:'x'}) WHERE a.name IN ['a','b'] CREATE (a)-[:NEXT]->(x)",
+    );
+    for (q, named) in [
+        ("MATCH (:Item|Other)-->(x:Item) MATCH (:Item|Other)-->(y:Item) RETURN x.name, y.name",
+         "MATCH (a:Item|Other)-->(x:Item) MATCH (b:Item|Other)-->(y:Item) RETURN x.name, y.name"),
+        ("MATCH (:Item|Other)-->(x:Item) RETURN x.name, COUNT { MATCH (:Item|Other)-->(x) }",
+         "MATCH (a:Item|Other)-->(x:Item) RETURN x.name, COUNT { MATCH (b:Item|Other)-->(x) }"),
+        ("MATCH (:Item|Other)-->(x:Item) CALL { MATCH (:Item|Other) RETURN count(*) AS n } RETURN x.name, n",
+         "MATCH (a:Item|Other)-->(x:Item) CALL { MATCH (b:Item|Other) RETURN count(*) AS n } RETURN x.name, n"),
+        ("MATCH (:Item|Other), (:Item|Other) RETURN count(*)",
+         "MATCH (a:Item|Other), (b:Item|Other) RETURN count(*)"),
+    ] {
+        let got = names(run(&db, q));
+        assert!(!got.is_empty());
+        assert_eq!(got, names(run(&db, named)), "{q}");
+    }
+    assert_eq!(
+        run(
+            &db,
+            "MATCH (:Item|Other)-->(x) MATCH (:Item|Other)-->(y) RETURN x.name"
+        )
+        .len(),
+        4
+    );
+    // A subquery inside the property map keeps the outer node's own alternatives.
+    assert_eq!(
+        names(run(
+            &db,
+            "MATCH (n:Item|Other {name: ['a','b','x','o'][COUNT { (m:Other) } - 1]}) RETURN n.name"
+        )),
+        ["a"]
+    );
 }

@@ -80,6 +80,7 @@ fn reads_graph(e: &Expr) -> bool {
         | Expr::Or(a, b)
         | Expr::Xor(a, b)
         | Expr::Index(a, b) => reads_graph(a) || reads_graph(b),
+        Expr::Chain(..) => e.children().into_iter().any(reads_graph),
         Expr::Slice(a, b, c) => reads_graph(a) || opt(b) || opt(c),
         Expr::Case {
             operand,

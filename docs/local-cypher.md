@@ -437,8 +437,9 @@ number of relationships; `maxCost` bounds the sum of `costProp`.
 `maxNodes` (100000) or `maxRelationships` (1000000) the call is refused with a message
 instead of running; raise them in the config map (both are Brainwire additions), or restrict
 with `nodeLabels` and `relationshipTypes`. The query memory budget and deadline apply
-as well. BFS and the path searches load only what they reach. Whole-graph calls reload the
-graph for each row they follow, so call them first or once.
+as well. BFS and the path searches load only what they reach. After a `MATCH`, whole-graph
+calls load the graph once while the labels, types and limits stay the same and the memory
+budget has room to keep it, but the algorithm still runs for each row: call them first or once.
 
 **Differences from FalkorDB.**
 - `componentId` and `communityId` are `id()` of the first node of the group, not
@@ -452,9 +453,6 @@ graph for each row they follow, so call them first or once.
   in another order.
 - `edgeFlows` are floats and `maxFlow` an integer when whole, as FalkorDB's.
 - A relationship that lacks the numeric property a call needs is an error, never a zero.
-- After a `MATCH` the call runs once per row. The visible graph is loaded once for calls
-  with the same labels, types and limits, when the query budget has room to keep it.
-  The algorithm itself still runs for each row.
 - `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
   undeclared property is stored in the row, and finding its name would scan the graph.
 - Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`
