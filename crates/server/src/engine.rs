@@ -3400,7 +3400,7 @@ mod tests {
         let mut session = protected_session(engine);
         assert!(matches!(
             session.handle(Request::Begin {
-                extra: timeout_extra(100)
+                extra: timeout_extra(1_000)
             })[0],
             Response::Success(_)
         ));
@@ -3421,7 +3421,7 @@ mod tests {
                 .last(),
             Some(Response::Success(_))
         ));
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(Duration::from_millis(1_200));
         assert!(databases.query_pool().usage().reserved_bytes > 0);
         assert_transaction_timeout(&session.handle(Request::Commit));
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
@@ -3448,11 +3448,11 @@ mod tests {
             session.handle(Request::Run {
                 query: "CREATE (:Customer {entity_id:'timeout-implicit'}) RETURN 'buffered'".into(),
                 params: PackValue::Map(vec![]),
-                extra: timeout_extra(100)
+                extra: timeout_extra(1_000)
             })[0],
             Response::Success(_)
         ));
-        thread::sleep(Duration::from_millis(180));
+        thread::sleep(Duration::from_millis(1_200));
         assert!(databases.query_pool().usage().reserved_bytes > 0);
         assert_transaction_timeout(&session.handle(Request::Pull {
             extra: PackValue::Map(vec![]),
@@ -3471,11 +3471,11 @@ mod tests {
         let mut session = protected_session(engine);
         assert!(matches!(
             session.handle(Request::Begin {
-                extra: timeout_extra(180)
+                extra: timeout_extra(1_000)
             })[0],
             Response::Success(_)
         ));
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(600));
         assert!(matches!(
             session.handle(Request::Run {
                 query: "RETURN 1".into(),
@@ -3487,7 +3487,7 @@ mod tests {
         session.handle(Request::Pull {
             extra: PackValue::Map(vec![]),
         });
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(600));
         assert_transaction_timeout(&session.handle(Request::Run {
             query: "RETURN 2".into(),
             params: PackValue::Map(vec![]),

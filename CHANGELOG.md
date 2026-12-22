@@ -12,7 +12,7 @@
   (`rows_without_key`; `dbms.vgraph.create` and `setCredentials` also return `detail`). Export
   and materialize leave out a row with a NULL in any column of its key. Only a login or a
   connection failure is blamed on the credentials now.
-- **Heavy governed queries are 3 to 15 times faster.** Counting relationships by type,
+- **Heavy governed queries are 2 to 11 times faster.** Counting relationships by type,
   grouping, aggregating or sorting over them, and walking a whole relationship type share the
   permission verdicts of the nodes they repeat and scan the relationships in order. Answers
   are the same for every reader.
