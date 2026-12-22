@@ -594,6 +594,16 @@ fn split_total(
             config.server.virtual_duckdb_memory_mib.min(quarter.max(64));
         sources.insert("server.virtual_duckdb_memory_mib", Source::Total);
     }
+    // Explicit budgets that leave no room for a quarter get the light cache, as before.
+    let m = &mut config.memory;
+    let others = m
+        .query
+        .0
+        .saturating_add(m.ingress.0)
+        .saturating_add(m.virtual_graphs.0);
+    if matches!(sources["memory.cache"], Source::Total) && m.cache.0 > t.saturating_sub(others) {
+        m.cache.0 = m.cache.0.min(LIGHT_CACHE);
+    }
     let m = &config.memory;
     let sum = [m.cache.0, m.query.0, m.ingress.0, m.virtual_graphs.0]
         .iter()
@@ -1816,6 +1826,16 @@ mod tests {
         .unwrap();
         assert_eq!(loaded.config.memory.query.0, 256 << 20);
         assert_eq!(loaded.config.memory.cache.0, 1 << 30);
+        // Explicit budgets that fit beside the light cache only, not beside a quarter.
+        let loaded = load(
+            None,
+            &env(&[
+                ("BRAINWIRE_MEMORY_TOTAL", "32GiB"),
+                ("BRAINWIRE_MEMORY_QUERY", "20GiB"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(loaded.config.memory.cache.0, LIGHT_CACHE);
         // Explicit budgets past the total, or a total too small, are refused.
         for pairs in [
             &[
