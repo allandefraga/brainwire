@@ -59,8 +59,7 @@ JSON values. A returned node has an explicit envelope with `type: "node"`,
 The `properties(n)` and `keys(n)` functions expose application node properties,
 excluding that virtual identity; wildcard map projection `n{.*}` follows the same
 rule. Read `n.entity_id` explicitly, or project `n{.entity_id, .*}`, when the
-identity is needed. This changes earlier beta behavior, where these functions
-included `entity_id`. Whole-node results retain it for identity and client
+identity is needed. Whole-node results retain it for identity and client
 compatibility. A literal map key or a relationship property named `entity_id`
 remains ordinary application data and is preserved. Reserved `acl_*` names,
 matched case-insensitively, remain hidden from node and relationship scalar,
@@ -215,7 +214,9 @@ equal; otherwise it returns `a`. Comparisons that evaluate to unknown, such as
 
 **Procedures.** `db.labels`, `db.relationshipTypes`, `db.propertyKeys`,
 `dbms.components`, `db.schema`, `db.indexes`, `db.commitState`,
-`db.checkpoint`, `db.memory`, `db.storage`, `db.setNodeAcl(s)`, `db.nodeAcls`, `db.assertNodeState`,
+`db.checkpoint`, `db.memory`, `db.storage`, `db.counts`, `db.setNodeAcl(s)`, `db.nodeAcls`, `db.assertNodeState`,
+the catalog calls `db.createLabel`, `db.createRelationshipType`, `db.createIndex` and `db.dropIndex`
+([online catalog](online-catalog.md)), the load calls `db.bulk.*` ([bulk load](online-bulk-load.md)),
 the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
 `dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
 and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
