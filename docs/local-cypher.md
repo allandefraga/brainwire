@@ -448,6 +448,8 @@ calls load the graph once while the labels, types and limits stay the same and t
 budget has room to keep it, but the algorithm still runs for each row: call them first or once.
 
 **Differences from FalkorDB.**
+- `keys(n)`, `properties(n)` and `n{.*}` leave out the node's identity: ask for
+  `n.entity_id`, or `n{.entity_id, .*}`. FalkorDB includes it.
 - `componentId` and `communityId` are `id()` of the first node of the group, not
   FalkorDB's own internal id. Group membership is the same.
 - `labelPropagation` is the synchronous one, so a pair of nodes can swap labels each
