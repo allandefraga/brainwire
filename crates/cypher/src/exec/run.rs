@@ -3025,8 +3025,12 @@ fn anchor(
     }
 }
 
-fn rel_used(row: &[Val], slots: &[usize], rel: &Relationship) -> bool {
-    slots.iter().any(|slot| match &row[*slot] {
+fn rel_used<'s>(
+    row: &[Val],
+    slots: impl IntoIterator<Item = &'s usize>,
+    rel: &Relationship,
+) -> bool {
+    slots.into_iter().any(|slot| match &row[*slot] {
         Val::Rel(other) => other == rel,
         Val::List(items) => items
             .iter()
@@ -3192,28 +3196,25 @@ fn expand_from(
         let Val::Rel(rel) = row[expand.rel] else {
             return Ok(());
         };
+        let others = expand.distinct_from.iter().filter(|s| **s != expand.rel);
+        if rel_used(&row, others, &rel) || !rel_props_ok(ctx, &expand.rel_props, &rel, &row)? {
+            return Ok(());
+        }
         let candidates = [
             (
                 rel.source == from && expand.direction != Direction::In,
                 rel.target,
-                Cf::Out,
             ),
             (
                 rel.target == from && expand.direction != Direction::Out,
                 rel.source,
-                Cf::In,
             ),
         ];
-        for (ok, other, cf) in candidates {
+        for (ok, other) in candidates {
             if ok
                 && !expand.no_matching_types
                 && (expand.types.is_empty() || expand.types.contains(&rel.edge_type))
             {
-                let edge = EdgeRef {
-                    edge_type: rel.edge_type,
-                    other,
-                    id: rel.id,
-                };
                 if expand.to.bound && row[expand.to.slot] != Val::Node(other) {
                     continue;
                 }
@@ -3222,7 +3223,6 @@ fn expand_from(
                 }
                 let mut next_row = row.clone();
                 next_row[expand.to.slot] = Val::Node(other);
-                let _ = (edge, cf);
                 return next(next_row);
             }
         }

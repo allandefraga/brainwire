@@ -18,6 +18,10 @@
   to count the stored relationships only, without saying so.
 - **Pattern predicates agree with `EXISTS { }`.** A bound relationship, a null end and the
   label and properties of a bound end are honoured.
+- **Correction: a bound relationship counts as used.** With `r` from an earlier clause,
+  `MATCH (q)-[r]-(a)-[z]-(w)` could return `z` equal to `r`, and `[r {w: 1}]` did not check
+  `w`. Both now hold in `MATCH`, `EXISTS { }` and `COUNT { }`, so such a query can return
+  fewer rows.
 - **Subqueries.** `EXISTS { }`, `COUNT { }` and `COLLECT { }`, `CALL { }` and
   `CALL (a) { }`, and pattern comprehensions. They read only what the reader can see.
   Writes and procedures inside are refused, as is a virtual label on a hybrid graph.

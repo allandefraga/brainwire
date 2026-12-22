@@ -1609,3 +1609,22 @@ fn different_temporal_types_are_never_equal_and_have_no_order() {
     let q = "WITH date('2026-01-10') AS d RETURN d = duration('P1D'), d = localdatetime('2026-01-10T00:00:00'), d <> localtime('10:00'), d < localdatetime('2026-01-11T00:00:00'), d = null";
     assert_eq!(names(run(&db, q)), ["false|false|true|null|null"]);
 }
+
+/// A relationship from an earlier clause is one of the pattern's: no other part of it may be
+/// the same one, and the properties the pattern asks for are checked.
+#[test]
+fn a_bound_relationship_is_not_used_twice() {
+    let (_d, db) = items();
+    run(&db, "CREATE (a:Item {entity_id:'a', name:'a'})-[:NEXT {w:1}]->(b:Item {entity_id:'b', name:'b'}), (b)-[:NEXT {w:2}]->(:Item {entity_id:'c', name:'c'})");
+    let start = "MATCH (:Item {name:'a'})-[r]->(:Item {name:'b'}) ";
+    for (q, want) in [
+        ("MATCH (q)-[r]-(a)-[z]-(w) RETURN q.name, a.name, w.name", vec!["a|b|c"]),
+        ("MATCH (w)-[z]-(a)-[r]-(q) RETURN q.name, a.name, w.name", vec!["a|b|c"]),
+        ("MATCH (q)-[r]-(a), (a)-[z]-(w) RETURN q.name, a.name, w.name", vec!["a|b|c"]),
+        ("RETURN COUNT { (q)-[r]-(a)-[z]-(w) }, EXISTS { (:Item {name:'b'})-[r]-(:Item {name:'a'})-[z]-(w) }", vec!["1|false"]),
+        ("MATCH (x)-[r {w: 1}]->(y) RETURN x.name", vec!["a"]),
+        ("MATCH (x)-[r {w: 2}]->(y) RETURN x.name", vec![]),
+    ] {
+        assert_eq!(names(run(&db, &format!("{start}{q}"))), want, "{q}");
+    }
+}
