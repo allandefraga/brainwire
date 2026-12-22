@@ -1060,3 +1060,154 @@ fn an_invalid_regular_expression_fails_whether_or_not_a_value_exists() {
         }
     }
 }
+
+/// Whether a text anywhere in `out`, entities themselves left out, holds `needle`.
+fn text_holds(out: &Out, needle: &str) -> bool {
+    fn value(v: &Value, needle: &str) -> bool {
+        match v {
+            Value::Str(s) => s.contains(needle),
+            Value::List(items) => items.iter().any(|v| value(v, needle)),
+            Value::Map(map) => map.values().any(|v| value(v, needle)),
+            _ => false,
+        }
+    }
+    match out {
+        Out::Value(v) => value(v, needle),
+        Out::List(items) => items.iter().any(|v| text_holds(v, needle)),
+        Out::Map(map) => map.values().any(|v| text_holds(v, needle)),
+        _ => false,
+    }
+}
+
+#[test]
+fn no_function_or_operator_writes_an_entity_as_text_or_shows_a_reserved_name() {
+    let (_d, db) = items();
+    run(&db, "CREATE (:Item {entity_id:'a', name:'marker'}), (:Item {entity_id:'b', name:'marker'})");
+    run(&db, "MATCH (a:Item {entity_id:'a'}), (b:Item {entity_id:'b'}) CREATE (a)-[:NEXT {at:'marker', acl_sources:['t.hush']}]->(b)");
+    for id in ["a", "b"] {
+        run(&db, &format!("CALL db.setNodeAcl({{label:'Item',entityId:'{id}',allow:['hush'],deny:['hush2'],connectorIds:['hush3'],sources:['t.hush']}}) YIELD updated RETURN updated"));
+    }
+    let reader = ReadVisibility {
+        principals: vec!["hush".into()],
+        ..Default::default()
+    };
+    let ask = |q: &str, governed: bool| {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        if governed {
+            tx = tx.with_read_visibility(reader.clone()).unwrap();
+        }
+        tx.run(q, &BTreeMap::new())
+    };
+    let functions: Vec<String> = run(&db, "CALL dbms.functions() YIELD name RETURN name")
+        .into_iter()
+        .map(|mut r| r.remove(0))
+        .collect();
+    assert!(functions.len() > 100);
+    let mut calls = vec![];
+    for entity in ["a", "r", "p", "[a]", "[r]", "[p]", "{k: a}", "{k: [r]}"] {
+        for f in &functions {
+            calls.push(format!("{f}({entity})"));
+            for other in ["'x'", "1", "['x']"] {
+                calls.push(format!("{f}({entity}, {other})"));
+                calls.push(format!("{f}({other}, {entity})"));
+                calls.push(format!("{f}({entity}, {other}, {other})"));
+                calls.push(format!("{f}({other}, {entity}, {other})"));
+                calls.push(format!("{f}({other}, {other}, {entity})"));
+            }
+        }
+        for op in [
+            "||",
+            "+",
+            "=~",
+            "STARTS WITH",
+            "CONTAINS",
+            "=",
+            "<",
+            "IN",
+            "-",
+            "*",
+        ] {
+            calls.push(format!("{entity} {op} 'x'"));
+            calls.push(format!("'x' {op} {entity}"));
+            calls.push(format!("[{entity}] {op} ['x']"));
+        }
+    }
+    let mut answered = BTreeMap::new();
+    for call in &calls {
+        for governed in [false, true] {
+            let q = format!("MATCH p = (a:Item)-[r:NEXT]->() RETURN {call} AS x");
+            match ask(&q, governed) {
+                Ok(o) => {
+                    let x = &o.rows[0][0];
+                    let all = format!("{x:?}").to_lowercase();
+                    assert!(
+                        !all.contains("acl_") && !all.contains("hush"),
+                        "{call}: {all}"
+                    );
+                    if !call.starts_with("properties(") {
+                        assert!(!text_holds(x, "marker"), "{call}: {x:?}");
+                    }
+                    *answered
+                        .entry(call.split('(').next().unwrap().to_string())
+                        .or_insert(0) += 1;
+                }
+                Err(e) => {
+                    let e = e.to_string().to_lowercase();
+                    assert!(!e.contains("marker") && !e.contains("hush"), "{call}: {e}");
+                }
+            }
+        }
+    }
+    // The calls are real ones: these take an entity or a list of them.
+    for f in [
+        "keys",
+        "properties",
+        "id",
+        "coalesce",
+        "tostringlist",
+        "head",
+    ] {
+        assert!(answered.contains_key(f), "{f}");
+    }
+    for e in [
+        "a",
+        "r",
+        "p",
+        "a {.*, .acl_allow, .ACL_Allow}",
+        "a['ACL_Allow']",
+        "a.Acl_Allow",
+        "r.ACL_SOURCES",
+        "r['acl_sources']",
+        "toJSON(properties(a))",
+        "toJSON(properties(r))",
+        "toJSON(a {.*})",
+        "[k IN keys(r) | k]",
+        "[k IN keys(a) | a[k]]",
+        "nodes(p)",
+        "relationships(p)",
+        "collect(a {.*})",
+    ] {
+        for governed in [false, true] {
+            let q = format!("MATCH p = (a:Item)-[r:NEXT]->() RETURN {e} AS x");
+            let out = ask(&q, governed).unwrap_or_else(|x| panic!("{e}: {x}"));
+            let mut shown = format!("{:?}", out.rows).to_lowercase();
+            if e.contains(".acl_allow,") {
+                // A name the query itself asks for comes back with no value, as any other.
+                shown = shown.replace("\"acl_allow\": null", "");
+            }
+            assert!(
+                !shown.contains("acl_") && !shown.contains("hush"),
+                "{e}: {shown}"
+            );
+        }
+    }
+    // No spelling of a reserved name can be written as an ordinary property.
+    for q in [
+        "CREATE (:Item {entity_id:'c', ACL_Allow:'x'})",
+        "MATCH (a:Item) SET a.Acl_Note = 'x'",
+        "MATCH (a:Item) SET a += {aCL_note: 'x'}",
+        "MATCH ()-[r:NEXT]->() SET r.ACL_Note = 'x'",
+    ] {
+        assert!(fails(&db, q).contains("reserved"), "{q}");
+    }
+}
