@@ -161,6 +161,15 @@ cannot be told from an empty one, so never delete `.log` files by hand.
 The reserve is written on a volume with at least 1 GiB free. It is not a substitute for
 monitoring: free some space or grow the volume.
 
+### Which disk to use
+
+Use a local disk or a block volume attached to one host at a time. Network file systems
+(NFS, SMB) are not supported. If a host loses its network for longer than the lock lasts,
+a second engine can open the same directory, and the first one can write to it when it
+comes back. In 1 of 8 simulated runs over NFS that destroyed the data.
+
+On a local volume, 63 simulated power cuts under write load lost no acknowledged commit.
+
 ### Replay on start
 
 Opening a store (`Database::open_config`) runs these steps, in order, every

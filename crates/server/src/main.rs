@@ -441,8 +441,9 @@ enum DbCommands {
 /// Stack of the threads that run queries, unless `RUST_MIN_STACK` says otherwise. DuckDB plans a
 /// deeply nested expression by recursion and refuses it at its own depth limit, which it reaches
 /// only past the 2 MiB a Rust thread has by default: the overflow ends the whole process.
+/// Unoptimized builds on macOS need more than 32 MiB for the longest query the parser accepts.
 /// Address space only; a thread occupies what it touches.
-const THREAD_STACK_BYTES: &str = "33554432";
+const THREAD_STACK_BYTES: &str = "67108864";
 
 fn main() {
     // Before the first thread starts: the standard library reads it once.
