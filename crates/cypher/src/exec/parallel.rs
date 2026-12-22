@@ -1,4 +1,4 @@
-//! Parallel label scans for aggregating and top-k projections: the anchor
+//! Parallel label (or whole-graph) scans for aggregating and top-k projections: the anchor
 //! label's id range is split across worker threads, each with its own query
 //! guard share and accumulator, and the partial results are merged in scan
 //! order on the calling thread. Visibility-restricted scans filter each worker.
@@ -21,7 +21,6 @@ pub(super) fn project(
         return Ok(None);
     }
     match &projection.aggregate {
-        Some(agg) if agg.aggs.iter().any(|a| a.distinct) => return Ok(None),
         Some(_) => {}
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}
@@ -110,6 +109,7 @@ fn split<'p, T: Send>(
         ctx.checkpoint_dir,
         ctx.visibility,
     );
+    let verdicts = ctx.cache.map(|cache| cache.4.clone()).unwrap_or_default();
     let row = &input[0];
     let work = &work;
     // Memory of this thread, and of each worker that is done, waits for the last worker.
@@ -120,8 +120,9 @@ fn split<'p, T: Send>(
             .zip(budgets)
             .enumerate()
             .map(|(index, ((start, end), budget))| {
+                let verdicts = verdicts.clone();
                 scope.spawn(move || {
-                    let cache = NodeCache::default();
+                    let cache = NodeCache::worker(verdicts);
                     let worker = Context {
                         txn,
                         catalog,
@@ -184,34 +185,42 @@ pub(super) fn streaming_scan(
     if matched.optional
         || anchor.bound
         || !matches!(anchor.access, Access::Scan)
-        || anchor.labels.len() != 1
+        || anchor.labels.len() > 1
     {
         return Ok(None);
     }
-    let ty = ctx
-        .catalog
-        .node_type(&anchor.labels[0])
-        .expect("validated label");
-    let bound = store::node_seq_bound(ctx.txn, ty.id)?;
+    // One label, or every one: a range of ids may cross labels, whose ids follow each other.
+    let types: Vec<TypeId> = match anchor.labels.first() {
+        Some(label) => vec![ctx.catalog.node_type(label).expect("validated label").id],
+        None => ctx.catalog.node_types.iter().map(|ty| ty.id).collect(),
+    };
+    if types.is_empty() || !types.is_sorted() {
+        return Ok(None);
+    }
+    let bounds = types
+        .iter()
+        .map(|&ty| store::node_seq_bound(ctx.txn, ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let bound = bounds.iter().sum::<u64>();
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_WORKERS);
     if bound < MIN_NODES || workers < 2 {
         return Ok(None);
     }
-    let (lo, inclusive_hi) = NodeId::type_range(0, ty.id).map_err(GraphError::from)?;
     let chunk = bound.div_ceil(workers as u64);
-    let ranges: Vec<(NodeId, NodeId)> = (0..workers as u64)
-        .map(|i| {
-            let start = NodeId(lo.0 + i * chunk);
-            let end = if i + 1 == workers as u64 {
-                NodeId(inclusive_hi.0 + 1)
-            } else {
-                NodeId(lo.0 + (i + 1) * chunk)
-            };
-            (start, end)
-        })
-        .collect();
+    let mut starts = Vec::with_capacity(workers + 1);
+    let (mut before, mut end) = (0, NodeId(0));
+    for (&ty, &nodes) in types.iter().zip(&bounds) {
+        let (lo, inclusive_hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
+        while starts.len() < workers && starts.len() as u64 * chunk < before + nodes {
+            starts.push(NodeId(lo.0 + starts.len() as u64 * chunk - before));
+        }
+        before += nodes;
+        end = NodeId(inclusive_hi.0 + 1);
+    }
+    starts.push(end);
+    let ranges: Vec<(NodeId, NodeId)> = starts.windows(2).map(|w| (w[0], w[1])).collect();
     Ok(Some(StreamingScan {
         ranges,
         slot: anchor.slot,
@@ -250,6 +259,7 @@ pub(super) fn stream_leased(
         ctx.checkpoint_dir,
         ctx.visibility,
     );
+    let verdicts = ctx.cache.map(|cache| cache.4.clone()).unwrap_or_default();
     let outputs = super::run::output_slots(&part.outputs);
     let failure = Mutex::new(None);
     let initial = vec![val::Val::Null; vars.len()];
@@ -264,8 +274,9 @@ pub(super) fn stream_leased(
             let initial = &initial;
             let failure = &failure;
             let slot = scan.slot;
+            let verdicts = verdicts.clone();
             handles.push(scope.spawn(move || {
-                let cache = NodeCache::default();
+                let cache = NodeCache::worker(verdicts);
                 let worker = Context {
                     txn,
                     catalog,

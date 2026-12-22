@@ -335,6 +335,8 @@ fn clear_caches(env: &Env<'_>) {
     *env.cache.0.borrow_mut() = None;
     env.cache.1.borrow_mut().clear();
     env.cache.2.borrow_mut().clear();
+    env.cache.5.borrow_mut().0 = None;
+    env.cache.6.take();
     env.budget.release(env.cache.3.take());
 }
 
@@ -1333,10 +1335,20 @@ impl<'p> Accumulator<'p> {
             }
             match known {
                 Some(index) => self.held(ctx, |acc| {
-                    for (state, incoming) in
-                        acc.group_list[index].states.iter_mut().zip(group.states)
+                    let mine = &mut acc.group_list[index];
+                    for (((state, mine), incoming), theirs) in mine
+                        .states
+                        .iter_mut()
+                        .zip(&mut mine.seen)
+                        .zip(group.states)
+                        .zip(group.seen)
                     {
-                        merge_state(state, incoming, ctx.budget)?;
+                        match (mine, theirs) {
+                            (Some(mine), Some(theirs)) => {
+                                merge_distinct(state, mine, incoming, theirs, ctx)?
+                            }
+                            _ => merge_state(state, incoming, ctx.budget)?,
+                        }
                     }
                     Ok(())
                 })?,
@@ -1634,6 +1646,34 @@ impl<'p> Accumulator<'p> {
             }
         }
         Ok(())
+    }
+}
+
+/// Folds a worker's DISTINCT aggregate in by replaying the values not seen yet; a collect
+/// keeps its first-seen order.
+fn merge_distinct(
+    state: &mut AggState,
+    mine: &mut HashSet<Key>,
+    incoming: AggState,
+    theirs: HashSet<Key>,
+    ctx: &Context<'_, '_>,
+) -> Result<(), ExecError> {
+    let mut replay = |key: Key| -> Result<(), ExecError> {
+        ctx.budget.tick()?;
+        if mine.contains(&key) {
+            return Ok(());
+        }
+        ctx.budget.retain(key.0[0].bytes())?;
+        let value = key.0[0].clone();
+        mine.insert(key);
+        update(state, value, ctx)
+    };
+    match incoming {
+        AggState::Collect(items) => {
+            drop(theirs);
+            items.into_iter().try_for_each(|v| replay(Key(vec![v])))
+        }
+        _ => theirs.into_iter().try_for_each(replay),
     }
 }
 
@@ -2223,7 +2263,6 @@ fn edge_scan<'s>(
     if node.bound
         || !matches!(node.access, Access::Scan)
         || node.labels.len() > 1
-        || (ctx.visibility.is_some() && !node.labels.is_empty())
         || !node.props.is_empty()
         || !step.filters.is_empty()
     {
@@ -2235,9 +2274,11 @@ fn edge_scan<'s>(
                 && expand.length.is_none()
                 && !expand.rel_bound
                 && expand.direction != Direction::Both
-                && (!node.labels.is_empty()
-                    || expand.types.len() == 1
-                    || expand.no_matching_types) =>
+                // Rows come in key order: the order of the node-by-node expansion, but for
+                // several types not named in id order (an unrestricted label scan always
+                // read those in key order).
+                && (!node.labels.is_empty() && ctx.visibility.is_none()
+                    || expand.types.windows(2).all(|w| w[0].0 < w[1].0)) =>
         {
             Some(expand)
         }
@@ -2262,14 +2303,32 @@ fn scan_edges(
         Cf::In
     };
     let (expand_step, after) = rest.split_first().expect("expand step follows");
-    let mut visit = |owner: NodeId, edge: EdgeRef| {
+    // The owner of the last relationship, whether it is visible, and the reader that brings
+    // its row along once the query was seen to read owners' properties.
+    let mut current: Option<(NodeId, bool)> = None;
+    let mut rows = None;
+    let mut visit = |owner: NodeId, edge: EdgeRef, value: &[u8]| {
         let _scope = ctx.budget.scope();
         ctx.budget.charge(16)?;
-        if node.labels.is_empty() {
-            if ctx.visibility.is_some() && !graph::visible(ctx, owner)? {
-                return Ok(());
+        let visible = match current {
+            Some((last, visible)) if last == owner => visible,
+            _ => {
+                let visible = ctx.visibility.is_none() || graph::owner_visible(ctx, owner)?;
+                current = Some((owner, visible));
+                if visible {
+                    position(ctx, owner, &mut rows)?;
+                }
+                visible
             }
+        };
+        if !visible {
+            return Ok(ctx.budget.tick()?);
+        }
+        if node.labels.is_empty() {
             ctx.budget.row(&row)?;
+        }
+        if cf == Cf::Out {
+            graph::keep_edge_row(ctx, &relationship(owner, &edge, cf), value);
         }
         let mut row = row.clone();
         row[node.slot] = Val::Node(owner);
@@ -2281,45 +2340,90 @@ fn scan_edges(
             }
         })
     };
+    let partition = ctx.partition.filter(|(slot, _, _)| *slot == node.slot);
     if let Some(label) = node.labels.first() {
         let ty = ctx.catalog.node_type(label).expect("validated label");
-        return match ctx.partition.filter(|(slot, _, _)| *slot == node.slot) {
-            Some((_, lo, hi)) => {
-                store::visit_edges_in_range::<Flow>(ctx.txn, cf, lo, hi, &expand.types, visit)
-            }
-            None => store::visit_edges_of_label::<Flow>(ctx.txn, cf, ty.id, &expand.types, visit),
-        };
+        let (lo, hi) = owner_range(ty.id, partition)?;
+        return store::visit_edges_in_range::<Flow>(ctx.txn, cf, lo, hi, &expand.types, visit);
     }
-
-    let edge_type = ctx
-        .catalog
-        .edge_types
-        .iter()
-        .find(|ty| ty.id == expand.types[0])
-        .expect("validated relationship type");
-    let mut visit_typed = |owner, edge: EdgeRef| {
-        if edge.edge_type == edge_type.id {
-            visit(owner, edge)
+    // Keep the original anchor scan order and visit each label just once,
+    // even when several signatures share an endpoint label.
+    let owns = |ty: TypeId| {
+        expand.types.is_empty()
+            || ctx.catalog.edge_types.iter().any(|edge| {
+                expand.types.contains(&edge.id)
+                    && edge
+                        .signatures
+                        .iter()
+                        .any(|&(source, target)| ty == if cf == Cf::Out { source } else { target })
+            })
+    };
+    let mut visit_typed = |owner, edge: EdgeRef, value: &[u8]| {
+        if expand.types.is_empty() || expand.types.contains(&edge.edge_type) {
+            visit(owner, edge, value)
         } else {
             // Also check cancellation while skipping unrelated edges.
             ctx.budget.tick().map_err(Flow::from)
         }
     };
-    if let Some((_, lo, hi)) = ctx.partition.filter(|(slot, _, _)| *slot == node.slot) {
-        return store::visit_edges_in_range::<Flow>(ctx.txn, cf, lo, hi, &[], visit_typed);
-    }
-
-    // Keep the original anchor scan order and visit each label just once,
-    // even when several signatures share an endpoint label.
-    for ty in &ctx.catalog.node_types {
-        if edge_type
-            .signatures
-            .iter()
-            .any(|&(source, target)| ty.id == if cf == Cf::Out { source } else { target })
-        {
-            store::visit_edges_of_label::<Flow>(ctx.txn, cf, ty.id, &[], &mut visit_typed)?;
+    for ty in ctx.catalog.node_types.iter().filter(|ty| owns(ty.id)) {
+        if label_hidden(ctx, &ty.label)? {
+            continue;
         }
+        let (lo, hi) = owner_range(ty.id, partition)?;
+        store::visit_edges_in_range::<Flow>(ctx.txn, cf, lo, hi, &[], &mut visit_typed)?;
     }
+    Ok(())
+}
+
+/// The ids of one label, `[lo, hi)`, that fall in this worker's share of the scan.
+fn owner_range(
+    ty: TypeId,
+    partition: Option<(usize, NodeId, NodeId)>,
+) -> Result<(NodeId, NodeId), Flow> {
+    let (lo, last) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
+    let hi = NodeId(last.0 + 1);
+    Ok(match partition {
+        Some((_, from, to)) => {
+            let hi = hi.min(to);
+            (lo.max(from).min(hi), hi)
+        }
+        None => (lo, hi),
+    })
+}
+
+/// An edge scan moves on to `owner`: once a property of an earlier owner was read by a point
+/// read, the owners' rows are read in id order beside the scan and kept while they are current.
+fn position<'t, 'db>(
+    ctx: &Context<'t, 'db>,
+    owner: NodeId,
+    rows: &mut Option<brainwire_store::txn::SortedReader<'t, 'db>>,
+) -> Result<(), Flow> {
+    let Some(cache) = ctx.cache else {
+        return Ok(());
+    };
+    let wanted = cache.6.get().1;
+    cache.6.set((Some(owner), wanted));
+    if !wanted {
+        return Ok(());
+    }
+    let reader = match rows {
+        Some(reader) => reader,
+        None => rows.insert(ctx.txn.sparse_reader(Cf::Node)?),
+    };
+    reader.with_get::<StoreError, _>(&owner.0.to_be_bytes(), |row| {
+        let mut slot = cache.0.borrow_mut();
+        match row.filter(|row| row.len() <= graph::KEPT_ROW_BYTES) {
+            Some(row) => {
+                let (id, kept) = slot.get_or_insert_with(|| (owner, vec![]));
+                *id = owner;
+                kept.clear();
+                kept.extend_from_slice(row);
+            }
+            None => *slot = None,
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -2584,13 +2688,7 @@ fn anchor(
         // A restricted reader's scan reads each ACL row beside the node row, in id order.
         let policy = ctx.visibility.filter(|p| p.knowledge_grants.is_none());
         for ty in types {
-            let (lo, hi) = match partition {
-                Some((_, lo, hi)) => (lo, hi),
-                None => {
-                    let (lo, hi) = NodeId::type_range(0, ty).map_err(GraphError::from)?;
-                    (lo, NodeId(hi.0 + 1))
-                }
-            };
+            let (lo, hi) = owner_range(ty, partition)?;
             let lo = NodeId(lo.0.max(first).min(hi.0));
             if let Some(policy) = policy {
                 store::visit_nodes_in_range_with_acl::<Flow>(ctx.txn, lo, hi, |id, bytes, acl| {
@@ -2762,8 +2860,23 @@ fn anchor(
                 return Ok(());
             }
             let value = value.into_value()?;
+            // The ids of one value ascend: past a handful, their rows are read by one iterator
+            // moving forward instead of a point read each.
+            const POINT_READS: usize = 8;
+            let (mut found, mut rows) = (0, None);
             if !store::visit_by_indexed_property::<Flow>(ctx.txn, ty, field, &value, |id| {
-                candidate(id, None)
+                found += 1;
+                if found <= POINT_READS {
+                    return candidate(id, None);
+                }
+                if ctx.visibility.is_some() && !graph::visible(ctx, id)? {
+                    return Ok(ctx.budget.tick()?);
+                }
+                let rows = match &mut rows {
+                    Some(rows) => rows,
+                    None => rows.insert(ctx.txn.sparse_reader(Cf::Node)?),
+                };
+                rows.with_get(&id.0.to_be_bytes(), |row| candidate(id, row))
             })? {
                 return scan(&mut candidate);
             }
