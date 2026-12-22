@@ -198,14 +198,25 @@ def run(binary):
                         ).consume()
                         transaction.commit()
             with ExitStack() as connections:
-                for _ in range(64):
-                    idle = socket.create_connection(("127.0.0.1", port), timeout=2)
-                    connections.enter_context(idle)
-                assert probe("handshake", client_tls, timeout=400).returncode != 0, (
-                    "incomplete TLS handshakes did not count against the connection limit"
+                silent = [
+                    connections.enter_context(
+                        socket.create_connection(("127.0.0.1", port), timeout=2)
+                    )
+                    for _ in range(64)
+                ]
+                # Every place is taken by an incomplete TLS handshake: the oldest gives way.
+                assert probe("handshake", client_tls).returncode == 0, (
+                    "incomplete TLS handshakes kept a client out"
                 )
-                # The raw clients stay open, so a permit can return only through a server timeout.
-                wait_for_handshake(server, client_tls, timeout=15)
+                try:
+                    assert silent[0].recv(1) == b""
+                except ConnectionResetError:
+                    pass
+                silent[-1].settimeout(.2)
+                try:
+                    raise AssertionError(f"the newest one was closed: {silent[-1].recv(1)}")
+                except socket.timeout:
+                    pass
 
             with socket.create_connection(("127.0.0.1", port), timeout=2) as idle:
                 time.sleep(.1)

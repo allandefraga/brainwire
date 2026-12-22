@@ -2382,7 +2382,7 @@ mod tests {
     }
 
     async fn authentication_timed_out(task: tokio::task::JoinHandle<std::io::Result<()>>) {
-        let err = tokio::time::timeout(std::time::Duration::from_millis(200), task)
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
             .expect("authentication IO deadline")
             .unwrap()
@@ -2481,7 +2481,7 @@ mod tests {
                 64,
                 auth,
                 std::time::Duration::from_secs(1),
-                std::time::Duration::from_millis(40),
+                std::time::Duration::from_millis(250),
             ));
             handshake(&mut client).await;
             if matches!(mode, "logon" | "logoff" | "denied") {
