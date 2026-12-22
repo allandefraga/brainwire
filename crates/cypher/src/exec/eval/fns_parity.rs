@@ -130,7 +130,9 @@ fn vector(v: &Val, what: &str) -> Result<Option<Vec<f64>>, ExecError> {
         .map(Some)
 }
 
-fn vector_pair(args: &[Val], what: &str) -> Result<Option<(Vec<f64>, Vec<f64>)>, ExecError> {
+type VectorPair = (Vec<f64>, Vec<f64>);
+
+fn vector_pair(args: &[Val], what: &str) -> Result<Option<VectorPair>, ExecError> {
     let (Some(a), Some(b)) = (vector(&args[0], what)?, vector(&args[1], what)?) else {
         return Ok(None);
     };
