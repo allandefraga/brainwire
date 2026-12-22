@@ -12,6 +12,12 @@
   (`rows_without_key`; `dbms.vgraph.create` and `setCredentials` also return `detail`). Export
   and materialize leave out a row with a NULL in any column of its key. Only a login or a
   connection failure is blamed on the credentials now.
+- **Heavy governed queries are 3 to 15 times faster.** Counting relationships by type,
+  grouping, aggregating or sorting over them, and walking a whole relationship type share the
+  permission verdicts of the nodes they repeat and scan the relationships in order. Answers
+  are the same for every reader.
+- **The cache follows the container.** With a memory limit, the cache takes a quarter of it
+  without the 2 GiB cap; a host without a limit keeps the cap.
 - **A server that died always starts again.** It keeps a 64 MiB reserve in the data directory
   (`.disk-reserve`, on volumes with 1 GiB free) and gives it back when a full volume would stop
   the start. A bulk publish interrupted by a crash no longer leaves relationships between nodes
