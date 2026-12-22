@@ -93,7 +93,13 @@ pub fn run(
                 loaded.config.server.data_dir.join(".spill").join("query"),
                 loaded.config.server.query_spill_mib << 20,
             )
-            .map_err(|e| format!("cannot prepare the query spill directory: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "cannot prepare the query spill directory in {}: {e} (the data directory \
+                     must be writable by the server's user; the image runs as UID 10001)",
+                    loaded.config.server.data_dir.display()
+                )
+            })?;
         }
         databases
             .query_pool()

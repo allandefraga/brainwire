@@ -8,6 +8,13 @@
 - **Governed paths are covered by tests.** Variable-length patterns, `graph.reachable` and
   `graph.shortestPath` judge every node and relationship for a restricted reader; the
   `shortestPath()` pattern form stays refused instead of running unjudged.
+- **Containers run with fewer rights.** The Compose and Swarm profiles use a read-only root
+  filesystem, drop all capabilities and set `no-new-privileges`. A data volume the server
+  cannot write to is refused with the user it needs (UID 10001).
+- **Kubernetes is tested on every change.** CI writes to the StatefulSet on a real cluster,
+  deletes the Pod and reads the data back from its volume.
+- **Docs checked against the code.** The bulk-load example declares its types first, the
+  README starts with what Brainwire is for, and the memory tables match the defaults.
 
 ## 0.42.0
 

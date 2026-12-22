@@ -125,8 +125,8 @@ own; without it a WAL file would live until every family flushed.
 | --- | --- |
 | 16 MiB | 64 MiB |
 | 64 MiB | 128 MiB |
-| 256 MiB (4 GiB container default) | 512 MiB |
-| 1 GiB (legacy default) | 2 GiB |
+| 256 MiB (the 4 GiB container default, and the cap of derived values) | 512 MiB |
+| 1 GiB (only if you set it) | 2 GiB |
 
 ### When it is truncated
 
@@ -178,8 +178,8 @@ effective value and its source.
 
 | Key | Environment | Default when memory is detected | What it bounds |
 | --- | --- | --- | --- |
-| `memory.cache` | `BRAINWIRE_MEMORY_CACHE` | 1/4 of detected memory | RocksDB block cache: data, index and filter blocks of every graph, plus the memtable reservation. Minimum 64 MiB. |
-| `memory.memtables` | `BRAINWIRE_MEMORY_MEMTABLES` | 1/16 | RocksDB write buffer manager for every graph. Charged **inside** the cache and must be smaller than it. Also sets the WAL cap. |
+| `memory.cache` | `BRAINWIRE_MEMORY_CACHE` | 1/4 of detected memory, at most 2 GiB | RocksDB block cache: data, index and filter blocks of every graph, plus the memtable reservation. Minimum 64 MiB. |
+| `memory.memtables` | `BRAINWIRE_MEMORY_MEMTABLES` | 1/16, at most 256 MiB | RocksDB write buffer manager for every graph. Charged **inside** the cache and must be smaller than it. Also sets the WAL cap. |
 | `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/8 | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
 | `memory.ingress` | `BRAINWIRE_MEMORY_INGRESS` | 1/8, at most 512 MiB | Assembled Bolt messages and decoded PackStream storage across all connections. |
 | `memory.limit` | `BRAINWIRE_MEMORY_LIMIT` | 90% of detected memory | Sampled RSS admission threshold (the memory guard). `0` disables it. |
@@ -201,8 +201,8 @@ container) and every budget you leave unset becomes a share of it:
 
 | Budget | Share of `memory.total` | 4 GiB example |
 | --- | --- | --- |
-| `memory.cache` (block cache, memtables charged inside) | 1/4 | 1 GiB |
-| `memory.memtables` (inside the cache) | 1/16 | 256 MiB |
+| `memory.cache` (block cache, memtables charged inside) | 1/4, at most 2 GiB | 1 GiB |
+| `memory.memtables` (inside the cache) | 1/16, at most 256 MiB | 256 MiB |
 | `memory.query` (query pool) | 1/8 | 512 MiB |
 | `memory.ingress` (Bolt input) | 1/8, at most 512 MiB | 512 MiB |
 | `memory.virtual` (DuckDB of every virtual graph and cache build) | 1/4 | 1 GiB |
