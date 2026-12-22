@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.44.0
 
 - **Storage and spill errors of a query no longer leak paths.** A client gets a fixed
   message and an error id; the detail goes to the server log. Instance administrators
