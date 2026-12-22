@@ -88,10 +88,13 @@ impl Planner<'_, '_, '_> {
         binds.push(rel_slot);
         binds.extend(path);
         bound.extend(rel.var.iter().chain(&pattern.path).cloned());
+        // A set: a type written twice must not walk its relationships twice.
         let types: Vec<_> = rel
             .types
             .iter()
             .filter_map(|name| self.ctx.catalog.edge_type(name).map(|ty| ty.id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let (min, max) = rel.length.unwrap_or((1, Some(1)));
         steps.push(Step {

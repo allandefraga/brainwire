@@ -797,12 +797,12 @@ impl Planner<'_, '_, '_> {
                         )));
                     }
                     let (mut plan, next, _, _) = self.projection(projection, &scope, false)?;
-                    // Grouping does not carry the outer variables: a WHERE that reads one
-                    // tests the grouped rows after they come back.
+                    // Grouping and DISTINCT do not carry the outer variables: a WHERE that
+                    // reads one tests their rows after it comes back.
                     let after = plan.where_.take_if(|test| {
                         let mut read = BTreeSet::new();
                         free_vars(test, &mut read);
-                        plan.aggregate.is_some()
+                        (plan.aggregate.is_some() || plan.distinct)
                             && read.iter().any(|name| {
                                 self.outer.contains_key(name) && !next.contains_key(name)
                             })
@@ -1222,9 +1222,6 @@ impl Planner<'_, '_, '_> {
                 order_scope.entry(k.clone()).or_insert(*v);
             }
         }
-        for (k, v) in &self.outer {
-            order_scope.entry(k.clone()).or_insert(*v);
-        }
         let mut aggregate = None;
         if aggregating {
             let mut aggs = vec![];
@@ -1282,6 +1279,9 @@ impl Planner<'_, '_, '_> {
             }
         }
         if let Some(predicate) = &projection.where_ {
+            for (k, v) in &self.outer {
+                order_scope.entry(k.clone()).or_insert(*v);
+            }
             self.predicate(predicate, &order_scope)?;
         }
         let columns: Vec<String> = items.iter().map(|i| i.name().to_string()).collect();

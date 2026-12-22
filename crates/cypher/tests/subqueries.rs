@@ -189,6 +189,17 @@ fn subqueries_nest_and_see_every_outer_variable() {
         "MATCH (a:P {n:1}) RETURN COLLECT { MATCH (a)-->(b) WITH count(b) AS n WHERE n > a.n RETURN n + a.n } AS n",
         &["[3]"],
     );
+    check(
+        &db,
+        "MATCH (a:P) WHERE a.n < 4 RETURN a.n, COUNT { MATCH (b:P) WITH DISTINCT b.n AS m WHERE m > a.n + 1 RETURN m } AS d, COUNT { MATCH (b:P) WITH b.n AS m ORDER BY m LIMIT 4 WITH m WHERE m > a.n RETURN m } AS l, COLLECT { MATCH (b:P) WITH b.n AS m ORDER BY abs(m - a.n), m LIMIT 2 MATCH (a) RETURN m + a.n } AS c, COUNT { MATCH (b:P) WITH b.n AS m WHERE m = a.n RETURN a } AS e ORDER BY a.n",
+        &["1 4 3 [2, 3] 1", "2 3 2 [4, 3] 1", "3 2 1 [6, 5] 1"],
+    );
+    // Grouped rows do not carry the outer variable: sorting them by it is refused.
+    let error = fails(
+        &db,
+        "MATCH (a:P) RETURN COLLECT { MATCH (b:P) WITH b.n AS m, count(*) AS k ORDER BY m * a.n LIMIT 1 RETURN m } AS l",
+    );
+    assert!(error.contains('a'), "{error}");
     let error = fails(
         &db,
         "MATCH (a:P) RETURN EXISTS { MATCH (b:P) WITH b.n AS a RETURN a } AS e",
@@ -415,7 +426,7 @@ fn shortest_paths_between_bound_nodes() {
     // Every shortest path, and only those.
     for q in [
         "MATCH (a:P {n:1}), (b:P {n:5}) MATCH p = allShortestPaths((a)-[*]->(b)) RETURN [x IN nodes(p) | x.n] AS l ORDER BY l",
-        "MATCH p = allShortestPaths((:P {n:1})-[*]->(:P {n:5})) RETURN [x IN nodes(p) | x.n] AS l ORDER BY l",
+        "MATCH p = allShortestPaths((:P {n:1})-[:T|U|T*]->(:P {n:5})) RETURN [x IN nodes(p) | x.n] AS l ORDER BY l",
         "MATCH (a:P {n:1}), (b:P {n:5}) UNWIND allShortestPaths((a)-[*]->(b)) AS p RETURN [x IN nodes(p) | x.n] AS l ORDER BY l",
     ] {
         check(&db, q, &["[1, 2, 4, 5]", "[1, 3, 4, 5]"]);

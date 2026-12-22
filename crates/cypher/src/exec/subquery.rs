@@ -299,16 +299,16 @@ fn run(
         partition: None,
         ..*ctx
     };
-    let mut held = 0;
+    let mut held = 0i64;
     let mut seen = plan.distinct.then(HashSet::new);
-    let mut each = |part: &Part, row: Row, held: &mut usize| {
+    let mut each = |part: &Part, row: Row, held: &mut i64| {
         if let Some(seen) = &mut seen {
             let key: Row = part.outputs.iter().map(|slot| row[*slot].clone()).collect();
             let bytes = Budget::row_bytes(&key);
             if retain_union_key(seen, key, ctx.budget)?.is_none() {
                 return Ok(());
             }
-            *held += bytes;
+            *held += bytes as i64;
         }
         emit(part, row)
     };
@@ -317,7 +317,7 @@ fn run(
         .iter()
         .try_for_each(|sub| run_part(ctx, sub, outer, &mut held, &mut each));
     // What sorting, grouping and DISTINCT kept for this row goes with it.
-    ctx.budget.release(held);
+    ctx.budget.release(held.max(0) as usize);
     result
 }
 
@@ -325,8 +325,8 @@ fn run_part(
     ctx: &Context<'_, '_>,
     sub: &SubPart,
     outer: &[Val],
-    held: &mut usize,
-    emit: &mut dyn FnMut(&Part, Row, &mut usize) -> Result<(), Flow>,
+    held: &mut i64,
+    emit: &mut dyn FnMut(&Part, Row, &mut i64) -> Result<(), Flow>,
 ) -> Result<(), Flow> {
     let _scope = ctx.budget.scope();
     let import = |row: &mut Row| {
@@ -344,15 +344,20 @@ fn run_part(
         let Op::Project(projection) = &ops[end] else {
             unreachable!("a subquery only reads")
         };
-        let before = ctx.budget.working();
+        let before = ctx.budget.working() as i64;
         let acc = accumulate(ctx, &ops[start..end], projection, &mut || {
             next_row(ctx, &mut input, start > 0 && sub.keeps, &import)
         })?;
         input = acc.finish(ctx)?;
-        *held += ctx.budget.working().saturating_sub(before);
+        *held += ctx.budget.working() as i64 - before;
         start = end + 1;
     }
-    while let Some(row) = next_row(ctx, &mut input, start > 0 && sub.keeps, &import)? {
+    loop {
+        // Reading a spilled result gives its buffers back as it goes.
+        let before = ctx.budget.working() as i64;
+        let row = next_row(ctx, &mut input, start > 0 && sub.keeps, &import)?;
+        *held += ctx.budget.working() as i64 - before;
+        let Some(row) = row else { break };
         let _scope = ctx.budget.scope();
         stream(ctx, &ops[start..], row, &mut |row| {
             emit(&sub.part, row, held)

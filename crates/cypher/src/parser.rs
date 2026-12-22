@@ -1773,6 +1773,7 @@ mod tests {
             q.clauses,
             vec![Clause::Create(vec![Pattern {
                 path: None,
+                shortest: None,
                 start: NodePat {
                     var: Some("c".into()),
                     labels: vec!["Customer".into()],
@@ -2392,6 +2393,7 @@ mod tests {
             q.clauses,
             vec![Clause::Create(vec![Pattern {
                 path: None,
+                shortest: None,
                 start: NodePat {
                     var: None,
                     labels: vec![],
