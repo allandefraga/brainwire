@@ -532,8 +532,9 @@ The string functions count characters (code points) as the stored engine does,
 and a negative `substring`, `left` or `right` bound fails with the same
 semantic error. A date or timestamp column reads as ISO-8601 text, so
 `substring(o.placed_at, 0, 7)` is its month (`2024-03`) and `left(o.placed_at,
-10)` its day. There are no temporal functions (`date()`, `datetime()`,
-truncation, `.year`): the stored engine has none either. A WHERE conjunct that
+10)` its day. The temporal functions of the
+stored engine (`date()`, `datetime()`, truncation, `.year`) are not available on a
+virtual graph. A WHERE conjunct that
 calls one of these functions is evaluated locally, never in a warehouse.
 
 The numeric functions also answer as the stored engine: `round`, `ceil`,
