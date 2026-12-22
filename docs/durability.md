@@ -144,6 +144,23 @@ flowchart LR
   D --> F["compaction: L0 → L1 → … (Zstd at the bottom)"]
 ```
 
+### Starting after a crash
+
+| What the server finds | What it does |
+|---|---|
+| A log torn at its end (the crash cut the last write) | Opens. Only a write that was never acknowledged is dropped |
+| A half-published bulk load | Finishes it or undoes it, then opens |
+| A full volume | Deletes `.disk-reserve` (64 MiB), opens, and refuses writes until there is space |
+| A log damaged before commits that were acknowledged | Refuses to open and names the file |
+| An older log that is missing | Refuses to open and names the file |
+
+The last two are damage from outside (a bad disk, a deleted file). Opening would lose
+acknowledged writes without saying so; restore a checkpoint instead. A deleted *newest* log
+cannot be told from an empty one, so never delete `.log` files by hand.
+
+The reserve is written on a volume with at least 1 GiB free. It is not a substitute for
+monitoring: free some space or grow the volume.
+
 ### Replay on start
 
 Opening a store (`Database::open_config`) runs these steps, in order, every
@@ -280,6 +297,7 @@ flowchart TD
   other/                           another graph
   .vgraphs/  .hybrid/              virtual and hybrid graph definitions
   .brainwire-cluster.json          quorum metadata, only in a cluster
+  .disk-reserve                    64 MiB given back when a full volume would stop the start
 <server.checkpoint_dir>/           checkpoints, if configured (hard links)
 ```
 

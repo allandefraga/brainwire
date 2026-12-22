@@ -12,6 +12,13 @@
   (`rows_without_key`; `dbms.vgraph.create` and `setCredentials` also return `detail`). Export
   and materialize leave out a row with a NULL in any column of its key. Only a login or a
   connection failure is blamed on the credentials now.
+- **A server that died always starts again.** It keeps a 64 MiB reserve in the data directory
+  (`.disk-reserve`, on volumes with 1 GiB free) and gives it back when a full volume would stop
+  the start. A bulk publish interrupted by a crash no longer leaves relationships between nodes
+  that were already stored, and undoing it uses bounded memory.
+- **A damaged log is refused, not skipped.** A store whose write-ahead log is damaged before
+  acknowledged commits, or that lost an older log, names the file and the way out instead of
+  opening without them. A log torn at its end by a crash opens as before.
 - **Hardened against hostile clients.** A very deeply nested query on a virtual graph fails as
   one query instead of stopping the server. Connections that have not logged on give way when
   every place is taken, and their messages are limited to 64 KiB. Upgrade if untrusted
