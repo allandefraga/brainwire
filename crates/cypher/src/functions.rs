@@ -56,6 +56,9 @@ pub const SCALAR: &[&str] = &[
     "valuetype",
     "lower",
     "upper",
+    "pi",
+    "e",
+    "rand",
 ];
 
 pub fn known(name: &str) -> bool {

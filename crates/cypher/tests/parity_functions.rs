@@ -58,3 +58,13 @@ fn random_middle_of_a_chain_is_refused() {
     let (_d, db) = database();
     assert!(execute(&db, "RETURN 0 < rand() < 2", &BTreeMap::new()).is_err());
 }
+
+#[test]
+fn pi_e_rand_are_known() {
+    let (_d, db) = database();
+    let got = one(&db, "RETURN pi(), e(), rand() >= 0.0, rand() < 1.0");
+    assert_eq!(got[0], Out::Value(Value::Float(std::f64::consts::PI)));
+    assert_eq!(got[1], Out::Value(Value::Float(std::f64::consts::E)));
+    assert_eq!(got[2], b(true));
+    assert_eq!(got[3], b(true));
+}
