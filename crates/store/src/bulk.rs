@@ -37,6 +37,8 @@ pub const SCRATCH_DIR: &str = "bulk-load.tmp";
 pub(crate) const PENDING_FAMILY: &str = "bulk_load_pending_v1";
 const PENDING_KEY: &[u8] = b"load";
 const EDGE_COUNTER_KEY: &[u8] = b"seq/edge";
+/// Deletions one write of `recover` holds.
+const UNDO_BATCH: usize = if cfg!(test) { 64 } else { 4 << 20 };
 /// Largest arena chunk of a sorter: growth never copies what is already
 /// buffered. A load uses `budget / 32`, at most this.
 const CHUNK: usize = 16 << 20;
@@ -476,7 +478,7 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
         return Ok(());
     };
     if let Some(bytes) = db.get_cf(&pending, PENDING_KEY)? {
-        let ranges = parse_ranges(&bytes)?;
+        let (ranges, rels) = parse_pending(&bytes)?;
         let cf = |name: &'static str| {
             db.cf_handle(name)
                 .ok_or(StoreError::MissingColumnFamily(name))
@@ -492,39 +494,43 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
             })
             .collect::<Result<_, StoreError>>()?;
         let ours = |id: u64| ids.iter().any(|&(lo, hi)| lo <= id && id < hi);
+        let tail = |bytes: &[u8]| {
+            let tail = bytes.get(bytes.len().saturating_sub(8)..)?;
+            Some(u64::from_be_bytes(tail.try_into().ok()?))
+        };
         // Node rows, ACLs and adjacency start with the node id.
         for &(lo, hi) in &ids {
             for family in ["node", "acl", "out", "in"] {
                 batch.delete_range_cf(&cf(family)?, lo.to_be_bytes(), hi.to_be_bytes());
             }
         }
+        // A relationship to a node that was already stored starts with that node's id in one
+        // or both directions. Its type held nothing before the load.
+        if !rels.is_empty() {
+            for family in ["out", "in"] {
+                delete_matching(db, &cf(family)?, &mut batch, |key, _| {
+                    Ok(rels.contains(&crate::graph::decode_edge_key(key)?.1 .0))
+                })?;
+            }
+        }
         // Both directions of a relationship index end in the outgoing edge key.
-        // Match only the source IDs allocated by this interrupted load.
         if let Some(handle) = db.cf_handle(crate::db::RELATIONSHIP_INDEX_FAMILY) {
-            for item in db.iterator_cf(&handle, rocksdb::IteratorMode::Start) {
-                let (key, _) = item?;
+            delete_matching(db, &handle, &mut batch, |key, _| {
                 let edge = &key[key
                     .len()
                     .saturating_sub(crate::relationship_index::EDGE_KEY_BYTES)..];
-                if ours(crate::graph::decode_edge_key(edge)?.0 .0) {
-                    batch.delete_cf(&handle, &key);
-                }
-            }
+                let (src, ty, _, _) = crate::graph::decode_edge_key(edge)?;
+                Ok(ours(src.0) || rels.contains(&ty.0))
+            })?;
         }
         // Index keys end with the node id, pk values are the node id.
-        for (family, id_in_value) in [("idx", false), ("pk", true)] {
-            let handle = cf(family)?;
-            for item in db.iterator_cf(&handle, rocksdb::IteratorMode::Start) {
-                let (key, value) = item?;
-                let id = if id_in_value { &value } else { &key };
-                let tail = id.get(id.len().saturating_sub(8)..).unwrap_or_default();
-                if let Ok(raw) = <[u8; 8]>::try_from(tail) {
-                    if ours(u64::from_be_bytes(raw)) {
-                        batch.delete_cf(&handle, &key);
-                    }
-                }
-            }
-        }
+        delete_matching(db, &cf("idx")?, &mut batch, |key, _| {
+            Ok(tail(key).is_some_and(ours))
+        })?;
+        delete_matching(db, &cf("pk")?, &mut batch, |_, value| {
+            Ok(tail(value).is_some_and(ours))
+        })?;
+        // Last and synced: until it lands, the next open repeats the whole undo.
         let mut opts = rocksdb::WriteOptions::default();
         opts.set_sync(true);
         batch.delete_cf(&pending, PENDING_KEY);
@@ -534,23 +540,60 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
     Ok(())
 }
 
-/// `[[type, first seq, next seq], ...]`: the node id ranges of a load.
-fn parse_ranges(bytes: &[u8]) -> Result<Vec<(u16, u64, u64)>, StoreError> {
+/// Deletes the entries `ours` selects, a bounded batch at a time: undoing a load of any size
+/// must fit the memory of the server that is starting.
+fn delete_matching(
+    db: &rocksdb::DB,
+    cf: &impl rocksdb::AsColumnFamilyRef,
+    batch: &mut rocksdb::WriteBatch,
+    ours: impl Fn(&[u8], &[u8]) -> Result<bool, StoreError>,
+) -> Result<(), StoreError> {
+    for item in db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+        let (key, value) = item?;
+        if ours(&key, &value)? {
+            batch.delete_cf(cf, &key);
+            if batch.size_in_bytes() >= UNDO_BATCH {
+                // Synced: a power loss must not tear one batch and keep a later one.
+                let mut opts = rocksdb::WriteOptions::default();
+                opts.set_sync(true);
+                db.write_opt(std::mem::take(batch), &opts)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Node id ranges (type, first seq, next seq) of a load.
+type NodeRanges = Vec<(u16, u64, u64)>;
+
+/// `{"nodes": [[type, first seq, next seq], ...], "rels": [type, ...]}`. `rels` names the loaded
+/// relationship types, only when an end node was already stored. Versions up to 0.43 wrote the
+/// `nodes` list alone.
+fn parse_pending(bytes: &[u8]) -> Result<(NodeRanges, Vec<u16>), StoreError> {
     let bad = || StoreError::Corrupt("bulk-load pending record".into());
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| bad())?;
-    value
+    let n = |r: &serde_json::Value, i: usize| {
+        r.get(i).and_then(serde_json::Value::as_u64).ok_or_else(bad)
+    };
+    let nodes = value
+        .get("nodes")
+        .unwrap_or(&value)
         .as_array()
         .ok_or_else(bad)?
         .iter()
         .map(|r| {
-            let n = |i: usize| r.get(i).and_then(serde_json::Value::as_u64).ok_or_else(bad);
-            let (ty, first, next) = (n(0)?, n(1)?, n(2)?);
+            let (ty, first, next) = (n(r, 0)?, n(r, 1)?, n(r, 2)?);
             if ty > u64::from(TypeId::MAX) || next < first {
                 return Err(bad());
             }
             Ok((ty as u16, first, next))
         })
-        .collect()
+        .collect::<Result<_, StoreError>>()?;
+    let rels = match value.get("rels") {
+        Some(rels) => serde_json::from_value(rels.clone()).map_err(|_| bad())?,
+        None => Vec::new(),
+    };
+    Ok((nodes, rels))
 }
 
 /// A load whose rows are all in sorted runs, ready for `Database::publish_bulk`.
@@ -563,6 +606,8 @@ pub struct PreparedLoad {
     next_edge: u64,
     /// Keyless relationship types of the load: their online writes move no counter.
     keyless: Vec<String>,
+    /// Ids of every relationship type of the load.
+    rels: Vec<u16>,
     watch: std::sync::Arc<BulkWatch>,
     external: HashMap<Vec<u8>, NodeId>,
     runs: [Vec<PathBuf>; FAMILIES.len()],
@@ -643,13 +688,16 @@ impl Database {
                 return Err(refused("relationships were written during the load"));
             }
         }
-        let record = serde_json::Value::from(
-            load.labels
-                .iter()
-                .map(|&(ty, first, next)| serde_json::json!([ty.0, first, next]))
-                .collect::<Vec<_>>(),
-        )
-        .to_string();
+        let nodes: Vec<_> = load
+            .labels
+            .iter()
+            .map(|&(ty, first, next)| serde_json::json!([ty.0, first, next]))
+            .collect();
+        let mut record = serde_json::json!({ "nodes": nodes });
+        if !load.external.is_empty() {
+            record["rels"] = serde_json::json!(load.rels);
+        }
+        let record = record.to_string();
         // From here a failure leaves the store uncertain: the handle stops
         // writing until a reopen runs `recover`.
         let created = self
@@ -1015,6 +1063,11 @@ impl BulkLoader {
                 })
                 .cloned()
                 .collect(),
+            rels: self
+                .rels
+                .iter()
+                .filter_map(|r| Some(self.catalog.edge_type(r)?.id.0))
+                .collect(),
             watch: std::sync::Arc::clone(&self.watch),
             external: std::mem::take(&mut self.external),
             runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
@@ -1107,7 +1160,7 @@ mod tests {
         check_invariants, clear_node_acl, detach_delete, find_typed_entity_id, merge_edge,
         merge_keyed_edge, merge_node, set_node_acl,
     };
-    use crate::txn::Cf;
+    use crate::txn::{Cf, Txn};
     use brainwire_core::schema::GraphMapping;
 
     const MAPPING: &str = r#"{"version":"1",
@@ -1865,6 +1918,73 @@ mod tests {
         db.publish_bulk(load.finish().unwrap()).unwrap();
         check_invariants(&db).unwrap();
         assert_eq!(out_edges(&db), 1);
+    }
+
+    /// A relationship between nodes that were already stored has no key that starts with an id
+    /// of the load: its type, which held nothing before, is what tells it apart.
+    #[test]
+    fn a_stopped_publish_of_edges_between_stored_nodes_is_undone_and_can_be_rerun() {
+        let visit = props(&[("since", Value::Int(1))]);
+        let home = edge_props("e1", &Value::Int(1));
+        // The load writes `out`, `in` and the relationship index.
+        for (stop_after, rel) in [(1, "LIVES_IN"), (2, "VISITED"), (3, "LIVES_IN")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (res, mut db, catalog) = open(dir.path());
+            publish_labels(&mut db, &catalog, &["Person", "City"]);
+            let mut txn = db.begin();
+            crate::relationship_index::create(&mut txn, rel, "since", None, false).unwrap();
+            txn.commit().unwrap();
+            while db.index_step(1024).unwrap() {}
+            let catalog = db.catalog().unwrap().unwrap();
+            // A relationship of the other type stays.
+            let mut txn = db.begin();
+            let id = |txn: &Txn, label, key| {
+                let ty = catalog.node_type(label).unwrap().id;
+                find_typed_entity_id(txn, key, ty).unwrap().unwrap()
+            };
+            let (src, dst) = (id(&txn, "Person", "p1"), id(&txn, "City", "c1"));
+            if rel == "VISITED" {
+                merge_keyed_edge(
+                    &mut txn,
+                    &catalog,
+                    src,
+                    "LIVES_IN",
+                    dst,
+                    false,
+                    &home,
+                    |_| Ok::<_, GraphError>(()),
+                )
+                .unwrap();
+            } else {
+                merge_edge(&mut txn, &catalog, src, "VISITED", dst, &visit).unwrap();
+            }
+            txn.commit().unwrap();
+            let before = raw(&db);
+            let load = |db: &Database| {
+                let mut load = db
+                    .bulk_loader(&catalog, &[], &[rel], DEFAULT_BUDGET)
+                    .unwrap();
+                let row = if rel == "VISITED" { &visit } else { &home };
+                load.edge(db, rel, ("Person", "p2"), ("City", "c2"), row, false)
+                    .unwrap();
+                load.finish().unwrap()
+            };
+            let prepared = load(&db);
+            STOP_AFTER_INGESTS.with(|s| s.set(stop_after));
+            assert!(db.publish_bulk(prepared).is_err());
+            drop(db);
+            let mut db = Database::open(dir.path(), &res).unwrap();
+            assert_eq!(
+                raw(&db),
+                before,
+                "{rel} stopped after {stop_after} families"
+            );
+            check_invariants(&db).unwrap();
+            let prepared = load(&db);
+            db.publish_bulk(prepared).unwrap();
+            check_invariants(&db).unwrap();
+            assert_eq!(out_edges(&db), 2);
+        }
     }
 
     #[test]

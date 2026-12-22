@@ -12,6 +12,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config;
 use crate::databases::Databases;
+use crate::disk_reserve;
 use crate::engine::DbEngine;
 
 pub fn run(
@@ -79,6 +80,10 @@ pub fn run(
             .map_err(|e| format!("cannot bind {}: {e}", loaded.config.server.listen))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         validate_listener_security(address, protected, allow_unauthenticated_remote)?;
+        let data_dir = &loaded.config.server.data_dir;
+        // Unknown on other systems: neither released nor kept.
+        let free_bytes = || brainwire_store::db::volume_bytes(data_dir).map(|(free, _)| free);
+        disk_reserve::release(data_dir, free_bytes());
         let (replica, databases) = if let Some(cluster) = &cluster_config {
             let peer_listener = TcpListener::bind(&cluster.listen).await.map_err(|_| "cannot bind private peer listener")?;
             let (replica, databases) = crate::cluster::Replica::start(&loaded.config, cluster, peer_listener).await?;
@@ -88,6 +93,9 @@ pub fn run(
             databases.start_index_workers();
             (None, databases)
         };
+        if let Err(e) = disk_reserve::keep(data_dir, free_bytes()) {
+            eprintln!("warning: cannot keep the disk reserve: {e}");
+        }
         if loaded.config.server.query_spill_mib > 0 {
             brainwire_cypher::configure_spill(
                 loaded.config.server.data_dir.join(".spill").join("query"),
