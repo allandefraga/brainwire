@@ -11,7 +11,7 @@ Choose how to connect before running a query:
 The local CLI needs exclusive access to its RocksDB directory. On a
 [hybrid graph](hybrid-graphs.md) it reads the stored graph only and refuses a
 query that names a label or type the stored catalog lacks; run such queries
-through the server. For the fastest
+through the server. For a
 runnable server example, start with the [Docker guide](container.md).
 
 ## Run a local example

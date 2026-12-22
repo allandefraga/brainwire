@@ -162,9 +162,8 @@ The published image, `ghcr.io/<owner>/brainwire:<tag>`, also has
 [virtual graphs](virtual-graphs.md) and `vgraph materialize`. It bundles DuckDB
 and the extensions its sources load (`delta`, `httpfs`, `aws`, `azure`,
 `ducklake`, `sqlite_scanner`, `postgres_scanner`), fetched when the image is
-built and never at run time. `<tag>-virtual` is the same image under its old
-name. Until 0.40 they were two images, and the plain tag had no virtual graphs.
-The download is about 190 MiB (the plain 0.40 image was 42 MiB).
+built and never at run time. `<tag>-virtual` is the same image under its old name. The download is about
+190 MiB.
 
 An image you build yourself has them only with
 `--build-arg FEATURES=virtual-duckdb`.

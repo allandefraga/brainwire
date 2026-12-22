@@ -3,8 +3,8 @@
 Load a large first batch of nodes and relationships into a running server
 without transactional writes. A client opens a session, streams rows in
 batches, and publishes. Publish ingests the rows with the store's SST bulk
-loader, several times faster than `MERGE`, and the result is the same data,
-including node ACLs.
+loader, and the result is the same data `MERGE` would write, including node
+ACLs.
 
 Instance admins only (or a server without authentication); others get
 `Neo.ClientError.Security.Forbidden`. Each call is one statement made of a single
