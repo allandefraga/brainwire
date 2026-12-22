@@ -215,8 +215,9 @@ equal; otherwise it returns `a`. Comparisons that evaluate to unknown, such as
 **Procedures.** `db.labels`, `db.relationshipTypes`, `db.propertyKeys`,
 `dbms.components`, `db.schema`, `db.indexes`, `db.commitState`,
 `db.checkpoint`, `db.memory`, `db.storage`, `db.counts`, `db.setNodeAcl(s)`, `db.nodeAcls`, `db.assertNodeState`,
-the catalog calls `db.createLabel`, `db.createRelationshipType`, `db.createIndex` and `db.dropIndex`
-([online catalog](online-catalog.md)), the load calls `db.bulk.*` ([bulk load](online-bulk-load.md)),
+the catalog calls `db.createLabel` and `db.createRelationshipType`
+([online catalog](online-catalog.md)), `db.createIndex` and `db.dropIndex` (what
+`CREATE INDEX` and `DROP INDEX` run), the load calls `db.bulk.*` ([bulk load](online-bulk-load.md)),
 the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
 `dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
 and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,

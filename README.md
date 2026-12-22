@@ -35,7 +35,7 @@ search, or history with `AS OF` reads. See [Current limits](#current-limits).
 
 ## Quickstart
 
-Two minutes, one command, no install beyond [Docker](#try-a-connection-with-docker).
+One command, no install beyond [Docker](#try-a-connection-with-docker).
 Prefer macOS without Docker? Use the [native CLI](#open-a-local-graph-with-homebrew).
 To connect a client or keep your graph across restarts,
 [start the Docker server](#start-the-docker-server).
@@ -173,7 +173,7 @@ flowchart LR
 
 Set no memory option to start: the server reads the container's limit and sizes
 itself. Check what it chose with `brainwire config show`. For 1, 2 and 4 GiB
-(measured with `docker run --memory`):
+(the [defaults](docs/memory-defaults.md) for each size):
 
 | Container memory | Block cache | Memtables (inside the cache) | Query budget | Bolt ingress |
 | --- | --- | --- | --- | --- |

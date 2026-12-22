@@ -99,6 +99,11 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
   exec brainwire brainwire shell --connect 127.0.0.1:7687 --graph demo
 ```
 
+The Graph pane also needs `--node-label`, `--entity-id`, `--edge-type` and
+`--target-label`, shown in
+[step 4](getting-started.md#4-inspect-the-graph-in-your-terminal). `brainwire shell --demo`
+opens a synthetic demo that reads no server ([terminal modes](tui-demo.md)).
+
 ## Stop, restart and keep the data
 
 ```sh
@@ -135,8 +140,13 @@ if you need a persistent graph or a connection for another application.
 ## Use your own ontology and a single container
 
 Compose is the shortest setup. The equivalent separate steps make the storage
-and initialization explicit. They use the release image set above; to build the
-image yourself, run `docker build -t brainwire:local .` and use that name.
+and initialization explicit. They use the image named in `BRAINWIRE_IMAGE`: the
+release image [set above](#start-from-a-release-image) or, if you build from source,
+your own:
+
+```sh
+docker build -t brainwire:local . && export BRAINWIRE_IMAGE=brainwire:local
+```
 
 ```sh
 docker volume create brainwire-data
@@ -162,8 +172,8 @@ The published image, `ghcr.io/<owner>/brainwire:<tag>`, also has
 [virtual graphs](virtual-graphs.md) and `vgraph materialize`. It bundles DuckDB
 and the extensions its sources load (`delta`, `httpfs`, `aws`, `azure`,
 `ducklake`, `sqlite_scanner`, `postgres_scanner`), fetched when the image is
-built and never at run time. `<tag>-virtual` is the same image under its old name. The download is about
-190 MiB.
+built and never at run time. `<tag>-virtual` is the same image under its old
+name. The download is about 190 MiB.
 
 An image you build yourself has them only with
 `--build-arg FEATURES=virtual-duckdb`.
