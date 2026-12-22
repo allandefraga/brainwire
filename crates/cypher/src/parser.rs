@@ -348,9 +348,10 @@ impl<'a> Parser<'a> {
 
     /// `pattern [, pattern] [WHERE expr]`.
     fn parse_match_body(&mut self, optional: bool) -> Result<Clause, ParseError> {
-        self.alts = Some(vec![]);
+        // A subquery inside a property map has alternatives of its own.
+        let outer = self.alts.replace(vec![]);
         let patterns = self.parse_patterns();
-        let alts = self.alts.take().unwrap_or_default();
+        let alts = std::mem::replace(&mut self.alts, outer).unwrap_or_default();
         let patterns = patterns?;
         let mut where_ = if self.eat_keyword("WHERE") {
             Some(self.parse_expr()?)

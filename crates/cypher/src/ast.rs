@@ -353,6 +353,19 @@ impl Expr {
                 if pattern.props().into_iter().any(|(_, e)| e.has_subquery()))
     }
 
+    /// Whether evaluating this expression reads the graph: a pattern predicate or a subquery,
+    /// at any depth.
+    pub fn reads_graph(&self) -> bool {
+        matches!(self, Expr::Exists(_) | Expr::Subquery { .. })
+            || self.children().into_iter().any(Expr::reads_graph)
+    }
+
+    /// Whether this expression can differ between two evaluations of one statement.
+    pub fn is_random(&self) -> bool {
+        matches!(self, Expr::Call { name, .. } if name == "rand" || name == "randomuuid")
+            || self.children().into_iter().any(Expr::is_random)
+    }
+
     /// Direct subexpressions (patterns inside `Exists` and nested queries are not included).
     pub fn children(&self) -> Vec<&Expr> {
         match self {

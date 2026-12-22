@@ -157,8 +157,22 @@ WHERE $label IN labelsOrTypes RETURN properties
 length `*`, `*n`, `*n..m` (bound 64), untyped relationships `-[r]->`,
 alternative types `[:A|B]`, undirected `-[r]-`, unlabeled `MATCH (n)`,
 relationship property maps, named paths `p = (...)`, and relationship
-uniqueness within one `MATCH`. Pattern predicates and `exists(pattern)` work
-in `WHERE`.
+uniqueness within one `MATCH`. Naming a type twice, or a type that is not
+declared, changes nothing. Pattern predicates such as `(a)-[r:A|B]->(b)` and
+`exists(pattern)` work where an expression does and answer as `EXISTS { }` does:
+a variable of the row keeps its value (also a relationship), a null one matches
+nothing, and a name with no value matches anything. `(a)-[r]-(b)` is always a
+pattern, never a subtraction.
+
+**`SKIP` and `LIMIT`** take any expression over constants and parameters, `CASE`
+and list expressions included. It is computed once, before the first row. A row
+variable, an aggregate, a random value, a pattern or a subquery there is an error.
+
+**Aggregates inside an expression.** `[x IN collect(p.name) | toUpper(x)]`,
+`reduce(s = 0, x IN collect(p.n) | s + x)` and `any(x IN collect(p.n) WHERE x > 1)`
+work, with grouping keys beside them. Next to an aggregate only grouping keys and
+the loop variable can be read; anything else is an error. The body of the list
+expression cannot hold an aggregate.
 
 **Expressions.** `CASE`, list comprehensions, `any/all/none/single`, `reduce`,
 map projection, list indexing and slicing, `+ - * / % ^` on numbers, strings
@@ -186,8 +200,9 @@ MATCH (a:Page) CALL (a) { MATCH (a)-[:LINK]->(b) RETURN b LIMIT 3 } RETURN a, b
   row for which it returns no row is dropped.
 - Inside: `MATCH`, `OPTIONAL MATCH`, `UNWIND`, `WITH`, `RETURN` and `CALL { }`.
   No writes and no procedures. Subqueries nest 8 deep.
-- A subquery that reads a variable cannot stand next to an aggregate in the same
-  `RETURN`: compute it in a `WITH` first. Inside an aggregate it can.
+- A subquery or pattern beside an aggregate in the same expression can only read
+  variables that are grouping keys: compute it in a `WITH` first. Inside an
+  aggregate it can read any.
 - The memory limit, the deadline and the reader's permissions apply inside.
 
 **Shortest paths.** `shortestPath((a)-[:LINK*..5]->(b))` is the path with the

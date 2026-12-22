@@ -454,7 +454,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             }
             Val::Map(out)
         }
-        Expr::Exists(pattern) => Val::Bool(graph::exists(ctx, row, pattern)?),
+        Expr::Exists(pattern) => Val::Bool(pattern::exists(ctx, row, pattern)?),
         Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
     };
     ctx.budget.charge(value.bytes())?;

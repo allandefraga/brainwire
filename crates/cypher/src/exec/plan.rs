@@ -20,6 +20,8 @@ pub(crate) struct Vars {
     names: HashMap<String, usize>,
     /// The planned subquery expressions, by their place in the query text.
     pub(super) subqueries: BTreeMap<usize, (SubqueryKind, SubPlan)>,
+    /// Names a pattern predicate uses without a value in scope: they match anything.
+    free: BTreeSet<String>,
 }
 
 impl Vars {
@@ -32,6 +34,9 @@ impl Vars {
     }
     pub fn len(&self) -> usize {
         self.names.len()
+    }
+    pub(super) fn is_free(&self, name: &str) -> bool {
+        self.free.contains(name)
     }
 }
 
@@ -560,6 +565,12 @@ impl Planner<'_, '_, '_> {
                 if !pattern_names(e).contains(&name) {
                     return Err(semantic(format!("unknown variable {name}")));
                 }
+                if repeated_in_pattern(e, &name) {
+                    return Err(semantic(format!(
+                        "{name} has no value here and is used twice in one pattern; write EXISTS {{ ... }}"
+                    )));
+                }
+                self.vars.free.insert(name);
             }
         }
         if !aggregates && e.has_aggregate() {
@@ -578,7 +589,7 @@ impl Planner<'_, '_, '_> {
         free_vars(e, &mut free);
         let mut locals = vec![];
         local_vars(e, &mut locals);
-        if free.is_empty() && locals.is_empty() && !e.has_aggregate() && !e.has_subquery() {
+        if free.is_empty() && locals.is_empty() && !e.has_aggregate() && !e.reads_graph() {
             let value = eval::eval(e, &[], self.ctx)?;
             if boolean {
                 eval::boolean(value)?;
@@ -696,8 +707,10 @@ impl Planner<'_, '_, '_> {
                     // FalkorDB-style procedures take bound variables and may follow a MATCH.
                     let falkor = crate::procnames::is_falkor(name);
                     for argument in args {
-                        if argument.has_subquery() {
-                            return Err(unsupported("a subquery as a procedure argument"));
+                        if argument.reads_graph() {
+                            return Err(unsupported(
+                                "a subquery or pattern as a procedure argument",
+                            ));
                         }
                         self.expr(
                             argument,
@@ -1250,7 +1263,8 @@ impl Planner<'_, '_, '_> {
             let mut keys = vec![];
             for (index, (expr, _)) in plan_items.iter_mut().enumerate() {
                 if expr.has_aggregate() {
-                    *expr = self.extract_aggregates(expr.clone(), &mut aggs, scope)?;
+                    let grouping = Grouping::new(&items, scope);
+                    *expr = self.extract_aggregates(expr.clone(), &mut aggs, &grouping)?;
                 } else {
                     keys.push(index);
                 }
@@ -1267,9 +1281,12 @@ impl Planner<'_, '_, '_> {
                 Some(index) => Expr::Var(items[index].name().to_string()),
                 None if sort.expr.has_aggregate() => {
                     let Some(agg) = aggregate.as_mut() else {
-                        unreachable!("aggregate ORDER BY implies an aggregating projection")
+                        return Err(semantic(
+                            "ORDER BY can only use an aggregate when RETURN or WITH has one",
+                        ));
                     };
-                    self.extract_aggregates(sort.expr.clone(), &mut agg.aggs, scope)?
+                    let grouping = Grouping::new(&items, scope);
+                    self.extract_aggregates(sort.expr.clone(), &mut agg.aggs, &grouping)?
                 }
                 None => {
                     self.expr(&sort.expr, &order_scope, false)?;
@@ -1290,16 +1307,8 @@ impl Planner<'_, '_, '_> {
             }
             order.push((expr, sort.descending));
         }
-        for (e, what) in [(&projection.skip, "SKIP"), (&projection.limit, "LIMIT")] {
-            if let Some(e) = e {
-                if e.has_subquery() {
-                    return Err(semantic(format!("{what} must be row-independent")));
-                }
-                self.expr(e, &Scope::new(), false)
-                    .map_err(|_| semantic(format!("{what} must be row-independent")))?;
-                eval::limit(e, self.ctx)?;
-            }
-        }
+        let skip = self.row_count(projection.skip.as_ref(), "SKIP")?;
+        let limit = self.row_count(projection.limit.as_ref(), "LIMIT")?;
         if let Some(predicate) = &projection.where_ {
             for (k, v) in &self.outer {
                 order_scope.entry(k.clone()).or_insert(*v);
@@ -1321,8 +1330,8 @@ impl Planner<'_, '_, '_> {
                 aggregate,
                 distinct: projection.distinct,
                 order,
-                skip: projection.skip.clone(),
-                limit: projection.limit.clone(),
+                skip,
+                limit,
                 where_: projection.where_.clone(),
                 presorted: false,
             },
@@ -1332,13 +1341,50 @@ impl Planner<'_, '_, '_> {
         ))
     }
 
-    /// Replace each aggregate call with a hidden variable holding its result.
+    /// SKIP or LIMIT, computed here once: it may use constants, parameters and functions of
+    /// them, never a row, an aggregate, chance or the graph.
+    fn row_count(&mut self, e: Option<&Expr>, what: &str) -> Result<Option<Expr>, ExecError> {
+        let Some(e) = e else {
+            return Ok(None);
+        };
+        let mut free = BTreeSet::new();
+        free_vars(e, &mut free);
+        if e.reads_graph() || e.has_aggregate() || e.is_random() || !free.is_empty() {
+            return Err(semantic(format!(
+                "{what} must be row-independent: only constants, parameters and functions of them, no variable, aggregate, random value, pattern or subquery"
+            )));
+        }
+        self.expr(e, &Scope::new(), false)?;
+        let ctx = Context {
+            vars: &self.vars,
+            ..*self.ctx
+        };
+        let n = eval::limit(e, &ctx)?;
+        Ok(Some(Expr::Literal(Value::Int(
+            i64::try_from(n).expect("limit comes from an i64"),
+        ))))
+    }
+
+    /// Replace each aggregate call with a hidden variable holding its result, and each
+    /// grouping key with the column that holds it.
     fn extract_aggregates(
         &mut self,
         expr: Expr,
         aggs: &mut Vec<AggSpec>,
-        scope: &Scope,
+        grouping: &Grouping<'_>,
     ) -> Result<Expr, ExecError> {
+        let scope = grouping.scope;
+        if let Some(name) = grouping.key(&expr) {
+            return Ok(Expr::Var(name));
+        }
+        if !grouping.locals.is_empty()
+            && (matches!(&expr, Expr::CountStar)
+                || matches!(&expr, Expr::Call { name, .. } if crate::ast::AGGREGATES.contains(&name.as_str())))
+        {
+            return Err(semantic(
+                "an aggregate cannot be used inside the body of a list comprehension, a predicate over a list or reduce; use it as the list, or compute it in a WITH first",
+            ));
+        }
         Ok(match expr {
             Expr::CountStar => {
                 let slot = self.hidden("agg");
@@ -1384,32 +1430,116 @@ impl Planner<'_, '_, '_> {
                 });
                 Expr::Var(self.slot_name(slot))
             }
-            Expr::Subquery { .. } => {
+            Expr::Subquery { .. } | Expr::Exists(_) => {
                 let mut read = BTreeSet::new();
                 free_vars(&expr, &mut read);
-                if let Some(name) = read.iter().find(|name| scope.contains_key(*name)) {
+                let lost = |name: &&String| {
+                    scope.contains_key(*name)
+                        && !grouping.locals.contains(name)
+                        && grouping.key(&Expr::Var((*name).clone())).as_ref() != Some(name)
+                };
+                if let Some(name) = read.iter().find(lost) {
                     return Err(semantic(format!(
-                        "a subquery that reads {name} cannot be used next to an aggregate: compute it in a WITH first"
+                        "a subquery or pattern that reads {name} cannot be used next to an aggregate: compute it in a WITH first"
                     )));
                 }
                 expr
             }
+            Expr::Var(name) if grouping.locals.contains(&name) => Expr::Var(name),
             Expr::Var(name) => {
                 return Err(semantic(format!(
                     "{name} must be a grouping key to be used next to an aggregate"
                 )));
             }
             Expr::Prop(base, key) if !base.has_aggregate() => {
-                return Err(semantic(format!(
+                let missing = semantic(format!(
                     "{}.{key} must be a grouping key to be used next to an aggregate",
-                    match *base {
+                    match &*base {
                         Expr::Var(name) => name,
-                        _ => "expression".into(),
+                        _ => "expression",
                     }
-                )));
+                ));
+                match self.extract_aggregates(*base, aggs, grouping) {
+                    Ok(base) => Expr::Prop(Box::new(base), key),
+                    Err(_) => return Err(missing),
+                }
+            }
+            Expr::MapProjection { var, items } => {
+                let Expr::Var(var) = self.extract_aggregates(Expr::Var(var), aggs, grouping)?
+                else {
+                    unreachable!("a variable stays a variable")
+                };
+                let items = items
+                    .into_iter()
+                    .map(|item| {
+                        Ok(match item {
+                            MapItem::Entry(name, e) => {
+                                MapItem::Entry(name, self.extract_aggregates(e, aggs, grouping)?)
+                            }
+                            other => other,
+                        })
+                    })
+                    .collect::<Result<_, ExecError>>()?;
+                Expr::MapProjection { var, items }
+            }
+            // The list is computed once per group; the body then runs per element.
+            Expr::ListComp {
+                var,
+                list,
+                filter,
+                map,
+            } => {
+                let list = Box::new(self.extract_aggregates(*list, aggs, grouping)?);
+                let inner = grouping.with([&var]);
+                let mut body = |e: Option<Box<Expr>>| -> Result<Option<Box<Expr>>, ExecError> {
+                    e.map(|e| Ok(Box::new(self.extract_aggregates(*e, aggs, &inner)?)))
+                        .transpose()
+                };
+                let (filter, map) = (body(filter)?, body(map)?);
+                Expr::ListComp {
+                    var,
+                    list,
+                    filter,
+                    map,
+                }
+            }
+            Expr::Quantifier {
+                kind,
+                var,
+                list,
+                predicate,
+            } => {
+                let list = Box::new(self.extract_aggregates(*list, aggs, grouping)?);
+                let inner = grouping.with([&var]);
+                let predicate = Box::new(self.extract_aggregates(*predicate, aggs, &inner)?);
+                Expr::Quantifier {
+                    kind,
+                    var,
+                    list,
+                    predicate,
+                }
+            }
+            Expr::Reduce {
+                acc,
+                init,
+                var,
+                list,
+                expr,
+            } => {
+                let init = Box::new(self.extract_aggregates(*init, aggs, grouping)?);
+                let list = Box::new(self.extract_aggregates(*list, aggs, grouping)?);
+                let inner = grouping.with([&acc, &var]);
+                let expr = Box::new(self.extract_aggregates(*expr, aggs, &inner)?);
+                Expr::Reduce {
+                    acc,
+                    init,
+                    var,
+                    list,
+                    expr,
+                }
             }
             other => map_children(other, &mut |child| {
-                self.extract_aggregates(child, aggs, scope)
+                self.extract_aggregates(child, aggs, grouping)
             })?,
         })
     }
@@ -1605,7 +1735,9 @@ impl Planner<'_, '_, '_> {
             let mut ids = vec![];
             for name in &rel.types {
                 if let Some(ty) = self.ctx.catalog.edge_type(name) {
-                    ids.push(ty.id);
+                    if !ids.contains(&ty.id) {
+                        ids.push(ty.id);
+                    }
                 }
             }
             types.push(ids);
@@ -1941,6 +2073,15 @@ fn pattern_names(e: &Expr) -> Vec<String> {
     out
 }
 
+fn repeated_in_pattern(e: &Expr, name: &str) -> bool {
+    let twice = matches!(e, Expr::Exists(pattern) if {
+        let mut names = vec![];
+        pattern_vars(pattern, &mut names);
+        names.iter().filter(|n| *n == name).count() > 1
+    });
+    twice || e.children().iter().any(|c| repeated_in_pattern(c, name))
+}
+
 pub(super) fn step_binds(step: &Step) -> Vec<usize> {
     match &step.kind {
         StepKind::Anchor(node) => vec![node.slot],
@@ -1950,7 +2091,44 @@ pub(super) fn step_binds(step: &Step) -> Vec<usize> {
     }
 }
 
-/// Rebuild an expression with each direct child transformed.
+/// What an expression next to an aggregate may read: the grouping keys and its own loop
+/// variables.
+struct Grouping<'a> {
+    items: &'a [ReturnItem],
+    scope: &'a Scope,
+    locals: Vec<String>,
+}
+
+impl<'a> Grouping<'a> {
+    fn new(items: &'a [ReturnItem], scope: &'a Scope) -> Self {
+        Self {
+            items,
+            scope,
+            locals: vec![],
+        }
+    }
+    fn with<const N: usize>(&self, names: [&String; N]) -> Self {
+        let mut locals = self.locals.clone();
+        locals.extend(names.into_iter().cloned());
+        Self { locals, ..*self }
+    }
+    /// The column holding `expr`, when it is a grouping key and no loop variable hides it.
+    fn key(&self, expr: &Expr) -> Option<String> {
+        let mut free = BTreeSet::new();
+        free_vars(expr, &mut free);
+        if free.is_empty() || free.iter().any(|name| self.locals.contains(name)) {
+            return None;
+        }
+        self.items
+            .iter()
+            .find(|item| item.expr == *expr && !item.expr.has_aggregate())
+            .map(|item| item.name().to_string())
+            .filter(|name| !self.locals.contains(name))
+    }
+}
+
+/// Rebuild an expression with each direct child transformed. List scopes and map projections
+/// are left alone: their callers handle the names those bind.
 fn map_children(
     expr: Expr,
     f: &mut dyn FnMut(Expr) -> Result<Expr, ExecError>,

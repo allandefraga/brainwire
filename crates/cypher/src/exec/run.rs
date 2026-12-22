@@ -36,7 +36,7 @@ impl From<StoreError> for Flow {
 pub(super) type Emit<'e> = dyn FnMut(Row) -> Result<(), Flow> + 'e;
 type NodeCandidate<'a> = dyn FnMut(NodeId, Option<&[u8]>) -> Result<(), Flow> + 'a;
 
-fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
+pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
     match result {
         Ok(()) | Err(Flow::Stop) => Ok(()),
         Err(Flow::Error(error)) => Err(error),
@@ -2435,7 +2435,7 @@ fn position<'t, 'db>(
     Ok(())
 }
 
-fn node_ok(
+pub(super) fn node_ok(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     id: NodeId,
@@ -3316,174 +3316,6 @@ fn var_length(
             result
         },
     )
-}
-
-/// A pattern predicate: anchored on its first bound node (or a label scan).
-pub(super) fn pattern_exists(
-    ctx: &Context<'_, '_>,
-    row: &[Val],
-    pattern: &Pattern,
-) -> Result<bool, ExecError> {
-    let chain: Vec<&NodePat> = std::iter::once(&pattern.start)
-        .chain(pattern.hops.iter().map(|(_, n)| n))
-        .collect();
-    let bound = |pat: &NodePat| -> Option<NodeId> {
-        let slot = ctx.vars.slot(pat.var.as_deref()?)?;
-        match row.get(slot)? {
-            Val::Node(id) => Some(*id),
-            _ => None,
-        }
-    };
-    let node_matches = |pat: &NodePat, id: NodeId| -> Result<bool, ExecError> {
-        if let Some(existing) = bound(pat) {
-            if existing != id {
-                return Ok(false);
-            }
-        }
-        let step = NodeStep {
-            slot: 0,
-            bound: bound(pat).is_some(),
-            labels: pat.labels.clone(),
-            props: pat.props.clone(),
-            access: Access::Bound,
-            prefetch: Default::default(),
-        };
-        node_ok(ctx, &step, id, row)
-    };
-    let types = |rel: &RelPat| -> Result<Vec<brainwire_core::ids::EdgeTypeId>, ExecError> {
-        Ok(rel
-            .types
-            .iter()
-            .filter_map(|name| ctx.catalog.edge_type(name).map(|t| t.id))
-            .collect())
-    };
-    // Walk the chain left to right from a known start node.
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        ctx: &Context<'_, '_>,
-        row: &[Val],
-        pattern: &Pattern,
-        hop: usize,
-        current: NodeId,
-        used: &mut Vec<Relationship>,
-        node_matches: &dyn Fn(&NodePat, NodeId) -> Result<bool, ExecError>,
-        types: &dyn Fn(&RelPat) -> Result<Vec<brainwire_core::ids::EdgeTypeId>, ExecError>,
-    ) -> Result<bool, ExecError> {
-        let Some((rel, end)) = pattern.hops.get(hop) else {
-            return Ok(true);
-        };
-        let (min, max) = rel.length.unwrap_or((1, Some(1)));
-        let edge_types = types(rel)?;
-        let mut found = false;
-        let mut frontier = vec![(current, 0u32, used.len())];
-        while let Some((node, depth, _)) = frontier.pop() {
-            if depth >= min
-                && node_matches(end, node)?
-                && walk(ctx, row, pattern, hop + 1, node, used, node_matches, types)?
-            {
-                found = true;
-                break;
-            }
-            if (!rel.types.is_empty() && edge_types.is_empty())
-                || max.is_some_and(|m| depth >= m)
-                || depth > 64
-            {
-                continue;
-            }
-            let mut next = vec![];
-            let result = adjacency(ctx, node, rel.direction, &edge_types, &mut |edge, cf| {
-                let r = relationship(node, &edge, cf);
-                if used.contains(&r) {
-                    return Ok(());
-                }
-                if ctx.visibility.is_some() && !graph::visible(ctx, edge.other)? {
-                    return Ok(());
-                }
-                if !rel_props_ok(ctx, &rel.props, &r, row)? {
-                    return Ok(());
-                }
-                next.push((edge.other, r));
-                Ok(())
-            });
-            finish(result)?;
-            for (other, r) in next {
-                used.push(r);
-                frontier.push((other, depth + 1, used.len()));
-            }
-        }
-        Ok(found)
-    }
-    let mut used = vec![];
-    if let Some(start) = bound(chain[0]) {
-        return Ok(node_matches(chain[0], start)?
-            && walk(
-                ctx,
-                row,
-                pattern,
-                0,
-                start,
-                &mut used,
-                &node_matches,
-                &types,
-            )?);
-    }
-    // Anchor on the far end when only it is bound: reverse a one-hop pattern.
-    if pattern.hops.len() == 1 {
-        if let Some(end) = bound(chain[1]) {
-            let (rel, _) = &pattern.hops[0];
-            let reversed = Pattern {
-                path: None,
-                shortest: None,
-                start: chain[1].clone(),
-                hops: vec![(
-                    RelPat {
-                        direction: match rel.direction {
-                            Direction::Out => Direction::In,
-                            Direction::In => Direction::Out,
-                            Direction::Both => Direction::Both,
-                        },
-                        ..rel.clone()
-                    },
-                    chain[0].clone(),
-                )],
-            };
-            return walk(
-                ctx,
-                row,
-                &reversed,
-                0,
-                end,
-                &mut used,
-                &node_matches,
-                &types,
-            );
-        }
-    }
-    let mut found = false;
-    let label_types: Vec<_> = match chain[0].labels.first() {
-        Some(label) => ctx
-            .catalog
-            .node_type(label)
-            .map(|t| vec![t.id])
-            .unwrap_or_default(),
-        None => ctx.catalog.node_types.iter().map(|t| t.id).collect(),
-    };
-    for ty in label_types {
-        let result = store::visit_nodes_of_type::<Flow>(ctx.txn, ty, |id| {
-            if node_matches(chain[0], id)?
-                && walk(ctx, row, pattern, 0, id, &mut vec![], &node_matches, &types)?
-            {
-                found = true;
-                return Err(Flow::Stop);
-            }
-            Ok(())
-        });
-        finish(result)?;
-        if found {
-            break;
-        }
-    }
-    Ok(found)
 }
 
 #[cfg(test)]

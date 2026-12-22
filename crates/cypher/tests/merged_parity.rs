@@ -690,3 +690,307 @@ fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// a->b, a->c, b->c, c->d of `Item`, and `Other` o.
+fn diamond() -> (tempfile::TempDir, Database) {
+    let (d, db) = items();
+    run(&db, "CREATE (:Item {entity_id:'a', name:'a', day:'1'}), (:Item {entity_id:'b', name:'b', day:'1'}), (:Item {entity_id:'c', name:'c', day:'2'}), (:Item {entity_id:'d', name:'d', day:'2'}), (:Other {entity_id:'o', name:'o'})");
+    for (from, to, w) in [("a", "b", 1), ("b", "c", 2), ("c", "d", 3), ("a", "c", 4)] {
+        run(&db, &format!("MATCH (x:Item {{entity_id:'{from}'}}), (y:Item {{entity_id:'{to}'}}) CREATE (x)-[:NEXT {{w:{w}}}]->(y)"));
+    }
+    (d, db)
+}
+
+#[test]
+fn quoted_type_alternatives_work_in_every_pattern_position() {
+    let (_d, db) = diamond();
+    // `%` is the type expression: one that matches, then one that is declared nowhere.
+    let positions = [
+        "MATCH (x:Item)-[%]->(y) RETURN count(*)",
+        "MATCH (x:Item) OPTIONAL MATCH (x)-[r%]->(y) RETURN count(r)",
+        "MATCH (x:Item) WHERE (x)-[%]->() RETURN count(*)",
+        "MATCH (x:Item) WHERE exists((x)-[%]->()) RETURN count(*)",
+        "MATCH (x:Item) RETURN sum(size([(x)-[%]->(y) | y]))",
+        "MATCH (x:Item) WHERE EXISTS { (x)-[%]->() } RETURN count(*)",
+        "MATCH (x:Item) RETURN sum(COUNT { (x)-[%]->() })",
+        "MATCH (x:Item) RETURN sum(size(COLLECT { MATCH (x)-[%]->(y) RETURN y.name }))",
+        "MATCH (x:Item) CALL { WITH x MATCH (x)-[%]->(y) RETURN y } RETURN count(*)",
+        "MATCH (x:Item {name:'a'})-[%*1..3]->(y) RETURN count(*)",
+        "MATCH (x:Item {name:'a'}) WHERE (x)-[%*1..3]->(:Item {name:'d'}) RETURN count(*)",
+        "MATCH (x:Item {name:'a'}), (y:Item {name:'d'}) MATCH p = shortestPath((x)-[%*..4]->(y)) RETURN count(p)",
+        "MATCH (x:Item {name:'a'}), (y:Item {name:'d'}) MATCH p = allShortestPaths((x)-[%*..4]->(y)) RETURN count(p)",
+        "MATCH (x:Item {name:'a'}), (y:Item {name:'d'}) WITH shortestPath((x)-[%*..4]->(y)) AS p RETURN count(p)",
+    ];
+    for q in positions {
+        let want = one(&db, &q.replace('%', ":NEXT"));
+        assert_ne!(want, "0", "{q}");
+        // Naming a type twice does not read it twice.
+        for types in [
+            ":`NEXT`|`NOPE`",
+            ":`NOPE`|`NEXT`",
+            ":`NEXT`|:`NOPE`",
+            ":NEXT|NEXT",
+        ] {
+            assert_eq!(one(&db, &q.replace('%', types)), want, "{types} in {q}");
+        }
+        for types in [":`NOPE`", ":`NOPE`|`NEITHER`"] {
+            assert_eq!(one(&db, &q.replace('%', types)), "0", "{types} in {q}");
+        }
+    }
+    // A subquery inside the property map does not lose the label alternatives around it.
+    assert!(run(&db, "MATCH (n:Item|Nope {name: CASE WHEN EXISTS { MATCH (z:Item|Other) } THEN 'o' ELSE 'a' END}) RETURN n.name").is_empty());
+}
+
+#[test]
+fn a_pattern_predicate_answers_as_exists_does() {
+    let (_d, db) = diamond();
+    for pattern in [
+        "(x)-[:NEXT]->(y)",
+        "(x)--(y)",
+        "(x)<-[:NEXT]-(y)",
+        "(x)-[:NEXT*]->(y)",
+        "(x)-[:NEXT*]-(y)",
+        "(x)-[:NEXT*0..]->(y)",
+        "(x)-[:NEXT*..2]->(y)",
+        "(x)-[:NEXT*2]->(y)",
+        "(x)-[:NEXT*3..3]->(y)",
+        "(x)-[:NEXT*2..3]-(y)",
+        "(x)-[:NEXT*4..]-(y)",
+        "(x)-[:NEXT]->()-[:NEXT]->(y)",
+        "(x)-[:NEXT*1..2]->()-[:NEXT]->(y)",
+        "(x)-[:NEXT]-()-[:NEXT]-(y)",
+        "(x)-[:NEXT {w:4}]->(y)",
+        "(x)-[:NEXT]->(y:Item)",
+        "(x)-[:NEXT]->(y:Other)",
+        "(:Item)-[:NEXT]->(y:Other)",
+        "(:Item)-[:NEXT]->(y {name:'d'})",
+        "(:Item {name:'a'})-[:NEXT*2..2]->(y {name:'d'})",
+        "(x)-[:NEXT*]->(x)",
+        "(x)-[:NEXT*]-(x)",
+    ] {
+        let q = |test: &str| {
+            format!("MATCH (x:Item), (y:Item) WHERE {test} RETURN x.name, y.name ORDER BY 1, 2")
+        };
+        assert_eq!(
+            run(&db, &q(pattern)),
+            run(&db, &q(&format!("EXISTS {{ {pattern} }}"))),
+            "{pattern}"
+        );
+    }
+    // A relationship the row holds is that relationship, not any.
+    for arrow in ["(x)-[r]->(y)", "(x)-[r]-(y)", "(y)<-[r]-(x)"] {
+        assert_eq!(
+            one(&db, &format!("MATCH ()-[r:NEXT]->() MATCH (x:Item), (y:Item) WHERE {arrow} AND startNode(r) = x RETURN count(*)")),
+            "4",
+            "{arrow}"
+        );
+    }
+    // A null end matches nothing; a name with no value matches anything.
+    assert!(run(&db, "MATCH (x:Item) OPTIONAL MATCH (x)-[:NEXT]->(y:Other) WITH x, y WHERE (x)-[:NEXT]->(y) RETURN x").is_empty());
+    assert_eq!(
+        run(
+            &db,
+            "MATCH (x:Item) WHERE NOT (x)-[:NEXT]->(y) RETURN x.name"
+        ),
+        [["d"]]
+    );
+    assert!(fails(
+        &db,
+        "MATCH (x:Item) WHERE (x)-[:NEXT]->(y)-[:NEXT]->(y) RETURN x"
+    )
+    .contains("EXISTS"));
+}
+
+#[test]
+fn a_bracketed_relationship_is_always_a_pattern() {
+    let (_d, db) = diamond();
+    let m = "MATCH (a:Item)-[r]-(b) ";
+    for (q, want) in [
+        ("WHERE (a)-[r]-(b) RETURN count(*)", "8"),
+        ("WHERE ((a)-[r]-(b)) RETURN count(*)", "8"),
+        ("WHERE NOT (a)-[r]-(b) RETURN count(*)", "0"),
+        ("WHERE (a) - [r] - (b) RETURN count(*)", "8"),
+        ("WHERE (a)-[r]-(b) AND r.w = 4 RETURN count(*)", "2"),
+        ("WHERE true = (a)-[r]-(b) RETURN count(*)", "8"),
+        ("WITH * WHERE (a)-[r]-(b) RETURN count(*)", "8"),
+        ("RETURN DISTINCT (a)-[r]-(b)", "true"),
+        ("RETURN DISTINCT [(a)-[r]-(b)]", "[true]"),
+        ("RETURN DISTINCT coalesce((a)-[r]-(b), false)", "true"),
+        (
+            "RETURN DISTINCT CASE WHEN (a)-[r]-(b) THEN 1 ELSE 0 END",
+            "1",
+        ),
+        ("RETURN DISTINCT size([(a)-[r]-(b) | 1])", "1"),
+        ("RETURN DISTINCT any(z IN [1] WHERE (a)-[r]-(b))", "true"),
+        ("WHERE EXISTS { (a)-[r]-(b) } RETURN count(*)", "8"),
+        ("WHERE COUNT { (a)-[r]-(b) } = 1 RETURN count(*)", "8"),
+    ] {
+        assert_eq!(one(&db, &format!("{m}{q}")), want, "{q}");
+    }
+    // Numbers in the same shape are not subtracted in silence, and real sums still work.
+    assert!(
+        fails(&db, "WITH 5 AS a, 2 AS r, 1 AS b RETURN (a)-[r]-(b)").contains("a is not a node")
+    );
+    assert_eq!(one(&db, "WITH 5 AS a, 2 AS b RETURN (a)-(b)"), "3");
+    assert_eq!(one(&db, "WITH 5 AS a, [1,2] AS l RETURN (a)-[1,2][1]"), "3");
+}
+
+#[test]
+fn skip_and_limit_take_any_constant_expression_and_never_read_the_graph() {
+    let (_d, db) = diamond();
+    let params = BTreeMap::from([("n".to_string(), Value::Int(2))]);
+    let count = |tail: &str| {
+        execute(
+            &db,
+            &format!("UNWIND range(1, 9) AS x RETURN x {tail}"),
+            &params,
+        )
+        .map(|o| o.rows.len())
+        .map_err(|e| e.to_string())
+    };
+    for (tail, want) in [
+        ("LIMIT CASE WHEN true THEN 2 ELSE 4 END", 2),
+        ("LIMIT CASE $n WHEN 2 THEN 5 END", 5),
+        ("LIMIT $n", 2),
+        ("LIMIT $n * 2 + 1", 5),
+        ("SKIP CASE WHEN $n > 1 THEN $n ELSE 0 END", 7),
+        ("ORDER BY x DESC SKIP $n LIMIT $n + 1", 3),
+        ("LIMIT toInteger('3')", 3),
+        ("LIMIT size([y IN range(1, 5) WHERE y > $n | y])", 3),
+        ("LIMIT reduce(s = 0, y IN [1, 1] | s + y)", 2),
+        ("LIMIT 0", 0),
+    ] {
+        assert_eq!(count(tail), Ok(want), "{tail}");
+    }
+    for tail in ["LIMIT -1", "LIMIT 1.5", "LIMIT null", "SKIP 'a'"] {
+        assert!(
+            count(tail).unwrap_err().contains("nonnegative integer"),
+            "{tail}"
+        );
+    }
+    assert!(count("LIMIT $gone").unwrap_err().contains("gone"));
+    for what in ["SKIP", "LIMIT"] {
+        for e in [
+            "x",
+            "count(*)",
+            "toInteger(rand() * 3)",
+            "CASE WHEN (:Item {name:'a'})-[:NEXT]-(:Item) THEN 1 ELSE 2 END",
+            "CASE WHEN exists((:Item)-[:NEXT]->()) THEN 1 ELSE 2 END",
+            "CASE WHEN EXISTS { (:Item) } THEN 1 ELSE 2 END",
+            "COUNT { (:Item) }",
+            "size(COLLECT { MATCH (i:Item) RETURN i })",
+            "size([(:Item)-[:NEXT]->() | 1])",
+            "size([y IN [1] WHERE (:Item)-[:NEXT]->() | y])",
+            "length(shortestPath((:Item {name:'a'})-[:NEXT*..3]->(:Item {name:'d'})))",
+        ] {
+            let error = count(&format!("{what} {e}")).unwrap_err();
+            assert!(
+                error.contains(&format!("{what} must be row-independent")),
+                "{what} {e}: {error}"
+            );
+        }
+    }
+    // Nor does a procedure argument.
+    assert!(fails(
+        &db,
+        "CALL algo.WCC({maxNodes: CASE WHEN (:Item)-[:NEXT]->() THEN 9 ELSE 8 END}) YIELD node RETURN node"
+    )
+    .contains("procedure argument"));
+    // In every part of a UNION and inside CALL {}.
+    assert_eq!(
+        run(&db, "UNWIND range(1,5) AS x RETURN x LIMIT 2 UNION UNWIND range(6,9) AS x RETURN x SKIP 1 LIMIT 1"),
+        [["1"], ["2"], ["7"]]
+    );
+    assert_eq!(
+        run(&db, "UNWIND [1,2] AS y CALL { WITH y UNWIND range(1,5) AS x RETURN x SKIP y LIMIT CASE WHEN true THEN 1 END } RETURN y, x".replace("SKIP y", "SKIP 1").as_str()),
+        [["1", "2"], ["2", "2"]]
+    );
+    assert_eq!(
+        run(&db, "CALL { MATCH (i:Item) RETURN i.name AS n ORDER BY n LIMIT 2 UNION ALL MATCH (i:Item) RETURN i.name AS n ORDER BY n DESC LIMIT 1 } RETURN n"),
+        [["a"], ["b"], ["d"]]
+    );
+}
+
+#[test]
+fn an_aggregate_feeds_a_list_comprehension() {
+    let (_d, db) = diamond();
+    let m = "MATCH (p:Item) ";
+    for (q, want) in [
+        (
+            "RETURN [x IN collect(p.name) | toUpper(x)]",
+            vec!["[A,B,C,D]"],
+        ),
+        (
+            "RETURN p.day AS d, [x IN collect(p.name) | toUpper(x)] AS u ORDER BY d",
+            vec!["1|[A,B]", "2|[C,D]"],
+        ),
+        (
+            "RETURN p.day, [x IN collect(p.name) WHERE x > 'a' | x + p.day] AS u, count(*) AS c ORDER BY p.day",
+            vec!["1|[b1]|2", "2|[c2,d2]|2"],
+        ),
+        (
+            "WITH p.day AS d, [x IN collect(p) WHERE (x)-[:NEXT]->() | x.name] AS u RETURN d, u ORDER BY d",
+            vec!["1|[a,b]", "2|[c]"],
+        ),
+        (
+            "RETURN reduce(s = count(*), x IN collect(p.name) | s + size(x))",
+            vec!["8"],
+        ),
+        ("RETURN reduce(s = '', x IN collect(p.name) | s + x)", vec!["abcd"]),
+        (
+            "RETURN any(x IN collect(p.name) WHERE x = 'b'), all(x IN collect(p.name) WHERE x = 'b')",
+            vec!["true|false"],
+        ),
+        ("RETURN [p IN collect(p) | p.name]", vec!["[a,b,c,d]"]),
+        ("RETURN size([p IN [1, 2] | p]) + count(*)", vec!["6"]),
+        (
+            "RETURN [x IN collect(p) | [y IN [x.name] | y + '1']][0]",
+            vec!["[a1]"],
+        ),
+        (
+            "RETURN p.day, p.day + toString(count(*)) AS c ORDER BY c",
+            vec!["1|12", "2|22"],
+        ),
+        (
+            "CALL { WITH p MATCH (p)-[:NEXT]->(b) RETURN [x IN collect(b.name) | toUpper(x)] AS l } RETURN p.name, l ORDER BY 1",
+            vec!["a|[B,C]", "b|[C]", "c|[D]", "d|[]"],
+        ),
+    ] {
+        let got: Vec<String> = run(&db, &format!("{m}{q}"))
+            .into_iter()
+            .map(|r| r.join("|"))
+            .collect();
+        assert_eq!(got, want, "{q}");
+    }
+    assert_eq!(
+        one(&db, "MATCH (p:Nope) RETURN [x IN collect(p.name) | x]"),
+        "[]"
+    );
+    // What is not a grouping key is an error, never a null in silence.
+    for (q, why) in [
+        (
+            "RETURN [x IN collect(p.name) | x + p.day]",
+            "p.day must be a grouping key",
+        ),
+        (
+            "RETURN count(*) + size([q IN [p.name] | q])",
+            "p.name must be a grouping key",
+        ),
+        (
+            "RETURN count(*) > 0 AND (p)-[:NEXT]->()",
+            "that reads p cannot be used next to an aggregate",
+        ),
+        ("RETURN p {.name, c: count(*)}", "p must be a grouping key"),
+        (
+            "RETURN [x IN [1, 2] | x + count(p)]",
+            "cannot be used inside the body",
+        ),
+        (
+            "RETURN p.name ORDER BY count(*)",
+            "ORDER BY can only use an aggregate",
+        ),
+    ] {
+        let error = fails(&db, &format!("{m}{q}"));
+        assert!(error.contains(why), "{q}: {error}");
+    }
+}

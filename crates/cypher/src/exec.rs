@@ -15,6 +15,7 @@ pub use eval::float_text;
 mod graph;
 pub mod hybrid;
 mod parallel;
+mod pattern;
 mod plan;
 mod procedures;
 mod run;

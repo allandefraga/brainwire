@@ -810,12 +810,3 @@ pub(super) fn out(ctx: &Context<'_, '_>, value: Val) -> Result<Out, ExecError> {
         _ => unreachable!("plain values returned above"),
     })
 }
-
-/// Whether a pattern predicate has at least one match for this row.
-pub(super) fn exists(
-    ctx: &Context<'_, '_>,
-    row: &[Val],
-    pattern: &Pattern,
-) -> Result<bool, ExecError> {
-    run::pattern_exists(ctx, row, pattern)
-}
