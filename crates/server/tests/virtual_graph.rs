@@ -616,6 +616,37 @@ fn stored_graphs_unchanged() {
     assert_eq!(rows, vec![vec![PackValue::Int(2)]]);
 }
 
+/// The longest operator chains the parser accepts fail as one query, never as the process.
+#[test]
+fn a_deeply_nested_query_does_not_end_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    create_graph(dir.path(), "shop", false);
+    let (mut server, address) = serve(dir.path(), &[]);
+    for (operand, operator) in [("'a'", "+"), ("c.name = 'a'", " OR "), ("c.name", " + ")] {
+        let chain = vec![operand; 1000].join(operator);
+        let filter = if operator == " OR " {
+            chain
+        } else {
+            format!("c.name = {chain}")
+        };
+        let mut bolt = Bolt::connect(&address, None);
+        let outcome = bolt.read(
+            "shop",
+            &format!("MATCH (c:Customer) WHERE {filter} RETURN count(c)"),
+        );
+        if let Err(failure) = outcome {
+            assert_ne!(code(&failure), "");
+        }
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+    }
+    let mut bolt = Bolt::connect(&address, None);
+    assert!(!names(
+        bolt.read("shop", "MATCH (c:Customer) RETURN c.name")
+            .unwrap()
+    )
+    .is_empty());
+}
+
 #[test]
 fn virtual_graph_requires_a_grant() {
     let dir = tempfile::tempdir().unwrap();

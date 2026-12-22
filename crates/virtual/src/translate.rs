@@ -1138,12 +1138,39 @@ fn output_column(f: &PField, with_acl: bool) -> OutputColumn {
     }
 }
 
+/// Bounds of one part of a query (between `UNION`s). DuckDB plans the SQL without looking at the
+/// deadline, at a cost that grows with the square of the patterns and relationships, and refuses
+/// deeper nesting only after planning it.
+const MAX_CLAUSES: usize = 1000;
+const MAX_PATTERNS: usize = 128;
+const MAX_RELATIONSHIPS: usize = 64;
+
+fn check_size(query: &Query) -> Res<()> {
+    for clauses in std::iter::once(&query.clauses).chain(query.unions.iter().map(|(_, c)| c)) {
+        let (mut patterns, mut relationships) = (0, 0);
+        for clause in clauses {
+            if let Clause::Match { patterns: p, .. } = clause {
+                patterns += p.len();
+                relationships += p.iter().map(|p| p.hops.len()).sum::<usize>();
+            }
+        }
+        if clauses.len() > MAX_CLAUSES
+            || patterns > MAX_PATTERNS
+            || relationships > MAX_RELATIONSHIPS
+        {
+            return unsup("more than 1000 clauses, 128 patterns or 64 relationships in one query");
+        }
+    }
+    Ok(())
+}
+
 pub fn translate(
     query: &Query,
     mapping: &VirtualMapping,
     params: &BTreeMap<String, Value>,
     options: &TranslateOptions,
 ) -> Result<Translation, TranslateError> {
+    check_size(query)?;
     let mut cx = Cx {
         m: mapping,
         params,

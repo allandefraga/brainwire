@@ -320,6 +320,62 @@ fn online_admin_needs_an_instance_admin() {
     assert_eq!(e.code, "Neo.ClientError.Statement.NotSupported");
 }
 
+/// An observer (instance admin, read grant) and a read-only transaction change nothing.
+#[test]
+fn online_changes_need_a_write_grant_and_a_write_transaction() {
+    let fx = fixture(Kind::File).unwrap();
+    let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let principal = |access| {
+        AccessContext::Authenticated(Principal {
+            id: "synthetic-user".into(),
+            graphs: [("crm".to_string(), access)].into(),
+            instance_admin: true,
+            node_visibility: None,
+            visibility_delegate: false,
+        })
+    };
+    let changes = [
+        "CALL dbms.vgraph.create('x', '{}')",
+        "CALL dbms.vgraph.drop('lake')",
+        "CALL dbms.vgraph.setCredentials('lake', {token: 't'})",
+        "CALL db.hybrid.attach('{}')",
+        "CALL db.hybrid.detach('lake')",
+        "CALL db.bulk.begin(['Fresh'], [])",
+        "CALL db.bulk.publish('x')",
+        "CALL dbms.housekeeping.run()",
+    ];
+    let denied = |engine: &mut DbEngine, q: &str| {
+        let e = engine.run(None, q, &PackValue::Map(vec![])).err().unwrap();
+        assert_eq!(
+            e.code, "Neo.ClientError.Security.Forbidden",
+            "{q}: {}",
+            e.message
+        );
+        engine.abort().unwrap();
+    };
+    engine.set_access(principal(GraphAccess::Read)).unwrap();
+    for q in changes {
+        engine.begin(None).unwrap();
+        denied(&mut engine, q);
+    }
+    for q in [
+        "CALL dbms.vgraph.list()",
+        "CALL db.hybrid.status()",
+        "CALL db.bulk.status()",
+        "CALL dbms.housekeeping.status()",
+    ] {
+        ok(&mut engine, None, q, &[]);
+    }
+    engine.set_access(principal(GraphAccess::Write)).unwrap();
+    for q in changes {
+        engine.begin_read_only(None).unwrap();
+        denied(&mut engine, q);
+    }
+    assert!(fx.dbs().hybrid("crm").is_some());
+    // The same admin in a write transaction is not refused.
+    ok(&mut engine, None, "CALL dbms.housekeeping.run()", &[]);
+}
+
 /// `scripts/warehouse_it.sh`: credentials set online, per graph, never stored.
 #[test]
 fn warehouse_online_credentials_per_graph_and_after_a_restart() {

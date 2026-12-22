@@ -125,6 +125,8 @@ pub(super) fn call(
     access: &AccessContext,
     // The transaction reads under visibility: it acts for a caller, never as an admin.
     restricted: bool,
+    // The principal holds a write grant on `graph` and the transaction is not read-only.
+    write: bool,
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
@@ -156,20 +158,24 @@ pub(super) fn call(
         return Some(Err(forbidden()));
     }
     Some(run(
-        &parsed, name, columns, params, access, databases, graph,
+        &parsed, name, columns, params, access, write, databases, graph,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     parsed: &brainwire_cypher::ast::Query,
     name: &str,
     columns: &[&str],
     params: &BTreeMap<String, Value>,
     access: &AccessContext,
+    write: bool,
     databases: &Databases,
     graph: &str,
 ) -> Result<QueryResult, EngineError> {
-    if !is_admin(access) {
+    // An instance admin with a read grant is an observer: it lists and reads status only.
+    let observes = name.ends_with(".list") || name.ends_with(".status");
+    if !is_admin(access) || !(write || observes) {
         return Err(forbidden());
     }
     let [Clause::Call {
