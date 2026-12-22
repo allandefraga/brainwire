@@ -8,6 +8,41 @@
 - **Governed paths are covered by tests.** Variable-length patterns, `graph.reachable` and
   `graph.shortestPath` judge every node and relationship for a restricted reader; the
   `shortestPath()` pattern form stays refused instead of running unjudged.
+- **A row with an empty key no longer closes a virtual graph.** It is left out and counted
+  (`rows_without_key`; `dbms.vgraph.create` and `setCredentials` also return `detail`). Export
+  and materialize leave out a row with a NULL in any column of its key. Only a login or a
+  connection failure is blamed on the credentials now.
+- **Heavy governed queries are 2 to 11 times faster.** Counting relationships by type,
+  grouping, aggregating or sorting over them, and walking a whole relationship type share the
+  permission verdicts of the nodes they repeat and scan the relationships in order. Answers
+  are the same for every reader.
+- **The cache follows the container.** With a memory limit, the cache takes a quarter of it
+  without the 2 GiB cap; a host without a limit keeps the cap.
+- **A server that died always starts again.** It keeps a 64 MiB reserve in the data directory
+  (`.disk-reserve`, on volumes with 1 GiB free) and gives it back when a full volume would stop
+  the start. A bulk publish interrupted by a crash no longer leaves relationships between nodes
+  that were already stored, and undoing it uses bounded memory.
+- **A damaged log is refused, not skipped.** A store whose write-ahead log is damaged before
+  acknowledged commits, or that lost an older log, names the file and the way out instead of
+  opening without them. A log torn at its end by a crash opens as before.
+- **Hardened against hostile clients.** A very deeply nested query on a virtual graph fails as
+  one query instead of stopping the server. Connections that have not logged on give way when
+  every place is taken, and their messages are limited to 64 KiB. Upgrade if untrusted
+  clients can reach the server.
+- **Online administration needs a write grant.** The `dbms.vgraph.*`, `db.hybrid.*` and
+  `db.bulk.*` procedures that change something also need a write transaction; list and status
+  do not.
+- **Size limits for virtual-graph queries.** One part of a query (between `UNION`s) is refused
+  above 1000 clauses, 128 patterns or 64 relationships.
+- **Dependencies with published advisories updated:** serde_json, rustls, rustls-webpki,
+  libz-sys, tokio and rustix, each to its patch release.
+- **Containers run with fewer rights.** The Compose and Swarm profiles use a read-only root
+  filesystem, drop all capabilities and set `no-new-privileges`. A data volume the server
+  cannot write to is refused with the user it needs (UID 10001).
+- **Kubernetes is tested on every change.** CI writes to the StatefulSet on a real cluster,
+  deletes the Pod and reads the data back from its volume.
+- **Docs checked against the code.** The bulk-load example declares its types first, the
+  README starts with what Brainwire is for, and the memory tables match the defaults.
 
 ## 0.42.0
 

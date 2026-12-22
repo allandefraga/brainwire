@@ -478,3 +478,27 @@ jobs:
           name: virtual-warehouse-junit
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
+
+  # The StatefulSet of deploy/kubernetes on a real (kind) cluster: write, delete the Pod,
+  # restart, read back from the retained volume.
+  kubernetes:
+    name: Kubernetes (kind)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the client and check the tools
+        run: |
+          python -m pip install neo4j==5.28.4
+          kind version && kubectl version --client
+
+      - name: Build the image
+        run: docker build --build-arg CARGO_BUILD_JOBS=4 --tag brainwire:local .
+
+      - name: Restart the StatefulSet on its retained volume
+        run: python crates/server/tests/kubernetes_restart.py --image brainwire:local

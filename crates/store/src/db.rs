@@ -367,7 +367,11 @@ impl Database {
         // times all families' write buffers. Past twice the memtable budget,
         // flush the families that pin the oldest WAL.
         opts.set_max_total_wal_size(wal_limit(res));
+        // The MANIFEST names every closed log still needed, so an open refuses a store that
+        // lost one instead of replaying the later ones over the gap.
+        opts.set_track_and_verify_wals_in_manifest(true);
         let existing_families = if path.join("CURRENT").is_file() {
+            crate::wal_check::check(path)?;
             DB::list_cf(&opts, path)?
         } else {
             Vec::new()
@@ -392,7 +396,15 @@ impl Database {
                     .then_some(crate::bulk::PENDING_FAMILY),
             )
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res)));
-        let mut db = DB::open_cf_descriptors(&opts, path, families)?;
+        let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(|e| {
+            if e.kind() == rocksdb::ErrorKind::Corruption {
+                StoreError::Corrupt(format!(
+                    "{e} A database file is damaged or missing: put it back, or restore a checkpoint"
+                ))
+            } else {
+                e.into()
+            }
+        })?;
         crate::bulk::recover(&mut db, path)?;
         let sequence = load_commit_sequence(&db)?;
         let database = Database {

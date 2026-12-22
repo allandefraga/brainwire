@@ -3,6 +3,10 @@
 use super::val::Val;
 use super::*;
 use brainwire_store::graph::*;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    OnceLock,
+};
 
 pub(super) fn acl_property(name: &str) -> bool {
     name.get(..4)
@@ -130,6 +134,132 @@ pub(super) fn preset_visible(ctx: &Context<'_, '_>, id: NodeId) {
     }
 }
 
+/// Longest encoded row kept in a `NodeCache` slot (uncharged, so bounded).
+pub(super) const KEPT_ROW_BYTES: usize = 4096;
+
+/// Visibility verdicts of one RUN, a bit per node, filled a page of ids at a time from the
+/// ACL rows alone: a query over most of a label judges a node with a memory read instead of
+/// two point reads. A RUN has one policy and, being a restricted reader's, one unchanging
+/// view, so a verdict cannot go stale. Point queries never pay for it: a page is filled only
+/// once enough of its nodes were judged one by one.
+#[derive(Default)]
+pub(super) struct Verdicts {
+    /// Nodes judged by point reads before any page table existed.
+    judged: AtomicU32,
+    /// By type id; `None` when memory was refused.
+    types: OnceLock<Vec<OnceLock<Option<Pages>>>>,
+}
+
+struct Pages {
+    list: Vec<Page>,
+    /// Rows of this type are too wide to read a page of them: judge its nodes one by one.
+    wide: AtomicBool,
+}
+
+#[derive(Default)]
+struct Page {
+    judged: AtomicU32,
+    /// `None` when an ACL row of the page could not be read: its nodes are judged one by one.
+    visible: OnceLock<Option<Box<[u64; VISIBLE_PAGE as usize / 64]>>>,
+}
+
+/// Point judgments of a RUN before it starts filling pages.
+const FIRST_PAGE_AFTER: u32 = 1024;
+/// Point judgments in one page before it is filled: reading it costs about as much.
+const PAGE_AFTER: u32 = 32;
+
+/// The verdict on a node (`false` when it does not exist) from its page, or `None` to judge it by its own ACL row.
+/// `scan` asks for nodes in id order, so its pages are worth filling at once.
+fn page_verdict(
+    ctx: &Context<'_, '_>,
+    policy: &ReadVisibility,
+    id: NodeId,
+    scan: bool,
+) -> Result<Option<bool>, ExecError> {
+    let Some(verdicts) = ctx.cache.map(|cache| &cache.4) else {
+        return Ok(None);
+    };
+    if policy.knowledge_grants.is_some() || id.partition() != 0 {
+        return Ok(None);
+    }
+    if verdicts.types.get().is_none()
+        && verdicts.judged.fetch_add(1, Ordering::Relaxed) < FIRST_PAGE_AFTER
+    {
+        return Ok(None);
+    }
+    let types = verdicts.types.get_or_init(|| {
+        let last = ctx.catalog.node_types.iter().map(|ty| ty.id.0).max();
+        (0..=last.unwrap_or(0)).map(|_| OnceLock::new()).collect()
+    });
+    let Some(ty) = types.get(usize::from(id.type_id().0)) else {
+        return Ok(None);
+    };
+    let pages = match ty.get() {
+        Some(pages) => pages,
+        None => {
+            let count = node_seq_bound(ctx.txn, id.type_id())?.div_ceil(VISIBLE_PAGE) as usize;
+            let bytes = count.saturating_mul(
+                std::mem::size_of::<Page>()
+                    + std::mem::size_of::<[u64; VISIBLE_PAGE as usize / 64]>(),
+            );
+            let admitted = ctx.budget.try_retain_cache(bytes, 0)?;
+            ty.get_or_init(|| {
+                admitted.then(|| Pages {
+                    list: (0..count).map(|_| Page::default()).collect(),
+                    wide: AtomicBool::new(false),
+                })
+            })
+        }
+    };
+    let Some(pages) = pages else {
+        return Ok(None);
+    };
+    let Some(page) = pages.list.get((id.seq() / VISIBLE_PAGE) as usize) else {
+        return Ok(None);
+    };
+    let at = (id.seq() % VISIBLE_PAGE) as usize;
+    let visible = match page.visible.get() {
+        Some(visible) => visible,
+        None if pages.wide.load(Ordering::Relaxed) => return Ok(None),
+        None => {
+            if !scan && page.judged.fetch_add(1, Ordering::Relaxed) < PAGE_AFTER {
+                return Ok(None);
+            }
+            let filled =
+                visible_page::<ExecError>(ctx.txn, NodeId(id.0 - at as u64), policy, |bytes| {
+                    let _scope = ctx.budget.scope();
+                    ctx.budget.charge(bytes)
+                });
+            let filled = match filled {
+                Ok(Some(filled)) => Some(Box::new(filled)),
+                Ok(None) => {
+                    pages.wide.store(true, Ordering::Relaxed);
+                    None
+                }
+                Err(ExecError::TimedOut) => return Err(ExecError::TimedOut),
+                // A neighbor's row this query cannot read is not this node's problem: its own
+                // point read answers, or fails, for it.
+                Err(_) => None,
+            };
+            page.visible.get_or_init(|| filled)
+        }
+    };
+    let Some(visible) = visible else {
+        return Ok(None);
+    };
+    Ok(Some(visible[at / 64] >> (at % 64) & 1 == 1))
+}
+
+/// [`visible`] for the owner of a scanned relationship: it exists, and owners come in id order.
+pub(super) fn owner_visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
+    if let Some(policy) = ctx.visibility {
+        if let Some(visible) = page_verdict(ctx, policy, id, true)? {
+            return Ok(visible);
+        }
+    }
+    visible(ctx, id)
+}
+
 pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
     // A virtual node was filtered in SQL and rechecked when it was bound.
     if super::hybrid::is_virtual(id) {
@@ -141,7 +271,13 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
         Some(policy) => {
             let key = policy as *const ReadVisibility as usize;
             let charge = |bytes| ctx.budget.charge(bytes);
-            let Some(entry) = bound_entry(ctx, id) else {
+            let entry = bound_entry(ctx, id);
+            if entry.is_none_or(|entry| entry.visible.is_none_or(|(decided, _)| decided != key)) {
+                if let Some(visible) = page_verdict(ctx, policy, id, false)? {
+                    return Ok(visible);
+                }
+            }
+            let Some(entry) = entry else {
                 return node_visible_with_control::<ExecError>(
                     ctx.txn,
                     ctx.catalog,
@@ -405,6 +541,9 @@ fn stored_node_property(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result
                 return Ok(value);
             }
         }
+        if cache.6.get().0 == Some(id) {
+            cache.6.set((Some(id), true));
+        }
     }
     count_read(ctx, id);
     let value = {
@@ -420,6 +559,37 @@ fn stored_node_property(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result
     Ok(value)
 }
 
+/// Keep the encoded row of `edge`, just read, for the next reads of the same relationship.
+pub(super) fn keep_edge_row(ctx: &Context<'_, '_>, edge: &Relationship, bytes: &[u8]) {
+    if let Some(cache) = ctx.cache.filter(|_| bytes.len() <= KEPT_ROW_BYTES) {
+        let (kept, row) = &mut *cache.5.borrow_mut();
+        *kept = Some(*edge);
+        row.clear();
+        row.extend_from_slice(bytes);
+    }
+}
+
+/// `read` gets the encoded row of a stored relationship: the kept one, or by a point read.
+fn with_edge_row<R>(
+    ctx: &Context<'_, '_>,
+    edge: &Relationship,
+    read: impl FnOnce(Option<&[u8]>) -> Result<R, ExecError>,
+) -> Result<R, ExecError> {
+    if let Some(cache) = ctx.cache {
+        let kept = cache.5.borrow();
+        if kept.0 == Some(*edge) {
+            return read(Some(&kept.1));
+        }
+    }
+    let key = (edge.source, edge.edge_type, edge.target, edge.id);
+    with_edge_bytes(ctx.txn, key, |bytes| {
+        if let Some(bytes) = bytes {
+            keep_edge_row(ctx, edge, bytes);
+        }
+        read(bytes)
+    })
+}
+
 /// H2: a stored relationship the reader may see on the table axis (its endpoints are judged
 /// by `visible`). A hybrid link was filtered on its own side.
 pub(super) fn edge_visible(ctx: &Context<'_, '_>, edge: &Relationship) -> Result<bool, ExecError> {
@@ -430,9 +600,13 @@ pub(super) fn edge_visible(ctx: &Context<'_, '_>, edge: &Relationship) -> Result
         return Ok(true);
     }
     let _scope = ctx.budget.scope();
-    let key = (edge.source, edge.edge_type, edge.target, edge.id);
-    let row = edge_row_with_control::<ExecError>(ctx.txn, key, |bytes| ctx.budget.charge(bytes))?;
-    Ok(row.is_some_and(|row| edge_row_readable(Some(ctx.catalog), edge.edge_type, &row, policy)))
+    with_edge_row(ctx, edge, |bytes| {
+        bytes.map_or(Ok(false), |bytes| {
+            edge_bytes_readable(ctx.catalog, edge.edge_type, bytes, policy, |b| {
+                ctx.budget.charge(b)
+            })
+        })
+    })
 }
 
 pub(super) fn edge_property(
@@ -450,21 +624,18 @@ pub(super) fn edge_property(
     }
     let value = {
         let _scope = ctx.budget.scope();
-        let key = (edge.source, edge.edge_type, edge.target, edge.id);
-        let row =
-            edge_row_with_control::<ExecError>(ctx.txn, key, |bytes| ctx.budget.charge(bytes))?;
-        row.and_then(|mut row| {
-            row.extra.remove(name).or_else(|| {
-                let ty = ctx
-                    .catalog
-                    .edge_types
-                    .iter()
-                    .find(|t| t.id == edge.edge_type)?;
-                let column = ty.columns.iter().find(|column| column.name == name)?;
-                row.columns.remove(&column.id)
+        let column = ctx
+            .catalog
+            .edge_types
+            .iter()
+            .find(|t| t.id == edge.edge_type)
+            .and_then(|ty| ty.columns.iter().find(|column| column.name == name))
+            .map(|column| column.id);
+        with_edge_row(ctx, edge, |bytes| {
+            bytes.map_or(Ok(Value::Null), |bytes| {
+                decode_edge_field_with_control(bytes, column, name, |b| ctx.budget.charge(b))
             })
-        })
-        .unwrap_or(Value::Null)
+        })?
     };
     ctx.budget
         .charge(budget::value_bytes(&value).saturating_mul(2))?;

@@ -2,7 +2,7 @@
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{ExecutionLimits, ExternalQueryBudget, Out, QueryMemoryPool, QueryOutput};
-use brainwire_virtual::duck::DuckOptions;
+use brainwire_virtual::duck::{DuckOptions, DuckSource};
 use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::{VirtualGraph, VirtualTxn};
 use brainwire_virtual::mapping::VirtualMapping;
@@ -2722,4 +2722,196 @@ fn explicit_deny_hides_nodes_and_relationships_even_on_open_connectors() {
         .len(),
         3
     );
+}
+
+/// People with single keys, regions with composite ones and an order table that is node and edge
+/// at once; every table holds rows whose key has a NULL. Their values would break a sum, a
+/// division or an overflow if they were read.
+const KEYLESS: &str = "
+CREATE TABLE people(id INTEGER, name VARCHAR, n BIGINT, acl VARCHAR[]);
+INSERT INTO people VALUES (1,'Ana',1,['user:a']), (2,'Bo',2,['user:b']),
+ (NULL,'ghost',9223372036854775807,['user:a']), (NULL,'ghost',0,['user:a']);
+CREATE TABLE regions(country VARCHAR, code INTEGER, title VARCHAR, acl VARCHAR[]);
+INSERT INTO regions VALUES ('BR',1,'Sul',['user:a']), ('BR',2,'Norte',['user:b']),
+ ('BR',NULL,'ghost',['user:a']), (NULL,1,'ghost',['user:a']), (NULL,NULL,'ghost',['user:a']);
+CREATE TABLE lives(id INTEGER, person INTEGER, country VARCHAR, code INTEGER);
+INSERT INTO lives VALUES (1,1,'BR',1), (2,2,'BR',2), (3,1,'BR',NULL), (4,NULL,'BR',1),
+ (5,1,NULL,1), (NULL,1,'BR',1);
+CREATE TABLE orders(oid INTEGER, person INTEGER, acl VARCHAR[]);
+INSERT INTO orders VALUES (10,1,['user:a']), (11,NULL,['user:a']), (NULL,1,['user:a']);
+CREATE TABLE knows(a INTEGER, b INTEGER);
+INSERT INTO knows VALUES (1,2), (1,NULL), (NULL,1), (NULL,NULL);
+";
+
+fn keyless(dir: &Path, governed: bool, cache: bool) -> VirtualGraph {
+    let acl = if governed {
+        r#","acl":{"allow":"acl"}"#
+    } else {
+        ""
+    };
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"duckdb","path":"PATH"}},"governed":{governed},"cache":{cache},
+ "nodes":[{{"label":"Person","table":"people","key":["id"],"properties":{{"name":"name","n":"n"}}{acl}}},
+  {{"label":"Region","table":"regions","key":["country","code"],"properties":{{"title":"title"}}{acl}}},
+  {{"label":"Order","table":"orders","key":["oid"]{acl}}}],
+ "edges":[{{"type":"LIVES","table":"lives","key":["id"],
+   "source":{{"label":"Person","columns":["person"]}},
+   "target":{{"label":"Region","columns":["country","code"]}}}},
+  {{"type":"PLACED_BY","table":"orders","key":["oid"],
+   "source":{{"label":"Order","columns":["oid"]}},"target":{{"label":"Person","columns":["person"]}}}},
+  {{"type":"KNOWS","table":"knows","key":["a","b"],
+   "source":{{"label":"Person","columns":["a"]}},"target":{{"label":"Person","columns":["b"]}}}}]}}"#
+    );
+    let path = dir.join("keyless.duckdb");
+    let c = duckdb::Connection::open(&path).unwrap();
+    c.execute_batch(KEYLESS).unwrap();
+    drop(c);
+    let m = VirtualMapping::from_json(&json.replace("PATH", &path.to_string_lossy())).unwrap();
+    // What `vgraph create` runs before it accepts a mapping.
+    brainwire_virtual::check::check_source(&m, &DuckSource::open(&m.source, &options()).unwrap())
+        .unwrap();
+    VirtualGraph::open_with_cache("keyless", m, &options(), Some(&dir.join("cache"))).unwrap()
+}
+
+#[test]
+fn a_row_without_a_whole_key_is_no_node_and_no_relationship() {
+    // (query, unrestricted, reader user:a), each a sorted list of rows.
+    let corpus: &[(&str, &[&str], &[&str])] = &[
+        ("MATCH (p:Person) RETURN count(p)", &["2"], &["1"]),
+        ("MATCH (p:Person) RETURN count(*)", &["2"], &["1"]),
+        ("MATCH (r:Region) RETURN count(*)", &["2"], &["1"]),
+        ("MATCH (n) RETURN count(*)", &["6"], &["4"]),
+        (
+            "MATCH (n) RETURN DISTINCT labels(n)[0], n.name, n.title",
+            &[
+                "Order null null",
+                "Person Ana null",
+                "Person Bo null",
+                "Region null Norte",
+                "Region null Sul",
+            ],
+            &["Order null null", "Person Ana null", "Region null Sul"],
+        ),
+        (
+            "MATCH (r:Region) RETURN r.title",
+            &["Norte", "Sul"],
+            &["Sul"],
+        ),
+        (
+            "MATCH (r:Region) WHERE r.country = 'BR' RETURN r.title",
+            &["Norte", "Sul"],
+            &["Sul"],
+        ),
+        ("MATCH (n {name: 'ghost'}) RETURN count(*)", &["0"], &["0"]),
+        (
+            "MATCH (r:Region) WHERE r.entity_id IS NULL OR r.code IS NULL RETURN count(*)",
+            &["0"],
+            &["0"],
+        ),
+        (
+            "MATCH (r:Region) WHERE r.title STARTS WITH 'g' RETURN r LIMIT 5",
+            &[],
+            &[],
+        ),
+        (
+            "MATCH (p:Person) RETURN sum(p.n), max(p.n), collect(p.name)[5]",
+            &["3 2 null"],
+            &["1 1 null"],
+        ),
+        (
+            "MATCH (p:Person) WHERE p.n + 1 > 0 AND 10 / p.n > 0 RETURN count(*)",
+            &["2"],
+            &["1"],
+        ),
+        (
+            "MATCH (p:Person) RETURN p.name ORDER BY p.n DESC LIMIT 1",
+            &["Bo"],
+            &["Ana"],
+        ),
+        (
+            "MATCH (p:Person) WITH p.name AS name, count(*) AS c RETURN name, c",
+            &["Ana 1", "Bo 1"],
+            &["Ana 1"],
+        ),
+        (
+            "MATCH (p:Person)-[l:LIVES]->(r:Region) RETURN p.name, l.id, r.title",
+            &["Ana 1 Sul", "Bo 2 Norte"],
+            &["Ana 1 Sul"],
+        ),
+        (
+            "MATCH (r:Region)<-[l:LIVES]-(p:Person) RETURN count(*)",
+            &["2"],
+            &["1"],
+        ),
+        ("MATCH ()-[l:LIVES]->() RETURN count(l)", &["2"], &["1"]),
+        ("MATCH ()-[l]-() RETURN count(l)", &["8"], &["4"]),
+        (
+            "MATCH (o:Order)-[:PLACED_BY]->(p:Person) RETURN o.oid, p.name",
+            &["10 Ana"],
+            &["10 Ana"],
+        ),
+        (
+            "MATCH (a:Person)-[:KNOWS]-(b:Person) RETURN a.name, b.name",
+            &["Ana Bo", "Bo Ana"],
+            &[],
+        ),
+        (
+            "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES]->(r) RETURN p.name, r.title",
+            &["Ana Sul", "Bo Norte"],
+            &["Ana Sul"],
+        ),
+        (
+            "MATCH (o:Order) OPTIONAL MATCH (o)-[k:PLACED_BY]->(p) RETURN o.oid, p.name, k IS NULL",
+            &["10 Ana false", "11 null true"],
+            &["10 Ana false", "11 null true"],
+        ),
+    ];
+    let reader = vis(&["user:a"], None);
+    for (governed, cache) in [(false, false), (false, true), (true, false), (true, true)] {
+        let d = tempfile::tempdir().unwrap();
+        let g = keyless(d.path(), governed, cache);
+        if cache {
+            let start = std::time::Instant::now();
+            // EXPLAIN's fifth column: does it read the cache?
+            while rows(&g, "EXPLAIN MATCH (p:Person) RETURN count(p)")[0][4]
+                != Out::Value(Value::Bool(true))
+            {
+                assert!(start.elapsed().as_secs() < 60, "the cache was never used");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let text = |v: Option<&ReadVisibility>, q: &str| -> Vec<String> {
+            let out = go(&mut g.begin(v).unwrap(), q, &[]);
+            let out = out.unwrap_or_else(|e| panic!("{q}: {e}"));
+            let mut rows: Vec<String> = out
+                .rows
+                .iter()
+                .map(|r| {
+                    let cells: Vec<String> = r
+                        .iter()
+                        .map(|c| match c {
+                            Out::Value(Value::Int(i)) => i.to_string(),
+                            Out::Value(Value::Str(s)) => s.to_string(),
+                            Out::Value(Value::Bool(b)) => b.to_string(),
+                            Out::Value(Value::Null) => "null".into(),
+                            o => format!("{o:?}"),
+                        })
+                        .collect();
+                    cells.join(" ")
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        for (q, all, some) in corpus {
+            assert_eq!(
+                text(None, q),
+                *all,
+                "governed {governed}, cache {cache}: {q}"
+            );
+            if governed {
+                assert_eq!(text(Some(&reader), q), *some, "user:a, cache {cache}: {q}");
+            }
+        }
+    }
 }

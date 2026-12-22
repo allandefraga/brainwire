@@ -41,15 +41,40 @@ fn check_reports_duplicate_keys() {
 }
 
 #[test]
-fn check_reports_null_keys() {
+fn check_counts_rows_without_a_key_and_accepts_the_source() {
     let d = tempfile::tempdir().unwrap();
     let (m, s) = open(
         d.path(),
-        "CREATE TABLE p(id INTEGER, n VARCHAR); INSERT INTO p VALUES (NULL,'a');",
+        "CREATE TABLE p(id INTEGER, n VARCHAR); INSERT INTO p VALUES (1,'a'),(NULL,'b'),(NULL,'c');",
         SIMPLE,
     );
-    let e = msg(check_source(&m, &s));
-    assert!(e.contains("null") && e.contains("p"), "{e}");
+    let r = check_source(&m, &s).unwrap();
+    assert_eq!((r.rows["p"], r.rows_without_key["P"]), (1, 2));
+    assert_eq!(
+        r.left_out().unwrap(),
+        "rows left out (NULL in the key): P 2"
+    );
+    // A repeated key still refuses, beside rows without one.
+    let (m, s) = open(d.path(), "INSERT INTO p VALUES (1,'d');", SIMPLE);
+    assert!(msg(check_source(&m, &s)).contains("duplicate"));
+}
+
+/// An edge row is left out for its own NULL key first; a NULL end dangles, and so does an end
+/// that names a node without a whole key.
+#[test]
+fn check_tells_edges_without_a_key_from_dangling_ones() {
+    let d = tempfile::tempdir().unwrap();
+    let (m, s) = open(
+        d.path(),
+        "CREATE TABLE p(id INTEGER); CREATE TABLE q(id INTEGER); CREATE TABLE e(id INTEGER, a INTEGER, b INTEGER);
+         INSERT INTO p VALUES (1),(NULL); INSERT INTO q VALUES (10);
+         INSERT INTO e VALUES (1,1,10),(2,NULL,10),(3,1,NULL),(NULL,1,10),(NULL,NULL,10);",
+        GRAPH,
+    );
+    let r = check_source(&m, &s).unwrap();
+    assert_eq!((r.rows["e"], r.rows_without_key["KNOWS"]), (3, 2));
+    assert_eq!(r.dangling_edges["KNOWS"], 2);
+    assert_eq!((r.rows["p"], r.rows_without_key["P"]), (1, 1));
 }
 
 #[test]
@@ -121,10 +146,11 @@ fn check_accepts_composite_keys() {
     assert!(msg(check_source(&m, &s)).contains("duplicate"));
     let (m, s) = open(
         d.path(),
-        "CREATE OR REPLACE TABLE p(a INTEGER, b VARCHAR); INSERT INTO p VALUES (1,NULL);",
+        "CREATE OR REPLACE TABLE p(a INTEGER, b VARCHAR); INSERT INTO p VALUES (1,NULL),(1,NULL),(1,'x');",
         json,
     );
-    assert!(msg(check_source(&m, &s)).contains("null"));
+    let r = check_source(&m, &s).unwrap();
+    assert_eq!((r.rows["p"], r.rows_without_key["P"]), (1, 2));
 }
 
 #[test]

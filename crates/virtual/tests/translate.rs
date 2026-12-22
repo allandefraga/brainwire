@@ -1914,6 +1914,67 @@ mod warehouse {
         assert_eq!(s.limit, None);
     }
 
+    /// A row without a whole key is no node or relationship: the warehouse is asked for keyed
+    /// rows only, whatever the shape of the query, beside the reader's ACL filter.
+    #[test]
+    fn every_scan_asks_for_rows_with_a_whole_key() {
+        let keys = |table: &str| -> &[&str] {
+            match table {
+                "customers" => &["customer_id"],
+                "products" => &["sku"],
+                "order_lines" => &["line_id"],
+                "regions" => &["country", "code"],
+                t => panic!("{t}"),
+            }
+        };
+        for (q, governed) in [
+            ("MATCH (c:Customer) RETURN c", true),
+            ("MATCH (c:Customer) RETURN count(*)", true),
+            ("MATCH (c:Customer) WITH c LIMIT 3 RETURN c.name", true),
+            ("MATCH (c:Customer {customer_id: 1}) RETURN c.name", true),
+            ("MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN r", true),
+            ("MATCH (p:Product)<-[r:BOUGHT]-(c) RETURN count(r)", true),
+            ("MATCH (c:Customer) RETURN count(*)", false),
+            ("MATCH (c:Customer) RETURN c.name LIMIT 3", false),
+            ("MATCH (g:Region) RETURN g", false),
+            ("MATCH (g:Region) RETURN count(*)", false),
+            ("MATCH (g:Region) RETURN g.title LIMIT 3", false),
+            (
+                "MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN c.name, p.name",
+                false,
+            ),
+            (
+                "MATCH (c:Customer)-[r:BOUGHT]->(p:Product) RETURN count(*)",
+                false,
+            ),
+            (
+                "MATCH (c:Customer) OPTIONAL MATCH (c)-[:BOUGHT]->(p) RETURN count(p)",
+                false,
+            ),
+        ] {
+            let t = wh(q, &[], governed);
+            assert!(!t.scans.is_empty(), "{q}");
+            for s in &t.scans {
+                let tables = match &s.join {
+                    Some(j) => j.tables.clone(),
+                    None => vec![s.table.clone()],
+                };
+                for (i, table) in tables.iter().enumerate() {
+                    for k in keys(table) {
+                        let k = match &s.join {
+                            Some(_) => brainwire_virtual::pushdown::part_column(i, k),
+                            None => k.to_string(),
+                        };
+                        assert!(
+                            s.preds.contains(&Pred::Null(k.clone(), true)),
+                            "{q}: {k} of {table}: {s:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn an_integer_group_key_groups_in_the_warehouse() {
         let t = wh(
@@ -2218,4 +2279,45 @@ fn a_relationship_on_its_nodes_own_row_reads_the_table_once() {
     let cached = sql(q, Some("cache".into()));
     assert!(cached.contains("JOIN"), "{cached}");
     assert!(cached.matches("orders").count() >= 2, "{cached}");
+}
+
+/// The planner's cost grows with the square of these and it ignores the deadline, so a query
+/// past the bound is refused before it reaches DuckDB; one at the bound still translates.
+#[test]
+fn a_query_with_too_many_patterns_or_clauses_is_refused_before_planning() {
+    let hops = |n: usize| {
+        format!(
+            "MATCH (c:Customer){} RETURN count(*) AS n",
+            "-[:KNOWS]->(:Customer)".repeat(n)
+        )
+    };
+    let nodes = |n: usize| {
+        let patterns: Vec<_> = (0..n).map(|i| format!("(c{i}:Customer)")).collect();
+        format!("MATCH {} RETURN count(*) AS n", patterns.join(", "))
+    };
+    let withs = |n: usize| {
+        format!(
+            "MATCH (c:Customer) {}RETURN count(c) AS n",
+            "WITH c ".repeat(n)
+        )
+    };
+    let union = |n: usize| vec![hops(64); n].join(" UNION ALL ");
+    let at_the_bound = [hops(64), nodes(128), withs(998), union(4)];
+    let past_it = [hops(65), nodes(129), withs(999)];
+    // The server's query threads have this much stack; a debug build needs it at the bound.
+    let query_thread = std::thread::Builder::new().stack_size(32 << 20);
+    let checks = move || {
+        for q in at_the_bound {
+            assert!(run(&q, &[]).is_ok(), "{}", &q[..60]);
+        }
+        for q in past_it {
+            let refused = run(&q, &[]);
+            assert!(
+                matches!(refused, Err(TranslateError::Unsupported { .. })),
+                "{}",
+                &q[..60]
+            );
+        }
+    };
+    query_thread.spawn(checks).unwrap().join().unwrap();
 }

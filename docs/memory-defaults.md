@@ -18,11 +18,15 @@ be inspected. On macOS, physical host memory comes from `hw.memsize`.
 | 1 GiB | 256 MiB | 64 MiB | 128 MiB | 128 MiB | 512 MiB |
 | 2 GiB | 512 MiB | 128 MiB | 256 MiB | 256 MiB | 1 GiB |
 | 4 GiB | 1 GiB | 256 MiB | 512 MiB | 512 MiB | 2 GiB |
+| 16 GiB container | 4 GiB | 256 MiB | 2 GiB | 512 MiB | 6.5 GiB |
+| 16 GiB host, no container limit | 2 GiB | 256 MiB | 2 GiB | 512 MiB | 4.5 GiB |
 
-Cache uses one quarter of detected memory, at most 2 GiB, query reservations
-one eighth, and memtables one sixteenth, at most 256 MiB. The caps keep a large
-host light: a store larger than memory is read through the operating system's
-page cache, which holds the compressed table files, and the process stays small
+Cache uses one quarter of detected memory, query reservations one eighth, and
+memtables one sixteenth, at most 256 MiB. A container limit is memory given to
+Brainwire, so the cache follows it. Without one, detection finds the physical
+memory of a host other processes share, and the cache stops at 2 GiB: a store
+larger than memory is read through the operating system's page cache, which
+holds the compressed table files, and the process stays small
 (see [sizing a large store](stored-read-performance.md#sizing-a-large-store-light-process-large-disk)). Hosts without detection use the same
 2 GiB / 256 MiB. Explicit values are never capped. **Memtables are charged inside the cache**: do not add
 them again when summing the budgets. Bolt ingress defaults to one eighth,
@@ -46,7 +50,7 @@ If neither host memory nor cgroup bounds can be detected, legacy fixed defaults
 remain; inspect `config show` and configure explicit budgets on unsupported hosts.
 
 `memory.total` (`BRAINWIRE_MEMORY_TOTAL`) is the one-knob alternative to
-detection: every budget left unset becomes a share of it (cache 1/4 up to 2 GiB,
+detection: every budget left unset becomes a share of it (cache 1/4,
 memtables 1/16 up to 256 MiB, query 1/8, ingress 1/8 at most 512 MiB, virtual 1/4, limit
 9/10), and explicit budgets must fit in it. See
 [durability](durability.md#one-ceiling-memorytotal).

@@ -18,6 +18,14 @@ connections from its Docker network. Use synthetic data there. For shared
 deployments, configure [authentication](protected-containers.md) and
 [verified TLS](protected-transport.md).
 
+```mermaid
+flowchart LR
+  A["1. Start<br/>docker compose up"] --> B["2. Install helper<br/>setup_python.py"]
+  B --> C["3. Write<br/>Customer -> Segment"]
+  C --> D["4. Inspect<br/>brainwire shell"]
+  D --> E["5. Stop or keep<br/>down, restart"]
+```
+
 ## 1. Start the database
 
 From the matching checkout, set `BRAINWIRE_IMAGE` to that release's image as

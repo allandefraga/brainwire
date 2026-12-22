@@ -18,6 +18,15 @@ connections on its Docker network. For shared deployments, configure
 [native Bolt TLS or a verified encrypted connection](protected-transport.md).
 [Experimental quorum replication](quorum-replication.md) has a separate setup.
 
+```mermaid
+flowchart LR
+  subgraph host["Docker host"]
+    I["initialize-demo<br/>db create demo (runs once)"] --> V[("named volume<br/>/data")]
+    S["brainwire serve<br/>Bolt :7687"] --- V
+  end
+  C["your app or TUI<br/>bolt://127.0.0.1:7687"] --> S
+```
+
 ## Start from a release image
 
 A source tag can exist before its image. Check the matching GitHub release and
@@ -78,67 +87,22 @@ The initializer skips an existing `demo` graph. Restarting this Compose project
 with its original volume preserves the graph. Use `up --no-build` when managing
 a published image; use `up --build` for a source build.
 
-## Write and read from Python
+## Write, read and look inside
 
-The database runs in Docker; Python can run on the host. Create an environment
-and install the Bolt driver:
-
-```sh
-python3 scripts/setup_python.py
-.venv-brainwire/bin/python - <<'PYTHON'
-from brainwire import connect
-
-with connect("bolt://127.0.0.1:7687", "demo", auth=None,
-                          max_transaction_retry_time=0) as graph:
-    driver = graph.driver
-    with driver.session(database="demo") as session:
-        session.run("""
-            UNWIND $rows AS row
-            MERGE (c:Customer {entity_id:row.id})
-            SET c.name=row.name, c.email=row.email
-        """, rows=[
-            {"id":"customer-1", "name":"Ada", "email":"ada@example.test"},
-            {"id":"customer-2", "name":"Grace", "email":"grace@example.test"},
-        ]).consume()
-        print(session.run("""
-            MATCH (c:Customer {email:$email})
-            RETURN c.entity_id AS id, c.name AS name
-        """, email="ada@example.test").data())
-PYTHON
-```
-
-Expected output: `[{'id': 'customer-1', 'name': 'Ada'}]`.
-The demo ontology includes `Customer` and an email equality index. Consume each
-write result to complete the autocommit transaction. A lost commit response is
-an unknown outcome; reconcile the stable IDs before retrying.
-
-For bounded upserts and property patches, the repository also has a
-[locally installable Python helper](python-package.md). It uses the Bolt driver;
-a public PyPI package is not claimed. See the [mutation contract](python-client.md)
-and [supported Cypher](local-cypher.md).
-
-## Open the TUI
-
-Open a second terminal and run the TUI inside the running container:
+The [getting-started guide](getting-started.md) writes a relationship from
+Python (steps 2 and 3) and opens the read-only terminal workspace (step 4)
+against this same demo. The server is at `bolt://127.0.0.1:7687`, database
+`demo`. To open the workspace directly:
 
 ```sh
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
   exec brainwire brainwire shell --connect 127.0.0.1:7687 --graph demo
 ```
 
-Use `Tab` or `1`–`5` for Ontology, Memory, Indexes, Graph and Disk; `r` refreshes,
-`?` explains the current pane, and `q` exits. The connected workspace is
-read-only. The Graph pane needs four selection flags; the
-[connected workspace guide](connected-status.md) shows an example.
-
-For an entirely synthetic visual demonstration, run:
-
-```sh
-docker compose -p brainwire-demo -f deploy/compose.demo.yaml \
-  exec brainwire brainwire shell --demo
-```
-
-That demo does not inspect the running database. See [TUI modes and controls](tui-demo.md).
+The Graph pane also needs `--node-label`, `--entity-id`, `--edge-type` and
+`--target-label`, shown in
+[step 4](getting-started.md#4-inspect-the-graph-in-your-terminal). `brainwire shell --demo`
+opens a synthetic demo that reads no server ([terminal modes](tui-demo.md)).
 
 ## Stop, restart and keep the data
 
@@ -176,13 +140,18 @@ if you need a persistent graph or a connection for another application.
 ## Use your own ontology and a single container
 
 Compose is the shortest setup. The equivalent separate steps make the storage
-and initialization explicit:
+and initialization explicit. They use the image named in `BRAINWIRE_IMAGE`: the
+release image [set above](#start-from-a-release-image) or, if you build from source,
+your own:
 
 ```sh
-docker build -t brainwire:local .
+docker build -t brainwire:local . && export BRAINWIRE_IMAGE=brainwire:local
+```
+
+```sh
 docker volume create brainwire-data
 docker run --rm --mount type=volume,src=brainwire-data,dst=/data \
-  brainwire:local db create demo --ontology /opt/brainwire/example-schema.json
+  "$BRAINWIRE_IMAGE" db create demo --ontology /opt/brainwire/example-schema.json
 docker run --detach --name brainwire-local --init --restart unless-stopped \
   --stop-timeout 60 --publish 127.0.0.1:7687:7687 \
   --mount type=volume,src=brainwire-data,dst=/data --memory 2g \
@@ -190,7 +159,7 @@ docker run --detach --name brainwire-local --init --restart unless-stopped \
   --env BRAINWIRE_MEMORY_CACHE=256MiB \
   --env BRAINWIRE_MEMORY_MEMTABLES=32MiB \
   --env BRAINWIRE_MEMORY_QUERY=256MiB \
-  brainwire:local serve --allow-unauthenticated-remote
+  "$BRAINWIRE_IMAGE" serve --allow-unauthenticated-remote
 ```
 
 To create a real graph, mount your ontology JSON read-only and pass its container
@@ -204,8 +173,7 @@ The published image, `ghcr.io/<owner>/brainwire:<tag>`, also has
 and the extensions its sources load (`delta`, `httpfs`, `aws`, `azure`,
 `ducklake`, `sqlite_scanner`, `postgres_scanner`), fetched when the image is
 built and never at run time. `<tag>-virtual` is the same image under its old
-name. Until 0.40 they were two images, and the plain tag had no virtual graphs.
-The download is about 190 MiB (the plain 0.40 image was 42 MiB).
+name. The download is about 190 MiB.
 
 An image you build yourself has them only with
 `--build-arg FEATURES=virtual-duckdb`.
@@ -216,7 +184,7 @@ creating another graph, then use the same volume and a different name:
 ```sh
 docker stop --timeout 60 brainwire-local
 docker run --rm --mount type=volume,src=brainwire-data,dst=/data \
-  brainwire:local db create research --ontology /opt/brainwire/example-schema.json
+  "$BRAINWIRE_IMAGE" db create research --ontology /opt/brainwire/example-schema.json
 docker start brainwire-local
 ```
 
@@ -228,7 +196,7 @@ Stop the server before opening the same files with an offline command:
 ```sh
 docker stop --timeout 60 brainwire-local
 docker run --rm --mount type=volume,src=brainwire-data,dst=/data \
-  brainwire:local db check demo
+  "$BRAINWIRE_IMAGE" db check demo
 docker start brainwire-local
 ```
 

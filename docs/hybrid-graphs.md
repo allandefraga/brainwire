@@ -187,21 +187,28 @@ read at BEGIN.
 
 A running server creates, replaces and drops virtual graphs, and attaches and
 detaches them, without a restart. Instance admins only (or a server without
-authentication); others get `Neo.ClientError.Security.Forbidden`. Each is one
+authentication), and calls that change something need a write grant on the session's
+graph and a write transaction; others get `Neo.ClientError.Security.Forbidden`. Each is one
 `CALL`, optionally with `YIELD`:
 
 | Call | Does | Yields |
 | --- | --- | --- |
-| `dbms.vgraph.create(name, mappingJson, {replace: true}?)` | the checks of `vgraph create`, then stores and serves it; `replace` replaces an existing one, and the graphs attaching it read the new one. With `replace`, a mapping equal to the served one is a no-op (`unchanged`) | `name, status` |
+| `dbms.vgraph.create(name, mappingJson, {replace: true}?)` | the checks of `vgraph create`, then stores and serves it; `replace` replaces an existing one, and the graphs attaching it read the new one. With `replace`, a mapping equal to the served one is a no-op (`unchanged`) | `name, status, detail` |
 | `dbms.vgraph.drop(name)` | refused while a stored graph attaches it | `name` |
 | `dbms.vgraph.list()` | every definition | `name, kind, status, credentials, mapping_digest` |
-| `dbms.vgraph.setCredentials(name, map)` | in-memory credentials ([shapes](warehouse-sources.md#credentials)) | `name, status` |
+| `dbms.vgraph.setCredentials(name, map)` | in-memory credentials ([shapes](warehouse-sources.md#credentials)) | `name, status, detail` |
 | `db.hybrid.attach(definitionJson)` | the checks of `hgraph attach`, on the session's graph; replaces its attachment set | `graph, attached` |
 | `db.hybrid.detach(vgraphName)` | removes one attached graph and its links | `graph, attached` |
 | `db.hybrid.status()` | each attached graph as served now | `graph, vgraph, status, detail` |
 
 `status` is `ok`, `credentials_required` or `failed` (`create` also returns
-`unchanged`); `credentials` is `present`, `required` or `not_needed`.
+`unchanged`); `credentials` is `present`, `required` or `not_needed`. The
+`detail` of `create` and `setCredentials` is null, or says how many rows have a
+NULL in their key and so are not in the graph, per label and relationship type
+(`rows left out (NULL in the key): Order 3`); the graph is served all the same.
+An error of either names the credentials only when the source refused the login
+or could not be reached; a mapping that does not fit the source (a repeated key,
+a missing column) is reported as that.
 Definitions are written to the data directory, so a restart loads them;
 credentials never are.
 

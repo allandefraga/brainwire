@@ -175,6 +175,19 @@ def write_source(path, data, ddl=None):
     con.close()
 
 
+def add_keyless_rows(path, fx):
+    """Copies of real rows with a NULL in one key column. They are no nodes and no relationships: the oracle
+    never gets them, so a path of the virtual graph that reads one differs from it."""
+    import duckdb
+    con = duckdb.connect(str(path))
+    for spec in fx.nodes + fx.edges:
+        keyed = " AND ".join(f'"{k}" IS NOT NULL' for k in spec["key"])
+        for k in spec["key"]:
+            con.execute(f'INSERT INTO "{spec["table"]}" SELECT * REPLACE (NULL AS "{k}") FROM "{spec["table"]}" '
+                        f"WHERE {keyed} LIMIT 5")
+    con.close()
+
+
 def acl_columns(spec):
     return spec.get("acl_columns", ("acl_allow", "acl_deny"))
 
@@ -1034,6 +1047,7 @@ def prepare(binary, root, datasets, materialize=False, cache=False):
     for fx, data in zip(FIXTURES, datasets):
         source = root / f"{fx.name}.duckdb"
         write_source(source, data, fx.ddl)
+        add_keyless_rows(source, fx)
         if getattr(fx, "per_file", False):
             split_per_file(source, root / f"{fx.name}_files", fx)
             source, types = root / f"{fx.name}_files", source_types(source, fx)
@@ -1093,14 +1107,15 @@ def apply_changes(root, fx):
 
 
 def source_rows(root, fx):
-    """Row count of the fixture's count table, read from its source file."""
+    """Rows with a whole key in the fixture's count table, read from its source file."""
     import duckdb
     per_file = getattr(fx, "per_file", False)
     t = fx.count_table
     con = duckdb.connect(str(root / f"{fx.name}_files" / f"{t}.duckdb" if per_file else root / f"{fx.name}.duckdb"),
                          read_only=True)
     try:
-        return con.execute(f'SELECT count(*) FROM {"w." if per_file else ""}"{t}"').fetchone()[0]
+        keyed = " AND ".join(f'"{k}" IS NOT NULL' for n in fx.nodes if n["table"] == t for k in n["key"])
+        return con.execute(f'SELECT count(*) FROM {"w." if per_file else ""}"{t}" WHERE {keyed}').fetchone()[0]
     finally:
         con.close()
 

@@ -1319,38 +1319,44 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
         if !visible.nodes.contains(&ty.id) {
             continue;
         }
-        store::visit_edges_of_label::<ExecError>(ctx.txn, Cf::Out, ty.id, &[], |source, edge| {
-            ctx.budget.tick()?;
-            let signature = (edge.edge_type, ty.id, edge.other.type_id());
-            if !visible.edges.contains(&signature)
-                && store::existing_node_visible_with_control::<ExecError>(
-                    ctx.txn,
-                    ctx.catalog,
-                    source,
-                    &table_visibility,
-                    |bytes| ctx.budget.charge(bytes),
-                )?
-                && store::existing_node_visible_with_control::<ExecError>(
-                    ctx.txn,
-                    ctx.catalog,
-                    edge.other,
-                    &table_visibility,
-                    |bytes| ctx.budget.charge(bytes),
-                )?
-                && graph::edge_visible(
-                    ctx,
-                    &Relationship {
+        store::visit_edges_of_label::<ExecError>(
+            ctx.txn,
+            Cf::Out,
+            ty.id,
+            &[],
+            |source, edge, _| {
+                ctx.budget.tick()?;
+                let signature = (edge.edge_type, ty.id, edge.other.type_id());
+                if !visible.edges.contains(&signature)
+                    && store::existing_node_visible_with_control::<ExecError>(
+                        ctx.txn,
+                        ctx.catalog,
                         source,
-                        target: edge.other,
-                        edge_type: edge.edge_type,
-                        id: edge.id,
-                    },
-                )?
-            {
-                visible.edges.insert(signature);
-            }
-            Ok(())
-        })?;
+                        &table_visibility,
+                        |bytes| ctx.budget.charge(bytes),
+                    )?
+                    && store::existing_node_visible_with_control::<ExecError>(
+                        ctx.txn,
+                        ctx.catalog,
+                        edge.other,
+                        &table_visibility,
+                        |bytes| ctx.budget.charge(bytes),
+                    )?
+                    && graph::edge_visible(
+                        ctx,
+                        &Relationship {
+                            source,
+                            target: edge.other,
+                            edge_type: edge.edge_type,
+                            id: edge.id,
+                        },
+                    )?
+                {
+                    visible.edges.insert(signature);
+                }
+                Ok(())
+            },
+        )?;
     }
     Ok(Some(visible))
 }

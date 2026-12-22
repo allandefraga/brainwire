@@ -272,6 +272,66 @@ fn online_admin_changes_graphs_while_a_session_reads() {
     assert_eq!(ok(&mut admin, None, ORDERS, &[]), ["[Int(2)]"]);
 }
 
+/// One row with a NULL key once kept the whole source closed, and blamed the credentials.
+#[test]
+fn a_row_without_a_key_is_left_out_and_reported() {
+    let fx = fixture(Kind::File).unwrap();
+    let dir = fx._dir.path().to_path_buf();
+    let mut admin = DbEngine::new(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let lake = small_lake(&dir, "gaps", 2);
+    let change = |sql: &str| {
+        duckdb::Connection::open(dir.join("gaps.duckdb"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    change("INSERT INTO orders VALUES (NULL, 'c1', 'ok', 7, NULL), (NULL, 'c1', 'ok', 8, NULL);");
+    assert_eq!(
+        ok(
+            &mut admin,
+            None,
+            "CALL dbms.vgraph.create('gaps', $m)",
+            &[("m", &lake)]
+        ),
+        [r#"[String("gaps"), String("ok"), String("rows left out (NULL in the key): Order 2")]"#]
+    );
+    assert_eq!(ok(&mut admin, Some("gaps"), ORDERS, &[]), ["[Int(2)]"]);
+
+    // `setCredentials` runs the same check, and a repeated key is the source's fault, not theirs.
+    let parquet = dir.join("orders.parquet");
+    let export = |select: &str| {
+        duckdb::Connection::open_in_memory()
+            .unwrap()
+            .execute_batch(&format!(
+                "COPY ({select}) TO '{}' (FORMAT parquet);",
+                parquet.display()
+            ))
+            .unwrap();
+    };
+    export("SELECT * FROM (VALUES ('o1'), (NULL)) AS t(order_id)");
+    let files = format!(
+        r#"{{"version":"1","source":{{"kind":"files","tables":{{"orders":{{"format":"parquet","path":{}}}}}}},
+ "nodes":[{{"label":"Order","table":"orders","key":["order_id"]}}]}}"#,
+        json(&parquet)
+    );
+    ok(
+        &mut admin,
+        None,
+        "CALL dbms.vgraph.create('files', $m)",
+        &[("m", &files)],
+    );
+    let set = "CALL dbms.vgraph.setCredentials('files', \
+               {access_key_id: 'synthetic', secret_access_key: 'synthetic-secret'})";
+    assert_eq!(
+        ok(&mut admin, None, set, &[]),
+        [r#"[String("files"), String("ok"), String("rows left out (NULL in the key): Order 1")]"#]
+    );
+    export("SELECT * FROM (VALUES ('o1'), ('o1')) AS t(order_id)");
+    let e = call(&mut admin, None, set, &[]).unwrap_err().message;
+    assert!(e.contains("duplicate values in key (order_id)"), "{e}");
+    assert!(!e.contains("credentials"), "{e}");
+}
+
 #[test]
 fn online_admin_needs_an_instance_admin() {
     let fx = fixture(Kind::File).unwrap();
@@ -318,6 +378,62 @@ fn online_admin_needs_an_instance_admin() {
     )
     .unwrap_err();
     assert_eq!(e.code, "Neo.ClientError.Statement.NotSupported");
+}
+
+/// An observer (instance admin, read grant) and a read-only transaction change nothing.
+#[test]
+fn online_changes_need_a_write_grant_and_a_write_transaction() {
+    let fx = fixture(Kind::File).unwrap();
+    let mut engine = DbEngine::new_protected(Arc::clone(fx.dbs()), "crm".into()).unwrap();
+    let principal = |access| {
+        AccessContext::Authenticated(Principal {
+            id: "synthetic-user".into(),
+            graphs: [("crm".to_string(), access)].into(),
+            instance_admin: true,
+            node_visibility: None,
+            visibility_delegate: false,
+        })
+    };
+    let changes = [
+        "CALL dbms.vgraph.create('x', '{}')",
+        "CALL dbms.vgraph.drop('lake')",
+        "CALL dbms.vgraph.setCredentials('lake', {token: 't'})",
+        "CALL db.hybrid.attach('{}')",
+        "CALL db.hybrid.detach('lake')",
+        "CALL db.bulk.begin(['Fresh'], [])",
+        "CALL db.bulk.publish('x')",
+        "CALL dbms.housekeeping.run()",
+    ];
+    let denied = |engine: &mut DbEngine, q: &str| {
+        let e = engine.run(None, q, &PackValue::Map(vec![])).err().unwrap();
+        assert_eq!(
+            e.code, "Neo.ClientError.Security.Forbidden",
+            "{q}: {}",
+            e.message
+        );
+        engine.abort().unwrap();
+    };
+    engine.set_access(principal(GraphAccess::Read)).unwrap();
+    for q in changes {
+        engine.begin(None).unwrap();
+        denied(&mut engine, q);
+    }
+    for q in [
+        "CALL dbms.vgraph.list()",
+        "CALL db.hybrid.status()",
+        "CALL db.bulk.status()",
+        "CALL dbms.housekeeping.status()",
+    ] {
+        ok(&mut engine, None, q, &[]);
+    }
+    engine.set_access(principal(GraphAccess::Write)).unwrap();
+    for q in changes {
+        engine.begin_read_only(None).unwrap();
+        denied(&mut engine, q);
+    }
+    assert!(fx.dbs().hybrid("crm").is_some());
+    // The same admin in a write transaction is not refused.
+    ok(&mut engine, None, "CALL dbms.housekeeping.run()", &[]);
 }
 
 /// `scripts/warehouse_it.sh`: credentials set online, per graph, never stored.
@@ -380,6 +496,13 @@ fn warehouse_online_credentials_per_graph_and_after_a_restart() {
     .unwrap_err();
     assert!(
         !wrong.message.contains("pw-not-this-one"),
+        "{}",
+        wrong.message
+    );
+    assert!(
+        wrong
+            .message
+            .contains("the credentials did not open it: warehouse: redshift rejected the login"),
         "{}",
         wrong.message
     );

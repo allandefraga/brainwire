@@ -16,6 +16,9 @@ services:
     volumes:
       - brainwire-demo-data:/data
     restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
   brainwire:
     image: ${BRAINWIRE_IMAGE:-brainwire:local}
@@ -28,6 +31,10 @@ services:
     command: ["serve", "--allow-unauthenticated-remote"]
     restart: unless-stopped
     init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 4096  # threads count; a busy server has several hundred
     ports:
       - "127.0.0.1:${BRAINWIRE_BIND_PORT:-7687}:7687"
     environment:

@@ -19,13 +19,13 @@ const PROCEDURES: [(&str, &[&str]); 0] = [];
 
 #[cfg(feature = "virtual-duckdb-engine")]
 const PROCEDURES: [(&str, &[&str]); 7] = [
-    ("dbms.vgraph.create", &["name", "status"]),
+    ("dbms.vgraph.create", &["name", "status", "detail"]),
     ("dbms.vgraph.drop", &["name"]),
     (
         "dbms.vgraph.list",
         &["name", "kind", "status", "credentials", "mapping_digest"],
     ),
-    ("dbms.vgraph.setCredentials", &["name", "status"]),
+    ("dbms.vgraph.setCredentials", &["name", "status", "detail"]),
     ("db.hybrid.attach", &["graph", "attached"]),
     ("db.hybrid.detach", &["graph", "attached"]),
     ("db.hybrid.status", &["graph", "vgraph", "status", "detail"]),
@@ -93,6 +93,11 @@ fn s(v: impl Into<String>) -> PackValue {
 }
 
 #[cfg(feature = "virtual-duckdb-engine")]
+fn nullable(v: Option<String>) -> PackValue {
+    v.map_or(PackValue::Null, PackValue::String)
+}
+
+#[cfg(feature = "virtual-duckdb-engine")]
 fn names(v: Vec<String>) -> PackValue {
     PackValue::List(v.into_iter().map(PackValue::String).collect())
 }
@@ -125,6 +130,8 @@ pub(super) fn call(
     access: &AccessContext,
     // The transaction reads under visibility: it acts for a caller, never as an admin.
     restricted: bool,
+    // The principal holds a write grant on `graph` and the transaction is not read-only.
+    write: bool,
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
@@ -156,20 +163,24 @@ pub(super) fn call(
         return Some(Err(forbidden()));
     }
     Some(run(
-        &parsed, name, columns, params, access, databases, graph,
+        &parsed, name, columns, params, access, write, databases, graph,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     parsed: &brainwire_cypher::ast::Query,
     name: &str,
     columns: &[&str],
     params: &BTreeMap<String, Value>,
     access: &AccessContext,
+    write: bool,
     databases: &Databases,
     graph: &str,
 ) -> Result<QueryResult, EngineError> {
-    if !is_admin(access) {
+    // An instance admin with a read grant is an observer: it lists and reads status only.
+    let observes = name.ends_with(".list") || name.ends_with(".status");
+    if !is_admin(access) || !(write || observes) {
         return Err(forbidden());
     }
     let [Clause::Call {
@@ -246,10 +257,10 @@ fn run(
                 }
                 Some(_) => return Err(argument("options must be a map")),
             }
-            let status = databases
+            let (status, detail) = databases
                 .vgraph_create(&vgraph, &mapping, replace)
                 .map_err(failed)?;
-            vec![vec![s(vgraph), s(status)]]
+            vec![vec![s(vgraph), s(status), nullable(detail)]]
         }
         #[cfg(feature = "virtual-duckdb-engine")]
         "dbms.vgraph.drop" => {
@@ -281,10 +292,10 @@ fn run(
             arity(2..=2)?;
             let vgraph = text(&args[0], "name")?;
             let credentials = strings(&args[1], "credentials")?;
-            let status = databases
+            let (status, detail) = databases
                 .vgraph_set_credentials(&vgraph, &credentials)
                 .map_err(failed)?;
-            vec![vec![s(vgraph), s(status)]]
+            vec![vec![s(vgraph), s(status), nullable(detail)]]
         }
         #[cfg(feature = "virtual-duckdb-engine")]
         "db.hybrid.attach" => {
@@ -310,14 +321,7 @@ fn run(
             databases
                 .hybrid_status(graph)
                 .into_iter()
-                .map(|r| {
-                    vec![
-                        s(graph),
-                        s(r.vgraph),
-                        s(r.status),
-                        r.detail.map_or(PackValue::Null, PackValue::String),
-                    ]
-                })
+                .map(|r| vec![s(graph), s(r.vgraph), s(r.status), nullable(r.detail)])
                 .collect()
         }
     };

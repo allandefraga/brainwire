@@ -12,6 +12,8 @@ services:
       - brainwire-data:/data
     networks:
       - brainwire
+    read_only: true
+    cap_drop: [ALL]
     stop_grace_period: 60s
     healthcheck:
       test: ["CMD", "brainwire", "probe", "--mode", "ready", "--timeout-ms", "500"]

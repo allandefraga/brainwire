@@ -139,7 +139,7 @@ impl VirtualGraph {
         }
         let temporal_cached = crate::cache::copies(&mapping)
             .into_iter()
-            .map(|(copy, table, cols, _)| {
+            .map(|(copy, table, cols, ..)| {
                 let kept = temporal.get(table).into_iter().flatten();
                 let kept = kept.filter(|c| cols.contains(c)).cloned().collect();
                 (copy, kept)

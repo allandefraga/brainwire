@@ -17,6 +17,11 @@ server memory ceiling. Up to 64 admitted connections can each have their own
 request allocation allowance, plus encoded buffers, query data and storage
 caches. Choose smaller message/batch limits for a constrained pilot.
 
+Before a client logs on, each of its messages is limited to 64 KiB. When all 64
+places are taken, the oldest connection that has not logged on is closed to make
+room for a new one; a session that logged on is never closed for that. Many new
+connections at once can still fill the server: keep the port on a trusted network.
+
 ```sh
 export BRAINWIRE_SERVER_MAX_MESSAGE=8MiB
 export BRAINWIRE_SERVER_MAX_DECODED_MESSAGE=64MiB

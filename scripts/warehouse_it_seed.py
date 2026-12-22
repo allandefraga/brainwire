@@ -129,6 +129,15 @@ def main(out: Path):
                         ("entries", entries())):
         values = ",\n".join("(" + ", ".join(lit(v) for v in r) + ")" for r in rows)
         sql.append(f"INSERT INTO shop.{table} VALUES\n{values};")
+    # Copies of real rows with a NULL key, which the oracle does not hold: they are no nodes and
+    # no relationships, so a statement that reads one differs from it.
+    for table, columns, some in (
+        ("customers", "name, region, score, active, joined, acl_allow, ratio, seen_at, nick", "id <= 5"),
+        ("products", "title, acl_allow, weight", "sku < 'SKU-05'"),
+        ("orders", "customer_id, sku, qty", "order_id <= 5"),
+        ("entries", "amount, grp, units, flag, price, acl_allow", "id BETWEEN 8 AND 12"),
+    ):
+        sql.append(f"INSERT INTO shop.{table} ({columns}) SELECT {columns} FROM shop.{table} WHERE {some};")
     (out / "pg.sql").write_text("\n".join(sql) + "\n")
 
 

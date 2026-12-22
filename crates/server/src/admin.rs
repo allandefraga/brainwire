@@ -738,8 +738,8 @@ pub(crate) fn mapping_digest(mapping: &brainwire_virtual::mapping::VirtualMappin
 /// mapping (JSON, or a PGQ DDL with `text` its companion), its paths made absolute, then the
 /// source opened with the graph's online `credentials` (`None`: the environment's) and
 /// checked. With `defer`, a source that needs credentials and cannot open without them is
-/// accepted unchecked (report `None`): it waits for `dbms.vgraph.setCredentials`. Stores
-/// nothing.
+/// accepted unchecked (report `None`): it waits for `dbms.vgraph.setCredentials`. A mapping the
+/// source does not fit is refused all the same: credentials would not help. Stores nothing.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub(crate) fn checked_mapping(
     data_dir: &Path,
@@ -776,7 +776,12 @@ pub(crate) fn checked_mapping(
     let checked = opened.and_then(|source| check::check_source(&parsed, &source));
     let report = match checked {
         Ok(report) => report,
-        Err(_) if defer && credentials.is_none() && parsed.source.needs_credentials() => {
+        Err(e)
+            if defer
+                && credentials.is_none()
+                && parsed.source.needs_credentials()
+                && !matches!(e, brainwire_virtual::error::VirtualError::Mapping(_)) =>
+        {
             return Ok((parsed, None));
         }
         Err(e) => return Err(e.to_string()),
@@ -789,6 +794,7 @@ fn report_json(report: &brainwire_virtual::check::SourceReport) -> serde_json::V
     serde_json::json!({
         "snapshot": report.snapshot,
         "rows": report.rows,
+        "rows_without_key": report.rows_without_key,
         "dangling_edges": report.dangling_edges,
     })
 }

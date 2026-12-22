@@ -369,8 +369,23 @@ brainwire vgraph status shop --json
 brainwire vgraph drop shop
 ```
 
-`create` validates the source: column types, unique non-null keys, ACL list
-columns, and reports dangling edges. Relative source paths (the DuckDB file, a
+`create` validates the source: column types, unique keys, ACL list columns. A
+key that repeats refuses the mapping, with the table and columns in the message.
+It then reports two kinds of rows that are not part of the graph, neither of
+them an error:
+
+- `rows_without_key`, per label and relationship type: rows with a NULL in any
+  key column. Such a row is no node (or no relationship): no query, count,
+  aggregate, local cache or `materialize` run returns it, also when it appears
+  after `create`, because every read asks the source for `key IS NOT NULL`.
+- `dangling_edges`, per relationship type: edge rows whose source or target is
+  NULL or matches no node.
+
+```json
+{"dangling_edges": {"PLACED_BY": 12}, "rows": {"customers": 800, "orders": 9120}, "rows_without_key": {"Customer": 0, "Order": 3, "PLACED_BY": 3}, "snapshot": null}
+```
+
+`rows` counts the rows with a whole key. Relative source paths (the DuckDB file, a
 DuckLake catalog file and a local data path) are resolved against the directory
 `create` runs in and stored as absolute paths. Definitions are stored in
 `data_dir/.vgraphs/`; a virtual graph and a stored graph cannot share a name
@@ -854,6 +869,9 @@ the temporary files on the same host when planning a materialization.
   sees a touched key repeat hashes that table instead.
 
 ## 12. Limits
+
+One part of a query (between `UNION`s) holds at most 1000 clauses, 128 comma-separated
+patterns and 64 relationships; a larger one is refused before it is planned.
 
 - Pushdown only: multi-hop patterns run as SQL joins, with no topology index
   and no cost guard yet. The local cache (section 13) makes those joins prune by

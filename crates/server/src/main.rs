@@ -8,6 +8,7 @@ mod cluster;
 mod config;
 mod cypher;
 mod databases;
+mod disk_reserve;
 mod engine;
 mod housekeeping;
 #[cfg(feature = "virtual-duckdb-engine")]
@@ -437,7 +438,17 @@ enum DbCommands {
     },
 }
 
+/// Stack of the threads that run queries, unless `RUST_MIN_STACK` says otherwise. DuckDB plans a
+/// deeply nested expression by recursion and refuses it at its own depth limit, which it reaches
+/// only past the 2 MiB a Rust thread has by default: the overflow ends the whole process.
+/// Address space only; a thread occupies what it touches.
+const THREAD_STACK_BYTES: &str = "33554432";
+
 fn main() {
+    // Before the first thread starts: the standard library reads it once.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        std::env::set_var("RUST_MIN_STACK", THREAD_STACK_BYTES);
+    }
     let cli = Cli::parse();
 
     let result = match cli.command {

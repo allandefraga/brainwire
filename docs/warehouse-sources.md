@@ -56,7 +56,7 @@ cache like a `files` source, keyed by each table's pinned Delta version
 then stop reading object storage.
 
 `vgraph create` describes every table and runs the usual checks (key columns
-unique and non-null, ACL list types, dangling edges) as `count(*)` statements in
+unique, rows with a NULL key left out and counted, ACL list types, dangling edges) as `count(*)` statements in
 the warehouse.
 
 ## Credentials

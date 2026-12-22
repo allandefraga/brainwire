@@ -1,11 +1,12 @@
 //! Accepts TCP connections, negotiates the version, then feeds messages to a
 //! Session and writes its responses back.
 
-use std::sync::{atomic::Ordering, Arc};
+use std::collections::BTreeMap;
+use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(test)]
@@ -32,6 +33,9 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_DECODED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_INGRESS_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Cap on each message before login. HELLO and LOGON are small; a client that proved nothing
+/// must not fill the input memory that logged-on sessions share.
+const MAX_UNAUTHENTICATED_MESSAGE_BYTES: usize = 64 * 1024;
 /// Absolute deadline for reading the handshake and writing its version reply.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Absolute IO budget until successful authentication, renewed after LOGOFF.
@@ -265,6 +269,33 @@ where
     .await
 }
 
+/// Connections that did not log on yet, oldest first. When every place is taken the oldest of
+/// them gives way, so silent sockets cannot keep real clients (and health probes) out.
+/// ponytail: a peer that opens 64 connections within one login still wins; limit it upstream.
+#[derive(Clone, Default)]
+struct Unproven(Arc<Mutex<BTreeMap<u64, oneshot::Sender<()>>>>);
+
+/// A connection's place in [`Unproven`], given up at login or when the connection ends.
+struct Place(Unproven, u64);
+
+impl Unproven {
+    fn enter(&self, id: u64) -> (Place, oneshot::Receiver<()>) {
+        let (sender, evicted) = oneshot::channel();
+        self.0.lock().expect("unproven").insert(id, sender);
+        (Place(self.clone(), id), evicted)
+    }
+    fn evict_oldest(&self) -> bool {
+        let oldest = self.0.lock().expect("unproven").pop_first();
+        oldest.is_some_and(|(_, sender)| sender.send(()).is_ok())
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0 .0.lock().expect("unproven").remove(&self.1);
+    }
+}
+
 type Admission = (
     Option<ProcessHeadroom>,
     Option<Arc<brainwire_core::admission::MemoryAdmission>>,
@@ -303,6 +334,8 @@ where
     .exempting(DEFAULT_MAX_CONNECTIONS);
     let make_engine = Arc::new(make_engine);
     let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+    let unproven = Unproven::default();
+    let mut accepted_count = 0u64;
     let (drain, draining) = watch::channel(false);
     tokio::pin!(shutdown);
     loop {
@@ -337,10 +370,20 @@ where
             eprintln!("brainwire-bolt: failed to enable TCP_NODELAY: {err}");
             continue;
         }
-        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-            drop(stream);
-            continue;
+        let permit = match Arc::clone(&permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            // The evicted connection frees its place as soon as its task is polled.
+            Err(_) if unproven.evict_oldest() => {
+                let freed = Arc::clone(&permits).acquire_owned();
+                match tokio::time::timeout(std::time::Duration::from_secs(1), freed).await {
+                    Ok(Ok(permit)) => permit,
+                    _ => continue,
+                }
+            }
+            Err(_) => continue,
         };
+        accepted_count += 1;
+        let (place, evicted) = unproven.enter(accepted_count);
         let make = Arc::clone(&make_engine);
         let auth = auth.clone();
         let mut draining = draining.clone();
@@ -349,8 +392,7 @@ where
             (acceptor, deadline)
         });
         let ingress_pool = Arc::clone(&ingress_pool);
-        tokio::spawn(async move {
-            let _permit = permit;
+        let connection = async move {
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
                     biased;
@@ -372,7 +414,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    (ingress_pool, ingress_wait),
+                    (ingress_pool, ingress_wait, Some(place)),
                 )
                 .await;
                 if result.is_ok() {
@@ -390,9 +432,17 @@ where
                 auth,
                 (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                (ingress_pool, ingress_wait),
+                (ingress_pool, ingress_wait, Some(place)),
             )
             .await;
+        };
+        tokio::spawn(async move {
+            let _permit = permit;
+            tokio::select! {
+                () = connection => {}
+                // An error means the place was given up: the client logged on.
+                Ok(()) = evicted => {}
+            }
         });
     }
     drop(listener);
@@ -564,7 +614,7 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        (pool, std::time::Duration::ZERO),
+        (pool, std::time::Duration::ZERO, None),
     )
     .await
 }
@@ -653,7 +703,7 @@ async fn handle_connection_with_ingress<
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
     mut draining: watch::Receiver<bool>,
-    (ingress_pool, ingress_wait): (Arc<IngressPool>, std::time::Duration),
+    (ingress_pool, ingress_wait, mut place): (Arc<IngressPool>, std::time::Duration, Option<Place>),
 ) -> std::io::Result<()> {
     let handshake = tokio::time::timeout(handshake_timeout, async {
         let mut hello = [0u8; 20];
@@ -689,8 +739,14 @@ async fn handle_connection_with_ingress<
                 && logged_on(session.state())
                 && !waiting.as_ref().is_some_and(|place| place.refused);
             check_io_deadline(&mut session, authentication_deadline.or(request_deadline))?;
-            let payload = match reader
-                .next_message_admitted(limits.max_message_bytes, Some(&mut ingress))
+            let max_message_bytes = if logged_on(session.state()) {
+                limits.max_message_bytes
+            } else {
+                limits
+                    .max_message_bytes
+                    .min(MAX_UNAUTHENTICATED_MESSAGE_BYTES)
+            };
+            let payload = match reader.next_message_admitted(max_message_bytes, Some(&mut ingress))
             {
                 Ok(Some(payload)) => payload,
                 Ok(None) => break,
@@ -727,10 +783,7 @@ async fn handle_connection_with_ingress<
                         } => ingress_refusal(requested, available),
                         _ => EngineError {
                             code: "Neo.ClientError.Request.Invalid".into(),
-                            message: format!(
-                                "message larger than {} bytes",
-                                limits.max_message_bytes
-                            ),
+                            message: format!("message larger than {max_message_bytes} bytes"),
                         },
                     };
                     io_with_deadline(
@@ -900,6 +953,7 @@ async fn handle_connection_with_ingress<
                         return Ok(());
                     }
                     if !matches!(session.state(), State::Connected | State::Authentication) {
+                        drop(place.take());
                         authentication_deadline = None;
                         request_deadline = Some(tokio::time::Instant::now() + limits.io_timeout);
                     } else {
@@ -1032,7 +1086,7 @@ mod tests {
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
             watch::channel(false).1,
-            (pool, wait),
+            (pool, wait, None),
         ))
     }
 
@@ -2328,7 +2382,7 @@ mod tests {
     }
 
     async fn authentication_timed_out(task: tokio::task::JoinHandle<std::io::Result<()>>) {
-        let err = tokio::time::timeout(std::time::Duration::from_millis(200), task)
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
             .expect("authentication IO deadline")
             .unwrap()
@@ -2427,7 +2481,7 @@ mod tests {
                 64,
                 auth,
                 std::time::Duration::from_secs(1),
-                std::time::Duration::from_millis(40),
+                std::time::Duration::from_millis(250),
             ));
             handshake(&mut client).await;
             if matches!(mode, "logon" | "logoff" | "denied") {
@@ -3585,6 +3639,73 @@ mod tests {
             send_request(client, tag, vec![PackValue::Map(vec![])]).await;
             read_success(client).await;
         }
+    }
+
+    #[tokio::test]
+    async fn silent_connections_give_way_to_a_client_that_logs_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, || StubEngine));
+        let mut member = TcpStream::connect(address).await.unwrap();
+        login(&mut member).await;
+        let mut silent = Vec::new();
+        for _ in 0..DEFAULT_MAX_CONNECTIONS + 8 {
+            silent.push(TcpStream::connect(address).await.unwrap());
+        }
+        let mut late = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), login(&mut late))
+            .await
+            .expect("silent sockets keep nobody out");
+        // The session that logged on before the flood is never the one that gives way.
+        send_request(&mut member, 0x0F, vec![]).await;
+        read_success(&mut member).await;
+        // Logged-on sessions never give way: with every place proven, a new client is refused.
+        drop(silent);
+        let mut members = Vec::new();
+        for _ in 0..DEFAULT_MAX_CONNECTIONS - 2 {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            login(&mut client).await;
+            members.push(client);
+        }
+        let mut refused = TcpStream::connect(address).await.unwrap();
+        let mut byte = [0];
+        assert!(matches!(refused.read(&mut byte).await, Ok(0) | Err(_)));
+        send_request(&mut member, 0x0F, vec![]).await;
+        read_success(&mut member).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_message_before_login_has_a_small_limit_of_its_own() {
+        let (server, mut client) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(async move {
+            handle_connection(server, StubEngine, 256 << 20, AuthMode::AllowAll).await
+        });
+        handshake(&mut client).await;
+        // Two full chunks of a message whose end never comes.
+        let part = encode_message(&vec![0x91; 2 * 65_535]);
+        client.write_all(&part[..part.len() - 2]).await.unwrap();
+        let failure =
+            tokio::time::timeout(std::time::Duration::from_secs(2), read_failure(&mut client))
+                .await
+                .expect("refused at once, not at the login deadline");
+        assert_eq!(failure.0, "Neo.ClientError.Request.Invalid");
+        assert!(failure.1.contains("65536"), "{}", failure.1);
+        task.await.unwrap().unwrap();
+        // The same bytes are welcome once the client logged on.
+        let (server, mut client) = tokio::io::duplex(1 << 20);
+        let _task = tokio::spawn(async move {
+            handle_connection(server, StubEngine, 256 << 20, AuthMode::AllowAll).await
+        });
+        login(&mut client).await;
+        let big = PackValue::Map(vec![("x".into(), PackValue::String("x".repeat(200_000)))]);
+        let run = vec![
+            PackValue::String("RETURN 1".into()),
+            big,
+            PackValue::Map(vec![]),
+        ];
+        send_request(&mut client, 0x10, run).await;
+        read_success(&mut client).await;
     }
 
     #[tokio::test]

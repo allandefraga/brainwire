@@ -33,6 +33,7 @@
       <a href="#use-cases">Use cases</a>
       <a href="#agent-memory">Agent context example</a>
       <span class="nav-label">GO FURTHER</span>
+      <a href="#path">Load to permissions</a>
       <a href="#operate">Operate a graph</a>
       <a href="#limits">Deployment limits</a>
       <a href="#guides">All guides</a>
@@ -242,6 +243,14 @@ docker compose -p brainwire-demo -f deploy/compose.demo.yaml down</code></pre></
       <p>Adding <code>--volumes</code> to the stop command deletes the demo data. Start the same Compose project again to reuse its volume.</p>
       <p>For controlled trials, <a href="https://allandefraga.github.io/brainwire/guides/standalone-requests.html">experimental request outcomes</a> help reconcile identified writes and initialize ledger storage before a new graph path is published.</p>
       <div class="guide-row"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md"><strong>Back up and restore</strong><span>Checkpoints and independent copies →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/durability.md"><strong>Durability</strong><span>WAL, crash recovery and a SIGKILL test →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/housekeeping.md"><strong>Housekeeping</strong><span>Idle flush, compaction, orphan repair →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md"><strong>Size memory</strong><span>Budgets, pressure and measurements →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/orchestrators.md"><strong>Deploy a container</strong><span>Docker, Kubernetes and Swarm →</span></a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/guides/status-panel.md"><strong>Read the status panel</strong><span>Memory, disk and RocksDB, field by field →</span></a></div>
+    </section>
+
+    <section id="path" class="doc-section">
+      <div class="section-head"><p class="eyebrow">YOUR PATH</p><h2>Load, keep current, query, permissions</h2><p>Four steps from data to answers a reader is allowed to see.</p></div>
+      <div class="boundary-list"><article><h3>1. Load</h3><p>First load into a running server with <code>db.bulk.*</code>, Python batches, or tables read in place as a virtual graph.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-bulk-load.md">Bulk load →</a></article><article><h3>2. Keep current</h3><p>Compare DuckDB snapshots, apply DuckLake changes between pinned versions, or materialize only what changed.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/duckdb-sync.md">DuckDB sync →</a></article><article><h3>3. Query</h3><p>Cypher over Bolt or <code>brainwire cypher</code>, scalar indexes, and one statement over stored and attached data.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher →</a></article><article><h3>4. Permissions</h3><p>Service tokens decide who may read or write. Node ACLs decide what a reader sees; a deny always wins.</p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/node-acl.md">Node ACL →</a></article></div>
+      <h3>Choose memory</h3>
+      <p>Set no memory option to start: the server reads the container limit and sizes itself, and <code>brainwire config show</code> prints the result. With a 1, 2 or 4 GiB limit the block cache is 256 MiB, 512 MiB or 1 GiB, and the query budget is 128, 256 or 512 MiB. These are budgets, not a guarantee against running out of memory.</p>
+      <p class="next-link"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memory guide →</a> <a href="https://github.com/allandefraga/brainwire/blob/main/BENCHMARKS.md">Measured runs →</a></p>
     </section>
 
     <section id="limits" class="doc-section">
