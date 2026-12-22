@@ -20,6 +20,10 @@ type Selection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>);
 type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
 const EPS: f64 = 1e-12;
 const NO_LIMIT: usize = usize::MAX >> 1;
+/// Ceilings of one loaded projection. What really bounds a call is the query memory budget,
+/// charged per node and relationship as they load, and the deadline.
+const MAX_NODES: usize = 10_000_000;
+const MAX_RELATIONSHIPS: usize = 100_000_000;
 
 pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
@@ -186,8 +190,8 @@ fn load(
     mut labels: Option<Vec<TypeId>>,
     mut types: Option<Vec<EdgeTypeId>>,
 ) -> Result<Rc<Net>, ExecError> {
-    let max_nodes = count(map, "maxNodes", 100_000, 1_000_000)?;
-    let max_edges = count(map, "maxRelationships", 1_000_000, 10_000_000)?;
+    let max_nodes = count(map, "maxNodes", MAX_NODES, MAX_NODES)?;
+    let max_edges = count(map, "maxRelationships", MAX_RELATIONSHIPS, MAX_RELATIONSHIPS)?;
     if max_nodes == 0 || max_edges == 0 {
         return Err(semantic(format!(
             "{} must be at least 1",

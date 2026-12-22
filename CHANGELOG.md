@@ -27,7 +27,7 @@
   Bolt and the CLI prints ISO text.
 - **Ten `algo.*` procedures with FalkorDB's names:** `pageRank`, `BFS`, `SPpaths`,
   `SSpaths`, `WCC`, `labelPropagation`, `betweenness`, `HarmonicCentrality`, `MSF` and
-  `maxFlow`. They run over what the reader can see and are refused above a size limit.
+  `maxFlow`. They run over what the reader can see, within the memory and time of the query.
 - **Catalog procedures:** `db.constraints`, `db.meta.stats`, `dbms.procedures`,
   `dbms.functions` and `db.idx.fulltext.queryNodes`.
 - **About 40 more functions and `||`.** Text, list, math, JSON, point, vector and

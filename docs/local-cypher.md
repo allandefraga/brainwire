@@ -438,11 +438,12 @@ Path searches return simple paths by increasing weight. `pathCount` is how many 
 unless a `maxCost`, or a `maxLen` with a weight, is set; more paths can take far longer. The weight is `weightProp` summed, or the
 number of relationships; `maxCost` bounds the sum of `costProp`.
 
-**Size.** The visible nodes and relationships are loaded into memory first. Above
-`maxNodes` (100000) or `maxRelationships` (1000000) the call is refused with a message
-instead of running; raise them in the config map (both are Brainwire additions), or restrict
-with `nodeLabels` and `relationshipTypes`. The query memory budget and deadline apply
-as well. BFS and the path searches load only what they reach. After a `MATCH`, whole-graph
+**Size.** The visible nodes and relationships are loaded into memory first, charged to the
+query memory budget as they load, with the deadline checked: a graph that does not fit is
+refused with a message, and the server keeps running. `maxNodes` and `maxRelationships` in the
+config map (both are Brainwire additions) set a lower ceiling than the built-in 10 million nodes
+and 100 million relationships. Restrict with `nodeLabels` and `relationshipTypes` to use less.
+BFS and the path searches load only what they reach. After a `MATCH`, whole-graph
 calls load the graph once while the labels, types and limits stay the same and the memory
 budget has room to keep it, but the algorithm still runs for each row: call them first or once.
 
