@@ -2,7 +2,7 @@
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 
 fn semantic(message: impl Into<String>) -> ExecError {

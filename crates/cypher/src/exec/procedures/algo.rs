@@ -10,8 +10,8 @@ use brainwire_core::{
     sparse::{SparseMatrix, SparseMatrixError},
 };
 use brainwire_store::graph as store;
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use val::{PathVal, Val};
 
@@ -19,6 +19,7 @@ type Map = BTreeMap<String, Val>;
 type Selection = (Option<Vec<TypeId>>, Option<Vec<EdgeTypeId>>);
 type Bind<'a> = &'a dyn Fn(Vec<Binding>) -> Result<Bindings, ExecError>;
 const EPS: f64 = 1e-12;
+const NO_LIMIT: usize = usize::MAX >> 1;
 
 pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
@@ -688,6 +689,105 @@ impl Ord for Partial {
     }
 }
 
+/// Hands `each` the visible relationships leaving `tip` and the node each one leads to; a
+/// node `skip` accepts is passed over before it is judged.
+fn neighbours(
+    ctx: &Context<'_, '_>,
+    (families, types): (&[Cf], Option<&[EdgeTypeId]>),
+    tip: NodeId,
+    skip: impl Fn(NodeId) -> bool,
+    mut each: impl FnMut(NodeId, Relationship) -> Result<(), ExecError>,
+) -> Result<(), ExecError> {
+    for &cf in families {
+        store::visit_edges::<ExecError>(ctx.txn, cf, tip, |e| {
+            ctx.budget.tick()?;
+            if types.is_some_and(|t| !t.contains(&e.edge_type)) || skip(e.other) {
+                return Ok(());
+            }
+            let (source, target) = if cf == Cf::Out {
+                (tip, e.other)
+            } else {
+                (e.other, tip)
+            };
+            let rel = Relationship {
+                source,
+                edge_type: e.edge_type,
+                target,
+                id: e.id,
+            };
+            if !graph::visible(ctx, e.other)? || !graph::edge_visible(ctx, &rel)? {
+                return Ok(());
+            }
+            each(e.other, rel)
+        })?;
+    }
+    Ok(())
+}
+
+fn step_weight(
+    ctx: &Context<'_, '_>,
+    rel: &Relationship,
+    property: Option<&str>,
+    without: f64,
+) -> Result<f64, ExecError> {
+    let weight = property.map_or(Ok(without), |p| rel_weight(ctx, rel, p))?;
+    if weight < 0.0 {
+        return Err(semantic("weights and costs must be non-negative"));
+    }
+    Ok(weight)
+}
+
+/// The lightest path between two nodes (then the one with fewest relationships), each node
+/// expanded once. `max_len` counts relationships, so it is exact only without a weight.
+fn lightest(
+    ctx: &Context<'_, '_>,
+    walk: (&[Cf], Option<&[EdgeTypeId]>),
+    source: NodeId,
+    target: NodeId,
+    weight: Option<&str>,
+    max_len: usize,
+) -> Result<Option<(f64, PathVal)>, ExecError> {
+    // Weights are never negative, so their bits sort as they do.
+    let mut heap = BinaryHeap::from([Reverse((0u64, 0usize, 0u64, source))]);
+    let mut best = HashMap::from([(source, ((0u64, 0usize), None::<(NodeId, Relationship)>))]);
+    let mut seq = 0;
+    while let Some(Reverse((bits, hops, _, tip))) = heap.pop() {
+        ctx.budget.tick()?;
+        if tip == target {
+            let (mut nodes, mut rels) = (vec![target], vec![]);
+            while let Some((before, rel)) = best[&nodes[nodes.len() - 1]].1 {
+                nodes.push(before);
+                rels.push(rel);
+            }
+            nodes.reverse();
+            rels.reverse();
+            return Ok(Some((f64::from_bits(bits), PathVal { nodes, rels })));
+        }
+        if best[&tip].0 < (bits, hops) || hops >= max_len {
+            continue;
+        }
+        neighbours(
+            ctx,
+            walk,
+            tip,
+            |_| false,
+            |other, rel| {
+                let total = f64::from_bits(bits) + step_weight(ctx, &rel, weight, 1.0)?;
+                let key = (total.to_bits(), hops + 1);
+                if best.get(&other).is_some_and(|(known, _)| *known <= key) {
+                    return Ok(());
+                }
+                ctx.budget.charge(256)?;
+                best.insert(other, (key, Some((tip, rel))));
+                seq += 1;
+                heap.push(Reverse((key.0, key.1, seq, other)));
+                Ok(())
+            },
+        )?;
+    }
+    Ok(None)
+}
+
 /// `algo.SPpaths` / `algo.SSpaths`: simple paths in order of increasing weight
 /// (best-first search), at most `pathCount`; 0 means every path of the lightest weight.
 fn paths(
@@ -733,7 +833,7 @@ fn paths(
     let types = type_ids(ctx, names(&map, "relTypes")?);
     let (weight_prop, cost_prop) = (text(&map, "weightProp")?, text(&map, "costProp")?);
     let max_cost = number(&map, "maxCost")?;
-    let max_len = count(&map, "maxLen", usize::MAX >> 1, usize::MAX >> 1)?;
+    let max_len = count(&map, "maxLen", NO_LIMIT, NO_LIMIT)?;
     let wanted = count(&map, "pathCount", 1, 1_000_000)?;
     let families: &[Cf] = match text(&map, "relDirection")?.as_deref() {
         None | Some("outgoing") => &[Cf::Out],
@@ -744,6 +844,39 @@ fn paths(
     for end in std::iter::once(source).chain(target) {
         if !graph::visible(ctx, end)? {
             return Ok(vec![]);
+        }
+    }
+    let walk = (families, types.as_deref());
+    let (weight_prop, cost_prop) = (weight_prop.as_deref(), cost_prop.as_deref());
+    let row = |weight: f64, cost: f64, path: PathVal| {
+        let cost = if cost_prop.is_some() {
+            cost
+        } else if weight_prop.is_none() {
+            weight
+        } else {
+            0.0
+        };
+        bind(vec![Val::Path(Box::new(path)), num(weight), num(cost)])
+    };
+    if let Some(target) = target {
+        if source == target {
+            return Ok(vec![]);
+        }
+        // One path with no limit a lighter prefix could break is a plain shortest path.
+        let plain = wanted == 1
+            && (max_cost.is_none() || cost_prop.is_none())
+            && (weight_prop.is_none() || max_len == NO_LIMIT);
+        let weight = weight_prop.filter(|_| plain);
+        let Some((total, path)) = lightest(ctx, walk, source, target, weight, max_len)? else {
+            // No path at all: trying every simple one would find that out far too late.
+            return Ok(vec![]);
+        };
+        if plain {
+            let mut cost = 0.0;
+            for rel in &path.rels {
+                cost += step_weight(ctx, rel, cost_prop, 0.0)?;
+            }
+            return Ok(vec![row(total, cost, path)?]);
         }
     }
     let mut heap = BinaryHeap::new();
@@ -764,21 +897,11 @@ fn paths(
                 break;
             }
             best.get_or_insert(path.weight);
-            let cost = if cost_prop.is_some() {
-                path.cost
-            } else if weight_prop.is_none() {
-                path.weight
-            } else {
-                0.0
+            let found = PathVal {
+                nodes: path.nodes.clone(),
+                rels: path.rels.clone(),
             };
-            rows.push(bind(vec![
-                Val::Path(Box::new(PathVal {
-                    nodes: path.nodes.clone(),
-                    rels: path.rels.clone(),
-                })),
-                num(path.weight),
-                num(cost),
-            ])?);
+            rows.push(row(path.weight, path.cost, found)?);
             if wanted > 0 && rows.len() == wanted {
                 break;
             }
@@ -789,50 +912,20 @@ fn paths(
         if path.rels.len() >= max_len {
             continue;
         }
-        for &cf in families {
-            store::visit_edges::<ExecError>(ctx.txn, cf, tip, |e| {
-                ctx.budget.tick()?;
-                if types.as_ref().is_some_and(|t| !t.contains(&e.edge_type))
-                    || path.nodes.contains(&e.other)
-                {
-                    return Ok(());
-                }
-                let rel = if cf == Cf::Out {
-                    Relationship {
-                        source: tip,
-                        edge_type: e.edge_type,
-                        target: e.other,
-                        id: e.id,
-                    }
-                } else {
-                    Relationship {
-                        source: e.other,
-                        edge_type: e.edge_type,
-                        target: tip,
-                        id: e.id,
-                    }
-                };
-                if !graph::visible(ctx, e.other)? || !graph::edge_visible(ctx, &rel)? {
-                    return Ok(());
-                }
-                let step = match &weight_prop {
-                    Some(p) => rel_weight(ctx, &rel, p)?,
-                    None => 1.0,
-                };
-                let spent = match &cost_prop {
-                    Some(p) => rel_weight(ctx, &rel, p)?,
-                    None => 0.0,
-                };
-                if step < 0.0 || spent < 0.0 {
-                    return Err(semantic("weights and costs must be non-negative"));
-                }
-                let cost = path.cost + spent;
+        neighbours(
+            ctx,
+            walk,
+            tip,
+            |other| path.nodes.contains(&other),
+            |other, rel| {
+                let step = step_weight(ctx, &rel, weight_prop, 1.0)?;
+                let cost = path.cost + step_weight(ctx, &rel, cost_prop, 0.0)?;
                 if max_cost.is_some_and(|m| cost > m) {
                     return Ok(());
                 }
                 ctx.budget.charge(96 + 40 * (path.rels.len() + 1))?;
                 let mut nodes = path.nodes.clone();
-                nodes.push(e.other);
+                nodes.push(other);
                 let mut rels = path.rels.clone();
                 rels.push(rel);
                 seq += 1;
@@ -844,8 +937,8 @@ fn paths(
                     rels,
                 });
                 Ok(())
-            })?;
-        }
+            },
+        )?;
     }
     Ok(rows)
 }

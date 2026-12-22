@@ -1,7 +1,7 @@
 //! Scalar functions added for FalkorDB parity: strings, lists, math, JSON, points, vectors and
 //! the governed `inDegree` / `outDegree` / `hasLabels`. A child of `eval`, reached by one
 //! dispatch line there; the names and arities live in `crate::functions::EXTRA`.
-use super::super::val::{equals, sort_cmp, Val};
+use super::super::val::{equals, sort_cmp, Key, Val};
 use super::*;
 use brainwire_core::ids::EdgeTypeId;
 use brainwire_core::temporal::Kind;
@@ -382,7 +382,10 @@ pub(super) fn call(
             Val::Str(match args.get(1) {
                 None => s.trim().to_string(),
                 Some(Val::Null) => return Ok(Val::Null),
-                Some(Val::Str(chars)) => s.trim_matches(|c| chars.contains(c)).to_string(),
+                Some(Val::Str(chars)) => {
+                    let chars: HashSet<char> = chars.chars().collect();
+                    s.trim_matches(|c| chars.contains(&c)).to_string()
+                }
                 Some(other) => return Err(type_error(name, other)),
             })
         }
@@ -533,17 +536,21 @@ pub(super) fn call(
                 return Ok(Val::List(items));
             };
             if !duplicates {
-                let mut seen: Vec<Val> = vec![];
-                new.retain(|v| {
-                    let known = items
-                        .iter()
-                        .chain(&seen)
-                        .any(|x| equals(x, v) == Some(true));
-                    if !known {
-                        seen.push(v.clone());
+                admit(ctx, items.iter().chain(&new).map(Val::bytes).sum())?;
+                let mut seen = HashSet::with_capacity(items.len());
+                for v in &items {
+                    ctx.budget.tick()?;
+                    seen.insert(Key(vec![v.clone()]));
+                }
+                let mut fresh = Vec::with_capacity(new.len());
+                for v in new {
+                    ctx.budget.tick()?;
+                    // A value that does not equal itself (null inside, NaN) is no duplicate.
+                    if seen.insert(Key(vec![v.clone()])) || equals(&v, &v) != Some(true) {
+                        fresh.push(v);
                     }
-                    !known
-                });
+                }
+                new = fresh;
             }
             admit(ctx, new.iter().map(Val::bytes).sum())?;
             items.splice(at..at, new);
