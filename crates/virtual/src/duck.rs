@@ -1496,6 +1496,11 @@ fn bind(v: &Value) -> Result<DValue, VirtualError> {
                 construct: "map parameter".into(),
             });
         }
+        Value::Temporal(_) => {
+            return Err(VirtualError::Unsupported {
+                construct: "temporal parameter".into(),
+            });
+        }
     })
 }
 

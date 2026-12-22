@@ -4,6 +4,7 @@
 use super::super::val::{equals, sort_cmp, Val};
 use super::*;
 use brainwire_core::ids::EdgeTypeId;
+use brainwire_core::temporal::Kind;
 use brainwire_store::txn::Cf;
 
 const EARTH_RADIUS_M: f64 = 6_378_140.0;
@@ -87,6 +88,7 @@ fn json(v: &Val, out: &mut String, ctx: &Context<'_, '_>) -> Result<(), ExecErro
             }
             out.push('}');
         }
+        Val::Temporal(t) => json_string(&t.to_string(), out),
         other => return Err(type_error("toJSON", other)),
     }
     if out.len() > 64 << 20 {
@@ -372,6 +374,12 @@ pub(super) fn call(
                 Val::Node(_) => "Node",
                 Val::Rel(_) => "Edge",
                 Val::Path(_) => "Path",
+                Val::Temporal(t) => match t.kind() {
+                    Some(Kind::Date) => "Date",
+                    Some(Kind::LocalTime) => "Time",
+                    Some(Kind::LocalDateTime | Kind::DateTime) => "Datetime",
+                    None => "Duration",
+                },
             }
             .into(),
         ),

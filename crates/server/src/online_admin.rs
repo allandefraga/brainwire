@@ -43,12 +43,22 @@ fn argument(message: impl Into<String>) -> EngineError {
 fn value(e: &Expr, params: &BTreeMap<String, Value>) -> Result<Value, EngineError> {
     match e {
         Expr::Literal(v) => Ok(v.clone()),
-        Expr::Param(p) => params.get(p).cloned().ok_or_else(|| {
-            error(
-                "Neo.ClientError.Statement.ParameterMissing",
-                format!("parameter ${p} is missing"),
-            )
-        }),
+        Expr::Param(p) => {
+            let value = params.get(p).ok_or_else(|| {
+                error(
+                    "Neo.ClientError.Statement.ParameterMissing",
+                    format!("parameter ${p} is missing"),
+                )
+            })?;
+            // `db.bulk.*` writes these maps as they are: the disk has no temporal types.
+            match value.temporal() {
+                Some(t) => Err(argument(format!(
+                    "a {} cannot be stored in a property: send its ISO text",
+                    t.type_name()
+                ))),
+                None => Ok(value.clone()),
+            }
+        }
         Expr::Map(items) => items
             .iter()
             .map(|(k, e)| Ok((k.clone(), value(e, params)?)))

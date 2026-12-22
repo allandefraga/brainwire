@@ -92,7 +92,7 @@ fn regex_match(text: &str, pattern: &str, ctx: &Context<'_, '_>) -> Result<bool,
     Ok(matches)
 }
 
-fn type_error(what: &str, value: &Val) -> ExecError {
+pub(super) fn type_error(what: &str, value: &Val) -> ExecError {
     ExecError::Semantic(format!("{what} does not accept {}", value.type_name()))
 }
 
@@ -114,11 +114,11 @@ pub(super) fn boolean(value: Val) -> Result<Option<bool>, ExecError> {
 
 /// Evaluate a row-independent expression (procedure arguments, SKIP, LIMIT).
 pub(super) fn constant(expr: &Expr, ctx: &Context<'_, '_>) -> Result<Value, ExecError> {
-    eval(expr, &[], ctx)?.into_value()
+    eval(expr, &[], ctx)?.into_stored()
 }
 
 /// Neo4j's error for an integer division or modulo by zero.
-fn by_zero() -> ExecError {
+pub(super) fn by_zero() -> ExecError {
     ExecError::External {
         code: "Neo.ClientError.Statement.ArithmeticError",
         message: "/ by zero".into(),
@@ -473,6 +473,7 @@ fn borrowed_property(base: &Val, name: &str, ctx: &Context<'_, '_>) -> Result<Va
         },
         Val::Node(id) => Ok(Val::from(graph::node_property(ctx, *id, name)?)),
         Val::Rel(edge) => Ok(Val::from(graph::edge_property(ctx, edge, name)?)),
+        Val::Temporal(t) => temporal::component(t, name),
         Val::Null => Ok(Val::Null),
         other => Err(semantic(format!(
             "property access needs a node, relationship or map, found {}",
@@ -486,6 +487,7 @@ pub(super) fn property(base: Val, name: &str, ctx: &Context<'_, '_>) -> Result<V
         Val::Node(id) => Val::from(graph::node_property(ctx, id, name)?),
         Val::Rel(edge) => Val::from(graph::edge_property(ctx, &edge, name)?),
         Val::Map(mut map) => map.remove(name).unwrap_or(Val::Null),
+        Val::Temporal(t) => temporal::component(&t, name)?,
         Val::Null => Val::Null,
         other => {
             return Err(semantic(format!(
@@ -761,6 +763,9 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
             let mut out = vec![a];
             out.extend(b);
             Val::List(out)
+        }
+        (op, a, b) if matches!(a, Val::Temporal(_)) || matches!(b, Val::Temporal(_)) => {
+            temporal::arith(&a, op, &b)?
         }
         (ArithOp::Add, Val::Str(a), b) => Val::Str(a + &text(&b)?),
         (ArithOp::Add, a, Val::Str(b)) => Val::Str(text(&a)? + &b),
@@ -1180,6 +1185,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             one(&args)?;
             match first() {
                 Val::Null => Val::Null,
+                Val::Temporal(t) => Val::Str(t.to_string()),
                 v @ (Val::Str(_) | Val::Int(_) | Val::Float(_) | Val::Bool(_)) => {
                     Val::Str(text(&v)?)
                 }
@@ -1469,15 +1475,14 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     Val::Node(_) => "NODE NOT NULL",
                     Val::Rel(_) => "RELATIONSHIP NOT NULL",
                     Val::Path(_) => "PATH NOT NULL",
+                    Val::Temporal(t) => temporal::value_type(t),
                 }
                 .into(),
             )
         }
         _ if crate::functions::extra(name) => return fns_parity::call(name, args, ctx),
-        _ => {
-            args.clear();
-            return Err(ExecError::Unsupported(format!("function {name}")));
-        }
+        _ => temporal::call(name, &args, ctx)?
+            .ok_or_else(|| ExecError::Unsupported(format!("function {name}")))?,
     })
 }
 

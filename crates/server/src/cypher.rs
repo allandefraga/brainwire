@@ -216,6 +216,7 @@ fn value_json(v: &Value) -> Result<Json, String> {
                 .map(|(k, v)| value_json(v).map(|v| (k.clone(), v)))
                 .collect::<Result<_, _>>()?,
         ),
+        Value::Temporal(t) => json!(t.to_string()),
     })
 }
 fn out_json(v: &Out) -> Result<Json, String> {
@@ -245,6 +246,16 @@ fn out_json(v: &Out) -> Result<Json, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn temporal_values_print_as_iso_text() {
+        use brainwire_core::temporal::{parse, parse_duration, Kind};
+        let day = Value::Temporal(parse(Kind::Date, "2026-01-10").unwrap());
+        let long = Value::Temporal(parse_duration("P1DT2H").unwrap());
+        assert_eq!(
+            value_json(&Value::List(vec![day, long])).unwrap(),
+            json!(["2026-01-10", "P1DT2H"])
+        );
+    }
     #[test]
     fn nonfinite_output_is_never_null() {
         for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {

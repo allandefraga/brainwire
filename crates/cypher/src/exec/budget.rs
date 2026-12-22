@@ -932,6 +932,9 @@ pub(super) struct Budget<'a> {
     cancellation: RefCell<Option<Arc<AtomicBool>>>,
     /// What is left of this RUN's wait for memory.
     patience: Cell<Duration>,
+    /// The instant `date()` and `datetime()` show, one for the whole query: seconds and
+    /// nanoseconds since the epoch. It lives here because every worker's budget is a fork.
+    clock: (i64, u32),
 }
 impl<'a> Budget<'a> {
     pub fn new(limits: ExecutionLimits, reservation: Option<&'a Reservation>) -> Self {
@@ -954,7 +957,11 @@ impl<'a> Budget<'a> {
                     .and_then(|reservation| reservation.pool.patience())
                     .unwrap_or_default(),
             ),
+            clock: super::temporal::wall_clock(),
         }
+    }
+    pub(super) fn clock(&self) -> (i64, u32) {
+        self.clock
     }
     /// A budget that owns its reservation, for executors outside this crate.
     fn owned(limits: ExecutionLimits, reservation: Reservation) -> Budget<'static> {
@@ -1261,6 +1268,7 @@ impl<'a> Budget<'a> {
             regex_cache: RefCell::new(RegexCache::Empty),
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
             patience: Cell::new(self.patience.get()),
+            clock: self.clock,
         }
     }
     /// Bytes retained so far (kept beyond the current row).

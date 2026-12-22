@@ -201,6 +201,55 @@ bounded Rust regex subset. Pass patterns as parameters. Java-specific
 lookaround and backreferences are unsupported. See the [regex
 contract](cypher-regex.md) for flags, memory, errors and performance limits.
 
+**Dates and times.** `date`, `localtime`, `localdatetime`, `datetime` and
+`duration` build values from ISO 8601 text, from a map of components, or from
+another value. Keep dates in the graph as ISO text and convert them in the query:
+
+```cypher
+MATCH (c:Contract)
+WHERE date(c.ends_at) >= date() AND date(c.ends_at) < date() + duration('P30D')
+RETURN c.name, duration.inDays(date(), date(c.ends_at)).days AS days_left
+ORDER BY days_left
+```
+
+- Text: `date('2026-01-10')`; a datetime text gives its date part, with `T` or a
+  space in the middle. `datetime(...)` without an offset is UTC. Text that is not a
+  date is an error, `null` gives `null`.
+- Maps: `date({year: 2026, month: 2})`, also by `week`/`dayOfWeek`,
+  `quarter`/`dayOfQuarter` or `ordinalDay`; `datetime({date: d, hour: 5, timezone:
+  '-03:00'})`; `datetime({epochMillis: n})`, `datetime.fromEpoch(s, ns)`,
+  `datetime.fromEpochMillis(ms)`; `duration({days: 1.5, hours: 2})`.
+- Now: without an argument, or as `date.transaction()` and `date.statement()`, every
+  call in one query sees the same instant, in UTC (pass an offset for another clock).
+  `date.realtime()` reads the clock each time.
+- Components: `.year .quarter .month .week .weekYear .day .dayOfWeek .dayOfQuarter
+  .ordinalDay .hour .minute .second .millisecond .microsecond .nanosecond .offset
+  .epochSeconds .epochMillis`. A duration has totals per group (`.months`, `.days`,
+  `.hours`, `.minutes`, `.seconds`) and remainders (`.monthsOfYear`,
+  `.minutesOfHour`, `.secondsOfMinute`). An unknown component is an error.
+- Arithmetic: value ± duration, duration ± duration, duration `*` or `/` number.
+  Adding months stops at the end of the month: 31 January plus `P1M` is 28 February.
+  Two dates do not subtract: use `duration.between(from, to)`, `duration.inMonths`,
+  `duration.inDays` or `duration.inSeconds`.
+- `date.truncate('month', d)`, and the same for the other three types, from
+  `millennium` to `microsecond`; a third argument sets the finer components.
+- Values of one type compare and sort in time order; across types a comparison is
+  `null`. Datetimes compare by instant, then by offset. Durations are only equal or
+  not (`P1M` has no fixed number of days); `ORDER BY`, `min` and `max` use their mean
+  length.
+- Drivers receive and send native values (`neo4j.time.Date` in Python). The CLI's
+  JSON prints ISO text.
+
+A temporal value **cannot be stored in a property** or passed to a procedure: store
+`toString(value)`. Text in `YYYY-MM-DD` form sorts in time order, so an index range
+over it works as long as every value has the same form:
+`WHERE c.ends_at < toString(date() + duration('P30D'))`. A predicate over
+`date(c.ends_at)` reads every node of the label.
+
+Years go from 0001 to 9999. Not supported: named time zones (`Europe/Paris`; use an
+offset such as `+01:00`; `UTC` is accepted), a time with an offset (`time()`), `sum`
+and `avg` of durations, and the `P2026-01-10T...` form of a duration text.
+
 **Aggregates.** `count`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`,
 `stdevp`, `percentileCont`, `percentileDisc`, with `DISTINCT` and grouping.
 `percentileDisc` retains the selected numeric input, including large integers;
@@ -250,7 +299,7 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
 
 **Not supported.** `CALL { }` subqueries, `EXISTS { }` subquery syntax (use
 `exists(pattern)` or a pattern predicate), pattern comprehensions,
-`FOREACH`, `LOAD CSV`, temporal and spatial types, and aggregates
+`FOREACH`, `LOAD CSV`, temporal properties (temporal values work in queries), spatial types, and aggregates
 inside `size()`. For shortest paths, use `CALL graph.shortestPath(...)`;
 the `shortestPath()` and `allShortestPaths()` pattern forms are unsupported.
 For indexed ranges, see [node indexes](indexes.md) and

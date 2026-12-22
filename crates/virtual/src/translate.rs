@@ -424,6 +424,7 @@ impl Tx {
             Value::Float(_) => ScalarKind::Float,
             Value::Str(_) => ScalarKind::String,
             Value::List(_) | Value::Map(_) => return unsup("list or map value"),
+            Value::Temporal(_) => return unsup("temporal value"),
         };
         Ok(Tx {
             e: E::Val(v.clone()),

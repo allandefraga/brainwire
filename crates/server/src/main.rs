@@ -22,6 +22,7 @@ mod remote_indexes;
 mod remote_memory;
 mod serve;
 mod size;
+mod temporal_pack;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

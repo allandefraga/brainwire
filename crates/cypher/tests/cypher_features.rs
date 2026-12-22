@@ -549,6 +549,11 @@ fn large_label_scans_split_across_workers_match_sequential_results() {
         run(&db, "MATCH (c:Car) WHERE c.year < 100 RETURN c.entity_id AS id ORDER BY c.year DESC, id LIMIT 2"),
         vec![vec![v("bulk1000")], vec![v("bulk10002")]]
     );
+    // Every worker reads the query's one clock.
+    assert_eq!(
+        run(&db, "MATCH (c:Car) WHERE c.year < 100 RETURN count(DISTINCT datetime()) AS n, max(date('2026-01-01') + duration({days: c.year})).day AS d"),
+        vec![vec![v(1), v(7)]]
+    );
     // A non-aggregating scan keeps sequential (id) order across chunks.
     let rows = run(&db, "MATCH (c:Car) WHERE c.year = 3 RETURN c.entity_id");
     assert_eq!(rows.len(), 8_571);

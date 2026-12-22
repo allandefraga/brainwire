@@ -1154,7 +1154,7 @@ fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<St
         Value::Str(k) => Some(k),
         Value::Int(n) => Some(n.to_string()),
         Value::Null => None,
-        Value::Bool(_) | Value::Float(_) | Value::List(_) | Value::Map(_) => {
+        Value::Bool(_) | Value::Float(_) | Value::List(_) | Value::Map(_) | Value::Temporal(_) => {
             return Err(ExecError::Semantic(format!(
                 "a link matches {}.{property}, which must be a string or an integer on every node; a node holds another type",
                 b.label
