@@ -1,10 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.45.0
 
 - **Behaviour change: comparisons chain.** `a < b < c` means `a < b AND b < c`, as in
   openCypher; it used to compare the truth value of `a < b` with `c`. `0 = (0) = 0` was
-  `false` and is `true`. Write the parentheses to keep the old reading.
+  `false` and is `true`. Write the parentheses to keep the old reading. Each operand is
+  computed once, so the middle can be `rand()` or a `COUNT { }` (on a virtual graph a
+  computed middle is refused).
+- **Behaviour change: `WITH ... LIMIT ... WHERE` filters after the limit.** It used to
+  filter first, so the limit counted only the survivors, as it does not in openCypher.
+- **`SKIP` and `LIMIT` are computed once** from constants and parameters. A variable, an
+  aggregate, `rand()`, a pattern, a subquery or any graph read there is now an error.
+- **A bad constant regular expression fails at planning,** not on the first row that
+  reaches it.
+- **Degrees and algorithms refuse a hybrid graph they would miss on.** `inDegree` and
+  `outDegree` need every type written as text and stored; `algo.*` is refused. Both used
+  to count the stored relationships only, without saying so.
+- **Pattern predicates agree with `EXISTS { }`.** A bound relationship, a null end and the
+  label and properties of a bound end are honoured.
+- **Subqueries.** `EXISTS { }`, `COUNT { }` and `COLLECT { }`, `CALL { }` and
+  `CALL (a) { }`, and pattern comprehensions. They read only what the reader can see.
+  Writes and procedures inside are refused, as is a virtual label on a hybrid graph.
+- **`shortestPath()` and `allShortestPaths()`** in an expression and in `MATCH p = ...`.
+- **Dates and durations.** `date`, `localtime`, `localdatetime`, `datetime` and `duration`
+  with components, arithmetic, `truncate` and comparison. Drivers get native values over
+  Bolt and the CLI prints ISO text.
+- **Ten `algo.*` procedures with FalkorDB's names:** `pageRank`, `BFS`, `SPpaths`,
+  `SSpaths`, `WCC`, `labelPropagation`, `betweenness`, `HarmonicCentrality`, `MSF` and
+  `maxFlow`. They run over what the reader can see and are refused above a size limit.
+- **Catalog procedures:** `db.constraints`, `db.meta.stats`, `dbms.procedures`,
+  `dbms.functions` and `db.idx.fulltext.queryNodes`.
+- **About 40 more functions and `||`.** Text, list, math, JSON, point, vector and
+  `hasLabels`, plus `pi()`, `e()` and `rand()` as known names.
+- **Label alternatives:** `MATCH (n:Person|Company)`.
+- **Limits.** A node has one label. A temporal value cannot be stored in a property
+  (store `toString(value)`). Time zones are offsets such as `-03:00`, not names. Writes
+  and procedures inside a subquery, `CALL { } IN TRANSACTIONS`, `FOREACH` and `LOAD CSV`
+  are not supported.
 
 ## 0.44.0
 
