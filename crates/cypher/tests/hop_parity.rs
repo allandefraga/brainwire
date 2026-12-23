@@ -150,7 +150,8 @@ fn compare(
             assert_eq!(*got, rows(transaction, plain), "{case}: {query}");
         }
     }
-    resources.restore_cache();
+    // It comes back an eighth at a time.
+    (0..8).for_each(|_| resources.restore_cache());
     first
 }
 

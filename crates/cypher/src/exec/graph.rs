@@ -114,7 +114,8 @@ fn bound_value<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) ->
     // the whole call it wraps and restores the previous entry when that call
     // ends (also on unwind), so a set entry points at a live value. The value
     // is unmodified because it is a RocksDB iterator's current value (not
-    // advanced inside the binding), a pinned point read, or a borrow of
+    // advanced inside the binding), a pinned point read, the copy the store
+    // keeps in memory (shared, never changed), or a borrow of
     // `Txn`'s write overlay, and the binding only holds `&Txn`: `Txn` must
     // stay free of interior mutability (compile-time check above), every
     // write taking `&mut Txn`. The pointer never crosses threads: it lives in
