@@ -259,6 +259,8 @@ pub struct BulkLoader {
     repeated_edges: HashMap<EdgeIdentity, (EdgeId, Row)>,
     /// Edge rows emitted per keyless type, to check for duplicate pairs across runs.
     keyless_rows: HashMap<u16, u64>,
+    /// A row holds a date, a time or a duration.
+    temporal: bool,
     watch: std::sync::Arc<BulkWatch>,
     files: usize,
     finished: bool,
@@ -383,6 +385,7 @@ impl Database {
             repeated_nodes: BTreeMap::new(),
             repeated_edges: HashMap::new(),
             keyless_rows: HashMap::new(),
+            temporal: false,
             watch,
             files: 0,
             finished: false,
@@ -608,6 +611,7 @@ pub struct PreparedLoad {
     keyless: Vec<String>,
     /// Ids of every relationship type of the load.
     rels: Vec<u16>,
+    temporal: bool,
     watch: std::sync::Arc<BulkWatch>,
     external: HashMap<Vec<u8>, NodeId>,
     runs: [Vec<PathBuf>; FAMILIES.len()],
@@ -698,6 +702,9 @@ impl Database {
             record["rels"] = serde_json::json!(load.rels);
         }
         let record = record.to_string();
+        if load.temporal {
+            self.ensure_temporal_format()?;
+        }
         // From here a failure leaves the store uncertain: the handle stops
         // writing until a reopen runs `recover`.
         let created = self
@@ -786,6 +793,7 @@ impl BulkLoader {
         repeated: bool,
     ) -> Result<(), BulkError> {
         check_props(props)?;
+        self.temporal |= props.values().any(|v| v.temporal().is_some());
         let acl = acl.map(encode_node_acl).transpose()?;
         let Some(l) = self.labels.get_mut(label) else {
             return Err(match self.catalog.node_type(label) {
@@ -845,6 +853,7 @@ impl BulkLoader {
         repeated: bool,
     ) -> Result<(), BulkError> {
         check_edge_props(props)?;
+        self.temporal |= props.values().any(|v| v.temporal().is_some());
         let et = self
             .catalog
             .edge_type(rel)
@@ -1068,6 +1077,7 @@ impl BulkLoader {
                 .iter()
                 .filter_map(|r| Some(self.catalog.edge_type(r)?.id.0))
                 .collect(),
+            temporal: self.temporal,
             watch: std::sync::Arc::clone(&self.watch),
             external: std::mem::take(&mut self.external),
             runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
@@ -1207,6 +1217,15 @@ mod tests {
         }
     }
 
+    fn day() -> Value {
+        Value::Temporal(brainwire_core::temporal::Temporal::Date(20_810))
+    }
+
+    fn zoned() -> Value {
+        use brainwire_core::temporal::{parse, Kind};
+        Value::Temporal(parse(Kind::DateTime, "2026-12-23T10:00[Europe/Paris]").unwrap())
+    }
+
     /// (label, key, props, acl): every property present, NULL where absent.
     fn nodes() -> Vec<(&'static str, &'static str, Props, Option<NodeAcl>)> {
         let person = |name: Value, age: Value, extra: &[(&str, Value)]| {
@@ -1230,7 +1249,7 @@ mod tests {
             (
                 "Person",
                 "p2",
-                person(Value::Null, Value::Int(40), &[("nick", s("b"))]),
+                person(Value::Null, zoned(), &[("nick", s("b")), ("born", day())]),
                 None,
             ),
             (
@@ -1260,7 +1279,7 @@ mod tests {
     /// (key, source, target, since): "e3" repeats on one pair and again on another.
     fn edges() -> Vec<(&'static str, &'static str, &'static str, Value)> {
         vec![
-            ("e1", "p1", "c1", Value::Int(2020)),
+            ("e1", "p1", "c1", day()),
             ("e3", "p3", "c2", Value::Int(1)),
             ("e2", "p2", "c1", Value::Null),
             ("e3", "p3", "c2", Value::Int(2)),

@@ -22,6 +22,15 @@
   changes; a hidden document still moves nothing.
 - **A number range with two bounds uses the property's index:** `m.created >= $a AND
   m.created < $b` read every node of the label. A range open at one end still scans.
+- **Dates, times and durations in properties.** `SET c.ends_at = date('2027-01-31')` works, on
+  nodes and relationships, inside lists and maps, from drivers, `db.bulk.*` and the Python
+  client, and every value comes back exactly, with its zone. An index on the property serves
+  `=`, `IN` and ranges (durations: `=` and `IN`). It was an error asking for ISO text.
+  **Upgrade:** nothing changes for a graph until the first of these values is committed. From
+  then on an older server refuses to open the graph (it names `temporal_values_v1`), so take a
+  backup first if you may go back. With replication, upgrade every replica before you store one:
+  an older replica refuses the write. ISO text already stored stays text and does not equal a
+  date; see [stored dates](docs/local-cypher.md) to convert it.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,

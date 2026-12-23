@@ -16,6 +16,8 @@ const MAGIC: &[u8] = b"BWAP";
 const LEDGER_PREFIX: &[u8] = b"replicated-apply/";
 const LEDGER_KEY: &[u8] = b"replicated-apply/v1";
 const VERSION: u8 = 1;
+/// Version 1 with rows that hold a date, a time or a duration.
+const TEMPORAL_VERSION: u8 = 2;
 const FAMILIES: [Cf; 11] = [
     Cf::Meta,
     Cf::Node,
@@ -120,7 +122,7 @@ type PreparedMutations<'a> = Vec<(&'a Mutation, Cf)>;
 
 impl Batch {
     fn prepare(&self, limits: ApplyLimits) -> Result<(PreparedMutations<'_>, usize), ApplyError> {
-        if self.version != VERSION {
+        if !(VERSION..=TEMPORAL_VERSION).contains(&self.version) {
             return Err(ApplyError::UnsupportedVersion(self.version));
         }
         if self.index == 0 || self.index == u64::MAX {
@@ -287,7 +289,7 @@ impl Batch {
             return Err(ApplyError::Invalid("encoding magic"));
         }
         let version = take(&mut input, 1)?[0];
-        if version != VERSION {
+        if !(VERSION..=TEMPORAL_VERSION).contains(&version) {
             return Err(ApplyError::UnsupportedVersion(version));
         }
         let index = u64::from_be_bytes(take(&mut input, 8)?.try_into().unwrap());

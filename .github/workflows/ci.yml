@@ -214,6 +214,9 @@ jobs:
       - name: Verify timeline pagination and ACL isolation
         run: python crates/server/tests/timeline_page.py --binary target/debug/brainwire
 
+      - name: Stored dates, times and durations
+        run: python crates/server/tests/stored_temporals.py --binary target/debug/brainwire
+
       - name: Verify quorum failover and identified-write recovery
         timeout-minutes: 10
         run: >-

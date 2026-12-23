@@ -1226,9 +1226,11 @@ impl<'db> Txn<'db> {
         if self.has_conflict(&st) {
             return Err(TxnError::Conflict.into());
         }
+        // A replica that cannot read these rows must refuse the batch, not store it.
+        let version = if self.stages_temporals() { 2 } else { 1 };
         let writes = std::mem::take(&mut self.writes);
         let batch = Batch {
-            version: 1,
+            version,
             index,
             mutations: writes
                 .into_iter()
@@ -1244,6 +1246,26 @@ impl<'db> Txn<'db> {
         st.release(self.registered, self.writer);
         self.done = true;
         Ok(Some(batch))
+    }
+
+    /// Whether a staged node or relationship holds a date, a time or a duration.
+    fn stages_temporals(&self) -> bool {
+        [Cf::Node, Cf::Out].into_iter().any(|cf| {
+            self.writes
+                .range((cf, Vec::new())..)
+                .take_while(|((family, _), _)| *family == cf)
+                .filter_map(|(_, value)| value.as_deref())
+                .any(|value| {
+                    let row = match cf {
+                        Cf::Node => crate::graph::split_node(value).map(|(_, row)| row),
+                        _ => Ok(value),
+                    };
+                    // A row that does not read is not this check's to report.
+                    row.is_ok_and(|row| {
+                        brainwire_core::codec::row_has_temporal(row).unwrap_or(false)
+                    })
+                })
+        })
     }
 
     /// Whether this transaction stages a node or adjacency change.
@@ -1398,6 +1420,11 @@ impl<'db> Txn<'db> {
             .is_some_and(|((cf, key), _)| crate::fulltext::is_stats_key(*cf, key))
         {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
+        }
+        // Here, not where rows are encoded: this is the one place every row passes, a replicated
+        // batch included, and a transaction that never commits must not change the format.
+        if !db.has_temporal_format() && self.stages_temporals() {
+            db.ensure_temporal_format()?;
         }
         // The staged mutations go into the batch before the committer lock:
         // a full-text build batch sorts up to 262,144 postings, and writers

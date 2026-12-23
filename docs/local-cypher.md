@@ -256,12 +256,14 @@ contract](cypher-regex.md) for flags, memory, errors and performance limits.
 
 **Dates and times.** `date`, `localtime`, `time`, `localdatetime`, `datetime` and
 `duration` build values from ISO 8601 text, from a map of components, or from
-another value. Keep dates in the graph as ISO text and convert them in the query:
+another value. A property holds them as they are:
 
 ```cypher
+MERGE (c:Contract {entity_id: 'c-1'}) SET c.ends_at = date('2027-01-31')
+
 MATCH (c:Contract)
-WHERE date(c.ends_at) >= date() AND date(c.ends_at) < date() + duration('P30D')
-RETURN c.name, duration.inDays(date(), date(c.ends_at)).days AS days_left
+WHERE c.ends_at >= date() AND c.ends_at < date() + duration('P30D')
+RETURN c.name, duration.inDays(date(), c.ends_at).days AS days_left
 ORDER BY days_left
 ```
 
@@ -312,11 +314,24 @@ ORDER BY days_left
   a named zone travels as a zoned datetime, a time as a time with an offset). The CLI's
   JSON prints ISO text.
 
-A temporal value **cannot be stored in a property** or passed to a procedure: store
-`toString(value)`. Text in `YYYY-MM-DD` form sorts in time order, so an index range
-over it works as long as every value has the same form:
-`WHERE c.ends_at < toString(date() + duration('P30D'))`. A predicate over
-`date(c.ends_at)` reads every node of the label.
+**Stored dates, times and durations.** A property of a node or a relationship takes any of
+the six types, also inside a list or a map, and gives back the same value to the nanosecond.
+An [index](indexes.md) on it serves `=`, `IN` and, except for durations, `<`, `<=`, `>` and
+`>=`.
+
+- A datetime keeps its instant and its zone, the zone by name. When the rules of a zone
+  change, a newer server shows the same instant with the new offset. If a release lacks the
+  zone, the value still reads, with its name and the offset it was written with; only
+  adding to it or truncating it is an error.
+- ISO text is another value: `c.ends_at = '2027-01-31'` is `false` for a stored date, and
+  `<` between the two is `null`. Keep one form per property. To convert text already in
+  the graph: `MATCH (c:Contract) SET c.ends_at = date(c.ends_at)`, which reads a date as
+  well as text, so it can run twice.
+- `entity_id`, the keys of a relationship and the `acl_*` properties stay text. A
+  [declared property type](typed-properties.md) has no date type: leave the property
+  undeclared. A [virtual graph](virtual-graphs.md) refuses a temporal value in a query.
+- An older server cannot read them and refuses to open the store, see
+  [durability](durability.md#rocksdb-in-one-picture).
 
 Years go from 0001 to 9999. The zone data (IANA 2026f) is inside the server; for years
 before the zones were set, a zone follows the clock of the zone it is linked to in that
@@ -375,8 +390,7 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   `CREATE` without `entity_id` generates one.
 
 **Not supported.** Writes and procedures inside a subquery, `CALL { } IN
-TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
-queries), spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
+TRANSACTIONS`, `FOREACH`, `LOAD CSV`, spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
 a pattern comprehension or a shortest path that can read a virtual label is refused,
 and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and

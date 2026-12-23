@@ -9,7 +9,7 @@ use brainwire_core::value::Value;
 
 use crate::catalog::{self, job_key, take_keys};
 use crate::db::StoreError;
-use crate::graph::{decode_edge_key, index_value, row_property, GraphError};
+use crate::graph::{decode_edge_key, index_value, row_property, temporal_bound, GraphError};
 use crate::txn::{Cf, Txn};
 
 pub(crate) const BUILD_JOB: &[u8] = b"relationship-index-build/";
@@ -597,6 +597,7 @@ pub fn visit<E: From<GraphError> + From<StoreError>>(
     }
     let range_value = |value: &Value| match value {
         Value::Str(_) | Value::Int(_) | Value::Float(_) => encoded_value(value),
+        Value::Temporal(value) => temporal_bound(value),
         _ => None,
     };
     let lo = lower.and_then(range_value);

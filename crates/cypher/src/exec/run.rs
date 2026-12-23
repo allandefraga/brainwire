@@ -2992,7 +2992,7 @@ fn anchor(
                 }
                 return Ok(());
             }
-            // Numbers: read the rows in id order, a batch at a time. A range that holds a
+            // Numbers, dates and times: read the rows in id order, a batch at a time. A range that holds a
             // large part of the label costs more by index than by a scan.
             const BATCH: usize = 16 * 1024;
             const ROW_BATCH: usize = 128;
