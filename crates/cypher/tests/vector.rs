@@ -282,10 +282,10 @@ fn a_reader_gets_the_k_nearest_visible_nodes_whatever_is_hidden() {
         .map(|id| {
             let n: usize = id[1..].parse().unwrap();
             let mut allow = vec!["all"];
-            if n % 2 == 0 {
+            if n.is_multiple_of(2) {
                 allow.push("half");
             }
-            if n % 100 == 0 {
+            if n.is_multiple_of(100) {
                 allow.push("few");
             }
             Value::Map(BTreeMap::from([
@@ -311,8 +311,8 @@ fn a_reader_gets_the_k_nearest_visible_nodes_whatever_is_hidden() {
         let n: usize = id[1..].parse().unwrap();
         match who {
             "all" => true,
-            "half" => n % 2 == 0,
-            "few" => n % 100 == 0,
+            "half" => n.is_multiple_of(2),
+            "few" => n.is_multiple_of(100),
             _ => false,
         }
     };
