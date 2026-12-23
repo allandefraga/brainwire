@@ -519,9 +519,7 @@ pub(super) fn stream(
             // The numbers of a range() are made as they are read: a long one takes no memory.
             if let Expr::Call { name, args, .. } = expr {
                 if name == "range" {
-                    let args = args.iter().map(|arg| eval(arg, &row, ctx));
-                    let (_, mut values) =
-                        super::eval::range_values(&args.collect::<Result<Vec<_>, _>>()?)?;
+                    let mut values = super::eval::range(args, &row, ctx)?;
                     return unwind(ctx, rest, row, *slot, &mut values, emit);
                 }
             }

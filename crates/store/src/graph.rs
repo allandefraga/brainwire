@@ -518,7 +518,7 @@ impl Database {
                     if id.type_id() == ty.id {
                         let (_, row) = decode_node(bytes)?;
                         if let Some(index_key) = property_value(&row, ty, field)
-                            .and_then(|value| index_key(&prefix, value, id))
+                            .and_then(|value| index_key(&prefix, value, id, true))
                         {
                             if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
                                 return Err(GraphError::IndexBackfillTooLarge);
@@ -540,6 +540,9 @@ impl Database {
         for (id, field) in rebuilt {
             if let Some(ty) = next.node_types.iter_mut().find(|ty| ty.id == id) {
                 ty.populating.retain(|f| *f != field);
+                if !ty.index_holds_infinities(&field) {
+                    ty.open_ranges.push(field);
+                }
             }
         }
         txn.put(
@@ -679,9 +682,26 @@ pub(crate) fn temporal_bound(value: &Temporal) -> Option<Vec<u8>> {
     Some(key)
 }
 
-pub(crate) fn index_key(field_prefix: &[u8], value: &Value, id: NodeId) -> Option<Vec<u8>> {
+/// [`index_value`], and the infinities when the index holds them
+/// ([`NodeType::index_holds_infinities`]). Their bits sort after those of every finite float of
+/// their sign.
+fn scalar_index_value(value: &Value, infinities: bool) -> Option<Vec<u8>> {
+    match value {
+        Value::Float(value) if infinities && value.is_infinite() => {
+            Some([b"f".as_slice(), &value.to_bits().to_be_bytes()].concat())
+        }
+        value => index_value(value),
+    }
+}
+
+pub(crate) fn index_key(
+    field_prefix: &[u8],
+    value: &Value,
+    id: NodeId,
+    infinities: bool,
+) -> Option<Vec<u8>> {
     let mut key = field_prefix.to_vec();
-    key.extend(index_value(value)?);
+    key.extend(scalar_index_value(value, infinities)?);
     put_u64(&mut key, id.0);
     Some(key)
 }
@@ -703,8 +723,9 @@ fn update_node_indexes(
 ) -> Result<(), GraphError> {
     for field in &ty.indexed {
         let prefix = index_field_prefix(ty.id, field);
-        let old_key = property_value(old, ty, field).and_then(|v| index_key(&prefix, v, id));
-        let new_key = property_value(new, ty, field).and_then(|v| index_key(&prefix, v, id));
+        let open = ty.index_holds_infinities(field);
+        let old_key = property_value(old, ty, field).and_then(|v| index_key(&prefix, v, id, open));
+        let new_key = property_value(new, ty, field).and_then(|v| index_key(&prefix, v, id, open));
         if old_key == new_key {
             continue;
         }
@@ -1729,7 +1750,7 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
     if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
         return Ok(false);
     }
-    let Some(encoded) = index_value(value) else {
+    let Some(encoded) = scalar_index_value(value, ty.index_holds_infinities(field)) else {
         return Ok(false);
     };
     let mut prefix = index_field_prefix(ty.id, field);
@@ -2001,12 +2022,34 @@ pub fn visit_entities_from<E: From<StoreError>>(
 }
 
 /// A finite number as a bound: the exact integer when it is one, and its nearest float.
-fn number_bound(value: &Value) -> Option<(Option<i64>, f64)> {
+fn number_bound(value: &Value, infinities: bool) -> Option<(Option<i64>, f64)> {
     match value {
         Value::Int(value) => Some((Some(*value), *value as f64)),
-        Value::Float(value) if value.is_finite() => Some((None, *value)),
+        Value::Float(value) if value.is_finite() || infinities && value.is_infinite() => {
+            Some((None, *value))
+        }
         _ => None,
     }
+}
+
+/// Both ends of a number range, a missing one as the infinity on its side; `None` when the
+/// index does not hold every number of the range, or it is not one of numbers.
+fn number_bounds(
+    infinities: bool,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+) -> Option<((Option<i64>, f64), (Option<i64>, f64))> {
+    let bound = |value: Option<&Value>, open: f64| match value {
+        Some(value) => number_bound(value, infinities),
+        None => infinities.then_some((None, open)),
+    };
+    if lower.is_none() && upper.is_none() {
+        return None;
+    }
+    Some((
+        bound(lower, f64::NEG_INFINITY)?,
+        bound(upper, f64::INFINITY)?,
+    ))
 }
 
 /// The index ranges (tag, first and last value, both inclusive) that hold every number
@@ -2048,9 +2091,9 @@ fn number_ranges(
 
 /// Scan a ready scalar index between two bounds (inclusive; callers re-check
 /// strict bounds) or by string prefix. Returns `false`, visiting nothing,
-/// when no ready index can answer: strings, dates and times, and numbers with two finite
-/// bounds. A number range open at one end requires a scan, because the v2 index leaves out
-/// the infinities that match it.
+/// when no ready index can answer: strings, dates and times, and numbers. An index that
+/// leaves out the infinities ([`NodeType::index_holds_infinities`]) needs two finite bounds
+/// for numbers, because an infinity matches a range open at one end.
 pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
     txn: &Txn<'_>,
     ty: &NodeType,
@@ -2084,11 +2127,11 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
         hi.push(0xFF);
         hi.extend_from_slice(&[0xFF; 9]);
         ranges.push((lo, hi));
-    } else if let (Some(lower), Some(upper)) =
-        (lower.and_then(number_bound), upper.and_then(number_bound))
+    } else if let Some((lower, upper)) =
+        number_bounds(ty.index_holds_infinities(field), lower, upper)
     {
-        // Between two finite numbers there are only finite numbers, and all of them are
-        // indexed. The query's predicate performs the exact comparisons.
+        // Every number between the two is indexed. The query's predicate performs the exact
+        // comparisons.
         for (tag, from, to) in number_ranges(lower, upper) {
             ranges.push((key(tag, &from), upper_end(key(tag, &to))));
         }
@@ -2975,9 +3018,14 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             }
             if ready {
                 for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
-                    if let Some(key) = property_value(&row, ty, field)
-                        .and_then(|v| index_key(&index_field_prefix(ty.id, field), v, id))
-                    {
+                    if let Some(key) = property_value(&row, ty, field).and_then(|v| {
+                        index_key(
+                            &index_field_prefix(ty.id, field),
+                            v,
+                            id,
+                            ty.index_holds_infinities(field),
+                        )
+                    }) {
                         if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
                             return Err(format!(
                                 "missing index entry for {}.{field} node {id:?}",
@@ -3025,8 +3073,9 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                         let id = node_id_value(tail)?;
                         let bytes = txn.get(Cf::Node, &node_key(id))?.ok_or_else(bad)?;
                         let (_, row) = decode_node(&bytes)?;
-                        let expected =
-                            property_value(&row, ty, field).and_then(|v| index_key(&prefix, v, id));
+                        let expected = property_value(&row, ty, field).and_then(|v| {
+                            index_key(&prefix, v, id, ty.index_holds_infinities(field))
+                        });
                         if id.type_id() != ty.id || expected.as_deref() != Some(key) {
                             return Err(bad());
                         }

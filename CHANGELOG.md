@@ -30,8 +30,10 @@
   the documents that hold a term of the query. Behaviour change: the scores of a restricted
   reader are measured on those documents, not on every document it can see, so their scale
   changes; a hidden document still moves nothing.
-- **A number range with two bounds uses the property's index:** `m.created >= $a AND
-  m.created < $b` read every node of the label. A range open at one end still scans.
+- **A number range uses the property's index:** `m.created >= $a` and `m.created < $b`, alone or
+  together, read every node of the label. An index made by an older version serves only a range
+  with two bounds, because it leaves out the infinities: drop it and create it again to serve
+  the others.
 - **Dates, times and durations in properties.** `SET c.ends_at = date('2027-01-31')` works, on
   nodes and relationships, inside lists and maps, from drivers, `db.bulk.*` and the Python
   client, and every value comes back exactly, with its zone. An index on the property serves

@@ -538,10 +538,8 @@ Each pattern starts from its cheapest node (the anchor), then expands:
 2. `id(n)` / `elementId(n)` equality;
 3. `entity_id` equality or `IN` (primary-key lookups), then an `entity_id`
    range or `STARTS WITH`;
-4. an indexed property with `=`, `IN`, a string range, a number range with two
-   bounds or `STARTS WITH`;
-5. a label scan (including a number range open at one end, until the scalar index
-   can prove complete coverage).
+4. an indexed property with `=`, `IN`, a range or `STARTS WITH`;
+5. a label scan.
 
 `WHERE` conjuncts run right after the step that binds their variables.
 A label scan expanded in one direction streams the adjacency column family

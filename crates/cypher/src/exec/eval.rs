@@ -1064,8 +1064,19 @@ fn str_arg<'v>(v: &'v Val, what: &str) -> Result<Option<&'v str>, ExecError> {
     }
 }
 
+/// `range(..)` of these expressions, one number at a time.
+pub(super) fn range(
+    args: &[Expr],
+    row: &[Val],
+    ctx: &Context<'_, '_>,
+) -> Result<impl Iterator<Item = Val>, ExecError> {
+    let args = args.iter().map(|arg| eval(arg, row, ctx));
+    let (_, values) = range_values(&args.collect::<Result<Vec<_>, _>>()?)?;
+    Ok(values)
+}
+
 /// How many values `range(from, to[, step])` has, and the values one by one.
-pub(super) fn range_values(args: &[Val]) -> Result<(u128, impl Iterator<Item = Val>), ExecError> {
+fn range_values(args: &[Val]) -> Result<(u128, impl Iterator<Item = Val>), ExecError> {
     let name = "range";
     arity(name, args, 2, 3)?;
     let bound = |v: &Val| match v {

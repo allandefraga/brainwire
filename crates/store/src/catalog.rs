@@ -219,6 +219,7 @@ pub fn create_index(
         .expect("checked above");
     ty.indexed.push(property.into());
     ty.populating.push(property.into());
+    ty.open_ranges.push(property.into());
     ty.index_names.insert(property.into(), name);
     store_next(txn, &mut catalog)?;
     txn.put(Cf::Meta, job_key(BUILD_JOB, &prefix), Vec::new());
@@ -266,6 +267,7 @@ pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result
         .expect("found above");
     ty.indexed.retain(|f| *f != field);
     ty.populating.retain(|f| *f != field);
+    ty.open_ranges.retain(|f| *f != field);
     ty.index_names.remove(&field);
     store_next(txn, &mut catalog)?;
     let prefix = index_field_prefix(type_id, &field);
@@ -461,8 +463,9 @@ fn build_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError
         };
         let id = node_id_value(key)?;
         let (_, row) = decode_node(&bytes)?;
+        let open = ty.index_holds_infinities(&field);
         if let Some(entry) =
-            property_value(&row, &ty, &field).and_then(|value| index_key(prefix, value, id))
+            property_value(&row, &ty, &field).and_then(|value| index_key(prefix, value, id, open))
         {
             txn.put(Cf::Idx, entry, Vec::new());
         }

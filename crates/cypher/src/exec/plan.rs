@@ -700,7 +700,14 @@ impl Planner<'_, '_, '_> {
                 vars: &self.vars,
                 ..*self.ctx
             };
-            let checked = eval::eval(e, &[], &ctx).and_then(|value| {
+            // The arguments of a range() decide whether it is right; its numbers may be many.
+            let value = match e {
+                Expr::Call { name, args, .. } if name == "range" && !boolean => {
+                    eval::range(args, &[], &ctx).map(|_| Val::Null)
+                }
+                e => eval::eval(e, &[], &ctx),
+            };
+            let checked = value.and_then(|value| {
                 if boolean {
                     eval::boolean(value).map(drop)
                 } else {

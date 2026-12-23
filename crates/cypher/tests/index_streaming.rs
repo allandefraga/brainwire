@@ -378,6 +378,80 @@ fn a_number_range_with_two_bounds_matches_the_scan() {
         }
     }
     assert!(found > 1000, "{found}");
+    for op in [">", ">=", "<", "<="] {
+        let query =
+            format!("MATCH (n:Item) WHERE n.x {op} $a RETURN n.entity_id ORDER BY n.entity_id");
+        for a in &values {
+            let params = BTreeMap::from([("a".into(), a.clone())]);
+            let got = rows(&indexed, &query, params.clone());
+            assert_eq!(got, rows(&scan, &query, params), "{op} {a:?}");
+        }
+    }
+    brainwire_store::graph::check_invariants(&indexed).unwrap();
+}
+
+/// An index built by an older version holds no infinities, and does not say so: a range open at
+/// one end still finds them. Built again, it holds them.
+#[test]
+fn an_older_index_scans_for_a_range_open_at_one_end() {
+    use brainwire_store::{graph::visit_index_range, txn::Cf};
+    let values = [Value::Int(1), Value::Float(f64::INFINITY)];
+    let (_dir, db) = setup(true, &values);
+    let served = |db: &Database| {
+        let catalog = db.catalog().unwrap().unwrap();
+        let mut found = 0;
+        let count = |_| {
+            found += 1;
+            Ok::<_, brainwire_store::graph::GraphError>(())
+        };
+        let ty = &catalog.node_types[0];
+        let lower = Some(&Value::Int(0));
+        let served = visit_index_range(&db.begin(), ty, "x", lower, None, None, count).unwrap();
+        served.then_some(found)
+    };
+    assert_eq!(served(&db), Some(2));
+
+    let mut catalog = db.catalog().unwrap().unwrap();
+    catalog.node_types[0].open_ranges.clear();
+    let mut tx = db.begin();
+    let key = tx.scan_prefix(Cf::Meta, b"catalog").unwrap().remove(0).0;
+    tx.put(Cf::Meta, key, serde_json::to_vec(&catalog).unwrap());
+    let infinity = f64::INFINITY.to_bits().to_be_bytes();
+    for (key, _) in tx.scan_prefix(Cf::Idx, &[]).unwrap() {
+        if key.windows(8).any(|part| part == infinity) {
+            tx.delete(Cf::Idx, key);
+        }
+    }
+    tx.commit().unwrap();
+    brainwire_store::graph::check_invariants(&db).unwrap();
+    assert_eq!(served(&db), None);
+    let found = || {
+        rows(
+            &db,
+            "MATCH (n:Item) WHERE n.x > 0 RETURN n.entity_id",
+            BTreeMap::new(),
+        )
+    };
+    assert_eq!(found().len(), 2);
+    // Its writes stay as that index has them.
+    execute(
+        &db,
+        "MATCH (n:Item) WHERE n.x = 1 SET n.x = -1.0 / 0.0",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    brainwire_store::graph::check_invariants(&db).unwrap();
+
+    for query in [
+        "DROP INDEX FOR (n:Item) ON (n.x)",
+        "CREATE INDEX FOR (n:Item) ON (n.x)",
+    ] {
+        execute(&db, query, &BTreeMap::new()).unwrap();
+        db.build_pending_indexes().unwrap();
+    }
+    assert_eq!(served(&db), Some(1));
+    assert_eq!(found().len(), 1);
+    brainwire_store::graph::check_invariants(&db).unwrap();
 }
 
 /// More rows than one batch: a narrow range streams, a wide one falls back to the scan, and
@@ -414,6 +488,15 @@ fn a_large_number_range_streams_or_scans() {
             )),
             int(expected.min(7))
         );
+    }
+    for (one, expected) in [
+        ("> 79990", 10),
+        ("<= 25", 25),
+        (">= 60000", 20_001),
+        ("< 9e99", 80_000),
+    ] {
+        let q = format!("MATCH (n:Item) WHERE n.x {one} RETURN count(n)");
+        assert_eq!(count(&q), int(expected), "{one}");
     }
     let mut tx = QueryTransaction::begin(&db).unwrap();
     tx.run(

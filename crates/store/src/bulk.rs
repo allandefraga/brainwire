@@ -1155,7 +1155,10 @@ fn emit_node(
     }
     for field in &ty.indexed {
         let prefix = index_field_prefix(ty.id, field);
-        if let Some(k) = property_value(row, ty, field).and_then(|v| index_key(&prefix, v, id)) {
+        let open = ty.index_holds_infinities(field);
+        if let Some(k) =
+            property_value(row, ty, field).and_then(|v| index_key(&prefix, v, id, open))
+        {
             sorters[IDX].put(&k, &[]);
         }
     }
