@@ -334,7 +334,8 @@ fn visibility_precharges_acl_and_full_record_paths_keep_node_guards() {
     assert!(
         matches!(error,graph::GraphError::UnknownLabel(ref value) if value=="document guard sentinel")
     );
-    assert_eq!(attempts, vec![0, node_estimate]);
+    // The ACL row alone; the payload is not decoded to learn that it is no document.
+    assert_eq!(attempts, vec![0, acl_estimate]);
     assert_eq!(
         graph::node_visible_with_control::<graph::GraphError>(
             &tx,
@@ -438,16 +439,15 @@ fn null_heavy_node_and_acl_private_error_are_guarded_without_secret_leak() {
     ));
     let mut document_policy = policy();
     document_policy.knowledge_grants = Some(vec![]);
-    assert!(matches!(
-        graph::node_visible_with_control::<graph::GraphError>(
-            &tx,
-            &catalog,
-            node,
-            &document_policy,
-            guard,
-        ),
-        Err(graph::GraphError::UnknownLabel(_))
-    ));
+    // Nor does a policy with document grants, which reads one field of the node.
+    assert!(!graph::node_visible_with_control::<graph::GraphError>(
+        &tx,
+        &catalog,
+        node,
+        &document_policy,
+        guard,
+    )
+    .unwrap());
     drop(tx);
     let mut broken = db.begin();
     let mut bytes = vec![1];
