@@ -567,3 +567,85 @@ fn large_label_scans_split_across_workers_match_sequential_results() {
         vec![vec![v("Ana"), v(8_571)]]
     );
 }
+
+/// openCypher TCK, ReturnOrderBy6 and WithOrderBy4: ORDER BY reads the projected names beside
+/// an aggregate.
+#[test]
+fn order_by_mixes_a_projected_name_with_an_aggregate() {
+    let (_dir, db) = setup();
+    let want = vec![vec![v(25), v(2)], vec![v(31), v(1)], vec![v(40), v(1)]];
+    for q in [
+        "MATCH (p:Person) RETURN p.age AS age, count(*) AS n ORDER BY age + count(*)",
+        "MATCH (p:Person) WITH p.age AS age, count(*) AS n ORDER BY age, age + count(p.name) RETURN age, n",
+        "MATCH (p:Person) RETURN p.age AS age, count(*) AS n ORDER BY n * 0 + count(*) * 0 + age",
+    ] {
+        assert_eq!(run(&db, q), want, "{q}");
+    }
+    // Beside an aggregate in a column, the name of another column is still unknown.
+    assert!(execute(
+        &db,
+        "MATCH (p:Person) RETURN p.age AS age, age + count(*) AS n",
+        &BTreeMap::new()
+    )
+    .is_err());
+}
+
+/// openCypher TCK, Precedence1 to 4 and Comparison2.
+#[test]
+fn predicates_before_comparisons_and_nan_against_numbers() {
+    let (_dir, db) = setup();
+    for (text, want) in [
+        ("false = true IS NULL", "true"),
+        ("(false = true) IS NULL", "false"),
+        ("[1, 2] = [3, 4] IN [[3, 4], false]", "false"),
+        ("null IS NOT NULL = null IS NULL", "false"),
+        ("0.0 / 0.0 > 1", "false"),
+        ("0.0 / 0.0 <= 1.5", "false"),
+        ("1 >= 0.0 / 0.0", "false"),
+        ("0.0 / 0.0 < 0.0 / 0.0", "false"),
+        ("NOT 0.0 / 0.0 > 1", "true"),
+        ("0.0 / 0.0 > null", "null"),
+        ("0.0 / 0.0 > 'a'", "null"),
+    ] {
+        let got = run(&db, &format!("RETURN toString({text}) AS x"));
+        let want = match want {
+            "null" => Out::Value(Value::Null),
+            text => Out::Value(Value::Str(text.into())),
+        };
+        assert_eq!(got, vec![vec![want]], "{text}");
+    }
+}
+
+/// openCypher TCK, Create1, Merge1, Delete1, Delete5, Match3 and Match6: a query that can never
+/// mean anything is refused before it reads a row, and changes nothing.
+#[test]
+fn a_name_bound_twice_and_a_delete_of_a_computed_value_are_refused() {
+    let (_dir, db) = setup();
+    let count = |q: &str| run(&db, q);
+    let nodes = count("MATCH (n) RETURN count(n)");
+    let edges = count("MATCH ()-[r]->() RETURN count(r)");
+    for q in [
+        "MATCH (a:Person) CREATE (a)",
+        "MATCH (a:Person) MERGE (a)",
+        "CREATE (n:Person {entity_id:'x1'}) CREATE (n {})-[:OWNS]->(n) CREATE (n)",
+        "MATCH (p:Person), (c:Car) CREATE p = (p)-[:OWNS]->(c)",
+        "MATCH (n:Person) DELETE n:Person",
+        "MATCH (n:Person) DELETE 1 + 1",
+        "MATCH (n:Person) DETACH DELETE NOT n.age",
+        "MATCH (a)-[r]->()-[r]->(b) RETURN r",
+        "MATCH (a)-[r]->(b), (c)-[r]->(d) RETURN r",
+        "MATCH p = (p:Person)-[]-() RETURN p",
+        "MATCH p = (:Person)-[p]-() RETURN p",
+        "MATCH p = (:Person)-->(), p = (:Car) RETURN p",
+    ] {
+        let error = execute(&db, q, &BTreeMap::new()).err();
+        assert!(error.is_some(), "{q}");
+    }
+    assert_eq!(count("MATCH (n) RETURN count(n)"), nodes);
+    assert_eq!(count("MATCH ()-[r]->() RETURN count(r)"), edges);
+    // A relationship from an earlier clause can still be read again.
+    assert_eq!(
+        count("MATCH (a:Person)-[r:KNOWS]->(b) MATCH (a)-[r]->(b) RETURN count(r)"),
+        vec![vec![v(3)]]
+    );
+}

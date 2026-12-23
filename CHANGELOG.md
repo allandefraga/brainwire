@@ -13,6 +13,17 @@
   at start. After `docker update --memory` the server kept refusing by the old one and the
   log did not say why; it now gives the process's memory, the ceiling and the memory
   detected now, and asks for a restart.
+- **Behaviour change: `IS NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~`
+  are read before a comparison,** as in openCypher. `a = b IS NULL` means `a = (b IS NULL)`
+  and `a = b IN c` means `a = (b IN c)`; both used to group the comparison first and could
+  answer the opposite. Write the parentheses to keep the old reading.
+- **Behaviour change: NaN against a number is `false`** for `<`, `<=`, `>` and `>=`, stored
+  and virtual. It was `null`, so `NOT x.score > 1` now keeps a row whose score is NaN.
+- **`ORDER BY` reads the projected names beside an aggregate:**
+  `RETURN p.age AS age, count(*) AS n ORDER BY age + count(*)` was refused.
+- **Queries that can never mean anything are refused before they read a row:** a node or path
+  variable bound twice (`MATCH (a) CREATE (a)`, `MATCH p = (p)-->()`), one relationship
+  variable used twice in one `MATCH`, and `DELETE` of a computed value.
 
 ## 0.45.0
 

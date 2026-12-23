@@ -608,8 +608,17 @@ pub(super) fn cmp(a: &Val, op: CmpOp, b: &Val) -> Option<bool> {
         CmpOp::Eq => equals(a, b),
         CmpOp::Ne => equals(a, b).map(|eq| !eq),
         _ => {
-            // Lists compare element-wise; other cross-type comparisons are unknown.
-            let ord = compare(a, b)?;
+            // Lists compare element-wise; other cross-type comparisons are unknown. NaN is a
+            // number that orders against no number: false, not unknown.
+            let numbers = |a: &Val, b: &Val| {
+                matches!(
+                    (a, b),
+                    (Val::Int(_) | Val::Float(_), Val::Int(_) | Val::Float(_))
+                )
+            };
+            let Some(ord) = compare(a, b) else {
+                return numbers(a, b).then_some(false);
+            };
             Some(match op {
                 CmpOp::Lt => ord.is_lt(),
                 CmpOp::Le => ord.is_le(),

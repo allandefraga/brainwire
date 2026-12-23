@@ -929,6 +929,25 @@ impl Planner<'_, '_, '_> {
                 Clause::Delete { detach, targets } => {
                     for target in targets {
                         self.expr(target, &scope, false)?;
+                        if matches!(
+                            target,
+                            Expr::HasLabels(..)
+                                | Expr::Arith(..)
+                                | Expr::Neg(_)
+                                | Expr::Not(_)
+                                | Expr::And(..)
+                                | Expr::Or(..)
+                                | Expr::Xor(..)
+                                | Expr::Cmp(..)
+                                | Expr::Chain(..)
+                                | Expr::IsNull(..)
+                                | Expr::In(..)
+                                | Expr::Text(..)
+                        ) {
+                            return Err(semantic(
+                                "DELETE takes nodes, relationships and paths, not a computed value",
+                            ));
+                        }
                     }
                     ops.push(Op::Delete {
                         detach: *detach,
@@ -1134,6 +1153,9 @@ impl Planner<'_, '_, '_> {
                     ));
                 }
                 let var = pat.var.as_ref().expect("bound var");
+                if pattern.hops.is_empty() {
+                    return Err(semantic(format!("variable {var} is already bound")));
+                }
                 if scope.get(var) != Some(&Kind::Node) && scope.get(var) != Some(&Kind::Any) {
                     return Err(semantic(format!("{var} is not a bound node")));
                 }
@@ -1202,6 +1224,13 @@ impl Planner<'_, '_, '_> {
                 direction: rel.direction,
                 props: rel.props.clone(),
             });
+        }
+        if let Some(name) = pattern
+            .path
+            .as_ref()
+            .filter(|name| scope.contains_key(*name))
+        {
+            return Err(semantic(format!("variable {name} is already bound")));
         }
         let path = pattern.path.as_ref().map(|name| {
             scope.insert(name.clone(), Kind::Path);
@@ -1302,7 +1331,10 @@ impl Planner<'_, '_, '_> {
                             "ORDER BY can only use an aggregate when RETURN or WITH has one",
                         ));
                     };
-                    let grouping = Grouping::new(&items, scope);
+                    let grouping = Grouping {
+                        projected: true,
+                        ..Grouping::new(&items, scope)
+                    };
                     self.extract_aggregates(sort.expr.clone(), &mut agg.aggs, &grouping)?
                 }
                 None => {
@@ -1576,6 +1608,7 @@ impl Planner<'_, '_, '_> {
         scope: &mut Scope,
     ) -> Result<MatchPlan, ExecError> {
         let before = scope.clone();
+        let mut rels = BTreeSet::new();
         // Bind every pattern variable into the scope first, checking kinds.
         for pattern in patterns {
             let declare =
@@ -1603,10 +1636,16 @@ impl Planner<'_, '_, '_> {
                     Kind::Rel
                 };
                 declare(&rel.var, kind, scope)?;
+                // One MATCH never uses a relationship twice: such a pattern has no rows, ever.
+                if let Some(name) = rel.var.as_ref().filter(|name| !rels.insert(*name)) {
+                    return Err(semantic(format!(
+                        "relationship variable {name} is used twice in one MATCH"
+                    )));
+                }
                 declare(&node.var, Kind::Node, scope)?;
             }
             if let Some(path) = &pattern.path {
-                if before.contains_key(path) {
+                if scope.contains_key(path) {
                     return Err(semantic(format!("variable {path} is already bound")));
                 }
                 scope.insert(path.clone(), Kind::Path);
@@ -2119,6 +2158,8 @@ struct Grouping<'a> {
     items: &'a [ReturnItem],
     scope: &'a Scope,
     locals: Vec<String>,
+    /// ORDER BY, where the names of the columns can be read too.
+    projected: bool,
 }
 
 impl<'a> Grouping<'a> {
@@ -2127,6 +2168,7 @@ impl<'a> Grouping<'a> {
             items,
             scope,
             locals: vec![],
+            projected: false,
         }
     }
     fn with<const N: usize>(&self, names: [&String; N]) -> Self {
@@ -2140,6 +2182,11 @@ impl<'a> Grouping<'a> {
         free_vars(expr, &mut free);
         if free.is_empty() || free.iter().any(|name| self.locals.contains(name)) {
             return None;
+        }
+        if let Expr::Var(name) = expr {
+            if self.projected && self.items.iter().any(|item| item.name() == name) {
+                return Some(name.clone());
+            }
         }
         self.items
             .iter()

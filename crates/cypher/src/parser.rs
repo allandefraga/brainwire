@@ -1177,30 +1177,39 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_cmp(&mut self) -> Result<ParsedExpr, ParseError> {
-        let mut left = self.parse_additive()?;
+        let left = self.parse_additive()?;
+        let mut left = self.parse_predicates(left)?;
         // Whether `left` is a comparison the next operator continues (`a < b < c`).
         let mut linked = false;
         loop {
             let offset = self.current_span().0;
             let op = match self.peek() {
-                Tok::Eq => Some(CmpOp::Eq),
-                Tok::Ne => Some(CmpOp::Ne),
-                Tok::Lt => Some(CmpOp::Lt),
-                Tok::Le => Some(CmpOp::Le),
-                Tok::Gt => Some(CmpOp::Gt),
-                Tok::Ge => Some(CmpOp::Ge),
-                _ => None,
+                Tok::Eq => CmpOp::Eq,
+                Tok::Ne => CmpOp::Ne,
+                Tok::Lt => CmpOp::Lt,
+                Tok::Le => CmpOp::Le,
+                Tok::Gt => CmpOp::Gt,
+                Tok::Ge => CmpOp::Ge,
+                _ => break,
             };
-            if let Some(op) = op {
-                self.advance();
-                let right = self.parse_additive()?;
-                left = self.link(left, linked, op, right, offset)?;
-                linked = true;
-                continue;
-            }
-            if std::mem::take(&mut linked) {
-                left.expr = split_chain(left.expr);
-            }
+            self.advance();
+            let right = self.parse_additive()?;
+            let right = self.parse_predicates(right)?;
+            left = self.link(left, linked, op, right, offset)?;
+            linked = true;
+        }
+        if linked {
+            left.expr = split_chain(left.expr);
+        }
+        Ok(left)
+    }
+
+    /// `IS NULL`, `IN`, the text operators and `=~` after an operand. They bind tighter than a
+    /// comparison: `a = b IS NULL` is `a = (b IS NULL)`. Out of line, as `link` is.
+    #[inline(never)]
+    fn parse_predicates(&mut self, mut left: ParsedExpr) -> Result<ParsedExpr, ParseError> {
+        loop {
+            let offset = self.current_span().0;
             if self.check_keyword("IS") {
                 self.advance();
                 let negated = self.eat_keyword("NOT");
@@ -2020,6 +2029,31 @@ mod tests {
         assert!(matches!(items[2], Expr::Slice(_, Some(_), None)));
         assert!(matches!(items[3], Expr::Slice(_, None, Some(_))));
         assert!(matches!(items[5], Expr::Cmp(_, CmpOp::Ne, _)));
+    }
+
+    /// openCypher TCK, Precedence1 to 4: null, list and text predicates before comparisons.
+    #[test]
+    fn predicates_bind_tighter_than_comparisons() {
+        let item = |text: &str| {
+            let q = parse(&format!("RETURN {text}")).unwrap();
+            format!("{:?}", only_return(&q).items[0].expr)
+        };
+        for (plain, grouped) in [
+            ("a = b IS NULL", "a = (b IS NULL)"),
+            ("a IS NULL = b IS NOT NULL", "(a IS NULL) = (b IS NOT NULL)"),
+            ("a <> b IN c", "a <> (b IN c)"),
+            ("a IN b = c", "(a IN b) = c"),
+            ("a = b STARTS WITH c", "a = (b STARTS WITH c)"),
+            ("a = b ENDS WITH c", "a = (b ENDS WITH c)"),
+            ("a = b CONTAINS c", "a = (b CONTAINS c)"),
+            ("a = b =~ c", "a = (b =~ c)"),
+            ("a < b < c IS NULL", "a < b < (c IS NULL)"),
+            ("a + b IN c", "(a + b) IN c"),
+            ("NOT a IN b", "NOT (a IN b)"),
+        ] {
+            assert_eq!(item(plain), item(grouped), "{plain}");
+        }
+        assert_ne!(item("a = b IS NULL"), item("(a = b) IS NULL"));
     }
 
     #[test]

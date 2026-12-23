@@ -2836,7 +2836,7 @@ impl<'a> Cx<'a> {
         if plain {
             return Tx::boolean(bin(o, l, r));
         }
-        // NaN equals nothing, itself included, and orders against nothing: null, as in the
+        // NaN equals nothing, itself included, and orders against no number: false, as in the
         // stored engine (DuckDB takes it as equal to itself and above every number). A null
         // operand still gives null. The comparison stays a conjunct a source can still use.
         let isnan = |x: &SqlExpr| call("isnan", vec![x.clone()]);
@@ -2871,11 +2871,18 @@ impl<'a> Cx<'a> {
                 true,
                 std::iter::once(bin(o, l, r)).chain(not_nans).collect(),
             ),
-            _ => SqlExpr::Case {
-                operand: None,
-                whens: vec![(any_nan, SqlExpr::Null)],
-                else_: Some(bx(bin(o, l, r))),
-            },
+            _ => {
+                let known = [
+                    any_nan,
+                    SqlExpr::IsNull(bx(l.clone()), true),
+                    SqlExpr::IsNull(bx(r.clone()), true),
+                ];
+                SqlExpr::Case {
+                    operand: None,
+                    whens: vec![(fold(BinOp::And, true, known.into()), SqlExpr::Bool(false))],
+                    else_: Some(bx(bin(o, l, r))),
+                }
+            }
         })
     }
 

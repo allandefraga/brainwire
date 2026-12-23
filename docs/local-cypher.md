@@ -178,6 +178,9 @@ expression cannot hold an aggregate.
 map projection, list indexing and slicing, `+ - * / % ^` on numbers, strings
 and lists, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IN`, `XOR`, `n:Label`,
 `IS [NOT] NULL`, parameters and three-valued logic.
+`IS NULL`, `IN`, the text operators and `=~` are read before `=`, `<>`, `<` and `>`:
+`a = b IN c` is `a = (b IN c)`. Against a number, NaN gives `true` for `<>` and
+`false` for every other comparison.
 
 **Subqueries.** A subquery runs once per row and reads that row's variables.
 
