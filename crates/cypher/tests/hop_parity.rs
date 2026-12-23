@@ -67,7 +67,7 @@ fn stamp(db: &Database, label: &str, id: usize, reader: &str) {
 fn relate(from: u64, to: u64, w: u64) -> String {
     let kind = if from % 3 == 2 && to % 3 == 2 {
         return "RETURN 1".into();
-    } else if to % 3 != 2 && w % 3 == 0 {
+    } else if to % 3 != 2 && w.is_multiple_of(3) {
         "S"
     } else {
         "R"
