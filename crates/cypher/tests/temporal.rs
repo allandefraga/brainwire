@@ -122,13 +122,25 @@ fn constructors_read_text_maps_and_other_values() {
                 "use datetime()",
             ),
             (
-                "RETURN datetime('2026-01-10T10:00:00[America/Sao_Paulo]')",
-                "fixed offset",
+                "RETURN datetime('2026-01-10T10:00:00[America/Nowhere]')",
+                "unknown time zone",
             ),
             (
-                "RETURN datetime({year: 2026, timezone: 'America/Sao_Paulo'})",
-                "fixed offset",
+                "RETURN datetime({year: 2026, timezone: 'Sao_Paulo'})",
+                "unknown time zone",
             ),
+            ("RETURN date({timezone: 'x'})", "unknown time zone"),
+            (
+                "RETURN datetime({year: 2026, timezone: 3})",
+                "does not accept integer",
+            ),
+            (
+                "RETURN time('10:00[Europe/Paris]')",
+                "not a named time zone",
+            ),
+            ("RETURN time({hour: 1, foo: 5})", "no foo"),
+            ("RETURN time(date())", "needs a time"),
+            ("RETURN time('10:00+19:00')", "from -18:00 to +18:00"),
             (
                 "RETURN datetime.fromEpoch(9223372036854775807, 0)",
                 "out of range",
@@ -167,7 +179,7 @@ fn components_types_and_text() {
             ("[x IN [datetime('2026-01-31T13:14:15.123456789-03:30')] | [x.hour, x.minute, x.second, x.millisecond, x.microsecond, x.nanosecond, x.timezone, x.offset, x.offsetMinutes, x.offsetSeconds, x.epochSeconds, x.epochMillis]]", "13 14 15 123 123456 123456789 -03:30 -03:30 -210 -12600 1769877855 1769877855123"),
             ("[x IN [duration('P14M8DT90M1.5S')] | [x.years, x.quarters, x.months, x.weeks, x.days, x.hours, x.minutes, x.seconds, x.milliseconds, x.monthsOfYear, x.daysOfWeek, x.minutesOfHour, x.secondsOfMinute, x.millisecondsOfSecond]]", "1 4 14 1 8 1 90 5401 5401500 2 1 30 1 500"),
             ("date('2026-01-31').YEAR", "2026"),
-            ("[valueType(date()), valueType(localtime()), valueType(localdatetime()), valueType(datetime()), valueType(duration('P1D'))]", "DATE NOT NULL LOCAL TIME NOT NULL LOCAL DATETIME NOT NULL ZONED DATETIME NOT NULL DURATION NOT NULL"),
+            ("[valueType(date()), valueType(localtime()), valueType(time()), valueType(localdatetime()), valueType(datetime()), valueType(duration('P1D'))]", "DATE NOT NULL LOCAL TIME NOT NULL ZONED TIME NOT NULL LOCAL DATETIME NOT NULL ZONED DATETIME NOT NULL DURATION NOT NULL"),
             ("toString(datetime('2026-01-31T10:00+00:00'))", "2026-01-31T10:00:00Z"),
             ("toStringOrNull(duration('PT90M'))", "PT1H30M"),
         ],
@@ -311,6 +323,109 @@ fn comparison_grouping_and_order() {
     assert_eq!(
         mixed.join(" "),
         "1 2026-01-01T00:00:00Z 2026-01-01T00:00:00 2026-01-01 10:00:00 P1D P1M a true 1 null"
+    );
+}
+
+#[test]
+fn a_time_of_day_with_an_offset() {
+    let (_dir, db) = database();
+    check(
+        &db,
+        &[
+            ("time('21:40:32.142+0100')", "21:40:32.142+01:00"),
+            ("time({hour: 12, minute: 31, timezone: '+01:00'})", "12:31:00+01:00"),
+            ("time({hour: 12})", "12:00:00Z"),
+            ("time(localtime('12:31:14.5'))", "12:31:14.5Z"),
+            ("time({time: localtime('12:31'), timezone: '+05:00'})", "12:31:00+05:00"),
+            ("time({time: time('12:31+01:00'), timezone: '+05:00'})", "16:31:00+05:00"),
+            ("time({time: time('12:31+01:00'), second: 42})", "12:31:42+01:00"),
+            ("time(datetime('2026-01-10T12:00-03:00'))", "12:00:00-03:00"),
+            ("time(datetime('2026-01-10T12:00[Europe/Stockholm]'))", "12:00:00+01:00"),
+            ("datetime({date: date('2026-01-10'), time: time('12:00+02:00')})", "2026-01-10T12:00:00+02:00"),
+            ("localtime(time('12:31:14+05:00'))", "12:31:14"),
+            ("time.truncate('hour', time('12:31:14.5+01:00'))", "12:00:00+01:00"),
+            ("time.truncate('day', datetime('2026-01-10T12:00-03:00'))", "00:00:00-03:00"),
+            ("time.truncate('minute', time('12:31:14+01:00'), {second: 9, timezone: '+05:00'})", "12:31:09+05:00"),
+            ("time('23:00+01:00') + duration('PT2H')", "01:00:00+01:00"),
+            ("time('01:00Z') - duration({minutes: 90})", "23:30:00Z"),
+            ("duration.between(time('14:30'), time('16:30+01:00'))", "PT1H"),
+            ("duration.inSeconds(date('1984-10-11'), time('16:30+01:00'))", "PT16H30M"),
+            ("[x IN [time('12:31:14.5-03:30')] | [x.hour, x.minute, x.nanosecond, x.timezone, x.offset, x.offsetMinutes, x.offsetSeconds]]", "12 31 500000000 -03:30 -03:30 -210 -12600"),
+            ("toString(time('10:00+01:00'))", "10:00:00+01:00"),
+            ("time('10:00+01:00') < time('09:35:14Z')", "true"),
+            ("time('10:00+01:00') = time('09:00Z')", "false"),
+            ("time('09:00Z') = time('09:00+00:00')", "true"),
+            ("time('09:00Z') = localtime('09:00')", "false"),
+            ("valueType(time.transaction('-03:00'))", "ZONED TIME NOT NULL"),
+            ("time.transaction('+05:30') = time.statement('+05:30')", "true"),
+            ("time(null)", "null"),
+            ("time.truncate('hour', null)", "null"),
+            ("time({timezone: '+02:00'}).offset", "+02:00"),
+            ("time({timezone: 'America/Sao_Paulo'}).offset", "-03:00"),
+            ("time.realtime('+02:00').offset", "+02:00"),
+        ],
+    );
+    // By instant, then offset: 10:00+01:00 sorts before 09:30Z and after 08:30Z.
+    let got = rows(
+        &db,
+        "UNWIND [time('09:30Z'), time('10:00+01:00'), time('08:30Z')] AS t RETURN t ORDER BY t",
+    );
+    let order: Vec<_> = got.iter().map(|r| text(&r[0])).collect();
+    assert_eq!(order, ["08:30:00Z", "10:00:00+01:00", "09:30:00Z"]);
+}
+
+#[test]
+fn named_time_zones() {
+    let (_dir, db) = database();
+    check(
+        &db,
+        &[
+            ("datetime({year: 2026, month: 1, day: 10, hour: 10, timezone: 'America/Sao_Paulo'})", "2026-01-10T10:00:00-03:00[America/Sao_Paulo]"),
+            ("datetime('2026-01-10T10:00:00[America/Sao_Paulo]')", "2026-01-10T10:00:00-03:00[America/Sao_Paulo]"),
+            ("datetime('2026-01-10T10:00:00-03:00[America/Sao_Paulo]')", "2026-01-10T10:00:00-03:00[America/Sao_Paulo]"),
+            // The same instant on another clock.
+            ("datetime({datetime: datetime('2026-01-10T10:00:00Z'), timezone: 'America/Sao_Paulo'})", "2026-01-10T07:00:00-03:00[America/Sao_Paulo]"),
+            ("datetime('2026-01-10T13:00:00Z') = datetime({datetime: datetime('2026-01-10T13:00:00Z'), timezone: 'America/Sao_Paulo'})", "false"),
+            ("datetime('2026-01-10T10:00:00[America/Sao_Paulo]') = datetime('2026-01-10T10:00:00[America/Sao_Paulo]')", "true"),
+            ("datetime('2026-01-10T13:00:00Z') < datetime('2026-01-10T10:00:01[America/Sao_Paulo]')", "true"),
+            // The clock skips 02:00 to 03:00 on 10 March 2024 in New York, and shows 01:00 twice on 3 November.
+            ("datetime({year: 2024, month: 3, day: 10, hour: 2, minute: 30, timezone: 'America/New_York'})", "2024-03-10T03:30:00-04:00[America/New_York]"),
+            ("datetime({year: 2024, month: 11, day: 3, hour: 1, minute: 30, timezone: 'America/New_York'})", "2024-11-03T01:30:00-04:00[America/New_York]"),
+            ("datetime('2024-11-03T01:30:00-05:00[America/New_York]')", "2024-11-03T01:30:00-05:00[America/New_York]"),
+            ("datetime({datetime: datetime('2024-11-03T01:30:00-05:00[America/New_York]'), minute: 45})", "2024-11-03T01:45:00-05:00[America/New_York]"),
+            // A day moves the clock and 24 hours the instant; the zone stays and the offset follows.
+            ("datetime('2024-03-09T12:00[America/New_York]') + duration('P1D')", "2024-03-10T12:00:00-04:00[America/New_York]"),
+            ("datetime('2024-03-09T12:00[America/New_York]') + duration('PT24H')", "2024-03-10T13:00:00-04:00[America/New_York]"),
+            ("datetime('2024-03-10T12:00[America/New_York]') - duration('P1M')", "2024-02-10T12:00:00-05:00[America/New_York]"),
+            ("datetime.truncate('day', datetime('2024-03-10T12:31[America/New_York]'))", "2024-03-10T00:00:00-05:00[America/New_York]"),
+            ("datetime.truncate('hour', datetime('2024-03-10T12:31-01:00'), {timezone: 'America/New_York'})", "2024-03-10T12:00:00-04:00[America/New_York]"),
+            ("datetime.truncate('year', date('2026-05-05'), {timezone: 'America/Sao_Paulo'})", "2026-01-01T00:00:00-03:00[America/Sao_Paulo]"),
+            ("datetime.transaction('America/Sao_Paulo').timezone", "America/Sao_Paulo"),
+            ("datetime.statement('America/Sao_Paulo').offsetMinutes", "-180"),
+            ("datetime.realtime('Asia/Kolkata').offset", "+05:30"),
+            ("datetime({timezone: 'Asia/Kolkata'}).offset", "+05:30"),
+            ("localtime({timezone: 'Asia/Kolkata'}) = localtime(datetime({timezone: 'Asia/Kolkata'}))", "true"),
+            ("localdatetime.transaction('Asia/Kolkata') = localdatetime(datetime.transaction('Asia/Kolkata'))", "true"),
+            ("date({timezone: 'Pacific/Kiritimati'}) >= date({timezone: 'Etc/GMT+12'})", "true"),
+            ("date.transaction('America/Sao_Paulo') = date(datetime.transaction('America/Sao_Paulo'))", "true"),
+            ("datetime({timezone: 'America/Sao_Paulo'}).timezone", "America/Sao_Paulo"),
+            ("datetime('2026-01-10T10:00:00[America/Sao_Paulo]').timezone", "America/Sao_Paulo"),
+            ("datetime('2026-01-10T10:00:00-03:00').timezone", "-03:00"),
+            ("datetime({epochSeconds: 1767225600, timezone: 'America/Sao_Paulo'})", "2025-12-31T21:00:00-03:00[America/Sao_Paulo]"),
+            ("toString(datetime('2026-01-10T10:00:00[America/Sao_Paulo]'))", "2026-01-10T10:00:00-03:00[America/Sao_Paulo]"),
+            ("valueType(datetime('2026-01-10T10:00:00[America/Sao_Paulo]'))", "ZONED DATETIME NOT NULL"),
+            ("duration.inSeconds(datetime({year: 2017, month: 10, day: 29, hour: 0, timezone: 'Europe/Stockholm'}), localdatetime('2017-10-29T04:00'))", "PT5H"),
+            ("duration.between(datetime('2017-10-28T23:00+02:00[Europe/Stockholm]'), datetime('2017-10-29T04:00+01:00[Europe/Stockholm]'))", "PT6H"),
+            ("datetime({date: date('2026-01-10'), timezone: 'America/Sao_Paulo'})", "2026-01-10T00:00:00-03:00[America/Sao_Paulo]"),
+            // A time of another zone is read on the date it lands on, then moved: Stockholm is at
+            // +02:00 in March 1984 and +01:00 in October.
+            ("datetime({year: 1984, month: 10, day: 11, time: time('12:31+01:00'), second: 42, timezone: 'Pacific/Honolulu'})", "1984-10-11T01:31:42-10:00[Pacific/Honolulu]"),
+            ("datetime({year: 1984, month: 3, day: 28, time: datetime('1984-10-11T12:00[Europe/Stockholm]'), timezone: 'Pacific/Honolulu'})", "1984-03-28T00:00:00-10:00[Pacific/Honolulu]"),
+            ("datetime({year: 1984, month: 10, day: 11, time: localtime('12:31'), timezone: 'Pacific/Honolulu'})", "1984-10-11T12:31:00-10:00[Pacific/Honolulu]"),
+            // Offsets with seconds, as the zones had them before 1900.
+            ("time({hour: 12, minute: 34, second: 56, timezone: '+02:05:59'})", "12:34:56+02:05:59"),
+            ("datetime('1818-07-21T21:40:32.142[Europe/Stockholm]')", "1818-07-21T21:40:32.142+00:53:28[Europe/Stockholm]"),
+        ],
     );
 }
 

@@ -1,12 +1,16 @@
 //! Temporal values of a running query: dates, times, datetimes and durations.
 //!
 //! They are never written to disk (the row format has no tag for them): a property keeps ISO
-//! text. The calendar is the proleptic Gregorian one, years 0001 to 9999; an offset is fixed
-//! (`+03:00`), there is no time zone database. All arithmetic is checked: a value out of range
-//! is an error message, never a wrap or a panic.
+//! text. The calendar is the proleptic Gregorian one, years 0001 to 9999. A zone is an offset
+//! (`+03:00`) or, for a datetime, a name of the IANA database, which is part of the binary. All
+//! arithmetic is checked: a value out of range is an error message, never a wrap or a panic.
 use crate::value::Value;
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
+use jiff::Timestamp;
 use std::cmp::Ordering;
 use std::fmt;
+use std::num::NonZeroU16;
+use std::sync::OnceLock;
 
 const SECOND: i64 = 1_000_000_000;
 /// Nanoseconds in a day.
@@ -25,13 +29,17 @@ pub enum Temporal {
     Date(i32),
     /// Nanoseconds since midnight.
     LocalTime(i64),
+    /// Nanoseconds since midnight on the local clock, and the offset in seconds.
+    Time { nanos: i64, offset: i32 },
     /// Seconds since 1970-01-01T00:00:00 on the local clock, and nanoseconds.
     LocalDateTime { seconds: i64, nanos: u32 },
-    /// Seconds since the epoch in UTC, nanoseconds, and the offset in seconds.
+    /// Seconds since the epoch in UTC, nanoseconds, and the offset in seconds. A named `zone`
+    /// owns the offset: it is the one in force at that instant.
     DateTime {
         seconds: i64,
         nanos: u32,
         offset: i32,
+        zone: Option<Zone>,
     },
     /// Months, days and seconds are kept apart: a month has no fixed number of days.
     /// `nanos` is always positive, so half a second before is `-1 s + 500_000_000 ns`.
@@ -43,11 +51,12 @@ pub enum Temporal {
     },
 }
 
-/// The four instant types.
+/// The five instant types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Date,
     LocalTime,
+    Time,
     LocalDateTime,
     DateTime,
 }
@@ -57,16 +66,100 @@ impl Kind {
         match self {
             Kind::Date => "date",
             Kind::LocalTime => "localtime",
+            Kind::Time => "time",
             Kind::LocalDateTime => "localdatetime",
             Kind::DateTime => "datetime",
         }
     }
     pub fn has_date(self) -> bool {
-        self != Kind::LocalTime
+        !matches!(self, Kind::LocalTime | Kind::Time)
     }
     pub fn has_time(self) -> bool {
         self != Kind::Date
     }
+    pub fn has_offset(self) -> bool {
+        matches!(self, Kind::Time | Kind::DateTime)
+    }
+}
+
+/// A named time zone, as its place (from 1) in the sorted names of the bundled IANA database.
+/// The runtime image has no tzdata, so the data is in the binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Zone(NonZeroU16);
+
+fn zones() -> &'static (TimeZoneDatabase, Vec<String>) {
+    static ZONES: OnceLock<(TimeZoneDatabase, Vec<String>)> = OnceLock::new();
+    ZONES.get_or_init(|| {
+        let db = TimeZoneDatabase::bundled();
+        let mut names: Vec<String> = db.available().map(|n| n.as_str().to_string()).collect();
+        names.sort();
+        (db, names)
+    })
+}
+
+const OUT_OF_RANGE: &str = "date out of range: years go from 0001 to 9999";
+
+impl Zone {
+    /// The zone of an exact name such as `America/Sao_Paulo`.
+    pub fn read(name: &str) -> Option<Zone> {
+        let at = zones().1.binary_search_by(|n| n.as_str().cmp(name)).ok()?;
+        NonZeroU16::new(at as u16 + 1).map(Zone)
+    }
+
+    /// A number for a spill file, and the way back.
+    pub fn id(self) -> i64 {
+        self.0.get().into()
+    }
+
+    pub fn from_id(id: u16) -> Option<Zone> {
+        NonZeroU16::new(id)
+            .filter(|id| usize::from(id.get()) <= zones().1.len())
+            .map(Zone)
+    }
+
+    pub fn name(self) -> &'static str {
+        &zones().1[usize::from(self.0.get()) - 1]
+    }
+
+    fn rules(self) -> Res<TimeZone> {
+        zones().0.get(self.name()).map_err(|e| e.to_string())
+    }
+
+    /// The offset in seconds in force at an instant, in seconds since the epoch.
+    pub fn offset_at(self, utc: i64) -> Res<i32> {
+        let at = Timestamp::from_second(utc).map_err(|_| OUT_OF_RANGE)?;
+        Ok(self.rules()?.to_offset(at).seconds())
+    }
+
+    /// The instant a local clock reading is, and the offset in force then. A reading the clock
+    /// skips moves forward by the length of the gap; one it shows twice takes `prefer` when that
+    /// is one of its two offsets, else the earlier (as Neo4j).
+    fn at_local(self, local: i64, prefer: Option<i32>) -> Res<(i64, i32)> {
+        let rules = self.rules()?;
+        let clock =
+            TimeZone::UTC.to_datetime(Timestamp::from_second(local).map_err(|_| OUT_OF_RANGE)?);
+        let offset = match rules.to_ambiguous_timestamp(clock).offset() {
+            AmbiguousOffset::Unambiguous { offset } => offset,
+            AmbiguousOffset::Gap { before, .. } => before,
+            AmbiguousOffset::Fold { before, after } => {
+                if prefer == Some(after.seconds()) {
+                    after
+                } else {
+                    before
+                }
+            }
+        };
+        // In a gap the offset before the change lands past it: the offset there is the other.
+        let utc = local - i64::from(offset.seconds());
+        Ok((utc, self.offset_at(utc)?))
+    }
+}
+
+/// The zone of a value: a fixed offset in seconds, or a named one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tz {
+    Fixed(i32),
+    Named(Zone),
 }
 
 /// An instant split into what its local calendar and clock show.
@@ -75,6 +168,8 @@ pub struct Parts {
     pub days: Option<i64>,
     pub nanos: Option<i64>,
     pub offset: Option<i32>,
+    /// A named zone; its offset is worked out when the value is built.
+    pub zone: Option<Zone>,
 }
 
 impl Parts {
@@ -83,6 +178,7 @@ impl Parts {
         let (Some(from), Some(nanos)) = (self.offset, self.nanos) else {
             return Parts {
                 offset: Some(offset),
+                zone: None,
                 ..self
             };
         };
@@ -91,14 +187,45 @@ impl Parts {
             days: self.days.map(|d| d + moved.div_euclid(DAY)),
             nanos: Some(moved.rem_euclid(DAY)),
             offset: Some(offset),
+            zone: None,
+        }
+    }
+
+    /// The same instant on the clock of `zone`; a value without an offset only gains it.
+    pub fn at_zone(self, zone: Zone) -> Res<Parts> {
+        let (Some(days), Some(nanos), Some(from)) = (self.days, self.nanos, self.offset) else {
+            return Ok(Parts {
+                zone: Some(zone),
+                ..self
+            });
+        };
+        let utc = days * 86_400 + nanos.div_euclid(SECOND) - i64::from(from);
+        Ok(Parts {
+            zone: Some(zone),
+            ..self.at_offset(zone.offset_at(utc)?)
+        })
+    }
+
+    pub fn at(self, tz: Tz) -> Res<Parts> {
+        match tz {
+            Tz::Fixed(offset) => Ok(self.at_offset(offset)),
+            Tz::Named(zone) => self.at_zone(zone),
         }
     }
 
     /// The value of `kind` these parts describe; parts it does not use are dropped.
     pub fn build(self, kind: Kind) -> Res<Temporal> {
         let no = |what: &str| format!("{} needs a {what}", kind.name());
-        if kind == Kind::LocalTime {
-            return Ok(Temporal::LocalTime(self.nanos.ok_or_else(|| no("time"))?));
+        if !kind.has_date() {
+            let nanos = self.nanos.ok_or_else(|| no("time"))?;
+            return Ok(if kind == Kind::Time {
+                Temporal::Time {
+                    nanos,
+                    offset: self.offset.unwrap_or(0),
+                }
+            } else {
+                Temporal::LocalTime(nanos)
+            });
         }
         let days = self.days.ok_or_else(|| no("date"))?;
         check_day(days)?;
@@ -111,14 +238,20 @@ impl Parts {
                 nanos: rest,
             },
             _ => {
-                let offset = self.offset.unwrap_or(0);
-                let seconds = seconds - i64::from(offset);
+                let (seconds, offset) = match self.zone {
+                    Some(zone) => zone.at_local(seconds, self.offset)?,
+                    None => {
+                        let offset = self.offset.unwrap_or(0);
+                        (seconds - i64::from(offset), offset)
+                    }
+                };
                 // The instant must also have a date in UTC: drivers carry it that way.
                 check_day(seconds.div_euclid(86_400))?;
                 Temporal::DateTime {
                     seconds,
                     nanos: rest,
                     offset,
+                    zone: self.zone,
                 }
             }
         })
@@ -358,12 +491,15 @@ fn read_time(mut s: &[u8]) -> Res<Option<i64>> {
     time_of_day(hour, parts[0], parts[1], nanos).map(Some)
 }
 
-/// `Z`, `UTC`, `+03:00`, `+0300` or `+03`, in seconds.
-pub fn read_offset(text: &str) -> Res<i32> {
-    if ["z", "utc", "gmt", "etc/utc"]
+fn is_utc(text: &str) -> bool {
+    ["z", "utc", "gmt", "etc/utc"]
         .iter()
         .any(|utc| text.eq_ignore_ascii_case(utc))
-    {
+}
+
+/// `Z`, `UTC`, `+03:00`, `+0300`, `+03` or `+03:00:30`, in seconds.
+pub fn read_offset(text: &str) -> Res<i32> {
+    if is_utc(text) {
         return Ok(0);
     }
     let mut s = text.as_bytes();
@@ -374,24 +510,37 @@ pub fn read_offset(text: &str) -> Res<i32> {
         1
     } else {
         return Err(format!(
-            "time zone {text:?} is not supported: use a fixed offset such as '+00:00' or '-03:00'"
+            "{text:?} is not a time zone offset: use '+00:00', 'Z' or a name such as 'America/Sao_Paulo'"
         ));
     };
     let hours = digits(s, 2);
-    let minutes = if s.is_empty() {
-        Some(0)
-    } else {
-        eat(s, b':');
-        digits(s, 2)
-    };
-    match (hours, minutes) {
-        (Some(h), Some(m)) if s.is_empty() && m < 60 && h * 60 + m <= 18 * 60 => {
-            Ok(sign * (h * 3600 + m * 60) as i32)
+    let mut small = [Some(0); 2];
+    for part in &mut small {
+        if !s.is_empty() {
+            eat(s, b':');
+            *part = digits(s, 2);
+        }
+    }
+    match (hours, small) {
+        (Some(h), [Some(m), Some(sec)])
+            if s.is_empty() && m < 60 && sec < 60 && h * 3600 + m * 60 + sec <= 18 * 3600 =>
+        {
+            Ok(sign * (h * 3600 + m * 60 + sec) as i32)
         }
         _ => Err(format!(
             "{text:?} is not a time zone offset from -18:00 to +18:00"
         )),
     }
+}
+
+/// An offset as `read_offset` takes it, or the name of a zone of the IANA database.
+pub fn read_zone(text: &str) -> Res<Tz> {
+    if text.starts_with(['+', '-']) || is_utc(text) {
+        return read_offset(text).map(Tz::Fixed);
+    }
+    Zone::read(text).map(Tz::Named).ok_or_else(|| {
+        format!("unknown time zone {text:?}: use a name such as 'America/Sao_Paulo' or an offset")
+    })
 }
 
 /// The value of `kind` an ISO 8601 text describes. A space may stand for the `T`. A date takes
@@ -402,7 +551,7 @@ pub fn parse(kind: Kind, text: &str) -> Res<Temporal> {
     if !text.is_ascii() {
         return Err(wrong());
     }
-    let split = if kind == Kind::LocalTime {
+    let split = if !kind.has_date() {
         Some(0)
     } else {
         bytes.iter().position(|b| matches!(b, b'T' | b't' | b' '))
@@ -425,19 +574,30 @@ pub fn parse(kind: Kind, text: &str) -> Res<Temporal> {
             return Err(wrong());
         }
         let zone = &time[clock..];
-        if let Some(named) = zone.split_once('[') {
-            // `+01:00[Europe/Paris]`: the offset alone would silently drop the zone.
-            read_offset(named.1.trim_end_matches(']'))?;
+        // `+01:00[Europe/Paris]`: the offset is where the text puts the instant, the name is
+        // the zone it is shown in.
+        let (offset, name) = zone.split_once('[').map_or((zone, None), |(offset, name)| {
+            (offset, Some(name.trim_end_matches(']')))
+        });
+        let named = name.map(read_zone).transpose()?;
+        if !offset.is_empty() {
+            parts.offset = Some(read_offset(offset)?);
+        } else if let Some(Tz::Fixed(fixed)) = named {
+            parts.offset = Some(fixed);
         }
-        let zone = zone.split_once('[').map_or(zone, |(offset, _)| offset);
-        if !zone.is_empty() {
-            parts.offset = Some(read_offset(zone)?);
-            if matches!(kind, Kind::LocalTime | Kind::LocalDateTime) {
-                return Err(format!(
-                    "{text:?} has a time zone offset and a {} has none: use datetime()",
-                    kind.name()
-                ));
+        let zoned = matches!(named, Some(Tz::Named(_)));
+        if (parts.offset.is_some() || zoned) && !kind.has_offset() && kind != Kind::Date {
+            return Err(format!(
+                "{text:?} has a time zone and a {} has none: use datetime()",
+                kind.name()
+            ));
+        }
+        match named {
+            Some(Tz::Named(_)) if kind == Kind::Time => {
+                return Err("a time takes an offset, not a named time zone: use datetime()".into())
             }
+            Some(Tz::Named(zone)) if kind == Kind::DateTime => parts = parts.at_zone(zone)?,
+            _ => {}
         }
     }
     parts.build(kind)
@@ -608,9 +768,21 @@ pub enum Between {
 /// The duration from `a` to `b`. Two values with a date compare on `a`'s clock; when one has
 /// no date only the times of day count.
 pub fn between(how: Between, a: &Temporal, b: &Temporal) -> Res<Temporal> {
-    let (Some(a), Some(mut b)) = (a.parts(), b.parts()) else {
+    let (Some(mut a), Some(mut b)) = (a.parts(), b.parts()) else {
         return Err("duration.between needs two dates, times or datetimes".into());
     };
+    // A value with no offset is read in the zone of the other: the day the clock changes has
+    // 23 or 25 hours.
+    if let Some(zone) = a.zone.or(b.zone) {
+        let days = [a.days, b.days];
+        for (part, day) in [(&mut a, days[1]), (&mut b, days[0])] {
+            if part.offset.is_none() {
+                part.days = part.days.or(day);
+                part.zone = Some(zone);
+                *part = part.build(Kind::DateTime)?.parts().unwrap_or_default();
+            }
+        }
+    }
     if let (Some(offset), Some(_)) = (a.offset, b.offset) {
         b = b.at_offset(offset);
     }
@@ -711,14 +883,15 @@ pub fn truncate(unit: &str, parts: Parts) -> Res<Parts> {
 
 impl Temporal {
     /// The instant `seconds` and `nanos` (below one second) after the epoch, as `kind` shows it
-    /// on the clock of `offset`.
-    pub fn from_epoch(kind: Kind, seconds: i64, nanos: u32, offset: i32) -> Res<Temporal> {
+    /// on the clock of `tz`.
+    pub fn from_epoch(kind: Kind, seconds: i64, nanos: u32, tz: Tz) -> Res<Temporal> {
         Parts {
             days: Some(seconds.div_euclid(86_400)),
             nanos: Some(seconds.rem_euclid(86_400) * SECOND + i64::from(nanos)),
             offset: Some(0),
+            zone: None,
         }
-        .at_offset(offset)
+        .at(tz)?
         .build(kind)
     }
 
@@ -728,6 +901,7 @@ impl Temporal {
             days: Some(seconds.div_euclid(86_400)),
             nanos: Some(seconds.rem_euclid(86_400) * SECOND + i64::from(nanos)),
             offset,
+            zone: None,
         };
         Some(match *self {
             Temporal::Date(days) => Parts {
@@ -738,12 +912,21 @@ impl Temporal {
                 nanos: Some(nanos),
                 ..Parts::default()
             },
+            Temporal::Time { nanos, offset } => Parts {
+                nanos: Some(nanos),
+                offset: Some(offset),
+                ..Parts::default()
+            },
             Temporal::LocalDateTime { seconds, nanos } => local(seconds, nanos, None),
             Temporal::DateTime {
                 seconds,
                 nanos,
                 offset,
-            } => local(seconds + i64::from(offset), nanos, Some(offset)),
+                zone,
+            } => Parts {
+                zone,
+                ..local(seconds + i64::from(offset), nanos, Some(offset))
+            },
             Temporal::Duration { .. } => return None,
         })
     }
@@ -752,6 +935,7 @@ impl Temporal {
         Some(match self {
             Temporal::Date(_) => Kind::Date,
             Temporal::LocalTime(_) => Kind::LocalTime,
+            Temporal::Time { .. } => Kind::Time,
             Temporal::LocalDateTime { .. } => Kind::LocalDateTime,
             Temporal::DateTime { .. } => Kind::DateTime,
             Temporal::Duration { .. } => return None,
@@ -790,6 +974,25 @@ impl Temporal {
         }
         let (kind, parts) = (self.kind()?, self.parts()?);
         let day = i128::from(DAY);
+        if let (Some(zone), Some(days)) = (parts.zone, parts.days) {
+            // Months and days move the clock of the zone, seconds move the instant.
+            let moved = i128::from(add_months(days, by[0] as i64)) + by[1];
+            let local = Parts {
+                days: Some(i64::try_from(moved).unwrap_or(i64::MAX)),
+                ..parts
+            }
+            .build(kind);
+            return Some(local.and_then(|local| {
+                let Temporal::DateTime { seconds, nanos, .. } = local else {
+                    return Ok(local);
+                };
+                let total = i128::from(nanos) + by[2] * i128::from(SECOND) + by[3];
+                let seconds = i128::from(seconds) + total.div_euclid(i128::from(SECOND));
+                let seconds = i64::try_from(seconds).map_err(|_| OUT_OF_RANGE.to_string())?;
+                let nanos = total.rem_euclid(i128::from(SECOND)) as u32;
+                Temporal::from_epoch(kind, seconds, nanos, Tz::Named(zone))
+            }));
+        }
         let nanos = i128::from(parts.nanos.unwrap_or(0)) + by[2] * i128::from(SECOND) + by[3];
         // Months and days fit: both come from i32 fields.
         let days = parts.days.map(|d| {
@@ -805,7 +1008,7 @@ impl Temporal {
             Parts {
                 days: days.map(|d| i64::try_from(d).unwrap_or(i64::MAX)),
                 nanos: Some(nanos.rem_euclid(day) as i64),
-                offset: parts.offset,
+                ..parts
             }
             .build(kind),
         )
@@ -855,7 +1058,8 @@ impl Temporal {
             .then_with(|| self.slots().cmp(&other.slots()))
     }
 
-    fn sort_key(&self) -> (u8, i128, i32) {
+    /// Type, value, then what tells two equal instants apart: the offset and the zone.
+    fn sort_key(&self) -> (u8, i128, i32, u16) {
         let instant =
             |seconds: i64, nanos: u32| i128::from(seconds) * i128::from(SECOND) + i128::from(nanos);
         match *self {
@@ -863,10 +1067,23 @@ impl Temporal {
                 seconds,
                 nanos,
                 offset,
-            } => (0, instant(seconds, nanos), offset),
-            Temporal::LocalDateTime { seconds, nanos } => (1, instant(seconds, nanos), 0),
-            Temporal::Date(days) => (2, days.into(), 0),
-            Temporal::LocalTime(nanos) => (3, nanos.into(), 0),
+                zone,
+            } => (
+                0,
+                instant(seconds, nanos),
+                offset,
+                zone.map_or(0, |z| z.0.get()),
+            ),
+            Temporal::LocalDateTime { seconds, nanos } => (1, instant(seconds, nanos), 0, 0),
+            Temporal::Date(days) => (2, days.into(), 0, 0),
+            // By the instant in UTC: `nanos` is the local reading.
+            Temporal::Time { nanos, offset } => (
+                3,
+                i128::from(nanos) - i128::from(offset) * i128::from(SECOND),
+                offset,
+                0,
+            ),
+            Temporal::LocalTime(nanos) => (4, nanos.into(), 0, 0),
             Temporal::Duration {
                 months,
                 days,
@@ -876,7 +1093,7 @@ impl Temporal {
                 let whole = i128::from(months) * i128::from(MONTH_SECONDS)
                     + i128::from(days) * 86_400
                     + i128::from(seconds);
-                (4, whole * i128::from(SECOND) + i128::from(nanos), 0)
+                (5, whole * i128::from(SECOND) + i128::from(nanos), 0, 0)
             }
         }
     }
@@ -958,20 +1175,28 @@ impl Temporal {
                 return int(value);
             }
         }
-        let Temporal::DateTime {
-            seconds,
-            nanos,
-            offset,
-        } = *self
-        else {
-            return None;
+        let (offset, zone, instant) = match *self {
+            Temporal::DateTime {
+                seconds,
+                nanos,
+                offset,
+                zone,
+            } => (offset, zone, Some((seconds, nanos))),
+            Temporal::Time { offset, .. } => (offset, None, None),
+            _ => return None,
         };
         match () {
-            _ if is(&["timezone", "offset"]) => Some(Value::Str(Offset(offset).to_string())),
+            _ if is(&["timezone"]) => Some(Value::Str(zone.map_or_else(
+                || Offset(offset).to_string(),
+                |zone| zone.name().to_string(),
+            ))),
+            _ if is(&["offset"]) => Some(Value::Str(Offset(offset).to_string())),
             _ if is(&["offsetMinutes"]) => int(i64::from(offset / 60)),
             _ if is(&["offsetSeconds"]) => int(i64::from(offset)),
-            _ if is(&["epochSeconds"]) => int(seconds),
-            _ if is(&["epochMillis"]) => int(seconds * 1000 + i64::from(nanos / 1_000_000)),
+            _ if is(&["epochSeconds"]) => instant.and_then(|(seconds, _)| int(seconds)),
+            _ if is(&["epochMillis"]) => {
+                instant.and_then(|(s, nanos)| int(s * 1000 + i64::from(nanos / 1_000_000)))
+            }
             _ => None,
         }
     }
@@ -1059,7 +1284,13 @@ impl fmt::Display for Temporal {
             write!(f, "{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)?;
             write_fraction(f, (nanos % SECOND) as u64)?;
         }
-        parts.offset.map_or(Ok(()), |o| Offset(o).fmt(f))
+        if let Some(offset) = parts.offset {
+            Offset(offset).fmt(f)?;
+        }
+        match parts.zone {
+            Some(zone) => write!(f, "[{}]", zone.name()),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1163,11 +1394,190 @@ mod tests {
         ] {
             assert!(parse(Kind::Date, text).is_err(), "{text}");
         }
-        let named = parse(Kind::DateTime, "2026-01-10T10:00:00+01:00[Europe/Paris]").unwrap_err();
-        assert!(named.contains("fixed offset"), "{named}");
+        for text in [
+            "2026-01-10T10:00:00[Europe/Nowhere]",
+            "2026-01-10T10:00:00[america/sao_paulo]",
+        ] {
+            let unknown = parse(Kind::DateTime, text).unwrap_err();
+            assert!(unknown.contains("unknown time zone"), "{unknown}");
+        }
+        assert!(parse(Kind::LocalDateTime, "2026-01-10T10:00[Europe/Paris]").is_err());
+        assert!(parse(Kind::Time, "10:00[Europe/Paris]").is_err());
         assert!(parse(Kind::LocalDateTime, "2026-01-10T10:00:00Z").is_err());
         // In range on the local clock, year 0 in UTC.
         assert!(parse(Kind::DateTime, "0001-01-01T00:00:00+01:00").is_err());
+    }
+
+    fn zoned(text: &str) -> String {
+        at(Kind::DateTime, text).to_string()
+    }
+
+    #[test]
+    fn named_zones_resolve_the_offset() {
+        for (text, want) in [
+            (
+                "2026-01-10T10:00:00[America/Sao_Paulo]",
+                "2026-01-10T10:00:00-03:00[America/Sao_Paulo]",
+            ),
+            (
+                "2026-01-10T10:00-03:00[America/Sao_Paulo]",
+                "2026-01-10T10:00:00-03:00[America/Sao_Paulo]",
+            ),
+            // The offset is where the text puts the instant; the zone only shows it.
+            (
+                "2015-07-21T21:40:32.142+0100[Europe/Stockholm]",
+                "2015-07-21T22:40:32.142+02:00[Europe/Stockholm]",
+            ),
+            ("2026-01-10T10:00[UTC]", "2026-01-10T10:00:00Z"),
+            // A zone's history is in the data: Eucla in 2015, and Stockholm before time zones
+            // (the clock of Berlin, which the data it is built from links it to).
+            (
+                "2015-07-21T21:40:32.142+0845[Australia/Eucla]",
+                "2015-07-21T21:40:32.142+08:45[Australia/Eucla]",
+            ),
+            (
+                "1818-07-21T21:40:32.142[Europe/Stockholm]",
+                "1818-07-21T21:40:32.142+00:53:28[Europe/Stockholm]",
+            ),
+            // A reading the clock skips moves forward by the gap.
+            (
+                "2024-03-10T02:30[America/New_York]",
+                "2024-03-10T03:30:00-04:00[America/New_York]",
+            ),
+            // One it shows twice is the earlier, unless the text gives the other offset.
+            (
+                "2024-11-03T01:30[America/New_York]",
+                "2024-11-03T01:30:00-04:00[America/New_York]",
+            ),
+            (
+                "2024-11-03T01:30-05:00[America/New_York]",
+                "2024-11-03T01:30:00-05:00[America/New_York]",
+            ),
+        ] {
+            assert_eq!(zoned(text), want, "{text}");
+            assert_eq!(zoned(want), want, "{want}");
+        }
+        let (a, b) = (
+            at(Kind::DateTime, "2026-01-10T10:00[Europe/Paris]"),
+            at(Kind::DateTime, "2026-01-10T10:00+01:00"),
+        );
+        // The same instant, but not the same value.
+        assert_ne!(a, b);
+        assert_ne!(a.compare(&b), Some(Ordering::Equal));
+        assert_eq!(
+            a.component("timezone"),
+            Some(Value::Str("Europe/Paris".into()))
+        );
+        assert_eq!(b.component("timezone"), Some(Value::Str("+01:00".into())));
+        assert_eq!(a.component("offset"), Some(Value::Str("+01:00".into())));
+        assert_eq!(a.component("offsetMinutes"), Some(Value::Int(60)));
+        assert_eq!(
+            read_zone("Europe/Paris"),
+            Ok(Tz::Named(Zone::read("Europe/Paris").unwrap()))
+        );
+        assert_eq!(read_zone("-03:00"), Ok(Tz::Fixed(-10_800)));
+        assert_eq!(read_zone("Z"), Ok(Tz::Fixed(0)));
+        assert!(read_zone("Mars/Olympus").is_err());
+        assert_eq!(read_offset("+02:05:59"), Ok(7559));
+        assert_eq!(
+            Zone::from_id(Zone::read("Europe/Paris").unwrap().id() as u16)
+                .unwrap()
+                .name(),
+            "Europe/Paris"
+        );
+        assert!(Zone::from_id(u16::MAX).is_none());
+    }
+
+    #[test]
+    fn zoned_arithmetic_keeps_the_zone() {
+        let plus = |a: &str, d: &str, sign| {
+            at(Kind::DateTime, a)
+                .plus(&long(d), sign)
+                .unwrap()
+                .unwrap()
+                .to_string()
+        };
+        let ny = "2024-03-09T12:00[America/New_York]";
+        // A day moves the clock, 24 hours move the instant; the offset follows.
+        assert_eq!(
+            plus(ny, "P1D", 1),
+            "2024-03-10T12:00:00-04:00[America/New_York]"
+        );
+        assert_eq!(
+            plus(ny, "PT24H", 1),
+            "2024-03-10T13:00:00-04:00[America/New_York]"
+        );
+        assert_eq!(
+            plus(ny, "P1M", 1),
+            "2024-04-09T12:00:00-04:00[America/New_York]"
+        );
+        assert_eq!(
+            plus("2024-03-10T12:00[America/New_York]", "P1D", -1),
+            "2024-03-09T12:00:00-05:00[America/New_York]"
+        );
+        let both = |a: &str, b: &str| {
+            between(Between::All, &at(Kind::DateTime, a), &at(Kind::DateTime, b))
+                .unwrap()
+                .to_string()
+        };
+        // The clock change makes the day 25 hours long, for a value with no zone too.
+        let stockholm = at(Kind::DateTime, "2017-10-29T00:00[Europe/Stockholm]");
+        let local = at(Kind::LocalDateTime, "2017-10-29T04:00");
+        assert_eq!(
+            between(Between::Seconds, &stockholm, &local)
+                .unwrap()
+                .to_string(),
+            "PT5H"
+        );
+        assert_eq!(
+            between(Between::Seconds, &local, &stockholm)
+                .unwrap()
+                .to_string(),
+            "PT-5H"
+        );
+        assert_eq!(
+            both(
+                "2017-10-28T23:00+02:00[Europe/Stockholm]",
+                "2017-10-29T04:00+01:00[Europe/Stockholm]"
+            ),
+            "PT6H"
+        );
+    }
+
+    #[test]
+    fn a_time_has_an_offset() {
+        let t = |text: &str| at(Kind::Time, text);
+        for (text, want) in [
+            ("21:40:32.142+0100", "21:40:32.142+01:00"),
+            ("214032.142Z", "21:40:32.142Z"),
+            ("2140-02", "21:40:00-02:00"),
+            ("22+18:00", "22:00:00+18:00"),
+            ("21:40", "21:40:00Z"),
+        ] {
+            assert_eq!(t(text).to_string(), want, "{text}");
+        }
+        // By the instant in UTC, then by offset.
+        assert_eq!(
+            t("10:00+01:00").compare(&t("09:35:14Z")),
+            Some(Ordering::Less)
+        );
+        assert_ne!(
+            t("10:00+01:00").compare(&t("09:00Z")),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(t("10:00Z").compare(&at(Kind::LocalTime, "10:00")), None);
+        let later = t("23:00+01:00").plus(&long("PT2H"), 1).unwrap().unwrap();
+        assert_eq!(later.to_string(), "01:00:00+01:00");
+        assert_eq!(later.component("hour"), Some(Value::Int(1)));
+        assert_eq!(later.component("offsetSeconds"), Some(Value::Int(3600)));
+        assert_eq!(later.component("epochSeconds"), None);
+        let from = |text: &str| between(Between::All, &t("14:30"), &at(Kind::DateTime, text));
+        assert_eq!(
+            from("2015-07-21T21:40:32.142+0100").unwrap().to_string(),
+            "PT6H10M32.142S"
+        );
+        assert!(parse(Kind::Time, "21:40:32+19:00").is_err());
+        assert!(parse(Kind::Time, "2026-01-10T21:40").is_err());
     }
 
     #[test]

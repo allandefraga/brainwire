@@ -409,7 +409,7 @@ pub(super) fn call(
                 Val::Path(_) => "Path",
                 Val::Temporal(t) => match t.kind() {
                     Some(Kind::Date) => "Date",
-                    Some(Kind::LocalTime) => "Time",
+                    Some(Kind::LocalTime | Kind::Time) => "Time",
                     Some(Kind::LocalDateTime | Kind::DateTime) => "Datetime",
                     None => "Duration",
                 },

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
+  (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,
+  `duration.between`; Bolt type `Time`). A datetime takes a named zone, `timezone:
+  'America/Sao_Paulo'` or `datetime('...[America/Sao_Paulo]')`, as do the now forms of every
+  type; it keeps the zone through arithmetic, resolves clock changes as Neo4j does and
+  travels as a Bolt `DateTimeZoneId`. A zone that does not exist is a client error. The
+  IANA data is built into the binary (about 0.5 MB). Virtual graphs refuse `time` as they
+  refuse `datetime`.
 - **Memory budgets as percentages.** `memory.cache`, `query`, `ingress`, `memtables`,
   `virtual`, `limit` and `total` also take a percentage (`BRAINWIRE_MEMORY_CACHE=40%`) of
   `memory.total`, else of the memory detected, so one setting fits a container of any size.
