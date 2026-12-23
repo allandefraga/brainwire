@@ -293,6 +293,13 @@ pub fn term_prefix(index: u32, term: &str) -> Vec<u8> {
     key
 }
 
+/// What the postings of every term that starts with `start` begin with.
+pub fn terms_from(index: u32, start: &str) -> Vec<u8> {
+    let mut key = term_prefix(index, start);
+    key.truncate(key.len() - 2); // the terminator of the term
+    key
+}
+
 pub fn posting_key(index: u32, term: &str, node: NodeId) -> Vec<u8> {
     let mut key = term_prefix(index, term);
     key.extend_from_slice(&node.0.to_be_bytes());

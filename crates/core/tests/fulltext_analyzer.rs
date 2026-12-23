@@ -1,4 +1,6 @@
-use brainwire_core::fulltext::{parse_query, tokens, Analyzer, Occur, QueryError};
+use brainwire_core::fulltext::{
+    count_phrase, parse_query, tokens, Analyzer, Occur, QueryError, Term,
+};
 use Analyzer::{StandardEmoji as E, StandardFolding as F, StandardNoStopWords as N};
 
 fn toks(a: Analyzer, t: &str) -> Vec<String> {
@@ -64,7 +66,7 @@ fn golden_terms() {
     }
 }
 
-fn q(text: &str) -> Vec<(String, Occur)> {
+fn q(text: &str) -> Vec<(Term, Occur)> {
     parse_query(F, text).unwrap().terms
 }
 
@@ -98,9 +100,14 @@ fn query_refusals_name_the_construct_and_offset() {
         Err(QueryError::Syntax { construct, offset }) => (construct, offset),
         other => panic!("{t}: {other:?}"),
     };
-    assert_eq!(syn("\"a b\""), ("phrase", 0));
-    assert_eq!(syn("ab*"), ("prefix/wildcard", 2));
-    assert_eq!(syn("a?"), ("prefix/wildcard", 1));
+    assert_eq!(syn("a \"b c"), ("phrase without its closing quote", 2));
+    assert_eq!(syn("ab\"c\""), ("phrase inside a word", 2));
+    assert_eq!(syn("\"a b\"~2"), ("text right after a phrase", 5));
+    assert_eq!(syn("a*b"), ("wildcard", 1));
+    assert_eq!(syn("*ab"), ("wildcard", 0));
+    assert_eq!(syn("*"), ("wildcard", 0));
+    assert_eq!(syn("e-*"), ("wildcard", 2));
+    assert_eq!(syn("a?"), ("wildcard", 1));
     assert_eq!(syn("a~"), ("fuzzy", 1));
     assert_eq!(syn("a^2"), ("boost", 1));
     assert_eq!(syn("title:a"), ("field", 5));
@@ -124,8 +131,8 @@ fn query_refusals_name_the_construct_and_offset() {
     assert_eq!(parse_query(F, &many), Err(QueryError::TooManyTerms));
 
     assert_eq!(
-        parse_query(F, "ab*").unwrap_err().to_string(),
-        "fulltext query syntax not supported: prefix/wildcard at offset 2; supported: terms, +term, -term"
+        parse_query(F, "ab?").unwrap_err().to_string(),
+        "fulltext query syntax not supported: wildcard at offset 2; supported: words, \"a phrase\", prefix*, +required, -excluded"
     );
     assert_eq!(
         QueryError::NoPositiveTerm.to_string(),
@@ -177,10 +184,54 @@ fn query_edge_cases() {
         );
     }
     assert_eq!(
-        parse_query(F, "é*"),
+        parse_query(F, "é?"),
         Err(QueryError::Syntax {
-            construct: "prefix/wildcard",
+            construct: "wildcard",
             offset: 2
         })
     );
+}
+
+#[test]
+fn phrases_and_prefixes() {
+    use Occur::*;
+    let phrase = |words: &str| Term::Phrase(words.split(' ').map(String::from).collect());
+    let prefix = |start: &str| Term::Prefix(start.into());
+    assert_eq!(
+        q("\"Falha no  Deploy\""),
+        [(phrase("falha no deploy"), Should)]
+    );
+    assert_eq!(
+        q("+\"São Paulo\" -\"e-mail\" api"),
+        [
+            ("api".into(), Should),
+            (phrase("e mail"), MustNot),
+            (phrase("sao paulo"), Must)
+        ]
+    );
+    // One word in quotes is a word, and operators inside are text.
+    assert_eq!(q("\"deploy\""), [("deploy".into(), Should)]);
+    assert_eq!(q("\"a* (b) c:d\""), [(phrase("a b c d"), Should)]);
+    assert_eq!(q("\"a \\\" b\""), [(phrase("a b"), Should)]);
+    assert_eq!(parse_query(F, "\"\""), Err(QueryError::NoPositiveTerm));
+    assert_eq!(
+        q("DEPL* deploy"),
+        [("deploy".into(), Should), (prefix("depl"), Should)]
+    );
+    assert_eq!(q("Sa\u{303}*"), [(prefix("sa"), Should)]);
+    assert_eq!(q("+e-ma*"), [("e".into(), Must), (prefix("ma"), Must)]);
+    let long = format!("\"{}\"", "a ".repeat(33));
+    assert_eq!(parse_query(F, &long), Err(QueryError::TooManyTerms));
+
+    let count = |text: &str, words: &str| {
+        let words: Vec<String> = words.split(' ').map(String::from).collect();
+        count_phrase(F, text, &words)
+    };
+    assert_eq!(count("a a a b", "a a"), (2, 4));
+    assert_eq!(
+        count("Falha, no deploy. falha no Deploy", "falha no deploy"),
+        (2, 6)
+    );
+    assert_eq!(count("falha deploy no", "falha no"), (0, 3));
+    assert_eq!(count("a", "a b"), (0, 1));
 }

@@ -6,6 +6,9 @@
   `Neo.ClientError.Statement.MemoryLimitExceeded` (it was the transient `MemoryPressure`),
   so a driver reports it at once; writing one 128 MiB text took 50 seconds of useless
   retries. The hint with `reason=statement_limit` and the sizes is the same.
+- **Phrases and prefixes in full-text search:** `"falha no deploy"` finds the words side by
+  side and `depl*` every word that starts so, alone or after `+` and `-`. Existing indexes
+  answer them as they are.
 - **Emoji can be searched:** the full-text analyzer `standard-emoji` keeps each emoji as a
   term. The default analyzer still drops them, so existing indexes do not change.
 - **Document grants no longer slow every read.** A reader whose policy carries document

@@ -2,15 +2,17 @@
 //! document at a time, with the ACL checked as candidates enter the heap.
 use super::*;
 use brainwire_core::fulltext::{
-    parse_query, Occur, QueryError, B, DEFAULT_LIMIT, K1, MAX_FIELDS, MAX_WINDOW,
+    count_phrase, parse_query, Occur, QueryError, Term, B, DEFAULT_LIMIT, K1, MAX_FIELDS,
+    MAX_WINDOW,
 };
 use brainwire_core::schema::{FulltextIndex, FulltextState};
 use brainwire_store::fulltext::{
-    decode_posting, key_node, population_percent, term_prefix, FieldStats, IndexStats,
+    decode_posting, encode_posting, key_node, population_percent, term_prefix, terms_from,
+    FieldHit, FieldStats, IndexStats,
 };
-use brainwire_store::graph::NodeJudge;
+use brainwire_store::graph::{node_field_with_control, NodeJudge};
 use brainwire_store::txn::Cf;
-use std::{cmp::Ordering, collections::BinaryHeap, collections::VecDeque};
+use std::{borrow::Cow, cmp::Ordering, collections::BinaryHeap, collections::VecDeque};
 
 pub(super) const NAME: &str = "db.index.fulltext.queryNodes";
 /// Postings one cursor holds at a time; charged up front at `REFILL_BYTES` each.
@@ -20,9 +22,13 @@ const REFILL: usize = 256;
 const REFILL_BYTES: usize = MAX_FIELDS * (1 + 5 + 5) + std::mem::size_of::<(NodeId, Vec<u8>)>();
 const HIT_BYTES: usize = 64;
 
+/// One entry of a list a prefix or a phrase puts together: a posting and its allocation.
+const LISTED_BYTES: usize = std::mem::size_of::<(NodeId, Vec<u8>)>() + 32;
+
 pub(super) struct Query<'a> {
+    ty: &'a NodeType,
     index: &'a FulltextIndex,
-    terms: Vec<(String, Occur)>,
+    terms: Vec<(Term, Occur)>,
     skip: usize,
     limit: usize,
 }
@@ -98,6 +104,7 @@ pub(super) fn prepare<'a>(args: &[Expr], ctx: &Context<'a, '_>) -> Result<Query<
         return Err(semantic(format!("index {name} is populating ({percent}%)")));
     }
     Ok(Query {
+        ty,
         index,
         terms,
         skip,
@@ -115,8 +122,10 @@ impl From<StoreError> for Halt {
     }
 }
 
-/// One term's postings in node id order, read `REFILL` entries at a time.
-struct Cursor {
+/// One term's postings in node id order: a word's are read `REFILL` entries at a time, those
+/// of a prefix or a phrase were put together in `list`.
+struct Cursor<'q> {
+    list: &'q [(NodeId, Vec<u8>)],
     prefix: Vec<u8>,
     occur: Occur,
     buffer: VecDeque<(NodeId, Vec<u8>)>,
@@ -124,8 +133,33 @@ struct Cursor {
     exhausted: bool,
 }
 
-impl Cursor {
+impl<'q> Cursor<'q> {
+    fn word(index: u32, word: &str, occur: Occur) -> Self {
+        Cursor {
+            list: &[],
+            prefix: term_prefix(index, word),
+            occur,
+            buffer: VecDeque::new(),
+            next: None,
+            exhausted: false,
+        }
+    }
+
+    fn listed(list: &'q [(NodeId, Vec<u8>)], occur: Occur) -> Self {
+        Cursor {
+            list,
+            prefix: Vec::new(),
+            occur,
+            buffer: VecDeque::new(),
+            next: None,
+            exhausted: true,
+        }
+    }
+
     fn head(&mut self, ctx: &Context<'_, '_>) -> Result<Option<NodeId>, ExecError> {
+        if let Some((node, _)) = self.list.first() {
+            return Ok(Some(*node));
+        }
         if self.buffer.is_empty() && !self.exhausted {
             ctx.budget.check_deadline()?;
             let lo = self.next.take().unwrap_or_else(|| self.prefix.clone());
@@ -155,8 +189,12 @@ impl Cursor {
         Ok(self.buffer.front().map(|(node, _)| *node))
     }
 
-    fn pop(&mut self) -> Option<Vec<u8>> {
-        self.buffer.pop_front().map(|(_, value)| value)
+    fn pop(&mut self) -> Option<Cow<'q, [u8]>> {
+        if let Some(((_, value), rest)) = self.list.split_first() {
+            self.list = rest;
+            return Some(Cow::Borrowed(value));
+        }
+        self.buffer.pop_front().map(|(_, value)| Cow::Owned(value))
     }
 
     /// Drop postings below `node`; true when `node` itself has the term.
@@ -174,9 +212,111 @@ impl Cursor {
     }
 }
 
+/// The postings of every word that starts with `start`, as those of one word.
+fn prefix_list(
+    ctx: &Context<'_, '_>,
+    index: u32,
+    start: &str,
+) -> Result<Vec<(NodeId, Vec<u8>)>, ExecError> {
+    let mut found: Vec<(NodeId, FieldHit)> = Vec::new();
+    ctx.txn
+        .visit_prefix::<ExecError>(Cf::Idx, &terms_from(index, start), |key, value| {
+            ctx.budget.tick()?;
+            let hits = decode_posting(value)?;
+            // Twice, for the room a growing vector keeps.
+            ctx.budget
+                .charge(hits.len() * 2 * std::mem::size_of::<(NodeId, FieldHit)>())?;
+            let node = key_node(key)?;
+            found.extend(hits.into_iter().map(|hit| (node, hit)));
+            Ok(())
+        })?;
+    found.sort_unstable_by_key(|(node, hit)| (*node, hit.field));
+    let mut list = Vec::new();
+    for hits in found.chunk_by(|a, b| a.0 == b.0) {
+        ctx.budget.tick()?;
+        ctx.budget.charge(2 * LISTED_BYTES)?;
+        let fields = hits.chunk_by(|a, b| a.1.field == b.1.field);
+        let fields: Vec<FieldHit> = fields
+            .map(|hits| FieldHit {
+                tf: hits
+                    .iter()
+                    .fold(0, |tf, (_, hit)| tf.saturating_add(hit.tf)),
+                ..hits[0].1
+            })
+            .collect();
+        list.push((hits[0].0, encode_posting(&fields)));
+    }
+    Ok(list)
+}
+
+/// The documents the reader sees that hold `words` side by side. The index keeps no
+/// positions, so the text of each document that holds every word in one field is read.
+// ponytail: a phrase of common words reads many texts; positions in the postings would
+// avoid it, at the price of a larger index and a new format.
+fn phrase_list(
+    ctx: &Context<'_, '_>,
+    query: &Query<'_>,
+    words: &[String],
+) -> Result<Vec<(NodeId, Vec<u8>)>, ExecError> {
+    let mut distinct: Vec<&String> = words.iter().collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    ctx.budget.charge(distinct.len() * REFILL * REFILL_BYTES)?;
+    let word = |word: &&String| Cursor::word(query.index.id, word, Occur::Must);
+    let mut cursors: Vec<Cursor<'_>> = distinct.iter().map(word).collect();
+    let mut judge = judge(ctx)?;
+    let mut list = Vec::new();
+    while let Some(node) = cursors[0].head(ctx)? {
+        ctx.budget.tick()?;
+        let mut fields = u16::MAX;
+        for cursor in &mut cursors {
+            let mut present = 0u16;
+            if cursor.seek(ctx, node)? {
+                let value = cursor.pop().expect("present posting");
+                for hit in decode_posting(&value)? {
+                    present |= 1u16.checked_shl(u32::from(hit.field)).unwrap_or(0);
+                }
+            }
+            fields &= present;
+            if fields == 0 {
+                break;
+            }
+        }
+        if fields == 0 || !visible(&mut judge, ctx, node)? {
+            continue;
+        }
+        let mut hits = Vec::new();
+        for (field, name) in query.index.fields.iter().enumerate() {
+            if fields & (1 << field) == 0 {
+                continue;
+            }
+            let _scope = ctx.budget.scope();
+            let column = query.ty.column(name);
+            let text =
+                node_field_with_control::<ExecError>(ctx.txn, node, column, name, |bytes| {
+                    ctx.budget.charge(bytes)
+                })?;
+            let Some(Value::Str(text)) = text else {
+                continue;
+            };
+            let (tf, len) = count_phrase(query.index.analyzer, &text, words);
+            if tf > 0 {
+                let field = field as u8;
+                hits.push(FieldHit { field, tf, len });
+            }
+            ctx.budget.check_deadline()?;
+        }
+        if !hits.is_empty() {
+            ctx.budget.charge(2 * LISTED_BYTES)?;
+            list.push((node, encode_posting(&hits)));
+        }
+    }
+    Ok(list)
+}
+
 /// The lowest node id any of the `positive` cursors is at.
 fn lowest(
-    cursors: &mut [Cursor],
+    cursors: &mut [Cursor<'_>],
     positive: &[usize],
     ctx: &Context<'_, '_>,
 ) -> Result<Option<NodeId>, ExecError> {
@@ -247,15 +387,23 @@ pub(super) fn run(
     ctx.budget
         .charge(k.saturating_mul(HIT_BYTES).saturating_add(cursor_bytes))?;
     let id = query.index.id;
-    let open = || -> Vec<Cursor> {
-        let cursor = |(term, occur): &(String, Occur)| Cursor {
-            prefix: term_prefix(id, term),
-            occur: *occur,
-            buffer: VecDeque::new(),
-            next: None,
-            exhausted: false,
-        };
-        query.terms.iter().map(cursor).collect()
+    let lists = query
+        .terms
+        .iter()
+        .map(|(term, _)| match term {
+            Term::Word(_) => Ok(Vec::new()),
+            Term::Prefix(start) => prefix_list(ctx, id, start),
+            Term::Phrase(words) => phrase_list(ctx, &query, words),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let open = || -> Vec<Cursor<'_>> {
+        let cursors = query.terms.iter().zip(&lists);
+        cursors
+            .map(|((term, occur), list)| match term {
+                Term::Word(word) => Cursor::word(id, word, *occur),
+                _ => Cursor::listed(list, *occur),
+            })
+            .collect()
     };
     let positive: Vec<usize> = (0..query.terms.len())
         .filter(|&i| query.terms[i].1 != Occur::MustNot)
@@ -312,14 +460,15 @@ pub(super) fn run(
         stats
     } else {
         for &i in &positive {
-            ctx.txn.visit_prefix::<ExecError>(
-                Cf::Idx,
-                &term_prefix(id, &query.terms[i].0),
-                |_, _| {
+            let Term::Word(word) = &query.terms[i].0 else {
+                df[i] = lists[i].len() as u64;
+                continue;
+            };
+            ctx.txn
+                .visit_prefix::<ExecError>(Cf::Idx, &term_prefix(id, word), |_, _| {
                     df[i] += 1;
                     ctx.budget.tick()
-                },
-            )?;
+                })?;
         }
         ctx.txn.fulltext_stats(id)
     };
@@ -394,7 +543,6 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brainwire_store::fulltext::{encode_posting, FieldHit};
 
     #[test]
     fn refill_charge_covers_the_widest_posting() {

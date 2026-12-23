@@ -8,9 +8,9 @@ ACL as every other read; scores use reader-specific statistics (see
 with the owner decisions, is in
 [the design note](design/2026-12-04-fulltext-bm25-design.md).
 
-V1 supports ranked term queries over node properties. It does not support
-phrases, prefixes, fuzzy matching, field boosts, stemming, relationship
-indexes, vector search or fusion.
+It ranks words, phrases and prefixes over node properties. It does not support
+fuzzy matching, wildcards inside a word, field boosts, stemming, relationship
+indexes or fusion.
 
 ## Create an index
 
@@ -95,6 +95,8 @@ bounded top-K budget.
 | Syntax | Meaning |
 | --- | --- |
 | `falha deploy` | Terms, combined with OR |
+| `"falha no deploy"` | The words side by side, in this order, in one field |
+| `depl*` | Every word that starts with `depl` |
 | `+deploy` | The term is required |
 | `-rollback` | The term excludes a document |
 | `\+`, `\"`, `\\` | A Lucene escape: the character is text |
@@ -102,7 +104,19 @@ bounded top-K budget.
 The query text goes through the index's analyzer, so `Ação` and `acao` are the
 same term under the default analyzer. A term repeated in the query counts
 **once** (Lucene counts it twice). A query needs at least one term that is not
-excluded.
+excluded. `+` and `-` also go before a phrase and a prefix. Inside quotes only `\`
+has a meaning, and one word in quotes is that word.
+
+A phrase or a prefix scores as one term: its frequency is how often the phrase
+occurs, or how many words of the field start with the prefix, and its IDF counts the
+documents where it does. Their cost is not that of a word:
+
+- **A prefix** reads the postings of every word it starts, and keeps them in memory
+  for the query. A short one (`a*`) on a large index can pass `memory.query`, which
+  refuses it.
+- **A phrase** reads the text of each document that holds all its words in one
+  field, because the index keeps no positions. A phrase with one rare word is fast.
+  Text past the limits below is not matched.
 
 ### Scoring
 
@@ -249,7 +263,7 @@ Every message below is the exact text the server returns.
 
 | Where | Message |
 | --- | --- |
-| Query syntax | `fulltext query syntax not supported: <construct> at offset <n>; supported: terms, +term, -term` where `<construct>` is `phrase`, `prefix/wildcard`, `fuzzy`, `boost`, `field`, `group`, `range` or `boolean keyword` |
+| Query syntax | `fulltext query syntax not supported: <construct> at offset <n>; supported: words, "a phrase", prefix*, +required, -excluded` where `<construct>` is `wildcard`, `phrase inside a word`, `phrase without its closing quote`, `text right after a phrase`, `fuzzy`, `boost`, `field`, `group`, `range` or `boolean keyword` |
 | Query | `fulltext query exceeds 4096 bytes` |
 | Query | `fulltext query has more than 32 distinct terms` |
 | Query | `fulltext query has no positive term` |
@@ -295,7 +309,7 @@ they were persisted is recounted once on open.
 | `queryNodes(...) YIELD node, score` | yes | same |
 | Default analyzer | `standard-no-stop-words` | `standard-folding` |
 | Default result count | all hits | `limit` of 1,000, maximum 10,000 |
-| Query syntax | full Lucene | terms, `+`, `-`, escapes; the rest refused |
+| Query syntax | full Lucene | words, phrases, `prefix*`, `+`, `-`, escapes; the rest refused |
 | Repeated query term | counted twice | counted once |
 | Score values | Lucene BM25 | BM25F with unit weights: rank is comparable, values are not |
 | `queryRelationships`, multiple labels | yes | refused |
