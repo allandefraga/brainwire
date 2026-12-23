@@ -1493,6 +1493,11 @@ fn bind(v: &Value) -> Result<DValue, VirtualError> {
         Value::Int(i) => DValue::BigInt(*i),
         Value::Float(f) => DValue::Double(*f),
         Value::Str(s) => DValue::Text(s.clone()),
+        Value::Bytes(_) => {
+            return Err(VirtualError::Unsupported {
+                construct: "bytes parameter".into(),
+            });
+        }
         Value::List(l) => DValue::List(l.iter().map(bind).collect::<Result<_, _>>()?),
         Value::Map(_) => {
             return Err(VirtualError::Unsupported {

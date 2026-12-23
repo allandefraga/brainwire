@@ -174,6 +174,7 @@ pub(super) fn status(
         .ok_or_else(|| ledger_error(LedgerError::Disabled))?;
     Ok(QueryResult {
         memory: None,
+        summary: vec![],
         fields: ["status", "requestId", "incarnation", "sequence"]
             .into_iter()
             .map(str::to_owned)

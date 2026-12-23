@@ -15,11 +15,11 @@ use crate::chunk::{write_packstream_message, ChunkReader, ReadError};
 use crate::handshake::{negotiate, response, MAGIC};
 pub use crate::ingress::ProcessHeadroom;
 use crate::ingress::{IngressLease, IngressPool, Waiting};
-use crate::message::{parse_request, Response};
+use crate::message::{parse_request, Request, Response};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
 use crate::packstream::{unpack_admitted, PackError};
-use crate::session::{AuthMode, EngineError, QueryEngine, Session, State};
+use crate::session::{AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT};
 
 /// Default cap on assembled PackStream payload bytes per Bolt message,
 /// excluding chunk framing and NOOPs. Announced chunks are checked even if
@@ -33,6 +33,9 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_DECODED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_INGRESS_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Clients over the limit that are being told so, and how long that may take.
+const MAX_REFUSALS: usize = 16;
+const REFUSAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Cap on each message before login. HELLO and LOGON are small; a client that proved nothing
 /// must not fill the input memory that logged-on sessions share.
 const MAX_UNAUTHENTICATED_MESSAGE_BYTES: usize = 64 * 1024;
@@ -334,6 +337,7 @@ where
     .exempting(DEFAULT_MAX_CONNECTIONS);
     let make_engine = Arc::new(make_engine);
     let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+    let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let unproven = Unproven::default();
     let mut accepted_count = 0u64;
     let (drain, draining) = watch::channel(false);
@@ -371,16 +375,31 @@ where
             continue;
         }
         let permit = match Arc::clone(&permits).try_acquire_owned() {
-            Ok(permit) => permit,
+            Ok(permit) => Some(permit),
             // The evicted connection frees its place as soon as its task is polled.
             Err(_) if unproven.evict_oldest() => {
                 let freed = Arc::clone(&permits).acquire_owned();
-                match tokio::time::timeout(std::time::Duration::from_secs(1), freed).await {
-                    Ok(Ok(permit)) => permit,
-                    _ => continue,
-                }
+                let freed = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
+                freed.ok().and_then(Result::ok)
             }
-            Err(_) => continue,
+            Err(_) => None,
+        };
+        let Some(permit) = permit else {
+            // Few at a time and not for long; the others are closed without a word.
+            if let Ok(refusal) = Arc::clone(&refusals).try_acquire_owned() {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let _refusal = refusal;
+                    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, async {
+                        match tls {
+                            Some(tls) => turn_away(tls.accept(stream).await?).await,
+                            None => turn_away(stream).await,
+                        }
+                    })
+                    .await;
+                });
+            }
+            continue;
         };
         accepted_count += 1;
         let (place, evicted) = unproven.enter(accepted_count);
@@ -392,6 +411,7 @@ where
             (acceptor, deadline)
         });
         let ingress_pool = Arc::clone(&ingress_pool);
+        let local = stream.local_addr().ok();
         let connection = async move {
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
@@ -414,7 +434,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    (ingress_pool, ingress_wait, Some(place)),
+                    (ingress_pool, ingress_wait, Some(place), local),
                 )
                 .await;
                 if result.is_ok() {
@@ -432,7 +452,7 @@ where
                 auth,
                 (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                (ingress_pool, ingress_wait, Some(place)),
+                (ingress_pool, ingress_wait, Some(place), local),
             )
             .await;
         };
@@ -614,14 +634,82 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        (pool, std::time::Duration::ZERO, None),
+        (pool, std::time::Duration::ZERO, None, None),
     )
     .await
 }
 
 const INGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
-/// A RESET message as it is on the wire: one chunk of two bytes and the end marker.
-const RESET_FRAME: [u8; 6] = [0, 2, 0xB0, 0x0F, 0, 0];
+/// Bytes kept unread before the server stops reading ahead; one more read may go on top.
+/// ponytail: a RESET behind more pipelined bytes than this is seen when the reader gets there.
+const READ_AHEAD_BYTES: usize = 64 * 1024;
+
+/// What the client asked for behind the request in hand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signal {
+    Reset,
+    /// GOODBYE, a closed socket or a broken one.
+    Leave,
+}
+
+/// The reading half of a connection. The server keeps reading it while a request runs and while
+/// records go out, so a RESET, a GOODBYE or a closed socket interrupts them.
+struct Input<R> {
+    stream: R,
+    reader: ChunkReader,
+    buf: Vec<u8>,
+    closed: bool,
+}
+
+impl<R: AsyncRead + Unpin> Input<R> {
+    /// One read. Dropping the future loses nothing.
+    async fn read(&mut self) -> std::io::Result<usize> {
+        let n = self.stream.read(&mut self.buf).await?;
+        self.reader.push(&self.buf[..n]);
+        self.closed = n == 0;
+        Ok(n)
+    }
+
+    fn signal(&self) -> Option<Signal> {
+        if self.closed || self.reader.goodbye_ahead() {
+            Some(Signal::Leave)
+        } else {
+            self.reader.reset_ahead().then_some(Signal::Reset)
+        }
+    }
+
+    /// Reads ahead, up to [`READ_AHEAD_BYTES`], until there is a signal.
+    async fn watch(&mut self) -> Signal {
+        loop {
+            if let Some(signal) = self.signal() {
+                return signal;
+            }
+            if self.reader.unread() >= READ_AHEAD_BYTES {
+                std::future::pending::<()>().await;
+            }
+            if self.read().await.is_err() {
+                self.closed = true;
+            }
+        }
+    }
+
+    /// Runs a write to its end, unless the client leaves first. A RESET waits for it: half a
+    /// message on the wire would end the connection.
+    async fn watch_write(
+        &mut self,
+        write: impl std::future::Future<Output = std::io::Result<()>>,
+    ) -> std::io::Result<()> {
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            signal = self.watch() => match signal {
+                Signal::Reset => write.await,
+                Signal::Leave => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            },
+            written = &mut write => written,
+        }
+    }
+}
 
 fn logged_on(state: State) -> bool {
     matches!(
@@ -630,7 +718,15 @@ fn logged_on(state: State) -> bool {
     )
 }
 
-fn ingress_refusal(requested: u64, available: u64) -> EngineError {
+fn ingress_refusal(ingress: &IngressLease, requested: u64, available: u64) -> EngineError {
+    if ingress.hopeless() {
+        return size_refusal(
+            "ingress",
+            requested,
+            available,
+            "message larger than the whole Bolt input memory; request not executed",
+        );
+    }
     EngineError::memory_refused(
         "ingress",
         requested,
@@ -639,7 +735,35 @@ fn ingress_refusal(requested: u64, available: u64) -> EngineError {
     )
 }
 
-async fn write_refusal<S: AsyncRead + AsyncWrite + Unpin, E: QueryEngine>(
+/// The same message is refused every time, so drivers must not repeat it.
+fn size_refusal(reason: &str, requested: u64, available: u64, detail: &str) -> EngineError {
+    EngineError {
+        code: MEMORY_LIMIT.into(),
+        ..EngineError::memory_refused(reason, requested, available, detail)
+    }
+}
+
+/// Why a whole message that arrived cannot become a request, when that is no protocol violation.
+fn decode_refusal(error: PackError, limit: usize) -> Option<EngineError> {
+    match error {
+        PackError::DecodedLimit { needed } => Some(size_refusal(
+            "message_limit",
+            needed as u64,
+            limit as u64,
+            &format!(
+                "the message needs at least {needed} bytes once decoded, over the \
+                 server.max_decoded_message limit of {limit} bytes; request not executed"
+            ),
+        )),
+        PackError::TooDeep => Some(EngineError {
+            code: "Neo.ClientError.Statement.ArgumentError".into(),
+            message: format!("{error}; request not executed"),
+        }),
+        _ => None,
+    }
+}
+
+async fn write_refusal<S: AsyncWrite + Unpin, E: QueryEngine>(
     stream: &mut S,
     session: &mut Session<E>,
     refusal: EngineError,
@@ -654,9 +778,9 @@ async fn write_refusal<S: AsyncRead + AsyncWrite + Unpin, E: QueryEngine>(
 }
 
 /// Waits a moment for input memory. False: refuse the message now (its time is up, every message
-/// waits and this is the youngest, or its client left).
+/// waits and this is the youngest, or its client left or sent RESET).
 async fn wait_for_ingress<S: AsyncRead + Unpin>(
-    (stream, reader, buf): (&mut S, &mut ChunkReader, &mut [u8]),
+    input: &mut Input<S>,
     ingress: &mut IngressLease,
     waiting: &mut Option<Waiting>,
     patience: std::time::Duration,
@@ -670,17 +794,10 @@ async fn wait_for_ingress<S: AsyncRead + Unpin>(
     let mut gone = false;
     if !ingress.hopeless() && !place.over(patience) {
         let began = tokio::time::Instant::now();
-        // ponytail: polls, since process memory notifies nobody; one read ahead at most, so a
-        // client that leaves after sending more is noticed only when its time is up.
+        // ponytail: polls, since process memory notifies nobody.
         tokio::select! {
             () = tokio::time::sleep(INGRESS_POLL) => {}
-            read = stream.read(buf), if place.watching => match read {
-                Ok(n) if n > 0 => {
-                    reader.push(&buf[..n]);
-                    place.watching = false;
-                }
-                _ => gone = true,
-            },
+            _ = input.watch() => gone = true,
         }
         if let Some(deadline) = request_deadline {
             *deadline += began.elapsed();
@@ -693,6 +810,38 @@ async fn wait_for_ingress<S: AsyncRead + Unpin>(
     false
 }
 
+/// Reads the client's proposals and answers with the version chosen. False: there is none.
+async fn shake_hands<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<bool> {
+    let mut hello = [0u8; 20];
+    stream.read_exact(&mut hello).await?;
+    if hello[..4] != MAGIC {
+        return Ok(false);
+    }
+    let proposals: [u8; 16] = hello[4..].try_into().expect("16 bytes");
+    let version = negotiate(&proposals);
+    stream.write_all(&response(version)).await?;
+    stream.flush().await?;
+    Ok(version.is_some())
+}
+
+/// Tells a client over the connection limit why it is turned away. Its messages are thrown
+/// away unread, until it closes: closing first could lose the answer on its way.
+async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> std::io::Result<()> {
+    if shake_hands(&mut stream).await? {
+        let message = format!(
+            "all {DEFAULT_MAX_CONNECTIONS} connections of this server are in use; \
+             close idle ones or try again"
+        );
+        // As Neo4j answers when it has no thread for a connection; drivers try again.
+        let code = "Neo.TransientError.Request.NoThreadsAvailable";
+        write_failure(&mut stream, code, &message).await?;
+        stream.shutdown().await?;
+        let mut unread = (&mut stream).take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
+        while unread.read(&mut [0u8; 1024]).await? > 0 {}
+    }
+    Ok(())
+}
+
 async fn handle_connection_with_ingress<
     E: QueryEngine + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -703,20 +852,14 @@ async fn handle_connection_with_ingress<
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
     mut draining: watch::Receiver<bool>,
-    (ingress_pool, ingress_wait, mut place): (Arc<IngressPool>, std::time::Duration, Option<Place>),
+    (ingress_pool, ingress_wait, mut place, local): (
+        Arc<IngressPool>,
+        std::time::Duration,
+        Option<Place>,
+        Option<std::net::SocketAddr>,
+    ),
 ) -> std::io::Result<()> {
-    let handshake = tokio::time::timeout(handshake_timeout, async {
-        let mut hello = [0u8; 20];
-        stream.read_exact(&mut hello).await?;
-        if hello[..4] != MAGIC {
-            return Ok::<_, std::io::Error>(false);
-        }
-        let proposals: [u8; 16] = hello[4..].try_into().expect("16 bytes");
-        let version = negotiate(&proposals);
-        stream.write_all(&response(version)).await?;
-        stream.flush().await?;
-        Ok(version.is_some())
-    });
+    let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
     let negotiated = tokio::select! {
         negotiated = handshake => negotiated,
         () = drain_started(&mut draining) => return Ok(()),
@@ -726,16 +869,22 @@ async fn handle_connection_with_ingress<
         return Ok(());
     }
     let mut session = Session::new(engine, auth);
+    session.listens_on(local);
     let mut authentication_deadline = Some(tokio::time::Instant::now() + authentication_timeout);
     let mut request_deadline = None;
     let mut ingress = ingress_pool.lease();
-    let mut reader = ChunkReader::default();
-    let mut buf = vec![0u8; 64 * 1024];
+    let (stream, mut output) = tokio::io::split(stream);
+    let mut input = Input {
+        stream,
+        reader: ChunkReader::default(),
+        buf: vec![0u8; 64 * 1024],
+        closed: false,
+    };
     // The place in line of the message being read.
     let mut waiting: Option<Waiting> = None;
     loop {
         loop {
-            reader.patient = !ingress_wait.is_zero()
+            input.reader.patient = !ingress_wait.is_zero()
                 && logged_on(session.state())
                 && !waiting.as_ref().is_some_and(|place| place.refused);
             check_io_deadline(&mut session, authentication_deadline.or(request_deadline))?;
@@ -746,13 +895,15 @@ async fn handle_connection_with_ingress<
                     .max_message_bytes
                     .min(MAX_UNAUTHENTICATED_MESSAGE_BYTES)
             };
-            let payload = match reader.next_message_admitted(max_message_bytes, Some(&mut ingress))
+            let payload = match input
+                .reader
+                .next_message_admitted(max_message_bytes, Some(&mut ingress))
             {
                 Ok(Some(payload)) => payload,
                 Ok(None) => break,
-                Err(ReadError::IngressExhausted { .. }) if reader.patient => {
+                Err(ReadError::IngressExhausted { .. }) if input.reader.patient => {
                     wait_for_ingress(
-                        (&mut stream, &mut reader, &mut buf),
+                        &mut input,
                         &mut ingress,
                         &mut waiting,
                         ingress_wait,
@@ -767,30 +918,33 @@ async fn handle_connection_with_ingress<
                 }) if logged_on(session.state()) => {
                     // The reader skips the rest of this message; the session stays usable.
                     waiting = None;
+                    let refusal = ingress_refusal(&ingress, requested, available);
                     drop(std::mem::replace(&mut ingress, ingress_pool.lease()));
-                    let refusal = ingress_refusal(requested, available);
-                    write_refusal(&mut stream, &mut session, refusal, limits.io_timeout).await?;
+                    if input.signal() == Some(Signal::Reset) {
+                        session.interrupt();
+                    }
+                    write_refusal(&mut output, &mut session, refusal, limits.io_timeout).await?;
                     continue;
                 }
                 Err(error) => {
-                    drop(reader);
-                    drop(ingress);
-                    session.close();
                     let refusal = match error {
                         ReadError::IngressExhausted {
                             requested,
                             available,
-                        } => ingress_refusal(requested, available),
+                        } => ingress_refusal(&ingress, requested, available),
                         _ => EngineError {
                             code: "Neo.ClientError.Request.Invalid".into(),
                             message: format!("message larger than {max_message_bytes} bytes"),
                         },
                     };
+                    drop(input);
+                    drop(ingress);
+                    session.close();
                     io_with_deadline(
                         &mut session,
                         authentication_deadline
                             .or_else(|| Some(tokio::time::Instant::now() + limits.io_timeout)),
-                        write_failure(&mut stream, &refusal.code, &refusal.message),
+                        write_failure(&mut output, &refusal.code, &refusal.message),
                     )
                     .await?;
                     return Ok(());
@@ -798,17 +952,17 @@ async fn handle_connection_with_ingress<
             };
             let assembled = ingress.bytes();
             let (decoded, complete, (requested, available)) = loop {
-                let mut input = payload.as_slice();
+                let mut bytes = payload.as_slice();
                 let decoded =
-                    unpack_admitted(&mut input, limits.max_decoded_message_bytes, &mut ingress);
+                    unpack_admitted(&mut bytes, limits.max_decoded_message_bytes, &mut ingress);
                 let hint = ingress.hint(payload.len());
                 if !matches!(decoded, Err(PackError::IngressLimit)) || !logged_on(session.state()) {
-                    break (decoded, input.is_empty(), hint);
+                    break (decoded, bytes.is_empty(), hint);
                 }
                 // Decoding starts again from the assembled message.
                 ingress.release(ingress.bytes() - assembled);
                 if !wait_for_ingress(
-                    (&mut stream, &mut reader, &mut buf),
+                    &mut input,
                     &mut ingress,
                     &mut waiting,
                     ingress_wait,
@@ -820,25 +974,38 @@ async fn handle_connection_with_ingress<
                 }
             };
             waiting = None;
-            if matches!(decoded, Err(PackError::IngressLimit)) && logged_on(session.state()) {
-                reader.allow_recovery_message();
+            let full = matches!(decoded, Err(PackError::IngressLimit));
+            let refusal = match &decoded {
+                Err(PackError::IngressLimit) => {
+                    Some(ingress_refusal(&ingress, requested, available))
+                }
+                Err(error) => decode_refusal(*error, limits.max_decoded_message_bytes),
+                Ok(_) => None,
+            };
+            if let Some(refusal) = refusal.filter(|_| logged_on(session.state())) {
+                // The message was read to its end, so the next one can follow.
+                if full {
+                    input.reader.allow_recovery_message();
+                }
                 drop(payload);
                 drop(std::mem::replace(&mut ingress, ingress_pool.lease()));
-                let refusal = ingress_refusal(requested, available);
-                write_refusal(&mut stream, &mut session, refusal, limits.io_timeout).await?;
+                if input.signal() == Some(Signal::Reset) {
+                    session.interrupt();
+                }
+                write_refusal(&mut output, &mut session, refusal, limits.io_timeout).await?;
                 continue;
             }
-            if matches!(decoded, Err(PackError::IngressLimit)) {
-                let refusal = ingress_refusal(requested, available);
+            if full {
+                let refusal = ingress_refusal(&ingress, requested, available);
                 drop(payload);
-                drop(reader);
+                drop(input);
                 drop(ingress);
                 session.close();
                 io_with_deadline(
                     &mut session,
                     authentication_deadline
                         .or_else(|| Some(tokio::time::Instant::now() + limits.io_timeout)),
-                    write_failure(&mut stream, &refusal.code, &refusal.message),
+                    write_failure(&mut output, &refusal.code, &refusal.message),
                 )
                 .await?;
                 return Ok(());
@@ -851,7 +1018,7 @@ async fn handle_connection_with_ingress<
             match request {
                 Some(rejected_request) if *draining.borrow() && idle(session.state()) => {
                     drop(rejected_request);
-                    drop(reader);
+                    drop(input);
                     drop(ingress);
                     session.close();
                     io_with_deadline(
@@ -859,7 +1026,7 @@ async fn handle_connection_with_ingress<
                         authentication_deadline
                             .or_else(|| Some(tokio::time::Instant::now() + limits.io_timeout)),
                         write_failure(
-                            &mut stream,
+                            &mut output,
                             "Neo.TransientError.General.DatabaseUnavailable",
                             "server is shutting down; request not executed",
                         ),
@@ -876,39 +1043,47 @@ async fn handle_connection_with_ingress<
                     let mut request = Some(req);
                     let mut write_deadline = None;
                     let gone = session.client_gone();
-                    // Bytes read while the engine worked; `buf` is free until the next read.
-                    let mut ahead = 0;
+                    // LOGOFF and LOGON change who the client is: they are never skipped.
+                    let interruptible = logged_on(session.state())
+                        && !matches!(
+                            request,
+                            Some(
+                                Request::Reset
+                                    | Request::Goodbye
+                                    | Request::Logoff
+                                    | Request::Logon { .. }
+                            )
+                        );
                     while let Some(req) = request {
+                        let signal = input.signal().filter(|_| interruptible);
+                        // A COMMIT that arrived is carried out, whoever is left to hear it.
+                        let commit = matches!(req, Request::Commit);
+                        if signal == Some(Signal::Leave) && !commit {
+                            session.close();
+                            return Ok(());
+                        }
                         // RocksDB calls are synchronous. Keep them off Tokio's IO workers.
-                        let input = admission.take();
+                        let lease = admission.take();
                         let worker_started = tokio::time::Instant::now();
                         let mut work = tokio::task::spawn_blocking(move || {
-                            let _admission = input;
+                            let _admission = lease;
                             let mut session = session;
+                            if signal == Some(Signal::Reset) && !commit {
+                                session.interrupt();
+                            }
                             let (responses, continuation) = session.handle_page(req);
                             (session, responses, continuation)
                         });
-                        // Watch the socket meanwhile, so a query whose client left or sent
-                        // RESET does not keep its place in the memory line. The reads ahead
-                        // are bounded by `buf`.
-                        let mut reset = false;
-                        let worked = loop {
-                            let watch = gone
-                                .as_ref()
-                                .filter(|gone| ahead < buf.len() && !gone.load(Ordering::Acquire));
-                            tokio::select! {
-                                biased;
-                                worked = &mut work => break worked,
-                                read = stream.read(&mut buf[ahead..]), if watch.is_some() => match read {
-                                    Ok(n) if n > 0 => {
-                                        ahead += n;
-                                        if buf[..ahead].ends_with(&RESET_FRAME) {
-                                            reset = true;
-                                            watch.expect("watching").store(true, Ordering::Release);
-                                        }
-                                    }
-                                    _ => watch.expect("watching").store(true, Ordering::Release),
-                                },
+                        // The engine stops waiting and working for a client that left or sent
+                        // RESET.
+                        let worked = tokio::select! {
+                            biased;
+                            worked = &mut work => worked,
+                            _ = input.watch(), if interruptible && !commit => {
+                                if let Some(gone) = &gone {
+                                    gone.store(true, Ordering::Release);
+                                }
+                                work.await
                             }
                         };
                         let (next, responses, continuation) = worked.map_err(|err| {
@@ -922,7 +1097,7 @@ async fn handle_connection_with_ingress<
                             }
                         }
                         session = next;
-                        if let Some(gone) = gone.as_ref().filter(|_| reset) {
+                        if let Some(gone) = &gone {
                             gone.store(false, Ordering::Release);
                         }
                         request = continuation;
@@ -936,19 +1111,33 @@ async fn handle_connection_with_ingress<
                             authentication_deadline
                                 .unwrap_or_else(|| tokio::time::Instant::now() + limits.io_timeout)
                         });
+                        // The client must learn how a commit ended; the rest a RESET drops.
+                        let droppable = interruptible && !responses.settled;
                         for r in responses {
                             check_io_deadline(&mut session, Some(deadline))?;
-                            let value = r.into_value();
-                            io_with_deadline(
-                                &mut session,
-                                Some(deadline),
-                                write_packstream_message(&mut stream, &value),
-                            )
-                            .await?;
+                            let dropped = droppable && input.signal() == Some(Signal::Reset);
+                            let value = if dropped { Response::Ignored } else { r }.into_value();
+                            let write = write_packstream_message(&mut output, &value);
+                            let write = async {
+                                if droppable {
+                                    input.watch_write(write).await
+                                } else {
+                                    write.await
+                                }
+                            };
+                            let written =
+                                io_with_deadline(&mut session, Some(deadline), write).await;
+                            if written.is_err() && input.signal() == Some(Signal::Leave) {
+                                return Ok(());
+                            }
+                            written?;
+                            if dropped {
+                                request = None;
+                                break;
+                            }
                         }
                         check_io_deadline(&mut session, Some(deadline))?;
                     }
-                    reader.push(&buf[..ahead]);
                     if session.state() == State::Defunct {
                         return Ok(());
                     }
@@ -966,7 +1155,7 @@ async fn handle_connection_with_ingress<
                     // the server goes to DEFUNCT and closes the connection).
                     // Tell the client why, then close instead of carrying on
                     // with a session that never saw the failure.
-                    drop(reader);
+                    drop(input);
                     drop(ingress);
                     session.close();
                     io_with_deadline(
@@ -974,7 +1163,7 @@ async fn handle_connection_with_ingress<
                         authentication_deadline
                             .or_else(|| Some(tokio::time::Instant::now() + limits.io_timeout)),
                         write_failure(
-                            &mut stream,
+                            &mut output,
                             "Neo.ClientError.Request.Invalid",
                             "malformed message",
                         ),
@@ -984,13 +1173,17 @@ async fn handle_connection_with_ingress<
                 }
             }
         }
+        if input.closed {
+            session.close();
+            return Ok(());
+        }
         let wait_for_drain = idle(session.state());
         let n = tokio::select! {
             biased;
             n = io_with_deadline(
                 &mut session,
                 authentication_deadline.or(request_deadline),
-                stream.read(&mut buf),
+                input.read(),
             ) => n?,
             () = drain_started(&mut draining), if wait_for_drain => 0,
         };
@@ -998,7 +1191,6 @@ async fn handle_connection_with_ingress<
             session.close();
             return Ok(());
         }
-        reader.push(&buf[..n]);
     }
 }
 
@@ -1086,7 +1278,7 @@ mod tests {
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
             watch::channel(false).1,
-            (pool, wait, None),
+            (pool, wait, None, None),
         ))
     }
 
@@ -1201,8 +1393,11 @@ mod tests {
             login(&mut client).await;
             let started = std::time::Instant::now();
             send_batch(&mut client, items).await;
-            let (code, _) = read_failure(&mut client).await;
-            assert_eq!(code, crate::session::MEMORY_REFUSED);
+            let (code, message) = read_failure(&mut client).await;
+            // Drivers do not retry this code: another try ends the same.
+            assert_eq!(code, MEMORY_LIMIT);
+            assert!(message.contains("reason=ingress"), "{message}");
+            assert!(message.contains("available_bytes=532480 "), "{message}");
             assert!(started.elapsed() < WAIT / 4);
             send_request(&mut client, 0x0F, vec![]).await;
             read_success(&mut client).await;
@@ -1220,7 +1415,7 @@ mod tests {
                 assert!(started.elapsed() < WAIT, "RESET must end the wait");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            Err(ingress_refusal(1, 0))
+            Err(ingress_refusal(&IngressPool::new(1).lease(), 1, 0))
         }
         fn run(
             &mut self,
@@ -1252,15 +1447,233 @@ mod tests {
             send_request(&mut client, 0x11, vec![PackValue::Map(vec![])]).await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             send_request(&mut client, 0x0F, vec![]).await;
-            assert_eq!(
-                read_failure(&mut client).await.0,
-                crate::session::MEMORY_REFUSED
-            );
+            read_ignored(&mut client).await;
             read_success(&mut client).await;
             assert!(!gone.load(Ordering::Acquire));
         }
         drop(client);
         task.await.unwrap().unwrap();
+    }
+
+    async fn read_ignored<S: AsyncRead + Unpin>(client: &mut S) {
+        let message = read_message(client).await;
+        assert!(
+            matches!(message, PackValue::Struct { tag: 0x7E, .. }),
+            "{message:?}"
+        );
+    }
+
+    fn message(tag: u8, fields: Vec<PackValue>) -> Vec<u8> {
+        let mut payload = Vec::new();
+        pack(&PackValue::Struct { tag, fields }, &mut payload);
+        encode_message(&payload)
+    }
+    fn run_message() -> Vec<u8> {
+        let none = || PackValue::Map(vec![]);
+        message(0x10, vec![PackValue::String("Q".into()), none(), none()])
+    }
+
+    /// RUN works until its client is gone; COMMIT waits for `release` and always succeeds.
+    #[derive(Default)]
+    struct Busy {
+        gone: Arc<std::sync::atomic::AtomicBool>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Busy {
+        fn wait(flag: &std::sync::atomic::AtomicBool) {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !flag.load(Ordering::Acquire) && std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+    impl QueryEngine for Busy {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+            self.events.lock().unwrap().push("begin");
+            Ok(())
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, EngineError> {
+            self.events.lock().unwrap().push("run");
+            Self::wait(&self.gone);
+            Err(EngineError {
+                code: "Neo.ClientError.Statement.ExecutionTimedOut".into(),
+                message: "stopped".into(),
+            })
+        }
+        fn commit(&mut self) -> Result<Option<String>, EngineError> {
+            self.events.lock().unwrap().push("commit");
+            Self::wait(&self.release);
+            Ok(Some("bookmark".into()))
+        }
+        fn abort(&mut self) -> Result<(), EngineError> {
+            self.events.lock().unwrap().push("abort");
+            Ok(())
+        }
+        fn client_gone(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+            Some(Arc::clone(&self.gone))
+        }
+    }
+
+    async fn until(events: &Mutex<Vec<&'static str>>, event: &str) {
+        while !events.lock().unwrap().contains(&event) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_interrupts_a_running_query_and_skips_what_was_queued_before_it() {
+        let engine = Busy::default();
+        let (events, gone) = (Arc::clone(&engine.events), Arc::clone(&engine.gone));
+        let (server, mut client) = tokio::io::duplex(2048);
+        let task = pooled_connection(server, engine, IngressPool::new(4096), WAIT);
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        until(&events, "run").await;
+        let started = std::time::Instant::now();
+        // Queued behind the running one, in pieces; none of it may reach the engine.
+        let queued = [message(0x3F, vec![PackValue::Map(vec![])]), run_message()].concat();
+        let reset = message(0x0F, vec![]);
+        for bytes in [&queued[..], &reset[..3], &reset[3..]] {
+            client.write_all(bytes).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        for _ in 0..3 {
+            read_ignored(&mut client).await;
+        }
+        read_success(&mut client).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(*events.lock().unwrap(), ["begin", "run", "abort"]);
+        assert!(
+            !gone.load(Ordering::Acquire),
+            "the next request starts clean"
+        );
+        client
+            .write_all(&message(0x11, vec![PackValue::Map(vec![])]))
+            .await
+            .unwrap();
+        read_success(&mut client).await;
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn goodbye_and_a_closed_socket_interrupt_a_running_query_and_release_it() {
+        for goodbye in [true, false] {
+            let engine = Busy::default();
+            let events = Arc::clone(&engine.events);
+            let (server, mut client) = tokio::io::duplex(2048);
+            let task = pooled_connection(server, engine, IngressPool::new(4096), WAIT);
+            login(&mut client).await;
+            client.write_all(&run_message()).await.unwrap();
+            until(&events, "run").await;
+            let started = std::time::Instant::now();
+            if goodbye {
+                client.write_all(&message(0x02, vec![])).await.unwrap();
+            } else {
+                drop(client);
+            }
+            task.await.unwrap().unwrap();
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert_eq!(*events.lock().unwrap(), ["begin", "run", "abort"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_began_ends_and_is_told_whatever_came_behind_it() {
+        let engine = Busy::default();
+        let (events, release) = (Arc::clone(&engine.events), Arc::clone(&engine.release));
+        let (server, mut client) = tokio::io::duplex(2048);
+        let task = pooled_connection(server, engine, IngressPool::new(4096), WAIT);
+        login(&mut client).await;
+        client
+            .write_all(&message(0x11, vec![PackValue::Map(vec![])]))
+            .await
+            .unwrap();
+        read_success(&mut client).await;
+        client.write_all(&message(0x12, vec![])).await.unwrap();
+        until(&events, "commit").await;
+        client.write_all(&message(0x0F, vec![])).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release.store(true, Ordering::Release);
+        assert!(matches!(read_message(&mut client).await,
+            PackValue::Struct { tag: 0x70, fields } if fields[0].get("bookmark").is_some()));
+        read_success(&mut client).await;
+        assert_eq!(*events.lock().unwrap(), ["begin", "commit"]);
+        // A RESET read together with the COMMIT does not undo it either.
+        let mut both = message(0x11, vec![PackValue::Map(vec![])]);
+        client.write_all(&both).await.unwrap();
+        read_success(&mut client).await;
+        both = message(0x12, vec![]);
+        both.extend(message(0x0F, vec![]));
+        client.write_all(&both).await.unwrap();
+        assert!(matches!(read_message(&mut client).await,
+            PackValue::Struct { tag: 0x70, fields } if fields[0].get("bookmark").is_some()));
+        read_success(&mut client).await;
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reset_drops_the_records_that_were_not_sent() {
+        let (produced, commits) = <(Arc<std::sync::atomic::AtomicUsize>, Arc<_>)>::default();
+        let (server, mut client) = tokio::io::duplex(4096);
+        let engine = DeferredOutputEngine {
+            remaining: 0,
+            produced,
+            commits: Arc::clone(&commits),
+        };
+        let task = pooled_connection(server, engine, IngressPool::new(4096), WAIT);
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        read_success(&mut client).await;
+        client
+            .write_all(&message(0x3F, vec![PackValue::Map(vec![])]))
+            .await
+            .unwrap();
+        read_message(&mut client).await;
+        client.write_all(&message(0x0F, vec![])).await.unwrap();
+        // What the small socket and the message being written held, not the other 2,500.
+        let mut records = 0;
+        while matches!(
+            read_message(&mut client).await,
+            PackValue::Struct { tag: 0x71, .. }
+        ) {
+            records += 1;
+        }
+        assert!(records < 10, "{records}");
+        read_success(&mut client).await;
+        assert_eq!(commits.load(Ordering::SeqCst), 0);
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_that_pipelines_without_end_is_held_back_while_a_query_runs() {
+        let engine = Busy::default();
+        let (events, gone) = (Arc::clone(&engine.events), Arc::clone(&engine.gone));
+        let (server, mut client) = tokio::io::duplex(2048);
+        let task = pooled_connection(server, engine, IngressPool::new(1 << 20), WAIT);
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        until(&events, "run").await;
+        let mut sent = 0;
+        let flood = async {
+            loop {
+                client.write_all(&[0u8; 1024]).await.unwrap();
+                sent += 1024;
+            }
+        };
+        let stuck = tokio::time::timeout(std::time::Duration::from_millis(500), flood).await;
+        assert!(stuck.is_err());
+        assert!(sent <= 3 * READ_AHEAD_BYTES, "{sent}");
+        gone.store(true, Ordering::Release);
+        task.abort();
     }
 
     struct EncodingOutputLease(Arc<std::sync::atomic::AtomicBool>);
@@ -1290,6 +1703,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![],
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1540,6 +1954,7 @@ mod tests {
                 memory: Some(crate::session::OutputMemory::new(EncodingOutputLease(
                     self.output_released.clone(),
                 ))),
+                summary: vec![],
             })
         }
         fn commit(&mut self) -> Result<Option<String>, crate::session::EngineError> {
@@ -1908,7 +2323,7 @@ mod tests {
         // IGNORED for the pipelined PULL, then RESET recovers and work continues.
         send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
         let (code, message) = read_failure(&mut client).await;
-        assert_eq!(code, crate::session::MEMORY_REFUSED);
+        assert_eq!(code, MEMORY_LIMIT);
         assert!(
             message.contains("reason=ingress") && message.contains("rolled_back=true"),
             "{message}"
@@ -1955,7 +2370,7 @@ mod tests {
         )
         .await;
         let (code, _) = read_failure(&mut client).await;
-        assert_eq!(code, crate::session::MEMORY_REFUSED);
+        assert_eq!(code, MEMORY_LIMIT);
         reserved_equals(&pool, 0).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         // Model another connection taking all of the credit just released by decode.
@@ -2932,10 +3347,82 @@ mod tests {
             body.resize(start + n, 0);
             client.read_exact(&mut body[start..]).await.unwrap();
         }
-        assert!(matches!(
-            unpack(&mut body.as_slice()).unwrap(),
-            PackValue::Struct { tag: 0x70, .. }
+        let response = unpack(&mut body.as_slice()).unwrap();
+        assert!(
+            matches!(response, PackValue::Struct { tag: 0x70, .. }),
+            "{response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_decoded_limit_names_it_and_the_session_goes_on() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (server, mut client) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(handle_connection_with_limits_and_timeouts(
+            server,
+            BeginProbe(calls.clone()),
+            1 << 20,
+            2048,
+            AuthMode::AllowAll,
+            WAIT,
+            WAIT,
         ));
+        login(&mut client).await;
+        send_batch(&mut client, 1000).await;
+        send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
+        let (code, message) = read_failure(&mut client).await;
+        assert_eq!(code, MEMORY_LIMIT);
+        let needed = 1000 * std::mem::size_of::<PackValue>();
+        assert!(message.contains("server.max_decoded_message limit of 2048 bytes"));
+        assert!(message.contains("reason=message_limit"), "{message}");
+        let requested = message.split("requested_bytes=").nth(1).unwrap();
+        let requested: usize = requested.split(' ').next().unwrap().parse().unwrap();
+        assert!((needed..needed + 1024).contains(&requested), "{message}");
+        read_ignored(&mut client).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        send_request(&mut client, 0x0F, vec![]).await;
+        read_success(&mut client).await;
+        send_batch(&mut client, 1).await;
+        read_success(&mut client).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_parameter_nested_too_deep_fails_its_query_only() {
+        let (server, mut client) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(handle_connection(
+            server,
+            StubEngine,
+            1 << 20,
+            AuthMode::AllowAll,
+        ));
+        login(&mut client).await;
+        for (depth, fits) in [
+            (300, true),
+            (crate::packstream::MAX_DEPTH + 1, false),
+            (100_000, false),
+        ] {
+            // RUN {query, {v: [[...]]}, {}}, the value by hand: it has no end in memory.
+            let mut run = vec![0xb3, 0x10, 0x88];
+            run.extend(b"RETURN 1");
+            run.extend([0xa1, 0x81, b'v']);
+            run.extend(std::iter::repeat_n(0x91, depth));
+            run.extend([0xc0, 0xa0]);
+            client.write_all(&encode_message(&run)).await.unwrap();
+            if fits {
+                read_success(&mut client).await;
+            } else {
+                let (code, message) = read_failure(&mut client).await;
+                assert_eq!(code, "Neo.ClientError.Statement.ArgumentError");
+                assert!(message.contains("nested deeper than 400 levels"));
+            }
+            send_request(&mut client, 0x0F, vec![]).await;
+            read_success(&mut client).await;
+        }
+        drop(client);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -3166,63 +3653,49 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn decoded_overbudget_begin_is_fatal_before_engine_and_releases_permit() {
-        for malformed in [false, true] {
-            let (server, mut client) = tokio::io::duplex(1024);
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let permits = Arc::new(Semaphore::new(1));
-            let permit = permits.clone().acquire_owned().await.unwrap();
-            let probe = calls.clone();
-            let task = tokio::spawn(async move {
-                let _permit = permit;
-                handle_connection_with_limits_and_timeouts(
-                    server,
-                    BeginProbe(probe),
-                    4096,
-                    512,
-                    AuthMode::AllowAll,
-                    DEFAULT_HANDSHAKE_TIMEOUT,
-                    DEFAULT_AUTHENTICATION_TIMEOUT,
-                )
-                .await
-            });
-            handshake(&mut client).await;
-            for tag in [0x01, 0x6a] {
-                send_request(&mut client, tag, vec![PackValue::Map(vec![])]).await;
-                read_success(&mut client).await;
-            }
-            if malformed {
-                client
-                    .write_all(&encode_message(&[0xb1, 0x11, 0xda, 0xff, 0xff, 0xff, 0xff]))
-                    .await
-                    .unwrap();
-            } else {
-                send_request(
-                    &mut client,
-                    0x11,
-                    vec![PackValue::Map(vec![(
-                        "metadata".into(),
-                        PackValue::List(vec![PackValue::Null; 100]),
-                    )])],
-                )
-                .await;
-            }
-            let mut failure = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                client.read_to_end(&mut failure),
+    async fn a_malformed_length_is_fatal_before_engine_and_releases_permit() {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let probe = calls.clone();
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            handle_connection_with_limits_and_timeouts(
+                server,
+                BeginProbe(probe),
+                4096,
+                512,
+                AuthMode::AllowAll,
+                DEFAULT_HANDSHAKE_TIMEOUT,
+                DEFAULT_AUTHENTICATION_TIMEOUT,
             )
             .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                decode_failure(&failure).0,
-                "Neo.ClientError.Request.Invalid"
-            );
-            task.await.unwrap().unwrap();
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(permits.try_acquire().is_ok());
+        });
+        handshake(&mut client).await;
+        for tag in [0x01, 0x6a] {
+            send_request(&mut client, tag, vec![PackValue::Map(vec![])]).await;
+            read_success(&mut client).await;
         }
+        client
+            .write_all(&encode_message(&[0xb1, 0x11, 0xda, 0xff, 0xff, 0xff, 0xff]))
+            .await
+            .unwrap();
+        let mut failure = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_end(&mut failure),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            decode_failure(&failure).0,
+            "Neo.ClientError.Request.Invalid"
+        );
+        task.await.unwrap().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(permits.try_acquire().is_ok());
     }
 
     #[tokio::test]
@@ -3273,12 +3746,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!task.is_finished());
-        let mut failure = Vec::new();
-        client.read_to_end(&mut failure).await.unwrap();
-        assert_eq!(
-            decode_failure(&failure).0,
-            "Neo.ClientError.Request.Invalid"
-        );
+        assert_eq!(read_failure(&mut client).await.0, MEMORY_LIMIT);
+        drop(client);
         task.await.unwrap().unwrap();
     }
     #[tokio::test]
@@ -3442,6 +3911,7 @@ mod tests {
         ) -> Result<crate::session::QueryResult, crate::session::EngineError> {
             Ok(crate::session::QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["value".into()],
                 rows: vec![vec![PackValue::String("x".repeat(100))]; 10],
             })
@@ -3533,6 +4003,7 @@ mod tests {
                 memory: Some(crate::session::OutputMemory::new(OutputReservation(
                     self.0.clone(),
                 ))),
+                summary: vec![],
             })
         }
     }
@@ -3667,9 +4138,24 @@ mod tests {
             login(&mut client).await;
             members.push(client);
         }
+        // A few are told why, whatever others do with their time; the rest are closed at once.
         let mut refused = TcpStream::connect(address).await.unwrap();
+        handshake(&mut refused).await;
+        send_request(&mut refused, 0x01, vec![PackValue::Map(vec![])]).await;
+        let (code, message) = read_failure(&mut refused).await;
+        assert_eq!(code, "Neo.TransientError.Request.NoThreadsAvailable");
+        assert!(message.contains("all 64 connections"), "{message}");
         let mut byte = [0];
         assert!(matches!(refused.read(&mut byte).await, Ok(0) | Err(_)));
+        drop(refused);
+        let mut idle = Vec::new();
+        for _ in 0..MAX_REFUSALS + 1 {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        let mut last = TcpStream::connect(address).await.unwrap();
+        let closed = last.read(&mut byte);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), closed).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))));
         send_request(&mut member, 0x0F, vec![]).await;
         read_success(&mut member).await;
         server.abort();

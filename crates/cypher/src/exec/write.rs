@@ -244,6 +244,8 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
                 .map(serde_json::Value::Number)
                 .unwrap_or_else(|| f.to_string().into()),
             Value::Str(s) => s.clone().into(),
+            // Refused by the store.
+            Value::Bytes(_) => serde_json::Value::Null,
             Value::List(items) => items.iter().map(json).collect(),
             Value::Map(map) => map.iter().map(|(k, v)| (k.clone(), json(v))).collect(),
             // Not the text alone, which is another value.
@@ -528,12 +530,12 @@ fn set_items(
                     values.extend(map);
                     values.remove("entity_id");
                 }
-                SetPlan::Labels { labels, .. } => {
+                SetPlan::Labels { labels, remove, .. } => {
                     let Target::Node(id) = target else {
                         return Err(semantic("labels belong to nodes"));
                     };
                     let label = graph::label_of(&ctx, id)?;
-                    if labels.iter().any(|l| *l != *label) {
+                    if labels.iter().any(|l| (*l == *label) == *remove) {
                         return Err(ExecError::Unsupported(
                             "a node's label is fixed when it is created".into(),
                         ));

@@ -562,6 +562,18 @@ impl CommitState {
     }
 }
 
+/// What the graph writes of a transaction did, as Neo4j counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub nodes_created: u64,
+    pub nodes_deleted: u64,
+    pub relationships_created: u64,
+    pub relationships_deleted: u64,
+    /// Every property a write gave a value, the same one included, or removed.
+    pub properties_set: u64,
+    pub labels_added: u64,
+}
+
 pub struct Txn<'db> {
     db: &'db Database,
     snapshot: rocksdb::Snapshot<'db>,
@@ -598,6 +610,9 @@ pub struct Txn<'db> {
     /// Point reads of the node and primary-key families skip the block cache
     /// (see [`Txn::set_cold_reads`]).
     cold_reads: bool,
+    /// A vector index was declared: its column family exists from this commit on.
+    pub(crate) vector_format: bool,
+    pub(crate) changes: Changes,
 }
 
 impl Database {
@@ -652,6 +667,7 @@ impl Database {
             writes: BTreeMap::new(),
             postings: Vec::new(),
             range_deletes: Vec::new(),
+            vector_format: false,
             depends: BTreeSet::new(),
             depends_prefix: BTreeSet::new(),
             done: false,
@@ -662,11 +678,17 @@ impl Database {
             replication_valid: true,
             fulltext: Default::default(),
             cold_reads: false,
+            changes: Changes::default(),
         }
     }
 }
 
 impl<'db> Txn<'db> {
+    /// What was written since the last call.
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
     /// Opt into staged ID counters before any mutation or standalone allocation.
     /// Replicated writes must be prepared, never committed directly.
     pub fn with_replicated_ids(mut self) -> Self {
@@ -795,15 +817,15 @@ impl<'db> Txn<'db> {
     pub(crate) fn acl_page(&self, lo: u64, documents: bool) -> Option<std::sync::Arc<[u8]>> {
         let (records, seq, _) = self
             .record(Cf::Acl, &lo.to_be_bytes())
-            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)?;
+            .filter(|_| self.writes.is_empty() && lo.is_multiple_of(ACL_PAGE))?;
         records.get(acl_page_key(lo, documents), seq).flatten()
     }
 
     /// Keep what was read of the [`ACL_PAGE`] ids from `lo`, for later snapshots too.
-    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: Vec<u8>) {
+    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: &[u8]) {
         if let Some((records, seq, _)) = self
             .record(Cf::Acl, &lo.to_be_bytes())
-            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)
+            .filter(|_| self.writes.is_empty() && lo.is_multiple_of(ACL_PAGE))
         {
             records.put(acl_page_key(lo, documents), seq, Some(page.into()));
         }
@@ -1309,7 +1331,7 @@ impl<'db> Txn<'db> {
                 "relationship indexes require standalone storage",
             ));
         }
-        if self.db.has_vector_index_format() {
+        if self.db.has_vector_index_format() || self.vector_format {
             return Err(ApplyError::Invalid(
                 "vector indexes require standalone storage",
             ));
@@ -1549,6 +1571,9 @@ impl<'db> Txn<'db> {
         // batch included, and a transaction that never commits must not change the format.
         if !db.has_temporal_format() && self.stages_temporals() {
             db.ensure_temporal_format()?;
+        }
+        if self.vector_format {
+            db.ensure_vector_format()?;
         }
         // The staged mutations go into the batch before the committer lock:
         // a full-text build batch sorts up to 262,144 postings, and writers

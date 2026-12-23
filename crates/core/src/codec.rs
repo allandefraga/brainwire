@@ -130,6 +130,15 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
             out.push(T_STR);
             put_str(out, s);
         }
+        // The store refuses these first. The row format has no tag for them: one that slipped
+        // through is kept as its numbers.
+        Value::Bytes(bytes) => {
+            out.push(T_LIST);
+            put_varint(out, bytes.len() as u64);
+            for byte in bytes {
+                put_value(out, &Value::Int((*byte).into()));
+            }
+        }
         Value::List(items) => {
             out.push(T_LIST);
             put_varint(out, items.len() as u64);

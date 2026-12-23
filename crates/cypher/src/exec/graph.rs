@@ -600,6 +600,14 @@ pub(super) fn edge_visible(ctx: &Context<'_, '_>, edge: &Relationship) -> Result
     })
 }
 
+/// What the same query deleted has nothing left to read.
+pub(super) fn deleted(what: &str) -> ExecError {
+    ExecError::statement(
+        "Neo.ClientError.Statement.EntityNotFound",
+        format!("this query deleted the {what}: read what you need in a WITH before the DELETE"),
+    )
+}
+
 pub(super) fn edge_property(
     ctx: &Context<'_, '_>,
     edge: &Relationship,
@@ -623,9 +631,8 @@ pub(super) fn edge_property(
             .and_then(|ty| ty.columns.iter().find(|column| column.name == name))
             .map(|column| column.id);
         with_edge_row(ctx, edge, |bytes| {
-            bytes.map_or(Ok(Value::Null), |bytes| {
-                decode_edge_field_with_control(bytes, column, name, |b| ctx.budget.charge(b))
-            })
+            let bytes = bytes.ok_or_else(|| deleted("relationship"))?;
+            decode_edge_field_with_control(bytes, column, name, |b| ctx.budget.charge(b))
         })?
     };
     ctx.budget

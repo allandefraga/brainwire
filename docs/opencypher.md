@@ -21,6 +21,16 @@ flowchart LR
 | `wrong` | Another answer, or another class of error |
 | `lenient` | An answer where the TCK asks for a refusal, such as `range(0.0, 3)` |
 | `model` | The scenario needs a graph Brainwire does not model |
+| `driver` | The server sends the right value and the Python driver shows another |
+
+| Result | Scenarios |
+| --- | --- |
+| passes | 3,755 of 3,897 (96.4%) |
+| `unsupported` | 52 |
+| `wrong` | 0 |
+| `lenient` | 29 |
+| `model` | 57 |
+| `driver` | 4 |
 
 The list is
 [opencypher_tck_known.tsv](../crates/server/tests/opencypher_tck_known.tsv): every scenario
@@ -28,15 +38,46 @@ that does not pass, with its group.
 
 The runner declares the labels and relationship types of a scenario before it runs,
 because a Brainwire graph is [schema first](online-catalog.md), and gives a label to the nodes a
-scenario creates without one, which it takes out of the answers again. A scenario that reads or
-changes labels runs as written.
+scenario creates without one, which it takes out of the answers again. `MERGE (n)`, which finds any
+node, gets that label only where no node of the scenario has another. A scenario that reads
+or changes labels runs as written.
 
 ## What the model leaves out
 
-- A node has exactly one label, fixed when it is created: `CREATE ()`, `CREATE (:A:B)` and
-  `REMOVE n:A` are refused.
+- A node has exactly one label, fixed when it is created: `CREATE ()`, `CREATE (:A:B)`,
+  `SET n:B` and taking away the label a node has are refused. `REMOVE n:B` on a node that is
+  not a `B` changes nothing, as in openCypher.
 - There is one relationship of a type between two nodes, in each direction. Writing it again
-  updates it, so a load can be repeated without duplicates.
+  updates it, so a load can be repeated without duplicates: `MERGE (a)-[:T {name: 'r2'}]->(b)`
+  changes the `name` of the `T` that is there. A type with
+  [merge keys](temporal-data.md#keyed-relationships) keeps one for each value of the key.
+
+## What else does not pass
+
+Refused (`unsupported`):
+
+- 50 scenarios call a procedure that the test defines, and Brainwire has no user-defined
+  procedures. `CALL`, `YIELD`, `AS` and `YIELD *` work with the built-in ones.
+- 2 use the years -999999999 and 999999999. Dates go from year 0001 to 9999.
+
+Accepted (`lenient`). Each has one possible answer, and that is the answer given:
+
+| Query | Scenarios | What it does here |
+| --- | --- | --- |
+| `WHERE (n)-[r]->(m)`, with `r` or `m` new | 14 | The same as `EXISTS { (n)-[r]->(m) }`, as in FalkorDB. Check the spelling: a mistyped name matches any node |
+| `RETURN (n)-->()` | 2 | True or false. FalkorDB returns a list of paths; for that write `[p = (n)-->() \| p]` |
+| `range(0, 3.0)` | 4 | A float with no fraction counts as the integer: JavaScript has no other number |
+| `RETURN a.x + 1, a.x + 1 + count(*)` | 3 | `a.x + 1` is a column, so it groups the rows |
+| `WITH a.x AS x, min(a.y) AS y ORDER BY sum(a.y)` | 2 | Sorts the groups by an aggregate that is not returned |
+| `count(rand())` | 1 | Counts the rows |
+| `SET n.list = [{a: 1}]` | 1 | Properties hold maps and lists of maps |
+| `MERGE (a)-[:T {x: null}]->(b)` | 1 | A property is not part of what finds a relationship, so null only clears it |
+| `CREATE (n {})-[:T]->(:B)`, with `n` bound | 1 | `{}` adds nothing to `n` |
+
+Shown otherwise by the driver (`driver`): an offset with seconds, `+02:05:59`. The server sends
+all of it; the Python driver 5.28 cuts it to minutes as it reads.
+[stored_temporals.py](../crates/server/tests/stored_temporals.py) checks the bytes on the wire,
+and `toString()` gives the whole offset.
 
 ## Run it
 

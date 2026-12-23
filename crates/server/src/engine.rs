@@ -9,13 +9,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::{AccessContext, GraphAccess};
-use brainwire_bolt::packstream::PackValue;
+use brainwire_bolt::packstream::{PackValue, MAX_DEPTH};
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryEngine, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{
-    ExecError, LazyRun, Out, QueryAccess, QueryOutput, QueryStream, QueryTransaction, RunOutput,
+    explain_prefix, ExecError, LazyRun, Out, QueryAccess, QueryOutput, QueryStream,
+    QueryTransaction, RunOutput,
 };
+use brainwire_store::txn::Changes;
 
 use crate::cluster::Replica;
 use crate::databases::Databases;
@@ -53,6 +55,13 @@ enum Command {
     /// rows are left (`LAZY_OPEN` while a lazy result is still being produced).
     Pull(usize, bool, mpsc::Sender<Result<PulledRows, EngineError>>),
     Check(mpsc::Sender<Result<(), EngineError>>),
+    /// Account for this many bytes of rows the session keeps while the next RUN goes on.
+    Hold(
+        usize,
+        mpsc::Sender<Result<Option<OutputMemory>, EngineError>>,
+    ),
+    /// The database a ROUTE means; outside a transaction only.
+    Route(Option<String>, mpsc::Sender<Result<String, EngineError>>),
     Commit(mpsc::Sender<Result<Option<String>, EngineError>>),
     Abort(mpsc::Sender<Result<(), EngineError>>),
 }
@@ -65,7 +74,7 @@ type PulledRows = (Vec<Vec<PackValue>>, usize, Option<OutputMemory>, usize);
 pub(crate) struct RunAdmission {
     pressure: Arc<PressureGuard>,
     pool: Arc<brainwire_cypher::QueryMemoryPool>,
-    /// The client closed its connection; ends waits, not running work.
+    /// The client left or sent RESET: ends waits and running work, never a commit that began.
     gone: Arc<AtomicBool>,
 }
 
@@ -340,6 +349,10 @@ impl QueryEngine for DbEngine {
         self.ask(Command::Check)
     }
 
+    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
+        self.ask(|reply| Command::Route(db.map(str::to_owned), reply))
+    }
+
     fn run(
         &mut self,
         db: Option<&str>,
@@ -392,6 +405,11 @@ impl QueryEngine for DbEngine {
                 Err(error)
             }
         }
+    }
+
+    fn hold(&mut self, rows: &[Vec<PackValue>]) -> Result<Option<OutputMemory>, EngineError> {
+        let bytes = rows.iter().flatten().map(pack_bytes).sum();
+        self.ask(|reply| Command::Hold(bytes, reply))
     }
 
     fn take_pull_memory(&mut self) -> Option<OutputMemory> {
@@ -458,6 +476,73 @@ fn transaction_visibility(
         AccessContext::Unrestricted => Ok(delegated),
         AccessContext::Unauthenticated => Err(forbidden()),
     }
+}
+
+/// What a value takes in memory.
+fn pack_bytes(value: &PackValue) -> usize {
+    std::mem::size_of::<PackValue>()
+        + match value {
+            PackValue::String(text) => text.len(),
+            PackValue::Bytes(bytes) => bytes.len(),
+            PackValue::List(items) | PackValue::Struct { fields: items, .. } => {
+                items.iter().map(pack_bytes).sum()
+            }
+            PackValue::Map(entries) => entries
+                .iter()
+                .map(|(key, value)| std::mem::size_of::<String>() + key.len() + pack_bytes(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
+/// Whether a transaction on `name` could begin here, as BEGIN itself decides it: the grant
+/// first, so a name the caller may not use looks the same whether it exists or not.
+fn route(
+    databases: &Databases,
+    access: &AccessContext,
+    replica: Option<&Replica>,
+    name: &str,
+) -> Result<(), EngineError> {
+    graph_access(access, name)?;
+    // The peers' Bolt addresses are not known here, so a follower cannot point to the leader:
+    // it refuses, and the driver asks the next address it was given.
+    if replica.is_some_and(|replica| !replica.leads()) {
+        return Err(error(
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "this server is not the leader; ask another one",
+        ));
+    }
+    #[cfg(feature = "virtual-duckdb-engine")]
+    if databases.virtual_graph(name).is_some() || databases.credentials_required(name).is_some() {
+        return Ok(());
+    }
+    open_database(databases, name).map(drop)
+}
+
+fn open_database(
+    databases: &Databases,
+    name: &str,
+) -> Result<Arc<brainwire_store::db::Database>, EngineError> {
+    databases.lookup(name).map_err(|publishing| {
+        if publishing {
+            error(
+                "Neo.TransientError.Database.DatabaseUnavailable",
+                format!("bulk publish in progress on database {name:?}; retry"),
+            )
+        } else {
+            error(
+                "Neo.ClientError.Database.DatabaseNotFound",
+                format!("database {name:?} not found"),
+            )
+        }
+    })
+}
+
+fn already_active() -> EngineError {
+    error(
+        "Neo.ClientError.Transaction.TransactionStartFailed",
+        "transaction already active",
+    )
 }
 
 fn worker_error() -> EngineError {
@@ -590,20 +675,10 @@ fn worker(
                 } else {
                     None
                 };
-                let database = match databases.lookup(name) {
+                let database = match open_database(&databases, name) {
                     Ok(database) => database,
-                    Err(publishing) => {
-                        let _ = reply.send(Err(if publishing {
-                            error(
-                                "Neo.TransientError.Database.DatabaseUnavailable",
-                                format!("bulk publish in progress on database {name:?}; retry"),
-                            )
-                        } else {
-                            error(
-                                "Neo.ClientError.Database.DatabaseNotFound",
-                                format!("database {name:?} not found"),
-                            )
-                        }));
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
                         continue;
                     }
                 };
@@ -742,8 +817,8 @@ fn worker(
                                 continue;
                             }
                             stream = None;
-                            // A RUN is accepted only when the previous result is pulled or
-                            // discarded, so nothing of it is held anymore.
+                            // What earlier results still hold was accounted for on its own
+                            // (`Command::Hold`), or their rows came with leases.
                             if ran_query {
                                 transaction.results_released();
                             }
@@ -790,8 +865,9 @@ fn worker(
                                                 if result.is_err() {
                                                     transaction.rollback();
                                                 }
-                                                let _ =
-                                                    reply.send(result.map(|result| (result, 0)));
+                                                let _ = reply.send(result.map(|result| {
+                                                    (described(result, name, "r", NONE), 0)
+                                                }));
                                                 continue;
                                             }
                                             Err(error) => {
@@ -841,7 +917,10 @@ fn worker(
                                             name,
                                         )
                                         .expect("a bulk publish call");
-                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        let _ =
+                                            reply.send(result.map(|result| {
+                                                (described(result, name, "s", NONE), 0)
+                                            }));
                                         bulk_ended = true;
                                         break;
                                     }
@@ -858,7 +937,10 @@ fn worker(
                                         if result.is_err() {
                                             transaction.rollback();
                                         }
-                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        let _ =
+                                            reply.send(result.map(|result| {
+                                                (described(result, name, "s", NONE), 0)
+                                            }));
                                         continue;
                                     }
                                     ran_query = true;
@@ -866,7 +948,9 @@ fn worker(
                                         transaction,
                                         &receiver,
                                         deadline,
+                                        &admission.gone,
                                         (&query, &params, query_access),
+                                        name,
                                         &reply,
                                     );
                                     transaction = back;
@@ -889,6 +973,7 @@ fn worker(
                                             memory: None,
                                             fields: rows.fields().to_vec(),
                                             rows: vec![],
+                                            summary: vec![],
                                         },
                                         Some(rows),
                                     )),
@@ -897,7 +982,12 @@ fn worker(
                                     transaction
                                         .check_transaction_deadline()
                                         .map(|()| {
-                                            let mut output = output;
+                                            let (kind, changes) = transaction.take_summary();
+                                            let mut output = described(output, name, kind, changes);
+                                            if explain_prefix(&query).is_some() {
+                                                let plan = plan(&output.fields, &output.rows);
+                                                output.summary.extend(plan);
+                                            }
                                             output.memory = Some(OutputMemory::new(
                                                 transaction.output_memory_lease(),
                                             ));
@@ -948,6 +1038,20 @@ fn worker(
                                 stream = None;
                             }
                             let _ = reply.send(result);
+                        }
+                        Command::Hold(bytes, reply) => {
+                            // The RUN's own account is given back first, so its rows do not
+                            // count twice. Rows still in `stream` count again when fetched.
+                            transaction.results_released();
+                            let held = transaction.output_memory_lease().reserve_output(bytes);
+                            if held.is_err() {
+                                stream = None;
+                                transaction.rollback();
+                            }
+                            let _ = reply.send(
+                                held.map(|lease| Some(OutputMemory::new(lease)))
+                                    .map_err(execution_error),
+                            );
                         }
                         Command::Check(reply) => {
                             // The pre-dispatch check is this operation's deadline
@@ -1000,12 +1104,18 @@ fn worker(
                                     Err(err) => Err(execution_error(err)),
                                 }
                             } else if let Some((scope, seed)) = &standalone_request {
-                                transaction.commit_identified(scope, seed).map(|_| None).map_err(|error| match error {
+                                transaction.commit_identified(scope, seed).map(|receipt| Some(bookmark(name, receipt.sequence))).map_err(|error| match error {
                                     brainwire_cypher::exec::IdentifiedCommitError::Execution(error) => commit_error(error),
                                     brainwire_cypher::exec::IdentifiedCommitError::Ledger(error) => standalone_requests::ledger_error(error),
                                 })
                             } else {
-                                transaction.commit().map(|_| None).map_err(commit_error)
+                                // A write names its commit, a read the last commit it saw.
+                                let read = transaction.snapshot_sequence().filter(|_| !restricted);
+                                transaction
+                                    .commit()
+                                    .map(|wrote| wrote.or(read))
+                                    .map(|sequence| sequence.map(|n| bookmark(name, n)))
+                                    .map_err(commit_error)
                             };
                             let _ = reply.send(result);
                             break;
@@ -1016,10 +1126,10 @@ fn worker(
                             break;
                         }
                         Command::Begin(_, _, _, _, _, _, reply) => {
-                            let _ = reply.send(Err(error(
-                                "Neo.ClientError.Transaction.TransactionStartFailed",
-                                "transaction already active",
-                            )));
+                            let _ = reply.send(Err(already_active()));
+                        }
+                        Command::Route(_, reply) => {
+                            let _ = reply.send(Err(already_active()));
                         }
                     }
                 }
@@ -1027,6 +1137,12 @@ fn worker(
             Command::Abort(reply) => {
                 bulk_ended = false;
                 let _ = reply.send(Ok(()));
+            }
+            Command::Route(name, reply) => {
+                let name = name.as_deref().unwrap_or(&default_database);
+                let _ = reply.send(
+                    route(&databases, &access, replica.as_deref(), name).map(|()| name.to_owned()),
+                );
             }
             Command::Check(reply) => {
                 let _ = reply.send(if bulk_ended {
@@ -1045,6 +1161,12 @@ fn worker(
                 )));
             }
             Command::Pull(_, _, reply) => {
+                let _ = reply.send(Err(error(
+                    "Neo.ClientError.Transaction.TransactionNotFound",
+                    "no active transaction",
+                )));
+            }
+            Command::Hold(_, reply) => {
                 let _ = reply.send(Err(error(
                     "Neo.ClientError.Transaction.TransactionNotFound",
                     "no active transaction",
@@ -1092,11 +1214,40 @@ enum Lazy {
 /// What the worker holds of a lazy result between PULLs.
 struct LazyRows {
     produced: mpsc::Receiver<Produced>,
+    stop: StopRun,
     buffer: std::collections::VecDeque<LeasedRow>,
     bytes: usize,
     page_limit: usize,
     open: bool,
     failure: Option<EngineError>,
+}
+
+/// Stops a RUN whose client left or sent RESET.
+#[derive(Default)]
+struct StopRun {
+    gone: Arc<AtomicBool>,
+    cancellation: Arc<AtomicBool>,
+}
+
+impl StopRun {
+    /// The producer's next message, or `None` once it ended or was told to stop.
+    fn next(&self, produced: &mpsc::Receiver<Produced>) -> Option<Produced> {
+        loop {
+            if self.gone.load(Ordering::Acquire) {
+                self.cancellation.store(true, Ordering::Release);
+                return None;
+            }
+            // ponytail: polls; the flag has no waker, and only an open RUN looks at it.
+            match produced.recv_timeout(Duration::from_millis(10)) {
+                Ok(message) => return Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.cancellation.load(Ordering::Acquire)
+    }
 }
 
 impl LazyRows {
@@ -1123,9 +1274,12 @@ impl LazyRows {
             && self.open
             && self.failure.is_none()
         {
-            match self.produced.recv() {
-                Ok(message) => self.absorb(message),
-                Err(_) => self.open = false,
+            match self.stop.next(&self.produced) {
+                Some(message) => self.absorb(message),
+                None if self.stop.stopped() => {
+                    self.failure = Some(execution_error(ExecError::TimedOut));
+                }
+                None => self.open = false,
             }
         }
         // Lookahead may add a page, so do not repeat it while an earlier page
@@ -1161,11 +1315,14 @@ impl LazyRows {
 /// streams answers RUN with its fields and no records; PULL drains the bounded
 /// producer queue (at most two pages). Any other command stops the
 /// producer and is handed back; the transaction always comes back.
+#[allow(clippy::too_many_arguments)]
 fn lazy_run<'db>(
     transaction: QueryTransaction<'db>,
     receiver: &mpsc::Receiver<Command>,
     deadline: Option<Instant>,
+    gone: &Arc<AtomicBool>,
     (query, params, access): (&str, &BTreeMap<String, Value>, QueryAccess),
+    name: &str,
     reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
 ) -> (QueryTransaction<'db>, Lazy) {
     let lease = transaction.output_memory_lease();
@@ -1236,11 +1393,19 @@ fn lazy_run<'db>(
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         };
-        let Ok(Produced::Fields(fields)) = produced.recv() else {
+        let stop = StopRun {
+            gone: Arc::clone(gone),
+            cancellation: Arc::clone(&cancellation),
+        };
+        let Some(Produced::Fields(fields)) = stop.next(&produced) else {
+            let stopped = stop.stopped();
             cancellation.store(true, std::sync::atomic::Ordering::Release);
             drop(produced);
             let (transaction, outcome) = join(producer);
-            let output = outcome.unwrap_or_else(|| {
+            let output = outcome.filter(|_| !stopped).unwrap_or_else(|| {
+                if stopped {
+                    return Err(ExecError::TimedOut);
+                }
                 Ok(RunOutput::Ready(QueryOutput {
                     fields: vec![],
                     rows: vec![],
@@ -1250,6 +1415,7 @@ fn lazy_run<'db>(
         };
         let mut lazy = LazyRows {
             produced,
+            stop,
             buffer: Default::default(),
             bytes: 0,
             page_limit,
@@ -1259,11 +1425,18 @@ fn lazy_run<'db>(
         // Fields are enough to answer RUN; scanning belongs to PULL. In particular,
         // a parallel scan with no matches must remain cancellable before its first page.
         let _ = reply.send(Ok((
-            QueryResult {
-                memory: Some(OutputMemory::new(lease)),
-                fields,
-                rows: vec![],
-            },
+            // Only a read answers before it is done.
+            described(
+                QueryResult {
+                    memory: Some(OutputMemory::new(lease)),
+                    fields,
+                    rows: vec![],
+                    summary: vec![],
+                },
+                name,
+                "r",
+                NONE,
+            ),
             LAZY_OPEN,
         )));
         let interrupted = loop {
@@ -1368,6 +1541,12 @@ fn expired_transaction<T>(
             Command::Run(_, _, _, reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
+            Command::Hold(_, reply) => {
+                let _ = reply.send(Err(timeout_error()));
+            }
+            Command::Route(_, reply) => {
+                let _ = reply.send(Err(timeout_error()));
+            }
             Command::Pull(_, _, reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
@@ -1402,15 +1581,14 @@ fn params_from_pack(value: &PackValue) -> Result<BTreeMap<String, Value>, Engine
 }
 
 fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError> {
-    if depth > 64 {
-        return Err(type_error("parameter nesting exceeds 64 levels"));
+    if depth > MAX_DEPTH {
+        return Err(type_error("a parameter is nested too deep"));
     }
     Ok(match value {
         PackValue::Null => Value::Null,
         PackValue::Bool(v) => Value::Bool(*v),
         PackValue::Int(v) => Value::Int(*v),
-        PackValue::Float(v) if v.is_finite() => Value::Float(*v),
-        PackValue::Float(_) => return Err(type_error("nonfinite parameter float")),
+        PackValue::Float(v) => Value::Float(*v),
         PackValue::String(v) => Value::Str(v.clone()),
         PackValue::List(items) => Value::List(
             items
@@ -1428,15 +1606,20 @@ fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError
         ),
         PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(*tag, fields) {
             Some(value) => Value::Temporal(value.map_err(type_error)?),
+            None if matches!(tag, 0x58 | 0x59) => {
+                return Err(type_error(
+                    "points are not supported: pass the coordinates as numbers",
+                ))
+            }
             None => return Err(type_error("unsupported parameter value type")),
         },
-        PackValue::Bytes(_) => return Err(type_error("unsupported parameter value type")),
+        PackValue::Bytes(v) => Value::Bytes(v.clone()),
     })
 }
 
 fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
-    if depth > 64 {
-        return Err(type_error("result nesting exceeds 64 levels"));
+    if depth > MAX_DEPTH {
+        return Err(type_error("a result value is nested too deep"));
     }
     Ok(match value {
         Value::Null => PackValue::Null,
@@ -1444,6 +1627,7 @@ fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
         Value::Int(v) => PackValue::Int(v),
         Value::Float(v) => PackValue::Float(v),
         Value::Str(v) => PackValue::String(v),
+        Value::Bytes(v) => PackValue::Bytes(v),
         Value::List(items) => PackValue::List(
             items
                 .into_iter()
@@ -1570,7 +1754,94 @@ fn output_to_bolt(output: QueryOutput) -> Result<QueryResult, EngineError> {
         memory: None,
         fields: output.fields,
         rows,
+        summary: vec![],
     })
+}
+
+const NONE: Changes = Changes {
+    nodes_created: 0,
+    nodes_deleted: 0,
+    relationships_created: 0,
+    relationships_deleted: 0,
+    properties_set: 0,
+    labels_added: 0,
+};
+
+/// `result` with what the summary tells of its RUN: the query type, the database and, for a
+/// write, what it changed under the names Neo4j uses.
+fn described(mut result: QueryResult, db: &str, kind: &str, changes: Changes) -> QueryResult {
+    let text = |text: &str| PackValue::String(text.into());
+    result.summary.push(("type".into(), text(kind)));
+    result.summary.push(("db".into(), text(db)));
+    let mut stats: Vec<_> = [
+        ("nodes-created", changes.nodes_created),
+        ("nodes-deleted", changes.nodes_deleted),
+        ("relationships-created", changes.relationships_created),
+        ("relationships-deleted", changes.relationships_deleted),
+        ("properties-set", changes.properties_set),
+        ("labels-added", changes.labels_added),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| (name.to_owned(), PackValue::Int(count as i64)))
+    .collect();
+    if !stats.is_empty() {
+        stats.push(("contains-updates".into(), PackValue::Bool(true)));
+        result.summary.push(("stats".into(), PackValue::Map(stats)));
+    }
+    result
+}
+
+fn bookmark(db: &str, sequence: u64) -> String {
+    format!("brainwire:{db}:{sequence}")
+}
+
+/// Drivers read a plan recursively (Python stops near 1000 calls); a longer chain of operators
+/// is only in the rows.
+const MAX_PLAN_DEPTH: usize = 100;
+
+/// The rows of EXPLAIN as the operator tree drivers expect. Each row is an operator; `id` and
+/// `parent`, when the rows have them, are its place, and a parent comes before its children.
+fn plan(fields: &[String], rows: &[Vec<PackValue>]) -> Option<(String, PackValue)> {
+    let text = |text: &str| PackValue::String(text.into());
+    let operator = |name: PackValue, args, children| {
+        PackValue::Map(vec![
+            ("operatorType".into(), name),
+            ("args".into(), PackValue::Map(args)),
+            ("identifiers".into(), PackValue::List(vec![])),
+            ("children".into(), PackValue::List(children)),
+        ])
+    };
+    let mut children: BTreeMap<i64, (usize, Vec<PackValue>)> = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate().rev() {
+        let (mut id, mut parent) = (at as i64 + 1, 0);
+        let (mut name, mut args) = (text("SQL"), vec![]);
+        for (field, value) in fields.iter().zip(row) {
+            match (field.as_str(), value) {
+                (_, PackValue::Null) => {}
+                ("id", PackValue::Int(n)) => id = *n,
+                ("parent", PackValue::Int(n)) => parent = *n,
+                ("operator", value) => name = value.clone(),
+                (_, value) => args.push((field.clone(), value.clone())),
+            }
+        }
+        let (depth, mut below) = children.remove(&id).unwrap_or_default();
+        below.reverse();
+        if depth >= MAX_PLAN_DEPTH {
+            return None;
+        }
+        let siblings = children.entry(parent).or_default();
+        siblings.0 = siblings.0.max(depth + 1);
+        siblings.1.push(operator(name, args, below));
+    }
+    let (_, mut roots) = children.remove(&0)?;
+    roots.reverse();
+    let root = match roots.len() {
+        1 => roots.remove(0),
+        // A subquery is a tree of its own.
+        _ => operator(text("Query"), vec![], roots),
+    };
+    Some(("plan".into(), root))
 }
 
 fn error_code(error: &ExecError) -> &'static str {
@@ -1998,16 +2269,83 @@ mod tests {
             ])
         );
         assert!(params_from_pack(&PackValue::List(vec![])).is_err());
-        assert!(params_from_pack(&PackValue::Map(vec![(
-            "x".into(),
-            PackValue::Bytes(vec![1])
-        )]))
-        .is_err());
-        assert!(params_from_pack(&PackValue::Map(vec![(
-            "x".into(),
-            PackValue::Float(f64::NAN)
-        )]))
-        .is_err());
+    }
+
+    #[test]
+    fn every_value_a_driver_sends_comes_back_or_is_refused_for_good() {
+        use PackValue::{Bytes, Float, Int, List};
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let param = |v: &PackValue| PackValue::Map(vec![("v".into(), v.clone())]);
+        let mut run = |query: &str, v: &PackValue| {
+            session.handle(Request::Reset);
+            let run = session.handle(Request::Run {
+                query: query.into(),
+                params: param(v),
+                extra: PackValue::Map(vec![]),
+            });
+            if let Response::Failure { code, message } = &run[0] {
+                return Err((code.clone(), message.clone()));
+            }
+            let rows = pull_n(&mut session, -1).2;
+            Ok(rows
+                .into_iter()
+                .filter_map(|response| match response {
+                    Response::Record(mut row) => Some(row.remove(0)),
+                    Response::Failure { code, message } => panic!("{code}: {message}"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        };
+        // As deep as a message carries: its fields and parameters take two levels.
+        let deep = (0..MAX_DEPTH - 2).fold(Int(1), |v, _| List(vec![v]));
+        for value in [
+            Bytes(vec![]),
+            Bytes(vec![0, 255, 7]),
+            List(vec![Bytes(vec![1]), Int(1)]),
+            Float(f64::INFINITY),
+            Float(f64::NEG_INFINITY),
+            deep.clone(),
+        ] {
+            assert_eq!(run("RETURN $v", &value).unwrap(), [value.clone()]);
+            let grouped = "UNWIND [$v, $v] AS v WITH DISTINCT v WHERE v = $v RETURN v ORDER BY v";
+            assert_eq!(run(grouped, &value).unwrap(), [value]);
+        }
+        let nan = run("RETURN $v", &Float(f64::NAN)).unwrap();
+        assert!(matches!(nan[..], [Float(v)] if v.is_nan()));
+
+        run("CALL db.createIndex('Customer', 'score')", &Int(0)).unwrap();
+        let nan = Float(f64::NAN);
+        run("CREATE (:Customer {entity_id: 'nan', score: $v})", &nan).unwrap();
+        for test in [
+            "c.score = $v",
+            "c.score > $v",
+            "c.score <= $v",
+            "c.score IN [$v]",
+        ] {
+            let query = format!("MATCH (c:Customer) WHERE {test} RETURN c.entity_id");
+            assert_eq!(run(&query, &nan).unwrap(), [], "{test}");
+        }
+
+        let point = PackValue::Struct {
+            tag: 0x58,
+            fields: vec![Int(7203), Float(1.0), Float(2.0)],
+        };
+        let write = "CREATE (:Customer {entity_id: 'x', name: $v})";
+        for (query, value, reason) in [
+            ("RETURN $v", point, "points are not supported"),
+            (write, Bytes(vec![1]), "property name holds bytes"),
+            (
+                write,
+                List(vec![Bytes(vec![1])]),
+                "property name holds bytes",
+            ),
+            (write, deep, "property name is nested too deep"),
+        ] {
+            let (code, message) = run(query, &value).unwrap_err();
+            assert!(code.starts_with("Neo.ClientError.Statement."), "{code}");
+            assert!(message.contains(reason), "{message}");
+        }
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 1);
     }
 
     #[test]
@@ -2384,7 +2722,13 @@ mod tests {
             .run(
                 None,
                 "RETURN $bad",
-                &PackValue::Map(vec![("bad".into(), PackValue::Bytes(vec![1, 2]))])
+                &PackValue::Map(vec![(
+                    "bad".into(),
+                    PackValue::Struct {
+                        tag: 1,
+                        fields: vec![]
+                    }
+                )])
             )
             .is_err());
         assert!(engine.commit().is_err());
@@ -2637,6 +2981,94 @@ mod tests {
             .unwrap();
         let engine = DbEngine::new_protected(Arc::clone(&databases), "default".into()).unwrap();
         (directory, databases, engine)
+    }
+
+    /// The flag the transport sets on RESET, GOODBYE or a closed socket ends any kind of RUN,
+    /// and the worker takes the next transaction.
+    #[test]
+    fn a_client_that_gives_up_ends_a_running_query_of_every_kind() {
+        let (_directory, databases, mut engine) = scoped_engine_fixture_with_timeout(600_000);
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        let none = PackValue::Map(vec![]);
+        engine.begin(None).unwrap();
+        engine
+            .run(
+                None,
+                "UNWIND range(1, 300) AS i CREATE (:Customer {entity_id: toString(i)})",
+                &none,
+            )
+            .unwrap();
+        engine.commit().unwrap();
+        let gone = engine.client_gone().unwrap();
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer), (d:Customer) \
+                    WHERE a.entity_id + b.entity_id + c.entity_id + d.entity_id = 'x'";
+        for query in [
+            format!("{slow} RETURN count(*) AS n"),
+            format!("{slow} RETURN a.entity_id AS n"),
+            format!("{slow} RETURN a AS n"),
+            format!("{slow} RETURN count(*) AS n UNION {slow} RETURN 1 AS n"),
+            format!("{slow} SET a.name = 'y'"),
+            "UNWIND range(1, 100000000) AS i WITH i WHERE i < 0 RETURN i".to_string(),
+        ] {
+            engine.begin(None).unwrap();
+            let flag = Arc::clone(&gone);
+            let client = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::Release);
+            });
+            let ran = engine.run(None, &query, &none);
+            let failed = match ran {
+                Err(_) => true,
+                Ok(_) => engine.deferred_rows() > 0 && engine.pull(1000, false).is_err(),
+            };
+            client.join().unwrap();
+            let asked = Instant::now();
+            engine.abort().unwrap();
+            assert!(failed, "{query}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "{query}");
+            gone.store(false, Ordering::Release);
+        }
+        engine.begin(None).unwrap();
+        let output = engine
+            .run(None, "MATCH (n:Customer) RETURN count(n)", &none)
+            .unwrap();
+        assert_eq!(engine.pull(10, false).unwrap(), [[PackValue::Int(300)]]);
+        drop((output, engine.take_pull_memory()));
+        engine.commit().unwrap();
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn a_route_is_granted_and_named_as_a_begin_would_be() {
+        let (_directory, _databases, mut engine) = scoped_engine_fixture();
+        assert_eq!(
+            engine.route(None).unwrap_err().code,
+            "Neo.ClientError.Security.Forbidden"
+        );
+        engine
+            .set_access(AccessContext::Authenticated(
+                brainwire_bolt::auth::Principal {
+                    id: "reader".into(),
+                    graphs: BTreeMap::from([("other".into(), GraphAccess::Read)]),
+                    instance_admin: false,
+                    visibility_delegate: false,
+                    node_visibility: None,
+                },
+            ))
+            .unwrap();
+        assert_eq!(engine.route(Some("other")).unwrap(), "other");
+        let hidden = engine.route(Some("default")).unwrap_err();
+        let missing = engine.route(Some("nothing")).unwrap_err();
+        assert_eq!(
+            (hidden.code, hidden.message),
+            (missing.code, missing.message)
+        );
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        assert_eq!(engine.route(None).unwrap(), "default");
+        assert_eq!(
+            engine.route(Some("nothing")).unwrap_err().code,
+            "Neo.ClientError.Database.DatabaseNotFound"
+        );
     }
 
     #[test]
@@ -3153,6 +3585,14 @@ mod tests {
         let (_directory, databases, engine) = scoped_engine_fixture();
         let mut session = protected_session(engine);
         stage_session_write(&mut session, &databases, explicit);
+        if explicit {
+            // Refused, and the transaction is gone.
+            assert!(matches!(
+                session.handle(Request::Logoff)[0],
+                Response::Failure { .. }
+            ));
+            assert_session_write_discarded(&databases);
+        }
         let result = session.handle(Request::Logoff);
         assert_eq!(result, vec![Response::Success(vec![])]);
         assert_eq!(
@@ -3213,16 +3653,15 @@ mod tests {
             let (_directory, databases, engine) = scoped_engine_fixture();
             let mut session = protected_session(engine);
             stage_session_write(&mut session, &databases, explicit);
+            if explicit {
+                session.handle(Request::Rollback);
+            }
             session.handle(Request::Logoff);
             assert!(matches!(
                 session.handle(Request::Reset)[0],
-                Response::Failure { .. }
+                Response::Success(_)
             ));
-            assert_eq!(session.state(), brainwire_bolt::session::State::Defunct);
             for request in [
-                Request::Logon {
-                    auth: service_credentials("writer"),
-                },
                 Request::Run {
                     query: "RETURN 1".into(),
                     params: PackValue::Map(vec![]),
@@ -3233,7 +3672,14 @@ mod tests {
                 },
                 Request::Commit,
             ] {
-                assert!(session.handle(request).is_empty());
+                assert!(matches!(
+                    session.handle(request)[0],
+                    Response::Failure { .. }
+                ));
+                assert_eq!(
+                    session.state(),
+                    brainwire_bolt::session::State::Authentication
+                );
             }
             assert_session_write_discarded(&databases);
         }
@@ -3357,7 +3803,7 @@ mod tests {
         engine
             .run(None, "CREATE (c:Customer {entity_id: 'two'})", &empty)
             .unwrap();
-        assert_eq!(engine.commit().unwrap(), None);
+        assert!(engine.commit().unwrap().is_some());
         assert_eq!(db.stats().unwrap().nodes, 1);
 
         engine.begin(None).unwrap();
@@ -3778,6 +4224,240 @@ mod tests {
         assert_eq!(session.state(), brainwire_bolt::session::State::Ready);
     }
 
+    /// The metadata of the result's last SUCCESS.
+    fn summary(session: &mut Session<DbEngine>, query: &str) -> BTreeMap<String, PackValue> {
+        let run = run_query(session, query);
+        assert!(matches!(run[0], Response::Success(_)), "{query}: {run:?}");
+        match pull_n(session, -1).2.pop() {
+            Some(Response::Success(meta)) => meta.into_iter().collect(),
+            last => panic!("{query}: {last:?}"),
+        }
+    }
+
+    #[test]
+    fn the_summary_says_what_a_query_was_and_what_it_changed() {
+        let (_dir, _databases, mut session) = streaming_session(64 << 20);
+        for (query, kind, stats) in [
+            ("RETURN 1", "r", vec![]),
+            (
+                "CREATE (:Customer {entity_id: 'a', name: 'x', gone: null})",
+                "w",
+                vec![
+                    ("nodes-created", 1),
+                    ("properties-set", 2),
+                    ("labels-added", 1),
+                ],
+            ),
+            // The server makes the id of this one up.
+            (
+                "CREATE (c:Customer {name: 'y'}) RETURN c.name",
+                "rw",
+                vec![
+                    ("nodes-created", 1),
+                    ("properties-set", 1),
+                    ("labels-added", 1),
+                ],
+            ),
+            ("MERGE (:Customer {entity_id: 'a'})", "w", vec![]),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) SET c.name = 'z' REMOVE c.gone",
+                "w",
+                vec![("properties-set", 1)],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) REMOVE c.name RETURN 1",
+                "rw",
+                vec![("properties-set", 1)],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) \
+                 MERGE (t:Segment {entity_id: 't'}) MERGE (c)-[:IN_SEGMENT]->(t)",
+                "w",
+                vec![
+                    ("nodes-created", 1),
+                    ("relationships-created", 1),
+                    ("properties-set", 1),
+                    ("labels-added", 1),
+                ],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}), (t:Segment {entity_id: 't'}) \
+                 MERGE (c)-[:IN_SEGMENT]->(t)",
+                "w",
+                vec![],
+            ),
+            (
+                "MATCH (n) DETACH DELETE n",
+                "w",
+                vec![("nodes-deleted", 3), ("relationships-deleted", 1)],
+            ),
+            ("MATCH (n) DETACH DELETE n", "w", vec![]),
+        ] {
+            let summary = summary(&mut session, query);
+            assert_eq!(summary["type"], PackValue::String(kind.into()), "{query}");
+            assert_eq!(summary["db"], PackValue::String("default".into()));
+            let expected = (!stats.is_empty()).then(|| {
+                let counts = stats
+                    .iter()
+                    .map(|(name, n)| (name.to_string(), PackValue::Int(*n)));
+                let updates = ("contains-updates".to_owned(), PackValue::Bool(true));
+                PackValue::Map(counts.chain([updates]).collect())
+            });
+            assert_eq!(summary.get("stats"), expected.as_ref(), "{query}");
+        }
+        let index = "CALL db.createIndex('Customer', 'name')";
+        let made = summary(&mut session, index);
+        assert_eq!(made["type"], PackValue::String("s".into()));
+    }
+
+    #[test]
+    fn a_bookmark_names_the_commit_a_write_made_or_a_read_saw() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let wrote = summary(&mut session, "CREATE (:Customer {entity_id: 'a'})");
+        let sequence = databases.get("default").unwrap().commit_sequence().unwrap();
+        let expected = PackValue::String(format!("brainwire:default:{sequence}"));
+        assert_eq!(wrote["bookmark"], expected);
+        assert_eq!(summary(&mut session, "RETURN 1")["bookmark"], expected);
+
+        session.handle(Request::Begin {
+            extra: PackValue::Map(vec![(
+                "bookmarks".into(),
+                PackValue::List(vec![expected.clone()]),
+            )]),
+        });
+        assert!(
+            !summary(&mut session, "CREATE (:Customer {entity_id: 'b'})").contains_key("bookmark")
+        );
+        let commit = session.handle(Request::Commit);
+        let next = PackValue::String(format!("brainwire:default:{}", sequence + 1));
+        assert!(
+            matches!(&commit[0], Response::Success(meta) if meta.contains(&("bookmark".into(), next))),
+            "{commit:?}"
+        );
+    }
+
+    #[test]
+    fn explain_answers_with_a_plan_beside_its_rows() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let field = |plan: &PackValue, name: &str| plan.get(name).cloned().unwrap();
+        let query = "EXPLAIN MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name";
+        let mut plan = summary(&mut session, query)["plan"].clone();
+        let mut operators = 0;
+        loop {
+            operators += 1;
+            assert!(matches!(field(&plan, "operatorType"), PackValue::String(_)));
+            assert!(matches!(field(&plan, "args"), PackValue::Map(args) if !args.is_empty()));
+            assert_eq!(field(&plan, "identifiers"), PackValue::List(vec![]));
+            let PackValue::List(mut children) = field(&plan, "children") else {
+                panic!("{plan:?}")
+            };
+            let Some(child) = children.pop() else { break };
+            plan = child;
+        }
+        run_query(&mut session, query);
+        assert_eq!(pull_n(&mut session, -1).0, operators);
+
+        // Two trees, as with a subquery, come under one operator, in order.
+        let fields = ["id", "parent", "operator"].map(String::from);
+        let row = |id, parent: Option<i64>| {
+            let parent = parent.map_or(PackValue::Null, PackValue::Int);
+            vec![
+                PackValue::Int(id),
+                parent,
+                PackValue::String(format!("o{id}")),
+            ]
+        };
+        let rows = [row(1, None), row(2, Some(1)), row(3, Some(1)), row(4, None)];
+        let (_, root) = super::plan(&fields, &rows).unwrap();
+        fn names(plan: &PackValue) -> String {
+            let (Some(PackValue::String(name)), Some(PackValue::List(children))) =
+                (plan.get("operatorType"), plan.get("children"))
+            else {
+                panic!("{plan:?}")
+            };
+            let children: Vec<_> = children.iter().map(names).collect();
+            format!("{name}({})", children.join(","))
+        }
+        assert_eq!(names(&root), "Query(o1(o2(),o3()),o4())");
+        let long: Vec<_> = (1..=500)
+            .map(|id| row(id, (id > 1).then_some(id - 1)))
+            .collect();
+        assert!(super::plan(&fields, &long).is_none());
+
+        // EXPLAIN of a write writes nothing.
+        let explained = summary(&mut session, "EXPLAIN CREATE (:Customer {entity_id: 'a'})");
+        assert!(explained.contains_key("plan") && !explained.contains_key("stats"));
+        assert_eq!(
+            databases
+                .get("default")
+                .unwrap()
+                .begin()
+                .counts()
+                .unwrap()
+                .map_or(0, |c| c.total_nodes()),
+            0
+        );
+    }
+
+    #[test]
+    fn a_write_between_does_not_change_an_open_read() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        seed_customers(&databases, 30, 8);
+        let none = || PackValue::Map(vec![]);
+        for read in [
+            "MATCH (c:Customer) RETURN c.name",
+            "MATCH (c:Customer) RETURN c",
+            "MATCH (c:Customer) RETURN c ORDER BY c.entity_id",
+            "UNWIND range(1, 30) AS i WITH collect(i) AS all UNWIND all AS i RETURN i",
+        ] {
+            session.handle(Request::Begin { extra: none() });
+            run_query(&mut session, read);
+            assert_eq!(pull_n(&mut session, 5).0, 5);
+            let write = "MATCH (c:Customer) DETACH DELETE c RETURN count(*)";
+            let run = run_query(&mut session, write);
+            assert!(matches!(run[0], Response::Success(_)), "{read}: {run:?}");
+            assert_eq!(pull_n(&mut session, -1).0, 1);
+            let batch = session.handle(Request::Pull {
+                extra: PackValue::Map(vec![("qid".into(), PackValue::Int(0))]),
+            });
+            assert!(databases.query_pool().usage().reserved_bytes > 0);
+            let rows = batch
+                .into_iter()
+                .filter(|r| matches!(r, Response::Record(_)))
+                .count();
+            assert_eq!(rows, 25, "{read}");
+            assert!(matches!(
+                session.handle(Request::Rollback)[0],
+                Response::Success(_)
+            ));
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0, "{read}");
+        }
+    }
+
+    #[test]
+    fn an_open_result_that_does_not_fit_fails_the_transaction() {
+        let (_dir, databases, mut session) = streaming_session(1 << 20);
+        seed_customers(&databases, 60, 32 << 10);
+        for read in [
+            "MATCH (c:Customer) RETURN c.name",
+            "MATCH (c:Customer) RETURN c ORDER BY c.entity_id",
+        ] {
+            session.handle(Request::Begin {
+                extra: PackValue::Map(vec![]),
+            });
+            run_query(&mut session, read);
+            assert_eq!(pull_n(&mut session, 1).0, 1);
+            let run = run_query(&mut session, "RETURN 1");
+            assert!(
+                matches!(&run[0], Response::Failure { message, .. }
+                    if message.contains("brainwire.memory")),
+                "{read}: {run:?}"
+            );
+            session.handle(Request::Reset);
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0, "{read}");
+        }
+    }
+
     #[test]
     fn discard_and_reset_drop_deferred_rows_and_release_their_reservation() {
         let (_dir, databases, mut session) = streaming_session(64 << 20);
@@ -3910,7 +4590,8 @@ mod tests {
             seen,
             ["n12", "n3", "n6", "n9"].map(|s| PackValue::String(s.into()))
         );
-        engine.commit().unwrap();
+        // A commit number would tell this reader when others write.
+        assert_eq!(engine.commit().unwrap(), None);
     }
 
     #[test]
@@ -3944,6 +4625,7 @@ mod tests {
         drop(send);
         let mut lazy = LazyRows {
             produced,
+            stop: Default::default(),
             buffer: Default::default(),
             bytes: 0,
             page_limit: 300,

@@ -38,6 +38,8 @@ impl std::fmt::Debug for OutputMemory {
 pub struct ResponseBatch {
     responses: Vec<Response>,
     memory: Option<OutputMemory>,
+    /// A commit was tried: the client must see how it ended, whatever it asked for since.
+    pub(crate) settled: bool,
 }
 impl std::ops::Deref for ResponseBatch {
     type Target = [Response];
@@ -79,6 +81,9 @@ pub struct QueryResult {
     pub rows: Vec<Vec<PackValue>>,
     /// Engines without shared accounting leave this unset.
     pub memory: Option<OutputMemory>,
+    /// Entries for the summary, the metadata of the result's last SUCCESS: `type` (`r` when
+    /// absent), `db`, `stats`, `plan`.
+    pub summary: Vec<(String, PackValue)>,
 }
 
 #[derive(Debug)]
@@ -316,6 +321,11 @@ pub trait QueryEngine {
     ) -> Result<(), EngineError> {
         self.begin_with_timeout(db, read_only, request_id, visibility, timeout)
     }
+    /// The name of the database `db` means (the default one when absent), if this server
+    /// accepts transactions on it now. Asked outside a transaction, for ROUTE.
+    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
+        Ok(db.unwrap_or("default").to_owned())
+    }
     /// Check before delivering buffered output from an active transaction.
     fn check_transaction(&mut self) -> Result<(), EngineError> {
         Ok(())
@@ -353,6 +363,11 @@ pub trait QueryEngine {
     fn last_pull_consumed(&self) -> Option<usize> {
         None
     }
+    /// Accounts for rows of a result the session keeps in memory because the transaction runs
+    /// its next statement. Only for rows that did not come with memory of their own.
+    fn hold(&mut self, _rows: &[Vec<PackValue>]) -> Result<Option<OutputMemory>, EngineError> {
+        Ok(None)
+    }
     fn pull(&mut self, _n: usize, _discard: bool) -> Result<Vec<Vec<PackValue>>, EngineError> {
         Err(EngineError {
             code: "Neo.ClientError.Request.Invalid".into(),
@@ -364,6 +379,10 @@ pub trait QueryEngine {
 /// Deferred rows the session asks the engine for at once: the memory one PULL
 /// materializes, whatever the client's `n`.
 const PULL_PAGE: usize = 1000;
+
+/// Results one explicit transaction may have open at once. Their rows count against the query
+/// memory; this bounds what each costs besides.
+const MAX_OPEN_RESULTS: usize = 64;
 
 /// Answers `RETURN <integer> [AS <name>]` only. The Cypher plan replaces it.
 pub struct StubEngine;
@@ -412,6 +431,7 @@ impl QueryEngine for StubEngine {
         let int: i64 = value.parse().map_err(|_| refuse())?;
         Ok(QueryResult {
             memory: None,
+            summary: vec![],
             fields: vec![name.to_string()],
             rows: vec![vec![PackValue::Int(int)]],
         })
@@ -430,20 +450,85 @@ pub enum State {
     Defunct,
 }
 
-pub struct Session<E: QueryEngine> {
-    engine: E,
-    state: State,
+/// One result the client has not read to its end.
+#[derive(Default)]
+struct OpenResult {
+    qid: i64,
     rows: VecDeque<Vec<PackValue>>,
-    /// Rows of the current result the engine still holds (`QueryEngine::pull`).
+    /// Rows the engine still holds (`QueryEngine::pull`). Only the last RUN has any.
     deferred: usize,
     output_memory: Option<OutputMemory>,
     pull_memory: Option<OutputMemory>,
+    summary: Vec<(String, PackValue)>,
+    /// Time spent in PULL and DISCARD.
+    consuming: std::time::Duration,
+}
+
+pub struct Session<E: QueryEngine> {
+    engine: E,
+    state: State,
+    /// The result PULL and DISCARD read now.
+    open: OpenResult,
+    /// The other open results of the transaction.
+    others: Vec<OpenResult>,
+    /// RUNs of this transaction so far: the next `qid`.
+    runs: i64,
     response_memory: Vec<OutputMemory>,
     /// Socket transport yields after one real engine page, even below PULL_PAGE.
     transport_page: bool,
     db: Option<String>,
     pending: bool,
+    /// The request in hand reached the engine's commit.
+    settled: bool,
+    /// LOGOFF ended the last login of this connection.
+    logged_off: bool,
+    /// The address this server is reached by, for the routing table: what the client says it
+    /// connected to, or else the socket's own.
+    address: Option<String>,
     auth: AuthMode,
+}
+
+fn milliseconds(time: std::time::Duration) -> PackValue {
+    PackValue::Int(i64::try_from(time.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The bookmarks a client brings, `brainwire:<name>:<number>` as COMMIT gives them out. One
+/// server's transactions always see every earlier commit, so there is nothing to wait for; a
+/// bookmark this server cannot have given out is refused, as Neo4j refuses it.
+fn check_bookmarks(bookmarks: Option<&PackValue>) -> Result<(), Response> {
+    let valid = |bookmark: &PackValue| {
+        matches!(bookmark, PackValue::String(text)
+            if text.strip_prefix("brainwire:")
+                .and_then(|rest| rest.rsplit_once(':'))
+                .is_some_and(|(name, number)| !name.is_empty() && number.parse::<u64>().is_ok()))
+    };
+    match bookmarks {
+        None | Some(PackValue::Null) => Ok(()),
+        Some(PackValue::List(bookmarks)) if bookmarks.iter().all(valid) => Ok(()),
+        // The text is not repeated: it may be long, or not for this server's logs.
+        Some(_) => Err(Response::Failure {
+            code: "Neo.ClientError.Transaction.InvalidBookmark".into(),
+            message: "a bookmark was not given out by this server".into(),
+        }),
+    }
+}
+
+/// How long a driver keeps a routing table; Neo4j's own default.
+const ROUTING_TTL_SECONDS: i64 = 300;
+
+/// The `address` of a routing context: the host and port the driver was given. It only ever
+/// goes back to the client that sent it.
+fn client_address(routing: &PackValue) -> Option<String> {
+    match routing.get("address") {
+        Some(PackValue::String(address))
+            if (1..=300).contains(&address.len())
+                && address.contains(':')
+                && !address.contains(|c: char| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(address.clone())
+        }
+        _ => None,
+    }
 }
 
 fn meta(pairs: Vec<(&str, PackValue)>) -> Response {
@@ -462,14 +547,16 @@ impl<E: QueryEngine> Session<E> {
         Session {
             engine,
             state: State::Connected,
-            rows: VecDeque::new(),
-            deferred: 0,
-            output_memory: None,
-            pull_memory: None,
+            open: OpenResult::default(),
+            others: Vec::new(),
+            runs: 0,
             response_memory: Vec::new(),
             transport_page: false,
             db: None,
             pending: false,
+            settled: false,
+            logged_off: false,
+            address: None,
             auth,
         }
     }
@@ -478,11 +565,48 @@ impl<E: QueryEngine> Session<E> {
         self.state
     }
 
+    /// The socket's own address, used when the client does not say what it connected to.
+    pub(crate) fn listens_on(&mut self, address: Option<std::net::SocketAddr>) {
+        self.address = address.map(|address| address.to_string());
+    }
+
+    /// One server is the whole table: it writes, reads and routes.
+    fn route(
+        &mut self,
+        routing: &PackValue,
+        bookmarks: &PackValue,
+        extra: &PackValue,
+    ) -> Result<Response, Response> {
+        let db = Self::database(extra)?;
+        check_bookmarks(Some(bookmarks))?;
+        let db = self
+            .engine
+            .route(db.as_deref())
+            .map_err(Self::engine_failure)?;
+        let address = client_address(routing)
+            .or_else(|| self.address.clone())
+            .ok_or_else(|| invalid("ROUTE needs the address in its routing context"))?;
+        let servers = ["WRITE", "READ", "ROUTE"].map(|role| {
+            PackValue::Map(vec![
+                (
+                    "addresses".into(),
+                    PackValue::List(vec![PackValue::String(address.clone())]),
+                ),
+                ("role".into(), PackValue::String(role.into())),
+            ])
+        });
+        let table = PackValue::Map(vec![
+            ("ttl".into(), PackValue::Int(ROUTING_TTL_SECONDS)),
+            ("db".into(), PackValue::String(db)),
+            ("servers".into(), PackValue::List(servers.into())),
+        ]);
+        Ok(meta(vec![("rt", table)]))
+    }
+
     fn cleanup(&mut self) -> Result<(), EngineError> {
-        self.rows.clear();
-        self.deferred = 0;
-        self.output_memory.take();
-        self.pull_memory.take();
+        self.open = OpenResult::default();
+        self.others.clear();
+        self.runs = 0;
         if self.pending {
             self.engine.abort()?;
             self.pending = false;
@@ -528,6 +652,14 @@ impl<E: QueryEngine> Session<E> {
 
     pub(crate) fn client_gone(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         self.engine.client_gone()
+    }
+
+    /// A RESET is behind this request: drop the open work now and answer IGNORED until it.
+    pub(crate) fn interrupt(&mut self) {
+        self.state = match self.cleanup() {
+            Ok(()) => State::Failed,
+            Err(_) => State::Defunct,
+        };
     }
 
     /// Release pending engine state before a transport-level failure is written.
@@ -580,7 +712,7 @@ impl<E: QueryEngine> Session<E> {
             return Err(invalid("impersonation is not supported"));
         }
         match extra.get("db") {
-            None => Ok(None),
+            None | Some(PackValue::Null) => Ok(None),
             Some(PackValue::String(db)) => Ok(Some(db.clone())),
             _ => Err(invalid("db must be a string")),
         }
@@ -588,6 +720,7 @@ impl<E: QueryEngine> Session<E> {
 
     fn begin(&mut self, extra: &PackValue, autocommit: bool) -> Result<(), Response> {
         self.db = Self::database(extra)?;
+        check_bookmarks(extra.get("bookmarks"))?;
         if matches!(extra, PackValue::Map(fields) if fields.iter().filter(|(name, _)| name == "mode").count() > 1)
         {
             return Err(invalid("duplicate transaction mode"));
@@ -624,18 +757,83 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn commit(&mut self) -> Result<Option<String>, EngineError> {
+        self.settled = true;
         let bookmark = self.engine.commit()?;
         self.pending = false;
         self.db = None;
+        self.runs = 0;
         Ok(bookmark)
     }
 
+    /// Before the next RUN of a transaction with a result still open: the engine runs one
+    /// statement at a time and a write may change what the rest of that result would read, so
+    /// what the engine still holds is read now, under the query memory limits.
+    fn keep_open_result(&mut self) -> Result<(), EngineError> {
+        if self.others.len() + 1 >= MAX_OPEN_RESULTS {
+            return Err(EngineError {
+                code: "Neo.ClientError.Request.Invalid".into(),
+                message: format!(
+                    "a transaction may have {MAX_OPEN_RESULTS} open results; \
+                     read or discard some first"
+                ),
+            });
+        }
+        // The engine's rows belong to its last RUN, whichever result is being read.
+        if let Some(live) = self.others.iter().position(|result| result.deferred > 0) {
+            std::mem::swap(&mut self.open, &mut self.others[live]);
+        }
+        let mut memory = vec![self.open.output_memory.take(), self.open.pull_memory.take()];
+        if !self.open.rows.is_empty() {
+            memory.push(self.engine.hold(self.open.rows.make_contiguous())?);
+        }
+        while self.open.deferred > 0 {
+            let page = self.engine.pull(PULL_PAGE, false)?;
+            self.open.deferred = self.engine.deferred_rows();
+            memory.push(match self.engine.take_pull_memory() {
+                None if !page.is_empty() => self.engine.hold(&page)?,
+                own => own,
+            });
+            self.open.rows.extend(page);
+        }
+        memory.retain(Option::is_some);
+        self.open.output_memory = Some(OutputMemory::new(memory));
+        self.others.push(std::mem::take(&mut self.open));
+        Ok(())
+    }
+
+    /// Makes the result PULL or DISCARD names the current one. `false`: it is not open.
+    fn select(&mut self, extra: &PackValue) -> bool {
+        let qid = match extra.get("qid") {
+            None | Some(PackValue::Int(-1)) => self.runs - 1,
+            Some(PackValue::Int(qid)) => *qid,
+            _ => return false,
+        };
+        if self.open.qid != qid {
+            if let Some(other) = self.others.iter_mut().find(|result| result.qid == qid) {
+                std::mem::swap(&mut self.open, other);
+            }
+        }
+        self.open.qid == qid
+    }
+
     fn start_query(&mut self, query: &str, params: &PackValue, in_tx: bool) -> Vec<Response> {
+        if self.state == State::TxStreaming {
+            if let Err(error) = self.keep_open_result() {
+                return self.fail(Self::engine_failure(error));
+            }
+        }
+        let started = std::time::Instant::now();
         match self.engine.run(self.db.as_deref(), query, params) {
             Ok(result) => {
-                self.rows = result.rows.into();
-                self.deferred = self.engine.deferred_rows();
-                self.output_memory = result.memory;
+                self.open = OpenResult {
+                    qid: self.runs,
+                    rows: result.rows.into(),
+                    deferred: self.engine.deferred_rows(),
+                    output_memory: result.memory,
+                    summary: result.summary,
+                    ..OpenResult::default()
+                };
+                self.runs += 1;
                 self.state = if in_tx {
                     State::TxStreaming
                 } else {
@@ -643,9 +841,12 @@ impl<E: QueryEngine> Session<E> {
                 };
                 let fields =
                     PackValue::List(result.fields.into_iter().map(PackValue::String).collect());
-                let mut pairs = vec![("fields", fields), ("t_first", PackValue::Int(0))];
+                let mut pairs = vec![
+                    ("fields", fields),
+                    ("t_first", milliseconds(started.elapsed())),
+                ];
                 if in_tx {
-                    pairs.push(("qid", PackValue::Int(0)));
+                    pairs.push(("qid", PackValue::Int(self.open.qid)));
                 }
                 vec![meta(pairs)]
             }
@@ -657,6 +858,10 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn pull(&mut self, extra: &PackValue, discard: bool) -> Vec<Response> {
+        if !self.select(extra) {
+            return self.fail(invalid("qid names no open result of this transaction"));
+        }
+        let started = std::time::Instant::now();
         if let Err(error) = self.engine.check_transaction() {
             return self.fail(Self::engine_failure(error));
         }
@@ -670,7 +875,7 @@ impl<E: QueryEngine> Session<E> {
         let mut left = n;
         loop {
             while left > 0 {
-                let Some(row) = self.rows.pop_front() else {
+                let Some(row) = self.open.rows.pop_front() else {
                     break;
                 };
                 if !discard {
@@ -680,7 +885,7 @@ impl<E: QueryEngine> Session<E> {
                     left -= 1;
                 }
             }
-            if left == 0 || self.deferred == 0 {
+            if left == 0 || self.open.deferred == 0 {
                 break;
             }
             if self.transport_page && !discard && !out.is_empty() {
@@ -688,26 +893,26 @@ impl<E: QueryEngine> Session<E> {
             }
             // Deferred rows are materialized a page at a time; discarded ones never.
             let ask = if discard {
-                left.min(self.deferred)
+                left.min(self.open.deferred)
             } else {
-                left.min(self.deferred).min(PULL_PAGE)
+                left.min(self.open.deferred).min(PULL_PAGE)
             };
-            let before = self.deferred;
+            let before = self.open.deferred;
             match self.engine.pull(ask, discard) {
                 Ok(rows) => {
                     // The engine says what is left: a lazy result does not know its size.
-                    self.deferred = self.engine.deferred_rows();
+                    self.open.deferred = self.engine.deferred_rows();
                     if discard {
                         if !unlimited {
                             let consumed = self.engine.last_pull_consumed().or_else(|| {
-                                (before != usize::MAX && self.deferred != usize::MAX)
-                                    .then(|| before.checked_sub(self.deferred))
+                                (before != usize::MAX && self.open.deferred != usize::MAX)
+                                    .then(|| before.checked_sub(self.open.deferred))
                                     .flatten()
                                     .filter(|count| *count <= ask)
                             });
                             match consumed {
                                 Some(count)
-                                    if count <= ask && (count > 0 || self.deferred == 0) =>
+                                    if count <= ask && (count > 0 || self.open.deferred == 0) =>
                                 {
                                     left -= count
                                 }
@@ -723,11 +928,11 @@ impl<E: QueryEngine> Session<E> {
                         self.engine.take_pull_memory();
                         continue;
                     }
-                    self.pull_memory = self.engine.take_pull_memory();
-                    if let Some(memory) = &self.pull_memory {
+                    self.open.pull_memory = self.engine.take_pull_memory();
+                    if let Some(memory) = &self.open.pull_memory {
                         self.response_memory.push(memory.clone());
                     }
-                    self.rows.extend(rows);
+                    self.open.rows.extend(rows);
                 }
                 Err(error) => {
                     out.extend(self.fail(Self::engine_failure(error)));
@@ -737,20 +942,31 @@ impl<E: QueryEngine> Session<E> {
         }
         // The response owns leases of delivered rows. Keep a session copy only
         // while this page still has buffered rows, not into the next PULL.
-        if self.rows.is_empty() {
-            self.pull_memory.take();
+        if self.open.rows.is_empty() {
+            self.open.pull_memory.take();
         }
         let in_tx = self.state == State::TxStreaming;
-        if self.rows.is_empty() && self.deferred == 0 {
-            self.output_memory.take();
-            self.pull_memory.take();
-            let mut pairs = vec![
-                ("type", PackValue::String("r".into())),
-                ("t_last", PackValue::Int(0)),
-            ];
+        self.open.consuming += started.elapsed();
+        if self.open.rows.is_empty() && self.open.deferred == 0 {
+            let done = std::mem::take(&mut self.open);
+            self.open = match self.others.pop() {
+                Some(other) => other,
+                // No qid is negative: until the next RUN no result is open.
+                None => OpenResult {
+                    qid: -1,
+                    ..OpenResult::default()
+                },
+            };
+            let mut summary = done.summary;
+            if !summary.iter().any(|(name, _)| name == "type") {
+                summary.push(("type".into(), PackValue::String("r".into())));
+            }
+            summary.push(("t_last".into(), milliseconds(done.consuming)));
             if !in_tx {
                 match self.commit() {
-                    Ok(Some(bookmark)) => pairs.push(("bookmark", PackValue::String(bookmark))),
+                    Ok(Some(bookmark)) => {
+                        summary.push(("bookmark".into(), PackValue::String(bookmark)))
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         out.extend(self.fail(Self::engine_failure(error)));
@@ -758,8 +974,12 @@ impl<E: QueryEngine> Session<E> {
                     }
                 }
             }
-            self.state = if in_tx { State::TxReady } else { State::Ready };
-            out.push(meta(pairs));
+            self.state = match (in_tx, self.open.qid) {
+                (false, _) => State::Ready,
+                (true, -1) => State::TxReady,
+                (true, _) => State::TxStreaming,
+            };
+            out.push(Response::Success(summary));
         } else {
             out.push(meta(vec![("has_more", PackValue::Bool(true))]));
         }
@@ -767,16 +987,24 @@ impl<E: QueryEngine> Session<E> {
     }
 
     pub fn handle(&mut self, req: Request) -> ResponseBatch {
+        if let Request::Pull { extra } | Request::Discard { extra } = &req {
+            self.select(extra);
+        }
         // Retain before PULL: commit or failure may clear Session's own lease.
-        let memory = self.output_memory.clone();
-        let previous_page = self.pull_memory.clone();
+        let memory = self.open.output_memory.clone();
+        let previous_page = self.open.pull_memory.clone();
+        self.settled = false;
         let responses = self.handle_inner(req);
         let pages = std::mem::take(&mut self.response_memory);
         let memory = responses
             .iter()
             .any(|r| matches!(r, Response::Record(_)))
             .then(|| OutputMemory::new((memory, previous_page, pages)));
-        ResponseBatch { responses, memory }
+        ResponseBatch {
+            responses,
+            memory,
+            settled: self.settled,
+        }
     }
 
     /// Bound each transport batch even when the client asks for every remaining row.
@@ -845,8 +1073,11 @@ impl<E: QueryEngine> Session<E> {
                 self.close();
                 vec![]
             }
-            (Connected, Request::Hello { .. }) => {
+            (Connected, Request::Hello { extra }) => {
                 self.state = Authentication;
+                if let Some(address) = extra.get("routing").and_then(client_address) {
+                    self.address = Some(address);
+                }
                 vec![meta(vec![
                     ("server", PackValue::String(SERVER_AGENT.into())),
                     ("connection_id", PackValue::String("bw-1".into())),
@@ -872,18 +1103,26 @@ impl<E: QueryEngine> Session<E> {
                 self.state = Defunct;
                 vec![invalid("LOGON is only valid in authentication state")]
             }
-            (Ready | Streaming | TxReady | TxStreaming | Failed, Request::Logoff) => {
-                match self.revoke() {
-                    Ok(()) => {
-                        self.state = Authentication;
-                        vec![meta(vec![])]
-                    }
-                    Err(error) => {
-                        self.state = Defunct;
-                        vec![Self::engine_failure(error)]
-                    }
+            (TxReady | TxStreaming, Request::Logoff) => self.fail(invalid(
+                "LOGOFF is not allowed in a transaction: COMMIT or ROLLBACK first",
+            )),
+            (Ready | Streaming | Failed, Request::Logoff) => match self.revoke() {
+                Ok(()) => {
+                    self.state = Authentication;
+                    self.logged_off = true;
+                    vec![meta(vec![])]
                 }
-            }
+                Err(error) => {
+                    self.state = Defunct;
+                    vec![Self::engine_failure(error)]
+                }
+            },
+            // After LOGOFF a pool may still send RESET, and a request that needs an identity
+            // only fails: LOGON is next either way.
+            (Authentication, Request::Reset) if self.logged_off => vec![meta(vec![])],
+            (Authentication, _) if self.logged_off => vec![invalid(
+                "a session that logged off accepts only LOGON, RESET and GOODBYE",
+            )],
             // Anything else while the session has not logged on yet is a
             // protocol violation, and unlike the same violation post-login it
             // is fatal (3.1, 3.5, 6.6): no RESET recovers a connection that
@@ -905,9 +1144,17 @@ impl<E: QueryEngine> Session<E> {
                 }
             },
             (Failed, _) => vec![Response::Ignored],
-            (_, Request::Route) => self.fail(invalid(
-                "routing arrives with the cluster plan; use bolt://",
-            )),
+            (
+                Ready,
+                Request::Route {
+                    routing,
+                    bookmarks,
+                    extra,
+                },
+            ) => match self.route(&routing, &bookmarks, &extra) {
+                Ok(table) => vec![table],
+                Err(response) => self.fail(response),
+            },
             (Ready | TxReady, Request::Telemetry) => vec![meta(vec![])],
             (
                 Ready,
@@ -930,7 +1177,7 @@ impl<E: QueryEngine> Session<E> {
                 vec![meta(vec![])]
             }
             (
-                TxReady,
+                TxReady | TxStreaming,
                 Request::Run {
                     query,
                     params,
@@ -1017,6 +1264,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![],
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1069,6 +1317,7 @@ mod tests {
                     vec![]
                 },
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1307,6 +1556,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![vec![PackValue::Int(1)]; 2],
                 memory: Some(OutputMemory::new(MemoryOwner(self.0.clone()))),
+                summary: vec![],
             })
         }
         fn commit(&mut self) -> Result<Option<String>, EngineError> {
@@ -1491,6 +1741,7 @@ mod tests {
         ) -> Result<QueryResult, EngineError> {
             Ok(QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["i".into()],
                 rows: (0..3).map(|i| vec![PackValue::Int(i)]).collect(),
             })
@@ -1508,6 +1759,132 @@ mod tests {
         assert_eq!(r[0], Response::Record(vec![PackValue::Int(1)]));
         assert!(matches!(&r[1], Response::Success(_)));
         assert_eq!(s.state(), State::Ready);
+    }
+
+    fn pull_of(qid: i64, n: i64) -> Request {
+        Request::Pull {
+            extra: PackValue::Map(vec![
+                ("n".into(), PackValue::Int(n)),
+                ("qid".into(), PackValue::Int(qid)),
+            ]),
+        }
+    }
+
+    fn records(batch: ResponseBatch) -> (usize, Option<bool>) {
+        let mut count = 0;
+        let mut more = None;
+        for response in batch {
+            match response {
+                Response::Record(_) => count += 1,
+                Response::Success(meta) => {
+                    more = Some(meta.iter().any(|(name, _)| name == "has_more"))
+                }
+                _ => {}
+            }
+        }
+        (count, more)
+    }
+
+    #[test]
+    fn a_transaction_reads_several_results_by_qid() {
+        let occupied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = ready(DeferredMemory {
+            remaining: 0,
+            page_size: 3,
+            occupied: occupied.clone(),
+            memory: None,
+        });
+        s.handle(Request::Begin { extra: map(&[]) });
+        for qid in 0..3 {
+            let r = s.handle(run("four rows"));
+            assert!(matches!(&r[0], Response::Success(meta)
+                if meta.contains(&("qid".into(), PackValue::Int(qid)))));
+            // One row of the second is read before the third runs.
+            if qid == 1 {
+                assert_eq!(records(s.handle(pull(1))), (1, Some(true)));
+            }
+        }
+        assert!(occupied.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(records(s.handle(pull_of(0, 1))), (1, Some(true)));
+        assert_eq!(records(s.handle(pull_of(1, -1))), (3, Some(false)));
+        assert_eq!(s.state(), State::TxStreaming);
+        // -1 is the last RUN, whatever was read since.
+        assert_eq!(records(s.handle(pull_of(-1, 3))), (3, Some(true)));
+        assert_eq!(records(s.handle(pull_of(0, 2))), (2, Some(true)));
+        assert_eq!(records(s.handle(pull(-1))), (1, Some(false)));
+        assert!(matches!(
+            s.handle(Request::Discard {
+                extra: PackValue::Map(vec![("qid".into(), PackValue::Int(0))])
+            })[0],
+            Response::Success(_)
+        ));
+        assert_eq!(s.state(), State::TxReady);
+        assert_eq!(occupied.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.handle(Request::Commit);
+        assert_eq!(s.state(), State::Ready);
+        // The next transaction counts from zero again, and a qid that is not open fails.
+        s.handle(Request::Begin { extra: map(&[]) });
+        let r = s.handle(run("four rows"));
+        assert!(matches!(&r[0], Response::Success(meta)
+            if meta.contains(&("qid".into(), PackValue::Int(0)))));
+        assert!(
+            matches!(&s.handle(pull_of(1, -1))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
+        );
+        assert_eq!(s.state(), State::Failed);
+    }
+
+    #[test]
+    fn open_results_are_bounded_and_a_failure_drops_them() {
+        let mut s = ready(ThreeRows);
+        s.handle(Request::Begin { extra: map(&[]) });
+        for _ in 0..MAX_OPEN_RESULTS {
+            assert!(matches!(s.handle(run("x"))[0], Response::Success(_)));
+        }
+        assert!(
+            matches!(&s.handle(run("x"))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
+        );
+        assert!(s.others.is_empty() && s.open.rows.is_empty());
+        s.handle(Request::Reset);
+        assert_eq!(s.state(), State::Ready);
+    }
+
+    #[test]
+    fn only_a_bookmark_this_server_may_have_given_is_taken() {
+        let list = |items: &[&str]| {
+            let items = items.iter().map(|b| PackValue::String((*b).into()));
+            PackValue::List(items.collect())
+        };
+        for (bookmarks, taken) in [
+            (list(&[]), true),
+            (list(&["brainwire:default:12", "brainwire:a:b:0"]), true),
+            (list(&["brainwire:default:12", "garbage"]), false),
+            (list(&["FB:kcwQAAAAAAAAAACQ"]), false),
+            (list(&["brainwire::1"]), false),
+            (list(&["brainwire:default:-1"]), false),
+            (PackValue::String("brainwire:default:12".into()), false),
+        ] {
+            let extra = || PackValue::Map(vec![("bookmarks".into(), bookmarks.clone())]);
+            for request in [
+                Request::Begin { extra: extra() },
+                Request::Run {
+                    query: "RETURN 1".into(),
+                    params: map(&[]),
+                    extra: extra(),
+                },
+                Request::Route {
+                    routing: map(&[]),
+                    bookmarks: bookmarks.clone(),
+                    extra: map(&[]),
+                },
+            ] {
+                let answer = ready(StubEngine).handle(request);
+                let refused = matches!(&answer[0], Response::Failure { code, .. }
+                    if code == "Neo.ClientError.Transaction.InvalidBookmark");
+                assert_eq!(refused, !taken, "{bookmarks:?}: {answer:?}");
+            }
+        }
     }
 
     #[test]
@@ -1630,14 +2007,79 @@ mod tests {
         assert_eq!(s.state(), State::TxReady);
     }
 
+    fn route(address: Option<&str>, db: Option<&str>) -> Request {
+        let text = |key: &str, value: Option<&str>| {
+            PackValue::Map(
+                value
+                    .map(|value| (key.into(), PackValue::String(value.into())))
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        Request::Route {
+            routing: text("address", address),
+            bookmarks: PackValue::List(vec![]),
+            extra: text("db", db),
+        }
+    }
+
     #[test]
-    fn route_is_refused_with_a_failure() {
+    fn route_names_this_server_for_every_role() {
         let mut s = ready(StubEngine);
-        let r = s.handle(Request::Route);
+        s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));
+        for (asked, answered) in [
+            (Some("db.example:7687"), "db.example:7687"),
+            (Some("[::1]:7687"), "[::1]:7687"),
+            (None, "10.0.0.1:7687"),
+            (Some("no port"), "10.0.0.1:7687"),
+            (Some("evil:1\r\nhost"), "10.0.0.1:7687"),
+        ] {
+            let r = s.handle(route(asked, Some("sales")));
+            let Response::Success(fields) = &r[0] else {
+                panic!("{:?}", r[0]);
+            };
+            let (name, table) = &fields[0];
+            assert_eq!(name, "rt");
+            assert_eq!(table.get("ttl"), Some(&PackValue::Int(300)));
+            assert_eq!(table.get("db"), Some(&PackValue::String("sales".into())));
+            let Some(PackValue::List(servers)) = table.get("servers") else {
+                panic!("{table:?}");
+            };
+            let roles: Vec<_> = servers.iter().map(|server| server.get("role")).collect();
+            for role in ["WRITE", "READ", "ROUTE"] {
+                assert!(roles.contains(&Some(&PackValue::String(role.into()))));
+            }
+            for server in servers {
+                let address = PackValue::String(answered.into());
+                assert_eq!(
+                    server.get("addresses"),
+                    Some(&PackValue::List(vec![address]))
+                );
+            }
+            assert_eq!(s.state(), State::Ready);
+        }
+        // Not a request of an open transaction.
+        s.handle(Request::Begin { extra: map(&[]) });
         assert!(
-            matches!(&r[0], Response::Failure { code, .. } if code == "Neo.ClientError.Request.Invalid")
+            matches!(&s.handle(route(None, None))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
         );
-        assert_eq!(s.state(), State::Failed);
+    }
+
+    #[test]
+    fn hello_says_the_address_and_route_repeats_it() {
+        let mut s = Session::new(StubEngine, AuthMode::AllowAll);
+        s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));
+        let routing = PackValue::Map(vec![(
+            "address".into(),
+            PackValue::String("proxy:9000".into()),
+        )]);
+        s.handle(Request::Hello {
+            extra: PackValue::Map(vec![("routing".into(), routing)]),
+        });
+        s.handle(Request::Logon { auth: map(&[]) });
+        let r = s.handle(route(None, None));
+        assert!(format!("{:?}", r[0]).contains("proxy:9000"));
     }
 
     #[test]
@@ -1777,6 +2219,7 @@ mod protected_tests {
             self.0.lock().unwrap().events.push("run");
             Ok(QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["x".into()],
                 rows: vec![vec![PackValue::Int(1)]; 3],
             })
@@ -1907,6 +2350,15 @@ mod protected_tests {
                 s.handle(Request::Begin { extra: empty() });
             }
             s.handle(run());
+            if explicit {
+                assert!(matches!(
+                    s.handle(Request::Logoff)[0],
+                    Response::Failure { .. }
+                ));
+                assert_eq!(s.state(), State::Failed);
+                assert_eq!(t.lock().unwrap().events.last(), Some(&"abort"));
+                s.handle(Request::Reset);
+            }
             assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
             assert_eq!(s.state(), State::Authentication);
             let trace = t.lock().unwrap();
@@ -1915,7 +2367,7 @@ mod protected_tests {
             assert!(!trace.events.contains(&"commit"));
             drop(trace);
             login(&mut s);
-            assert!(s.rows.is_empty());
+            assert!(s.open.rows.is_empty());
         }
     }
     #[test]
@@ -1923,7 +2375,7 @@ mod protected_tests {
         for mode in [required(), AuthMode::AllowAll] {
             let (mut s, t) = session(mode);
             login(&mut s);
-            s.handle(Request::Route);
+            s.handle(Request::Commit);
             assert_eq!(s.state(), State::Failed);
             assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
             assert_eq!(s.state(), State::Authentication);
@@ -1931,11 +2383,16 @@ mod protected_tests {
                 t.lock().unwrap().access.last(),
                 Some(&AccessContext::Unauthenticated)
             );
-            assert!(matches!(
-                s.handle(Request::Reset)[0],
-                Response::Failure { .. }
-            ));
-            assert_eq!(s.state(), State::Defunct);
+            // RESET is accepted and gives nothing back; a query fails before the engine sees it.
+            for request in [Request::Reset, run(), Request::Reset] {
+                let reset = request == Request::Reset;
+                let answer = s.handle(request);
+                assert_eq!(matches!(answer[0], Response::Success(_)), reset);
+                assert_eq!(s.state(), State::Authentication);
+            }
+            assert!(!t.lock().unwrap().events.contains(&"begin"));
+            login(&mut s);
+            assert_eq!(s.state(), State::Ready);
         }
     }
     #[test]
@@ -1945,7 +2402,7 @@ mod protected_tests {
             login(&mut s);
             s.handle(run());
             if failed {
-                s.handle(Request::Route);
+                s.handle(Request::Commit);
             }
             assert!(matches!(
                 s.handle(Request::Logon {
@@ -2013,18 +2470,24 @@ mod protected_tests {
         }
     }
     #[test]
-    fn logoff_ready_and_tx_ready_revoke_without_committing() {
+    fn logoff_revokes_when_ready_and_is_refused_in_a_transaction() {
         for explicit in [false, true] {
             let (mut s, t) = session(required());
             login(&mut s);
             if explicit {
                 s.handle(Request::Begin { extra: empty() });
             }
-            assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
-            assert_eq!(s.state(), State::Authentication);
+            let refused = matches!(s.handle(Request::Logoff)[0], Response::Failure { .. });
+            assert_eq!(refused, explicit);
             let trace = t.lock().unwrap();
-            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
             assert!(!trace.events.contains(&"commit"));
+            if explicit {
+                assert_eq!(trace.events.last(), Some(&"abort"));
+                assert_eq!(s.state(), State::Failed);
+            } else {
+                assert_eq!(s.state(), State::Authentication);
+                assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            }
         }
     }
 

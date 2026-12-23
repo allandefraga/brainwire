@@ -213,6 +213,11 @@ pub(super) fn put_val(out: &mut Vec<u8>, value: &Val) {
             put_u64(out, s.len() as u64);
             out.extend_from_slice(s.as_bytes());
         }
+        Val::Bytes(bytes) => {
+            out.push(11);
+            put_u64(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
         Val::List(items) => {
             out.push(5);
             put_vals(out, items);
@@ -334,6 +339,10 @@ impl Cursor<'_> {
                         .ok_or_else(|| ExecError::Spill("corrupt spill value".into()))?,
                 )
             }
+            11 => {
+                let n = self.len()?;
+                Val::Bytes(self.take(n)?.to_vec())
+            }
             _ => return Err(ExecError::Spill("corrupt spill value".into())),
         })
     }
@@ -363,6 +372,8 @@ mod tests {
                 Val::Map(BTreeMap::from([("k".into(), Val::Null)])),
             ]),
             Val::Node(NodeId(9)),
+            Val::Bytes(vec![]),
+            Val::Bytes(vec![0, 255, 1]),
             Val::Temporal(Temporal::Date(-719_162)),
             Val::Temporal(Temporal::LocalTime(86_399_999_999_999)),
             Val::Temporal(Temporal::LocalDateTime {
