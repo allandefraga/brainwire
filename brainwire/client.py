@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import re
+from datetime import date, datetime, time, timedelta
 from functools import wraps
 from contextlib import contextmanager
 from uuid import UUID
@@ -107,6 +108,31 @@ def identifier(value):
     return value
 
 
+def is_temporal(value):
+    """A date, time or duration the driver sends as one (by name: neo4j.time stays optional here)."""
+    kind = type(value)
+    return kind in (date, time, datetime, timedelta) or (
+        kind.__module__ == "neo4j.time" and kind.__name__ in ("Date", "Time", "DateTime", "Duration"))
+
+
+def iso_text(value):
+    """The value with its dates, times and durations as ISO 8601 text, for JSON."""
+    if isinstance(value, dict):
+        return {key: iso_text(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [iso_text(item) for item in value]
+    return value.iso_format() if is_temporal(value) else value
+
+
+def _plain(value):
+    """A copy the caller cannot change; one made through JSON would lose the type of a date."""
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    return value
+
+
 def _value(value, depth=0, budget=None):
     if depth > 32:
         raise ValueError("value nesting exceeds 32")
@@ -138,7 +164,10 @@ def _value(value, depth=0, budget=None):
             _charge_batch_value(budget, key)
             _value(item, depth + 1, budget)
         return
-    raise ValueError("use null, bool, int64, finite float, string, list or string-keyed map")
+    if is_temporal(value):
+        _charge_batch_value(budget, None)
+        return
+    raise ValueError("use null, bool, int64, finite float, string, date, time, duration, list or string-keyed map")
 
 
 def _properties(properties, remove=(), *, budget=None):
@@ -481,6 +510,7 @@ class GraphClient:
         instance-admin access on the server.
 
         Bounds count compact UTF-8 JSON input bytes, not Bolt wire bytes/RSS.
+        Dates, times and durations of ``datetime`` and ``neo4j.time`` are stored as such.
         For restartable immutable files use the durable-checkpoint importer instead.
         ``on_batch(batch_number, total_rows)`` runs after each successful commit.
         If that callback raises, the batch has already committed.
@@ -543,7 +573,8 @@ class GraphClient:
             _charge_batch_value(budget, normalized["entity_id"])
             if with_acl:
                 normalized["acl"] = _acl_options(label, row["entity_id"], row["acl"], budget=budget)
-            encoded = json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+            encoded = json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+                                 default=str).encode()
             if len(encoded) > self.batch_bytes:
                 raise BatchTooLargeError("node", self.batch_bytes)
             if batch and (len(batch) == self.batch_size or size + len(encoded) > self.batch_bytes):
@@ -551,7 +582,7 @@ class GraphClient:
                     raise ValueError("identified input must fit in one bounded batch")
                 write_batch(batch)
                 batch, size = [], 0
-            batch.append(json.loads(encoded))
+            batch.append(_plain(normalized))
             size += len(encoded)
             if request_id is None and (len(batch) == self.batch_size or size == self.batch_bytes):
                 write_batch(batch)
@@ -798,7 +829,7 @@ class GraphClient:
             _charge_batch_value(budget, normalized["source_id"])
             _charge_batch_value(budget, normalized["target_id"])
             encoded = json.dumps(normalized, ensure_ascii=False, allow_nan=False,
-                                 separators=(",", ":")).encode()
+                                 separators=(",", ":"), default=str).encode()
             if len(encoded) > self.batch_bytes:
                 raise BatchTooLargeError("edge", self.batch_bytes)
             if batch and (len(batch) == self.batch_size or size + len(encoded) > self.batch_bytes):
@@ -806,7 +837,7 @@ class GraphClient:
                     raise ValueError("identified input must fit in one bounded batch")
                 write_batch(batch)
                 batch, size = [], 0
-            batch.append(json.loads(encoded))
+            batch.append(_plain(normalized))
             size += len(encoded)
             if request_id is None and (len(batch) == self.batch_size or size == self.batch_bytes):
                 write_batch(batch)

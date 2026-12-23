@@ -80,6 +80,12 @@ with connect("bolt://127.0.0.1:17687", "tickets", auth=auth_from_env(),
     print(rows)
 ```
 
+Property values are `None`, booleans, integers, finite floats, strings, dates, times,
+durations, and lists and maps of these. Dates come from `datetime` or from `neo4j.time`
+(nanoseconds, months) and are read back as `neo4j.time` values; an aware `datetime` with
+a `zoneinfo` zone keeps the zone name. The context helpers return JSON, where a date is
+ISO 8601 text.
+
 `run_cypher(query, parameters={})` runs one statement against this client's
 named graph and returns a materialized list of record dictionaries. Parameters are
 separate from query text. Each statement is atomic; the helper does not retry

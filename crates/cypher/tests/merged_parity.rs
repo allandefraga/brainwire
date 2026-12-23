@@ -193,11 +193,19 @@ fn a_temporal_value_against_an_indexed_property_matches_the_unindexed_answer() {
         ),
         [["1"]]
     );
-    assert!(fails(
+    // Now one node of each type under the index: text and date never match each other.
+    run(
         &db,
-        "CREATE (:Item {entity_id:'c', day: date('2026-01-10')})"
-    )
-    .contains("toString"));
+        "CREATE (:Item {entity_id:'c', day: date('2026-01-10'), at: date('2026-01-10')})",
+    );
+    for op in ["=", "<", "<=", ">", ">=", "<>"] {
+        for value in ["date('2026-01-10')", "'2026-01-10'"] {
+            let q = |f: &str| {
+                format!("MATCH (n:Item) WHERE n.{f} {op} {value} RETURN n.entity_id ORDER BY 1")
+            };
+            assert_eq!(run(&db, &q("day")), run(&db, &q("at")), "{op} {value}");
+        }
+    }
 }
 
 fn governed() -> (tempfile::TempDir, Database) {

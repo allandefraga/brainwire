@@ -372,7 +372,7 @@ def err_class(e):
 class Timeout(Exception): pass
 def _alarm(sig, frm): raise Timeout("scenario exceeded 30s")
 
-MODEL_ERR = re.compile(r"cannot be stored in a property|MERGE of a node without entity_id|node writes need exactly one label|unknown label|does not connect these labels|exactly one type|needs a relationship direction|variable-length relationships in writes|requires a label|no label|label is fixed when it is created", re.I)
+MODEL_ERR = re.compile(r"MERGE of a node without entity_id|node writes need exactly one label|unknown label|does not connect these labels|exactly one type|needs a relationship direction|variable-length relationships in writes|requires a label|no label|label is fixed when it is created", re.I)
 UNSUP_ERR = re.compile(r"use a fixed offset|use (its )?ISO|is not a (date|duration|time zone|time|datetime|localtime|localdatetime)|unsupported|not supported|expected a clause|expected an expression|unknown function|unknown procedure|unknown call|no such (function|procedure)|not implemented|expected [^,]*, found|unexpected|cannot parse|syntax", re.I)
 
 LABEL_RES = [re.compile(r"\(\s*(?:[A-Za-z_]\w*)?\s*((?::\s*(?:`[^`]+`|\w+)\s*)+)"), re.compile(r"\b[A-Za-z_]\w*((?::(?:`[^`]+`|\w+))+)")]

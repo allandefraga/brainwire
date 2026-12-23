@@ -394,10 +394,10 @@ pub(super) fn node_state_arguments(
         }
         if !matches!(
             value,
-            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_)
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Temporal(_)
         ) {
             return Err(semantic(
-                "db.assertNodeState expected fields must be null, booleans, integers or strings",
+                "db.assertNodeState expected fields must be null, booleans, integers, strings, dates, times or durations",
             ));
         }
     }

@@ -37,6 +37,9 @@ pub(crate) fn load_commit_sequence(db: &DB) -> Result<Option<u64>, StoreError> {
 
 pub(crate) const RELATIONSHIP_INDEX_FAMILY: &str = "relationship_index_v1";
 const TYPED_PROPERTY_FAMILY: &str = "typed_properties_v1";
+/// Holds nothing: it is there once a row may hold a date, a time or a duration, so that a
+/// server that cannot read those refuses to open the store.
+const TEMPORAL_FAMILY: &str = "temporal_values_v1";
 
 pub const COLUMN_FAMILIES: [&str; 11] = [
     "meta", "node", "pk", "out", "in", "lbl", "idx", "ident", "event", "acl", "note",
@@ -224,7 +227,8 @@ fn wal_limit(res: &Resources) -> u64 {
 
 pub struct Database {
     pub(crate) db: DB,
-    relationship_format: std::sync::Mutex<Options>,
+    /// Options of a family added to an open store; the lock lets one thread add it.
+    family_format: std::sync::Mutex<Options>,
     pub(crate) committer: crate::txn::Committer,
     pub(crate) alloc: crate::alloc::IdAllocator,
     pub(crate) id_block: u64,
@@ -403,6 +407,12 @@ impl Database {
             .chain(
                 existing_families
                     .iter()
+                    .any(|name| name == TEMPORAL_FAMILY)
+                    .then_some(TEMPORAL_FAMILY),
+            )
+            .chain(
+                existing_families
+                    .iter()
                     .any(|name| name == crate::bulk::PENDING_FAMILY)
                     .then_some(crate::bulk::PENDING_FAMILY),
             )
@@ -420,7 +430,7 @@ impl Database {
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
             db,
-            relationship_format: std::sync::Mutex::new(family_options(res)),
+            family_format: std::sync::Mutex::new(family_options(res)),
             committer: crate::txn::Committer::new(res.config.conflict_history_keys, sequence),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: res.config.id_block,
@@ -536,7 +546,7 @@ impl Database {
             return Ok(());
         }
         let options = self
-            .relationship_format
+            .family_format
             .lock()
             .map_err(|_| StoreError::Catalog("relationship format lock poisoned".into()))?;
         if crate::replicated_apply::applied_state(self)
@@ -551,6 +561,27 @@ impl Database {
             self.db.create_cf(RELATIONSHIP_INDEX_FAMILY, &options)?;
         }
         Ok(())
+    }
+
+    /// Before the first commit that stores a date, a time or a duration.
+    pub(crate) fn ensure_temporal_format(&self) -> Result<(), StoreError> {
+        if self.has_temporal_format() {
+            return Ok(());
+        }
+        let options = self
+            .family_format
+            .lock()
+            .map_err(|_| StoreError::Catalog("family format lock poisoned".into()))?;
+        if !self.has_temporal_format() {
+            self.db.create_cf(TEMPORAL_FAMILY, &options)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a date, a time or a duration was ever stored here: a server older than them
+    /// refuses to open this store.
+    pub fn has_temporal_format(&self) -> bool {
+        self.db.cf_handle(TEMPORAL_FAMILY).is_some()
     }
 
     pub fn has_relationship_index_format(&self) -> bool {
@@ -842,7 +873,7 @@ impl Database {
         let sequence = load_commit_sequence(&db).expect("valid test database commit marker");
         let database = Database {
             db,
-            relationship_format: std::sync::Mutex::new(Options::default()),
+            family_format: std::sync::Mutex::new(Options::default()),
             committer: crate::txn::Committer::new(conflict_history_keys, sequence),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: StoreConfig::for_tests().id_block,

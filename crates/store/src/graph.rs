@@ -15,6 +15,7 @@ use brainwire_core::schema::{
     Catalog, Column, EdgeType, GraphMapping, NodeType, RelationshipIndexState,
 };
 use brainwire_core::sparse::{SparseMatrix, SparseMatrixError};
+use brainwire_core::temporal::Temporal;
 use brainwire_core::value::Value;
 
 use crate::db::{Database, StoreError};
@@ -590,8 +591,85 @@ pub(crate) fn index_value(value: &Value) -> Option<Vec<u8>> {
             put_bytes(&mut encoded, value.as_bytes());
             Some(encoded)
         }
+        Value::Temporal(value) => Some(temporal_key(value).0),
         _ => None,
     }
+}
+
+/// The index key of a temporal value: a letter for its type, then bytes that sort as its
+/// values do. Two values have one key exactly when `=` holds between them. Also how many of
+/// the bytes are the instant: what follows only tells equal instants apart, in no order a
+/// range may rely on. A named zone has no offset in its key: rules may change between releases.
+fn temporal_key(value: &Temporal) -> (Vec<u8>, usize) {
+    let small = |v: i32| (v as u32 ^ 1 << 31).to_be_bytes();
+    let large = |v: i64| (v as u64 ^ 1 << 63).to_be_bytes();
+    let mut key = vec![];
+    let mut put = |bytes: &[u8]| key.extend_from_slice(bytes);
+    let mut rest = vec![];
+    match *value {
+        Temporal::Date(days) => {
+            put(b"D");
+            put(&small(days));
+        }
+        Temporal::LocalTime(nanos) => {
+            put(b"C");
+            put(&large(nanos));
+        }
+        Temporal::Time { nanos, offset } => {
+            put(b"T");
+            put(&large(nanos - i64::from(offset) * 1_000_000_000));
+            rest.extend(small(offset));
+        }
+        Temporal::LocalDateTime { seconds, nanos } => {
+            put(b"L");
+            put(&large(seconds));
+            put(&nanos.to_be_bytes());
+        }
+        Temporal::DateTime {
+            seconds,
+            nanos,
+            offset,
+            zone,
+        } => {
+            put(b"Z");
+            put(&large(seconds));
+            put(&nanos.to_be_bytes());
+            match zone {
+                None => {
+                    rest.push(0);
+                    rest.extend(small(offset));
+                }
+                Some(zone) => {
+                    rest.push(1);
+                    put_bytes(&mut rest, zone.name().as_bytes());
+                }
+            }
+        }
+        // Equality only: a duration has no order.
+        Temporal::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } => {
+            put(b"P");
+            put(&small(months));
+            put(&small(days));
+            put(&large(seconds));
+            put(&nanos.to_be_bytes());
+        }
+    }
+    let instant = key.len();
+    key.extend(rest);
+    (key, instant)
+}
+
+/// The key a range over dates or times starts or ends at; `None` for a duration.
+pub(crate) fn temporal_bound(value: &Temporal) -> Option<Vec<u8>> {
+    value.kind()?;
+    let (mut key, instant) = temporal_key(value);
+    key.truncate(instant);
+    Some(key)
 }
 
 pub(crate) fn index_key(field_prefix: &[u8], value: &Value, id: NodeId) -> Option<Vec<u8>> {
@@ -1492,7 +1570,7 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
 }
 
 /// Split a stored node value into its entity id and encoded row.
-fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
+pub(crate) fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
     let corrupt = || StoreError::Corrupt("node value".into());
     let header: [u8; 4] = bytes
         .get(..4)
@@ -1703,7 +1781,7 @@ pub fn visit_entities_from<E: From<StoreError>>(
 
 /// Scan a ready scalar index between two bounds (inclusive; callers re-check
 /// strict bounds) or by string prefix. Returns `false`, visiting nothing,
-/// when no ready index can answer. Only string bounds/prefixes are accelerated;
+/// when no ready index can answer. Only string, date and time bounds are accelerated;
 /// other bounds require a scan because the v2 index cannot prove completeness.
 pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
     txn: &Txn<'_>,
@@ -1738,27 +1816,27 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
         hi.push(0xFF);
         hi.extend_from_slice(&[0xFF; 9]);
         ranges.push((lo, hi));
-    } else if [lower, upper].into_iter().flatten().count() > 0
-        && [lower, upper]
-            .into_iter()
-            .flatten()
-            .all(|v| matches!(v, Value::Str(_)))
-    {
-        let lo = match lower {
-            Some(value) => key(b's', &index_value(value).expect("string")[1..]),
-            None => key(b's', &[]),
-        };
-        let hi = match upper {
-            Some(value) => upper_end(key(b's', &index_value(value).expect("string")[1..])),
-            None => key(b't', &[]),
-        };
-        ranges.push((lo, hi));
     } else {
-        // Only string ranges are complete in the v2 index. Numeric ranges may
-        // match unindexed infinities, and other comparable values (e.g. lists)
-        // have no range encoding. Scan until versioned indexes can prove
+        // Only string, date and time ranges are complete in the v2 index. Numeric
+        // ranges may match unindexed infinities, and other comparable values (e.g.
+        // lists) have no range encoding. Scan until versioned indexes can prove
         // completeness; the query's predicate performs exact comparisons.
-        return Ok(false);
+        let bound = |value: &Value| match value {
+            Value::Str(_) => index_value(value),
+            Value::Temporal(value) => temporal_bound(value),
+            _ => None,
+        };
+        let (lo, hi) = (lower.map(bound), upper.map(bound));
+        let tag = match (&lo, &hi) {
+            (Some(None), _) | (_, Some(None)) | (None, None) => return Ok(false),
+            (Some(Some(lo)), Some(Some(hi))) if lo[0] != hi[0] => return Ok(false),
+            (Some(Some(bound)), _) | (_, Some(Some(bound))) => bound[0],
+        };
+        let lo = lo.flatten().map_or(key(tag, &[]), |lo| key(tag, &lo[1..]));
+        let hi = hi
+            .flatten()
+            .map_or(key(tag + 1, &[]), |hi| upper_end(key(tag, &hi[1..])));
+        ranges.push((lo, hi));
     }
     for (lo, hi) in ranges {
         txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| {

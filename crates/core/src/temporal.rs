@@ -1,7 +1,6 @@
-//! Temporal values of a running query: dates, times, datetimes and durations.
+//! Temporal values: dates, times, datetimes and durations.
 //!
-//! They are never written to disk (the row format has no tag for them): a property keeps ISO
-//! text. The calendar is the proleptic Gregorian one, years 0001 to 9999. A zone is an offset
+//! The row codec stores them (`codec`), a named zone by its name. The calendar is the proleptic Gregorian one, years 0001 to 9999. A zone is an offset
 //! (`+03:00`) or, for a datetime, a name of the IANA database, which is part of the binary. All
 //! arithmetic is checked: a value out of range is an error message, never a wrap or a panic.
 use crate::value::Value;
@@ -10,7 +9,7 @@ use jiff::Timestamp;
 use std::cmp::Ordering;
 use std::fmt;
 use std::num::NonZeroU16;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 const SECOND: i64 = 1_000_000_000;
 /// Nanoseconds in a day.
@@ -83,7 +82,9 @@ impl Kind {
 }
 
 /// A named time zone, as its place (from 1) in the sorted names of the bundled IANA database.
-/// The runtime image has no tzdata, so the data is in the binary.
+/// The runtime image has no tzdata, so the data is in the binary. A name read from disk that
+/// this release does not know (see [`Zone::stored`]) takes a place after them; a place is
+/// good for this process only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Zone(NonZeroU16);
 
@@ -97,6 +98,9 @@ fn zones() -> &'static (TimeZoneDatabase, Vec<String>) {
     })
 }
 
+/// Names of stored zones that the bundled database lacks: written by another release.
+static UNKNOWN: RwLock<Vec<&'static str>> = RwLock::new(Vec::new());
+
 const OUT_OF_RANGE: &str = "date out of range: years go from 0001 to 9999";
 
 impl Zone {
@@ -106,23 +110,62 @@ impl Zone {
         NonZeroU16::new(at as u16 + 1).map(Zone)
     }
 
+    /// The zone of a name found on disk. One this release does not know keeps its name, so the
+    /// value still reads, compares and is written back; only arithmetic on it is an error.
+    /// `None` when there is no room for one more unknown name.
+    // ponytail: each unknown name is leaked once. They come from the IANA database of another
+    // release, a handful at most.
+    pub fn stored(name: &str) -> Option<Zone> {
+        if let Some(zone) = Zone::read(name) {
+            return Some(zone);
+        }
+        let known = zones().1.len();
+        let place = |names: &[&str]| {
+            let at = names.iter().position(|n| *n == name)?;
+            NonZeroU16::new(u16::try_from(known + at + 1).ok()?).map(Zone)
+        };
+        if let Some(zone) = place(&UNKNOWN.read().unwrap_or_else(|e| e.into_inner())) {
+            return Some(zone);
+        }
+        let mut names = UNKNOWN.write().unwrap_or_else(|e| e.into_inner());
+        if place(&names).is_none() && known + names.len() < usize::from(u16::MAX) {
+            names.push(Box::leak(name.into()));
+        }
+        place(&names)
+    }
+
     /// A number for a spill file, and the way back.
     pub fn id(self) -> i64 {
         self.0.get().into()
     }
 
     pub fn from_id(id: u16) -> Option<Zone> {
-        NonZeroU16::new(id)
-            .filter(|id| usize::from(id.get()) <= zones().1.len())
-            .map(Zone)
+        let zone = NonZeroU16::new(id).map(Zone)?;
+        zone.find().map(|_| zone)
+    }
+
+    fn find(self) -> Option<&'static str> {
+        let (at, known) = (usize::from(self.0.get()) - 1, &zones().1);
+        match known.get(at) {
+            Some(name) => Some(name),
+            None => UNKNOWN
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(at - known.len())
+                .copied(),
+        }
     }
 
     pub fn name(self) -> &'static str {
-        &zones().1[usize::from(self.0.get()) - 1]
+        self.find().expect("a zone is one of the names")
     }
 
     fn rules(self) -> Res<TimeZone> {
-        zones().0.get(self.name()).map_err(|e| e.to_string())
+        let name = self.name();
+        zones()
+            .0
+            .get(name)
+            .map_err(|_| format!("this release does not know the time zone {name:?}"))
     }
 
     /// The offset in seconds in force at an instant, in seconds since the epoch.
@@ -704,7 +747,8 @@ pub fn parse_duration(text: &str) -> Res<Temporal> {
     if !eat(s, b'P') || s.is_empty() {
         return Err(wrong());
     }
-    if s.get(4) == Some(&b'-') {
+    // Four digits first: `P-1DT-1S` has a dash there too.
+    if s.get(4) == Some(&b'-') && s[..4].iter().all(u8::is_ascii_digit) {
         let [years, months, days, hours, minutes, seconds, nanos] =
             duration_as_date(s).ok_or_else(wrong)?;
         return duration(
@@ -1096,7 +1140,7 @@ impl Temporal {
     }
 
     /// Type, value, then what tells two equal instants apart: the offset and the zone.
-    fn sort_key(&self) -> (u8, i128, i32, u16) {
+    fn sort_key(&self) -> (u8, i128, i32, &'static str) {
         let instant =
             |seconds: i64, nanos: u32| i128::from(seconds) * i128::from(SECOND) + i128::from(nanos);
         match *self {
@@ -1109,18 +1153,18 @@ impl Temporal {
                 0,
                 instant(seconds, nanos),
                 offset,
-                zone.map_or(0, |z| z.0.get()),
+                zone.map_or("", Zone::name),
             ),
-            Temporal::LocalDateTime { seconds, nanos } => (1, instant(seconds, nanos), 0, 0),
-            Temporal::Date(days) => (2, days.into(), 0, 0),
+            Temporal::LocalDateTime { seconds, nanos } => (1, instant(seconds, nanos), 0, ""),
+            Temporal::Date(days) => (2, days.into(), 0, ""),
             // By the instant in UTC: `nanos` is the local reading.
             Temporal::Time { nanos, offset } => (
                 3,
                 i128::from(nanos) - i128::from(offset) * i128::from(SECOND),
                 offset,
-                0,
+                "",
             ),
-            Temporal::LocalTime(nanos) => (4, nanos.into(), 0, 0),
+            Temporal::LocalTime(nanos) => (4, nanos.into(), 0, ""),
             Temporal::Duration {
                 months,
                 days,
@@ -1130,7 +1174,7 @@ impl Temporal {
                 let whole = i128::from(months) * i128::from(MONTH_SECONDS)
                     + i128::from(days) * 86_400
                     + i128::from(seconds);
-                (5, whole * i128::from(SECOND) + i128::from(nanos), 0, 0)
+                (5, whole * i128::from(SECOND) + i128::from(nanos), 0, "")
             }
         }
     }

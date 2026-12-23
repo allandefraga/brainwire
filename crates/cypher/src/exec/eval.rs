@@ -185,7 +185,7 @@ pub(super) fn boolean(value: Val) -> Result<Option<bool>, ExecError> {
 
 /// Evaluate a row-independent expression (procedure arguments, SKIP, LIMIT).
 pub(super) fn constant(expr: &Expr, ctx: &Context<'_, '_>) -> Result<Value, ExecError> {
-    eval(expr, &[], ctx)?.into_stored()
+    eval(expr, &[], ctx)?.into_value()
 }
 
 /// Neo4j's error for an integer division or modulo by zero.

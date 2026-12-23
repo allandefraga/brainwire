@@ -35,6 +35,8 @@ come more than once. A pair sent twice without the flag makes the load refuse
 (`bulk load not possible: ... twice without repeated=true`) when the session
 finishes; nothing is published and the session can be aborted.
 
+Properties take what [Cypher](local-cypher.md) stores, dates, times and durations included.
+
 `publish` answers with its `nodes, edges, millis` row and ends the session;
 the client's request completes normally, with no error after the swap.
 

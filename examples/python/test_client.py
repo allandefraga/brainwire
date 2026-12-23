@@ -150,6 +150,28 @@ class Driver:
 
 
 class ClientTests(unittest.TestCase):
+    def test_dates_times_and_durations_reach_the_driver_as_they_are(self):
+        from datetime import date, datetime, time, timedelta, timezone
+        from neo4j.time import DateTime, Duration
+        values = {'day': date(2026, 12, 23), 'at': datetime(2026, 12, 23, 1, 2, 3, 4, timezone.utc),
+                  'clock': time(1, 2), 'took': timedelta(days=1, seconds=2),
+                  'exact': DateTime(2026, 12, 23, 1, 2, 3, 123456789),
+                  'months': Duration(months=1, days=-1, nanoseconds=5)}
+        row = {**values, 'inside': {'list': [values['exact'], values['months']]}}
+        driver = Driver()
+        graph = GraphClient(driver, 'tickets')
+        graph.load_nodes('Ticket', [{'entity_id': 'a', **row}])
+        graph.load_edges('Ticket', 'LINKS', 'Ticket', [{'source_id': 'a', 'target_id': 'b', **row}])
+        graph.update_node('Ticket', 'a', row)
+        for committed, name in zip(driver.committed, ('rows', 'rows', None)):
+            params = committed[-1][1]
+            sent = params[name][0] if name else {
+                key: params[f'property_{index}'] for index, key in enumerate(sorted(row))}
+            for key, value in row.items():
+                self.assertEqual((type(sent[key]), sent[key]), (type(value), value))
+        with self.assertRaises(ValueError):
+            graph.load_nodes('Ticket', [{'entity_id': 'a', 'data': object()}])
+
     def test_oversized_batch_exposes_typed_validation_error(self):
         from brainwire import BatchTooLargeError
         graph = GraphClient(Driver(), 'tickets', batch_bytes=64)
