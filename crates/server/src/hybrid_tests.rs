@@ -5203,8 +5203,10 @@ fn row_acl_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
 }
 
 /// Per-row allow, deny and connector columns answer every reader exactly as the same lists
-/// stored on each node (on a warehouse, through the pushed ACL prefilter).
-fn row_acl_oracle(kind: Kind) {
+/// stored on each node (on a warehouse, through the pushed ACL prefilter). `part` of `parts`
+/// takes every `parts`-th reader: against the Databricks mock all of them in one test ran
+/// close to the 15 minute limit of a test.
+fn row_acl_oracle(kind: Kind, part: usize, parts: usize) {
     let Some(mut fx) = fixture(kind) else {
         eprintln!("skipped: the source of this kind is not available");
         return;
@@ -5212,7 +5214,7 @@ fn row_acl_oracle(kind: Kind) {
     row_acl(&mut fx, kind);
     let params = corpus_params();
     let (mut diffs, mut seen) = (vec![], 0);
-    for (reader, visibility) in row_acl_readers() {
+    for (reader, visibility) in row_acl_readers().into_iter().skip(part).step_by(parts) {
         for q in CORPUS
             .iter()
             .chain(AGG_CORPUS)
@@ -5235,22 +5237,37 @@ fn row_acl_oracle(kind: Kind) {
 
 #[test]
 fn row_acl_oracle_duckdb_file() {
-    row_acl_oracle(Kind::File);
+    row_acl_oracle(Kind::File, 0, 1);
 }
 
 #[test]
 fn row_acl_oracle_ducklake() {
-    row_acl_oracle(Kind::Lake);
+    row_acl_oracle(Kind::Lake, 0, 1);
 }
 
 #[test]
 fn warehouse_row_acl_oracle_redshift() {
-    row_acl_oracle(Kind::Redshift);
+    row_acl_oracle(Kind::Redshift, 0, 1);
 }
 
 #[test]
-fn warehouse_row_acl_oracle_databricks() {
-    row_acl_oracle(Kind::Databricks);
+fn warehouse_row_acl_oracle_databricks_1_of_4() {
+    row_acl_oracle(Kind::Databricks, 0, 4);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks_2_of_4() {
+    row_acl_oracle(Kind::Databricks, 1, 4);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks_3_of_4() {
+    row_acl_oracle(Kind::Databricks, 2, 4);
+}
+
+#[test]
+fn warehouse_row_acl_oracle_databricks_4_of_4() {
+    row_acl_oracle(Kind::Databricks, 3, 4);
 }
 
 /// A restricted reader of a per-row ACL sends its principals with the scan, so a table larger
