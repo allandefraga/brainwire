@@ -254,7 +254,7 @@ bounded Rust regex subset. Pass patterns as parameters. Java-specific
 lookaround and backreferences are unsupported. See the [regex
 contract](cypher-regex.md) for flags, memory, errors and performance limits.
 
-**Dates and times.** `date`, `localtime`, `localdatetime`, `datetime` and
+**Dates and times.** `date`, `localtime`, `time`, `localdatetime`, `datetime` and
 `duration` build values from ISO 8601 text, from a map of components, or from
 another value. Keep dates in the graph as ISO text and convert them in the query:
 
@@ -266,18 +266,34 @@ ORDER BY days_left
 ```
 
 - Text: `date('2026-01-10')`; a datetime text gives its date part, with `T` or a
-  space in the middle. `datetime(...)` without an offset is UTC. Text that is not a
-  date is an error, `null` gives `null`.
+  space in the middle. `datetime(...)` without an offset is UTC; `time(...)` is a time
+  of day with an offset, `time('21:40:32+01:00')`, and `Z` when there is none. Text that
+  is not a date is an error, `null` gives `null`.
 - Maps: `date({year: 2026, month: 2})`, also by `week`/`dayOfWeek`,
   `quarter`/`dayOfQuarter` or `ordinalDay`; `datetime({date: d, hour: 5, timezone:
   '-03:00'})`; `datetime({epochMillis: n})`, `datetime.fromEpoch(s, ns)`,
   `datetime.fromEpochMillis(ms)`; `duration({days: 1.5, hours: 2})`.
 - Now: without an argument, or as `date.transaction()` and `date.statement()`, every
-  call in one query sees the same instant, in UTC (pass an offset for another clock).
-  `date.realtime()` reads the clock each time.
+  call in one query sees the same instant, in UTC (pass an offset or a time zone name
+  for another clock: `date({timezone: 'America/Sao_Paulo'})`,
+  `datetime.transaction('America/Sao_Paulo')`). `date.realtime()` reads the clock each
+  time.
+- Time zones: an offset (`+01:00`, `-03:00`, `Z`) or a name of the IANA database
+  (`America/Sao_Paulo`, spelled exactly), in the `timezone` of a map, in the argument
+  of the now forms and of `truncate`, and in datetime text,
+  `datetime('2026-01-10T10:00:00[America/Sao_Paulo]')` or with the offset,
+  `...-03:00[America/Sao_Paulo]`. A datetime with a named zone keeps it: it prints
+  `2026-01-10T10:00:00-03:00[America/Sao_Paulo]`, `.timezone` is the name (the offset
+  for a fixed one) and `.offset` is the offset in force. Where the clock skips an
+  hour a reading moves forward by the gap; where it shows an hour twice the earlier
+  offset is taken, unless the text gives the other. Adding months or days moves the
+  clock of the zone, adding hours or less moves the instant, and the offset follows.
+  A zone that does not exist is an error. A `time` takes an offset only; a named zone
+  there gives the offset in force now.
 - Components: `.year .quarter .month .week .weekYear .day .dayOfWeek .dayOfQuarter
-  .ordinalDay .hour .minute .second .millisecond .microsecond .nanosecond .offset
-  .epochSeconds .epochMillis`. A duration has totals per group (`.months`, `.days`,
+  .ordinalDay .hour .minute .second .millisecond .microsecond .nanosecond .timezone
+  .offset .offsetMinutes .offsetSeconds .epochSeconds .epochMillis` (the last two on a
+  datetime). A duration has totals per group (`.months`, `.days`,
   `.hours`, `.minutes`, `.seconds`) and remainders (`.monthsOfYear`,
   `.minutesOfHour`, `.secondsOfMinute`). An unknown component is an error.
 - Arithmetic: value ± duration, duration ± duration, duration `*` or `/` number.
@@ -287,10 +303,13 @@ ORDER BY days_left
 - `date.truncate('month', d)`, and the same for the other three types, from
   `millennium` to `microsecond`; a third argument sets the finer components.
 - Values of one type compare and sort in time order; across types `=` is
-  `false`, `<>` is `true`, and `<` or `>` is `null`. Datetimes compare by instant, then by offset. Durations are only equal or
+  `false`, `<>` is `true`, and `<` or `>` is `null`. Datetimes and times compare by instant,
+  then by offset (and a datetime then by zone), so `time('10:00+01:00') = time('09:00Z')`
+  is `false`. Durations are only equal or
   not (`P1M` has no fixed number of days); `ORDER BY`, `min` and `max` use their mean
   length.
-- Drivers receive and send native values (`neo4j.time.Date` in Python). The CLI's
+- Drivers receive and send native values (`neo4j.time.Date` in Python; a datetime with
+  a named zone travels as a zoned datetime, a time as a time with an offset). The CLI's
   JSON prints ISO text.
 
 A temporal value **cannot be stored in a property** or passed to a procedure: store
@@ -299,9 +318,10 @@ over it works as long as every value has the same form:
 `WHERE c.ends_at < toString(date() + duration('P30D'))`. A predicate over
 `date(c.ends_at)` reads every node of the label.
 
-Years go from 0001 to 9999. Not supported: named time zones (`Europe/Paris`; use an
-offset such as `+01:00`; `UTC` is accepted), a time with an offset (`time()`), `sum`
-and `avg` of durations, and the `P2026-01-10T...` form of a duration text.
+Years go from 0001 to 9999. The zone data (IANA 2026f) is inside the server; for years
+before the zones were set, a zone follows the clock of the zone it is linked to in that
+release (`Europe/Stockholm` before 1900 reads as Berlin). Not supported: `sum` and `avg`
+of durations, and the `P2026-01-10T...` form of a duration text.
 
 **Aggregates.** `count`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`,
 `stdevp`, `percentileCont`, `percentileDisc`, with `DISTINCT` and grouping.

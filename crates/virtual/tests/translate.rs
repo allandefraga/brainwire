@@ -498,6 +498,26 @@ fn refuses_unknown_function() {
     );
 }
 #[test]
+fn refuses_times_and_zoned_datetimes_as_it_refuses_every_temporal_function() {
+    for (call, construct) in [
+        ("time('10:00+01:00')", "function time"),
+        ("time.transaction('-03:00')", "function time.transaction"),
+        (
+            "datetime('2026-01-10T10:00:00[America/Sao_Paulo]')",
+            "function datetime",
+        ),
+        (
+            "date.transaction('America/Sao_Paulo')",
+            "function date.transaction",
+        ),
+    ] {
+        assert_eq!(
+            refused(&format!("MATCH (a:Customer) RETURN {call}")),
+            construct
+        );
+    }
+}
+#[test]
 fn refuses_unsupported_aggregate_functions() {
     assert_eq!(
         refused("MATCH (a:Customer) RETURN percentileCont(a.customer_id, 0.5)"),

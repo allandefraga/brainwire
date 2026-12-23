@@ -373,6 +373,11 @@ mod tests {
                 seconds: i64::MAX,
                 nanos: 1,
                 offset: -3600,
+                zone: brainwire_core::temporal::Zone::read("Europe/Paris"),
+            }),
+            Val::Temporal(Temporal::Time {
+                nanos: 5,
+                offset: 3600,
             }),
             Val::Temporal(Temporal::Duration {
                 months: i32::MIN,

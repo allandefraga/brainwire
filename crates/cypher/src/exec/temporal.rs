@@ -1,9 +1,11 @@
-//! `date`, `localtime`, `localdatetime`, `datetime` and `duration` in expressions. The
+//! `date`, `localtime`, `time`, `localdatetime`, `datetime` and `duration` in expressions. The
 //! calendar and the ISO text live in `brainwire_core::temporal`.
 use super::eval::{by_zero, type_error};
 use super::val::Val;
 use super::*;
-use brainwire_core::temporal::{self as time, Between, DurationSum, Kind, Parts, Temporal};
+use brainwire_core::temporal::{
+    self as time, Between, DurationSum, Kind, Parts, Temporal, Tz, Zone,
+};
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -33,6 +35,7 @@ pub(super) fn value_type(value: &Temporal) -> &'static str {
     match value.kind() {
         Some(Kind::Date) => "DATE NOT NULL",
         Some(Kind::LocalTime) => "LOCAL TIME NOT NULL",
+        Some(Kind::Time) => "ZONED TIME NOT NULL",
         Some(Kind::LocalDateTime) => "LOCAL DATETIME NOT NULL",
         Some(Kind::DateTime) => "ZONED DATETIME NOT NULL",
         None => "DURATION NOT NULL",
@@ -84,6 +87,7 @@ pub(super) fn call(
     let kind = match family {
         "date" => Kind::Date,
         "localtime" => Kind::LocalTime,
+        "time" => Kind::Time,
         "localdatetime" => Kind::LocalDateTime,
         "datetime" => Kind::DateTime,
         "duration" => return duration(name, method, args).map(Some),
@@ -92,19 +96,22 @@ pub(super) fn call(
     if args.iter().any(Val::is_null) {
         return Ok(Some(Val::Null));
     }
-    let now =
-        |offset| Temporal::from_epoch(kind, ctx.budget.clock().0, ctx.budget.clock().1, offset);
+    let now = |tz| Temporal::from_epoch(kind, ctx.budget.clock().0, ctx.budget.clock().1, tz);
     let int = |v: &Val| match v {
         Val::Int(i) => Ok(*i),
         other => Err(type_error(name, other)),
     };
     let value = match (method, args) {
-        ("" | "transaction" | "statement", []) => now(0),
-        ("transaction" | "statement", [zone]) => now(offset(zone)?),
+        ("" | "transaction" | "statement", []) => now(Tz::Fixed(0)),
+        ("transaction" | "statement", [zone]) => now(zone_arg(zone)?),
         ("realtime", zone) => {
             let (seconds, nanos) = wall_clock();
-            let offset = zone.first().map(offset).transpose()?.unwrap_or(0);
-            Temporal::from_epoch(kind, seconds, nanos, offset)
+            let tz = zone
+                .first()
+                .map(zone_arg)
+                .transpose()?
+                .unwrap_or(Tz::Fixed(0));
+            Temporal::from_epoch(kind, seconds, nanos, tz)
         }
         ("", [Val::Str(text)]) => time::parse(kind, text),
         ("", [Val::Temporal(t)]) => t
@@ -116,17 +123,17 @@ pub(super) fn call(
             Some((key, zone)) if map.len() == 1 && key.eq_ignore_ascii_case("timezone") => {
                 match zone {
                     Val::Null => return Ok(Some(Val::Null)),
-                    zone => now(offset(zone)?),
+                    zone => now(zone_arg(zone)?),
                 }
             }
-            _ => return from_map(kind, map, None).map(Some),
+            _ => return from_map(kind, map, None, ctx.budget.clock().0).map(Some),
         },
         ("truncate", [unit, rest @ ..]) => {
             let Val::Str(unit) = unit else {
                 return Err(type_error(name, unit));
             };
             let parts = match rest.first() {
-                None => now(0).map_err(ExecError::Semantic)?.parts(),
+                None => now(Tz::Fixed(0)).map_err(ExecError::Semantic)?.parts(),
                 Some(Val::Temporal(t)) => t.parts(),
                 Some(other) => return Err(type_error(name, other)),
             };
@@ -134,7 +141,7 @@ pub(super) fn call(
             // Keep only what `kind` has, so `date.truncate('hour', ...)` is an error.
             match kind {
                 Kind::Date => parts.nanos = None,
-                Kind::LocalTime => parts.days = None,
+                Kind::LocalTime | Kind::Time => parts.days = None,
                 _ => parts.nanos = parts.nanos.or(parts.days.map(|_| 0)),
             }
             let parts = time::truncate(unit, parts).map_err(ExecError::Semantic)?;
@@ -146,7 +153,8 @@ pub(super) fn call(
                         "microsecond" => 1_000,
                         _ => 1_000_000_000,
                     };
-                    return from_map(kind, map, Some((parts, step))).map(Some);
+                    return from_map(kind, map, Some((parts, step)), ctx.budget.clock().0)
+                        .map(Some);
                 }
                 Some(other) => return Err(type_error(name, other)),
             }
@@ -156,11 +164,11 @@ pub(super) fn call(
             .filter(|n| *n < 1_000_000_000)
             .ok_or_else(|| "nanoseconds must be from 0 to 999999999".to_string())
             .and_then(|nanos| Ok((int(seconds).map_err(|e| e.to_string())?, nanos)))
-            .and_then(|(seconds, nanos)| Temporal::from_epoch(kind, seconds, nanos, 0)),
+            .and_then(|(seconds, nanos)| Temporal::from_epoch(kind, seconds, nanos, Tz::Fixed(0))),
         ("fromepochmillis", [millis]) => {
             let millis = int(millis)?;
             let nanos = millis.rem_euclid(1000) as u32 * 1_000_000;
-            Temporal::from_epoch(kind, millis.div_euclid(1000), nanos, 0)
+            Temporal::from_epoch(kind, millis.div_euclid(1000), nanos, Tz::Fixed(0))
         }
         (_, [other, ..]) => return Err(type_error(name, other)),
         _ => return Ok(None),
@@ -208,9 +216,9 @@ fn duration(name: &str, method: &str, args: &[Val]) -> Result<Val, ExecError> {
     }
 }
 
-fn offset(zone: &Val) -> Result<i32, ExecError> {
+fn zone_arg(zone: &Val) -> Result<Tz, ExecError> {
     match zone {
-        Val::Str(text) => time::read_offset(text).map_err(ExecError::Semantic),
+        Val::Str(text) => time::read_zone(text).map_err(ExecError::Semantic),
         other => Err(type_error("a time zone", other)),
     }
 }
@@ -236,11 +244,13 @@ const NAMES: [&str; 16] = [
 
 /// A value from components: `{year: 2026, month: 2}`, or `{date: d, hour: 5}` on top of another
 /// value. `truncated` is the start of a unit whose finer components the map sets, and the
-/// nanoseconds that unit leaves free.
+/// nanoseconds that unit leaves free. A time has no date to look a named zone's offset up on:
+/// it takes the one in force at `clock`, in seconds since the epoch.
 fn from_map(
     kind: Kind,
     map: &BTreeMap<String, Val>,
     truncated: Option<(Parts, i64)>,
+    clock: i64,
 ) -> Result<Val, ExecError> {
     if map.values().any(Val::is_null) {
         return Ok(Val::Null);
@@ -263,9 +273,17 @@ fn from_map(
                 if lower != "date" {
                     base.nanos = Some(from.nanos.filter(|_| kind.has_time()).ok_or_else(no_part)?);
                     base.offset = from.offset;
+                    base.zone = from.zone;
                 }
             }
-            "timezone" if kind == Kind::DateTime => zone = Some(offset(value)?),
+            "timezone" if kind.has_offset() => {
+                zone = Some(match zone_arg(value)? {
+                    Tz::Named(named) if kind == Kind::Time => {
+                        Tz::Fixed(named.offset_at(clock).map_err(ExecError::Semantic)?)
+                    }
+                    tz => tz,
+                })
+            }
             _ => {
                 let at = NAMES
                     .iter()
@@ -283,17 +301,28 @@ fn from_map(
             }
         }
     }
-    if let Some(offset) = zone {
-        base = if truncated.is_some() {
-            Parts {
+    // A truncated value keeps its clock and takes the zone; any other is moved to it, in `build`.
+    let moved = match (zone, truncated.is_some()) {
+        (Some(Tz::Fixed(offset)), true) => {
+            base = Parts {
                 offset: Some(offset),
+                zone: None,
                 ..base
-            }
-        } else {
-            base.at_offset(offset)
-        };
-    }
-    build(kind, base, &fields, truncated.map(|(_, step)| step))
+            };
+            None
+        }
+        (Some(Tz::Named(zone)), true) => {
+            base = Parts {
+                offset: None,
+                zone: Some(zone),
+                ..base
+            };
+            None
+        }
+        (tz, false) => tz,
+        (None, true) => None,
+    };
+    build(kind, base, &fields, truncated.map(|(_, step)| step), moved)
         .map(Val::Temporal)
         .map_err(ExecError::Semantic)
 }
@@ -303,6 +332,7 @@ fn build(
     base: Parts,
     fields: &[Option<i64>; NAMES.len()],
     step: Option<i64>,
+    zone: Option<Tz>,
 ) -> Result<Temporal, String> {
     let [year, month, day, week, week_day, quarter, quarter_day, year_day, hour, minute, second, milli, micro, nano, epoch_s, epoch_ms] =
         *fields;
@@ -340,7 +370,7 @@ fn build(
         if others || rest >= 1_000_000_000 {
             return Err("epochSeconds or epochMillis goes alone or with nanosecond".into());
         }
-        return Temporal::from_epoch(kind, seconds, rest as u32, base.offset.unwrap_or(0));
+        return Temporal::from_epoch(kind, seconds, rest as u32, zone.unwrap_or(Tz::Fixed(0)));
     }
 
     let days = if !kind.has_date() {
@@ -438,12 +468,21 @@ fn build(
             rest,
         )?)
     };
-    Parts {
+    let mut parts = Parts {
         days,
         nanos,
         offset: base.offset,
+        zone: base.zone,
+    };
+    if let Some(tz) = zone {
+        // A value from a time of its own zone has the offset that zone has on this date; one
+        // with an offset moves to the clock of `tz`, one without only takes it.
+        if parts.zone.is_some() && days.is_some() {
+            parts = parts.build(Kind::DateTime)?.parts().unwrap_or_default();
+        }
+        parts = parts.at(tz)?;
     }
-    .build(kind)
+    parts.build(kind)
 }
 
 /// Bytes of a value in a spill file, after its tag.
@@ -453,12 +492,22 @@ pub(super) fn encode(value: &Temporal, out: &mut Vec<u8>) {
     let (tag, fields): (u8, [i64; 4]) = match *value {
         Temporal::Date(days) => (0, [days.into(), 0, 0, 0]),
         Temporal::LocalTime(nanos) => (1, [nanos, 0, 0, 0]),
+        Temporal::Time { nanos, offset } => (5, [nanos, 0, offset.into(), 0]),
         Temporal::LocalDateTime { seconds, nanos } => (2, [seconds, nanos.into(), 0, 0]),
         Temporal::DateTime {
             seconds,
             nanos,
             offset,
-        } => (3, [seconds, nanos.into(), offset.into(), 0]),
+            zone,
+        } => (
+            3,
+            [
+                seconds,
+                nanos.into(),
+                offset.into(),
+                zone.map_or(0, Zone::id),
+            ],
+        ),
         Temporal::Duration {
             months,
             days,
@@ -491,6 +540,14 @@ pub(super) fn decode(raw: &[u8]) -> Option<Temporal> {
         3 => Temporal::DateTime {
             seconds: a,
             nanos: nanos?,
+            offset: c,
+            zone: match d {
+                0 => None,
+                id => Some(Zone::from_id(id.try_into().ok()?)?),
+            },
+        },
+        5 => Temporal::Time {
+            nanos: a,
             offset: c,
         },
         4 => Temporal::Duration {

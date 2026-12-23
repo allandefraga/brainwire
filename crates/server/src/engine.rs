@@ -2010,6 +2010,70 @@ mod tests {
     }
 
     #[test]
+    fn zoned_values_come_back_the_way_a_driver_sent_them() {
+        use PackValue::{Int, String as Text};
+        let (_dir, _databases, mut engine, _) = pressure_fixture();
+        engine.begin(None).unwrap();
+        let strukt = |tag, fields| PackValue::Struct { tag, fields };
+        // 2026-01-09T23:06:40Z, which is 20:06:40 in Sao Paulo; and 10:00 at -03:00.
+        let zoned = strukt(
+            0x69,
+            vec![
+                Int(1_768_000_000),
+                Int(250),
+                Text("America/Sao_Paulo".into()),
+            ],
+        );
+        let time = strukt(0x54, vec![Int(36_000_000_000_000), Int(-10_800)]);
+        let params = PackValue::Map(vec![
+            ("z".into(), zoned.clone()),
+            ("t".into(), time.clone()),
+        ]);
+        let rows = read_rows(
+            &mut engine,
+            "RETURN $z, $t, $z.hour, $z.timezone, $t.offset, $z + duration('PT1H'), time($z), datetime({datetime: $z, timezone: 'Europe/Paris'})",
+            &params,
+        );
+        assert_eq!(rows[0][..2], [zoned.clone(), time]);
+        assert_eq!(rows[0][2], Int(20));
+        assert_eq!(rows[0][3], Text("America/Sao_Paulo".into()));
+        assert_eq!(rows[0][4], Text("-03:00".into()));
+        assert_eq!(
+            rows[0][5],
+            strukt(
+                0x69,
+                vec![
+                    Int(1_768_003_600),
+                    Int(250),
+                    Text("America/Sao_Paulo".into())
+                ]
+            )
+        );
+        assert_eq!(
+            rows[0][6],
+            strukt(0x54, vec![Int(72_400_000_000_250), Int(-10_800)])
+        );
+        // The same instant, on the clock of Paris: 00:06:40 on the 10th.
+        assert_eq!(
+            rows[0][7],
+            strukt(
+                0x69,
+                vec![Int(1_768_000_000), Int(250), Text("Europe/Paris".into())]
+            )
+        );
+        let unknown = PackValue::Map(vec![(
+            "z".into(),
+            strukt(0x69, vec![Int(0), Int(0), Text("Mars/Olympus".into())]),
+        )]);
+        let error = engine.run(None, "RETURN $z", &unknown).err().unwrap();
+        assert!(
+            error.message.contains("unknown time zone"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn node_output_uses_bolt_node_tag_and_element_id() {
         let id = NodeId::new(0, TypeId(1), 42).unwrap();
         let out = Out::Node(NodeOut {
