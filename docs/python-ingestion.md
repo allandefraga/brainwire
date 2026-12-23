@@ -77,7 +77,7 @@ A disconnected client can have an unknown commit outcome. Replay only a batch
 whose operations have deliberately been made idempotent.
 
 Lists and numeric vectors are stored as values and round-trip through Python.
-Storing an embedding does **not** provide an ANN/vector-search index. Current
+To find the nearest ones, create a [vector index](vectors.md). Scalar
 secondary indexes accelerate string, Boolean and finite numeric equality in
 inline MATCH patterns and eligible WHERE predicates. List and map values scan.
 

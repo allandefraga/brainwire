@@ -102,6 +102,8 @@ const EXTRA: &[(&str, usize, usize)] = &[
     ("vecf32", 1, 1),
     ("vec.euclideandistance", 2, 2),
     ("vec.cosinedistance", 2, 2),
+    ("vector.similarity.cosine", 2, 2),
+    ("vector.similarity.euclidean", 2, 2),
 ];
 
 pub fn extra(name: &str) -> bool {

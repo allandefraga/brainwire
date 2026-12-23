@@ -34,6 +34,12 @@
   backup first if you may go back. With replication, upgrade every replica before you store one:
   an older replica refuses the write. ISO text already stored stays text and does not equal a
   date; see [stored dates](docs/local-cypher.md) to convert it.
+- **Vector search.** `CREATE VECTOR INDEX` and `db.index.vector.queryNodes` as in Neo4j, or
+  `db.idx.vector.queryNodes` as in FalkorDB, plus `vector.similarity.cosine` and
+  `.euclidean`. Scores are exact, own writes are found inside their transaction, and the node
+  ACL is judged before the `k` are cut, so a reader always gets the `k` nearest nodes they may
+  see. See [vector search](docs/vectors.md). **Upgrade note:** the first vector index changes
+  the store's format, and an older version then refuses to open it; other stores are unchanged.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,

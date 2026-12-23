@@ -65,6 +65,7 @@ fn node(label: &str, id: u16) -> NodeType {
         populating: vec![],
         retired_columns: vec![],
         fulltext: vec![],
+        vector: vec![],
     }
 }
 fn catalog() -> Catalog {

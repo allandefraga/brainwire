@@ -175,6 +175,11 @@ impl Batch {
                     "full-text indexes require standalone storage",
                 ));
             }
+            if crate::vector::is_vector_meta(cf, &mutation.key) {
+                return Err(ApplyError::Invalid(
+                    "vector indexes require standalone storage",
+                ));
+            }
             let overhead =
                 1 + mutation.cf.len() + 4 + 1 + mutation.value.as_ref().map_or(0, |v| 4 + v.len());
             size = size
@@ -213,6 +218,11 @@ impl Batch {
             if catalog.node_types.iter().any(|ty| !ty.fulltext.is_empty()) {
                 return Err(ApplyError::Invalid(
                     "full-text indexes require standalone storage",
+                ));
+            }
+            if catalog.node_types.iter().any(|ty| !ty.vector.is_empty()) {
+                return Err(ApplyError::Invalid(
+                    "vector indexes require standalone storage",
                 ));
             }
         }
@@ -396,6 +406,11 @@ pub fn apply(
     if database.has_relationship_index_format() {
         return Err(ApplyError::Invalid(
             "relationship indexes require standalone storage",
+        ));
+    }
+    if database.has_vector_index_format() {
+        return Err(ApplyError::Invalid(
+            "vector indexes require standalone storage",
         ));
     }
     let (entries, _) = batch.prepare(limits)?;

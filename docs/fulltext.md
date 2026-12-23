@@ -10,7 +10,7 @@ with the owner decisions, is in
 
 It ranks words, phrases and prefixes over node properties. It does not support
 fuzzy matching, wildcards inside a word, field boosts, stemming, relationship
-indexes or fusion.
+indexes or fusion with [vector search](vectors.md).
 
 ## Create an index
 

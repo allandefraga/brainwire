@@ -156,6 +156,11 @@ jobs:
       - name: Verify full-text index over Bolt
         run: python crates/server/tests/fulltext_bolt.py --binary target/debug/brainwire
 
+      - name: Verify vector index over Bolt against numpy
+        run: |
+          python -m pip install numpy
+          python crates/server/tests/vector_bolt.py --binary target/debug/brainwire
+
       - name: Verify native TLS Compose configuration
         run: python crates/server/tests/native_tls_compose_config.py
 

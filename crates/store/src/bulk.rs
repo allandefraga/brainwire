@@ -109,7 +109,7 @@ impl BulkWatch {
 }
 
 /// Families the loader writes, in ingest order.
-const FAMILIES: [&str; 7] = [
+const FAMILIES: [&str; 8] = [
     "node",
     "pk",
     "acl",
@@ -117,6 +117,7 @@ const FAMILIES: [&str; 7] = [
     "out",
     "in",
     crate::db::RELATIONSHIP_INDEX_FAMILY,
+    crate::db::VECTOR_INDEX_FAMILY,
 ];
 const NODE: usize = 0;
 const PK: usize = 1;
@@ -124,6 +125,8 @@ const ACL: usize = 2;
 const IDX: usize = 3;
 const OUT: usize = 4;
 const IN: usize = 5;
+const RELATIONSHIP_IDX: usize = 6;
+const VECTOR_IDX: usize = 7;
 
 /// Builds the refusal for an equal key found while sorting a run.
 type DuplicateError<'a> = dyn Fn(&[u8]) -> BulkError + 'a;
@@ -172,6 +175,7 @@ impl Sorter {
     // up. A k-way merge of the runs is the upgrade if that matters.
     fn spill(
         &mut self,
+        family: &str,
         path: PathBuf,
         duplicate: Option<&DuplicateError>,
     ) -> Result<(), BulkError> {
@@ -189,7 +193,7 @@ impl Sorter {
                 return Err(duplicate(key(&pair[0])));
             }
         }
-        let opts = sst_options();
+        let opts = sst_options(family);
         let mut writer = rocksdb::SstFileWriter::create(&opts);
         writer.open(&path)?;
         for e in &entries {
@@ -207,9 +211,11 @@ impl Sorter {
 /// Same table options as the column families. Runs ingested into the last
 /// level are never compacted, so they get the bottommost compression (Zstd)
 /// here: `SstFileWriter` writes one compression for the whole file.
-fn sst_options() -> Options {
-    let mut opts = crate::db::table_options(None);
-    opts.set_compression_type(DBCompressionType::Zstd);
+fn sst_options(family: &str) -> Options {
+    let mut opts = crate::db::table_options(None, family);
+    if family != crate::db::VECTOR_INDEX_FAMILY {
+        opts.set_compression_type(DBCompressionType::Zstd);
+    }
     opts
 }
 
@@ -371,7 +377,10 @@ impl Database {
             typed: self.has_typed_property_format(),
             scratch,
             budget,
-            floor: (6 + usize::from(self.has_relationship_index_format())) * chunk,
+            floor: (6
+                + usize::from(self.has_relationship_index_format())
+                + usize::from(self.has_vector_index_format()))
+                * chunk,
             labels: loaded,
             rels: rels.iter().map(|r| r.to_string()).collect(),
             external: HashMap::new(),
@@ -524,6 +533,11 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
                     .saturating_sub(crate::relationship_index::EDGE_KEY_BYTES)..];
                 let (src, ty, _, _) = crate::graph::decode_edge_key(edge)?;
                 Ok(ours(src.0) || rels.contains(&ty.0))
+            })?;
+        }
+        if let Some(handle) = db.cf_handle(crate::db::VECTOR_INDEX_FAMILY) {
+            delete_matching(db, &handle, &mut batch, |key, _| {
+                Ok(tail(key).is_some_and(ours))
             })?;
         }
         // Index keys end with the node id, pk values are the node id.
@@ -1009,7 +1023,11 @@ impl BulkLoader {
             let path = self.run_path(largest);
             let catalog = &self.catalog;
             let duplicate = |key: &[u8]| duplicate_pair(catalog, largest, key);
-            self.sorters[largest].spill(path, edge_family(largest).then_some(&duplicate))?;
+            self.sorters[largest].spill(
+                FAMILIES[largest],
+                path,
+                edge_family(largest).then_some(&duplicate),
+            )?;
         }
     }
 
@@ -1044,7 +1062,11 @@ impl BulkLoader {
                 .map(|(family, (sorter, path))| {
                     s.spawn(move || {
                         let duplicate = |key: &[u8]| duplicate_pair(catalog, family, key);
-                        sorter.spill(path, edge_family(family).then_some(&duplicate))
+                        sorter.spill(
+                            FAMILIES[family],
+                            path,
+                            edge_family(family).then_some(&duplicate),
+                        )
                     })
                 })
                 .collect();
@@ -1137,6 +1159,9 @@ fn emit_node(
             sorters[IDX].put(&k, &[]);
         }
     }
+    for (k, code) in crate::vector::entries(ty, id, row) {
+        sorters[VECTOR_IDX].put(&k, &code);
+    }
 }
 
 fn emit_edge(
@@ -1148,7 +1173,7 @@ fn emit_edge(
     let edge = edge_key(src, et.id, dst, id);
     sorters[OUT].put(&edge, &encode_row(row));
     crate::relationship_index::bulk_entries(et, &edge, row, |key, value| {
-        sorters[6].put(key, value)
+        sorters[RELATIONSHIP_IDX].put(key, value)
     });
     sorters[IN].put(&edge_key(dst, et.id, src, id), &[]);
 }
@@ -1234,7 +1259,7 @@ mod tests {
                 ("age", age),
                 ("score", Value::Float(1.5)),
                 ("active", Value::Bool(true)),
-                ("tags", Value::List(vec![s("a"), Value::Int(2)])),
+                ("tags", Value::List(vec![Value::Float(0.5), Value::Int(2)])),
             ]);
             p.extend(props(extra));
             p
@@ -1293,6 +1318,18 @@ mod tests {
         let mapping: GraphMapping = serde_json::from_str(MAPPING).unwrap();
         let catalog = db.apply_ontology(&mapping).unwrap();
         (res, db, catalog)
+    }
+
+    fn vector_on_tags(txn: &mut Txn) {
+        let index = brainwire_core::schema::VectorIndex {
+            id: 0,
+            name: String::new(),
+            property: "tags".into(),
+            dimensions: 2,
+            similarity: brainwire_core::vector::Similarity::Cosine,
+            populating: true,
+        };
+        crate::vector::create_vector_index(txn, "Person", index, false).unwrap();
     }
 
     fn edge_props(key: &str, since: &Value) -> Props {
@@ -1386,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_relationship_format_and_bulk_indexes_survive_reopen() {
+    fn lazy_formats_and_bulk_indexes_survive_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let (res, mut db, _) = open(dir.path());
         assert!(!db.has_relationship_index_format());
@@ -1396,6 +1433,7 @@ mod tests {
         );
         assert!(!db.has_relationship_index_format());
         crate::relationship_index::create(&mut txn, "LIVES_IN", "since", None, false).unwrap();
+        vector_on_tags(&mut txn);
         txn.commit().unwrap();
         assert!(db.has_relationship_index_format());
         while db.index_step(1024).unwrap() {}
@@ -1413,10 +1451,11 @@ mod tests {
                 .len(),
             6
         );
+        assert_eq!(crate::vector::audit(&db).unwrap(), (1, 4));
     }
 
     #[test]
-    fn interrupted_indexed_load_removes_both_index_keys() {
+    fn interrupted_indexed_load_removes_every_index_key() {
         let dir = tempfile::tempdir().unwrap();
         let (res, mut db, _) = open(dir.path());
         assert!(!db.has_relationship_index_format());
@@ -1426,6 +1465,7 @@ mod tests {
         );
         assert!(!db.has_relationship_index_format());
         crate::relationship_index::create(&mut txn, "LIVES_IN", "since", None, false).unwrap();
+        vector_on_tags(&mut txn);
         txn.commit().unwrap();
         assert!(db.has_relationship_index_format());
         while db.index_step(1024).unwrap() {}
@@ -1444,6 +1484,7 @@ mod tests {
                 .len(),
             0
         );
+        assert_eq!(crate::vector::audit(&db).unwrap(), (1, 0));
     }
 
     #[test]

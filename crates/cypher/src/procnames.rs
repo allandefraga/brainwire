@@ -18,13 +18,16 @@ pub const ALGO: &[&str] = &[
     "algo.maxFlow",
 ];
 
-/// Catalog and search procedures with FalkorDB names.
+/// Catalog and search procedures with FalkorDB names, and Neo4j's vector query,
+/// which takes its arguments from the row like them.
 pub const CATALOG: &[&str] = &[
     "db.constraints",
     "db.meta.stats",
     "dbms.procedures",
     "dbms.functions",
     "db.idx.fulltext.queryNodes",
+    "db.idx.vector.queryNodes",
+    "db.index.vector.queryNodes",
 ];
 
 /// True for a canonical FalkorDB-compatible procedure name.

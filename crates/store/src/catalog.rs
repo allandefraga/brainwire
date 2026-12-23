@@ -35,7 +35,15 @@ pub const INDEX_BATCH: usize = 1024;
 /// How `drop_index` names its index.
 pub enum IndexTarget<'a> {
     Name(&'a str),
-    Property { label: &'a str, property: &'a str },
+    Property {
+        label: &'a str,
+        property: &'a str,
+    },
+    /// The vector index on a property, which may have a scalar index too.
+    Vector {
+        label: &'a str,
+        property: &'a str,
+    },
 }
 
 fn rejected(message: impl Into<String>) -> GraphError {
@@ -99,10 +107,10 @@ pub(crate) fn index_name_exists(catalog: &Catalog, name: &str) -> bool {
             .edge_types
             .iter()
             .any(|ty| ty.property_indexes.iter().any(|index| index.name == name))
-        || catalog
-            .node_types
-            .iter()
-            .any(|ty| ty.fulltext.iter().any(|index| index.name == name))
+        || catalog.node_types.iter().any(|ty| {
+            ty.fulltext.iter().any(|index| index.name == name)
+                || ty.vector.iter().any(|index| index.name == name)
+        })
 }
 
 fn find_index(catalog: &Catalog, target: &IndexTarget) -> Option<(TypeId, String)> {
@@ -114,6 +122,7 @@ fn find_index(catalog: &Catalog, target: &IndexTarget) -> Option<(TypeId, String
                 IndexTarget::Property { label, property } => {
                     ty.label == *label && field == property
                 }
+                IndexTarget::Vector { .. } => false,
             })
             .map(|field| (ty.id, field.clone()))
     })
@@ -219,6 +228,18 @@ pub fn create_index(
 /// Remove an index from the catalog at once; its keys go in background batches.
 pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result<(), GraphError> {
     let mut catalog = load(txn)?;
+    let vector = catalog.node_types.iter().find_map(|ty| {
+        ty.vector.iter().find(|index| match &target {
+            IndexTarget::Name(name) => index.name == *name,
+            IndexTarget::Property { .. } => false,
+            IndexTarget::Vector { label, property } => {
+                ty.label == *label && index.property == *property
+            }
+        })
+    });
+    if let Some(name) = vector.map(|index| index.name.clone()) {
+        return crate::vector::drop_by_name(txn, &mut catalog, &name);
+    }
     if let IndexTarget::Name(name) = &target {
         if crate::relationship_index::drop(txn, &mut catalog, name)?
             || crate::fulltext::drop_by_name(txn, &mut catalog, name)?
@@ -233,6 +254,9 @@ pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result
         return Err(rejected(match target {
             IndexTarget::Name(name) => format!("no index named {name}"),
             IndexTarget::Property { label, property } => format!("no index on {label}.{property}"),
+            IndexTarget::Vector { label, property } => {
+                format!("no vector index on {label}.{property}")
+            }
         }));
     };
     let ty = catalog
@@ -363,6 +387,12 @@ pub fn drop_property(txn: &mut Txn, label: &str, property: &str) -> Result<(), G
             index.name
         )));
     }
+    if let Some(index) = ty.vector.iter().find(|index| index.property == property) {
+        return Err(rejected(format!(
+            "drop index {} before dropping {label}.{property}",
+            index.name
+        )));
+    }
     let Some(position) = ty.columns.iter().position(|c| c.name == property) else {
         return Err(rejected(format!(
             "{label} has no declared property {property}"
@@ -473,9 +503,11 @@ impl Database {
             DROP_JOB,
             crate::relationship_index::DROP_JOB,
             crate::fulltext::DROP_JOB,
+            crate::vector::DROP_JOB,
             BUILD_JOB,
             crate::relationship_index::BUILD_JOB,
             crate::fulltext::BUILD_JOB,
+            crate::vector::BUILD_JOB,
         ] {
             job = take_keys(1, |visit| {
                 txn.visit_prefix(Cf::Meta, tag, |key, _| visit(key))
@@ -496,6 +528,10 @@ impl Database {
             crate::fulltext::drop_job(&mut txn, &job)?;
         } else if job.starts_with(crate::fulltext::BUILD_JOB) {
             crate::fulltext::build_batch(&mut txn, &job)?;
+        } else if job.starts_with(crate::vector::DROP_JOB) {
+            crate::vector::drop_job(&mut txn, &job)?;
+        } else if job.starts_with(crate::vector::BUILD_JOB) {
+            crate::vector::build_batch(&mut txn, &job, batch)?;
         } else {
             crate::relationship_index::step(&mut txn, &job, batch)?;
         }

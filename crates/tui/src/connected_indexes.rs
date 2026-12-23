@@ -142,7 +142,9 @@ pub(crate) fn render_at(
         .map(|(offset, index)| {
             let selected = start + offset == state.selected;
             let status = match index.state.as_str() {
-                "scalar_equality_ready" | "fulltext_ready" => lang.choose("PRONTO", "READY"),
+                "scalar_equality_ready" | "fulltext_ready" | "vector_ready" => {
+                    lang.choose("PRONTO", "READY")
+                }
                 "populating" => lang.choose("POPULANDO", "POPULATING"),
                 "scalar_range_ready" => lang.choose("FAIXA PRONTA", "RANGE READY"),
                 "failed_value_too_large" => lang.choose("VALOR GRANDE", "VALUE TOO LARGE"),

@@ -230,7 +230,7 @@ filters the paths found.
 `toBooleanList`, `toIntegerList` and `toFloatList` convert each list item using
 the corresponding `...OrNull` conversion. Unconvertible values become `null`;
 a `null` list returns `null`, and a non-list argument is an error. These are
-list conversions, not native vector indexes.
+list conversions; for embeddings see [vector search](vectors.md).
 
 `toBooleanOrNull` accepts booleans, strings and integers; unsupported value types
 and invalid strings return `null`. `toBoolean` retains its stricter type errors.
@@ -480,6 +480,7 @@ flowchart LR
 | `db.meta.stats()` | none | `labels, relTypes, relCount, nodeCount, labelCount, relTypeCount, propertyKeyCount` |
 | `dbms.procedures()`, `dbms.functions()` | none | `name, mode` / `name` |
 | `db.idx.fulltext.queryNodes(label, query)` | a label with one full-text index | `node, score` |
+| `db.idx.vector.queryNodes(label, property, k, vector)` | a [vector index](vectors.md) | `node, score` (a distance) |
 
 Path searches return simple paths by increasing weight. `pathCount` is how many (default 1);
 `0` means every path of the lightest weight. With `pathCount: 1` each node is expanded once,
@@ -511,7 +512,7 @@ budget has room to keep it, but the algorithm still runs for each row: call them
 - A relationship that lacks the numeric property a call needs is an error, never a zero.
 - `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
   undeclared property is stored in the row, and finding its name would scan the graph.
-- Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`
+- Not available: `db.idx.fulltext.createNodeIndex`
   and `drop` (use `CREATE FULLTEXT INDEX`), and any `algo.*` on a [virtual graph](hybrid-graphs.md).
 
 ## How queries are planned
@@ -576,7 +577,7 @@ MATCH (c:Customer) WHERE size(c.name) > 3 RETURN c.entity_id, size(c.name)
 
 Exactly one argument is required. Numbers, maps, booleans and node values are
 rejected. Lists can hold document chunks or vector components, but `size()`
-does not provide vector similarity or ANN search. It also works in UNWIND,
+does not compare vectors; see [vector search](vectors.md). It also works in UNWIND,
 SET and `count(size(...))`; aggregates inside `size()` remain unsupported.
 
 The [Python/Bolt integration check](../benchmarks/archive/2026-10-08-size/python_bolt.py)
@@ -664,7 +665,7 @@ label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
 | Math | `pow`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin`, `log2`, `isNaN` |
 | Other | `typeOf`, `randomUUID`, `toJSON`, `hasLabels(n, [labels])` |
 | Graph | `inDegree(n[, type, ...])`, `outDegree(n[, type, ...])`: count only relationships you may read, to nodes you may read |
-| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance` |
+| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance`, `vector.similarity.cosine`, `vector.similarity.euclidean` |
 
 A null argument gives null. A wrong type or a bad argument is an error. Regular
 expressions follow the same limits as `=~` (see [regular expressions](cypher-regex.md)).

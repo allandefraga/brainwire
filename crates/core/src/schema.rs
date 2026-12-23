@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::fulltext::Analyzer;
 use crate::ids::{EdgeTypeId, TypeId};
 use crate::value::Value;
+use crate::vector::Similarity;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GraphMapping {
@@ -146,6 +147,21 @@ pub struct NodeType {
     /// Full-text indexes on this label (declared by DDL or by the ontology).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fulltext: Vec<FulltextIndex>,
+    /// Vector indexes on this label (declared by DDL).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector: Vec<VectorIndex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorIndex {
+    pub id: u32,
+    pub name: String,
+    pub property: String,
+    pub dimensions: usize,
+    pub similarity: Similarity,
+    /// Existing nodes are still being indexed; queries wait for the end.
+    #[serde(default)]
+    pub populating: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,6 +533,7 @@ impl Catalog {
                         populating: vec![],
                         retired_columns: vec![],
                         fulltext: vec![],
+                        vector: vec![],
                     });
                 }
             }
@@ -791,6 +808,7 @@ mod tests {
                 populating: vec![],
                 retired_columns: vec![],
                 fulltext: vec![],
+                vector: vec![],
             }],
             edge_types: vec![],
             streams: vec![],
@@ -835,6 +853,7 @@ mod tests {
                     populating: vec![],
                     retired_columns: vec![],
                     fulltext: vec![],
+                    vector: vec![],
                 },
                 NodeType {
                     description: None,
@@ -848,6 +867,7 @@ mod tests {
                     populating: vec![],
                     retired_columns: vec![],
                     fulltext: vec![],
+                    vector: vec![],
                 },
             ],
             edge_types: vec![EdgeType {

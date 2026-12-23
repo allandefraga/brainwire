@@ -450,7 +450,7 @@ impl Database {
         }
         crate::fulltext::reconcile_ontology(txn, mapping, &mut next)?;
         // Scalar names from the ontology must not take a name a relationship
-        // or full-text index already holds.
+        // or a full-text or vector index already holds.
         let other_names: HashSet<_> = next
             .edge_types
             .iter()
@@ -459,6 +459,11 @@ impl Database {
                 next.node_types
                     .iter()
                     .flat_map(|ty| ty.fulltext.iter().map(|index| index.name.as_str())),
+            )
+            .chain(
+                next.node_types
+                    .iter()
+                    .flat_map(|ty| ty.vector.iter().map(|index| index.name.as_str())),
             )
             .collect();
         if !other_names.is_empty() {
@@ -685,7 +690,7 @@ pub(crate) fn property_value<'a>(row: &'a Row, ty: &NodeType, field: &str) -> Op
         .or_else(|| row.extra.get(field))
 }
 
-/// Keep scalar and full-text index entries exact for a node going from `old`
+/// Keep scalar, full-text and vector index entries exact for a node going from `old`
 /// to `new` (`Row::default()` when absent). Every node-row writer calls this.
 fn update_node_indexes(
     txn: &mut Txn<'_>,
@@ -708,7 +713,9 @@ fn update_node_indexes(
             txn.put(Cf::Idx, key, Vec::new());
         }
     }
-    crate::fulltext::maintain(txn, ty, id, old, new)
+    crate::fulltext::maintain(txn, ty, id, old, new)?;
+    crate::vector::maintain(txn, ty, id, old, new);
+    Ok(())
 }
 
 fn pk_prefix(entity_id: &str) -> Vec<u8> {
@@ -1274,6 +1281,24 @@ fn stored_document(
     node_bytes: Option<&[u8]>,
 ) -> Result<bool, StoreError> {
     node_bytes.map_or(Ok(true), |bytes| bytes_have_document_id(catalog, id, bytes))
+}
+
+/// [`existing_node_visible_with_control`] through a reader that moves forward, for a scan
+/// that judges most nodes of a label in id order. Not for document grants, which read the
+/// node, and the caller has validated `policy`.
+pub fn sorted_node_visible<E: From<GraphError> + From<StoreError>>(
+    acl: &mut crate::txn::SortedReader<'_, '_>,
+    id: NodeId,
+    policy: &ReadVisibility,
+    mut control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    debug_assert!(policy.knowledge_grants.is_none());
+    acl.with_get(&id.0.to_be_bytes(), |acl_bytes| {
+        if let Some(acl_bytes) = acl_bytes {
+            control(estimate_acl_allocation(acl_bytes)?)?;
+        }
+        Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
+    })
 }
 
 fn acl_visible<E: From<GraphError> + From<StoreError>>(

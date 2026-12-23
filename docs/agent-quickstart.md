@@ -48,7 +48,8 @@ application supplies a candidate scope.
 [Service tokens](bolt-auth.md) · [Protected deployment](protected-containers.md) · [Encrypted transport](protected-transport.md)
 
 For search, configure `search_context` with provider callbacks that return
-ranked IDs. Native full-text and vector indexes are unavailable. The scope
+ranked IDs, for example from the native [full-text](fulltext.md) or
+[vector](vectors.md) index. The scope
 query, context retrieval, and path trace use separate snapshots. Graph branches
 and historical revisions are unavailable. [Agent context roadmap](agent-context-roadmap.md)
 

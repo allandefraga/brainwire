@@ -47,7 +47,7 @@ start with the [table in the README](../README.md#choose-memory) and then read
 | See how much of openCypher is covered | [openCypher conformance](opencypher.md) |
 | Inspect a running graph | [Connected terminal workspace](connected-status.md) |
 | Read the status panel (memory, disk, RocksDB) | [Reading the status panel](guides/status-panel.md) |
-| Add an index | [Node indexes](indexes.md) · [Relationship property indexes](relationship-property-indexes.md) · [Full-text search](fulltext.md) |
+| Add an index | [Node indexes](indexes.md) · [Relationship property indexes](relationship-property-indexes.md) · [Full-text search](fulltext.md) · [Vector search](vectors.md) |
 | Import and update data | [DuckDB table sync](duckdb-sync.md) · [DuckLake table sync](parallel-ingestion.md#ducklake-full-load-then-incremental) · [DuckLake snapshots](ducklake-incremental.md) · [Source ingestion](source-ingestion.md) · [Virtual graphs](virtual-graphs.md) · [Hybrid graphs](hybrid-graphs.md) |
 | Query tables in place, read-only | [Virtual graphs](virtual-graphs.md) (DuckDB, DuckLake, Parquet, Delta, Unity, Fabric) · [Warehouse sources](warehouse-sources.md) (Redshift, Databricks live) |
 | Join stored nodes with rows at the source | [Hybrid graphs](hybrid-graphs.md) · [Online administration](hybrid-graphs.md#online-administration) |
@@ -90,7 +90,8 @@ The designs behind recent features, for readers who want the why:
 [warehouse sources](design/2026-12-07-warehouse-sources.md),
 [warehouse join pushdown](design/2026-12-11-warehouse-join-pushdown.md),
 [lifting the virtual-graph limits](design/2026-12-11-lift-limits.md),
-[full-text BM25](design/2026-12-04-fulltext-bm25-design.md) and
+[full-text BM25](design/2026-12-04-fulltext-bm25-design.md),
+[vector index](design/2026-12-23-vector-index.md) and
 [process memory ceiling](design/process-memory-ceiling.md).
 
 ## Deployment checklist
