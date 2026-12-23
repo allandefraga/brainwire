@@ -118,6 +118,24 @@ are not changed.
 
 ## Numbers
 
-NUMBERS
+100,000 clustered vectors of 768 dimensions, `k = 10`, cosine, 200 queries. Each server ran in
+a container with 8 CPUs and 4 GB on an Apple M5 that was **busy with other work** (load average
+about 100 on 10 cores), with the queries interleaved. Read the ratios, not the milliseconds.
+
+| | recall@10 | p50 | p95 | best | load | anonymous memory | disk |
+|---|---|---|---|---|---|---|---|
+| Brainwire | 1.000 | 45 ms | 137 ms | 13 ms | 234 s | 530 MiB | 713 MiB |
+| FalkorDB, defaults | 0.785 | 13 ms | 45 ms | 3.5 ms | 368 s | 800 MiB | 140 MiB |
+| Qdrant 1.19.1, int8, defaults | 0.898 | 8 ms | 32 ms | 2.1 ms | 60 s | not read | 429 MiB |
+
+With `ef = 200`, FalkorDB reached 0.997 at 26 ms, against 50 ms here in the same run. In
+another run, Qdrant with `ef = 200` and four times oversampling reached 0.9995 at 40 ms, against
+17 ms here. An approximate index does far less work for a query, so it is faster whenever the
+cores are busy; what the scan gives in return is the recall, the transactions and the ACL.
+
+**Not measured yet: one million vectors.** One thread took about 0.12 to 0.15 µs for each vector
+of 768 dimensions, which projects to 15 to 20 ms of scan per million on 8 free cores, plus the
+exact scores. Measure with your own data before relying on it:
+`scripts/bench_vectors.py` runs the comparison above.
 
 How it works inside: [design note](design/2026-12-23-vector-index.md).

@@ -33,7 +33,9 @@ it is on every query, and a reader who sees 1% of the nodes is normal, not an ed
 | Reader who sees 1% | always the full `k` | probe more lists, unknown how many | walk can get stuck; needs a scan as fallback |
 | Cost of a query | grows with the label | grows with the lists probed | grows with the logarithm |
 
-(a) meets the target, so (a) ships. It is the simplest one, and (b) and (c) both need it
+(a) is projected to meet the target: one thread compares a vector of 768 dimensions in 0.12 to
+0.15 µs, so a million take about 20 ms on 8 free cores. The run at 1M is still to be done. It is
+also the simplest one, and (b) and (c) both need it
 anyway: as the scan inside a list, and as the fallback for a selective filter.
 
 ## How it works
@@ -105,7 +107,7 @@ this one follows the relationship index because a stale vector index would be si
 
 ### Memory
 
-- A query holds the heaps (24 bytes a candidate) and one property at a time, all charged to
+- A query holds the heaps (16 bytes a candidate) and one property at a time, all charged to
   its budget. The deadline and the cancellation are checked at every vector.
 - An index of up to a quarter of the block cache is read through it. A larger one is read with
   readahead past the cache, so a search does not evict what other queries need.
