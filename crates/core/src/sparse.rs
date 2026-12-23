@@ -473,6 +473,21 @@ impl SparseMatrix {
         damping: f64,
         tolerance: f64,
     ) -> Result<PageRankResult, SparseMatrixError> {
+        self.pagerank_with_check(max_iterations, damping, tolerance, || false)
+    }
+
+    /// [`Self::pagerank_until`], asking `should_stop` at least every 1024 rows.
+    pub fn pagerank_with_check(
+        &self,
+        max_iterations: usize,
+        damping: f64,
+        tolerance: f64,
+        should_stop: impl FnMut() -> bool,
+    ) -> Result<PageRankResult, SparseMatrixError> {
+        let mut check = ComponentCheck {
+            should_stop,
+            remaining: 0,
+        };
         if self.rows != self.cols {
             return Err(SparseMatrixError::NotSquare {
                 rows: self.rows,
@@ -522,7 +537,9 @@ impl SparseMatrix {
                 .sum();
             let base = (1.0 - damping) / n + damping * dangling / n;
             next.fill(base);
+            check.check()?;
             for (row, source_rank) in rank.iter().copied().enumerate() {
+                check.step()?;
                 let start = self.row_offsets[row];
                 let end = self.row_offsets[row + 1];
                 let total = totals[row];
@@ -558,7 +575,7 @@ impl SparseMatrix {
 pub enum SparseMatrixError {
     #[error("matrix dimensions or allocation exceed addressable capacity")]
     Capacity,
-    #[error("graph component traversal interrupted")]
+    #[error("graph computation interrupted")]
     Interrupted,
     #[error("PageRank maxIterations must be between 1 and 1000")]
     InvalidIterations,
@@ -708,6 +725,15 @@ mod tests {
         assert_eq!(result.iterations, 1);
         assert!(result.converged);
         assert_eq!(result.residual, 0.0);
+        let mut asked = 0;
+        assert_eq!(
+            square.pagerank_with_check(100, 0.85, 0.0, || {
+                asked += 1;
+                asked > 3
+            }),
+            Err(SparseMatrixError::Interrupted)
+        );
+        assert_eq!(asked, 4);
         for damping in [-1.0, 1.1, f64::NAN, f64::INFINITY] {
             assert!(square.pagerank_until(20, damping, 1e-8).is_err());
         }

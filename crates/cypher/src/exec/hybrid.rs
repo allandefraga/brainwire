@@ -142,6 +142,19 @@ impl Needs {
     }
 }
 
+/// Whether `query`, or a subquery of it, has a `RETURN *` or `WITH *`.
+fn stars(query: &Query) -> bool {
+    fn nested(e: &Expr) -> bool {
+        matches!(e, Expr::Subquery { query, .. } if stars(query))
+            || children(e).into_iter().any(nested)
+    }
+    query.all_clauses().any(|c| match c {
+        Clause::With(p) | Clause::Return(p) => p.star,
+        Clause::Subquery { query, .. } => stars(query),
+        _ => false,
+    }) || query_exprs(query).into_iter().any(nested)
+}
+
 /// What every expression of `query` reads from each variable.
 pub fn needs(query: &Query) -> Needs {
     fn walk(e: &Expr, out: &mut Needs) {
@@ -186,11 +199,7 @@ pub fn needs(query: &Query) -> Needs {
     for e in query_exprs(query) {
         walk(e, &mut out);
     }
-    out.all |= query
-        .clauses
-        .iter()
-        .chain(query.unions.iter().flat_map(|(_, c)| c))
-        .any(|c| matches!(c, Clause::With(p) | Clause::Return(p) if p.star));
+    out.all |= stars(query);
     out
 }
 
@@ -1154,7 +1163,7 @@ fn bound_key(ctx: &Context<'_, '_>, b: &Boundary, row: &Row) -> Result<Option<St
         Value::Str(k) => Some(k),
         Value::Int(n) => Some(n.to_string()),
         Value::Null => None,
-        Value::Bool(_) | Value::Float(_) | Value::List(_) | Value::Map(_) => {
+        Value::Bool(_) | Value::Float(_) | Value::List(_) | Value::Map(_) | Value::Temporal(_) => {
             return Err(ExecError::Semantic(format!(
                 "a link matches {}.{property}, which must be a string or an integer on every node; a node holds another type",
                 b.label
@@ -1792,6 +1801,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
         | Expr::Or(a, b)
         | Expr::Xor(a, b)
         | Expr::Index(a, b) => vec![a, b],
+        Expr::Chain(..) => e.children(),
         Expr::Call { args, .. } | Expr::List(args) => args.iter().collect(),
         Expr::Map(entries) => entries.iter().map(|(_, v)| v).collect(),
         Expr::Slice(a, b, c) => std::iter::once(a.as_ref())
@@ -1827,7 +1837,8 @@ fn children(e: &Expr) -> Vec<&Expr> {
                 _ => None,
             })
             .collect(),
-        Expr::Exists(p) => pattern_exprs(p),
+        Expr::Exists(p, _) => pattern_exprs(p),
+        Expr::Subquery { query, .. } => query_exprs(query),
     }
 }
 
@@ -1842,13 +1853,28 @@ fn pattern_exprs(p: &Pattern) -> Vec<&Expr> {
         .collect()
 }
 
-/// Every pattern predicate (`exists(...)` or a bare pattern) in `e`, outermost first.
+/// Every pattern predicate (`exists(...)` or a bare pattern) and subquery pattern in `e`,
+/// outermost first.
 fn predicates<'a>(e: &'a Expr, out: &mut Vec<&'a Pattern>) {
-    if let Expr::Exists(p) = e {
-        out.push(p);
+    match e {
+        Expr::Exists(p, _) => out.push(p),
+        Expr::Subquery { query, .. } => subquery_patterns(query, true, out),
+        _ => {}
     }
     for c in children(e) {
         predicates(c, out);
+    }
+}
+
+/// The patterns that the subqueries among `query`'s clauses match, and with `own` its `MATCH`es
+/// too: like a pattern predicate, a subquery reads the stored graph only.
+fn subquery_patterns<'a>(query: &'a Query, own: bool, out: &mut Vec<&'a Pattern>) {
+    for c in query.all_clauses() {
+        match c {
+            Clause::Match { patterns, .. } if own => out.extend(patterns),
+            Clause::Subquery { query, .. } => subquery_patterns(query, true, out),
+            _ => {}
+        }
     }
 }
 
@@ -1895,14 +1921,16 @@ fn query_exprs(query: &Query) -> Vec<&Expr> {
                 out.extend(p.order.iter().map(|o| &o.expr));
                 out.extend(p.skip.iter().chain(&p.limit).chain(&p.where_));
             }
+            Clause::Subquery { query, .. } => out.extend(query_exprs(query)),
         }
     }
     out
 }
 
-/// Every pattern predicate of the query.
+/// Every pattern predicate and subquery pattern of the query.
 fn query_predicates(query: &Query) -> Vec<&Pattern> {
     let mut out = vec![];
+    subquery_patterns(query, false, &mut out);
     for e in query_exprs(query) {
         predicates(e, &mut out);
     }
@@ -1921,8 +1949,8 @@ fn virtual_pattern(run: &Run, catalog: &Catalog, p: &Pattern) -> bool {
         })
 }
 
-fn predicate_refusal() -> ExecError {
-    unsupported("EXISTS and pattern predicates with a virtual part")
+pub(super) fn predicate_refusal() -> ExecError {
+    unsupported("EXISTS, pattern predicates and subqueries with a virtual part")
 }
 
 /// Refuses pattern predicates whose pattern reaches the attached graph: the stored engine
@@ -1938,7 +1966,51 @@ pub(super) fn check_predicates(
     {
         return Err(predicate_refusal());
     }
+    let calls = query_exprs(query)
+        .into_iter()
+        .find_map(|e| partial_degree(run, catalog, e));
+    if let Some(name) = calls {
+        return Err(unsupported(format!(
+            "{name} counts stored relationships only: name each type as text, and only stored ones"
+        )));
+    }
+    if let Some(name) = whole_graph_call(query) {
+        return Err(unsupported(format!(
+            "{name}, which reads the stored part only"
+        )));
+    }
     Ok(())
+}
+
+/// `inDegree` or `outDegree` in `e` whose count could miss a virtual relationship.
+fn partial_degree<'a>(run: &Run, catalog: &Catalog, e: &'a Expr) -> Option<&'a str> {
+    if let Expr::Call { name, args, .. } = e {
+        let stored = |t: &Expr| match t {
+            Expr::Literal(Value::Str(t)) => {
+                attached_type(run, catalog, t).is_none() && !run.public.values().any(|p| p == t)
+            }
+            _ => false,
+        };
+        if (name == "indegree" || name == "outdegree")
+            && (args.len() < 2 || !args[1..].iter().all(stored))
+        {
+            return Some(name);
+        }
+    }
+    children(e)
+        .into_iter()
+        .find_map(|e| partial_degree(run, catalog, e))
+}
+
+fn whole_graph_call(query: &Query) -> Option<&str> {
+    let parts = std::iter::once(&query.clauses).chain(query.unions.iter().map(|(_, c)| c));
+    parts.flatten().find_map(|c| match c {
+        Clause::Call { name, .. } if name.to_ascii_lowercase().starts_with("algo.") => {
+            Some(name.as_str())
+        }
+        Clause::Subquery { query, .. } => whole_graph_call(query),
+        _ => None,
+    })
 }
 
 impl Planner<'_, '_, '_> {
@@ -2082,6 +2154,7 @@ pub(super) fn whole_virtual(run: &Run, catalog: &Catalog, query: &Query) -> bool
         match c {
             Clause::Match { patterns, .. } => {
                 for p in patterns {
+                    ok &= p.shortest.is_none();
                     for n in std::iter::once(&p.start).chain(p.hops.iter().map(|(_, n)| n)) {
                         for l in &n.labels {
                             any = true;
@@ -2287,6 +2360,7 @@ fn reversed(p: &Pattern) -> Pattern {
         hops.push((rel, nodes[i].clone()));
     }
     Pattern {
+        shortest: None,
         path: None,
         start: nodes[nodes.len() - 1].clone(),
         hops,
@@ -2601,6 +2675,18 @@ impl Planner<'_, '_, '_> {
                     .any(|h| matches!(h, Some(Hop::Virtual | Hop::Link { .. })));
             open |= nodes.contains(&None) || hops.contains(&None);
             classified.push((nodes, hops));
+        }
+        if open || any_virtual {
+            // A MATCH over the attached graph is planned in pieces, each with part of the scope.
+            if patterns.iter().any(|p| p.shortest.is_some()) {
+                return Err(unsupported("shortestPath with a virtual part"));
+            }
+            let props = patterns.iter().flat_map(pattern_exprs);
+            if props.chain(where_).any(Expr::has_subquery) {
+                return Err(unsupported(
+                    "a subquery inside a MATCH that can read a virtual label; put it after a WITH",
+                ));
+            }
         }
         if open {
             return self
@@ -3112,6 +3198,7 @@ impl Planner<'_, '_, '_> {
                 }
                 if end > start {
                     stored_patterns.push(Pattern {
+                        shortest: None,
                         path: p.path.clone(),
                         start: pats[start].clone(),
                         hops: (start..end)
@@ -3127,6 +3214,7 @@ impl Planner<'_, '_, '_> {
             for (i, n) in pats.iter().enumerate() {
                 if nodes[i] == Some(Back::Stored) && !covered[i] {
                     stored_patterns.push(Pattern {
+                        shortest: None,
                         path: None,
                         start: n.clone(),
                         hops: vec![],
@@ -3157,6 +3245,7 @@ impl Planner<'_, '_, '_> {
                     }
                 }
                 let mut chain = Pattern {
+                    shortest: None,
                     path: None,
                     start: chain_nodes[0].clone(),
                     hops: (start..end)
@@ -3170,11 +3259,13 @@ impl Planner<'_, '_, '_> {
                         .position(|i| nodes[i] == Some(Back::Virtual))
                         .expect("a link reaches a virtual node");
                     island.push(reversed(&Pattern {
+                        shortest: None,
                         path: None,
                         start: chain.start.clone(),
                         hops: chain.hops[..k].to_vec(),
                     }));
                     chain = Pattern {
+                        shortest: None,
                         path: None,
                         start: chain_nodes[k].clone(),
                         hops: chain.hops[k..].to_vec(),
@@ -3192,6 +3283,7 @@ impl Planner<'_, '_, '_> {
                         n.var = Some(name(self, "bwv"));
                     }
                     island.push(Pattern {
+                        shortest: None,
                         path: None,
                         start: n,
                         hops: vec![],
@@ -3645,6 +3737,7 @@ fn cuts_into_one_graph_each(
     let mut first_cl = classified.to_vec();
     first_cl[pi] = (nodes[..=i].to_vec(), hops[..i].to_vec());
     let tail = Pattern {
+        shortest: None,
         path: None,
         start: p.hops[i - 1].1.clone(),
         hops: p.hops[i..].to_vec(),
@@ -3686,6 +3779,7 @@ impl Planner<'_, '_, '_> {
         let mut head_hops = p.hops[..i].to_vec();
         head_hops[i - 1].1 = middle.clone();
         let tail = Pattern {
+            shortest: None,
             path: None,
             start: middle,
             hops: p.hops[i..].to_vec(),
@@ -3693,6 +3787,7 @@ impl Planner<'_, '_, '_> {
         let (nodes, hops) = &classified[pi];
         let mut first = patterns.to_vec();
         first[pi] = Pattern {
+            shortest: None,
             path: None,
             start: p.start.clone(),
             hops: head_hops,
@@ -4410,6 +4505,20 @@ pub(super) fn explain(
             &push,
         )?;
     }
+    // Subqueries in expressions, each a tree of its own.
+    for (kind, sub) in ctx.vars.subqueries.values() {
+        parent = None;
+        let detail = format!("{kind:?}");
+        explain_subquery(
+            ctx,
+            &detail,
+            sub,
+            &mut rows,
+            &mut parent,
+            &stored_snapshot,
+            &push,
+        )?;
+    }
     Ok(QueryOutput {
         fields: [
             "id", "parent", "operator", "tier", "detail", "source", "snapshot", "sql",
@@ -4422,6 +4531,35 @@ pub(super) fn explain(
 
 type PushRow =
     dyn Fn(&mut Vec<Vec<Out>>, &mut Option<i64>, &str, &str, String, Value, Value, Value);
+
+/// A `Subquery` row with the operators of each of its parts below it.
+fn explain_subquery(
+    ctx: &Context<'_, '_>,
+    detail: &str,
+    plan: &super::subquery::SubPlan,
+    rows: &mut Vec<Vec<Out>>,
+    parent: &mut Option<i64>,
+    stored_snapshot: &Value,
+    push: &PushRow,
+) -> Result<(), ExecError> {
+    push(
+        rows,
+        parent,
+        "Subquery",
+        "local",
+        detail.into(),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    let own = *parent;
+    for sub in &plan.parts {
+        *parent = own;
+        explain_ops(ctx, &sub.part.ops, rows, parent, stored_snapshot, push)?;
+    }
+    *parent = own;
+    Ok(())
+}
 
 /// The `EXPLAIN` rows of `ops`; an alternative's branches hang below it.
 fn explain_ops(
@@ -4448,6 +4586,7 @@ fn explain_ops(
                         ),
                         StepKind::Expand(_) => ("Expand", String::new()),
                         StepKind::Path { .. } => ("Path", String::new()),
+                        StepKind::Shortest(_) => ("ShortestPath", String::new()),
                     };
                     let name = if m.optional {
                         format!("Optional{name}")
@@ -4624,6 +4763,9 @@ fn explain_ops(
                 Value::Null,
                 Value::Null,
             ),
+            Op::Subquery(sub) => {
+                explain_subquery(ctx, "Call", sub, rows, parent, stored_snapshot, push)?
+            }
             Op::Alternatives(a) => {
                 let optional = if a.optional { "Optional" } else { "" };
                 push(

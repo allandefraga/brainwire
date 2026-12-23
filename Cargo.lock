@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-bolt"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "brainwire-core",
  "brainwire-cypher",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-core"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "proptest",
  "serde",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-cypher"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "brainwire-core",
  "brainwire-store",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-replication"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "openraft",
  "rocksdb",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-server"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "brainwire-bolt",
  "brainwire-core",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-store"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "brainwire-core",
  "rocksdb",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-tui"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "brainwire-virtual"
-version = "0.44.0"
+version = "0.45.0"
 dependencies = [
  "arrow-ipc",
  "base64 0.22.1",

@@ -15,10 +15,14 @@ pub use eval::float_text;
 mod graph;
 pub mod hybrid;
 mod parallel;
+mod pattern;
 mod plan;
 mod procedures;
 mod run;
+mod shortest;
 mod spill;
+mod subquery;
+mod temporal;
 pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;
@@ -214,7 +218,8 @@ impl From<StoreError> for ExecError {
 }
 /// Procedure rows by YIELD alias.
 type Binding = val::Val;
-type Bindings = BTreeMap<String, Binding>;
+/// One result row of a procedure: a value for each `YIELD` item, in order.
+type Bindings = Vec<Binding>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Relationship {
     source: NodeId,
@@ -286,6 +291,8 @@ struct NodeCache(
     /// The owner an edge scan is positioned on, and whether a property of an owner was read
     /// by a point read: the scan then brings the owners' rows along (into the first field).
     std::cell::Cell<(Option<NodeId>, bool)>,
+    /// The projection the last whole-graph `algo.*` call loaded.
+    procedures::KeptNet,
 );
 
 impl NodeCache {
@@ -297,6 +304,7 @@ impl NodeCache {
             Default::default(),
             Default::default(),
             verdicts,
+            Default::default(),
             Default::default(),
             Default::default(),
         )
@@ -432,6 +440,8 @@ impl QueryAccess {
                     | "db.relationshipTypes"
                     | "db.propertyKeys"
                     | "dbms.components" => {}
+                    // FalkorDB names, all read-only (see `procnames`).
+                    name if crate::procnames::is_falkor(name) => {}
                     "db.memory" | "db.storage" | "db.checkpoint" | "db.nodeAcls" => {
                         if !self.instance_admin {
                             return Err(ExecError::Forbidden(
@@ -445,6 +455,7 @@ impl QueryAccess {
                 | Clause::Unwind { .. }
                 | Clause::With(_)
                 | Clause::Return(_) => {}
+                Clause::Subquery { query, .. } => self.authorize(query)?,
             }
         }
         Ok(())
@@ -1182,6 +1193,7 @@ impl<'db> QueryTransaction<'db> {
                             | Clause::Unwind { .. }
                             | Clause::With(_)
                             | Clause::Return(_)
+                            | Clause::Subquery { .. }
                     )
                 });
         let reservation = self.reservation.clone().expect("active transaction");

@@ -28,10 +28,10 @@ before a write is acknowledged.
 
 **Look elsewhere when** you need automatic failover (the standard deployment is
 one instance; the three-voter replication is experimental), full Cypher
-(subqueries, `LOAD CSV` and temporal types are not supported), native vector
+(`LOAD CSV`, `FOREACH`, writes inside subqueries, temporal properties and nodes with several labels are not supported), native vector
 search, or history with `AS OF` reads. See [Current limits](#current-limits).
 
-> **v0.44.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
+> **v0.45.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
 
 ## Quickstart
 
@@ -46,7 +46,7 @@ The public image includes a small example schema. Run a Cypher query that
 creates two nodes and returns the relationship it created between them.
 
 ```sh
-BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.44.0 # brainwire-release-version
+BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
 docker run --rm --network none "$BRAINWIRE_IMAGE" cypher \
   --database /data/demo --ontology /opt/brainwire/example-schema.json \
   --query "CREATE (c:Customer {entity_id:'customer-1', name:'Ada'})-[r:IN_SEGMENT]->(s:Segment {entity_id:'segment-1', name:'beta'}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment"
@@ -82,9 +82,9 @@ Use Git and Docker with Compose. On macOS, Colima can run the Docker engine.
 With Colima running, run `export DOCKER_CONTEXT=colima` first.
 
 ```sh
-git clone --branch v0.44.0 https://github.com/allandefraga/brainwire.git # brainwire-release-version
+git clone --branch v0.45.0 https://github.com/allandefraga/brainwire.git # brainwire-release-version
 cd brainwire
-export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.44.0 # brainwire-release-version
+export BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
 docker compose -p brainwire-demo -f deploy/compose.demo.yaml up --no-build --pull always --wait --wait-timeout 900
 ```
 

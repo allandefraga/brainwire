@@ -2,7 +2,7 @@
 use super::val::{compare, equals, PathVal, Val};
 use super::*;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 fn semantic(message: impl Into<String>) -> ExecError {
@@ -17,7 +17,17 @@ const REGEX_PROGRAM_BYTES: usize = 64 << 10;
 #[cfg(test)]
 std::thread_local! { static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+mod fns_parity;
+
 fn compile_regex(pattern: &str) -> Result<regex_automata::meta::Regex, ExecError> {
+    compile_regex_mode(pattern, true)
+}
+
+/// `anchored`: match the whole text (`=~`); otherwise search for matches inside it.
+fn compile_regex_mode(
+    pattern: &str,
+    anchored: bool,
+) -> Result<regex_automata::meta::Regex, ExecError> {
     #[cfg(test)]
     REGEX_COMPILATIONS.with(|count| count.set(count.get() + 1));
     // Validate before adding anchors: raw text could escape the wrapper or
@@ -29,7 +39,11 @@ fn compile_regex(pattern: &str) -> Result<regex_automata::meta::Regex, ExecError
         .build()
         .parse(pattern)
         .map_err(|_| semantic("invalid or unsupported regular expression"))?;
-    let pattern = format!(r"\A(?:{parsed})\z");
+    let pattern = if anchored {
+        format!(r"\A(?:{parsed})\z")
+    } else {
+        format!("(?:{parsed})")
+    };
     regex_automata::meta::Regex::builder()
         .configure(
             regex_automata::meta::Regex::config()
@@ -69,6 +83,8 @@ fn regex_match(text: &str, pattern: &str, ctx: &Context<'_, '_>) -> Result<bool,
         ctx.budget.check_deadline()?;
         return Ok(matches);
     }
+    // No room to keep it: the other pattern kept for speed must not take the room to compile it.
+    ctx.budget.drop_search_regex();
     let _scope = ctx.budget.scope();
     ctx.budget.charge(REGEX_TEMPORARY_BYTES)?;
     let regex = compile_regex(pattern)?;
@@ -78,7 +94,71 @@ fn regex_match(text: &str, pattern: &str, ctx: &Context<'_, '_>) -> Result<bool,
     Ok(matches)
 }
 
-fn type_error(what: &str, value: &Val) -> ExecError {
+/// Out of line: inlined into `eval` it would grow the stack frame of every nested call.
+#[inline(never)]
+fn text_match(a: Val, op: TextOp, b: Val, ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    Ok(match (a, b) {
+        (Val::Str(a), Val::Str(b)) => Val::Bool(match op {
+            TextOp::StartsWith => a.starts_with(&b),
+            TextOp::EndsWith => a.ends_with(&b),
+            TextOp::Contains => a.contains(&b),
+            TextOp::Regex => regex_match(&a, &b, ctx)?,
+        }),
+        // A bad pattern fails whatever the left side holds.
+        (_, Val::Str(b)) if op == TextOp::Regex => {
+            regex_match("", &b, ctx)?;
+            Val::Null
+        }
+        _ => Val::Null,
+    })
+}
+
+/// Fails on a regular expression no row can change, before any row is read: whether the
+/// query fails must not depend on a row that holds a text to match.
+pub(super) fn check_regexes(expr: &Expr, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
+    match expr {
+        Expr::Text(_, TextOp::Regex, pattern) => check_regex(pattern, true, ctx)?,
+        Expr::Call { name, args, .. }
+            if args.len() > 1 && (name == "string.matchregex" || name == "string.replaceregex") =>
+        {
+            check_regex(&args[1], false, ctx)?
+        }
+        Expr::Exists(pattern, _) => {
+            for (_, value) in pattern.props() {
+                check_regexes(value, ctx)?;
+            }
+        }
+        _ => {}
+    }
+    expr.children()
+        .into_iter()
+        .try_for_each(|child| check_regexes(child, ctx))
+}
+
+/// Out of line, so a deep expression does not hold this frame at every level.
+#[inline(never)]
+fn check_regex(pattern: &Expr, anchored: bool, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
+    if !plan::row_independent(pattern) {
+        return Ok(());
+    }
+    // Any other problem of the pattern expression is reported where it is evaluated.
+    let Ok(Val::Str(pattern)) = eval(pattern, &[], ctx) else {
+        return Ok(());
+    };
+    if !anchored {
+        fns_parity::check_length(&pattern)?;
+        fns_parity::search_regex(&pattern, ctx.budget)?;
+    } else if ctx.budget.regex_cache_empty() || pattern.len() > REGEX_PATTERN_BYTES {
+        regex_match("", &pattern, ctx)?;
+    } else if !ctx.budget.holds_regex(&pattern) {
+        let _scope = ctx.budget.scope();
+        ctx.budget.charge(REGEX_TEMPORARY_BYTES)?;
+        compile_regex(&pattern)?;
+    }
+    Ok(())
+}
+
+pub(super) fn type_error(what: &str, value: &Val) -> ExecError {
     ExecError::Semantic(format!("{what} does not accept {}", value.type_name()))
 }
 
@@ -100,11 +180,11 @@ pub(super) fn boolean(value: Val) -> Result<Option<bool>, ExecError> {
 
 /// Evaluate a row-independent expression (procedure arguments, SKIP, LIMIT).
 pub(super) fn constant(expr: &Expr, ctx: &Context<'_, '_>) -> Result<Value, ExecError> {
-    eval(expr, &[], ctx)?.into_value()
+    eval(expr, &[], ctx)?.into_stored()
 }
 
 /// Neo4j's error for an integer division or modulo by zero.
-fn by_zero() -> ExecError {
+pub(super) fn by_zero() -> ExecError {
     ExecError::External {
         code: "Neo.ClientError.Statement.ArithmeticError",
         message: "/ by zero".into(),
@@ -153,6 +233,29 @@ fn with_var(
     }
     next[slot] = value;
     Ok(next)
+}
+
+/// `a < b <= c`: like the `AND` of its pairs, with each operand evaluated once. Out of line:
+/// `eval` recurses, and its frame must stay small.
+#[inline(never)]
+fn chain(
+    first: &Expr,
+    rest: &[(CmpOp, Expr)],
+    row: &[Val],
+    ctx: &Context<'_, '_>,
+) -> Result<Val, ExecError> {
+    let mut left = eval(first, row, ctx)?;
+    let mut all = Some(true);
+    for (op, right) in rest {
+        let right = eval(right, row, ctx)?;
+        all = match (all, cmp(&left, *op, &right)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        left = right;
+    }
+    Ok(truth(all))
 }
 
 pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
@@ -209,6 +312,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             let (a, b) = (eval(a, row, ctx)?, eval(b, row, ctx)?);
             return Ok(truth(cmp(&a, *op, &b)));
         }
+        Expr::Chain(first, rest) => return chain(first, rest, row, ctx),
         Expr::Arith(a, op, b) => arith(eval(a, row, ctx)?, *op, eval(b, row, ctx)?)?,
         Expr::Neg(a) => match eval(a, row, ctx)? {
             Val::Null => Val::Null,
@@ -219,15 +323,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             Val::Float(f) => Val::Float(-f),
             other => return Err(type_error("unary minus", &other)),
         },
-        Expr::Text(a, op, b) => match (eval(a, row, ctx)?, eval(b, row, ctx)?) {
-            (Val::Str(a), Val::Str(b)) => Val::Bool(match op {
-                TextOp::StartsWith => a.starts_with(&b),
-                TextOp::EndsWith => a.ends_with(&b),
-                TextOp::Contains => a.contains(&b),
-                TextOp::Regex => regex_match(&a, &b, ctx)?,
-            }),
-            _ => Val::Null,
-        },
+        Expr::Text(a, op, b) => text_match(eval(a, row, ctx)?, *op, eval(b, row, ctx)?, ctx)?,
         Expr::IsNull(a, negated) => {
             let null = eval(a, row, ctx)?.is_null();
             Val::Bool(null != *negated)
@@ -440,7 +536,8 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             }
             Val::Map(out)
         }
-        Expr::Exists(pattern) => Val::Bool(graph::exists(ctx, row, pattern)?),
+        Expr::Exists(pattern, at) => Val::Bool(pattern::exists(ctx, row, pattern, *at)?),
+        Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
     };
     ctx.budget.charge(value.bytes())?;
     Ok(value)
@@ -459,6 +556,7 @@ fn borrowed_property(base: &Val, name: &str, ctx: &Context<'_, '_>) -> Result<Va
         },
         Val::Node(id) => Ok(Val::from(graph::node_property(ctx, *id, name)?)),
         Val::Rel(edge) => Ok(Val::from(graph::edge_property(ctx, edge, name)?)),
+        Val::Temporal(t) => temporal::component(t, name),
         Val::Null => Ok(Val::Null),
         other => Err(semantic(format!(
             "property access needs a node, relationship or map, found {}",
@@ -472,6 +570,7 @@ pub(super) fn property(base: Val, name: &str, ctx: &Context<'_, '_>) -> Result<V
         Val::Node(id) => Val::from(graph::node_property(ctx, id, name)?),
         Val::Rel(edge) => Val::from(graph::edge_property(ctx, &edge, name)?),
         Val::Map(mut map) => map.remove(name).unwrap_or(Val::Null),
+        Val::Temporal(t) => temporal::component(&t, name)?,
         Val::Null => Val::Null,
         other => {
             return Err(semantic(format!(
@@ -747,6 +846,9 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
             let mut out = vec![a];
             out.extend(b);
             Val::List(out)
+        }
+        (op, a, b) if matches!(a, Val::Temporal(_)) || matches!(b, Val::Temporal(_)) => {
+            temporal::arith(&a, op, &b)?
         }
         (ArithOp::Add, Val::Str(a), b) => Val::Str(a + &text(&b)?),
         (ArithOp::Add, a, Val::Str(b)) => Val::Str(text(&a)? + &b),
@@ -1166,6 +1268,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             one(&args)?;
             match first() {
                 Val::Null => Val::Null,
+                Val::Temporal(t) => Val::Str(t.to_string()),
                 v @ (Val::Str(_) | Val::Int(_) | Val::Float(_) | Val::Bool(_)) => {
                     Val::Str(text(&v)?)
                 }
@@ -1455,14 +1558,14 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     Val::Node(_) => "NODE NOT NULL",
                     Val::Rel(_) => "RELATIONSHIP NOT NULL",
                     Val::Path(_) => "PATH NOT NULL",
+                    Val::Temporal(t) => temporal::value_type(t),
                 }
                 .into(),
             )
         }
-        _ => {
-            args.clear();
-            return Err(ExecError::Unsupported(format!("function {name}")));
-        }
+        _ if crate::functions::extra(name) => return fns_parity::call(name, args, ctx),
+        _ => temporal::call(name, &args, ctx)?
+            .ok_or_else(|| ExecError::Unsupported(format!("function {name}")))?,
     })
 }
 
@@ -1540,6 +1643,59 @@ mod regex_cache_tests {
         .unwrap();
         assert_eq!(output.rows, vec![vec![Out::Value(Value::Int(10000))]]);
         assert_eq!(REGEX_COMPILATIONS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn repeated_search_pattern_compiles_once_for_both_string_regex_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+        REGEX_COMPILATIONS.with(|count| count.set(0));
+        let output = execute(
+            &db,
+            "UNWIND range(1,1000) AS n RETURN count(string.matchRegEx('a1b2', '[0-9]')), \
+             count(string.replaceRegEx('a1b2', '[0-9]', 'x'))",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            output.rows,
+            vec![vec![
+                Out::Value(Value::Int(1000)),
+                Out::Value(Value::Int(1000))
+            ]]
+        );
+        assert_eq!(REGEX_COMPILATIONS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn a_kept_search_pattern_is_charged_and_given_back() {
+        let budget = Budget::new(
+            ExecutionLimits {
+                memory_bytes: 3 << 20,
+                timeout: None,
+            },
+            None,
+        );
+        fns_parity::search_regex("a", &budget).unwrap();
+        let kept = budget.retained();
+        assert!(kept > REGEX_TEMPORARY_BYTES, "{kept}");
+        fns_parity::search_regex("a", &budget).unwrap();
+        assert_eq!(budget.retained(), kept);
+        // Another pattern replaces it, a bad one leaves nothing behind.
+        fns_parity::search_regex("b", &budget).unwrap();
+        assert_eq!(budget.retained(), kept);
+        assert!(fns_parity::search_regex("[", &budget).is_err());
+        assert_eq!(budget.retained(), 0);
+        // With no room to keep it the pattern still works.
+        let small = Budget::new(
+            ExecutionLimits {
+                memory_bytes: REGEX_TEMPORARY_BYTES + 100,
+                timeout: None,
+            },
+            None,
+        );
+        fns_parity::search_regex("a", &small).unwrap();
+        assert_eq!(small.retained(), 0);
     }
 
     #[cfg(test)]

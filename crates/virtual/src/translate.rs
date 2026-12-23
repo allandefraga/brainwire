@@ -424,6 +424,7 @@ impl Tx {
             Value::Float(_) => ScalarKind::Float,
             Value::Str(_) => ScalarKind::String,
             Value::List(_) | Value::Map(_) => return unsup("list or map value"),
+            Value::Temporal(_) => return unsup("temporal value"),
         };
         Ok(Tx {
             e: E::Val(v.clone()),
@@ -455,6 +456,9 @@ fn with_aliases(e: &Expr, aliases: &[(&str, &Expr)]) -> Expr {
         },
         Expr::List(xs) => Expr::List(xs.iter().map(|a| with_aliases(a, aliases)).collect()),
         Expr::Cmp(a, op, b) => Expr::Cmp(w(a), *op, w(b)),
+        Expr::Chain(a, rest) => {
+            Expr::Chain(w(a), rest.iter().map(|(op, b)| (*op, *w(b))).collect())
+        }
         Expr::Arith(a, op, b) => Expr::Arith(w(a), *op, w(b)),
         Expr::Text(a, op, b) => Expr::Text(w(a), *op, w(b)),
         Expr::Neg(x) => Expr::Neg(w(x)),
@@ -1150,6 +1154,9 @@ fn check_size(query: &Query) -> Res<()> {
         let (mut patterns, mut relationships) = (0, 0);
         for clause in clauses {
             if let Clause::Match { patterns: p, .. } = clause {
+                if p.iter().any(|p| p.shortest.is_some()) {
+                    return unsup("shortestPath");
+                }
                 patterns += p.len();
                 relationships += p.iter().map(|p| p.hops.len()).sum::<usize>();
             }
@@ -1276,7 +1283,7 @@ impl<'a> Cx<'a> {
                     patterns, where_, ..
                 } => self.match_clause(patterns, where_.as_ref())?,
                 Clause::With(p) => self.with_clause(p)?,
-                Clause::Call { .. } => return unsup("CALL"),
+                Clause::Call { .. } | Clause::Subquery { .. } => return unsup("CALL"),
                 Clause::Unwind { expr, var } => self.unwind(expr, var)?,
                 Clause::Merge { .. }
                 | Clause::Create(_)
@@ -4275,6 +4282,8 @@ impl<'a> Cx<'a> {
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
                 self.cmp(*op, a, b)
             }
+            // Only a chain with a computed middle is still one here; SQL would compute it twice.
+            Expr::Chain(..) => unsup("chained comparison with a computed middle value"),
             Expr::Arith(a, op, b) => {
                 let (a, b) = (self.expr(a)?, self.expr(b)?);
                 self.arith(*op, a, b)
@@ -4538,7 +4547,8 @@ impl<'a> Cx<'a> {
             }
             Expr::Reduce { .. } => unsup("reduce"),
             Expr::MapProjection { var, items } => self.map_projection(var, items),
-            Expr::Exists(_) => unsup("EXISTS"),
+            Expr::Exists(..) => unsup("EXISTS"),
+            Expr::Subquery { .. } => unsup("a subquery or shortestPath"),
         }
     }
 

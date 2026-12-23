@@ -157,13 +157,63 @@ WHERE $label IN labelsOrTypes RETURN properties
 length `*`, `*n`, `*n..m` (bound 64), untyped relationships `-[r]->`,
 alternative types `[:A|B]`, undirected `-[r]-`, unlabeled `MATCH (n)`,
 relationship property maps, named paths `p = (...)`, and relationship
-uniqueness within one `MATCH`. Pattern predicates and `exists(pattern)` work
-in `WHERE`.
+uniqueness within one `MATCH`. Naming a type twice, or a type that is not
+declared, changes nothing. Pattern predicates such as `(a)-[r:A|B]->(b)` and
+`exists(pattern)` work where an expression does and answer as `EXISTS { }` does:
+a variable of the row keeps its value (also a relationship), a null one matches
+nothing, and a name with no value matches anything. `(a)-[r]-(b)` is always a
+pattern, never a subtraction.
+
+**`SKIP` and `LIMIT`** take any expression over constants and parameters, `CASE`
+and list expressions included. It is computed once, before the first row. A row
+variable, an aggregate, a random value, a pattern or a subquery there is an error.
+
+**Aggregates inside an expression.** `[x IN collect(p.name) | toUpper(x)]`,
+`reduce(s = 0, x IN collect(p.n) | s + x)` and `any(x IN collect(p.n) WHERE x > 1)`
+work, with grouping keys beside them. Next to an aggregate only grouping keys and
+the loop variable can be read; anything else is an error. The body of the list
+expression cannot hold an aggregate.
 
 **Expressions.** `CASE`, list comprehensions, `any/all/none/single`, `reduce`,
 map projection, list indexing and slicing, `+ - * / % ^` on numbers, strings
 and lists, `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `IN`, `XOR`, `n:Label`,
 `IS [NOT] NULL`, parameters and three-valued logic.
+
+**Subqueries.** A subquery runs once per row and reads that row's variables.
+
+```cypher
+MATCH (a:Page) WHERE EXISTS { (a)-[:LINK]->(b) WHERE b.score > 1 } RETURN a
+MATCH (a:Page) RETURN a, COUNT { (a)-[:LINK]->() } AS links
+MATCH (a:Page) RETURN COLLECT { MATCH (a)-[:LINK]->(b) RETURN b ORDER BY b.score } AS l
+MATCH (a:Page) RETURN [p = (a)-[:LINK]->(b) WHERE b.score > 1 | b.title] AS titles
+MATCH (a:Page) CALL { WITH a MATCH (a)-[:LINK]->(b) RETURN count(b) AS n } RETURN a, n
+MATCH (a:Page) CALL (a) { MATCH (a)-[:LINK]->(b) RETURN b LIMIT 3 } RETURN a, b
+```
+
+- `EXISTS { }`, `COUNT { }` and `COLLECT { }` take a pattern with an optional
+  `MATCH` and `WHERE` (not `COLLECT`), or whole read clauses with `UNION`. They
+  work where an expression does, except in `SKIP`, `LIMIT` and procedure
+  arguments. `EXISTS` stops at the first row. All outer variables are visible.
+- `CALL { }` sees only what its first `WITH` names, which can only name
+  variables; `CALL (a, b) { }` and `CALL (*) { }` import without a `WITH`. It
+  must end with `RETURN`, under names the outer query does not use. An outer
+  row for which it returns no row is dropped.
+- Inside: `MATCH`, `OPTIONAL MATCH`, `UNWIND`, `WITH`, `RETURN` and `CALL { }`.
+  No writes and no procedures. Subqueries nest 8 deep.
+- A subquery or pattern beside an aggregate in the same expression can only read
+  variables that are grouping keys: compute it in a `WITH` first. Inside an
+  aggregate it can read any.
+- The memory limit, the deadline and the reader's permissions apply inside.
+
+**Shortest paths.** `shortestPath((a)-[:LINK*..5]->(b))` is the path with the
+fewest relationships, or null; `allShortestPaths(...)` is every path of that
+length. Both work in an expression, where both nodes are bound first, and as
+`MATCH p = shortestPath(...)`. They take one relationship, in any direction,
+with optional types, properties and upper bound. The lower bound is 0 or 1. A
+node has no path to itself, except the empty one with `*0..`. A `WHERE` on the
+path of `MATCH p = shortestPath(...)` is refused, because it would test one path
+and not look for another: use `WITH p WHERE ...`. With `allShortestPaths` it
+filters the paths found.
 
 **Functions.** `id`, `elementId`, `labels`, `type`, `properties`, `keys`,
 `startNode`, `endNode`, `nodes`, `relationships`, `length`, `size`,
@@ -201,6 +251,55 @@ bounded Rust regex subset. Pass patterns as parameters. Java-specific
 lookaround and backreferences are unsupported. See the [regex
 contract](cypher-regex.md) for flags, memory, errors and performance limits.
 
+**Dates and times.** `date`, `localtime`, `localdatetime`, `datetime` and
+`duration` build values from ISO 8601 text, from a map of components, or from
+another value. Keep dates in the graph as ISO text and convert them in the query:
+
+```cypher
+MATCH (c:Contract)
+WHERE date(c.ends_at) >= date() AND date(c.ends_at) < date() + duration('P30D')
+RETURN c.name, duration.inDays(date(), date(c.ends_at)).days AS days_left
+ORDER BY days_left
+```
+
+- Text: `date('2026-01-10')`; a datetime text gives its date part, with `T` or a
+  space in the middle. `datetime(...)` without an offset is UTC. Text that is not a
+  date is an error, `null` gives `null`.
+- Maps: `date({year: 2026, month: 2})`, also by `week`/`dayOfWeek`,
+  `quarter`/`dayOfQuarter` or `ordinalDay`; `datetime({date: d, hour: 5, timezone:
+  '-03:00'})`; `datetime({epochMillis: n})`, `datetime.fromEpoch(s, ns)`,
+  `datetime.fromEpochMillis(ms)`; `duration({days: 1.5, hours: 2})`.
+- Now: without an argument, or as `date.transaction()` and `date.statement()`, every
+  call in one query sees the same instant, in UTC (pass an offset for another clock).
+  `date.realtime()` reads the clock each time.
+- Components: `.year .quarter .month .week .weekYear .day .dayOfWeek .dayOfQuarter
+  .ordinalDay .hour .minute .second .millisecond .microsecond .nanosecond .offset
+  .epochSeconds .epochMillis`. A duration has totals per group (`.months`, `.days`,
+  `.hours`, `.minutes`, `.seconds`) and remainders (`.monthsOfYear`,
+  `.minutesOfHour`, `.secondsOfMinute`). An unknown component is an error.
+- Arithmetic: value ± duration, duration ± duration, duration `*` or `/` number.
+  Adding months stops at the end of the month: 31 January plus `P1M` is 28 February.
+  Two dates do not subtract: use `duration.between(from, to)`, `duration.inMonths`,
+  `duration.inDays` or `duration.inSeconds`.
+- `date.truncate('month', d)`, and the same for the other three types, from
+  `millennium` to `microsecond`; a third argument sets the finer components.
+- Values of one type compare and sort in time order; across types `=` is
+  `false`, `<>` is `true`, and `<` or `>` is `null`. Datetimes compare by instant, then by offset. Durations are only equal or
+  not (`P1M` has no fixed number of days); `ORDER BY`, `min` and `max` use their mean
+  length.
+- Drivers receive and send native values (`neo4j.time.Date` in Python). The CLI's
+  JSON prints ISO text.
+
+A temporal value **cannot be stored in a property** or passed to a procedure: store
+`toString(value)`. Text in `YYYY-MM-DD` form sorts in time order, so an index range
+over it works as long as every value has the same form:
+`WHERE c.ends_at < toString(date() + duration('P30D'))`. A predicate over
+`date(c.ends_at)` reads every node of the label.
+
+Years go from 0001 to 9999. Not supported: named time zones (`Europe/Paris`; use an
+offset such as `+01:00`; `UTC` is accepted), a time with an offset (`time()`), `sum`
+and `avg` of durations, and the `P2026-01-10T...` form of a duration text.
+
 **Aggregates.** `count`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`,
 `stdevp`, `percentileCont`, `percentileDisc`, with `DISTINCT` and grouping.
 `percentileDisc` retains the selected numeric input, including large integers;
@@ -221,7 +320,8 @@ the catalog calls `db.createLabel` and `db.createRelationshipType`
 the online administration calls `dbms.vgraph.*`, `db.hybrid.*` and
 `dbms.housekeeping.*` (see [hybrid graphs](hybrid-graphs.md#online-administration)
 and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `graph.pagerank`, `graph.wcc`, `graph.scc`,
-`graph.reachable`, `graph.shortestPath` and `knowledge.rank`. See
+`graph.reachable`, `graph.shortestPath`, `knowledge.rank` and the
+[FalkorDB-named calls](#falkordb-procedure-names). See
 [sparse analytics](sparse-analytics.md) and
 [explainable knowledge ranking](knowledge-ranking.md).
 
@@ -248,11 +348,11 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   the same properties find the same node. `CREATE` without `entity_id`
   generates one.
 
-**Not supported.** `CALL { }` subqueries, `EXISTS { }` subquery syntax (use
-`exists(pattern)` or a pattern predicate), pattern comprehensions,
-`FOREACH`, `LOAD CSV`, temporal and spatial types, and aggregates
-inside `size()`. For shortest paths, use `CALL graph.shortestPath(...)`;
-the `shortestPath()` and `allShortestPaths()` pattern forms are unsupported.
+**Not supported.** Writes and procedures inside a subquery, `CALL { } IN
+TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
+queries), spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
+a pattern comprehension or a shortest path that can read a virtual label is refused,
+and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and
 [relationship indexes](relationship-property-indexes.md).
 
@@ -288,11 +388,83 @@ matches. `OPTIONAL MATCH` preserves the input row with nulls for newly introduce
 bindings; a zero-hop variable-length path can still match its starting node.
 Schema validation remains strict for writes.
 
-**Paths under a restricted reader.** A variable-length pattern, `graph.reachable`
-and `graph.shortestPath` judge every node and every relationship on the path with
-the reader's permissions, so a path never runs through something the reader cannot
-see. The `shortestPath()` pattern form is not supported and is refused with a clear
-message instead of running unjudged; use `CALL graph.shortestPath(...)`.
+**Paths under a restricted reader.** A variable-length pattern, `shortestPath`,
+`allShortestPaths`, `graph.reachable` and `graph.shortestPath` judge every node and
+every relationship on the path with the reader's permissions, so a path never runs
+through something the reader cannot see. The shortest path is the shortest one the
+reader can see. A subquery counts, collects and tests only what the reader can see.
+
+## FalkorDB procedure names
+
+These run FalkorDB's `algo.*` calls and a few catalog calls with the same names,
+arguments and `YIELD` columns. Names are case-insensitive. All are read-only and a
+reader can call them; they follow the [reader's visibility](#supported-cypher): a node or
+relationship the reader cannot see is not loaded, counted or hinted at, and a path
+or component never crosses one. They may follow a `MATCH` and take its variables
+(`MATCH (a:Person {entity_id: 'x'}) CALL algo.BFS(a, 2, null) YIELD nodes, edges ...`),
+and run once per row.
+
+```cypher
+CALL algo.pageRank('Page', 'LINK') YIELD node, score RETURN node.title, score ORDER BY score DESC LIMIT 5
+```
+
+```mermaid
+flowchart LR
+  Q[CALL algo.X] --> V{visible node / edge?}
+  V -- no --> S[skipped, never counted]
+  V -- yes --> N[small in-memory network]
+  N --> A[algorithm] --> R[rows]
+```
+
+| Call | Arguments | Yields |
+| --- | --- | --- |
+| `algo.pageRank(label, type)` | a label and a type, or `null` for all | `node, score` |
+| `algo.BFS(start, maxDepth, type)` | a node, depth (`-1` = no limit), a type or `null` | `nodes, edges` |
+| `algo.SPpaths({...})` | `sourceNode, targetNode, relTypes, weightProp, costProp, maxCost, maxLen, relDirection, pathCount` | `path, pathWeight, pathCost` |
+| `algo.SSpaths({...})` | as above, without `targetNode` | `path, pathWeight, pathCost` |
+| `algo.WCC({...})` | `nodeLabels, relationshipTypes` | `node, componentId` |
+| `algo.labelPropagation({...})` | the same, plus `maxIterations` (10) | `node, communityId` |
+| `algo.betweenness({...})` | the same, plus `samplingSize` (32), `samplingSeed` | `node, score` |
+| `algo.HarmonicCentrality({...})` | `nodeLabels, relationshipTypes` | `node, score, reachable` |
+| `algo.MSF({...})` | the same, plus `objective`, `weightAttribute` | `edges, nodes` (one row per tree) |
+| `algo.maxFlow({...})` | `sourceNodes, targetNodes, relationshipTypes` (one), `capacityProperty` (`capacity`), `nodeLabels` | `nodes, edges, edgeFlows, maxFlow` |
+| `db.constraints()` | none | `type, label, properties, entitytype, status` (no rows: there are no constraints) |
+| `db.meta.stats()` | none | `labels, relTypes, relCount, nodeCount, labelCount, relTypeCount, propertyKeyCount` |
+| `dbms.procedures()`, `dbms.functions()` | none | `name, mode` / `name` |
+| `db.idx.fulltext.queryNodes(label, query)` | a label with one full-text index | `node, score` |
+
+Path searches return simple paths by increasing weight. `pathCount` is how many (default 1);
+`0` means every path of the lightest weight. With `pathCount: 1` each node is expanded once,
+unless a `maxCost`, or a `maxLen` with a weight, is set; more paths can take far longer. The weight is `weightProp` summed, or the
+number of relationships; `maxCost` bounds the sum of `costProp`.
+
+**Size.** The visible nodes and relationships are loaded into memory first, charged to the
+query memory budget as they load, with the deadline checked: a graph that does not fit is
+refused with a message, and the server keeps running. `maxNodes` and `maxRelationships` in the
+config map (both are Brainwire additions) set a lower ceiling than the built-in 10 million nodes
+and 100 million relationships. Restrict with `nodeLabels` and `relationshipTypes` to use less.
+BFS and the path searches load only what they reach. After a `MATCH`, whole-graph
+calls load the graph once while the labels, types and limits stay the same and the memory
+budget has room to keep it, but the algorithm still runs for each row: call them first or once.
+
+**Differences from FalkorDB.**
+- `keys(n)`, `properties(n)` and `n{.*}` leave out the node's identity: ask for
+  `n.entity_id`, or `n{.entity_id, .*}`. FalkorDB includes it.
+- `componentId` and `communityId` are `id()` of the first node of the group, not
+  FalkorDB's own internal id. Group membership is the same.
+- `labelPropagation` is the synchronous one, so a pair of nodes can swap labels each
+  round, as in FalkorDB. `betweenness` sampling is unscaled, as in FalkorDB, but the random
+  choice of sources differs; without sampling the scores are the same.
+- `algo.HarmonicCentrality` is exact; FalkorDB estimates it (about 0.2% off) and
+  is refused here above 400 million steps (nodes times nodes plus relationships).
+- Ties between equal paths, and which edges an unweighted `algo.MSF` picks, may come out
+  in another order.
+- `edgeFlows` are floats and `maxFlow` an integer when whole, as FalkorDB's.
+- A relationship that lacks the numeric property a call needs is an error, never a zero.
+- `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
+  undeclared property is stored in the row, and finding its name would scan the graph.
+- Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`
+  and `drop` (use `CREATE FULLTEXT INDEX`), and any `algo.*` on a [virtual graph](hybrid-graphs.md).
 
 ## How queries are planned
 
@@ -419,6 +591,45 @@ trigger to refine it. Cooperative deadlines are checked before/after conversion;
 one standard-library conversion can overshoot the deadline. No hard RSS or
 immediate-cancellation guarantee is added.
 
+## More functions, chained comparisons, label alternatives
+
+**Chained comparisons.** `20 < p.x < 36` means `20 < p.x AND p.x < 36`. Any mix of
+`= <> < <= > >=` works, and each value is computed once, so a middle value can be
+`rand()` or a `COUNT { ... }`.
+
+> **Behaviour change.** A chain used to be read from the left, as `(20 < p.x) < 36`.
+> Results can change: `0 = (0) = 0` was `false` (`true = 0`) and is now `true`.
+> Write the parentheses to get the old reading. On a virtual graph, a chain with a
+> computed middle (`1 < v.x + 1 < 9`) is refused; write it as two comparisons.
+
+**Label alternatives.** `MATCH (n:Person|Company)` matches a node with either
+label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
+
+**Names.** Function names are not case sensitive. Dotted names such as
+`string.join` work. `pi()`, `e()` and `rand()` work.
+
+| Group | Functions |
+|---|---|
+| Text | `string.join(list[, sep])`, `string.matchRegEx(text, re)` (all matches, each a list: whole match, then groups), `string.replaceRegEx(text, re, with)` (replaces every match; `with` is literal), `toStringList`, `btrim(text[, chars])`, `char_length`, `character_length`, `a \|\| b` (text only), `intern` |
+| Lists | `list.sort(l[, ascending])`, `list.dedup`, `list.remove(l, index[, count])`, `list.insert(l, index, value[, allowDuplicates])`, `list.insertListElements(l, values, index[, allowDuplicates])`. A negative index counts from the end; out of range changes nothing. |
+| Math | `pow`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin`, `log2`, `isNaN` |
+| Other | `typeOf`, `randomUUID`, `toJSON`, `hasLabels(n, [labels])` |
+| Graph | `inDegree(n[, type, ...])`, `outDegree(n[, type, ...])`: count only relationships you may read, to nodes you may read |
+| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance` |
+
+A null argument gives null. A wrong type or a bad argument is an error. Regular
+expressions follow the same limits as `=~` (see [regular expressions](cypher-regex.md)).
+
+**Differences from FalkorDB.** A point is a map with `latitude` and `longitude`
+(`typeOf` says `Point`); `vecf32` returns a list of floats, so `typeOf` says
+`List` and there is no vector type. `||` and `btrim`/`log2` are not in FalkorDB;
+they follow openCypher. `inDegree`/`outDegree` of a node you cannot see is null,
+and on a [hybrid graph](hybrid-graphs.md) every type must be written as text and be a stored
+one (`inDegree(n, 'KNOWS')`): a count that could miss a virtual relationship is refused.
+
+**Not supported.** Points in 2D or 3D cartesian form, `point.withinBBox`,
+and `point.distance`.
+
 ## Nullable values with coalesce
 
 `coalesce(expr, ...)` returns the first non-null argument, evaluated left-to-right.
@@ -436,3 +647,9 @@ is skipped or MATCH returns no rows. Existing nesting and allocation guards rema
 Protected Bolt sessions also check the complete parsed query against graph and
 operation grants before execution. A read-only token cannot hide MERGE/SET behind
 UNWIND or MATCH. See [service-token permissions](bolt-auth.md).
+
+## Behaviour change: `WITH ... SKIP/LIMIT ... WHERE`
+
+The `WHERE` of a `WITH` that has `SKIP` or `LIMIT` now filters the rows the limit kept
+(openCypher and Neo4j). Before, it filtered first and the limit then counted only the
+survivors. Such a `WHERE` can only read the variables the `WITH` returns.

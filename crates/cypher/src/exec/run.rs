@@ -36,7 +36,7 @@ impl From<StoreError> for Flow {
 pub(super) type Emit<'e> = dyn FnMut(Row) -> Result<(), Flow> + 'e;
 type NodeCandidate<'a> = dyn FnMut(NodeId, Option<&[u8]>) -> Result<(), Flow> + 'a;
 
-fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
+pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
     match result {
         Ok(()) | Err(Flow::Stop) => Ok(()),
         Err(Flow::Error(error)) => Err(error),
@@ -141,7 +141,7 @@ pub(super) fn execute_rows(
     Ok((plan.parts[0].columns.clone(), rows, wrote))
 }
 
-fn retain_union_key(
+pub(super) fn retain_union_key(
     seen: &mut HashSet<Key>,
     row: Row,
     budget: &Budget<'_>,
@@ -337,7 +337,8 @@ fn clear_caches(env: &Env<'_>) {
     env.cache.2.borrow_mut().clear();
     env.cache.5.borrow_mut().0 = None;
     env.cache.6.take();
-    env.budget.release(env.cache.3.take());
+    env.cache.7.clear(env.budget);
+    env.budget.release_cache(env.cache.3.take());
 }
 
 fn run_part(
@@ -371,24 +372,7 @@ pub(super) fn run_blocking(
                 start = end + 1;
                 continue;
             }
-            let mut acc = Accumulator::new(projection, &ctx)?;
-            let mut stopped = false;
-            while let Some(row) = input.next(ctx.budget)? {
-                match stream(&ctx, segment, row, &mut |row| acc.push(&ctx, row)) {
-                    Ok(()) => {}
-                    Err(Flow::Stop) => {
-                        stopped = true;
-                        break;
-                    }
-                    Err(Flow::Error(error)) => return Err(error),
-                }
-            }
-            if !stopped {
-                match super::hybrid::flush(&ctx, segment, &mut |row| acc.push(&ctx, row)) {
-                    Ok(()) | Err(Flow::Stop) => {}
-                    Err(Flow::Error(error)) => return Err(error),
-                }
-            }
+            let acc = accumulate(&ctx, segment, projection, &mut || input.next(ctx.budget))?;
             // The rows it replaces, and their spill files, go first.
             drop(input);
             input = acc.finish(&ctx)?;
@@ -411,6 +395,27 @@ pub(super) fn run_blocking(
         start = end + 1;
     }
     Ok((start, input))
+}
+
+/// Runs `segment` over the rows `next` hands out, into the projection that ends it.
+pub(super) fn accumulate<'p>(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    projection: &'p ProjectPlan,
+    next: &mut dyn FnMut() -> Result<Option<Row>, ExecError>,
+) -> Result<Accumulator<'p>, ExecError> {
+    let mut acc = Accumulator::new(projection, ctx)?;
+    while let Some(row) = next()? {
+        match stream(ctx, segment, row, &mut |row| acc.push(ctx, row)) {
+            Ok(()) => {}
+            Err(Flow::Stop) => return Ok(acc),
+            Err(Flow::Error(error)) => return Err(error),
+        }
+    }
+    finish(super::hybrid::flush(ctx, segment, &mut |row| {
+        acc.push(ctx, row)
+    }))?;
+    Ok(acc)
 }
 
 /// Runs the streaming operators after [`run_blocking`] and keeps every output row.
@@ -520,10 +525,11 @@ pub(super) fn stream(
             slots,
             where_,
         } => {
-            for produced in procedures::run(name, args, yields, ctx)? {
+            let _scope = ctx.budget.scope();
+            for produced in procedures::run_in_row(name, args, yields, ctx, &row)? {
                 let mut next = row.clone();
-                for (item, slot) in yields.iter().zip(slots) {
-                    next[*slot] = produced.get(&item.alias).cloned().unwrap_or(Val::Null);
+                for (value, slot) in produced.into_iter().zip(slots) {
+                    next[*slot] = value;
                 }
                 if let Some(test) = where_ {
                     if !predicate(test, &next, ctx)? {
@@ -551,6 +557,9 @@ pub(super) fn stream(
                 }
             }
             stream(ctx, rest, next, emit)
+        }
+        Op::Subquery(plan) => {
+            super::subquery::join(ctx, plan, row, &mut |row| stream(ctx, rest, row, emit))
         }
         _ => unreachable!("blocking operators end a segment"),
     }
@@ -2004,7 +2013,7 @@ fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
         let node = match &step.kind {
             StepKind::Anchor(node) => node,
             StepKind::Expand(expand) => &expand.to,
-            StepKind::Path { .. } => continue,
+            StepKind::Path { .. } | StepKind::Shortest(_) => continue,
         };
         if !node.bound {
             for label in &node.labels {
@@ -2088,6 +2097,7 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
             steps(ctx, rest, row, emit)
         }),
         StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
+        StepKind::Shortest(shortest) => super::shortest::step(ctx, shortest, row, &mut next),
         StepKind::Path { slot, nodes, rels } => {
             let mut ids = vec![];
             for node in nodes {
@@ -2427,7 +2437,7 @@ fn position<'t, 'db>(
     Ok(())
 }
 
-fn node_ok(
+pub(super) fn node_ok(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     id: NodeId,
@@ -2620,7 +2630,7 @@ fn release_unwind_cache(ctx: &Context<'_, '_>) {
     if let Some(cache) = ctx.cache {
         cache.1.borrow_mut().clear();
         cache.2.borrow_mut().clear();
-        ctx.budget.release(cache.3.take());
+        ctx.budget.release_cache(cache.3.take());
     }
 }
 
@@ -3015,8 +3025,12 @@ fn anchor(
     }
 }
 
-fn rel_used(row: &[Val], slots: &[usize], rel: &Relationship) -> bool {
-    slots.iter().any(|slot| match &row[*slot] {
+fn rel_used<'s>(
+    row: &[Val],
+    slots: impl IntoIterator<Item = &'s usize>,
+    rel: &Relationship,
+) -> bool {
+    slots.into_iter().any(|slot| match &row[*slot] {
         Val::Rel(other) => other == rel,
         Val::List(items) => items
             .iter()
@@ -3025,7 +3039,7 @@ fn rel_used(row: &[Val], slots: &[usize], rel: &Relationship) -> bool {
     })
 }
 
-fn relationship(from: NodeId, edge: &EdgeRef, cf: Cf) -> Relationship {
+pub(super) fn relationship(from: NodeId, edge: &EdgeRef, cf: Cf) -> Relationship {
     let (source, target) = if cf == Cf::Out {
         (from, edge.other)
     } else {
@@ -3039,7 +3053,7 @@ fn relationship(from: NodeId, edge: &EdgeRef, cf: Cf) -> Relationship {
     }
 }
 
-fn rel_props_ok(
+pub(super) fn rel_props_ok(
     ctx: &Context<'_, '_>,
     props: &[(String, Expr)],
     rel: &Relationship,
@@ -3130,7 +3144,7 @@ fn bind_node(
     result
 }
 
-fn adjacency(
+pub(super) fn adjacency(
     ctx: &Context<'_, '_>,
     node: NodeId,
     direction: Direction,
@@ -3182,28 +3196,25 @@ fn expand_from(
         let Val::Rel(rel) = row[expand.rel] else {
             return Ok(());
         };
+        let others = expand.distinct_from.iter().filter(|s| **s != expand.rel);
+        if rel_used(&row, others, &rel) || !rel_props_ok(ctx, &expand.rel_props, &rel, &row)? {
+            return Ok(());
+        }
         let candidates = [
             (
                 rel.source == from && expand.direction != Direction::In,
                 rel.target,
-                Cf::Out,
             ),
             (
                 rel.target == from && expand.direction != Direction::Out,
                 rel.source,
-                Cf::In,
             ),
         ];
-        for (ok, other, cf) in candidates {
+        for (ok, other) in candidates {
             if ok
                 && !expand.no_matching_types
                 && (expand.types.is_empty() || expand.types.contains(&rel.edge_type))
             {
-                let edge = EdgeRef {
-                    edge_type: rel.edge_type,
-                    other,
-                    id: rel.id,
-                };
                 if expand.to.bound && row[expand.to.slot] != Val::Node(other) {
                     continue;
                 }
@@ -3212,7 +3223,6 @@ fn expand_from(
                 }
                 let mut next_row = row.clone();
                 next_row[expand.to.slot] = Val::Node(other);
-                let _ = (edge, cf);
                 return next(next_row);
             }
         }
@@ -3308,173 +3318,6 @@ fn var_length(
             result
         },
     )
-}
-
-/// A pattern predicate: anchored on its first bound node (or a label scan).
-pub(super) fn pattern_exists(
-    ctx: &Context<'_, '_>,
-    row: &[Val],
-    pattern: &Pattern,
-) -> Result<bool, ExecError> {
-    let chain: Vec<&NodePat> = std::iter::once(&pattern.start)
-        .chain(pattern.hops.iter().map(|(_, n)| n))
-        .collect();
-    let bound = |pat: &NodePat| -> Option<NodeId> {
-        let slot = ctx.vars.slot(pat.var.as_deref()?)?;
-        match row.get(slot)? {
-            Val::Node(id) => Some(*id),
-            _ => None,
-        }
-    };
-    let node_matches = |pat: &NodePat, id: NodeId| -> Result<bool, ExecError> {
-        if let Some(existing) = bound(pat) {
-            if existing != id {
-                return Ok(false);
-            }
-        }
-        let step = NodeStep {
-            slot: 0,
-            bound: bound(pat).is_some(),
-            labels: pat.labels.clone(),
-            props: pat.props.clone(),
-            access: Access::Bound,
-            prefetch: Default::default(),
-        };
-        node_ok(ctx, &step, id, row)
-    };
-    let types = |rel: &RelPat| -> Result<Vec<brainwire_core::ids::EdgeTypeId>, ExecError> {
-        Ok(rel
-            .types
-            .iter()
-            .filter_map(|name| ctx.catalog.edge_type(name).map(|t| t.id))
-            .collect())
-    };
-    // Walk the chain left to right from a known start node.
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        ctx: &Context<'_, '_>,
-        row: &[Val],
-        pattern: &Pattern,
-        hop: usize,
-        current: NodeId,
-        used: &mut Vec<Relationship>,
-        node_matches: &dyn Fn(&NodePat, NodeId) -> Result<bool, ExecError>,
-        types: &dyn Fn(&RelPat) -> Result<Vec<brainwire_core::ids::EdgeTypeId>, ExecError>,
-    ) -> Result<bool, ExecError> {
-        let Some((rel, end)) = pattern.hops.get(hop) else {
-            return Ok(true);
-        };
-        let (min, max) = rel.length.unwrap_or((1, Some(1)));
-        let edge_types = types(rel)?;
-        let mut found = false;
-        let mut frontier = vec![(current, 0u32, used.len())];
-        while let Some((node, depth, _)) = frontier.pop() {
-            if depth >= min
-                && node_matches(end, node)?
-                && walk(ctx, row, pattern, hop + 1, node, used, node_matches, types)?
-            {
-                found = true;
-                break;
-            }
-            if (!rel.types.is_empty() && edge_types.is_empty())
-                || max.is_some_and(|m| depth >= m)
-                || depth > 64
-            {
-                continue;
-            }
-            let mut next = vec![];
-            let result = adjacency(ctx, node, rel.direction, &edge_types, &mut |edge, cf| {
-                let r = relationship(node, &edge, cf);
-                if used.contains(&r) {
-                    return Ok(());
-                }
-                if ctx.visibility.is_some() && !graph::visible(ctx, edge.other)? {
-                    return Ok(());
-                }
-                if !rel_props_ok(ctx, &rel.props, &r, row)? {
-                    return Ok(());
-                }
-                next.push((edge.other, r));
-                Ok(())
-            });
-            finish(result)?;
-            for (other, r) in next {
-                used.push(r);
-                frontier.push((other, depth + 1, used.len()));
-            }
-        }
-        Ok(found)
-    }
-    let mut used = vec![];
-    if let Some(start) = bound(chain[0]) {
-        return Ok(node_matches(chain[0], start)?
-            && walk(
-                ctx,
-                row,
-                pattern,
-                0,
-                start,
-                &mut used,
-                &node_matches,
-                &types,
-            )?);
-    }
-    // Anchor on the far end when only it is bound: reverse a one-hop pattern.
-    if pattern.hops.len() == 1 {
-        if let Some(end) = bound(chain[1]) {
-            let (rel, _) = &pattern.hops[0];
-            let reversed = Pattern {
-                path: None,
-                start: chain[1].clone(),
-                hops: vec![(
-                    RelPat {
-                        direction: match rel.direction {
-                            Direction::Out => Direction::In,
-                            Direction::In => Direction::Out,
-                            Direction::Both => Direction::Both,
-                        },
-                        ..rel.clone()
-                    },
-                    chain[0].clone(),
-                )],
-            };
-            return walk(
-                ctx,
-                row,
-                &reversed,
-                0,
-                end,
-                &mut used,
-                &node_matches,
-                &types,
-            );
-        }
-    }
-    let mut found = false;
-    let label_types: Vec<_> = match chain[0].labels.first() {
-        Some(label) => ctx
-            .catalog
-            .node_type(label)
-            .map(|t| vec![t.id])
-            .unwrap_or_default(),
-        None => ctx.catalog.node_types.iter().map(|t| t.id).collect(),
-    };
-    for ty in label_types {
-        let result = store::visit_nodes_of_type::<Flow>(ctx.txn, ty, |id| {
-            if node_matches(chain[0], id)?
-                && walk(ctx, row, pattern, 0, id, &mut vec![], &node_matches, &types)?
-            {
-                found = true;
-                return Err(Flow::Stop);
-            }
-            Ok(())
-        });
-        finish(result)?;
-        if found {
-            break;
-        }
-    }
-    Ok(found)
 }
 
 #[cfg(test)]

@@ -109,6 +109,12 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
                 put_value(out, item);
             }
         }
+        // Every writer refuses these first; the row format has no tag for them, so one that
+        // slipped through is kept as the ISO text the refusal asks for.
+        Value::Temporal(t) => {
+            out.push(T_STR);
+            put_str(out, &t.to_string());
+        }
     }
 }
 

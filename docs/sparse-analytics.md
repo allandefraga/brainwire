@@ -45,8 +45,9 @@ This returns the source, intermediate nodes and target in path order. Equal-hop
 ties use stable CSR neighbor order. Source equal to target returns one node;
 unreachable returns no rows; unknown endpoints are errors. The path is
 unweighted, rejects `weightProperty` and builds the full bounded projection.
-It is a Brainwire procedure, not Cypher's `shortestPath()` pattern syntax or
-weighted Dijkstra.
+It is a Brainwire procedure, not weighted Dijkstra. Cypher's
+[`shortestPath()`](local-cypher.md) returns a path with its relationships and
+reads no projection.
 
 ## Discover connected groups
 

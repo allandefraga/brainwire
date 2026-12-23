@@ -35,6 +35,10 @@ use brainwire_core::value::Value;
 use crate::ast::*;
 use crate::lexer::{tokenize, Spanned, Tok};
 
+mod subquery;
+pub use subquery::MAX_SUBQUERY_NESTING;
+pub(crate) use subquery::PATH_VAR;
+
 /// Parentheses, lists, maps and function arguments may nest this
 /// many levels deep before parsing gives up; see the module docs.
 const MAX_NESTING: usize = 64;
@@ -46,6 +50,34 @@ pub const MAX_EXPR_DEPTH: usize = 1024;
 
 /// Upper bound accepted for a variable-length relationship.
 pub const MAX_VAR_LENGTH: u32 = 64;
+
+/// `a < b < c` as `a < b AND b < c`, which the index choice and the push-down read, when every
+/// middle operand is a name, a constant or a property of a name. Any other middle stays in the
+/// chain: written twice at each nesting level it would double the tree every time.
+#[inline(never)]
+fn split_chain(chain: Expr) -> Expr {
+    let plain = |e: &Expr| match e {
+        Expr::Var(_) | Expr::Param(_) | Expr::Literal(_) => true,
+        Expr::Prop(base, _) => matches!(**base, Expr::Var(_)),
+        _ => false,
+    };
+    let Expr::Chain(first, rest) = chain else {
+        return chain;
+    };
+    if !rest[..rest.len() - 1].iter().all(|(_, e)| plain(e)) {
+        return Expr::Chain(first, rest);
+    }
+    let mut left = *first;
+    let mut pairs = vec![];
+    for (op, right) in rest {
+        pairs.push(Expr::Cmp(Box::new(left), op, Box::new(right.clone())));
+        left = right;
+    }
+    pairs
+        .into_iter()
+        .reduce(|a, b| Expr::And(Box::new(a), Box::new(b)))
+        .expect("a chain has a comparison")
+}
 
 struct ParsedExpr {
     expr: Expr,
@@ -74,17 +106,11 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
         toks,
         pos: 0,
         depth: 0,
+        alts: None,
+        subqueries: 0,
+        deepest: 0,
     };
-    let clauses = p.parse_part()?;
-    let mut unions = Vec::new();
-    while p.check_keyword("UNION") {
-        p.advance();
-        let all = p.check_keyword("ALL");
-        if all {
-            p.advance();
-        }
-        unions.push((all, p.parse_part()?));
-    }
+    let Query { clauses, unions } = p.parse_union()?;
     if p.check(&Tok::Semicolon) {
         p.advance();
     }
@@ -111,6 +137,14 @@ struct Parser<'a> {
     /// Bracket-only nesting depth (parens/list/map/function args), capped at
     /// `MAX_NESTING`. Bounds the parser's own recursion.
     depth: usize,
+    /// Inside a MATCH pattern: label alternatives `(n:A|B)` met so far, as `(variable, labels)`.
+    /// `None` elsewhere, where they are refused.
+    alts: Option<Vec<(String, Vec<String>)>>,
+    /// Subqueries open at the cursor.
+    subqueries: usize,
+    /// Depth of the deepest expression a clause or a pattern held so far: what a subquery
+    /// adds to the depth of the expression around it.
+    deepest: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -252,9 +286,23 @@ impl<'a> Parser<'a> {
 
     // -- clauses ------------------------------------------------------------
 
+    fn parse_union(&mut self) -> Result<Query, ParseError> {
+        let clauses = self.parse_part()?;
+        let mut unions = Vec::new();
+        while self.eat_keyword("UNION") {
+            let all = self.eat_keyword("ALL");
+            unions.push((all, self.parse_part()?));
+        }
+        Ok(Query { clauses, unions })
+    }
+
     fn parse_part(&mut self) -> Result<Vec<Clause>, ParseError> {
         let mut clauses = Vec::new();
-        while !self.is_eof() && !self.check(&Tok::Semicolon) && !self.check_keyword("UNION") {
+        while !self.is_eof()
+            && !self.check(&Tok::Semicolon)
+            && !self.check_keyword("UNION")
+            && !(self.subqueries > 0 && self.check(&Tok::RBrace))
+        {
             clauses.push(self.parse_clause()?);
         }
         if clauses.is_empty() {
@@ -317,12 +365,33 @@ impl<'a> Parser<'a> {
 
     fn parse_match(&mut self, optional: bool) -> Result<Clause, ParseError> {
         self.advance(); // MATCH
-        let patterns = self.parse_patterns()?;
-        let where_ = if self.eat_keyword("WHERE") {
+        self.parse_match_body(optional)
+    }
+
+    /// `pattern [, pattern] [WHERE expr]`.
+    fn parse_match_body(&mut self, optional: bool) -> Result<Clause, ParseError> {
+        // A subquery inside a property map has alternatives of its own.
+        let outer = self.alts.replace(vec![]);
+        let patterns = self.parse_patterns();
+        let alts = std::mem::replace(&mut self.alts, outer).unwrap_or_default();
+        let patterns = patterns?;
+        let mut where_ = if self.eat_keyword("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
         };
+        // `(n:A|B)` is `(n) WHERE n:A OR n:B`; a node has one label, so this is exact.
+        for (var, labels) in alts {
+            let any = labels
+                .into_iter()
+                .map(|l| Expr::HasLabels(Box::new(Expr::Var(var.clone())), vec![l]))
+                .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
+                .expect("at least two alternatives");
+            where_ = Some(match where_ {
+                Some(w) => Expr::And(Box::new(any), Box::new(w)),
+                None => any,
+            });
+        }
         Ok(Clause::Match {
             optional,
             patterns,
@@ -341,8 +410,8 @@ impl<'a> Parser<'a> {
 
     fn parse_call(&mut self) -> Result<Clause, ParseError> {
         self.advance();
-        if self.check(&Tok::LBrace) {
-            return Err(self.error_here("not supported yet: CALL subqueries"));
+        if matches!(self.peek(), Tok::LBrace | Tok::LParen) {
+            return self.parse_call_subquery();
         }
         let mut parts = vec![self.expect_ident("a procedure name")?];
         while self.check(&Tok::Dot) {
@@ -365,7 +434,7 @@ impl<'a> Parser<'a> {
         }
         let (yields, where_) = self.parse_yield()?;
         Ok(Clause::Call {
-            name: parts.join("."),
+            name: crate::procnames::canonical(parts.join(".")),
             args,
             yields,
             where_,
@@ -835,10 +904,14 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        if self.check_keyword("shortestPath") || self.check_keyword("allShortestPaths") {
-            return Err(self.error_here(
-                "not supported yet: shortestPath patterns; use CALL graph.shortestPath",
-            ));
+        for (name, shortest) in [
+            ("shortestPath", Shortest::One),
+            ("allShortestPaths", Shortest::All),
+        ] {
+            if self.eat_keyword(name) {
+                let pattern = self.parse_shortest_pattern(shortest)?;
+                return Ok(Pattern { path, ..pattern });
+            }
         }
         let start = self.parse_node()?;
         let mut hops = vec![];
@@ -847,7 +920,12 @@ impl<'a> Parser<'a> {
             let end = self.parse_node()?;
             hops.push((rel, end));
         }
-        Ok(Pattern { path, start, hops })
+        Ok(Pattern {
+            path,
+            shortest: None,
+            start,
+            hops,
+        })
     }
 
     fn at_rel_start(&self) -> bool {
@@ -857,8 +935,28 @@ impl<'a> Parser<'a> {
     fn parse_node(&mut self) -> Result<NodePat, ParseError> {
         self.with_nesting(|p| {
             p.expect(Tok::LParen, "'('")?;
-            let var = p.try_var();
-            let labels = p.parse_labels()?;
+            let mut var = p.try_var();
+            let mut labels = p.parse_labels()?;
+            if p.check(&Tok::Pipe) {
+                let mut alternatives = std::mem::take(&mut labels);
+                while p.check(&Tok::Pipe) {
+                    p.advance();
+                    if p.check(&Tok::Colon) {
+                        p.advance();
+                    }
+                    alternatives.push(p.expect_ident("a label")?);
+                }
+                // The position names it: one name in two patterns would join them.
+                let at = p.current_span().0;
+                let Some(alts) = p.alts.as_mut() else {
+                    return Err(p.error_here("label alternatives are only supported in MATCH"));
+                };
+                if alternatives.len() < 2 {
+                    return Err(p.error_here("expected a label after '|'"));
+                }
+                let name = var.get_or_insert_with(|| format!(" alt{at}")).clone();
+                alts.push((name, alternatives));
+            }
             let props = p.parse_optional_map()?;
             p.expect(Tok::RParen, "')'")?;
             Ok(NodePat { var, labels, props })
@@ -963,7 +1061,9 @@ impl<'a> Parser<'a> {
 
     fn parse_optional_map(&mut self) -> Result<Vec<(String, Expr)>, ParseError> {
         if self.check(&Tok::LBrace) {
-            Ok(self.parse_map()?.0)
+            let (items, depth) = self.parse_map()?;
+            self.deepest = self.deepest.max(depth);
+            Ok(items)
         } else if self.check(&Tok::Dollar) {
             Err(self.error_here(
                 "not supported yet: a parameter map in a pattern; use {key: $param.key}",
@@ -1009,7 +1109,9 @@ impl<'a> Parser<'a> {
     // -- expressions ------------------------------------------------------
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
-        Ok(self.parse_expr_depth()?.expr)
+        let parsed = self.parse_expr_depth()?;
+        self.deepest = self.deepest.max(parsed.depth);
+        Ok(parsed.expr)
     }
 
     fn parse_expr_depth(&mut self) -> Result<ParsedExpr, ParseError> {
@@ -1076,8 +1178,29 @@ impl<'a> Parser<'a> {
 
     fn parse_cmp(&mut self) -> Result<ParsedExpr, ParseError> {
         let mut left = self.parse_additive()?;
+        // Whether `left` is a comparison the next operator continues (`a < b < c`).
+        let mut linked = false;
         loop {
             let offset = self.current_span().0;
+            let op = match self.peek() {
+                Tok::Eq => Some(CmpOp::Eq),
+                Tok::Ne => Some(CmpOp::Ne),
+                Tok::Lt => Some(CmpOp::Lt),
+                Tok::Le => Some(CmpOp::Le),
+                Tok::Gt => Some(CmpOp::Gt),
+                Tok::Ge => Some(CmpOp::Ge),
+                _ => None,
+            };
+            if let Some(op) = op {
+                self.advance();
+                let right = self.parse_additive()?;
+                left = self.link(left, linked, op, right, offset)?;
+                linked = true;
+                continue;
+            }
+            if std::mem::take(&mut linked) {
+                left.expr = split_chain(left.expr);
+            }
             if self.check_keyword("IS") {
                 self.advance();
                 let negated = self.eat_keyword("NOT");
@@ -1133,28 +1256,52 @@ impl<'a> Parser<'a> {
                 )?;
                 continue;
             }
-            let op = match self.peek() {
-                Tok::Eq => CmpOp::Eq,
-                Tok::Ne => CmpOp::Ne,
-                Tok::Lt => CmpOp::Lt,
-                Tok::Le => CmpOp::Le,
-                Tok::Gt => CmpOp::Gt,
-                Tok::Ge => CmpOp::Ge,
-                _ => return Ok(left),
-            };
-            self.advance();
-            let right = self.parse_additive()?;
-            left = self.wrap(
-                &[left.depth, right.depth],
-                offset,
-                Expr::Cmp(Box::new(left.expr), op, Box::new(right.expr)),
-            )?;
+            return Ok(left);
         }
+    }
+
+    /// One comparison, or one more link of the chain in `left`. Out of line: this runs inside
+    /// the recursive descent, whose frames must stay small.
+    #[inline(never)]
+    fn link(
+        &self,
+        left: ParsedExpr,
+        linked: bool,
+        op: CmpOp,
+        right: ParsedExpr,
+        offset: usize,
+    ) -> Result<ParsedExpr, ParseError> {
+        let depths = [left.depth, right.depth];
+        let expr = match left.expr {
+            Expr::Cmp(a, first, b) if linked => Expr::Chain(a, vec![(first, *b), (op, right.expr)]),
+            Expr::Chain(a, mut rest) if linked => {
+                rest.push((op, right.expr));
+                Expr::Chain(a, rest)
+            }
+            left => Expr::Cmp(Box::new(left), op, Box::new(right.expr)),
+        };
+        self.wrap(&depths, offset, expr)
     }
 
     fn parse_additive(&mut self) -> Result<ParsedExpr, ParseError> {
         let mut left = self.parse_multiplicative()?;
         loop {
+            if self.check(&Tok::Pipe) && self.peek_at(1) == Some(&Tok::Pipe) {
+                let offset = self.current_span().0;
+                self.advance();
+                self.advance();
+                let right = self.parse_multiplicative()?;
+                left = self.wrap(
+                    &[left.depth, right.depth],
+                    offset,
+                    Expr::Call {
+                        name: "||".into(),
+                        distinct: false,
+                        args: vec![left.expr, right.expr],
+                    },
+                )?;
+                continue;
+            }
             let op = match self.peek() {
                 Tok::Plus => ArithOp::Add,
                 Tok::Minus => ArithOp::Sub,
@@ -1342,7 +1489,10 @@ impl<'a> Parser<'a> {
             }
             Tok::LParen => {
                 if let Some(pattern) = self.try_pattern_predicate()? {
-                    return Ok(ParsedExpr::leaf(Expr::Exists(Box::new(pattern))));
+                    return Ok(ParsedExpr::leaf(Expr::Exists(
+                        Box::new(pattern),
+                        SubqueryId(start),
+                    )));
                 }
                 self.with_nesting(|p| {
                     p.expect(Tok::LParen, "'('")?;
@@ -1382,6 +1532,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_list_or_comprehension(&mut self, start: usize) -> Result<ParsedExpr, ParseError> {
+        if self.at_pattern_comprehension() {
+            return self.parse_pattern_comprehension(start);
+        }
         let comprehension = matches!(self.peek_at(1), Some(Tok::Ident(_) | Tok::QuotedIdent(_)))
             && matches!(self.peek_at(2), Some(Tok::Ident(kw)) if kw.eq_ignore_ascii_case("IN"));
         self.with_nesting(|p| {
@@ -1455,6 +1608,9 @@ impl<'a> Parser<'a> {
             "CASE" => return self.parse_case(start),
             _ => {}
         }
+        if let Some(kind) = self.subquery_kind(&upper) {
+            return self.parse_subquery_expr(start, kind);
+        }
         // Namespaced function names: `a.b(...)`.
         let mut ahead = 1;
         let mut qualified = name.clone();
@@ -1471,6 +1627,11 @@ impl<'a> Parser<'a> {
         if self.peek_at(ahead) == Some(&Tok::LParen) {
             for _ in 0..ahead {
                 self.advance();
+            }
+            match upper.as_str() {
+                "SHORTESTPATH" => return self.parse_shortest_expr(start, Shortest::One),
+                "ALLSHORTESTPATHS" => return self.parse_shortest_expr(start, Shortest::All),
+                _ => {}
             }
             return self.parse_function(start, qualified.to_ascii_lowercase());
         }
@@ -1574,7 +1735,10 @@ impl<'a> Parser<'a> {
                 "exists" if p.check(&Tok::LParen) => {
                     if let Some(pattern) = p.try_pattern_predicate()? {
                         p.expect(Tok::RParen, "')'")?;
-                        return Ok(ParsedExpr::leaf(Expr::Exists(Box::new(pattern))));
+                        return Ok(ParsedExpr::leaf(Expr::Exists(
+                            Box::new(pattern),
+                            SubqueryId(start),
+                        )));
                     }
                 }
                 "all" | "any" | "none" | "single" => {
@@ -1728,6 +1892,7 @@ mod tests {
             q.clauses,
             vec![Clause::Create(vec![Pattern {
                 path: None,
+                shortest: None,
                 start: NodePat {
                     var: Some("c".into()),
                     labels: vec!["Customer".into()],
@@ -1924,8 +2089,8 @@ mod tests {
         else {
             panic!()
         };
-        assert!(matches!(a.as_ref(), Expr::Exists(_)));
-        assert!(matches!(b.as_ref(), Expr::Exists(_)));
+        assert!(matches!(a.as_ref(), Expr::Exists(..)));
+        assert!(matches!(b.as_ref(), Expr::Exists(..)));
         let items = &only_return(&q).items;
         assert!(
             matches!(&items[0].expr, Expr::Call { name, distinct: true, .. } if name == "count")
@@ -2347,6 +2512,7 @@ mod tests {
             q.clauses,
             vec![Clause::Create(vec![Pattern {
                 path: None,
+                shortest: None,
                 start: NodePat {
                     var: None,
                     labels: vec![],

@@ -924,14 +924,23 @@ pub(super) struct Budget<'a> {
     limit: usize,
     used: Cell<usize>,
     retained: Cell<usize>,
+    /// The part of `retained` that optional caches hold: they outlive the operator that fills them.
+    cached: Cell<usize>,
     peak: Cell<usize>,
     reservation: Option<std::borrow::Cow<'a, Reservation>>,
     deadline: Cell<Option<Instant>>,
     ticks: Cell<u32>,
     regex_cache: RefCell<RegexCache>,
+    /// The last unanchored pattern `string.matchRegEx` / `replaceRegEx` compiled: one slot, so the
+    /// pattern of the previous row is reused. It holds at most one program (`REGEX_PROGRAM_BYTES`).
+    /// The last pattern a `string.*RegEx` function used, with the bytes retained for it.
+    search_regex: RefCell<Option<(String, regex_automata::meta::Regex, usize)>>,
     cancellation: RefCell<Option<Arc<AtomicBool>>>,
     /// What is left of this RUN's wait for memory.
     patience: Cell<Duration>,
+    /// The instant `date()` and `datetime()` show, one for the whole query: seconds and
+    /// nanoseconds since the epoch. It lives here because every worker's budget is a fork.
+    clock: (i64, u32),
 }
 impl<'a> Budget<'a> {
     pub fn new(limits: ExecutionLimits, reservation: Option<&'a Reservation>) -> Self {
@@ -939,6 +948,7 @@ impl<'a> Budget<'a> {
             limit: limits.memory_bytes,
             used: Cell::new(0),
             retained: Cell::new(0),
+            cached: Cell::new(0),
             peak: Cell::new(0),
             reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(
@@ -948,13 +958,18 @@ impl<'a> Budget<'a> {
             ),
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
+            search_regex: RefCell::new(None),
             cancellation: RefCell::new(None),
             patience: Cell::new(
                 reservation
                     .and_then(|reservation| reservation.pool.patience())
                     .unwrap_or_default(),
             ),
+            clock: super::temporal::wall_clock(),
         }
+    }
+    pub(super) fn clock(&self) -> (i64, u32) {
+        self.clock
     }
     /// A budget that owns its reservation, for executors outside this crate.
     fn owned(limits: ExecutionLimits, reservation: Reservation) -> Budget<'static> {
@@ -1029,6 +1044,7 @@ impl<'a> Budget<'a> {
         {
             drop(regex);
             drop(pattern);
+            self.cached.set(self.cached.get().saturating_sub(credit));
             self.retained.set(
                 self.retained
                     .get()
@@ -1037,6 +1053,33 @@ impl<'a> Budget<'a> {
             );
         }
         None
+    }
+    pub fn cached_search_regex(&self, pattern: &str) -> Option<regex_automata::meta::Regex> {
+        let slot = self.search_regex.borrow();
+        slot.as_ref()
+            .filter(|(p, _, _)| p == pattern)
+            .map(|(_, r, _)| r.clone())
+    }
+    /// `credit` is what [`Self::try_retain_cache`] admitted for it.
+    pub fn store_search_regex(
+        &self,
+        pattern: &str,
+        regex: &regex_automata::meta::Regex,
+        credit: usize,
+    ) {
+        self.drop_search_regex();
+        *self.search_regex.borrow_mut() = Some((pattern.to_owned(), regex.clone(), credit));
+    }
+    pub fn drop_search_regex(&self) {
+        if let Some((_, regex, credit)) = self.search_regex.take() {
+            drop(regex);
+            self.release_cache(credit);
+        }
+    }
+    /// Whether `=~` holds this pattern compiled. Unlike [`Self::cached_regex_match`], another
+    /// pattern keeps its place.
+    pub fn holds_regex(&self, pattern: &str) -> bool {
+        matches!(&*self.regex_cache.borrow(), RegexCache::Cached { pattern: p, .. } if p == pattern)
     }
     pub fn regex_cache_empty(&self) -> bool {
         matches!(*self.regex_cache.borrow(), RegexCache::Empty)
@@ -1152,6 +1195,7 @@ impl<'a> Budget<'a> {
             }
         }
         self.retained.set(retained.expect("checked above"));
+        self.cached.set(self.cached.get().saturating_add(growth));
         self.peak.set(self.peak.get().max(attempted));
         Ok(true)
     }
@@ -1235,6 +1279,15 @@ impl<'a> Budget<'a> {
     pub fn release(&self, bytes: usize) {
         self.retained.set(self.retained.get().saturating_sub(bytes));
     }
+    /// [`Self::release`] for bytes [`Self::try_retain_cache`] admitted.
+    pub fn release_cache(&self, bytes: usize) {
+        self.cached.set(self.cached.get().saturating_sub(bytes));
+        self.release(bytes);
+    }
+    /// Bytes operators retained, without the caches.
+    pub(super) fn working(&self) -> usize {
+        self.retained.get().saturating_sub(self.cached.get())
+    }
     /// Restore only temporary accounting when this row leaves the pipeline.
     /// Output rows and eager collections use `retain` and survive this scope.
     pub fn scope(&self) -> Scope<'_> {
@@ -1254,13 +1307,16 @@ impl<'a> Budget<'a> {
             limit: self.remaining() / parts.max(1),
             used: Cell::new(0),
             retained: Cell::new(0),
+            cached: Cell::new(0),
             peak: Cell::new(0),
             reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(self.deadline.get()),
             ticks: Cell::new(0),
             regex_cache: RefCell::new(RegexCache::Empty),
+            search_regex: RefCell::new(None),
             cancellation: RefCell::new(self.cancellation.borrow().clone()),
             patience: Cell::new(self.patience.get()),
+            clock: self.clock,
         }
     }
     /// Bytes retained so far (kept beyond the current row).
@@ -1328,13 +1384,6 @@ impl<'a> Budget<'a> {
                     .as_deref()
                     .map_or(0, Reservation::output_bytes),
             )
-    }
-    pub fn bindings(&self, row: &Bindings) -> Result<(), ExecError> {
-        self.charge(row.iter().fold(size_of::<Bindings>(), |sum, (key, value)| {
-            sum.saturating_add(128)
-                .saturating_add(key.len())
-                .saturating_add(value.bytes())
-        }))
     }
     /// Transient charge for one slot row.
     pub fn row(&self, row: &[super::val::Val]) -> Result<(), ExecError> {
