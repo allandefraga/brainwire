@@ -60,7 +60,7 @@ flowchart TB
     subgraph C["block cache: memory.cache (1/4)"]
       MT["memtables: memory.memtables (1/16)"]
     end
-    Q["query pool: memory.query (1/8)"]
+    Q["query pool: memory.query (1/4)"]
     I["Bolt ingress: memory.ingress (1/8, max 512 MiB)"]
     V["virtual DuckDB: memory.virtual (opt-in)"]
     O["everything else: allocator, threads, native libraries"]

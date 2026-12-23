@@ -135,7 +135,7 @@ caches what is hot. Use these settings as a starting point and test them with yo
 | --- | --- | --- |
 | `memory.cache` | 1–2 GiB (default caps at 2 GiB) | index and filter partitions plus hot data blocks; long scans bypass it |
 | `memory.memtables` | 128–256 MiB (default caps at 256 MiB) | charged inside the cache; larger only speeds bulk writes |
-| `memory.query` | 1/8 of the container | per-query allocation pool; large sorts, group-bys and DISTINCT spill to disk above it (`server.query_spill_mib`) |
+| `memory.query` | 1/4 of the container | per-query allocation pool; large sorts, group-bys and DISTINCT spill to disk above it (`server.query_spill_mib`) |
 | `memory.limit` | 90% of the container (detected) | above 80% the server sheds the cache and purges the allocator every second |
 | container memory | 4–8 GiB for the process, plus what you want as page cache | the page cache is what makes a disk-bound store fast |
 | disk | local NVMe, at least 2x the store for compaction headroom | the last level holds about 90% of the data |

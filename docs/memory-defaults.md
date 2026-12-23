@@ -15,14 +15,15 @@ be inspected. On macOS, physical host memory comes from `hw.memsize`.
 
 | Effective memory | Cache | Memtables (inside cache) | Query reservations | Bolt ingress | Accounted total |
 | --- | --- | --- | --- | --- | --- |
-| 1 GiB | 256 MiB | 64 MiB | 128 MiB | 128 MiB | 512 MiB |
-| 2 GiB | 512 MiB | 128 MiB | 256 MiB | 256 MiB | 1 GiB |
-| 4 GiB | 1 GiB | 256 MiB | 512 MiB | 512 MiB | 2 GiB |
-| 16 GiB container | 4 GiB | 256 MiB | 2 GiB | 512 MiB | 6.5 GiB |
+| 1 GiB | 256 MiB | 64 MiB | 256 MiB | 128 MiB | 640 MiB |
+| 2 GiB | 512 MiB | 128 MiB | 512 MiB | 256 MiB | 1.25 GiB |
+| 4 GiB | 1 GiB | 256 MiB | 1 GiB | 512 MiB | 2.5 GiB |
+| 16 GiB container | 4 GiB | 256 MiB | 4 GiB | 512 MiB | 8.5 GiB |
 | 16 GiB host, no container limit | 2 GiB | 256 MiB | 2 GiB | 512 MiB | 4.5 GiB |
 
-Cache uses one quarter of detected memory, query reservations one eighth, and
-memtables one sixteenth, at most 256 MiB. A container limit is memory given to
+Cache uses one quarter of detected memory, query reservations one quarter of a
+container limit (one eighth of a host's physical memory), and memtables one
+sixteenth, at most 256 MiB. A container limit is memory given to
 Brainwire, so the cache follows it. Without one, detection finds the physical
 memory of a host other processes share, and the cache stops at 2 GiB: a store
 larger than memory is read through the operating system's page cache, which
@@ -31,7 +32,7 @@ holds the compressed table files, and the process stays small
 2 GiB / 256 MiB. Explicit values are never capped. **Memtables are charged inside the cache**: do not add
 them again when summing the budgets. Bolt ingress defaults to one eighth,
 capped at 512 MiB. For the 1/2/4 GiB examples, cache + query + ingress budgets
-total half of detected capacity; the ingress cap lowers that fraction on larger
+total five eighths of the container limit; the ingress cap lowers that fraction on larger
 hosts. The remaining capacity is not measured free memory or proven workload
 headroom. TOML overrides defaults per field; environment overrides TOML per
 field. `config show` identifies the detected source, file or environment variable.
@@ -62,6 +63,16 @@ resulting sizes.
 docker run --memory 3g --env BRAINWIRE_MEMORY_CACHE=40% \
   --env BRAINWIRE_MEMORY_QUERY=25% ...   # 1228 MiB and 768 MiB
 ```
+
+**Why queries got more and the cache did not.** Measured on v0.45.0 with explicit
+budgets, no swap, every answer checked. With 1M nodes and up to 32 clients, a quarter
+for queries (beside a larger cache) cut refused queries from 65 to 22 at 512 MiB and
+from 23 to 0 at 1 GiB. With 6M nodes and more than 2 GiB of tables in a 2 GiB
+container, killed four times during writes, three splits kept every acknowledged write
+and had no OOM kill; a 40% cache only used more memory (anonymous peak 1,507 MiB,
+against 1,407 with 25% for cache and queries and 1,130 with 1/8 for queries). Heavy
+stored and virtual reads together peaked near 1,440 MiB of 2 GiB, also without an OOM
+kill. One run each: they show that the split holds, not how much faster it is.
 
 `memory.total` (`BRAINWIRE_MEMORY_TOTAL`) is the one-knob alternative to
 detection: every budget left unset becomes a share of it (cache 1/4,

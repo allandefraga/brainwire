@@ -508,7 +508,9 @@ fn load_with_limit(
         let cap = if shared { LIGHT_CACHE } else { u64::MAX };
         config.memory.cache = ByteSize((limit.bytes / 4).min(cap));
         config.memory.memtables = ByteSize((limit.bytes / 16).min(LIGHT_MEMTABLES));
-        config.memory.query = ByteSize(limit.bytes / 8);
+        // Queries get a quarter of a container. `memory.total` keeps an eighth: its parts must
+        // add up, and a larger one would refuse configurations that start today.
+        config.memory.query = ByteSize(limit.bytes / if shared { 8 } else { 4 });
         config.memory.ingress = ByteSize((limit.bytes / 8).min(512 << 20));
         config.memory.limit = ByteSize(limit.bytes / 10 * 9);
         // Each virtual graph's DuckDB: never more than a quarter of a small container.
@@ -1796,7 +1798,7 @@ mod tests {
         let loaded = load_with_limit(None, &env(&[]), limit(1 << 30)).unwrap();
         let summary = memory_budget_summary(&loaded);
         assert!(
-            summary.contains("configured_budget_bytes=536870912"),
+            summary.contains("configured_budget_bytes=671088640"),
             "{summary}"
         );
         assert!(
@@ -1933,17 +1935,19 @@ mod tests {
             assert_eq!(loaded.config.memory.cache.0, gib << 28);
             // Nothing the budgets add up to reaches the admission threshold (95% of 90%).
             let m = &loaded.config.memory;
-            assert!(m.cache.0 + m.query.0 + m.ingress.0 <= (gib << 30) / 2);
+            assert!(m.cache.0 + m.query.0 + m.ingress.0 <= (gib << 30) / 8 * 5);
             let host = memory_defaults::MemoryLimit {
                 kind: memory_defaults::MemoryCapacityKind::HostPhysical,
                 ..limit(gib << 30).unwrap()
             };
             let host = load_with_limit(None, &env(&[]), Some(host)).unwrap();
             assert_eq!(host.config.memory.cache.0, (gib << 28).min(LIGHT_CACHE));
+            assert_eq!(host.config.memory.query.0, gib << 27);
             let total = env(&[("BRAINWIRE_MEMORY_TOTAL", &format!("{gib}GiB"))]);
             let total = load_with_limit(None, &total, limit(gib << 30)).unwrap();
             assert_eq!(total.config.memory.cache.0, gib << 28);
-            assert_eq!(loaded.config.memory.query.0, gib << 27);
+            assert_eq!(total.config.memory.query.0, gib << 27);
+            assert_eq!(loaded.config.memory.query.0, gib << 28);
             assert_eq!(
                 loaded.config.memory.memtables.0,
                 (gib << 26).min(LIGHT_MEMTABLES)
@@ -2190,7 +2194,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.config.memory.cache.0, 1 << 30);
-        assert_eq!(loaded.config.memory.query.0, 128 << 20);
+        assert_eq!(loaded.config.memory.query.0, 256 << 20);
         assert_eq!(loaded.config.memory.memtables.0, 64 << 20);
         assert!(matches!(loaded.sources["memory.cache"], Source::Env(_)));
         assert!(matches!(

@@ -5,6 +5,10 @@
 - **Memory budgets as percentages.** `memory.cache`, `query`, `ingress`, `memtables`,
   `virtual`, `limit` and `total` also take a percentage (`BRAINWIRE_MEMORY_CACHE=40%`) of
   `memory.total`, else of the memory detected, so one setting fits a container of any size.
+- **More memory for queries in a container.** Unset, `memory.query` is now 1/4 of the
+  container limit, not 1/8: fewer heavy queries are refused in small containers. A host with
+  no limit, `memory.total` and explicit budgets keep their values. To keep the old
+  split, set `BRAINWIRE_MEMORY_QUERY=12.5%`.
 
 ## 0.45.0
 

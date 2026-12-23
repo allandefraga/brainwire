@@ -206,7 +206,7 @@ effective value and its source.
 | --- | --- | --- | --- |
 | `memory.cache` | `BRAINWIRE_MEMORY_CACHE` | 1/4 of the container limit; on a host with no limit, 1/4 of its memory up to 2 GiB | RocksDB block cache: data, index and filter blocks of every graph, plus the memtable reservation. Minimum 64 MiB. |
 | `memory.memtables` | `BRAINWIRE_MEMORY_MEMTABLES` | 1/16, at most 256 MiB | RocksDB write buffer manager for every graph. Charged **inside** the cache and must be smaller than it. Also sets the WAL cap. |
-| `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/8 | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
+| `memory.query` | `BRAINWIRE_MEMORY_QUERY` | 1/4 of the container limit; 1/8 on a host with no limit | Shared pool of accounted query reservations (overlays, sorts, aggregations, results). |
 | `memory.ingress` | `BRAINWIRE_MEMORY_INGRESS` | 1/8, at most 512 MiB | Assembled Bolt messages and decoded PackStream storage across all connections. |
 | `memory.limit` | `BRAINWIRE_MEMORY_LIMIT` | 90% of detected memory | Sampled RSS admission threshold (the memory guard). `0` disables it. |
 | `memory.virtual` | `BRAINWIRE_MEMORY_VIRTUAL` | 0 (no shared total) | DuckDB memory every virtual graph and virtual-graph cache build shares (virtual builds). |
