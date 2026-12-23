@@ -19,7 +19,7 @@ use crate::message::{parse_request, Request, Response};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
 use crate::packstream::{unpack_admitted, PackError};
-use crate::session::{AuthMode, EngineError, QueryEngine, Session, State};
+use crate::session::{AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT};
 
 /// Default cap on assembled PackStream payload bytes per Bolt message,
 /// excluding chunk framing and NOOPs. Announced chunks are checked even if
@@ -698,13 +698,45 @@ fn logged_on(state: State) -> bool {
     )
 }
 
-fn ingress_refusal(requested: u64, available: u64) -> EngineError {
+fn ingress_refusal(ingress: &IngressLease, requested: u64, available: u64) -> EngineError {
+    if ingress.hopeless() {
+        return size_refusal(
+            "ingress",
+            requested,
+            available,
+            "message larger than the whole Bolt input memory; request not executed",
+        );
+    }
     EngineError::memory_refused(
         "ingress",
         requested,
         available,
         "shared Bolt input memory budget exhausted; request not executed",
     )
+}
+
+/// The same message is refused every time, so drivers must not repeat it.
+fn size_refusal(reason: &str, requested: u64, available: u64, detail: &str) -> EngineError {
+    EngineError {
+        code: MEMORY_LIMIT.into(),
+        ..EngineError::memory_refused(reason, requested, available, detail)
+    }
+}
+
+/// Why a whole message that arrived cannot become a request, when that is no protocol violation.
+fn decode_refusal(error: PackError, limit: usize) -> Option<EngineError> {
+    match error {
+        PackError::DecodedLimit { needed } => Some(size_refusal(
+            "message_limit",
+            needed as u64,
+            limit as u64,
+            &format!(
+                "the message needs at least {needed} bytes once decoded, over the \
+                 server.max_decoded_message limit of {limit} bytes; request not executed"
+            ),
+        )),
+        _ => None,
+    }
 }
 
 async fn write_refusal<S: AsyncWrite + Unpin, E: QueryEngine>(
@@ -835,8 +867,8 @@ async fn handle_connection_with_ingress<
                 }) if logged_on(session.state()) => {
                     // The reader skips the rest of this message; the session stays usable.
                     waiting = None;
+                    let refusal = ingress_refusal(&ingress, requested, available);
                     drop(std::mem::replace(&mut ingress, ingress_pool.lease()));
-                    let refusal = ingress_refusal(requested, available);
                     if input.signal() == Some(Signal::Reset) {
                         session.interrupt();
                     }
@@ -844,19 +876,19 @@ async fn handle_connection_with_ingress<
                     continue;
                 }
                 Err(error) => {
-                    drop(input);
-                    drop(ingress);
-                    session.close();
                     let refusal = match error {
                         ReadError::IngressExhausted {
                             requested,
                             available,
-                        } => ingress_refusal(requested, available),
+                        } => ingress_refusal(&ingress, requested, available),
                         _ => EngineError {
                             code: "Neo.ClientError.Request.Invalid".into(),
                             message: format!("message larger than {max_message_bytes} bytes"),
                         },
                     };
+                    drop(input);
+                    drop(ingress);
+                    session.close();
                     io_with_deadline(
                         &mut session,
                         authentication_deadline
@@ -891,19 +923,29 @@ async fn handle_connection_with_ingress<
                 }
             };
             waiting = None;
-            if matches!(decoded, Err(PackError::IngressLimit)) && logged_on(session.state()) {
-                input.reader.allow_recovery_message();
+            let full = matches!(decoded, Err(PackError::IngressLimit));
+            let refusal = match &decoded {
+                Err(PackError::IngressLimit) => {
+                    Some(ingress_refusal(&ingress, requested, available))
+                }
+                Err(error) => decode_refusal(*error, limits.max_decoded_message_bytes),
+                Ok(_) => None,
+            };
+            if let Some(refusal) = refusal.filter(|_| logged_on(session.state())) {
+                // The message was read to its end, so the next one can follow.
+                if full {
+                    input.reader.allow_recovery_message();
+                }
                 drop(payload);
                 drop(std::mem::replace(&mut ingress, ingress_pool.lease()));
-                let refusal = ingress_refusal(requested, available);
                 if input.signal() == Some(Signal::Reset) {
                     session.interrupt();
                 }
                 write_refusal(&mut output, &mut session, refusal, limits.io_timeout).await?;
                 continue;
             }
-            if matches!(decoded, Err(PackError::IngressLimit)) {
-                let refusal = ingress_refusal(requested, available);
+            if full {
+                let refusal = ingress_refusal(&ingress, requested, available);
                 drop(payload);
                 drop(input);
                 drop(ingress);
@@ -1300,8 +1342,11 @@ mod tests {
             login(&mut client).await;
             let started = std::time::Instant::now();
             send_batch(&mut client, items).await;
-            let (code, _) = read_failure(&mut client).await;
-            assert_eq!(code, crate::session::MEMORY_REFUSED);
+            let (code, message) = read_failure(&mut client).await;
+            // Drivers do not retry this code: another try ends the same.
+            assert_eq!(code, MEMORY_LIMIT);
+            assert!(message.contains("reason=ingress"), "{message}");
+            assert!(message.contains("available_bytes=532480 "), "{message}");
             assert!(started.elapsed() < WAIT / 4);
             send_request(&mut client, 0x0F, vec![]).await;
             read_success(&mut client).await;
@@ -1319,7 +1364,7 @@ mod tests {
                 assert!(started.elapsed() < WAIT, "RESET must end the wait");
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            Err(ingress_refusal(1, 0))
+            Err(ingress_refusal(&IngressPool::new(1).lease(), 1, 0))
         }
         fn run(
             &mut self,
@@ -2215,7 +2260,7 @@ mod tests {
         // IGNORED for the pipelined PULL, then RESET recovers and work continues.
         send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
         let (code, message) = read_failure(&mut client).await;
-        assert_eq!(code, crate::session::MEMORY_REFUSED);
+        assert_eq!(code, MEMORY_LIMIT);
         assert!(
             message.contains("reason=ingress") && message.contains("rolled_back=true"),
             "{message}"
@@ -2262,7 +2307,7 @@ mod tests {
         )
         .await;
         let (code, _) = read_failure(&mut client).await;
-        assert_eq!(code, crate::session::MEMORY_REFUSED);
+        assert_eq!(code, MEMORY_LIMIT);
         reserved_equals(&pool, 0).await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         // Model another connection taking all of the credit just released by decode.
@@ -3246,6 +3291,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_over_the_decoded_limit_names_it_and_the_session_goes_on() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (server, mut client) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(handle_connection_with_limits_and_timeouts(
+            server,
+            BeginProbe(calls.clone()),
+            1 << 20,
+            2048,
+            AuthMode::AllowAll,
+            WAIT,
+            WAIT,
+        ));
+        login(&mut client).await;
+        send_batch(&mut client, 1000).await;
+        send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
+        let (code, message) = read_failure(&mut client).await;
+        assert_eq!(code, MEMORY_LIMIT);
+        let needed = 1000 * std::mem::size_of::<PackValue>();
+        assert!(message.contains("server.max_decoded_message limit of 2048 bytes"));
+        assert!(message.contains("reason=message_limit"), "{message}");
+        let requested = message.split("requested_bytes=").nth(1).unwrap();
+        let requested: usize = requested.split(' ').next().unwrap().parse().unwrap();
+        assert!((needed..needed + 1024).contains(&requested), "{message}");
+        read_ignored(&mut client).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        send_request(&mut client, 0x0F, vec![]).await;
+        read_success(&mut client).await;
+        send_batch(&mut client, 1).await;
+        read_success(&mut client).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn coalesced_messages_each_have_their_own_payload_limit() {
         let (server, mut client) = tokio::io::duplex(1024);
         let task = tokio::spawn(handle_connection(server, StubEngine, 3, AuthMode::AllowAll));
@@ -3473,63 +3553,49 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn decoded_overbudget_begin_is_fatal_before_engine_and_releases_permit() {
-        for malformed in [false, true] {
-            let (server, mut client) = tokio::io::duplex(1024);
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let permits = Arc::new(Semaphore::new(1));
-            let permit = permits.clone().acquire_owned().await.unwrap();
-            let probe = calls.clone();
-            let task = tokio::spawn(async move {
-                let _permit = permit;
-                handle_connection_with_limits_and_timeouts(
-                    server,
-                    BeginProbe(probe),
-                    4096,
-                    512,
-                    AuthMode::AllowAll,
-                    DEFAULT_HANDSHAKE_TIMEOUT,
-                    DEFAULT_AUTHENTICATION_TIMEOUT,
-                )
-                .await
-            });
-            handshake(&mut client).await;
-            for tag in [0x01, 0x6a] {
-                send_request(&mut client, tag, vec![PackValue::Map(vec![])]).await;
-                read_success(&mut client).await;
-            }
-            if malformed {
-                client
-                    .write_all(&encode_message(&[0xb1, 0x11, 0xda, 0xff, 0xff, 0xff, 0xff]))
-                    .await
-                    .unwrap();
-            } else {
-                send_request(
-                    &mut client,
-                    0x11,
-                    vec![PackValue::Map(vec![(
-                        "metadata".into(),
-                        PackValue::List(vec![PackValue::Null; 100]),
-                    )])],
-                )
-                .await;
-            }
-            let mut failure = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                client.read_to_end(&mut failure),
+    async fn a_malformed_length_is_fatal_before_engine_and_releases_permit() {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let probe = calls.clone();
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            handle_connection_with_limits_and_timeouts(
+                server,
+                BeginProbe(probe),
+                4096,
+                512,
+                AuthMode::AllowAll,
+                DEFAULT_HANDSHAKE_TIMEOUT,
+                DEFAULT_AUTHENTICATION_TIMEOUT,
             )
             .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                decode_failure(&failure).0,
-                "Neo.ClientError.Request.Invalid"
-            );
-            task.await.unwrap().unwrap();
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-            assert!(permits.try_acquire().is_ok());
+        });
+        handshake(&mut client).await;
+        for tag in [0x01, 0x6a] {
+            send_request(&mut client, tag, vec![PackValue::Map(vec![])]).await;
+            read_success(&mut client).await;
         }
+        client
+            .write_all(&encode_message(&[0xb1, 0x11, 0xda, 0xff, 0xff, 0xff, 0xff]))
+            .await
+            .unwrap();
+        let mut failure = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.read_to_end(&mut failure),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            decode_failure(&failure).0,
+            "Neo.ClientError.Request.Invalid"
+        );
+        task.await.unwrap().unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(permits.try_acquire().is_ok());
     }
 
     #[tokio::test]
@@ -3580,12 +3646,8 @@ mod tests {
             .await
             .unwrap();
         assert!(!task.is_finished());
-        let mut failure = Vec::new();
-        client.read_to_end(&mut failure).await.unwrap();
-        assert_eq!(
-            decode_failure(&failure).0,
-            "Neo.ClientError.Request.Invalid"
-        );
+        assert_eq!(read_failure(&mut client).await.0, MEMORY_LIMIT);
+        drop(client);
         task.await.unwrap().unwrap();
     }
     #[tokio::test]

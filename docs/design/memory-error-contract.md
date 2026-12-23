@@ -24,8 +24,14 @@ so the caller may retry it. The message ends with a machine-readable hint:
 | `process_limit` | process headroom is insufficient or its sample expired during execution | back off; investigate server memory and monitoring |
 | `process_monitor` | a new RUN cannot get a recent process RSS sample | retry later; investigate process memory monitoring |
 | `cgroup` | container working set at 95% | back off; the whole server is busy |
-| `ingress` | a message over 16 KiB did not fit the shared Bolt input pool or the process headroom after the wait, or is larger than the pool | retry later; send a smaller message if it is large |
+| `ingress` | a message over 16 KiB did not fit the shared Bolt input pool or the process headroom after the wait | retry later |
+| `ingress`, client error | the message is larger than the whole input pool (`memory.ingress`) | send smaller messages |
+| `message_limit`, client error | the message is over `server.max_decoded_message` once decoded; `available_bytes` is that limit | send smaller messages |
 | `spill` | the spill space cap or the disk is full | raise `server.query_spill_mib`, free the disk, or ask for less |
+
+A message whose size alone is the reason is refused every time. Those two rows use
+`Neo.ClientError.Statement.MemoryLimitExceeded`, which drivers do not retry, and the
+server answers at once instead of waiting.
 
 The server first waits for memory, up to `server.admission_wait_ms` (default
 900,000; 0 turns waiting off) and never past the client's transaction timeout, which
@@ -63,7 +69,8 @@ workloads.
 
 ## Session after a refusal
 
-An input refusal on a logged-on connection no longer closes it. The reader
+An input refusal on a logged-on connection no longer closes it, nor does a
+message over `server.max_decoded_message`. The reader
 skips the rest of the refused message without copying it, the session fails
 like any statement (its transaction is rolled back) and answers the pipelined
 PULL with IGNORED. One small recovery message (<= 1 KiB, e.g. RESET) is

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A Bolt message that is too large says so and the session goes on.** A message over
+  `server.max_decoded_message` was answered with "malformed message" and a closed connection.
+  It now fails like a query, naming the limit and the size. This refusal, and that of a
+  message larger than the whole of `memory.ingress`, has the code
+  `Neo.ClientError.Statement.MemoryLimitExceeded`: the same message is refused every time, so
+  drivers no longer repeat it for 30 seconds.
 - **RESET stops a Bolt session at once.** It ends a running query, a wait for memory and the
   sending of records; the requests queued before it are answered with IGNORED, as in Neo4j.
   GOODBYE and a closed socket do the same and free the memory, the transaction and the

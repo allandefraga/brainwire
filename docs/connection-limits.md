@@ -7,9 +7,12 @@ owned decoded storage. `server.max_message` bounds payload bytes; chunk framing
 and NOOPs do not consume that payload budget. `server.max_decoded_message`
 bounds owned strings/bytes and container backing storage during decoding before
 request dispatch. A compact NULL list can cost substantially more decoded
-storage than its wire representation. Invalid, trailing or over-budget decoded
-messages are fatal `Neo.ClientError.Request.Invalid` failures and close the
-session, including pending transaction cleanup.
+storage than its wire representation. A message over the decoded limit fails like
+a query, with `Neo.ClientError.Statement.MemoryLimitExceeded` and a text that names
+the limit and the size: the open transaction rolls back and the session goes on
+after RESET. Invalid or trailing bytes, and a message over `server.max_message`,
+are fatal `Neo.ClientError.Request.Invalid` failures and close the session,
+including pending transaction cleanup.
 
 The decoded default is 64 MiB per request. It is independent of the encoded
 256 MiB default and the query memory pool; it does not define RSS or an aggregate

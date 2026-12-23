@@ -72,8 +72,11 @@ pub enum PackError {
     TooDeep,
     #[error("encoded value exceeds the PackStream format limit")]
     EncodedLimit,
-    #[error("decoded value exceeds its allocation budget")]
-    DecodedLimit,
+    #[error("decoded value needs at least {needed} bytes, more than its allocation budget")]
+    DecodedLimit {
+        /// Bytes of everything decoded up to and with the part that did not fit.
+        needed: usize,
+    },
     #[error("decoded value allocation failed")]
     Allocation,
     #[error("shared Bolt input memory budget exhausted")]
@@ -378,18 +381,19 @@ fn be_len(input: &mut &[u8], width: usize) -> Result<usize, PackError> {
 }
 
 struct DecodeBudget<'a> {
+    limit: usize,
     remaining: usize,
     ingress: Option<&'a mut IngressLease>,
 }
 
 fn charge_storage<T>(len: usize, remaining: &mut DecodeBudget<'_>) -> Result<(), PackError> {
-    let bytes = len
-        .checked_mul(std::mem::size_of::<T>())
-        .ok_or(PackError::DecodedLimit)?;
+    let bytes = len.saturating_mul(std::mem::size_of::<T>());
     let next = remaining
         .remaining
         .checked_sub(bytes)
-        .ok_or(PackError::DecodedLimit)?;
+        .ok_or(PackError::DecodedLimit {
+            needed: (remaining.limit - remaining.remaining).saturating_add(bytes),
+        })?;
     if let Some(lease) = remaining.ingress.as_deref_mut() {
         lease.grow(bytes).map_err(|_| PackError::IngressLimit)?;
     }
@@ -487,6 +491,7 @@ pub fn unpack_with_limit(
         input,
         0,
         &mut DecodeBudget {
+            limit: max_decoded_bytes,
             remaining: max_decoded_bytes,
             ingress: None,
         },
@@ -502,6 +507,7 @@ pub(crate) fn unpack_admitted(
         input,
         0,
         &mut DecodeBudget {
+            limit: max_decoded_bytes,
             remaining: max_decoded_bytes,
             ingress: Some(ingress),
         },
@@ -859,7 +865,7 @@ mod tests {
         assert!(bytes.len() < budget / 10);
         assert_eq!(
             unpack_with_limit(&mut bytes.as_slice(), budget - 1),
-            Err(PackError::DecodedLimit)
+            Err(PackError::DecodedLimit { needed: budget })
         );
         assert_eq!(
             unpack_with_limit(&mut bytes.as_slice(), budget).unwrap(),
@@ -887,7 +893,7 @@ mod tests {
         let bytes = bytes_of(&value);
         assert_eq!(
             unpack_with_limit(&mut bytes.as_slice(), budget - 1),
-            Err(PackError::DecodedLimit)
+            Err(PackError::DecodedLimit { needed: budget })
         );
         assert_eq!(
             unpack_with_limit(&mut bytes.as_slice(), budget).unwrap(),
@@ -909,12 +915,13 @@ mod tests {
             );
         }
         let mut remaining = DecodeBudget {
+            limit: 10,
             remaining: 10,
             ingress: None,
         };
         assert_eq!(
             charge_storage::<PackValue>(usize::MAX, &mut remaining),
-            Err(PackError::DecodedLimit)
+            Err(PackError::DecodedLimit { needed: usize::MAX })
         );
         assert_eq!(remaining.remaining, 10);
     }
