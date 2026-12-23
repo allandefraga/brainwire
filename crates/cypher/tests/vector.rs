@@ -185,7 +185,7 @@ fn both_dialects_return_the_nearest_nodes_with_their_own_scores() {
                 .into_iter()
                 .map(|(id, s)| match similarity {
                     "cosine" => (id, 2.0 - 2.0 * s),
-                    _ => (id, 1.0 / s - 1.0),
+                    _ => (id, (1.0 / s - 1.0).sqrt()),
                 })
                 .collect();
             same(

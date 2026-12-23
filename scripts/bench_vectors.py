@@ -6,7 +6,7 @@ like text embeddings: unit vectors around topics of uneven size. Loads go one af
 other; searches are interleaved query by query so that noise on the machine reaches all three.
 The truth for recall comes from numpy. Prints one JSON report.
 
-    uv run --with numpy --with neo4j --with falkordb --with qdrant-client \\
+    uv run --no-project --with numpy --with neo4j --with falkordb --with qdrant-client \\
         python scripts/bench_vectors.py --vectors 100000
 """
 import argparse

@@ -66,7 +66,7 @@ index created with either syntax. They differ in the score:
 | Call | cosine | euclidean | Nearest |
 |---|---|---|---|
 | `db.index.vector.queryNodes` (Neo4j) | `(1 + cos) / 2` | `1 / (1 + d²)` | highest score |
-| `db.idx.vector.queryNodes` (FalkorDB) | `1 - cos` | `d²` | lowest score |
+| `db.idx.vector.queryNodes` (FalkorDB) | `1 - cos` | `d` | lowest score |
 
 To compare two vectors without an index, use `vector.similarity.cosine(a, b)` and
 `vector.similarity.euclidean(a, b)` (Neo4j's scores), or `vec.cosineDistance(a, b)` and

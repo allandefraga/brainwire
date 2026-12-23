@@ -130,7 +130,8 @@ pub(super) fn run(
         .map(|hit| {
             let distance = -hit.rank;
             let score = match (name, index.similarity) {
-                (FALKORDB, _) => distance,
+                (FALKORDB, Similarity::Cosine) => distance,
+                (FALKORDB, Similarity::Euclidean) => distance.sqrt(),
                 (_, Similarity::Cosine) => 1.0 - distance / 2.0,
                 (_, Similarity::Euclidean) => 1.0 / (1.0 + distance),
             };

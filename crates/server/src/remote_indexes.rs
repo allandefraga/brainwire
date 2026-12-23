@@ -456,6 +456,10 @@ mod tests {
         server.join().unwrap();
         // The full-text state is valid for FULLTEXT only.
         let show = Layout::Show(10);
+        let vector = typed("v", "vector_ready", "VECTOR", &["embedding"]);
+        assert!(decode_record(record(vector), show).is_ok());
+        let wrong = typed("v", "vector_ready", "FULLTEXT", &["embedding"]);
+        assert!(decode_record(record(wrong), show).is_err());
         let wrong = typed("i", "fulltext_ready", "RANGE", &["name"]);
         assert!(decode_record(record(wrong), show).is_err());
         let wrong = typed("i", "scalar_equality_ready", "FULLTEXT", &["name"]);

@@ -929,6 +929,34 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_in_short_uncached_ranges_leaves_the_block_cache_to_queries() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(60_000, 256 << 20);
+        let txn = db.begin();
+        let grown = [true, false].map(|uncached| {
+            let before = resources.memory_usage().0;
+            let mut seen = 0;
+            for at in (0..60_000_u64).step_by(4_000) {
+                let (lo, hi) = (at.to_be_bytes(), (at + 4_000).to_be_bytes());
+                let visit = |_: &[u8], _: &[u8]| {
+                    seen += 1;
+                    Ok::<_, StoreError>(())
+                };
+                if uncached {
+                    txn.visit_range_uncached(Cf::Node, &lo, &hi, visit).unwrap();
+                } else {
+                    txn.visit_range(Cf::Node, &lo, &hi, visit).unwrap();
+                }
+            }
+            assert_eq!(seen, 60_000);
+            resources.memory_usage().0.saturating_sub(before)
+        });
+        assert!(grown[0] < 12 << 20, "the scan cached {} bytes", grown[0]);
+        // The same ranges through the cache do fill it: the test measures something.
+        assert!(grown[1] > 40 << 20, "cached only {} bytes", grown[1]);
+    }
+
+    #[test]
     fn an_uncached_existence_check_leaves_the_block_cache_to_queries() {
         use crate::txn::Cf;
         let (_dir, resources, db) = flushed_store(60_000, 256 << 20);

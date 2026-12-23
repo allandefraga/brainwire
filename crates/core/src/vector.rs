@@ -1,5 +1,4 @@
-//! Dense vectors: what a vector index accepts, Neo4j's scores and FalkorDB's
-//! distances, and the one-byte-per-dimension code the index scans.
+//! Dense vectors: what a vector index accepts, Neo4j's scores, the distances, and the one-byte-per-dimension code the index scans.
 //!
 //! A code only ranks candidates. The scores a query returns are computed from
 //! the stored property, so quantization never changes a score.
@@ -48,7 +47,7 @@ impl Similarity {
         }
     }
 
-    /// FalkorDB's index score: `1 - cos`, or the squared Euclidean distance.
+    /// What orders the neighbours, nearest first: `1 - cos`, or the squared Euclidean distance.
     pub fn distance(self, a: &[f32], b: &[f32]) -> f64 {
         match self {
             Self::Cosine => 1.0 - cosine(a, b),
@@ -225,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn scores_are_neo4js_and_distances_are_falkordbs() {
+    fn scores_are_neo4js_and_distances_order_alike() {
         let (a, b) = ([3.0, 0.0], [0.0, 4.0]);
         assert_eq!(Similarity::Cosine.score(&a, &a), 1.0);
         assert_eq!(Similarity::Cosine.score(&a, &b), 0.5);

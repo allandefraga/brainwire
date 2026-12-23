@@ -56,13 +56,13 @@ def check(metric, rows, data, q, mask, k, falkordb):
     assert len(set(ids)) == len(ids) and mask[ids].all(), "a hidden or repeated node"
     scores = np.array([r["score"] for r in rows])
     if falkordb:
-        expected = d[ids]
+        expected = d[ids] if metric == "cosine" else np.sqrt(d[ids])
         assert (np.diff(scores) >= 0).all()
     else:
         expected = 1 - d[ids] / 2 if metric == "cosine" else 1 / (1 + d[ids])
         assert (np.diff(scores) <= 0).all()
     np.testing.assert_allclose(scores, expected, rtol=1e-6, atol=1e-9)
-    return len(set(ids) & set(nearest.tolist())) / max(len(nearest), 1)
+    return len(set(ids) & set(nearest.tolist())) / len(nearest) if len(nearest) else 1.0
 
 
 class Server:
@@ -124,7 +124,7 @@ limit = "2GiB"
         auth = self.tokens[role]
         return GraphDatabase.driver(f"bolt://127.0.0.1:{self.port}",
                                     auth=(auth["principal"], auth["credentials"]),
-                                    connection_timeout=2, max_transaction_retry_time=0)
+                                    connection_timeout=2, max_transaction_retry_time=30)
 
 
 def ready(session, name):
@@ -143,13 +143,17 @@ def groups(i):
     return ["all"] + ["half"] * (i % 2 == 0) + ["few"] * (i % 100 == 0)
 
 
+def write(session, text, **params):
+    """A write that meets the online build of the index conflicts, and is tried again."""
+    session.execute_write(lambda tx: tx.run(text, **params).consume())
+
+
 def load(session, label, data):
     for at in range(0, len(data), 500):
         rows = [{"id": str(i), "v": data[i].tolist()} for i in range(at, min(at + 500, len(data)))]
-        session.run(f"UNWIND $rows AS r CREATE (:{label} {{entity_id: r.id, embedding: r.v}})",
-                    rows=rows).consume()
-        session.run("CALL db.setNodeAcls($acls) YIELD updated RETURN updated", acls=[
-            {"label": label, "entityId": r["id"], "allow": groups(int(r["id"]))} for r in rows]).consume()
+        write(session, f"UNWIND $rows AS r CREATE (:{label} {{entity_id: r.id, embedding: r.v}})", rows=rows)
+        write(session, "CALL db.setNodeAcls($acls) YIELD updated RETURN updated", acls=[
+            {"label": label, "entityId": r["id"], "allow": groups(int(r["id"]))} for r in rows])
 
 
 def run(binary, n, dim):
@@ -209,9 +213,8 @@ def run(binary, n, dim):
                 session.run("CREATE VECTOR INDEX FOR (n:Live) ON (n.embedding) "
                             "OPTIONS {dimension: 8, similarityFunction: 'euclidean'}").consume()
                 for at in range(0, len(live), 50):
-                    session.run("UNWIND $rows AS r CREATE (:Live {entity_id: r.id, embedding: r.v})",
-                                rows=[{"id": str(i), "v": live[i].tolist()}
-                                      for i in range(at, at + 50)]).consume()
+                    write(session, "UNWIND $rows AS r CREATE (:Live {entity_id: r.id, embedding: r.v})",
+                          rows=[{"id": str(i), "v": live[i].tolist()} for i in range(at, at + 50)])
                     acknowledged = at + 50
                     if acknowledged == 2500:
                         server.stop(signal.SIGKILL)
