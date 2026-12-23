@@ -1023,13 +1023,13 @@ mod tests {
             MIN_SHED_CACHE_BYTES,
             "the capacity in force"
         );
-        // It comes back in steps, and is whole after eight.
+        // It comes back in steps of an eighth. The floor is one of them, so seven make it whole.
         resources.restore_cache();
         assert_eq!(
             db.block_cache_stats().capacity_bytes,
             MIN_SHED_CACHE_BYTES + (32 << 20)
         );
-        for _ in 0..7 {
+        for _ in 0..6 {
             assert!(resources.shed_bytes() > 0);
             resources.restore_cache();
         }

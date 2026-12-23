@@ -2240,7 +2240,7 @@ mod tests {
             if bound == Value::Null {
                 assert_eq!(result.unwrap(), val::Val::Null);
             } else {
-                assert!(matches!(result, Err(ExecError::Semantic(_))));
+                assert!(matches!(result, Err(ExecError::Statement { .. })));
             }
         }
     }

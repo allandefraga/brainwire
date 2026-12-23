@@ -277,6 +277,13 @@ fn existing(
         .and_then(|label| env.catalog.node_type(label))
         .expect("validated label");
     let values = props(env, txn, row, &node.props)?;
+    if let Some((name, _)) = values.iter().find(|(_, value)| **value == Value::Null) {
+        // Nothing equals null: every run would create one more node.
+        return Err(ExecError::statement(
+            super::SEMANTIC,
+            format!("cannot merge a node by {name}: its value is null"),
+        ));
+    }
     for id in store::find_by_entity_id(txn, &derived_entity_id(&values)?, Some(ty.id))? {
         let same = values.iter().try_fold(true, |same, (name, want)| {
             Ok::<_, ExecError>(same && graph::node_property(&ctx, id, name)? == *want)

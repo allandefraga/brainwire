@@ -720,6 +720,7 @@ fn a_mistake_has_its_own_code() {
             "MATCH (p:Person) RETURN percentileCont(p.age, 2)",
             "ArgumentError",
         ),
+        ("MERGE (:Person {name: null})", "SemanticError"),
         ("RETURN 1 / 0", "ArithmeticError"),
         (
             "UNWIND [9223372036854775807] AS x RETURN x + 1",
@@ -819,7 +820,7 @@ fn order_by_and_where_can_spell_out_a_column() {
         "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.age",
         "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city = 'SP' AND p.age > 1 RETURN city",
     ] {
-        let e = execute(&db, q, &BTreeMap::new()).err().expect(q).to_string();
+        let e = execute(&db, q, &BTreeMap::new()).expect_err(q).to_string();
         assert!(e.contains("unknown variable p"), "{q}: {e}");
     }
 }

@@ -704,7 +704,7 @@ pub fn parse_duration(text: &str) -> Res<Temporal> {
     if !eat(s, b'P') || s.is_empty() {
         return Err(wrong());
     }
-    if s.get(4) == Some(&b'-') {
+    if s.get(4) == Some(&b'-') && s[..4].iter().all(u8::is_ascii_digit) {
         let [years, months, days, hours, minutes, seconds, nanos] =
             duration_as_date(s).ok_or_else(wrong)?;
         return duration(

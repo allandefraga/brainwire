@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,
   `duration.between`; Bolt type `Time`). A datetime takes a named zone, `timezone:
@@ -23,7 +24,7 @@
   `memory.query` and every two CPUs, up to eight. It was always two.
 - **`db.memory()` shows the cache size in force.** Near the memory limit the server gives part
   of the block cache back; the procedure kept showing the configured size. Once the pressure
-  is over the cache now grows back in eight steps instead of at once.
+  is over the cache now grows back an eighth at a time instead of at once.
 - **The log says when `memory.limit` is what refuses.** The limit is taken from the container
   at start. After `docker update --memory` the server kept refusing by the old one and the
   log did not say why; it now gives the process's memory, the ceiling and the memory
@@ -52,7 +53,7 @@
   earlier `MERGE` of the same properties had created, so it could duplicate a node, and it
   could write old values over a node that had changed since. Without an index on a property
   it scans the label: give an `entity_id` in a load. `MERGE (n:Label)` works without
-  properties.
+  properties. A property that is null is refused.
 - **More of the language:** hexadecimal and octal integers (`0x1F`, `0o17`), `.5`,
   `SET (n).name = 1`, `r:TYPE` as a test on a relationship, `YIELD *`, `rand()` in `SKIP` and
   `LIMIT`, `(a)-[rs*]->(b)` where `rs` is already a list of relationships, and
