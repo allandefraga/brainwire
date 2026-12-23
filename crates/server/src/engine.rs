@@ -2306,7 +2306,10 @@ mod tests {
             Float(f64::NEG_INFINITY),
             deep.clone(),
         ] {
-            assert_eq!(run("RETURN $v", &value).unwrap(), [value.clone()]);
+            assert_eq!(
+                run("RETURN $v", &value).unwrap(),
+                std::slice::from_ref(&value)
+            );
             let grouped = "UNWIND [$v, $v] AS v WITH DISTINCT v WHERE v = $v RETURN v ORDER BY v";
             assert_eq!(run(grouped, &value).unwrap(), [value]);
         }
