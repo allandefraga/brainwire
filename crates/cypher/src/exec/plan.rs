@@ -238,6 +238,9 @@ pub(super) struct Expand {
     pub reversed: bool,
     /// Relationship slots bound earlier in this clause (relationship uniqueness).
     pub distinct_from: Vec<usize>,
+    /// Nothing reads what this last step binds, only how many there are: a row stands for all
+    /// the matches from one node and holds their number in `to`'s slot.
+    pub counted: bool,
 }
 
 pub(super) struct ProjectPlan {
@@ -1025,6 +1028,7 @@ impl Planner<'_, '_, '_> {
             }
         }
         self.presort(&mut ops);
+        self.count_last_hop(&mut ops);
         let returns = matches!(clauses.last(), Some(Clause::Return(_)));
         let writes = ops.iter().any(Op::is_write);
         match place {
@@ -1053,6 +1057,65 @@ impl Planner<'_, '_, '_> {
             columns,
             outputs,
         })
+    }
+
+    /// `MATCH (a)-->(b)-->(c) RETURN a.x, count(*)`: no row is built for a `c` that is only
+    /// counted.
+    fn count_last_hop(&self, ops: &mut [Op]) {
+        if self.ctx.catalog.virtual_source.is_some() {
+            return;
+        }
+        for at in 1..ops.len() {
+            let (before, after) = ops.split_at_mut(at);
+            let (Some(Op::Match(matched)), Op::Project(projection)) =
+                (before.last_mut(), &mut after[0])
+            else {
+                continue;
+            };
+            let (false, Some(step), Some(agg)) = (
+                matched.optional,
+                matched.steps.last_mut(),
+                projection.aggregate.as_mut(),
+            ) else {
+                continue;
+            };
+            let StepKind::Expand(expand) = &mut step.kind else {
+                continue;
+            };
+            let bound = |name: &str| {
+                self.vars
+                    .slot(name)
+                    .is_some_and(|slot| slot == expand.rel || slot == expand.to.slot)
+            };
+            let reads = |&key: &usize| {
+                let mut names = BTreeSet::new();
+                free_vars(&projection.items[key].0, &mut names);
+                names.iter().any(|name| bound(name))
+            };
+            let counts = |spec: &AggSpec| {
+                spec.func == "count"
+                    && !spec.distinct
+                    && spec.partial.is_none()
+                    && match &spec.arg {
+                        None => true,
+                        Some(Expr::Var(name)) => bound(name),
+                        Some(_) => false,
+                    }
+            };
+            if !step.filters.is_empty()
+                || expand.rel_bound
+                || expand.to.bound
+                || !agg.aggs.iter().all(counts)
+                || agg.keys.iter().any(reads)
+            {
+                continue;
+            }
+            expand.counted = true;
+            for spec in &mut agg.aggs {
+                spec.arg = Some(Expr::Var(self.slot_name(expand.to.slot)));
+                spec.partial = Some(Partial::Count);
+            }
+        }
     }
 
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
@@ -1982,6 +2045,7 @@ impl Planner<'_, '_, '_> {
                     length: rel.length,
                     reversed,
                     distinct_from: clause_rels.clone(),
+                    counted: false,
                 }),
                 filters: vec![],
             });
