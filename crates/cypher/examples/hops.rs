@@ -58,7 +58,7 @@ fn build(path: &Path, resources: &Resources) -> Result<(), Box<dyn std::error::E
         for k in 0..degree {
             let hash = mix(i * 32_768 + k + (1 << 50));
             // One in 200 points at a hub.
-            let to = if hash % 200 == 0 {
+            let to = if hash.is_multiple_of(200) {
                 hash / 200 % HUBS
             } else {
                 hash / 200 % NODES

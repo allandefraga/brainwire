@@ -443,7 +443,7 @@ fn an_older_index_scans_for_a_range_open_at_one_end() {
     brainwire_store::graph::check_invariants(&db).unwrap();
 
     for query in [
-        "DROP INDEX FOR (n:Item) ON (n.x)",
+        "DROP INDEX index_Item_x",
         "CREATE INDEX FOR (n:Item) ON (n.x)",
     ] {
         execute(&db, query, &BTreeMap::new()).unwrap();

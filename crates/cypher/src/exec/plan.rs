@@ -703,7 +703,7 @@ impl Planner<'_, '_, '_> {
             // The arguments of a range() decide whether it is right; its numbers may be many.
             let value = match e {
                 Expr::Call { name, args, .. } if name == "range" && !boolean => {
-                    eval::range(args, &[], &ctx).map(|_| Val::Null)
+                    eval::range(args, &[], &ctx).map(|_| super::val::Val::Null)
                 }
                 e => eval::eval(e, &[], &ctx),
             };
