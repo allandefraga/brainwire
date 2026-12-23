@@ -508,6 +508,16 @@ fn a_property_holds_one_exactly() {
     );
     assert_eq!(got[0][0], got[0][2]);
     assert_eq!(got[0][1], got[0][2]);
+    let guard = |at: &str| {
+        execute(
+            &db,
+            &format!("CALL db.assertNodeState('Customer', 'x', {{on: {at}}})"),
+            &BTreeMap::new(),
+        )
+    };
+    execute(&db, "MATCH (c:Customer) SET c.on = $d", &params).unwrap();
+    guard("date('2026-01-01')").unwrap();
+    assert!(guard("date('2026-01-02')").is_err() && guard("'2026-01-01'").is_err());
     // The text of a date is another value: MERGE must not find or replace the node of one.
     execute(&db, "MATCH (c) DETACH DELETE c", &params).unwrap();
     for _ in 0..2 {
