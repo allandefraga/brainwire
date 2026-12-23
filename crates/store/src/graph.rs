@@ -1233,7 +1233,7 @@ impl AclDecisions {
 }
 
 /// Node ids one [`visible_page`] judges.
-pub const VISIBLE_PAGE: u64 = 1024;
+pub const VISIBLE_PAGE: u64 = crate::records::ACL_PAGE;
 /// Bytes of node rows a page may read to learn which ids exist: past about 1 KiB a row (long
 /// texts, embeddings) a point read of the few nodes a query asks about costs less.
 const VISIBLE_PAGE_ROWS: usize = 1 << 20;
@@ -1251,15 +1251,56 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
 ) -> Result<Option<[u64; VISIBLE_PAGE as usize / 64]>, E> {
     debug_assert!(policy.knowledge_grants.is_none());
     policy.validate().map_err(GraphError::from)?;
-    let decide =
-        |acl: Option<&[u8]>| ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl));
+    let kept = txn.acl_page(lo.0);
+    let page = match &kept {
+        Some(page) => std::borrow::Cow::Borrowed(&page[..]),
+        None => {
+            let Some(page) = read_acl_page(txn, lo, &mut control)? else {
+                return Ok(None);
+            };
+            txn.keep_acl_page(lo.0, page.clone());
+            std::borrow::Cow::Owned(page)
+        }
+    };
+    let (kinds, mut rows) = page.split_at(2 * VISIBLE_PAGE as usize);
+    // What this reader may see of each distinct row; the first is an id without a node.
+    let mut verdicts = vec![false];
+    while let Some((len, rest)) = rows.split_first_chunk() {
+        let len = u32::from_be_bytes(*len) as usize;
+        let (acl, rest) = rest.split_at(len);
+        control(if len == 0 {
+            0
+        } else {
+            estimate_acl_allocation(acl)?
+        })?;
+        let acl = (len > 0).then_some(acl);
+        verdicts.push(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl))?);
+        rows = rest;
+    }
+    let mut page = [0u64; VISIBLE_PAGE as usize / 64];
+    for (at, kind) in kinds.chunks_exact(2).enumerate() {
+        let kind = usize::from(u16::from_be_bytes([kind[0], kind[1]]));
+        page[at / 64] |= u64::from(verdicts[kind]) << (at % 64);
+    }
+    Ok(Some(page))
+}
+
+/// The ACL rows of the [`VISIBLE_PAGE`] ids from `lo`: a number per id (0 without a node row),
+/// two bytes each, then the rows those numbers name, from 1, each after its length. Row 1 is
+/// empty: a node without an ACL. A page holds few distinct rows, so it stays small. `None` when
+/// the node rows are too wide.
+pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    lo: NodeId,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Vec<u8>>, E> {
     let (from, to) = (lo.0.to_be_bytes(), (lo.0 + VISIBLE_PAGE).to_be_bytes());
     let place = |key: &[u8]| -> Result<usize, E> {
         Ok((node_id_value(key).map_err(GraphError::from)?.0 - lo.0) as usize)
     };
     // A relationship can outlive its node (damage the orphan scan repairs), and so can an ACL
     // row: neither makes the node visible.
-    let mut exists = [0u64; VISIBLE_PAGE as usize / 64];
+    let mut kinds = [0u16; VISIBLE_PAGE as usize];
     let mut bytes = 0;
     let rows = txn.visit_range::<E>(Cf::Node, &from, &to, |key, node| {
         control(0)?;
@@ -1268,29 +1309,35 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
             return Err(StoreError::Corrupt("stops this pass only".into()).into());
         }
         estimate_node_allocation(node)?;
-        let at = place(key)?;
-        exists[at / 64] |= 1 << (at % 64);
+        kinds[place(key)?] = 1;
         Ok(())
     });
     if bytes > VISIBLE_PAGE_ROWS {
         return Ok(None);
     }
     rows?;
-    let mut page = [if decide(None)? { u64::MAX } else { 0 }; VISIBLE_PAGE as usize / 64];
+    let mut distinct = std::collections::HashMap::<Box<[u8]>, u16>::new();
+    let mut listed = 0u32.to_be_bytes().to_vec();
     txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
         control(estimate_acl_allocation(acl)?)?;
-        let at = place(key)?;
-        let bit = 1 << (at % 64);
-        if decide(Some(acl))? {
-            page[at / 64] |= bit;
-        } else {
-            page[at / 64] &= !bit;
+        let kind = &mut kinds[place(key)?];
+        if *kind == 0 {
+            return Ok(());
         }
+        *kind = match distinct.get(acl) {
+            Some(kind) => *kind,
+            None => {
+                listed.extend((acl.len() as u32).to_be_bytes());
+                listed.extend(acl);
+                let kind = distinct.len() as u16 + 2;
+                distinct.insert(acl.into(), kind);
+                kind
+            }
+        };
         Ok(())
     })?;
-    for (page, exists) in page.iter_mut().zip(exists) {
-        *page &= exists;
-    }
+    let mut page: Vec<u8> = kinds.iter().flat_map(|kind| kind.to_be_bytes()).collect();
+    page.append(&mut listed);
     Ok(Some(page))
 }
 
@@ -1493,6 +1540,13 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
 
 /// Split a stored node value into its entity id and encoded row.
 fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
+    let (raw, row) = split_node_bytes(bytes)?;
+    let entity_id = std::str::from_utf8(raw);
+    let entity_id = entity_id.map_err(|_| StoreError::Corrupt("node value".into()))?;
+    Ok((entity_id, row))
+}
+
+fn split_node_bytes(bytes: &[u8]) -> Result<(&[u8], &[u8]), StoreError> {
     let corrupt = || StoreError::Corrupt("node value".into());
     let header: [u8; 4] = bytes
         .get(..4)
@@ -1501,8 +1555,7 @@ fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
         .map_err(|_| corrupt())?;
     let len = u32::from_be_bytes(header) as usize;
     let raw = bytes[4..].get(..len).ok_or_else(corrupt)?;
-    let entity_id = std::str::from_utf8(raw).map_err(|_| corrupt())?;
-    Ok((entity_id, &bytes[4 + len..]))
+    Ok((raw, &bytes[4 + len..]))
 }
 
 /// Read one node property without decoding the rest of the row: `None` when
@@ -1540,11 +1593,12 @@ pub fn decode_node_field_with_control<E: From<StoreError>>(
     name: &str,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Value, E> {
-    let (entity_id, row) = split_node(bytes)?;
     if name == "entity_id" {
+        let (entity_id, _) = split_node(bytes)?;
         control(entity_id.len())?;
         return Ok(Value::Str(entity_id.to_string()));
     }
+    let (_, row) = split_node_bytes(bytes)?;
     let located = locate_row_field(row, column, name).map_err(StoreError::from)?;
     if let Some(estimate) = located.estimate {
         control(estimate)?;
@@ -2277,7 +2331,7 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
             StoreError::Corrupt("adjacency requires out or in column family".into()).into(),
         );
     }
-    txn.visit_prefix::<E>(cf, prefix, |key, _| {
+    txn.visit_adjacency::<E>(cf, prefix, |key| {
         let (_, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
         visit(EdgeRef {
             edge_type,

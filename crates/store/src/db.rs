@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 
+use crate::records::Records;
 use brainwire_core::codec::CodecError;
 use brainwire_core::keys::KeyError;
 use brainwire_core::schema::GraphMapping;
@@ -102,7 +104,13 @@ pub struct Resources {
     info_log: (usize, usize),
     /// Bytes the cache currently gives back to relieve process memory pressure (0: none).
     shed: std::sync::atomic::AtomicUsize,
+    /// Hot rows and adjacency lists of every open database, inside `cache_bytes`.
+    records: std::sync::Mutex<Vec<std::sync::Weak<Records>>>,
+    record_pool: std::sync::Arc<crate::records::Pool>,
 }
+
+/// The part of the configured cache that holds records (`crate::records`), one in this many.
+const RECORD_SHARE: usize = 4;
 
 /// The block cache never shrinks below this while shedding under pressure: index and filter
 /// partitions and the memtable reservations keep a floor.
@@ -116,14 +124,18 @@ pub const DEFAULT_INFO_LOG_MAX_BYTES: usize = 16 << 20;
 impl Resources {
     /// Process-wide accounting; memtable reservations are included in cache usage.
     pub fn memory_usage(&self) -> (usize, usize) {
-        (self.cache.get_usage(), self.write_buffers.get_usage())
+        (
+            self.cache.get_usage() + self.record_pool.used.load(Relaxed),
+            self.write_buffers.get_usage(),
+        )
     }
 
     pub fn new(config: StoreConfig) -> Resources {
         // LRU, not HyperClockCache: lowering an LRU cache's capacity evicts at once, so the
         // process can give memory back under pressure while idle (a clock cache evicts only
         // on its next insert, which an idle or refusing server never makes).
-        let cache = Cache::new_lru_cache(config.cache_bytes);
+        let records = config.cache_bytes / RECORD_SHARE;
+        let cache = Cache::new_lru_cache(config.cache_bytes - records);
         // allow_stall = false: one full family must not stall the other databases (spec 1.5).
         let write_buffers = WriteBufferManager::new_write_buffer_manager_with_cache(
             config.memtable_bytes,
@@ -136,32 +148,58 @@ impl Resources {
             write_buffers,
             info_log: (DEFAULT_INFO_LOG_KEEP, DEFAULT_INFO_LOG_MAX_BYTES),
             shed: std::sync::atomic::AtomicUsize::new(0),
+            records: Default::default(),
+            record_pool: std::sync::Arc::new(crate::records::Pool {
+                limit: records.into(),
+                used: 0.into(),
+            }),
         }
     }
 
-    /// Gives `bytes` more of the block cache back to the allocator now, evicting
+    /// The configured capacity of the block cache.
+    fn block_bytes(&self) -> usize {
+        self.config.cache_bytes - self.config.cache_bytes / RECORD_SHARE
+    }
+
+    /// The records of one more database.
+    fn records(&self) -> std::sync::Arc<Records> {
+        let records = std::sync::Arc::new(Records::new(self.record_pool.clone()));
+        let mut open = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|records| records.strong_count() > 0);
+        open.push(std::sync::Arc::downgrade(&records));
+        records
+    }
+
+    /// Gives every record and `bytes` more of the block cache back to the allocator now, evicting
     /// unpinned blocks, down to [`MIN_SHED_CACHE_BYTES`]. Returns the new capacity.
     /// The cache is the one large reclaimable consumer of process memory; a server near
     /// its memory limit sheds it instead of refusing every request until restart.
     pub fn shed_cache(&self, bytes: usize) -> usize {
-        use std::sync::atomic::Ordering;
-        let configured = self.config.cache_bytes;
+        self.record_pool.limit.store(0, Relaxed);
+        for records in &*self.records.lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(records) = records.upgrade() {
+                records.clear(0);
+            }
+        }
+        let configured = self.block_bytes();
         let floor = MIN_SHED_CACHE_BYTES.min(configured);
-        let current = configured - self.shed.load(Ordering::Relaxed);
+        let current = configured - self.shed.load(Relaxed);
         let target = current
             .min(self.cache.get_usage())
             .saturating_sub(bytes)
             .max(floor);
-        self.shed.store(configured - target, Ordering::Relaxed);
+        self.shed.store(configured - target, Relaxed);
         self.cache.clone().set_capacity(target);
         target
     }
 
     /// Restores the configured cache capacity after [`Resources::shed_cache`].
     pub fn restore_cache(&self) {
-        use std::sync::atomic::Ordering;
-        if self.shed.swap(0, Ordering::Relaxed) != 0 {
-            self.cache.clone().set_capacity(self.config.cache_bytes);
+        self.record_pool
+            .limit
+            .store(self.config.cache_bytes / RECORD_SHARE, Relaxed);
+        if self.shed.swap(0, Relaxed) != 0 {
+            self.cache.clone().set_capacity(self.block_bytes());
         }
     }
 
@@ -228,6 +266,7 @@ pub struct Database {
     pub(crate) statistics: Option<Options>,
     /// The process-wide block cache this database reads through, and its configured size.
     cache: Option<(Cache, usize)>,
+    pub(crate) records: std::sync::Arc<Records>,
     /// Relationship types written while a bulk load is open, see [`crate::bulk::BulkWatch`].
     pub(crate) bulk_watch: std::sync::Arc<crate::bulk::BulkWatch>,
 }
@@ -419,6 +458,7 @@ impl Database {
             disk_reserve: wal_limit(res),
             statistics: Some(opts),
             cache: Some((res.cache.clone(), res.config.cache_bytes)),
+            records: res.records(),
             bulk_watch: Default::default(),
         };
         if !create_typed
@@ -600,10 +640,9 @@ impl Database {
                 o.get_ticker_count(Ticker::BlockCacheDataMiss),
             )
         });
-        let (usage_bytes, capacity_bytes) = self
-            .cache
-            .as_ref()
-            .map_or((0, 0), |(cache, size)| (cache.get_usage(), *size));
+        let (usage_bytes, capacity_bytes) = self.cache.as_ref().map_or((0, 0), |(cache, size)| {
+            (cache.get_usage() + self.records.used(), *size)
+        });
         BlockCacheStats {
             data_hits,
             data_misses,
@@ -825,6 +864,7 @@ impl Database {
             disk_reserve: 0,
             statistics: None,
             cache: None,
+            records: std::sync::Arc::new(Records::new(Default::default())),
             bulk_watch: Default::default(),
         };
         database
