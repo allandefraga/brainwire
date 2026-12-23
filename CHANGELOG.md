@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **RESET stops a Bolt session at once.** It ends a running query, a wait for memory and the
+  sending of records; the requests queued before it are answered with IGNORED, as in Neo4j.
+  GOODBYE and a closed socket do the same and free the memory, the transaction and the
+  connection. A COMMIT that arrived is always carried out. Behaviour change: a client that
+  sends a query and leaves without reading its answer no longer gets it executed for sure.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,

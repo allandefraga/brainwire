@@ -693,8 +693,8 @@ impl<'db> QueryTransaction<'db> {
         Ok(self)
     }
 
-    /// `gone` turns true when the client that would read the results has left: a query of this
-    /// transaction that waits for memory then stops waiting.
+    /// `gone` turns true when the client that would read the results has left or sent RESET: a
+    /// RUN of this transaction then ends, waiting or working. A commit that began writing does not.
     pub fn watch_client(&self, gone: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         if let Some(reservation) = &self.reservation {
             reservation.watch_client(gone);

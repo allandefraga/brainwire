@@ -64,12 +64,13 @@ fn for_reader(e: EngineError, restricted: bool) -> EngineError {
 }
 
 /// Runs `work` on a scoped thread and returns its value. A command that arrives meanwhile (the
-/// session is gone, reset or discarding) or a passed deadline sets `cancel` and interrupts
+/// session is discarding), `gone` (its client left or sent RESET) or a passed deadline sets `cancel` and interrupts
 /// DuckDB until `work` returns; the command is handed back, and `true` says it was interrupted.
 fn watched<T: Send>(
     receiver: &mpsc::Receiver<Command>,
     deadlines: [Option<Instant>; 2],
     cancel: &AtomicBool,
+    gone: &AtomicBool,
     interrupt: &duckdb::InterruptHandle,
     work: impl FnOnce() -> T + Send,
 ) -> (T, bool, Option<Command>) {
@@ -89,7 +90,7 @@ fn watched<T: Send>(
             }
             if !interrupted {
                 let now = Instant::now();
-                if deadlines.iter().flatten().any(|d| now >= *d) {
+                if gone.load(Ordering::Acquire) || deadlines.iter().flatten().any(|d| now >= *d) {
                     interrupted = true;
                 } else {
                     match receiver.try_recv() {
@@ -139,6 +140,8 @@ impl Live {
 /// The transaction and the result being read from it. While the producer runs it owns the
 /// transaction; it comes back when the result ends or is discarded.
 struct Results {
+    /// The session's client left or sent RESET.
+    gone: Arc<AtomicBool>,
     txn: Option<VirtualTxn>,
     live: Option<Live>,
     /// Rows received and not yet pulled, each holding its page's lease.
@@ -222,6 +225,7 @@ impl Results {
             receiver,
             [query_deadline, deadline],
             &cancel,
+            &self.gone,
             &interrupt,
             move || txn.start(query, params, budget, LAZY_PAGE),
         );
@@ -273,6 +277,7 @@ impl Results {
                 receiver,
                 [live_deadline, deadline],
                 &live.cancel,
+                &self.gone,
                 &live.interrupt,
                 || stream.next(),
             );
@@ -455,6 +460,7 @@ pub(super) fn serve(
     };
     let _ = reply.send(Ok(()));
     let mut results = Results {
+        gone: Arc::clone(&admission.gone),
         txn: Some(txn),
         live: None,
         rows: VecDeque::new(),
@@ -779,6 +785,29 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_gives_up_interrupts_the_source() {
+        let (_dir, databases) = fixture(5_000, 64 << 10);
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.begin(Some("shop")).unwrap();
+        let gone = engine.client_gone().unwrap();
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            gone.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer) RETURN count(*) AS n";
+        let started = std::time::Instant::now();
+        assert!(engine
+            .run(Some("shop"), slow, &PackValue::Map(vec![]))
+            .is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        client.join().unwrap();
+        engine.abort().unwrap();
+        assert_eq!(reserved(&databases), 0);
+        drop(engine);
+        settle(databases);
+    }
+
+    #[test]
     fn commit_after_one_page_stops_the_producer() {
         let (_dir, databases) = fixture(50_000, 64 << 10);
         let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
@@ -945,6 +974,7 @@ mod tests {
             .map_err(|(_, e)| e)
             .unwrap();
         let mut results = super::Results {
+            gone: Arc::default(),
             txn: None,
             live: Some(super::Live {
                 stream,

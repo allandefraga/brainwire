@@ -1216,12 +1216,7 @@ impl<'a> Budget<'a> {
 
     /// Deadline check for hot paths: reads the clock on every 32nd call.
     pub fn tick(&self) -> Result<(), ExecError> {
-        if self
-            .cancellation
-            .borrow()
-            .as_ref()
-            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
-        {
+        if self.cancelled() {
             return Err(ExecError::TimedOut);
         }
         if self.deadline.get().is_none() {
@@ -1234,16 +1229,22 @@ impl<'a> Budget<'a> {
         }
         Ok(())
     }
+    /// The session gave this RUN up, or its client left or sent RESET.
     fn cancelled(&self) -> bool {
         self.cancellation
             .borrow()
             .as_ref()
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+            || self
+                .reservation
+                .as_deref()
+                .is_some_and(Reservation::is_gone)
     }
     pub fn check_deadline(&self) -> Result<(), ExecError> {
-        if self
-            .deadline()
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if self.cancelled()
+            || self
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return Err(ExecError::TimedOut);
         }
@@ -2983,9 +2984,11 @@ mod tests {
             .unwrap()
             .watch_client(Arc::new(AtomicBool::new(true)));
         assert!(matches!(
-            left.charge(60),
+            left.grow(left.reservation.as_deref().unwrap(), 60, 0),
             Err(ExecError::MemoryPoolExhausted { .. })
         ));
+        // Working or waiting, its RUN ends as an interrupted one.
+        assert!(matches!(left.charge(60), Err(ExecError::TimedOut)));
         // Larger than the pool: no wait can help.
         assert!(left
             .grow(left.reservation.as_deref().unwrap(), 101, 0)

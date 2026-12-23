@@ -65,7 +65,7 @@ type PulledRows = (Vec<Vec<PackValue>>, usize, Option<OutputMemory>, usize);
 pub(crate) struct RunAdmission {
     pressure: Arc<PressureGuard>,
     pool: Arc<brainwire_cypher::QueryMemoryPool>,
-    /// The client closed its connection; ends waits, not running work.
+    /// The client left or sent RESET: ends waits and running work, never a commit that began.
     gone: Arc<AtomicBool>,
 }
 
@@ -866,6 +866,7 @@ fn worker(
                                         transaction,
                                         &receiver,
                                         deadline,
+                                        &admission.gone,
                                         (&query, &params, query_access),
                                         &reply,
                                     );
@@ -1092,11 +1093,40 @@ enum Lazy {
 /// What the worker holds of a lazy result between PULLs.
 struct LazyRows {
     produced: mpsc::Receiver<Produced>,
+    stop: StopRun,
     buffer: std::collections::VecDeque<LeasedRow>,
     bytes: usize,
     page_limit: usize,
     open: bool,
     failure: Option<EngineError>,
+}
+
+/// Stops a RUN whose client left or sent RESET.
+#[derive(Default)]
+struct StopRun {
+    gone: Arc<AtomicBool>,
+    cancellation: Arc<AtomicBool>,
+}
+
+impl StopRun {
+    /// The producer's next message, or `None` once it ended or was told to stop.
+    fn next(&self, produced: &mpsc::Receiver<Produced>) -> Option<Produced> {
+        loop {
+            if self.gone.load(Ordering::Acquire) {
+                self.cancellation.store(true, Ordering::Release);
+                return None;
+            }
+            // ponytail: polls; the flag has no waker, and only an open RUN looks at it.
+            match produced.recv_timeout(Duration::from_millis(10)) {
+                Ok(message) => return Some(message),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+    fn stopped(&self) -> bool {
+        self.cancellation.load(Ordering::Acquire)
+    }
 }
 
 impl LazyRows {
@@ -1123,9 +1153,12 @@ impl LazyRows {
             && self.open
             && self.failure.is_none()
         {
-            match self.produced.recv() {
-                Ok(message) => self.absorb(message),
-                Err(_) => self.open = false,
+            match self.stop.next(&self.produced) {
+                Some(message) => self.absorb(message),
+                None if self.stop.stopped() => {
+                    self.failure = Some(execution_error(ExecError::TimedOut));
+                }
+                None => self.open = false,
             }
         }
         // Lookahead may add a page, so do not repeat it while an earlier page
@@ -1165,6 +1198,7 @@ fn lazy_run<'db>(
     transaction: QueryTransaction<'db>,
     receiver: &mpsc::Receiver<Command>,
     deadline: Option<Instant>,
+    gone: &Arc<AtomicBool>,
     (query, params, access): (&str, &BTreeMap<String, Value>, QueryAccess),
     reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
 ) -> (QueryTransaction<'db>, Lazy) {
@@ -1236,11 +1270,19 @@ fn lazy_run<'db>(
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         };
-        let Ok(Produced::Fields(fields)) = produced.recv() else {
+        let stop = StopRun {
+            gone: Arc::clone(gone),
+            cancellation: Arc::clone(&cancellation),
+        };
+        let Some(Produced::Fields(fields)) = stop.next(&produced) else {
+            let stopped = stop.stopped();
             cancellation.store(true, std::sync::atomic::Ordering::Release);
             drop(produced);
             let (transaction, outcome) = join(producer);
-            let output = outcome.unwrap_or_else(|| {
+            let output = outcome.filter(|_| !stopped).unwrap_or_else(|| {
+                if stopped {
+                    return Err(ExecError::TimedOut);
+                }
                 Ok(RunOutput::Ready(QueryOutput {
                     fields: vec![],
                     rows: vec![],
@@ -1250,6 +1292,7 @@ fn lazy_run<'db>(
         };
         let mut lazy = LazyRows {
             produced,
+            stop,
             buffer: Default::default(),
             bytes: 0,
             page_limit,
@@ -2638,6 +2681,61 @@ mod tests {
         (directory, databases, engine)
     }
 
+    /// The flag the transport sets on RESET, GOODBYE or a closed socket ends any kind of RUN,
+    /// and the worker takes the next transaction.
+    #[test]
+    fn a_client_that_gives_up_ends_a_running_query_of_every_kind() {
+        let (_directory, databases, mut engine) = scoped_engine_fixture_with_timeout(600_000);
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        let none = PackValue::Map(vec![]);
+        engine.begin(None).unwrap();
+        engine
+            .run(
+                None,
+                "UNWIND range(1, 300) AS i CREATE (:Customer {entity_id: toString(i)})",
+                &none,
+            )
+            .unwrap();
+        engine.commit().unwrap();
+        let gone = engine.client_gone().unwrap();
+        let slow = "MATCH (a:Customer), (b:Customer), (c:Customer), (d:Customer) \
+                    WHERE a.entity_id + b.entity_id + c.entity_id + d.entity_id = 'x'";
+        for query in [
+            format!("{slow} RETURN count(*) AS n"),
+            format!("{slow} RETURN a.entity_id AS n"),
+            format!("{slow} RETURN a AS n"),
+            format!("{slow} RETURN count(*) AS n UNION {slow} RETURN 1 AS n"),
+            format!("{slow} SET a.name = 'y'"),
+            "UNWIND range(1, 100000000) AS i WITH i WHERE i < 0 RETURN i".to_string(),
+        ] {
+            engine.begin(None).unwrap();
+            let flag = Arc::clone(&gone);
+            let client = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::Release);
+            });
+            let ran = engine.run(None, &query, &none);
+            let failed = match ran {
+                Err(_) => true,
+                Ok(_) => engine.deferred_rows() > 0 && engine.pull(1000, false).is_err(),
+            };
+            client.join().unwrap();
+            let asked = Instant::now();
+            engine.abort().unwrap();
+            assert!(failed, "{query}");
+            assert!(asked.elapsed() < Duration::from_secs(1), "{query}");
+            gone.store(false, Ordering::Release);
+        }
+        engine.begin(None).unwrap();
+        let output = engine
+            .run(None, "MATCH (n:Customer) RETURN count(n)", &none)
+            .unwrap();
+        assert_eq!(engine.pull(10, false).unwrap(), [[PackValue::Int(300)]]);
+        drop((output, engine.take_pull_memory()));
+        engine.commit().unwrap();
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
     #[test]
     fn online_checkpoint_uses_configured_root_and_requires_instance_admin() {
         let directory = tempfile::tempdir().unwrap();
@@ -3943,6 +4041,7 @@ mod tests {
         drop(send);
         let mut lazy = LazyRows {
             produced,
+            stop: Default::default(),
             buffer: Default::default(),
             bytes: 0,
             page_limit: 300,

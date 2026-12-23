@@ -50,8 +50,6 @@ pub(crate) struct Waiting {
     pool: Arc<IngressPool>,
     ticket: u64,
     since: Instant,
-    /// The client may be watched by reading ahead, once.
-    pub(crate) watching: bool,
     pub(crate) refused: bool,
 }
 impl Waiting {
@@ -198,7 +196,6 @@ impl IngressLease {
             pool: Arc::clone(&self.pool),
             ticket,
             since: Instant::now(),
-            watching: true,
             refused: false,
         });
     }

@@ -38,6 +38,8 @@ impl std::fmt::Debug for OutputMemory {
 pub struct ResponseBatch {
     responses: Vec<Response>,
     memory: Option<OutputMemory>,
+    /// A commit was tried: the client must see how it ended, whatever it asked for since.
+    pub(crate) settled: bool,
 }
 impl std::ops::Deref for ResponseBatch {
     type Target = [Response];
@@ -436,6 +438,8 @@ pub struct Session<E: QueryEngine> {
     transport_page: bool,
     db: Option<String>,
     pending: bool,
+    /// The request in hand reached the engine's commit.
+    settled: bool,
     auth: AuthMode,
 }
 
@@ -463,6 +467,7 @@ impl<E: QueryEngine> Session<E> {
             transport_page: false,
             db: None,
             pending: false,
+            settled: false,
             auth,
         }
     }
@@ -521,6 +526,14 @@ impl<E: QueryEngine> Session<E> {
 
     pub(crate) fn client_gone(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         self.engine.client_gone()
+    }
+
+    /// A RESET is behind this request: drop the open work now and answer IGNORED until it.
+    pub(crate) fn interrupt(&mut self) {
+        self.state = match self.cleanup() {
+            Ok(()) => State::Failed,
+            Err(_) => State::Defunct,
+        };
     }
 
     /// Release pending engine state before a transport-level failure is written.
@@ -617,6 +630,7 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn commit(&mut self) -> Result<Option<String>, EngineError> {
+        self.settled = true;
         let bookmark = self.engine.commit()?;
         self.pending = false;
         self.db = None;
@@ -763,13 +777,18 @@ impl<E: QueryEngine> Session<E> {
         // Retain before PULL: commit or failure may clear Session's own lease.
         let memory = self.output_memory.clone();
         let previous_page = self.pull_memory.clone();
+        self.settled = false;
         let responses = self.handle_inner(req);
         let pages = std::mem::take(&mut self.response_memory);
         let memory = responses
             .iter()
             .any(|r| matches!(r, Response::Record(_)))
             .then(|| OutputMemory::new((memory, previous_page, pages)));
-        ResponseBatch { responses, memory }
+        ResponseBatch {
+            responses,
+            memory,
+            settled: self.settled,
+        }
     }
 
     /// Bound each transport batch even when the client asks for every remaining row.
