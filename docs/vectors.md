@@ -118,24 +118,40 @@ are not changed.
 
 ## Numbers
 
-100,000 clustered vectors of 768 dimensions, `k = 10`, cosine, 200 queries. Each server ran in
-a container with 8 CPUs and 4 GB on an Apple M5 that was **busy with other work** (load average
-about 100 on 10 cores), with the queries interleaved. Read the ratios, not the milliseconds.
+**The scan is exact, so its latency grows in proportion to the vectors of the label.**
 
-| | recall@10 | p50 | p95 | best | load | anonymous memory | disk |
-|---|---|---|---|---|---|---|---|
-| Brainwire | 1.000 | 45 ms | 137 ms | 13 ms | 234 s | 530 MiB | 713 MiB |
-| FalkorDB, defaults | 0.785 | 13 ms | 45 ms | 3.5 ms | 368 s | 800 MiB | 140 MiB |
-| Qdrant 1.19.1, int8, defaults | 0.898 | 8 ms | 32 ms | 2.1 ms | 60 s | not read | 429 MiB |
+These numbers are provisional: the machine (Apple M5, 10 cores) was busy with other work and
+short of memory, so the latencies are too high and vary a lot. Recall is not affected.
+Clustered vectors of 768 dimensions, cosine, `k = 10`; each server in a container with 8 CPUs
+and 4 GB.
 
-With `ef = 200`, FalkorDB reached 0.997 at 26 ms, against 50 ms here in the same run. In
-another run, Qdrant with `ef = 200` and four times oversampling reached 0.9995 at 40 ms, against
-17 ms here. An approximate index does far less work for a query, so it is faster whenever the
-cores are busy; what the scan gives in return is the recall, the transactions and the ACL.
+| Brainwire, vectors | recall@10 | p50 | p95 | best | load average |
+|---|---|---|---|---|---|
+| 100,000 | 1.000 | 14 ms | 32 ms | 9 ms | 78 |
+| 250,000 | 1.000 | 50 ms | 147 ms | 15 ms | 135 |
+| 500,000 | 1.000 | 72 ms | 229 ms | 44 ms | 114 |
+| 750,000 | 1.000 | 89 ms | 207 ms | 56 ms | 77 |
 
-**Not measured yet: one million vectors.** One thread took about 0.12 to 0.15 µs for each vector
-of 768 dimensions, which projects to 15 to 20 ms of scan per million on 8 free cores, plus the
-exact scores. Measure with your own data before relying on it:
-`scripts/bench_vectors.py` runs the comparison above.
+On that busy machine the p50 passed 100 ms at about 850,000 vectors. Where it does on a quiet
+one, and **one million vectors, are not measured yet**.
+
+Beside approximate indexes, at 100,000 vectors and a load average of 100 to 120:
+
+| | recall@10 | p50 | p95 |
+|---|---|---|---|
+| Run 1: Brainwire | 1.000 | 45 ms | 137 ms |
+| Run 1: FalkorDB, defaults | 0.785 | 13 ms | 45 ms |
+| Run 1: Qdrant 1.19.1, int8, defaults | 0.898 | 8 ms | 32 ms |
+| Run 2: Brainwire | 1.000 | 50 ms | 121 ms |
+| Run 2: FalkorDB, `ef = 200` | 0.997 | 26 ms | 191 ms |
+| Run 3: Brainwire | 1.000 | 17 ms | 43 ms |
+| Run 3: Qdrant, `ef = 200`, 4 times oversampling | 0.9995 | 40 ms | 108 ms |
+
+Compare inside a run only. An approximate index does far less work for a query, so it wins as
+the label grows; the scan gives in return the recall, the transactions and the ACL. On disk,
+the 750,000 nodes with their vectors and the index took 3.2 GB.
+
+`scripts/bench_vectors.py` repeats the comparison. Its load times mostly measure the Python
+client.
 
 How it works inside: [design note](design/2026-12-23-vector-index.md).

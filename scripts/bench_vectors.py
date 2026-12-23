@@ -15,6 +15,7 @@ import json
 import os
 import statistics
 import subprocess
+import tempfile
 import time
 
 import numpy as np
@@ -35,20 +36,20 @@ def dataset(n, dim, queries, seed=7, topics=1000):
         v = centers[which] + 0.6 * rng.standard_normal((count, dim)).astype(np.float32)
         return v / np.linalg.norm(v, axis=1, keepdims=True)
 
-    data = np.empty((n, dim), np.float32)
+    # In a file, not in memory: a million vectors are 3 GB, taken from the servers under test.
+    data = np.memmap(tempfile.TemporaryFile(), np.float32, "w+", shape=(n, dim))
     for at in range(0, n, 50_000):
         data[at:at + 50_000] = draw(min(50_000, n - at))
     return data, draw(queries)
 
 
-def truth(data, queries, mask=None):
-    out = []
-    for q in queries:
-        d = data @ q
-        if mask is not None:
-            d = np.where(mask, d, -np.inf)
-        out.append(set(np.argpartition(-d, K)[:K].tolist()))
-    return out
+def truth(data, queries, chunk=50_000):
+    best = [[] for _ in queries]
+    for at in range(0, len(data), chunk):
+        near = queries @ data[at:at + chunk].T
+        for i, top in enumerate(np.argpartition(-near, K, axis=1)[:, :K]):
+            best[i] = sorted(best[i] + [(near[i, t], at + int(t)) for t in top])[-K:]
+    return [{node for _, node in b} for b in best]
 
 
 class Brainwire:
@@ -180,6 +181,7 @@ def main():
     p.add_argument("--batch", type=int, default=500)
     p.add_argument("--systems", default="brainwire,falkordb,qdrant")
     p.add_argument("--skip-load", action="store_true")
+    p.add_argument("--loaded", type=int, default=0, help="vectors already there: resume a load")
     p.add_argument("--ef", type=int, help="candidates the two HNSW indexes keep per search")
     p.add_argument("--brainwire", default="bolt://127.0.0.1:17687")
     p.add_argument("--brainwire-db", default="bench")
@@ -190,10 +192,10 @@ def main():
     data, queries = dataset(steps[-1], args.dimensions, args.queries)
     kinds = {c.name: c for c in (Brainwire, FalkorDB, Qdrant)}
     systems = [kinds[name](args) for name in args.systems.split(",")]
-    if not args.skip_load:
+    if not args.skip_load and not args.loaded:
         for system in systems:
             system.create(args.dimensions)
-    before = 0
+    before = args.loaded
     for step in steps:
         report = {"vectors": step, "ef": args.ef, "systems": {s.name: {} for s in systems}}
         for system in systems if not args.skip_load else []:

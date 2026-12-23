@@ -33,10 +33,13 @@ it is on every query, and a reader who sees 1% of the nodes is normal, not an ed
 | Reader who sees 1% | always the full `k` | probe more lists, unknown how many | walk can get stuck; needs a scan as fallback |
 | Cost of a query | grows with the label | grows with the lists probed | grows with the logarithm |
 
-(a) is projected to meet the target: one thread compares a vector of 768 dimensions in 0.12 to
-0.15 µs, so a million take about 20 ms on 8 free cores. The run at 1M is still to be done. It is
-also the simplest one, and (b) and (c) both need it
-anyway: as the scan inside a list, and as the fallback for a selective filter.
+(a) ships: it meets the recall, it is the simplest one, and (b) and (c) both need it anyway: as the scan inside a list, and as the fallback for a selective filter.
+
+**The latency target is not proven.** The bare loop compares a vector of 768 dimensions in 0.12
+to 0.15 µs on one thread, which would be about 20 ms for a million on 8 cores. The server did
+much worse on a busy, swapping machine: 680 to 1,200 ms of CPU for a query over 849,000 vectors,
+at least 85 ms on 8 cores. A run at 1M on a quiet machine decides whether the one-bit code
+[below](#where-it-stops) is needed for it.
 
 ## How it works
 
@@ -117,7 +120,7 @@ this one follows the relationship index because a stale vector index would be si
 The cost is linear in the vectors of the label: it is a read of `788 bytes × vectors`. See the
 numbers in [docs/vectors.md](../vectors.md#numbers). It stops being enough when:
 
-1. the label has more than a few million vectors, or the codes do not fit in the memory of the
+1. the label has about a million vectors or more (the exact size is still to be measured), or the codes do not fit in the memory of the
    machine (then every query reads them from disk);
 2. many searches run at the same time: each one uses up to 8 cores.
 
