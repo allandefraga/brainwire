@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`neo4j://` works.** A driver that asks for a routing table gets this server for writing,
+  reading and routing, at the address the driver connected to. In quorum mode only the
+  leader gives out a table; a follower refuses and the driver tries its next address.
 - **A Bolt message that is too large says so and the session goes on.** A message over
   `server.max_decoded_message` was answered with "malformed message" and a closed connection.
   It now fails like a query, naming the limit and the size. This refusal, and that of a

@@ -314,6 +314,11 @@ pub trait QueryEngine {
     ) -> Result<(), EngineError> {
         self.begin_with_timeout(db, read_only, request_id, visibility, timeout)
     }
+    /// The name of the database `db` means (the default one when absent), if this server
+    /// accepts transactions on it now. Asked outside a transaction, for ROUTE.
+    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
+        Ok(db.unwrap_or("default").to_owned())
+    }
     /// Check before delivering buffered output from an active transaction.
     fn check_transaction(&mut self) -> Result<(), EngineError> {
         Ok(())
@@ -443,7 +448,28 @@ pub struct Session<E: QueryEngine> {
     pending: bool,
     /// The request in hand reached the engine's commit.
     settled: bool,
+    /// The address this server is reached by, for the routing table: what the client says it
+    /// connected to, or else the socket's own.
+    address: Option<String>,
     auth: AuthMode,
+}
+
+/// How long a driver keeps a routing table; Neo4j's own default.
+const ROUTING_TTL_SECONDS: i64 = 300;
+
+/// The `address` of a routing context: the host and port the driver was given. It only ever
+/// goes back to the client that sent it.
+fn client_address(routing: &PackValue) -> Option<String> {
+    match routing.get("address") {
+        Some(PackValue::String(address))
+            if (1..=300).contains(&address.len())
+                && address.contains(':')
+                && !address.contains(|c: char| c.is_whitespace() || c.is_control()) =>
+        {
+            Some(address.clone())
+        }
+        _ => None,
+    }
 }
 
 fn meta(pairs: Vec<(&str, PackValue)>) -> Response {
@@ -471,12 +497,45 @@ impl<E: QueryEngine> Session<E> {
             db: None,
             pending: false,
             settled: false,
+            address: None,
             auth,
         }
     }
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// The socket's own address, used when the client does not say what it connected to.
+    pub(crate) fn listens_on(&mut self, address: Option<std::net::SocketAddr>) {
+        self.address = address.map(|address| address.to_string());
+    }
+
+    /// One server is the whole table: it writes, reads and routes.
+    fn route(&mut self, routing: &PackValue, extra: &PackValue) -> Result<Response, Response> {
+        let db = Self::database(extra)?;
+        let db = self
+            .engine
+            .route(db.as_deref())
+            .map_err(Self::engine_failure)?;
+        let address = client_address(routing)
+            .or_else(|| self.address.clone())
+            .ok_or_else(|| invalid("ROUTE needs the address in its routing context"))?;
+        let servers = ["WRITE", "READ", "ROUTE"].map(|role| {
+            PackValue::Map(vec![
+                (
+                    "addresses".into(),
+                    PackValue::List(vec![PackValue::String(address.clone())]),
+                ),
+                ("role".into(), PackValue::String(role.into())),
+            ])
+        });
+        let table = PackValue::Map(vec![
+            ("ttl".into(), PackValue::Int(ROUTING_TTL_SECONDS)),
+            ("db".into(), PackValue::String(db)),
+            ("servers".into(), PackValue::List(servers.into())),
+        ]);
+        Ok(meta(vec![("rt", table)]))
     }
 
     fn cleanup(&mut self) -> Result<(), EngineError> {
@@ -589,7 +648,7 @@ impl<E: QueryEngine> Session<E> {
             return Err(invalid("impersonation is not supported"));
         }
         match extra.get("db") {
-            None => Ok(None),
+            None | Some(PackValue::Null) => Ok(None),
             Some(PackValue::String(db)) => Ok(Some(db.clone())),
             _ => Err(invalid("db must be a string")),
         }
@@ -860,8 +919,11 @@ impl<E: QueryEngine> Session<E> {
                 self.close();
                 vec![]
             }
-            (Connected, Request::Hello { .. }) => {
+            (Connected, Request::Hello { extra }) => {
                 self.state = Authentication;
+                if let Some(address) = extra.get("routing").and_then(client_address) {
+                    self.address = Some(address);
+                }
                 vec![meta(vec![
                     ("server", PackValue::String(SERVER_AGENT.into())),
                     ("connection_id", PackValue::String("bw-1".into())),
@@ -920,9 +982,10 @@ impl<E: QueryEngine> Session<E> {
                 }
             },
             (Failed, _) => vec![Response::Ignored],
-            (_, Request::Route) => self.fail(invalid(
-                "routing arrives with the cluster plan; use bolt://",
-            )),
+            (Ready, Request::Route { routing, extra, .. }) => match self.route(&routing, &extra) {
+                Ok(table) => vec![table],
+                Err(response) => self.fail(response),
+            },
             (Ready | TxReady, Request::Telemetry) => vec![meta(vec![])],
             (
                 Ready,
@@ -1645,14 +1708,79 @@ mod tests {
         assert_eq!(s.state(), State::TxReady);
     }
 
+    fn route(address: Option<&str>, db: Option<&str>) -> Request {
+        let text = |key: &str, value: Option<&str>| {
+            PackValue::Map(
+                value
+                    .map(|value| (key.into(), PackValue::String(value.into())))
+                    .into_iter()
+                    .collect(),
+            )
+        };
+        Request::Route {
+            routing: text("address", address),
+            bookmarks: PackValue::List(vec![]),
+            extra: text("db", db),
+        }
+    }
+
     #[test]
-    fn route_is_refused_with_a_failure() {
+    fn route_names_this_server_for_every_role() {
         let mut s = ready(StubEngine);
-        let r = s.handle(Request::Route);
+        s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));
+        for (asked, answered) in [
+            (Some("db.example:7687"), "db.example:7687"),
+            (Some("[::1]:7687"), "[::1]:7687"),
+            (None, "10.0.0.1:7687"),
+            (Some("no port"), "10.0.0.1:7687"),
+            (Some("evil:1\r\nhost"), "10.0.0.1:7687"),
+        ] {
+            let r = s.handle(route(asked, Some("sales")));
+            let Response::Success(fields) = &r[0] else {
+                panic!("{:?}", r[0]);
+            };
+            let (name, table) = &fields[0];
+            assert_eq!(name, "rt");
+            assert_eq!(table.get("ttl"), Some(&PackValue::Int(300)));
+            assert_eq!(table.get("db"), Some(&PackValue::String("sales".into())));
+            let Some(PackValue::List(servers)) = table.get("servers") else {
+                panic!("{table:?}");
+            };
+            let roles: Vec<_> = servers.iter().map(|server| server.get("role")).collect();
+            for role in ["WRITE", "READ", "ROUTE"] {
+                assert!(roles.contains(&Some(&PackValue::String(role.into()))));
+            }
+            for server in servers {
+                let address = PackValue::String(answered.into());
+                assert_eq!(
+                    server.get("addresses"),
+                    Some(&PackValue::List(vec![address]))
+                );
+            }
+            assert_eq!(s.state(), State::Ready);
+        }
+        // Not a request of an open transaction.
+        s.handle(Request::Begin { extra: map(&[]) });
         assert!(
-            matches!(&r[0], Response::Failure { code, .. } if code == "Neo.ClientError.Request.Invalid")
+            matches!(&s.handle(route(None, None))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
         );
-        assert_eq!(s.state(), State::Failed);
+    }
+
+    #[test]
+    fn hello_says_the_address_and_route_repeats_it() {
+        let mut s = Session::new(StubEngine, AuthMode::AllowAll);
+        s.listens_on(Some("10.0.0.1:7687".parse().unwrap()));
+        let routing = PackValue::Map(vec![(
+            "address".into(),
+            PackValue::String("proxy:9000".into()),
+        )]);
+        s.handle(Request::Hello {
+            extra: PackValue::Map(vec![("routing".into(), routing)]),
+        });
+        s.handle(Request::Logon { auth: map(&[]) });
+        let r = s.handle(route(None, None));
+        assert!(format!("{:?}", r[0]).contains("proxy:9000"));
     }
 
     #[test]
@@ -1938,7 +2066,7 @@ mod protected_tests {
         for mode in [required(), AuthMode::AllowAll] {
             let (mut s, t) = session(mode);
             login(&mut s);
-            s.handle(Request::Route);
+            s.handle(Request::Commit);
             assert_eq!(s.state(), State::Failed);
             assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
             assert_eq!(s.state(), State::Authentication);
@@ -1960,7 +2088,7 @@ mod protected_tests {
             login(&mut s);
             s.handle(run());
             if failed {
-                s.handle(Request::Route);
+                s.handle(Request::Commit);
             }
             assert!(matches!(
                 s.handle(Request::Logon {

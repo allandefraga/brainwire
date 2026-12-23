@@ -53,6 +53,8 @@ enum Command {
     /// rows are left (`LAZY_OPEN` while a lazy result is still being produced).
     Pull(usize, bool, mpsc::Sender<Result<PulledRows, EngineError>>),
     Check(mpsc::Sender<Result<(), EngineError>>),
+    /// The database a ROUTE means; outside a transaction only.
+    Route(Option<String>, mpsc::Sender<Result<String, EngineError>>),
     Commit(mpsc::Sender<Result<Option<String>, EngineError>>),
     Abort(mpsc::Sender<Result<(), EngineError>>),
 }
@@ -340,6 +342,10 @@ impl QueryEngine for DbEngine {
         self.ask(Command::Check)
     }
 
+    fn route(&mut self, db: Option<&str>) -> Result<String, EngineError> {
+        self.ask(|reply| Command::Route(db.map(str::to_owned), reply))
+    }
+
     fn run(
         &mut self,
         db: Option<&str>,
@@ -458,6 +464,56 @@ fn transaction_visibility(
         AccessContext::Unrestricted => Ok(delegated),
         AccessContext::Unauthenticated => Err(forbidden()),
     }
+}
+
+/// Whether a transaction on `name` could begin here, as BEGIN itself decides it: the grant
+/// first, so a name the caller may not use looks the same whether it exists or not.
+fn route(
+    databases: &Databases,
+    access: &AccessContext,
+    replica: Option<&Replica>,
+    name: &str,
+) -> Result<(), EngineError> {
+    graph_access(access, name)?;
+    // The peers' Bolt addresses are not known here, so a follower cannot point to the leader:
+    // it refuses, and the driver asks the next address it was given.
+    if replica.is_some_and(|replica| !replica.leads()) {
+        return Err(error(
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "this server is not the leader; ask another one",
+        ));
+    }
+    #[cfg(feature = "virtual-duckdb-engine")]
+    if databases.virtual_graph(name).is_some() || databases.credentials_required(name).is_some() {
+        return Ok(());
+    }
+    open_database(databases, name).map(drop)
+}
+
+fn open_database(
+    databases: &Databases,
+    name: &str,
+) -> Result<Arc<brainwire_store::db::Database>, EngineError> {
+    databases.lookup(name).map_err(|publishing| {
+        if publishing {
+            error(
+                "Neo.TransientError.Database.DatabaseUnavailable",
+                format!("bulk publish in progress on database {name:?}; retry"),
+            )
+        } else {
+            error(
+                "Neo.ClientError.Database.DatabaseNotFound",
+                format!("database {name:?} not found"),
+            )
+        }
+    })
+}
+
+fn already_active() -> EngineError {
+    error(
+        "Neo.ClientError.Transaction.TransactionStartFailed",
+        "transaction already active",
+    )
 }
 
 fn worker_error() -> EngineError {
@@ -590,20 +646,10 @@ fn worker(
                 } else {
                     None
                 };
-                let database = match databases.lookup(name) {
+                let database = match open_database(&databases, name) {
                     Ok(database) => database,
-                    Err(publishing) => {
-                        let _ = reply.send(Err(if publishing {
-                            error(
-                                "Neo.TransientError.Database.DatabaseUnavailable",
-                                format!("bulk publish in progress on database {name:?}; retry"),
-                            )
-                        } else {
-                            error(
-                                "Neo.ClientError.Database.DatabaseNotFound",
-                                format!("database {name:?} not found"),
-                            )
-                        }));
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
                         continue;
                     }
                 };
@@ -1017,10 +1063,10 @@ fn worker(
                             break;
                         }
                         Command::Begin(_, _, _, _, _, _, reply) => {
-                            let _ = reply.send(Err(error(
-                                "Neo.ClientError.Transaction.TransactionStartFailed",
-                                "transaction already active",
-                            )));
+                            let _ = reply.send(Err(already_active()));
+                        }
+                        Command::Route(_, reply) => {
+                            let _ = reply.send(Err(already_active()));
                         }
                     }
                 }
@@ -1028,6 +1074,12 @@ fn worker(
             Command::Abort(reply) => {
                 bulk_ended = false;
                 let _ = reply.send(Ok(()));
+            }
+            Command::Route(name, reply) => {
+                let name = name.as_deref().unwrap_or(&default_database);
+                let _ = reply.send(
+                    route(&databases, &access, replica.as_deref(), name).map(|()| name.to_owned()),
+                );
             }
             Command::Check(reply) => {
                 let _ = reply.send(if bulk_ended {
@@ -1409,6 +1461,9 @@ fn expired_transaction<T>(
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Run(_, _, _, reply) => {
+                let _ = reply.send(Err(timeout_error()));
+            }
+            Command::Route(_, reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Pull(_, _, reply) => {
@@ -2734,6 +2789,39 @@ mod tests {
         drop((output, engine.take_pull_memory()));
         engine.commit().unwrap();
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn a_route_is_granted_and_named_as_a_begin_would_be() {
+        let (_directory, _databases, mut engine) = scoped_engine_fixture();
+        assert_eq!(
+            engine.route(None).unwrap_err().code,
+            "Neo.ClientError.Security.Forbidden"
+        );
+        engine
+            .set_access(AccessContext::Authenticated(
+                brainwire_bolt::auth::Principal {
+                    id: "reader".into(),
+                    graphs: BTreeMap::from([("other".into(), GraphAccess::Read)]),
+                    instance_admin: false,
+                    visibility_delegate: false,
+                    node_visibility: None,
+                },
+            ))
+            .unwrap();
+        assert_eq!(engine.route(Some("other")).unwrap(), "other");
+        let hidden = engine.route(Some("default")).unwrap_err();
+        let missing = engine.route(Some("nothing")).unwrap_err();
+        assert_eq!(
+            (hidden.code, hidden.message),
+            (missing.code, missing.message)
+        );
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        assert_eq!(engine.route(None).unwrap(), "default");
+        assert_eq!(
+            engine.route(Some("nothing")).unwrap_err().code,
+            "Neo.ClientError.Database.DatabaseNotFound"
+        );
     }
 
     #[test]

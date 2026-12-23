@@ -30,7 +30,12 @@ pub enum Request {
     Rollback,
     Reset,
     Goodbye,
-    Route,
+    Route {
+        /// What the driver was configured with: `address`, plus the URI's query.
+        routing: PackValue,
+        bookmarks: PackValue,
+        extra: PackValue,
+    },
 }
 
 // Message payloads may contain credentials, including legacy HELLO metadata.
@@ -49,7 +54,7 @@ impl std::fmt::Debug for Request {
             Self::Rollback => "Rollback",
             Self::Reset => "Reset",
             Self::Goodbye => "Goodbye",
-            Self::Route => "Route",
+            Self::Route { .. } => "Route",
         })
     }
 }
@@ -132,7 +137,19 @@ pub fn parse_request(value: PackValue) -> Result<Request, MessageError> {
             }
         }
         0x54 => Request::Telemetry,
-        0x66 => Request::Route,
+        0x66 => {
+            expect(3, &fields)?;
+            let extra = map_field(&mut fields, tag)?;
+            let bookmarks = match fields.pop() {
+                Some(list @ PackValue::List(_)) => list,
+                _ => return Err(MessageError::BadFields(tag)),
+            };
+            Request::Route {
+                routing: map_field(&mut fields, tag)?,
+                bookmarks,
+                extra,
+            }
+        }
         0x6A => {
             expect(1, &fields)?;
             Request::Logon {

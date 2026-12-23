@@ -560,10 +560,10 @@ pub(super) fn serve(
                 return;
             }
             Command::Begin(_, _, _, _, _, _, reply) => {
-                let _ = reply.send(Err(error(
-                    "Neo.ClientError.Transaction.TransactionStartFailed",
-                    "transaction already active",
-                )));
+                let _ = reply.send(Err(already_active()));
+            }
+            Command::Route(_, reply) => {
+                let _ = reply.send(Err(already_active()));
             }
         }
     }

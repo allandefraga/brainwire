@@ -138,11 +138,13 @@ online graph administration.
 
 ## Connection API contract
 
-Use a direct Bolt connection. Use `bolt+s://host:port` with a certificate
+Use `bolt://host:port`, or `neo4j://host:port` if a tool insists on it. Use
+`bolt+s://host:port` or `neo4j+s://host:port` with a certificate
 trusted by the client, or configure explicit private CA trust as shown in the
 [TLS guide](protected-transport.md#python-with-strict-certificate-checks).
-The server does not support automatic routing discovery. Graph selection belongs
-to `driver.session(database="name")`;
+The routing table a `neo4j://` driver asks for always names this one server, at the
+address the driver used, so it also works behind a proxy or a published container
+port. Graph selection belongs to `driver.session(database="name")`;
 Cypher statements do not choose another graph inside an active transaction.
 A transaction spans one named graph and is not a cross-graph atomic transaction.
 

@@ -392,6 +392,7 @@ where
             (acceptor, deadline)
         });
         let ingress_pool = Arc::clone(&ingress_pool);
+        let local = stream.local_addr().ok();
         let connection = async move {
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
@@ -414,7 +415,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    (ingress_pool, ingress_wait, Some(place)),
+                    (ingress_pool, ingress_wait, Some(place), local),
                 )
                 .await;
                 if result.is_ok() {
@@ -432,7 +433,7 @@ where
                 auth,
                 (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                (ingress_pool, ingress_wait, Some(place)),
+                (ingress_pool, ingress_wait, Some(place), local),
             )
             .await;
         };
@@ -614,7 +615,7 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        (pool, std::time::Duration::ZERO, None),
+        (pool, std::time::Duration::ZERO, None, None),
     )
     .await
 }
@@ -796,7 +797,12 @@ async fn handle_connection_with_ingress<
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
     mut draining: watch::Receiver<bool>,
-    (ingress_pool, ingress_wait, mut place): (Arc<IngressPool>, std::time::Duration, Option<Place>),
+    (ingress_pool, ingress_wait, mut place, local): (
+        Arc<IngressPool>,
+        std::time::Duration,
+        Option<Place>,
+        Option<std::net::SocketAddr>,
+    ),
 ) -> std::io::Result<()> {
     let handshake = tokio::time::timeout(handshake_timeout, async {
         let mut hello = [0u8; 20];
@@ -819,6 +825,7 @@ async fn handle_connection_with_ingress<
         return Ok(());
     }
     let mut session = Session::new(engine, auth);
+    session.listens_on(local);
     let mut authentication_deadline = Some(tokio::time::Instant::now() + authentication_timeout);
     let mut request_deadline = None;
     let mut ingress = ingress_pool.lease();
@@ -1227,7 +1234,7 @@ mod tests {
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
             watch::channel(false).1,
-            (pool, wait, None),
+            (pool, wait, None, None),
         ))
     }
 
