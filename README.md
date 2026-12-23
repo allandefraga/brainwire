@@ -28,8 +28,7 @@ before a write is acknowledged.
 
 **Look elsewhere when** you need automatic failover (the standard deployment is
 one instance; the three-voter replication is experimental), full Cypher
-(`LOAD CSV`, `FOREACH`, writes inside subqueries, temporal properties and nodes with several labels are not supported), native vector
-search, or history with `AS OF` reads. See [Current limits](#current-limits).
+(`LOAD CSV`, `FOREACH`, writes inside subqueries, temporal properties and nodes with several labels are not supported), or history with `AS OF` reads. See [Current limits](#current-limits).
 
 > **v0.45.0** <!-- brainwire-release-version --> · [Release notes](CHANGELOG.md) · [Deployment limits](#current-limits)
 
@@ -294,7 +293,8 @@ temporary space, so keep the persistent volume and leave room to grow.
 | Area | What to plan for |
 | --- | --- |
 | [Cypher](docs/local-cypher.md) | The engine supports a subset of Cypher. Nodes have a single label. Applications record history as events. There are no automatic revisions or `AS OF` reads. |
-| [Search](docs/fulltext.md) | Restricted BM25 searches scan document metadata to compute visible statistics. Phrase queries, stemming, fuzzy matches and native vector search are unavailable. |
+| [Search](docs/fulltext.md) | Restricted BM25 searches scan document metadata to compute visible statistics. Phrase queries, stemming and fuzzy matches are unavailable. |
+| [Vectors](docs/vectors.md) | A search compares every vector of the label, so its cost grows with them: suited to labels of up to a few million. No indexes on relationships, on replicas or on virtual graphs. |
 | [Memory](docs/memory-defaults.md) | The process can exceed configured query budgets. Sorts, grouping and DISTINCT can spill to disk (`server.query_spill_mib`, default 16 GiB). One large `collect()` list, writes after a large MATCH and UNION results still need memory. A query waits up to `server.admission_wait_ms` (default 900,000) and [can still be refused](docs/query-allocation-guards.md#waiting-for-memory) after that. Sizing: [memory defaults](docs/memory-defaults.md), [benchmarks](BENCHMARKS.md#memory-sizing-and-matrix-results). |
 | [Bulk load](docs/online-bulk-load.md) | A session holds its keys in memory (`budgetBytes`, default 1 GiB, at most 16 GiB) and is dropped after 900 s without calls. Publish takes that database out of service for a moment. Any other write to the loaded labels, or any relationship, during the session makes publish refuse. |
 | [Indexes](docs/relationship-property-indexes.md) | The first valid relationship index declaration upgrades a standalone graph. Bulk loads maintain the index. Quorum replicas and older binaries reject the upgraded format. |

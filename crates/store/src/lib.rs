@@ -11,6 +11,7 @@ pub mod housekeeping;
 mod relationship_index;
 pub mod replicated_apply;
 pub mod txn;
+pub mod vector;
 mod wal_check;
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ with the owner decisions, is in
 
 V1 supports ranked term queries over node properties. It does not support
 phrases, prefixes, fuzzy matching, field boosts, stemming, relationship
-indexes, vector search or fusion.
+indexes or fusion with [vector search](vectors.md).
 
 ## Create an index
 

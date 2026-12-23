@@ -168,6 +168,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
                 populating: vec![],
                 retired_columns: vec![],
                 fulltext: vec![],
+                vector: vec![],
             })
             .collect(),
         edge_types: mapping

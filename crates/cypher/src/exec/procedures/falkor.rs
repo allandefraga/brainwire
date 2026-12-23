@@ -44,7 +44,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
         ]),
         "dbms.procedures" => Some(&["name", "mode"]),
         "dbms.functions" => Some(&["name"]),
-        "db.idx.fulltext.queryNodes" => Some(&["node", "score"]),
+        "db.idx.fulltext.queryNodes" | vector::NEO4J | vector::FALKORDB => Some(&["node", "score"]),
         _ => None,
     })
 }
@@ -52,6 +52,8 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
 pub(super) fn validate(name: &str, args: &[Expr]) -> Result<(), ExecError> {
     let (min, max) = match name {
         "db.idx.fulltext.queryNodes" => (2, 2),
+        vector::NEO4J => (3, 3),
+        vector::FALKORDB => (4, 4),
         n if n.starts_with("algo.") => algo::arity(n),
         _ => (0, 0),
     };
@@ -195,6 +197,7 @@ pub(super) fn run(
             .map(|n| bind(vec![value(Value::Str(n.into()))]))
             .collect(),
         "db.idx.fulltext.queryNodes" => fulltext_by_label(ctx, &values, &bind),
+        vector::NEO4J | vector::FALKORDB => vector::run(name, &values, ctx, &bind),
         _ => algo::run(name, &values, ctx, &bind),
     }
 }

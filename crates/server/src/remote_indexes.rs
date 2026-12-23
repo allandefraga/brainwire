@@ -177,6 +177,7 @@ fn decode_record(value: PackValue, layout: Layout) -> Result<IndexSummary, Strin
             "scalar_equality_ready" | "declared_only" | "populating"
         ),
         ("node", "FULLTEXT") => matches!(state, "fulltext_ready" | "populating"),
+        ("node", "VECTOR") => matches!(state, "vector_ready" | "populating"),
         ("relationship", "RANGE") => matches!(
             state,
             "scalar_range_ready" | "populating" | "failed_value_too_large"

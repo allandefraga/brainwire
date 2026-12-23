@@ -9,7 +9,7 @@ use brainwire_store::graph as store;
 
 /// Labels smaller than this scan on the calling thread.
 const MIN_NODES: u64 = 50_000;
-const MAX_WORKERS: usize = 8;
+pub(super) const MAX_WORKERS: usize = 8;
 
 pub(super) fn project(
     ctx: &Context<'_, '_>,
@@ -98,10 +98,43 @@ fn split<'p, T: Send>(
     let Some(scan) = streaming_scan(ctx, segment)? else {
         return Ok(None);
     };
-    let workers = scan.ranges.len();
-    let ranges = scan.ranges;
-    let slot = scan.slot;
-    let mut reservations: Vec<_> = ranges
+    let row = &input[0];
+    let partitions = scan
+        .ranges
+        .iter()
+        .map(|&(start, end)| Some((scan.slot, start, end)))
+        .collect();
+    run_workers(ctx, partitions, |index, worker| {
+        worker
+            .budget
+            .clone_row(row)
+            .and_then(|row| work(index, worker, segment, row))
+    })
+    .map(Some)
+}
+
+/// `work` on `workers` threads, each with its share of the budget; on this one for a single
+/// worker. The first error wins.
+pub(super) fn on_workers<T: Send>(
+    ctx: &Context<'_, '_>,
+    workers: usize,
+    work: impl Fn(usize, &Context<'_, '_>) -> Result<T, ExecError> + Sync,
+) -> Result<Vec<T>, ExecError> {
+    if workers < 2 {
+        return Ok(vec![work(0, ctx)?]);
+    }
+    run_workers(ctx, vec![None; workers], work)?
+        .into_iter()
+        .collect()
+}
+
+fn run_workers<T: Send>(
+    ctx: &Context<'_, '_>,
+    partitions: Vec<Option<(usize, NodeId, NodeId)>>,
+    work: impl Fn(usize, &Context<'_, '_>) -> Result<T, ExecError> + Sync,
+) -> Result<Vec<Result<T, ExecError>>, ExecError> {
+    let workers = partitions.len();
+    let mut reservations: Vec<_> = partitions
         .iter()
         .map(|_| ctx.budget.worker_reservation())
         .collect();
@@ -120,16 +153,15 @@ fn split<'p, T: Send>(
         ctx.visibility,
     );
     let verdicts = ctx.cache.map(|cache| cache.4.clone()).unwrap_or_default();
-    let row = &input[0];
     let work = &work;
     // Memory of this thread, and of each worker that is done, waits for the last worker.
     let parked = ctx.budget.park();
     let partials: Vec<_> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranges
+        let handles: Vec<_> = partitions
             .into_iter()
             .zip(budgets)
             .enumerate()
-            .map(|(index, ((start, end), budget))| {
+            .map(|(index, (partition, budget))| {
                 let verdicts = verdicts.clone();
                 scope.spawn(move || {
                     let cache = NodeCache::worker(verdicts);
@@ -144,12 +176,10 @@ fn split<'p, T: Send>(
                         cache: Some(&cache),
                         param_vals,
                         in_sets,
-                        partition: Some((slot, start, end)),
+                        partition,
                         hybrid: None,
                     };
-                    let result = budget
-                        .clone_row(row)
-                        .and_then(|row| work(index, &worker, segment, row));
+                    let result = work(index, &worker);
                     // What still coexists with the merge: a spilled worker gave its peak back.
                     (result, budget.held(), budget.park())
                 })
@@ -168,9 +198,7 @@ fn split<'p, T: Send>(
         drop(partials);
         return Err(error);
     }
-    Ok(Some(
-        partials.into_iter().map(|(result, ..)| result).collect(),
-    ))
+    Ok(partials.into_iter().map(|(result, ..)| result).collect())
 }
 
 /// Immutable partitioning decided before any streaming output is emitted.

@@ -204,7 +204,7 @@ impl ExecError {
 
     /// A refusal of a procedure, which reads the database before the first row: an index that
     /// does not exist or a checkpoint name that is taken is not a mistake in the text.
-    fn from_procedure(self) -> Self {
+    fn at_procedure(self) -> Self {
         match self {
             Self::Semantic(message) => Self::statement(SEMANTIC, message),
             e => e,
@@ -456,7 +456,9 @@ impl QueryAccess {
                     // Refused with a hint by `procedures::fields`.
                     "db.index.fulltext.createNodeIndex"
                     | "db.index.fulltext.createRelationshipIndex"
-                    | "db.index.fulltext.queryRelationships" => {}
+                    | "db.index.fulltext.queryRelationships"
+                    | "db.index.vector.createNodeIndex"
+                    | "db.index.vector.queryRelationships" => {}
                     "db.setNodeAcl" | "db.setNodeAcls" => {
                         if !self.write || !self.instance_admin {
                             return Err(ExecError::Forbidden(
@@ -471,6 +473,7 @@ impl QueryAccess {
                     }
                     "db.createIndex"
                     | "db.createFulltextIndex"
+                    | "db.createVectorIndex"
                     | "db.dropIndex"
                     | "db.createLabel"
                     | "db.createRelationshipType"
@@ -1188,10 +1191,15 @@ impl<'db> QueryTransaction<'db> {
             .any(|clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name)));
         if changes_catalog && self.replicated_mode {
             self.fail();
-            let fulltext = query.clauses.iter().any(
-                |clause| matches!(clause, Clause::Call { name, .. } if name == "db.createFulltextIndex"),
-            );
-            return Err(ExecError::Forbidden(if fulltext {
+            let creates = |procedure: &str| {
+                query
+                    .clauses
+                    .iter()
+                    .any(|clause| matches!(clause, Clause::Call { name, .. } if name == procedure))
+            };
+            return Err(ExecError::Forbidden(if creates("db.createVectorIndex") {
+                "vector indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
+            } else if creates("db.createFulltextIndex") {
                 "full-text indexes are not supported on cluster graphs yet; catalog changes are not replicated; apply them to a standalone server"
             } else {
                 "catalog changes are not replicated; apply them to a standalone server"

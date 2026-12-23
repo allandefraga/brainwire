@@ -10,6 +10,7 @@ mod falkor;
 mod fulltext;
 mod knowledge;
 mod schema;
+mod vector;
 
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
@@ -107,6 +108,12 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "db.index.fulltext.createRelationshipIndex" | "db.index.fulltext.queryRelationships" => Err(
             ExecError::Unsupported("full-text indexes on relationships are not supported".into()),
         ),
+        "db.index.vector.createNodeIndex" => Err(ExecError::Unsupported(
+            "db.index.vector.createNodeIndex is not supported; use CREATE VECTOR INDEX <name> FOR (n:Label) ON (n.property) OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}".into(),
+        )),
+        "db.index.vector.queryRelationships" => Err(ExecError::Unsupported(
+            "vector indexes on relationships are not supported".into(),
+        )),
         _ => Err(ExecError::unknown_procedure(name)),
     }
 }
@@ -876,6 +883,7 @@ pub(super) fn run(
             entity: &'a str,
             kind: &'a str,
             percent: Option<f64>,
+            options: BTreeMap<String, Value>,
             fulltext: Option<(
                 &'a brainwire_core::schema::FulltextIndex,
                 Option<(u64, u64)>,
@@ -896,7 +904,7 @@ pub(super) fn run(
                     ),
                     None => (
                         vec![Value::Str(i.property.into())],
-                        Value::Map(BTreeMap::new()),
+                        Value::Map(i.options),
                         None,
                         None,
                     ),
@@ -951,6 +959,7 @@ pub(super) fn run(
                     entity: "node",
                     kind: "RANGE",
                     percent: percent(st),
+                    options: BTreeMap::new(),
                     fulltext: None,
                 })?);
             }
@@ -972,18 +981,37 @@ pub(super) fn run(
                     entity: "relationship",
                     kind: "RANGE",
                     percent: percent(st).filter(|_| st != "failed_value_too_large"),
+                    options: BTreeMap::new(),
                     fulltext: None,
                 })?);
             }
         }
         // `db.indexes` keeps main's rows: a client built before full-text
         // rejects a state or column it does not know.
-        let fulltext = ctx
+        let typed = ctx
             .catalog
             .node_types
             .iter()
             .filter(|_| name == "db.showIndexes");
-        for ty in fulltext {
+        for ty in typed {
+            for index in &ty.vector {
+                let percent = brainwire_store::vector::population_percent(ctx.txn, ty.id, index)?;
+                rows.push(bind_index(Index {
+                    label: &ty.label,
+                    property: &index.property,
+                    state: if index.populating {
+                        "populating"
+                    } else {
+                        "vector_ready"
+                    },
+                    name: &index.name,
+                    entity: "node",
+                    kind: "VECTOR",
+                    percent: Some(f64::from(percent)),
+                    options: vector::shown_options(index),
+                    fulltext: None,
+                })?);
+            }
             for ft in &ty.fulltext {
                 let st = match ft.state {
                     brainwire_core::schema::FulltextState::Populating => "populating",
@@ -1005,6 +1033,7 @@ pub(super) fn run(
                     entity: "node",
                     kind: "FULLTEXT",
                     percent: Some(percent),
+                    options: BTreeMap::new(),
                     fulltext: Some((ft, counters)),
                 })?);
             }
@@ -1235,9 +1264,22 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
                 flag(4)?,
             )?
         }
+        "db.createVectorIndex" => {
+            arity(5..=5)?;
+            let index = vector::declaration(text(0)?, text(2)?, args.get(3))?;
+            brainwire_store::vector::create_vector_index(txn, text(1)?, index, flag(4)?)?
+        }
         "db.dropIndex" => {
-            arity(1..=2)?;
+            arity(1..=3)?;
             match args.get(1) {
+                Some(Value::Str(property)) if flag(2)? => catalog::drop_index(
+                    txn,
+                    IndexTarget::Vector {
+                        label: text(0)?,
+                        property,
+                    },
+                    false,
+                )?,
                 Some(Value::Str(property)) => catalog::drop_index(
                     txn,
                     IndexTarget::Property {

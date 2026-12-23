@@ -819,7 +819,7 @@ fn order_by_and_where_can_spell_out_a_column() {
         "MATCH (p:Person) RETURN DISTINCT p.city ORDER BY p.age",
         "MATCH (p:Person) WITH DISTINCT p.city AS city WHERE p.city = 'SP' AND p.age > 1 RETURN city",
     ] {
-        let e = execute(&db, q, &BTreeMap::new()).err().expect(q).to_string();
+        let e = execute(&db, q, &BTreeMap::new()).expect_err(q).to_string();
         assert!(e.contains("unknown variable p"), "{q}: {e}");
     }
 }

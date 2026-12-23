@@ -36,6 +36,7 @@ pub enum Cf {
     Acl,
     Note,
     RelationshipIdx,
+    VectorIdx,
 }
 
 impl Cf {
@@ -53,6 +54,7 @@ impl Cf {
             Cf::Acl => "acl",
             Cf::Note => "note",
             Cf::RelationshipIdx => crate::db::RELATIONSHIP_INDEX_FAMILY,
+            Cf::VectorIdx => crate::db::VECTOR_INDEX_FAMILY,
         }
     }
 }
@@ -572,10 +574,10 @@ pub struct Txn<'db> {
     /// at commit after `writes`, invisible to this transaction's reads, and
     /// never in the conflict history (like every posting key).
     postings: Vec<(Vec<u8>, Vec<u8>)>,
-    /// `idx` key ranges `[from, to)` deleted at commit before `writes`, by a
-    /// full-text drop (`delete_fulltext_range`); invisible to this
+    /// Key ranges `[from, to)` deleted at commit before `writes`, by the drop
+    /// of a full-text or vector index (`delete_index_range`); invisible to this
     /// transaction's reads and never in the conflict history.
-    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    range_deletes: Vec<(Cf, Vec<u8>, Vec<u8>)>,
     depends: BTreeSet<Key>,
     /// Range dependencies recorded by `scan_prefix_for_update`: (cf, prefix)
     /// pairs such that a write landing anywhere under that prefix, by a
@@ -898,12 +900,12 @@ impl<'db> Txn<'db> {
         self.postings.push((key, value));
     }
 
-    /// Delete every `idx` key in `[from, to)` with one range tombstone. For
-    /// a dropped full-text id only, which nothing writes any more.
-    pub(crate) fn delete_fulltext_range(&mut self, from: Vec<u8>, to: Vec<u8>) {
-        debug_assert!(crate::fulltext::is_fulltext_key(Cf::Idx, &from));
+    /// Delete every key of `cf` in `[from, to)` with one range tombstone. For
+    /// a dropped full-text or vector index id only, which nothing writes any more.
+    pub(crate) fn delete_index_range(&mut self, cf: Cf, from: Vec<u8>, to: Vec<u8>) {
+        debug_assert!(cf == Cf::VectorIdx || crate::fulltext::is_fulltext_key(cf, &from));
         self.touch();
-        self.range_deletes.push((from, to));
+        self.range_deletes.push((cf, from, to));
     }
 
     fn stage(&mut self, cf: Cf, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -952,6 +954,7 @@ impl<'db> Txn<'db> {
             prefix,
             prefix_end(prefix),
             |key| key.starts_with(prefix),
+            false,
             visit,
         )
     }
@@ -967,7 +970,22 @@ impl<'db> Txn<'db> {
         if lo >= hi {
             return Ok(());
         }
-        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, visit)
+        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, false, visit)
+    }
+
+    /// [`Self::visit_range`] that never fills the block cache, not even with its first
+    /// keys: for one long scan split over many short ranges.
+    pub fn visit_range_uncached<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        lo: &[u8],
+        hi: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if lo >= hi {
+            return Ok(());
+        }
+        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, true, visit)
     }
 
     /// Stream every key of a family from `lo` (inclusive) to its end.
@@ -977,7 +995,7 @@ impl<'db> Txn<'db> {
         lo: &[u8],
         visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.visit_matching(cf, lo, None, |_| true, visit)
+        self.visit_matching(cf, lo, None, |_| true, false, visit)
     }
 
     fn visit_matching<E: From<StoreError>>(
@@ -986,6 +1004,7 @@ impl<'db> Txn<'db> {
         lo: &[u8],
         upper: Option<Vec<u8>>,
         in_range: impl Fn(&[u8]) -> bool,
+        uncached: bool,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         // An upper bound stops RocksDB at the end of the range instead of
@@ -1006,7 +1025,7 @@ impl<'db> Txn<'db> {
             }
             self.snapshot.raw_iterator_cf_opt(&handle, options)
         };
-        let mut disk = iterator(false);
+        let mut disk = iterator(uncached);
         disk.seek(lo);
         let mut read = 0_usize;
         let mut overlay = self
@@ -1017,7 +1036,7 @@ impl<'db> Txn<'db> {
         loop {
             disk.status().map_err(StoreError::from)?;
             read += 1;
-            if read == LONG_SCAN_KEYS {
+            if read == LONG_SCAN_KEYS && !uncached {
                 if let Some(key) = disk.key().map(<[u8]>::to_vec) {
                     disk = iterator(true);
                     disk.seek(&key);
@@ -1188,6 +1207,11 @@ impl<'db> Txn<'db> {
         if self.db.has_relationship_index_format() {
             return Err(ApplyError::Invalid(
                 "relationship indexes require standalone storage",
+            ));
+        }
+        if self.db.has_vector_index_format() {
+            return Err(ApplyError::Invalid(
+                "vector indexes require standalone storage",
             ));
         }
         if self.db.committer.lock().unknown_write {
@@ -1407,8 +1431,8 @@ impl<'db> Txn<'db> {
         let mut batch = rocksdb::WriteBatch::default();
         // Range deletions first, so a put of this batch inside a range survives.
         let idx = db.cf(Cf::Idx.name())?;
-        for (from, to) in &self.range_deletes {
-            batch.delete_range_cf(&idx, from, to);
+        for (cf, from, to) in &self.range_deletes {
+            batch.delete_range_cf(&db.cf(cf.name())?, from, to);
         }
         for ((cf, key), value) in &self.writes {
             let handle = db.cf(cf.name())?;

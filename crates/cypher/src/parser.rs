@@ -330,7 +330,13 @@ impl<'a> Parser<'a> {
             "CREATE" if self.keyword_at(1, "FULLTEXT") && self.keyword_at(2, "INDEX") => {
                 self.parse_create_fulltext_index()
             }
+            "CREATE" if self.keyword_at(1, "VECTOR") && self.keyword_at(2, "INDEX") => {
+                self.parse_create_vector_index()
+            }
             "CREATE" => self.parse_create(),
+            "DROP" if self.keyword_at(1, "VECTOR") && self.keyword_at(2, "INDEX") => {
+                self.parse_drop_vector_index()
+            }
             "DROP" => self.parse_drop_index(),
             "SET" => {
                 self.advance();
@@ -688,6 +694,95 @@ impl<'a> Parser<'a> {
             yields: vec![],
             where_: None,
         })
+    }
+
+    /// Neo4j's and FalkorDB's `CREATE VECTOR INDEX [name] [IF NOT EXISTS] FOR (v:Label)
+    /// ON (v.key) OPTIONS {...}`, as `CALL db.createVectorIndex(name_or_empty, label, key,
+    /// options_or_null, if_not_exists)`. The procedure validates the options.
+    fn parse_create_vector_index(&mut self) -> Result<Clause, ParseError> {
+        self.advance(); // CREATE
+        self.advance(); // VECTOR
+        self.advance(); // INDEX
+        let name = if self.check_keyword("FOR") || self.check_keyword("IF") {
+            String::new()
+        } else {
+            self.expect_ident("an index name")?
+        };
+        let mut if_not_exists = false;
+        if self.eat_keyword("IF") {
+            self.expect_keyword("NOT")?;
+            self.expect_keyword("EXISTS")?;
+            if_not_exists = true;
+        }
+        let (label, key) = self.parse_vector_index_target()?;
+        let options = if self.eat_keyword("OPTIONS") {
+            self.parse_expr()?
+        } else {
+            Expr::Literal(Value::Null)
+        };
+        Ok(Clause::Call {
+            name: "db.createVectorIndex".into(),
+            args: vec![
+                Expr::Literal(Value::Str(name)),
+                Expr::Literal(Value::Str(label)),
+                Expr::Literal(Value::Str(key)),
+                options,
+                Expr::Literal(Value::Bool(if_not_exists)),
+            ],
+            yields: vec![],
+            where_: None,
+        })
+    }
+
+    /// FalkorDB's `DROP VECTOR INDEX FOR (v:Label) ON (v.key)`, as
+    /// `CALL db.dropIndex(label, key, true)`.
+    fn parse_drop_vector_index(&mut self) -> Result<Clause, ParseError> {
+        self.advance(); // DROP
+        self.advance(); // VECTOR
+        self.advance(); // INDEX
+        let (label, key) = self.parse_vector_index_target()?;
+        Ok(Clause::Call {
+            name: "db.dropIndex".into(),
+            args: vec![
+                Expr::Literal(Value::Str(label)),
+                Expr::Literal(Value::Str(key)),
+                Expr::Literal(Value::Bool(true)),
+            ],
+            yields: vec![],
+            where_: None,
+        })
+    }
+
+    /// `FOR (v:Label) ON (v.key)`.
+    fn parse_vector_index_target(&mut self) -> Result<(String, String), ParseError> {
+        let relationship = "vector indexes on relationships are not supported";
+        self.expect_keyword("FOR")?;
+        self.expect(Tok::LParen, "'('")?;
+        if self.check(&Tok::RParen) {
+            return Err(self.error_here(relationship));
+        }
+        let var = self.expect_ident("a variable")?;
+        if self.check(&Tok::RParen) {
+            return Err(self.error_here(relationship));
+        }
+        self.expect(Tok::Colon, "':'")?;
+        let label = self.expect_ident("a label")?;
+        if self.check(&Tok::Pipe) || self.check(&Tok::Colon) {
+            return Err(self.error_here("vector indexes on several labels are not supported"));
+        }
+        self.expect(Tok::RParen, "')'")?;
+        self.expect_keyword("ON")?;
+        self.expect(Tok::LParen, "'('")?;
+        if self.expect_ident("a variable")? != var {
+            return Err(self.error_here("index property must belong to the pattern variable"));
+        }
+        self.expect(Tok::Dot, "'.'")?;
+        let key = self.expect_ident("a property key")?;
+        if self.check(&Tok::Comma) {
+            return Err(self.error_here("a vector index covers one property"));
+        }
+        self.expect(Tok::RParen, "')'")?;
+        Ok((label, key))
     }
 
     fn parse_legacy_index_target(&mut self) -> Result<(String, String), ParseError> {

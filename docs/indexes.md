@@ -5,7 +5,8 @@ an indexed field in the ontology or creating an index on a running standalone
 server. See [online catalog changes](online-catalog.md) for permissions and
 transaction rules. For edge predicates, see
 [relationship property indexes](relationship-property-indexes.md). For ranked text
-search, see [full-text search with BM25](fulltext.md).
+search, see [full-text search with BM25](fulltext.md). For the nearest embeddings, see
+[vector search](vectors.md).
 
 ## Create and inspect an online index
 

@@ -598,14 +598,15 @@ pub fn check(name: &str, json: bool, config: Option<&Path>) -> Result<(), String
         "skipped_not_ready"
     };
     let fulltext = brainwire_store::fulltext::audit(&db)?;
+    let (vector_indexes, vectors) = brainwire_store::vector::audit(&db)?;
     if json {
         println!(
             "{}",
-            serde_json::json!({"database": name, "status": "ok", "scalar_indexes": index_status, "fulltext_indexes": fulltext.indexes, "fulltext_documents": fulltext.documents})
+            serde_json::json!({"database": name, "status": "ok", "scalar_indexes": index_status, "fulltext_indexes": fulltext.indexes, "fulltext_documents": fulltext.documents, "vector_indexes": vector_indexes, "vectors": vectors})
         );
     } else {
         println!(
-            "database={name} consistency=ok scalar_indexes={index_status} fulltext_indexes={} fulltext_documents={}",
+            "database={name} consistency=ok scalar_indexes={index_status} fulltext_indexes={} fulltext_documents={} vector_indexes={vector_indexes} vectors={vectors}",
             fulltext.indexes, fulltext.documents
         );
     }

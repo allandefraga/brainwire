@@ -13,7 +13,7 @@ use brainwire_core::ids::{EdgeTypeId, NodeId, TypeId};
 use brainwire_core::keys::get_u16;
 use brainwire_core::schema::Catalog;
 
-use crate::db::{Database, StoreError, COLUMN_FAMILIES, RELATIONSHIP_INDEX_FAMILY};
+use crate::db::{Database, StoreError};
 use crate::graph::{
     decode_edge_key, edge_key, index_field_prefix, node_id_value, node_key, GraphError,
     MAX_ATOMIC_BACKFILL_KEYS,
@@ -193,13 +193,6 @@ impl Database {
         self.db
             .flush_cfs_opt(&families.iter().collect::<Vec<_>>(), &options)?;
         Ok(())
-    }
-
-    fn family_names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        COLUMN_FAMILIES.into_iter().chain(
-            self.has_relationship_index_format()
-                .then_some(RELATIONSHIP_INDEX_FAMILY),
-        )
     }
 
     /// Families whose SSTs have at least `l0_files` level-0 files (0: never), or deletions
@@ -586,6 +579,9 @@ pub(crate) fn stage_prune(
                 }
                 for index in &ty.fulltext {
                     crate::fulltext::drop_by_name(txn, &mut catalog, &index.name)?;
+                }
+                for index in &ty.vector {
+                    crate::vector::drop_by_name(txn, &mut catalog, &index.name)?;
                 }
                 catalog.node_types.retain(|t| t.id != ty.id);
                 dropped.push(item);

@@ -856,7 +856,7 @@ impl Planner<'_, '_, '_> {
                         }
                     } else {
                         procedures::validate(name, args, &yields, self.ctx)
-                            .map_err(ExecError::from_procedure)?;
+                            .map_err(ExecError::at_procedure)?;
                     }
                     let mut slots = vec![];
                     for item in &yields {
