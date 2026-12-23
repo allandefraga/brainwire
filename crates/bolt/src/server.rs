@@ -1068,7 +1068,7 @@ async fn handle_connection_with_ingress<
                         let mut work = tokio::task::spawn_blocking(move || {
                             let _admission = lease;
                             let mut session = session;
-                            if signal == Some(Signal::Reset) {
+                            if signal == Some(Signal::Reset) && !commit {
                                 session.interrupt();
                             }
                             let (responses, continuation) = session.handle_page(req);
@@ -1605,6 +1605,16 @@ mod tests {
             PackValue::Struct { tag: 0x70, fields } if fields[0].get("bookmark").is_some()));
         read_success(&mut client).await;
         assert_eq!(*events.lock().unwrap(), ["begin", "commit"]);
+        // A RESET read together with the COMMIT does not undo it either.
+        let mut both = message(0x11, vec![PackValue::Map(vec![])]);
+        client.write_all(&both).await.unwrap();
+        read_success(&mut client).await;
+        both = message(0x12, vec![]);
+        both.extend(message(0x0F, vec![]));
+        client.write_all(&both).await.unwrap();
+        assert!(matches!(read_message(&mut client).await,
+            PackValue::Struct { tag: 0x70, fields } if fields[0].get("bookmark").is_some()));
+        read_success(&mut client).await;
         drop(client);
         task.await.unwrap().unwrap();
     }

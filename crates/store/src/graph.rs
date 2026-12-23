@@ -1433,7 +1433,7 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
             let Some(page) = read_acl_page(txn, catalog, lo, &mut control)? else {
                 return Ok(None);
             };
-            txn.keep_acl_page(lo.0, documents, page.clone());
+            txn.keep_acl_page(lo.0, documents, &page);
             std::borrow::Cow::Owned(page)
         }
     };
@@ -1451,8 +1451,8 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
         rows = rest;
     }
     let mut page = [0u64; VISIBLE_PAGE as usize / 64];
-    for (at, kind) in kinds.chunks_exact(2).enumerate() {
-        let kind = u16::from_be_bytes([kind[0], kind[1]]);
+    for (at, kind) in kinds.as_chunks::<2>().0.iter().enumerate() {
+        let kind = u16::from_be_bytes(*kind);
         let verdict = verdicts[usize::from(kind & !DOCUMENT)];
         let visible = verdict.settle(|| Ok::<_, E>(kind & DOCUMENT != 0))?;
         page[at / 64] |= u64::from(visible) << (at % 64);
@@ -1467,7 +1467,7 @@ const DOCUMENT: u16 = 1 << 15;
 /// two bytes each, then the rows those numbers name, from 1, each after its length. Row 1 is
 /// empty: a node without an ACL. A page holds few distinct rows, so it stays small. With a
 /// catalog the numbers also say which nodes are documents ([`DOCUMENT`]). `None` when the node
-/// rows are too wide.
+/// or the ACL rows are too wide.
 pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     documents: Option<&Catalog>,
@@ -1504,7 +1504,8 @@ pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
     rows?;
     let mut distinct = std::collections::HashMap::<Box<[u8]>, u16>::new();
     let mut listed = 0u32.to_be_bytes().to_vec();
-    txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
+    let mut wide = false;
+    let rows = txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
         control(estimate_acl_allocation(acl)?)?;
         let kind = &mut kinds[place(key)?];
         if *kind == 0 {
@@ -1513,6 +1514,10 @@ pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
         let number = match distinct.get(acl) {
             Some(number) => *number,
             None => {
+                wide = listed.len() + acl.len() > VISIBLE_PAGE_ROWS;
+                if wide {
+                    return Err(StoreError::Corrupt("stops this pass only".into()).into());
+                }
                 listed.extend((acl.len() as u32).to_be_bytes());
                 listed.extend(acl);
                 let number = distinct.len() as u16 + 2;
@@ -1522,7 +1527,11 @@ pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
         };
         *kind = number | (*kind & DOCUMENT);
         Ok(())
-    })?;
+    });
+    if wide {
+        return Ok(None);
+    }
+    rows?;
     let mut page: Vec<u8> = kinds.iter().flat_map(|kind| kind.to_be_bytes()).collect();
     page.append(&mut listed);
     Ok(Some(page))
@@ -3244,6 +3253,40 @@ mod tests {
         let catalog = db.catalog().unwrap().unwrap();
         every_visibility_check_agrees(&db.begin(), &catalog, id, &policy);
         assert!(node_visible(&db.begin(), &catalog, id, &policy).unwrap());
+    }
+
+    #[test]
+    fn a_page_of_long_access_lists_is_left_to_single_reads() {
+        let (_dir, _resources, db, catalog, _) = visibility_fixture();
+        let list = |i: usize| {
+            let mut allow = vec!["alice".to_string()];
+            allow.extend((0..3_000).map(|n| format!("group:{i}:{n:040}")));
+            allow
+        };
+        let mut txn = db.begin();
+        let label = &catalog.node_types.last().unwrap().label;
+        let ids: Vec<_> = (0..12)
+            .map(|i| {
+                let id = merge_node(&mut txn, &catalog, label, &format!("{i}"), &BTreeMap::new());
+                let allow = list(i);
+                let acl = NodeAcl {
+                    allow,
+                    ..Default::default()
+                };
+                set_node_acl(&mut txn, *id.as_ref().unwrap(), &acl).unwrap();
+                id.unwrap()
+            })
+            .collect();
+        txn.commit().unwrap();
+        let policy = ReadVisibility {
+            principals: vec!["alice".into()],
+            ..Default::default()
+        };
+        let txn = db.begin();
+        let first = NodeId(ids[0].0 - ids[0].0 % VISIBLE_PAGE);
+        let page = visible_page::<GraphError>(&txn, &catalog, first, &policy, |_| Ok(()));
+        assert!(page.unwrap().is_none());
+        assert!(node_visible(&txn, &catalog, ids[11], &policy).unwrap());
     }
 
     /// Each way to judge a node, against the policy on its fully decoded record.

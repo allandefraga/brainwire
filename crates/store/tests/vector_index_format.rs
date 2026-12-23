@@ -5,6 +5,7 @@ use brainwire_store::catalog::{drop_index, IndexTarget};
 use brainwire_store::db::{Database, Resources, StoreConfig, COLUMN_FAMILIES};
 use brainwire_store::graph::GraphError;
 use brainwire_store::replicated_apply::{self, ApplyLimits, Batch, Mutation};
+use brainwire_store::txn::Txn;
 use brainwire_store::vector::create_vector_index;
 use std::path::Path;
 
@@ -22,8 +23,7 @@ fn open_with_doc(path: &Path) -> Database {
     db
 }
 
-fn create(db: &Database) -> Result<(), GraphError> {
-    let mut txn = db.begin();
+fn declare(txn: &mut Txn) -> Result<(), GraphError> {
     let index = VectorIndex {
         id: 0,
         name: "docs".into(),
@@ -32,7 +32,12 @@ fn create(db: &Database) -> Result<(), GraphError> {
         similarity: Similarity::Cosine,
         populating: true,
     };
-    create_vector_index(&mut txn, "Doc", index, false)?;
+    create_vector_index(txn, "Doc", index, false)
+}
+
+fn create(db: &Database) -> Result<(), GraphError> {
+    let mut txn = db.begin();
+    declare(&mut txn)?;
     txn.commit()?;
     db.build_pending_indexes()?;
     Ok(())
@@ -49,6 +54,9 @@ fn an_older_version_opens_the_store_only_without_a_vector_index() {
     drop(open_with_doc(dir.path()));
     assert!(opens_in_an_older_version(dir.path()));
     let db = open(dir.path());
+    // Nor does a declaration that never commits.
+    declare(&mut db.begin()).unwrap();
+    assert!(!db.has_vector_index_format());
     create(&db).unwrap();
     drop(db);
     assert!(!opens_in_an_older_version(dir.path()));

@@ -314,7 +314,8 @@ The first 16 KiB of each message are outside this accounting, so RUN, COMMIT,
 ROLLBACK and RESET are read under any memory pressure, also before
 authentication. A connection reads one message at a time and there are at most 64
 connections, so this is at most 1 MiB, and the pool is smaller by that amount:
-both together stay inside `memory.ingress`. Beyond that a message waits for
+both together stay inside `memory.ingress`. The bytes read from a socket and not yet decoded
+are also outside it, up to 128 KiB per logged-on connection (8 MiB for 64). Beyond that a message waits for
 memory, in order, for up to `server.admission_wait_ms`. A request that cannot fit returns
 `Neo.TransientError.General.MemoryPressure` with `reason=ingress` and a size
 hint before it reaches the engine. A logged-on session stays open: the rest of

@@ -648,16 +648,8 @@ impl Database {
         self.db.cf_handle(RELATIONSHIP_INDEX_FAMILY).is_some()
     }
 
-    /// Create the vector index family with the first vector index. Older binaries
-    /// then refuse the volume instead of letting the index go stale.
-    pub(crate) fn ensure_vector_format(&self) -> Result<(), StoreError> {
-        let options = self
-            .vector_format
-            .lock()
-            .map_err(|_| StoreError::Catalog("vector format lock poisoned".into()))?;
-        if self.has_vector_index_format() {
-            return Ok(());
-        }
+    /// Whether this store may hold vector indexes.
+    pub(crate) fn check_vector_format(&self) -> Result<(), StoreError> {
         if crate::replicated_apply::applied_state(self)
             .map_err(|error| StoreError::Catalog(error.to_string()))?
             .is_some()
@@ -666,6 +658,20 @@ impl Database {
                 "cannot enable vector indexes on replicated storage".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Create the vector index family with the commit of the first vector index. Older
+    /// binaries then refuse the volume instead of letting the index go stale.
+    pub(crate) fn ensure_vector_format(&self) -> Result<(), StoreError> {
+        let options = self
+            .vector_format
+            .lock()
+            .map_err(|_| StoreError::Catalog("vector format lock poisoned".into()))?;
+        if self.has_vector_index_format() {
+            return Ok(());
+        }
+        self.check_vector_format()?;
         self.db.create_cf(VECTOR_INDEX_FAMILY, &options)?;
         Ok(())
     }

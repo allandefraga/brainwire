@@ -610,6 +610,8 @@ pub struct Txn<'db> {
     /// Point reads of the node and primary-key families skip the block cache
     /// (see [`Txn::set_cold_reads`]).
     cold_reads: bool,
+    /// A vector index was declared: its column family exists from this commit on.
+    pub(crate) vector_format: bool,
     pub(crate) changes: Changes,
 }
 
@@ -665,6 +667,7 @@ impl Database {
             writes: BTreeMap::new(),
             postings: Vec::new(),
             range_deletes: Vec::new(),
+            vector_format: false,
             depends: BTreeSet::new(),
             depends_prefix: BTreeSet::new(),
             done: false,
@@ -804,15 +807,15 @@ impl<'db> Txn<'db> {
     pub(crate) fn acl_page(&self, lo: u64, documents: bool) -> Option<std::sync::Arc<[u8]>> {
         let (records, seq, _) = self
             .record(Cf::Acl, &lo.to_be_bytes())
-            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)?;
+            .filter(|_| self.writes.is_empty() && lo.is_multiple_of(ACL_PAGE))?;
         records.get(acl_page_key(lo, documents), seq).flatten()
     }
 
     /// Keep what was read of the [`ACL_PAGE`] ids from `lo`, for later snapshots too.
-    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: Vec<u8>) {
+    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: &[u8]) {
         if let Some((records, seq, _)) = self
             .record(Cf::Acl, &lo.to_be_bytes())
-            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)
+            .filter(|_| self.writes.is_empty() && lo.is_multiple_of(ACL_PAGE))
         {
             records.put(acl_page_key(lo, documents), seq, Some(page.into()));
         }
@@ -1309,7 +1312,7 @@ impl<'db> Txn<'db> {
                 "relationship indexes require standalone storage",
             ));
         }
-        if self.db.has_vector_index_format() {
+        if self.db.has_vector_index_format() || self.vector_format {
             return Err(ApplyError::Invalid(
                 "vector indexes require standalone storage",
             ));
@@ -1549,6 +1552,9 @@ impl<'db> Txn<'db> {
         // batch included, and a transaction that never commits must not change the format.
         if !db.has_temporal_format() && self.stages_temporals() {
             db.ensure_temporal_format()?;
+        }
+        if self.vector_format {
+            db.ensure_vector_format()?;
         }
         // The staged mutations go into the batch before the committer lock:
         // a full-text build batch sorts up to 262,144 postings, and writers

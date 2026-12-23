@@ -143,7 +143,8 @@ pub fn create_vector_index(
             "a graph has at most {MAX_INDEXES} vector indexes"
         )));
     }
-    txn.database().ensure_vector_format()?;
+    txn.database().check_vector_format()?;
+    txn.vector_format = true;
     index.id = free_id(txn, used, DROP_JOB)?;
     index.populating = true;
     txn.put(Cf::Meta, job_key(BUILD_JOB, index.id), Vec::new());

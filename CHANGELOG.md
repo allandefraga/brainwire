@@ -75,11 +75,14 @@
 - **RESET stops a Bolt session at once.** It ends a running query, a wait for memory and the
   sending of records; the requests queued before it are answered with IGNORED, as in Neo4j.
   GOODBYE and a closed socket do the same and free the memory, the transaction and the
-  connection. A COMMIT that arrived is always carried out. Behaviour change: a client that
-  sends a query and leaves without reading its answer no longer gets it executed for sure.
+  connection. A COMMIT the server has reached is always carried out. Behaviour change: a client
+  that sends a query and leaves without reading its answer no longer gets it executed for sure,
+  and one that closes only its sending side is taken as gone too.
 - **Mistakes that had no answer are named before any row is read.** `size((a)-->())`, `size()`
   of a path and `WHERE n` failed only when a row reached them, and answered nothing on an empty
-  match; the error now says what to write (`COUNT { }`, `n IS NOT NULL`).
+  match; the error now says what to write (`COUNT { }`, `n IS NOT NULL`). The same goes for a
+  node, a relationship or a path under `AND`, `OR`, `XOR` and `NOT`, and for `size`, `head`,
+  `last` and `tail` of anything but a list or a text.
 - **Reading what the same query deleted is an error.** After `DELETE r`, `r.since` was null, and
   after `DELETE n`, `labels(n)` still answered. Both are now `EntityNotFound`, as a property of a
   deleted node was. Read it in a `WITH` before the `DELETE`. `type(r)` and `count(r)` still work.

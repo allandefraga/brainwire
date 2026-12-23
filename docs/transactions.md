@@ -85,7 +85,8 @@ memory or the sending of records, normally well within a second. Requests queued
 are answered with IGNORED. GOODBYE and a closed connection do the same and end the session.
 The open transaction rolls back and its memory is free again.
 
-A COMMIT that arrived is always carried out, all or nothing. After a lost connection the
+A COMMIT the server has reached is always carried out, all or nothing. A client that closes
+only its sending side counts as gone: keep it open until the answers are read. After a lost connection the
 client cannot know how it ended: look for the data before writing it again. A RESET behind
 more than about 64 KiB of queued requests is seen once the server gets that far.
 

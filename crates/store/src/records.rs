@@ -351,7 +351,7 @@ mod tests {
                         for _ in 0..3 {
                             let node = next(&mut state) % 24;
                             let mut value = vec![1];
-                            value.extend((seed << 32 | round % 9).to_be_bytes());
+                            value.extend(((seed << 32) | (round % 9)).to_be_bytes());
                             match next(&mut state) % 4 {
                                 0 => txn.delete(Cf::Node, node.to_be_bytes().to_vec()),
                                 1 => txn.put(Cf::Acl, node.to_be_bytes().to_vec(), value),
