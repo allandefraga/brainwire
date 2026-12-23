@@ -5,7 +5,7 @@ use brainwire_core::fulltext::{
     count_phrase, parse_query, Occur, QueryError, Term, B, DEFAULT_LIMIT, K1, MAX_FIELDS,
     MAX_WINDOW,
 };
-use brainwire_core::schema::{FulltextIndex, FulltextState};
+use brainwire_core::schema::{FulltextIndex, FulltextState, NodeType};
 use brainwire_store::fulltext::{
     decode_posting, encode_posting, key_node, population_percent, term_prefix, terms_from,
     FieldHit, FieldStats, IndexStats,

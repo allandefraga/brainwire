@@ -230,7 +230,7 @@ impl Default for ServerSection {
             data_dir: PathBuf::from("./data"),
             default_database: "default".to_string(),
             max_message: ByteSize(256 << 20),
-            max_decoded_message: ByteSize(64 << 20),
+            max_decoded_message: ByteSize(256 << 20),
             io_timeout_ms: 300_000,
             query_timeout_ms: 30_000,
             admission_wait_ms: 900_000,
