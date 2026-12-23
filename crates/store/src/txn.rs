@@ -748,8 +748,18 @@ impl<'db> Txn<'db> {
         let record = matches!(cf, Cf::Node | Cf::Acl)
             .then(|| self.record(cf, key))
             .flatten();
-        if let Some((records, seq, key)) = record {
-            if let Some(row) = records.get(key, seq) {
+        if let Some((records, seq, at)) = record {
+            if let Some(row) = records.get(at, seq) {
+                // In debug builds every test looks for a write path that did not `forget`.
+                #[cfg(debug_assertions)]
+                assert_eq!(
+                    row.as_deref(),
+                    self.snapshot
+                        .get_pinned_cf(&self.db.cf(cf.name())?, key)
+                        .map_err(StoreError::from)?
+                        .as_deref(),
+                    "a stale {cf:?} row in memory"
+                );
                 return visit(row.as_deref());
             }
         }
@@ -820,6 +830,15 @@ impl<'db> Txn<'db> {
         };
         const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
         if let Some(Some(list)) = records.get(record, seq) {
+            #[cfg(debug_assertions)]
+            {
+                let mut stored = Vec::new();
+                self.visit_prefix::<StoreError>(cf, prefix, |key, _| {
+                    stored.extend_from_slice(&key[prefix.len()..]);
+                    Ok(())
+                })?;
+                assert_eq!(*list, *stored, "a stale {cf:?} list in memory");
+            }
             let mut key = [0; KEY];
             key[..prefix.len()].copy_from_slice(prefix);
             for rest in list.chunks_exact(KEY - prefix.len()) {

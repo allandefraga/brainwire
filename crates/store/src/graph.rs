@@ -1395,7 +1395,16 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     let documents = policy.knowledge_grants.is_some();
     let kept = txn.acl_page(lo.0, documents);
     let page = match &kept {
-        Some(page) => std::borrow::Cow::Borrowed(&page[..]),
+        Some(page) => {
+            #[cfg(debug_assertions)]
+            assert_eq!(
+                Some(&page[..]),
+                read_acl_page::<E>(txn, documents.then_some(catalog), lo, &mut |_| Ok(()))?
+                    .as_deref(),
+                "a stale ACL page in memory"
+            );
+            std::borrow::Cow::Borrowed(&page[..])
+        }
         None => {
             let catalog = documents.then_some(catalog);
             let Some(page) = read_acl_page(txn, catalog, lo, &mut control)? else {
