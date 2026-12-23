@@ -172,7 +172,7 @@ fn percentile_keeps_continuous_interpolation_and_releases_rejected_reservations(
     .unwrap();
     assert!(matches!(
         transaction.run(
-            "UNWIND range(1, 200) AS n RETURN percentileDisc(n, 0.5)",
+            "UNWIND range(1, 2000) AS n RETURN percentileDisc(n, 0.5)",
             &BTreeMap::new()
         ),
         Err(ExecError::MemoryLimit { .. })

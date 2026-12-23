@@ -429,8 +429,23 @@ impl Database {
     }
 
     pub fn apply_ontology(&self, mapping: &GraphMapping) -> Result<Catalog, GraphError> {
+        self.apply_ontology_with(mapping, true)
+    }
+
+    /// [`Self::apply_ontology`] for a replica: its indexes leave the infinities out, as those of
+    /// every replica did before v0.46. The leader decides which index keys all of them get, so
+    /// they must agree, also while a cluster is upgraded one server at a time.
+    pub fn apply_replica_ontology(&self, mapping: &GraphMapping) -> Result<Catalog, GraphError> {
+        self.apply_ontology_with(mapping, false)
+    }
+
+    fn apply_ontology_with(
+        &self,
+        mapping: &GraphMapping,
+        infinities: bool,
+    ) -> Result<Catalog, GraphError> {
         let mut txn = self.begin();
-        let next = self.stage_ontology(&mut txn, mapping)?;
+        let next = self.stage_ontology(&mut txn, mapping, infinities)?;
         txn.commit()?;
         Ok(next)
     }
@@ -439,6 +454,7 @@ impl Database {
         &self,
         txn: &mut Txn<'_>,
         mapping: &GraphMapping,
+        infinities: bool,
     ) -> Result<Catalog, GraphError> {
         let previous: Option<Catalog> = match txn.get_for_update(Cf::Meta, CATALOG_KEY)? {
             Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(catalog_error)?),
@@ -518,7 +534,7 @@ impl Database {
                     if id.type_id() == ty.id {
                         let (_, row) = decode_node(bytes)?;
                         if let Some(index_key) = property_value(&row, ty, field)
-                            .and_then(|value| index_key(&prefix, value, id, true))
+                            .and_then(|value| index_key(&prefix, value, id, infinities))
                         {
                             if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
                                 return Err(GraphError::IndexBackfillTooLarge);
@@ -540,7 +556,8 @@ impl Database {
         for (id, field) in rebuilt {
             if let Some(ty) = next.node_types.iter_mut().find(|ty| ty.id == id) {
                 ty.populating.retain(|f| *f != field);
-                if !ty.index_holds_infinities(&field) {
+                ty.open_ranges.retain(|f| *f != field);
+                if infinities {
                     ty.open_ranges.push(field);
                 }
             }
@@ -2021,8 +2038,11 @@ pub fn visit_entities_from<E: From<StoreError>>(
     }
 }
 
-/// A finite number as a bound: the exact integer when it is one, and its nearest float.
-fn number_bound(value: &Value, infinities: bool) -> Option<(Option<i64>, f64)> {
+/// A bound of a number range: the exact integer when it is one, and its nearest float.
+type NumberBound = (Option<i64>, f64);
+
+/// A number as a bound; an infinity only when the index holds them.
+fn number_bound(value: &Value, infinities: bool) -> Option<NumberBound> {
     match value {
         Value::Int(value) => Some((Some(*value), *value as f64)),
         Value::Float(value) if value.is_finite() || infinities && value.is_infinite() => {
@@ -2038,7 +2058,7 @@ fn number_bounds(
     infinities: bool,
     lower: Option<&Value>,
     upper: Option<&Value>,
-) -> Option<((Option<i64>, f64), (Option<i64>, f64))> {
+) -> Option<(NumberBound, NumberBound)> {
     let bound = |value: Option<&Value>, open: f64| match value {
         Some(value) => number_bound(value, infinities),
         None => infinities.then_some((None, open)),
@@ -2057,8 +2077,8 @@ fn number_bounds(
 /// their bits, so each sign is a range of its own. A rounded bound is safe: from 2^53 up
 /// every float is an integer, and rounding keeps the order.
 fn number_ranges(
-    (lower_int, lower): (Option<i64>, f64),
-    (upper_int, upper): (Option<i64>, f64),
+    (lower_int, lower): NumberBound,
+    (upper_int, upper): NumberBound,
 ) -> Vec<(u8, [u8; 8], [u8; 8])> {
     let mut ranges = Vec::new();
     // `as` saturates at the ends of i64.

@@ -60,7 +60,7 @@ range and prefix candidates are visited incrementally, so an unordered `LIMIT`
 can stop early. A number, date or time range, with one bound or two, uses the index too: rows are read a batch at a time in ID order, and a range that
 holds more than a quarter of a large label is scanned instead. A number index made
 before v0.46 leaves out the infinities, so a range open at one end still scans: drop
-the index and create it again. A range over dates or times reads the values of the
+the index and create it again. In quorum mode it always scans. A range over dates or times reads the values of the
 type of its bounds; datetimes and times are kept by instant, whatever their offset
 or zone. A duration has no order, so only `=` and `IN` use the index.
 Use `ORDER BY` when a stable result order is needed; unordered
