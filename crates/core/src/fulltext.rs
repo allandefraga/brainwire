@@ -140,8 +140,8 @@ pub fn tokens(analyzer: Analyzer, text: &str) -> impl Iterator<Item = String> + 
                 Analyzer::StandardFolding => fold(w),
                 Analyzer::StandardNoStopWords => w.chars().flat_map(char::to_lowercase).collect(),
                 Analyzer::StandardEmoji => {
-                fold(&w.chars().filter(|c| !is_skin_tone(*c)).collect::<String>())
-            }
+                    fold(&w.chars().filter(|c| !is_skin_tone(*c)).collect::<String>())
+                }
             };
             (!out.is_empty() && out.len() <= MAX_TOKEN_BYTES).then_some(out)
         })
