@@ -69,6 +69,26 @@ database is dropped. Do not create a self-referential owner/borrower struct or
 extend the snapshot lifetime artificially. The production Bolt worker follows
 this ownership path; Bolt request handling runs outside Tokio's IO workers.
 
+## Several results in one transaction
+
+A transaction may run a query while an earlier result is only partly read. PULL and
+DISCARD take the result's `qid`; without one they mean the last RUN. Before the next
+statement runs, the server reads the rest of the open result into memory, so it shows
+the graph as it was when its query ran, whatever is written since. Those rows count
+against `memory.query`; if they do not fit, the transaction fails and rolls back. Read or
+discard large results first. At most 64 results may be open at once.
+
+## What RESET, GOODBYE and a closed connection do
+
+The server reads the connection while it works. RESET ends the running query, a wait for
+memory or the sending of records, normally well within a second. Requests queued before it
+are answered with IGNORED. GOODBYE and a closed connection do the same and end the session.
+The open transaction rolls back and its memory is free again.
+
+A COMMIT that arrived is always carried out, all or nothing. After a lost connection the
+client cannot know how it ended: look for the data before writing it again. A RESET behind
+more than about 64 KiB of queued requests is seen once the server gets that far.
+
 ## Bolt session boundary
 
 An engine implements begin, run, commit and idempotent abort operations.
@@ -93,9 +113,7 @@ conversion and named-database selection.
 - Define a restart-stable causal bookmark, if the replication model needs it.
 - Expand driver concurrency and fault tests beyond the current 10K-record
   write/SIGKILL/restart/read check with Python drivers 5.28.6 and 6.3.0.
-- Jump-ahead cancellation while synchronous query work is running; processed
-  RESET cleanup alone does not implement that guarantee.
-- Multiple concurrent result streams, full protocol metadata, allocator-level
+- Allocator-level
   memory enforcement, bounded Bolt cursors, authorization and the connected TUI.
   Per-RUN guards, a shared reservation pool and cooperative execution deadlines
   are implemented; see [query limits](query-allocation-guards.md).

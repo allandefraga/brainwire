@@ -53,6 +53,11 @@ enum Command {
     /// rows are left (`LAZY_OPEN` while a lazy result is still being produced).
     Pull(usize, bool, mpsc::Sender<Result<PulledRows, EngineError>>),
     Check(mpsc::Sender<Result<(), EngineError>>),
+    /// Account for this many bytes of rows the session keeps while the next RUN goes on.
+    Hold(
+        usize,
+        mpsc::Sender<Result<Option<OutputMemory>, EngineError>>,
+    ),
     /// The database a ROUTE means; outside a transaction only.
     Route(Option<String>, mpsc::Sender<Result<String, EngineError>>),
     Commit(mpsc::Sender<Result<Option<String>, EngineError>>),
@@ -400,6 +405,11 @@ impl QueryEngine for DbEngine {
         }
     }
 
+    fn hold(&mut self, rows: &[Vec<PackValue>]) -> Result<Option<OutputMemory>, EngineError> {
+        let bytes = rows.iter().flatten().map(pack_bytes).sum();
+        self.ask(|reply| Command::Hold(bytes, reply))
+    }
+
     fn take_pull_memory(&mut self) -> Option<OutputMemory> {
         self.pull_memory.take()
     }
@@ -464,6 +474,23 @@ fn transaction_visibility(
         AccessContext::Unrestricted => Ok(delegated),
         AccessContext::Unauthenticated => Err(forbidden()),
     }
+}
+
+/// What a value takes in memory.
+fn pack_bytes(value: &PackValue) -> usize {
+    std::mem::size_of::<PackValue>()
+        + match value {
+            PackValue::String(text) => text.len(),
+            PackValue::Bytes(bytes) => bytes.len(),
+            PackValue::List(items) | PackValue::Struct { fields: items, .. } => {
+                items.iter().map(pack_bytes).sum()
+            }
+            PackValue::Map(entries) => entries
+                .iter()
+                .map(|(key, value)| std::mem::size_of::<String>() + key.len() + pack_bytes(value))
+                .sum(),
+            _ => 0,
+        }
 }
 
 /// Whether a transaction on `name` could begin here, as BEGIN itself decides it: the grant
@@ -788,8 +815,8 @@ fn worker(
                                 continue;
                             }
                             stream = None;
-                            // A RUN is accepted only when the previous result is pulled or
-                            // discarded, so nothing of it is held anymore.
+                            // What earlier results still hold was accounted for on its own
+                            // (`Command::Hold`), or their rows came with leases.
                             if ran_query {
                                 transaction.results_released();
                             }
@@ -996,6 +1023,20 @@ fn worker(
                             }
                             let _ = reply.send(result);
                         }
+                        Command::Hold(bytes, reply) => {
+                            // The RUN's own account is given back first, so its rows do not
+                            // count twice. Rows still in `stream` count again when fetched.
+                            transaction.results_released();
+                            let held = transaction.output_memory_lease().reserve_output(bytes);
+                            if held.is_err() {
+                                stream = None;
+                                transaction.rollback();
+                            }
+                            let _ = reply.send(
+                                held.map(|lease| Some(OutputMemory::new(lease)))
+                                    .map_err(execution_error),
+                            );
+                        }
                         Command::Check(reply) => {
                             // The pre-dispatch check is this operation's deadline
                             // linearization point. A second mutating check here
@@ -1098,6 +1139,12 @@ fn worker(
                 )));
             }
             Command::Pull(_, _, reply) => {
+                let _ = reply.send(Err(error(
+                    "Neo.ClientError.Transaction.TransactionNotFound",
+                    "no active transaction",
+                )));
+            }
+            Command::Hold(_, reply) => {
                 let _ = reply.send(Err(error(
                     "Neo.ClientError.Transaction.TransactionNotFound",
                     "no active transaction",
@@ -1461,6 +1508,9 @@ fn expired_transaction<T>(
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Run(_, _, _, reply) => {
+                let _ = reply.send(Err(timeout_error()));
+            }
+            Command::Hold(_, reply) => {
                 let _ = reply.send(Err(timeout_error()));
             }
             Command::Route(_, reply) => {
@@ -3961,6 +4011,65 @@ mod tests {
         session.handle(Request::Reset);
         assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
         assert_eq!(session.state(), brainwire_bolt::session::State::Ready);
+    }
+
+    #[test]
+    fn a_write_between_does_not_change_an_open_read() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        seed_customers(&databases, 30, 8);
+        let none = || PackValue::Map(vec![]);
+        for read in [
+            "MATCH (c:Customer) RETURN c.name",
+            "MATCH (c:Customer) RETURN c",
+            "MATCH (c:Customer) RETURN c ORDER BY c.entity_id",
+            "UNWIND range(1, 30) AS i WITH collect(i) AS all UNWIND all AS i RETURN i",
+        ] {
+            session.handle(Request::Begin { extra: none() });
+            run_query(&mut session, read);
+            assert_eq!(pull_n(&mut session, 5).0, 5);
+            let write = "MATCH (c:Customer) DETACH DELETE c RETURN count(*)";
+            let run = run_query(&mut session, write);
+            assert!(matches!(run[0], Response::Success(_)), "{read}: {run:?}");
+            assert_eq!(pull_n(&mut session, -1).0, 1);
+            let batch = session.handle(Request::Pull {
+                extra: PackValue::Map(vec![("qid".into(), PackValue::Int(0))]),
+            });
+            assert!(databases.query_pool().usage().reserved_bytes > 0);
+            let rows = batch
+                .into_iter()
+                .filter(|r| matches!(r, Response::Record(_)))
+                .count();
+            assert_eq!(rows, 25, "{read}");
+            assert!(matches!(
+                session.handle(Request::Rollback)[0],
+                Response::Success(_)
+            ));
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0, "{read}");
+        }
+    }
+
+    #[test]
+    fn an_open_result_that_does_not_fit_fails_the_transaction() {
+        let (_dir, databases, mut session) = streaming_session(1 << 20);
+        seed_customers(&databases, 60, 32 << 10);
+        for read in [
+            "MATCH (c:Customer) RETURN c.name",
+            "MATCH (c:Customer) RETURN c ORDER BY c.entity_id",
+        ] {
+            session.handle(Request::Begin {
+                extra: PackValue::Map(vec![]),
+            });
+            run_query(&mut session, read);
+            assert_eq!(pull_n(&mut session, 1).0, 1);
+            let run = run_query(&mut session, "RETURN 1");
+            assert!(
+                matches!(&run[0], Response::Failure { message, .. }
+                    if message.contains("brainwire.memory")),
+                "{read}: {run:?}"
+            );
+            session.handle(Request::Reset);
+            assert_eq!(databases.query_pool().usage().reserved_bytes, 0, "{read}");
+        }
     }
 
     #[test]

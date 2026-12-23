@@ -441,8 +441,8 @@ never key values.
   for the client does not count against the query deadline. A Bolt RESET or
   DISCARD, closing the session, the transaction deadline and the server's
   cancellation flag end it, and the source restarts on the same snapshot. A
-  materialized RUN is ended by the query and transaction deadlines and the
-  cancellation flag; RESET reaches it only after its statement ends. A
+  materialized RUN is ended by the query and transaction deadlines, the
+  cancellation flag and RESET. A
   warehouse scan a fragment is fetching is cancelled in the warehouse by the
   same deadlines and flag, and no scan starts once they have fired.
 - A labeled, typed stored-only query on a hybrid graph runs as on a stored

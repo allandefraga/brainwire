@@ -356,6 +356,11 @@ pub trait QueryEngine {
     fn last_pull_consumed(&self) -> Option<usize> {
         None
     }
+    /// Accounts for rows of a result the session keeps in memory because the transaction runs
+    /// its next statement. Only for rows that did not come with memory of their own.
+    fn hold(&mut self, _rows: &[Vec<PackValue>]) -> Result<Option<OutputMemory>, EngineError> {
+        Ok(None)
+    }
     fn pull(&mut self, _n: usize, _discard: bool) -> Result<Vec<Vec<PackValue>>, EngineError> {
         Err(EngineError {
             code: "Neo.ClientError.Request.Invalid".into(),
@@ -367,6 +372,10 @@ pub trait QueryEngine {
 /// Deferred rows the session asks the engine for at once: the memory one PULL
 /// materializes, whatever the client's `n`.
 const PULL_PAGE: usize = 1000;
+
+/// Results one explicit transaction may have open at once. Their rows count against the query
+/// memory; this bounds what each costs besides.
+const MAX_OPEN_RESULTS: usize = 64;
 
 /// Answers `RETURN <integer> [AS <name>]` only. The Cypher plan replaces it.
 pub struct StubEngine;
@@ -433,14 +442,26 @@ pub enum State {
     Defunct,
 }
 
-pub struct Session<E: QueryEngine> {
-    engine: E,
-    state: State,
+/// One result the client has not read to its end.
+#[derive(Default)]
+struct OpenResult {
+    qid: i64,
     rows: VecDeque<Vec<PackValue>>,
-    /// Rows of the current result the engine still holds (`QueryEngine::pull`).
+    /// Rows the engine still holds (`QueryEngine::pull`). Only the last RUN has any.
     deferred: usize,
     output_memory: Option<OutputMemory>,
     pull_memory: Option<OutputMemory>,
+}
+
+pub struct Session<E: QueryEngine> {
+    engine: E,
+    state: State,
+    /// The result PULL and DISCARD read now.
+    open: OpenResult,
+    /// The other open results of the transaction.
+    others: Vec<OpenResult>,
+    /// RUNs of this transaction so far: the next `qid`.
+    runs: i64,
     response_memory: Vec<OutputMemory>,
     /// Socket transport yields after one real engine page, even below PULL_PAGE.
     transport_page: bool,
@@ -488,10 +509,9 @@ impl<E: QueryEngine> Session<E> {
         Session {
             engine,
             state: State::Connected,
-            rows: VecDeque::new(),
-            deferred: 0,
-            output_memory: None,
-            pull_memory: None,
+            open: OpenResult::default(),
+            others: Vec::new(),
+            runs: 0,
             response_memory: Vec::new(),
             transport_page: false,
             db: None,
@@ -539,10 +559,9 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn cleanup(&mut self) -> Result<(), EngineError> {
-        self.rows.clear();
-        self.deferred = 0;
-        self.output_memory.take();
-        self.pull_memory.take();
+        self.open = OpenResult::default();
+        self.others.clear();
+        self.runs = 0;
         if self.pending {
             self.engine.abort()?;
             self.pending = false;
@@ -696,15 +715,77 @@ impl<E: QueryEngine> Session<E> {
         let bookmark = self.engine.commit()?;
         self.pending = false;
         self.db = None;
+        self.runs = 0;
         Ok(bookmark)
     }
 
+    /// Before the next RUN of a transaction with a result still open: the engine runs one
+    /// statement at a time and a write may change what the rest of that result would read, so
+    /// what the engine still holds is read now, under the query memory limits.
+    fn keep_open_result(&mut self) -> Result<(), EngineError> {
+        if self.others.len() + 1 >= MAX_OPEN_RESULTS {
+            return Err(EngineError {
+                code: "Neo.ClientError.Request.Invalid".into(),
+                message: format!(
+                    "a transaction may have {MAX_OPEN_RESULTS} open results; \
+                     read or discard some first"
+                ),
+            });
+        }
+        // The engine's rows belong to its last RUN, whichever result is being read.
+        if let Some(live) = self.others.iter().position(|result| result.deferred > 0) {
+            std::mem::swap(&mut self.open, &mut self.others[live]);
+        }
+        let mut memory = vec![self.open.output_memory.take(), self.open.pull_memory.take()];
+        if !self.open.rows.is_empty() {
+            memory.push(self.engine.hold(self.open.rows.make_contiguous())?);
+        }
+        while self.open.deferred > 0 {
+            let page = self.engine.pull(PULL_PAGE, false)?;
+            self.open.deferred = self.engine.deferred_rows();
+            memory.push(match self.engine.take_pull_memory() {
+                None if !page.is_empty() => self.engine.hold(&page)?,
+                own => own,
+            });
+            self.open.rows.extend(page);
+        }
+        memory.retain(Option::is_some);
+        self.open.output_memory = Some(OutputMemory::new(memory));
+        self.others.push(std::mem::take(&mut self.open));
+        Ok(())
+    }
+
+    /// Makes the result PULL or DISCARD names the current one. `false`: it is not open.
+    fn select(&mut self, extra: &PackValue) -> bool {
+        let qid = match extra.get("qid") {
+            None | Some(PackValue::Int(-1)) => self.runs - 1,
+            Some(PackValue::Int(qid)) => *qid,
+            _ => return false,
+        };
+        if self.open.qid != qid {
+            if let Some(other) = self.others.iter_mut().find(|result| result.qid == qid) {
+                std::mem::swap(&mut self.open, other);
+            }
+        }
+        self.open.qid == qid
+    }
+
     fn start_query(&mut self, query: &str, params: &PackValue, in_tx: bool) -> Vec<Response> {
+        if self.state == State::TxStreaming {
+            if let Err(error) = self.keep_open_result() {
+                return self.fail(Self::engine_failure(error));
+            }
+        }
         match self.engine.run(self.db.as_deref(), query, params) {
             Ok(result) => {
-                self.rows = result.rows.into();
-                self.deferred = self.engine.deferred_rows();
-                self.output_memory = result.memory;
+                self.open = OpenResult {
+                    qid: self.runs,
+                    rows: result.rows.into(),
+                    deferred: self.engine.deferred_rows(),
+                    output_memory: result.memory,
+                    pull_memory: None,
+                };
+                self.runs += 1;
                 self.state = if in_tx {
                     State::TxStreaming
                 } else {
@@ -714,7 +795,7 @@ impl<E: QueryEngine> Session<E> {
                     PackValue::List(result.fields.into_iter().map(PackValue::String).collect());
                 let mut pairs = vec![("fields", fields), ("t_first", PackValue::Int(0))];
                 if in_tx {
-                    pairs.push(("qid", PackValue::Int(0)));
+                    pairs.push(("qid", PackValue::Int(self.open.qid)));
                 }
                 vec![meta(pairs)]
             }
@@ -726,6 +807,9 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn pull(&mut self, extra: &PackValue, discard: bool) -> Vec<Response> {
+        if !self.select(extra) {
+            return self.fail(invalid("qid names no open result of this transaction"));
+        }
         if let Err(error) = self.engine.check_transaction() {
             return self.fail(Self::engine_failure(error));
         }
@@ -739,7 +823,7 @@ impl<E: QueryEngine> Session<E> {
         let mut left = n;
         loop {
             while left > 0 {
-                let Some(row) = self.rows.pop_front() else {
+                let Some(row) = self.open.rows.pop_front() else {
                     break;
                 };
                 if !discard {
@@ -749,7 +833,7 @@ impl<E: QueryEngine> Session<E> {
                     left -= 1;
                 }
             }
-            if left == 0 || self.deferred == 0 {
+            if left == 0 || self.open.deferred == 0 {
                 break;
             }
             if self.transport_page && !discard && !out.is_empty() {
@@ -757,26 +841,26 @@ impl<E: QueryEngine> Session<E> {
             }
             // Deferred rows are materialized a page at a time; discarded ones never.
             let ask = if discard {
-                left.min(self.deferred)
+                left.min(self.open.deferred)
             } else {
-                left.min(self.deferred).min(PULL_PAGE)
+                left.min(self.open.deferred).min(PULL_PAGE)
             };
-            let before = self.deferred;
+            let before = self.open.deferred;
             match self.engine.pull(ask, discard) {
                 Ok(rows) => {
                     // The engine says what is left: a lazy result does not know its size.
-                    self.deferred = self.engine.deferred_rows();
+                    self.open.deferred = self.engine.deferred_rows();
                     if discard {
                         if !unlimited {
                             let consumed = self.engine.last_pull_consumed().or_else(|| {
-                                (before != usize::MAX && self.deferred != usize::MAX)
-                                    .then(|| before.checked_sub(self.deferred))
+                                (before != usize::MAX && self.open.deferred != usize::MAX)
+                                    .then(|| before.checked_sub(self.open.deferred))
                                     .flatten()
                                     .filter(|count| *count <= ask)
                             });
                             match consumed {
                                 Some(count)
-                                    if count <= ask && (count > 0 || self.deferred == 0) =>
+                                    if count <= ask && (count > 0 || self.open.deferred == 0) =>
                                 {
                                     left -= count
                                 }
@@ -792,11 +876,11 @@ impl<E: QueryEngine> Session<E> {
                         self.engine.take_pull_memory();
                         continue;
                     }
-                    self.pull_memory = self.engine.take_pull_memory();
-                    if let Some(memory) = &self.pull_memory {
+                    self.open.pull_memory = self.engine.take_pull_memory();
+                    if let Some(memory) = &self.open.pull_memory {
                         self.response_memory.push(memory.clone());
                     }
-                    self.rows.extend(rows);
+                    self.open.rows.extend(rows);
                 }
                 Err(error) => {
                     out.extend(self.fail(Self::engine_failure(error)));
@@ -806,13 +890,19 @@ impl<E: QueryEngine> Session<E> {
         }
         // The response owns leases of delivered rows. Keep a session copy only
         // while this page still has buffered rows, not into the next PULL.
-        if self.rows.is_empty() {
-            self.pull_memory.take();
+        if self.open.rows.is_empty() {
+            self.open.pull_memory.take();
         }
         let in_tx = self.state == State::TxStreaming;
-        if self.rows.is_empty() && self.deferred == 0 {
-            self.output_memory.take();
-            self.pull_memory.take();
+        if self.open.rows.is_empty() && self.open.deferred == 0 {
+            self.open = match self.others.pop() {
+                Some(other) => other,
+                // No qid is negative: until the next RUN no result is open.
+                None => OpenResult {
+                    qid: -1,
+                    ..OpenResult::default()
+                },
+            };
             let mut pairs = vec![
                 ("type", PackValue::String("r".into())),
                 ("t_last", PackValue::Int(0)),
@@ -827,7 +917,11 @@ impl<E: QueryEngine> Session<E> {
                     }
                 }
             }
-            self.state = if in_tx { State::TxReady } else { State::Ready };
+            self.state = match (in_tx, self.open.qid) {
+                (false, _) => State::Ready,
+                (true, -1) => State::TxReady,
+                (true, _) => State::TxStreaming,
+            };
             out.push(meta(pairs));
         } else {
             out.push(meta(vec![("has_more", PackValue::Bool(true))]));
@@ -836,9 +930,12 @@ impl<E: QueryEngine> Session<E> {
     }
 
     pub fn handle(&mut self, req: Request) -> ResponseBatch {
+        if let Request::Pull { extra } | Request::Discard { extra } = &req {
+            self.select(extra);
+        }
         // Retain before PULL: commit or failure may clear Session's own lease.
-        let memory = self.output_memory.clone();
-        let previous_page = self.pull_memory.clone();
+        let memory = self.open.output_memory.clone();
+        let previous_page = self.open.pull_memory.clone();
         self.settled = false;
         let responses = self.handle_inner(req);
         let pages = std::mem::take(&mut self.response_memory);
@@ -1008,7 +1105,7 @@ impl<E: QueryEngine> Session<E> {
                 vec![meta(vec![])]
             }
             (
-                TxReady,
+                TxReady | TxStreaming,
                 Request::Run {
                     query,
                     params,
@@ -1588,6 +1685,95 @@ mod tests {
         assert_eq!(s.state(), State::Ready);
     }
 
+    fn pull_of(qid: i64, n: i64) -> Request {
+        Request::Pull {
+            extra: PackValue::Map(vec![
+                ("n".into(), PackValue::Int(n)),
+                ("qid".into(), PackValue::Int(qid)),
+            ]),
+        }
+    }
+
+    fn records(batch: ResponseBatch) -> (usize, Option<bool>) {
+        let mut count = 0;
+        let mut more = None;
+        for response in batch {
+            match response {
+                Response::Record(_) => count += 1,
+                Response::Success(meta) => {
+                    more = Some(meta.iter().any(|(name, _)| name == "has_more"))
+                }
+                _ => {}
+            }
+        }
+        (count, more)
+    }
+
+    #[test]
+    fn a_transaction_reads_several_results_by_qid() {
+        let occupied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = ready(DeferredMemory {
+            remaining: 0,
+            page_size: 3,
+            occupied: occupied.clone(),
+            memory: None,
+        });
+        s.handle(Request::Begin { extra: map(&[]) });
+        for qid in 0..3 {
+            let r = s.handle(run("four rows"));
+            assert!(matches!(&r[0], Response::Success(meta)
+                if meta.contains(&("qid".into(), PackValue::Int(qid)))));
+            // One row of the second is read before the third runs.
+            if qid == 1 {
+                assert_eq!(records(s.handle(pull(1))), (1, Some(true)));
+            }
+        }
+        assert!(occupied.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(records(s.handle(pull_of(0, 1))), (1, Some(true)));
+        assert_eq!(records(s.handle(pull_of(1, -1))), (3, Some(false)));
+        assert_eq!(s.state(), State::TxStreaming);
+        // -1 is the last RUN, whatever was read since.
+        assert_eq!(records(s.handle(pull_of(-1, 3))), (3, Some(true)));
+        assert_eq!(records(s.handle(pull_of(0, 2))), (2, Some(true)));
+        assert_eq!(records(s.handle(pull(-1))), (1, Some(false)));
+        assert!(matches!(
+            s.handle(Request::Discard {
+                extra: PackValue::Map(vec![("qid".into(), PackValue::Int(0))])
+            })[0],
+            Response::Success(_)
+        ));
+        assert_eq!(s.state(), State::TxReady);
+        assert_eq!(occupied.load(std::sync::atomic::Ordering::SeqCst), 0);
+        s.handle(Request::Commit);
+        assert_eq!(s.state(), State::Ready);
+        // The next transaction counts from zero again, and a qid that is not open fails.
+        s.handle(Request::Begin { extra: map(&[]) });
+        let r = s.handle(run("four rows"));
+        assert!(matches!(&r[0], Response::Success(meta)
+            if meta.contains(&("qid".into(), PackValue::Int(0)))));
+        assert!(
+            matches!(&s.handle(pull_of(1, -1))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
+        );
+        assert_eq!(s.state(), State::Failed);
+    }
+
+    #[test]
+    fn open_results_are_bounded_and_a_failure_drops_them() {
+        let mut s = ready(ThreeRows);
+        s.handle(Request::Begin { extra: map(&[]) });
+        for _ in 0..MAX_OPEN_RESULTS {
+            assert!(matches!(s.handle(run("x"))[0], Response::Success(_)));
+        }
+        assert!(
+            matches!(&s.handle(run("x"))[0], Response::Failure { code, .. }
+            if code == "Neo.ClientError.Request.Invalid")
+        );
+        assert!(s.others.is_empty() && s.open.rows.is_empty());
+        s.handle(Request::Reset);
+        assert_eq!(s.state(), State::Ready);
+    }
+
     #[test]
     fn stub_transaction_does_not_fabricate_a_bookmark() {
         let mut s = ready(StubEngine);
@@ -2058,7 +2244,7 @@ mod protected_tests {
             assert!(!trace.events.contains(&"commit"));
             drop(trace);
             login(&mut s);
-            assert!(s.rows.is_empty());
+            assert!(s.open.rows.is_empty());
         }
     }
     #[test]

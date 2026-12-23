@@ -551,6 +551,10 @@ pub(super) fn serve(
             Command::Check(reply) => {
                 let _ = reply.send(Ok(()));
             }
+            // Rows of a virtual graph come with leases of their own.
+            Command::Hold(_, reply) => {
+                let _ = reply.send(Ok(None));
+            }
             Command::Commit(reply) => {
                 let _ = reply.send(Ok(None));
                 return;
