@@ -51,8 +51,6 @@ unsupported	clauses/call/Call6.feature	[3] Project procedure results between que
 lenient	clauses/create/Create1.feature	[19] Fail when adding new label predicate on a node that is already bound 5
 model	clauses/create/Create1.feature	[5] Create a single node with multiple labels
 model	clauses/create/Create1.feature	[6] Create three nodes with multiple labels
-model	clauses/create/Create3.feature	[11] WITH-MERGE-CREATE: A bound node should be recognized after projection with WITH + MERGE node
-model	clauses/create/Create3.feature	[12] WITH-MERGE-CREATE: A bound node should be recognized after projection with WITH + MERGE pattern
 model	clauses/create/Create3.feature	[7] WITH-CREATE: Nodes are not created when aliases are applied to variable names multiple times
 model	clauses/create/Create4.feature	[2] Many CREATE clauses
 model	clauses/match/Match1.feature	[3] Matching nodes using multiple labels
@@ -63,23 +61,17 @@ model	clauses/match/Match6.feature	[14] Named path with undirected fixed variabl
 model	clauses/match/Match7.feature	[23] OPTIONAL MATCH with labels on the optional end node
 model	clauses/match/Match8.feature	[2] Counting rows after MATCH, MERGE, OPTIONAL MATCH
 model	clauses/merge/Merge1.feature	[10] Merge must properly handle multiple labels
-model	clauses/merge/Merge1.feature	[1] Merge node when no nodes exist
 model	clauses/merge/Merge2.feature	[1] Merge node with label add label on create
-model	clauses/merge/Merge2.feature	[2] ON CREATE on created nodes
 model	clauses/merge/Merge3.feature	[1] Merge should be able to set labels on match
 model	clauses/merge/Merge3.feature	[2] Merge node with label add label on match when it exists
 model	clauses/merge/Merge4.feature	[1] Merge should be able to set labels on match and on create
-model	clauses/merge/Merge5.feature	[18] Double aliasing of existing nodes 1
-model	clauses/merge/Merge5.feature	[19] Double aliasing of existing nodes 2
 model	clauses/merge/Merge5.feature	[21] Do not match on deleted relationships
 lenient	clauses/merge/Merge5.feature	[29] Fail on merging relationship with null property
 model	clauses/merge/Merge5.feature	[3] Matching two relationships
-wrong	clauses/merge/Merge5.feature	[6] Creating relationship when all matches filtered out
+model	clauses/merge/Merge5.feature	[6] Creating relationship when all matches filtered out
 model	clauses/remove/Remove2.feature	[1] Remove a single label from a node with a single label
 model	clauses/remove/Remove2.feature	[2] Remove a single label from a node with two labels
 model	clauses/remove/Remove2.feature	[3] Remove two labels from a node with three labels
-model	clauses/remove/Remove2.feature	[4] Remove a non-existent node label
-model	clauses/remove/Remove2.feature	[5] Ignore null when removing a node label
 model	clauses/remove/Remove3.feature	[10] Skipping and limiting to a few results after removing a label from nodes affects the result set but not the side effects
 model	clauses/remove/Remove3.feature	[11] Skipping zero result and limiting to all results after removing a label from nodes does not affect the result set nor the side effects
 model	clauses/remove/Remove3.feature	[12] Filtering after removing a label from nodes affects the result set but not the side effects
@@ -88,8 +80,6 @@ model	clauses/remove/Remove3.feature	[14] Aggregating in `WITH` after removing a
 model	clauses/remove/Remove3.feature	[8] Limiting to zero results after removing a label from nodes affects the result set but not the side effects
 model	clauses/remove/Remove3.feature	[9] Skipping all results after removing a label from nodes affects the result set but not the side effects
 lenient	clauses/return-orderby/ReturnOrderBy6.feature	[5] Fail if more complex expressions, even if returned, are used inside an order by item which contains an aggregation expression
-lenient	clauses/return/Return2.feature	[16] Fail when returning labels of deleted nodes
-lenient	clauses/return/Return2.feature	[17] Fail when returning properties of deleted relationships
 lenient	clauses/return/Return6.feature	[15] Using `rand()` in aggregations
 lenient	clauses/return/Return6.feature	[21] Fail if more complex expressions, even if returned, are used inside expression which contains an aggregation expression
 lenient	clauses/set/Set1.feature	[10] Failing when setting a list of maps as a property
@@ -128,15 +118,6 @@ lenient	expressions/list/List11.feature	[5] Fail on invalid argument types for `
 lenient	expressions/list/List11.feature	[5] Fail on invalid argument types for `range()` #5 [start=-0.0; end=1; step=1]
 lenient	expressions/list/List11.feature	[5] Fail on invalid argument types for `range()` #6 [start=0.0; end=1; step=1]
 lenient	expressions/list/List11.feature	[5] Fail on invalid argument types for `range()` #9 [start=0; end=-0.0; step=1]
-lenient	expressions/list/List6.feature	[5] Fail for `size()` on paths
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #1 [pattern=()--()]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #2 [pattern=()--(a)]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #3 [pattern=(a)-->()]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #4 [pattern=(a)<--(a {})]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #5 [pattern=(a)-[:REL]->(b)]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #6 [pattern=(a)-[:REL]->(b)]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #7 [pattern=(a)-[:REL]->(:C)<-[:REL]-(a {num: 5})]
-lenient	expressions/list/List6.feature	[6] Fail for `size()` on pattern predicates #8 [pattern=()-[:REL*0..2]->()<-[:REL]-(:A {num: 5})]
 lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded variables in pattern #10 [pattern=()-[r]->()]
 lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded variables in pattern #11 [pattern=()<-[r]-()]
 lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded variables in pattern #12 [pattern=()-[r]-()]
@@ -151,13 +132,11 @@ lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded 
 lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded variables in pattern #7 [pattern=()-[r]->(n)]
 lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded variables in pattern #8 [pattern=(n)<-[r]-()]
 lenient	expressions/pattern/Pattern1.feature	[10] Fail on introducing unbounded variables in pattern #9 [pattern=(n)-[r]-()]
-lenient	expressions/pattern/Pattern1.feature	[11] Fail on checking self pattern
 lenient	expressions/pattern/Pattern1.feature	[22] Fail on using pattern in RETURN projection
 lenient	expressions/pattern/Pattern1.feature	[23] Fail on using pattern in WITH projection
-lenient	expressions/pattern/Pattern1.feature	[24] Fail on using pattern in right-hand side of SET
-wrong	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #2 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='12:34:56+02:05:59']
-wrong	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #3 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '-02:05:07'}); result='12:34:56-02:05:07']
-wrong	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #4 [temporal=datetime({year: 1984, month: 10, day: 11, hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='19]
+driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #2 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='12:34:56+02:05:59']
+driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #3 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '-02:05:07'}); result='12:34:56-02:05:07']
+driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #4 [temporal=datetime({year: 1984, month: 10, day: 11, hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='19]
 unsupported	expressions/temporal/Temporal10.feature	[10] Should handle large durations in seconds
 unsupported	expressions/temporal/Temporal10.feature	[9] Should handle large durations
-wrong	expressions/temporal/Temporal2.feature	[6] Should parse date time with named time zone from string #5 [str='1818-07-21T21:40:32.142[Europe/Stockholm]'; result='1818-07-21T21:40:32.142+00:53:28[Europe/Stockholm]']
+driver	expressions/temporal/Temporal2.feature	[6] Should parse date time with named time zone from string #5 [str='1818-07-21T21:40:32.142[Europe/Stockholm]'; result='1818-07-21T21:40:32.142+00:53:28[Europe/Stockholm]']

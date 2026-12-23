@@ -881,3 +881,102 @@ fn small_forms_of_clauses() {
         other => panic!("{:?}", other.err()),
     }
 }
+
+/// openCypher TCK, Pattern1, List6 and Return2: what can have no answer is refused with the way
+/// to write it, before any row, and the forms next to it still answer.
+#[test]
+fn refusals_that_name_the_fix() {
+    let (_dir, db) = setup();
+    for (q, says) in [
+        (
+            "MATCH (p:Person) RETURN size((p)-[:KNOWS]->())",
+            "COUNT { pattern }",
+        ),
+        (
+            "MATCH (p:Nobody) RETURN size((p)-->())",
+            "COUNT { pattern }",
+        ),
+        (
+            "MATCH (p:Person) SET p.age = head(nodes(head((p)-[:KNOWS]->()))).age",
+            "[pattern | value]",
+        ),
+        (
+            "MATCH (p:Nobody) WHERE p RETURN p",
+            "p is a node, not a condition: write p IS NOT NULL",
+        ),
+        (
+            "MATCH (p:Person) WHERE p.age > 1 AND NOT p RETURN p",
+            "p IS NOT NULL",
+        ),
+        (
+            "MATCH x = (p:Person)-[:KNOWS]->() RETURN size(x)",
+            "size() takes a list, and x is a path",
+        ),
+        (
+            "MATCH (c:Company {entity_id: 'beta'}) DETACH DELETE c RETURN labels(c)",
+            "deleted the node",
+        ),
+        (
+            "MATCH (:Person)-[k:KNOWS]->() DELETE k RETURN k.since",
+            "deleted the relationship",
+        ),
+    ] {
+        let error = execute(&db, q, &BTreeMap::new())
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            error.as_ref().is_some_and(|e| e.contains(says)),
+            "{q}: {error:?}"
+        );
+    }
+    for (q, want) in [
+        (
+            "MATCH (p:Person) WHERE (p)-[r:KNOWS]->(f) RETURN count(p)",
+            3,
+        ),
+        (
+            "MATCH (p:Person) WITH collect(p) AS ps RETURN size([p IN ps WHERE (p)-[:KNOWS]->()])",
+            3,
+        ),
+        (
+            "MATCH (p:Person) RETURN sum(size([(p)-[:KNOWS]->(f) | f]))",
+            3,
+        ),
+        (
+            "MATCH (:Person {entity_id: 'ana'})-[ks:KNOWS*2]->() RETURN size(ks)",
+            2,
+        ),
+        (
+            "MATCH (:Person)-[k:KNOWS]->() DELETE k RETURN count(type(k))",
+            3,
+        ),
+        (
+            "MATCH (c:Company {entity_id: 'beta'}) SET c.name = 'B' RETURN size(labels(c))",
+            1,
+        ),
+        (
+            "CREATE (c:Company {entity_id: 'new'}) RETURN size(labels(c))",
+            1,
+        ),
+    ] {
+        assert_eq!(run(&db, q), vec![vec![v(want)]], "{q}");
+    }
+}
+
+/// openCypher TCK, Remove2: taking away a label a node does not have changes nothing.
+#[test]
+fn removing_a_label_the_node_does_not_have() {
+    let (_dir, db) = setup();
+    assert_eq!(
+        run(&db, "MATCH (c:Company) REMOVE c:Person RETURN count(c)"),
+        vec![vec![v(2)]]
+    );
+    let null = "OPTIONAL MATCH (c:Company {entity_id: 'none'}) REMOVE c:Company RETURN c";
+    assert_eq!(run(&db, null), vec![vec![Out::Value(Value::Null)]]);
+    for q in [
+        "MATCH (c:Company) REMOVE c:Company",
+        "MATCH (c:Company) REMOVE c:Person:Company",
+    ] {
+        assert!(execute(&db, q, &BTreeMap::new()).is_err(), "{q}");
+    }
+}

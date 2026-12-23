@@ -335,9 +335,11 @@ pub(super) enum SetPlan {
         slot: usize,
         value: Expr,
     },
+    /// The label of a node is fixed: only what leaves it as it is passes.
     Labels {
         slot: usize,
         labels: Vec<String>,
+        remove: bool,
     },
 }
 
@@ -485,10 +487,9 @@ fn local_vars(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-/// Why an expression reads something its variable can never have: a property of a path, or the
-/// `type()` of a node.
-fn wrong_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
-    let kind = |e: &Expr| match e {
+/// What `e` is, when it is a variable that holds a piece of the graph.
+fn graph_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<(String, &'static str)> {
+    match e {
         Expr::Var(name) if !locals.contains(name) => match scope.get(name)? {
             Kind::Node => Some((name.clone(), "node")),
             Kind::Rel => Some((name.clone(), "relationship")),
@@ -497,8 +498,33 @@ fn wrong_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
             Kind::Value | Kind::Any => None,
         },
         _ => None,
-    };
+    }
+}
+
+/// Why `e` can never be true or false.
+fn not_a_condition(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
+    let (name, what) = graph_kind(e, scope, locals)?;
+    Some(format!(
+        "{name} is a {what}, not a condition: write {name} IS NOT NULL"
+    ))
+}
+
+/// Why an expression can never have a value: a property of a path, the `type()` of a node, a
+/// node as a condition, or the `size()` of a pattern.
+fn wrong_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
+    let kind = |e: &Expr| graph_kind(e, scope, locals);
     match e {
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
+            let why = |e| not_a_condition(e, scope, locals);
+            if let Some(why) = why(a).or_else(|| why(b)) {
+                return Some(why);
+            }
+        }
+        Expr::Not(a) => {
+            if let Some(why) = not_a_condition(a, scope, locals) {
+                return Some(why);
+            }
+        }
         Expr::Prop(base, _) => {
             if let Some((name, what @ ("path" | "list of relationships"))) = kind(base) {
                 return Some(format!("{name} is a {what}, which has no properties"));
@@ -509,10 +535,17 @@ fn wrong_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
                 "type" | "startnode" | "endnode" => "relationship",
                 "labels" => "node",
                 "length" | "nodes" | "relationships" => "path",
+                "size" | "head" | "last" | "tail" => "list",
                 _ => "",
             };
+            if matches!(args.first(), Some(Expr::Exists(..))) && !takes.is_empty() {
+                return Some(format!(
+                    "{name}() takes a {takes}, and a pattern is true or false: write \
+                     COUNT {{ pattern }} for how many, or [pattern | value] for a list"
+                ));
+            }
             if let Some((var, what)) = args.first().and_then(kind) {
-                if !takes.is_empty() && what != takes {
+                if !takes.is_empty() && !what.starts_with(takes) {
                     return Some(format!("{name}() takes a {takes}, and {var} is a {what}"));
                 }
             }
@@ -703,6 +736,9 @@ impl Planner<'_, '_, '_> {
 
     pub(super) fn predicate(&mut self, e: &Expr, scope: &Scope) -> Result<(), ExecError> {
         self.expr(e, scope, false)?;
+        if let Some(why) = not_a_condition(e, scope, &[]) {
+            return Err(semantic(why));
+        }
         self.check_constants(e, true)
     }
 
@@ -983,16 +1019,12 @@ impl Planner<'_, '_, '_> {
                     });
                 }
                 Clause::Set(items) | Clause::Remove(items) => {
-                    // REMOVE shares SET's label item, which accepts the node's own label as a
-                    // no-op; for REMOVE that would report a removal that never happens.
-                    if matches!(clause, Clause::Remove(_))
-                        && items.iter().any(|i| matches!(i, SetItem::Labels { .. }))
-                    {
-                        return Err(ExecError::Unsupported(
-                            "a node's label is fixed when it is created".into(),
-                        ));
+                    let mut items = self.set_items(items, &scope)?;
+                    for item in &mut items {
+                        if let SetPlan::Labels { remove, .. } = item {
+                            *remove = matches!(clause, Clause::Remove(_));
+                        }
                     }
-                    let items = self.set_items(items, &scope)?;
                     if !fuse_set_into_merge(&mut ops, &items, &self.vars) {
                         ops.push(Op::Set(items));
                     }
@@ -1234,6 +1266,7 @@ impl Planner<'_, '_, '_> {
                     SetPlan::Labels {
                         slot: 0,
                         labels: labels.clone(),
+                        remove: false,
                     },
                 ),
             };
@@ -1250,7 +1283,11 @@ impl Planner<'_, '_, '_> {
                 SetPlan::Prop { prop, value, .. } => SetPlan::Prop { slot, prop, value },
                 SetPlan::Replace { value, .. } => SetPlan::Replace { slot, value },
                 SetPlan::Merge { value, .. } => SetPlan::Merge { slot, value },
-                SetPlan::Labels { labels, .. } => SetPlan::Labels { slot, labels },
+                SetPlan::Labels { labels, remove, .. } => SetPlan::Labels {
+                    slot,
+                    labels,
+                    remove,
+                },
             });
         }
         Ok(out)
