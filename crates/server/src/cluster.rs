@@ -319,6 +319,13 @@ impl Replica {
             .collect()
     }
 
+    /// Reads and writes both go through the leader, so only it can be in a routing table.
+    pub(crate) fn leads(&self) -> bool {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow();
+        metrics.current_leader == Some(metrics.id)
+    }
+
     pub(crate) fn begin(
         &self,
         writable: bool,

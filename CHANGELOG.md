@@ -46,6 +46,37 @@
   ACL is judged before the `k` are cut, so a reader always gets the `k` nearest nodes they may
   see. See [vector search](docs/vectors.md). **Upgrade note:** the first vector index changes
   the store's format, and an older version then refuses to open it; other stores are unchanged.
+- **Drivers get a full query summary:** the query type, the graph, what a write changed
+  (`summary.counters`), times, a bookmark, and for `EXPLAIN` a plan tree beside the rows. A
+  bookmark names a commit of the graph; one that is not Brainwire's is refused. See
+  [transactions](docs/transactions.md#query-summary-and-bookmarks).
+- **More parameter types over Bolt:** bytes, NaN and infinity. Bytes can be returned and
+  compared; storing them in a property is refused. Lists and maps may be nested 400 levels
+  deep instead of 64, and a deeper one fails its query instead of closing the connection.
+- **A property nested deeper than 64 levels is refused.** It was written, and the node could
+  not be read again.
+- **A client over the connection limit is told so.** It gets the retryable failure
+  `Neo.TransientError.Request.NoThreadsAvailable`; before, the socket just closed.
+- **LOGOFF inside an explicit transaction is refused** and the transaction rolls back, as in
+  Neo4j. It ended the transaction in silence. After LOGOFF a session accepts RESET.
+- **Several open results in one Bolt transaction.** RUN no longer needs the result before it
+  read to its end; PULL and DISCARD choose one with `qid`. What an open result still has to
+  read is read before the next statement runs, so a write in between does not change it. Up
+  to 64 results may be open, and their rows count against the query memory.
+- **`neo4j://` works.** A driver that asks for a routing table gets this server for writing,
+  reading and routing, at the address the driver connected to. In quorum mode only the
+  leader gives out a table; a follower refuses and the driver tries its next address.
+- **A Bolt message that is too large says so and the session goes on.** A message over
+  `server.max_decoded_message` was answered with "malformed message" and a closed connection.
+  It now fails like a query, naming the limit and the size. This refusal, and that of a
+  message larger than the whole of `memory.ingress`, has the code
+  `Neo.ClientError.Statement.MemoryLimitExceeded`: the same message is refused every time, so
+  drivers no longer repeat it for 30 seconds.
+- **RESET stops a Bolt session at once.** It ends a running query, a wait for memory and the
+  sending of records; the requests queued before it are answered with IGNORED, as in Neo4j.
+  GOODBYE and a closed socket do the same and free the memory, the transaction and the
+  connection. A COMMIT that arrived is always carried out. Behaviour change: a client that
+  sends a query and leaves without reading its answer no longer gets it executed for sure.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,

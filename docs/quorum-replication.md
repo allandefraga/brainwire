@@ -226,8 +226,10 @@ reply; reusing its request ID for different content returns Conflict.
 ## Python writes and uncertain commits
 
 Connect directly to the leader's Bolt endpoint using the existing Python driver
-and [file credentials](bolt-auth.md). There is no automatic routing discovery or
-automatic follower forwarding. Recheck cluster status after a leader change and
+and [file credentials](bolt-auth.md). A `neo4j://` driver works against the
+leader. A follower gives out no routing table, because it takes neither reads nor
+writes and does not know the leader's Bolt address: the driver then tries the other
+addresses it was given. There is no automatic follower forwarding. Recheck cluster status after a leader change and
 reconnect to that leader. Every transaction begins after a leader quorum read
 barrier; an existing transaction reads its own snapshot. Followers and isolated
 leaders reject new transactions rather than serve stale follower reads.

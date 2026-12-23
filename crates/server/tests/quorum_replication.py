@@ -418,6 +418,13 @@ def run(binary, rows, log_cap_recovery=False):
                 with client.session(database=graph, default_access_mode=READ_ACCESS if principal == "alice" else "WRITE") as session:
                     return session.run(text, parameters).data()
 
+        def routed(member, principal="writer"):
+            uri = f"neo4j://127.0.0.1:{bolt_ports[member]}"
+            with GraphDatabase.driver(uri, auth=(principal, tokens[principal]), connection_timeout=2,
+                    connection_acquisition_timeout=4, max_transaction_retry_time=0) as client:
+                with client.session(database="pages") as session:
+                    return session.run("RETURN 1 AS n").data()
+
         def events(member):
             return query(member, "MATCH (:Page {entity_id:'page-0'})-[r:EVENT]->(:Page {entity_id:'page-2'}) "
                 "RETURN r.event_key AS key, r.summary AS summary, elementId(r) AS id ORDER BY key")
@@ -489,6 +496,13 @@ def run(binary, rows, log_cap_recovery=False):
             assert query(current, "MATCH (p:Page) RETURN count(*) AS n", graph="aux", principal="alice") == [{"n": 1}]
             follower = next(member for member in (1, 2, 3) if member != current)
             refused(follower, "RETURN 1", principal="alice")
+            assert routed(current) == [{"n": 1}]
+            try:
+                routed(follower)
+            except (Neo4jError, ServiceUnavailable, SessionExpired, OSError):
+                report["checks"].append("neo4j:// reaches the leader; a follower gives out no routing table")
+            else:
+                raise AssertionError("a follower gave out a routing table")
             report["local_probes"] = {"leader_readiness": probe(current, "readiness", True),
                 "follower_liveness": probe(follower, "liveness", True),
                 "follower_readiness": probe(follower, "readiness", False)}

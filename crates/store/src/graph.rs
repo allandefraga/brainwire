@@ -37,6 +37,8 @@ pub enum GraphError {
     BadSignature(String),
     #[error("property {0} is reserved")]
     ReservedProperty(String),
+    #[error("property {0} {1}")]
+    UnstorableProperty(String, &'static str),
     #[error("property {owner}.{field} requires {expected}")]
     PropertyType {
         owner: String,
@@ -797,6 +799,22 @@ pub(crate) fn decode_node(bytes: &[u8]) -> Result<(String, Row), StoreError> {
     Ok((entity_id, decode_row(&rest[n..])?))
 }
 
+/// The row format reads back [`MAX_DEPTH`](brainwire_core::codec::MAX_DEPTH) levels and has no
+/// tag for bytes.
+fn check_storable(value: &Value, depth: usize) -> Result<(), &'static str> {
+    match value {
+        _ if depth > brainwire_core::codec::MAX_DEPTH => {
+            Err("is nested too deep to be stored: the limit is 64 levels")
+        }
+        Value::Bytes(_) => {
+            Err("holds bytes, which cannot be stored: store them as text, for example Base64")
+        }
+        Value::List(items) => items.iter().try_for_each(|v| check_storable(v, depth + 1)),
+        Value::Map(map) => map.values().try_for_each(|v| check_storable(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
     match props.keys().find(|k| {
         k.as_bytes()
@@ -804,7 +822,9 @@ pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphEr
             .is_some_and(|p| p.eq_ignore_ascii_case(b"acl_"))
     }) {
         Some(k) => Err(GraphError::ReservedProperty(k.clone())),
-        None => Ok(()),
+        None => props.iter().try_for_each(|(k, value)| {
+            check_storable(value, 0).map_err(|why| GraphError::UnstorableProperty(k.clone(), why))
+        }),
     }
 }
 
@@ -838,29 +858,37 @@ pub(crate) fn check_edge_props(props: &BTreeMap<String, Value>) -> Result<(), Gr
     check_props(&rest)
 }
 
-pub(crate) fn apply_props(row: &mut Row, columns: &[Column], props: &BTreeMap<String, Value>) {
+/// Returns how many properties it set or removed.
+pub(crate) fn apply_props(
+    row: &mut Row,
+    columns: &[Column],
+    props: &BTreeMap<String, Value>,
+) -> u64 {
+    let mut set = 0;
     for (name, value) in props {
-        match columns.iter().find(|c| &c.name == name).map(|c| c.id) {
+        set += match columns.iter().find(|c| &c.name == name).map(|c| c.id) {
             Some(id) if *value == Value::Null => {
-                row.columns.remove(&id);
+                let old = row.columns.remove(&id);
                 // A row written before this name was a column may still
                 // carry the old value in `extra` (fix round 1, reviewer
                 // Important 1): a property that gets promoted to a column
                 // must not leave a stale value behind under its old home.
-                row.extra.remove(name);
+                let stale = row.extra.remove(name);
+                u64::from(old.or(stale).is_some())
             }
             Some(id) => {
                 row.columns.insert(id, value.clone());
                 row.extra.remove(name);
+                1
             }
-            None if *value == Value::Null => {
-                row.extra.remove(name);
-            }
+            None if *value == Value::Null => u64::from(row.extra.remove(name).is_some()),
             None => {
                 row.extra.insert(name.clone(), value.clone());
+                1
             }
-        }
+        };
     }
+    set
 }
 
 pub(crate) fn check_property_types(
@@ -925,6 +953,10 @@ pub fn merge_node(
         None => {
             let id = txn.next_node_id(ty.id)?;
             txn.put(Cf::Pk, pk, id.0.to_be_bytes().to_vec());
+            txn.changes.nodes_created += 1;
+            txn.changes.labels_added += 1;
+            // An id the server made up is not a property anyone set.
+            txn.changes.properties_set += u64::from(!entity_id.starts_with('~'));
             id
         }
     };
@@ -955,7 +987,7 @@ pub fn update_node(
 }
 
 fn patch_node_row(
-    txn: &Txn,
+    txn: &mut Txn,
     catalog: &Catalog,
     ty: &NodeType,
     old: &Row,
@@ -965,7 +997,7 @@ fn patch_node_row(
     row.schema_version = catalog.version;
     // Values of dropped properties are purged whenever their node is written.
     row.columns.retain(|id, _| !ty.retired_columns.contains(id));
-    apply_props(&mut row, &ty.columns, props);
+    txn.changes.properties_set += apply_props(&mut row, &ty.columns, props);
     if txn.has_typed_property_format() {
         check_property_types(&row, &ty.columns, &ty.label)?;
     }
@@ -2419,7 +2451,15 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
         }
     }
     row.schema_version = schema_version;
-    apply_props(&mut row, &et.columns, props);
+    let set = apply_props(&mut row, &et.columns, props);
+    // The merge key of a relationship that existed is what found it: it was not set again.
+    let keys = et
+        .merge_key_fields
+        .iter()
+        .filter(|key| props.contains_key(*key));
+    let keys = if existed { keys.count() as u64 } else { 0 };
+    txn.changes.properties_set += set - keys;
+    txn.changes.relationships_created += u64::from(!existed);
     if txn.has_typed_property_format() {
         check_property_types(&row, &et.columns, &et.name)?;
     }
@@ -2641,6 +2681,7 @@ pub fn delete_edge(
     })?;
     txn.visit_prefix_for_update::<StoreError>(Cf::In, &incoming, |_, _| Ok(()))?;
     if exists {
+        txn.changes.relationships_deleted += 1;
         let mut removals = Vec::new();
         if txn.has_relationship_index_format() {
             let catalog = crate::catalog::load(txn)?;
@@ -2802,6 +2843,8 @@ pub fn detach_delete_with_control<E: From<GraphError> + From<StoreError>>(
         control(row_bytes.saturating_mul(ty.fulltext.len()))?;
         update_node_indexes(txn, ty, id, &record.row, &Row::default())?;
     }
+    txn.changes.nodes_deleted += 1;
+    txn.changes.relationships_deleted += (outgoing.len() + incoming.len()) as u64;
     for edge in outgoing {
         txn.delete(Cf::Out, edge_key(id, edge.edge_type, edge.other, edge.id));
         txn.delete(Cf::In, edge_key(edge.other, edge.edge_type, id, edge.id));

@@ -141,7 +141,53 @@ pub struct ChunkReader {
     /// Without memory, keep the message and fail with `IngressExhausted`: the caller waits and
     /// asks again. Otherwise the message is refused and skipped.
     pub(crate) patient: bool,
+    /// Where RESET and GOODBYE stand among the bytes that were pushed and not read yet.
+    ahead: Ahead,
 }
+
+/// Looks for signals over the chunk framing, before the messages are read. Every position is
+/// in `ChunkReader::buffer`.
+#[derive(Default)]
+struct Ahead {
+    /// Every whole chunk before this was looked at.
+    scanned: usize,
+    /// Payload bytes of the message being looked at, and its first two.
+    length: usize,
+    head: [u8; 2],
+    /// End of the last RESET. The reader has passed it when `offset` reaches this.
+    reset_end: usize,
+    goodbye: bool,
+}
+
+impl Ahead {
+    fn scan(&mut self, buffer: &[u8]) {
+        while let Some(&[high, low]) = buffer.get(self.scanned..self.scanned + 2) {
+            let size = u16::from_be_bytes([high, low]) as usize;
+            let start = self.scanned + 2;
+            let Some(chunk) = buffer.get(start..start + size) else {
+                return;
+            };
+            self.scanned = start + size;
+            if size == 0 {
+                match (self.length, self.head) {
+                    (2, RESET) => self.reset_end = self.scanned,
+                    (2, GOODBYE) => self.goodbye = true,
+                    _ => {}
+                }
+                self.length = 0;
+                continue;
+            }
+            for (slot, byte) in self.head.iter_mut().skip(self.length).zip(chunk) {
+                *slot = *byte;
+            }
+            self.length = self.length.saturating_add(size);
+        }
+    }
+}
+
+/// RESET and GOODBYE as they are packed: a structure without fields.
+const RESET: [u8; 2] = [0xB0, 0x0F];
+const GOODBYE: [u8; 2] = [0xB0, 0x02];
 
 impl ChunkReader {
     /// Allow the same bounded recovery message after a decode-time refusal.
@@ -153,9 +199,27 @@ impl ChunkReader {
         if self.offset != 0 {
             // Compact once per incoming read, rather than per chunk or NOOP.
             self.buffer.drain(..self.offset);
+            self.ahead.scanned = self.ahead.scanned.saturating_sub(self.offset);
+            self.ahead.reset_end = self.ahead.reset_end.saturating_sub(self.offset);
             self.offset = 0;
         }
         self.buffer.extend_from_slice(bytes);
+        self.ahead.scan(&self.buffer);
+    }
+
+    /// Bytes pushed and not read yet.
+    pub(crate) fn unread(&self) -> usize {
+        self.buffer.len() - self.offset
+    }
+
+    /// A RESET stands among the messages not read yet.
+    pub(crate) fn reset_ahead(&self) -> bool {
+        self.ahead.reset_end > self.offset
+    }
+
+    /// A GOODBYE stands among the messages not read yet.
+    pub(crate) fn goodbye_ahead(&self) -> bool {
+        self.ahead.goodbye
     }
 
     pub fn next_message(&mut self) -> Option<Vec<u8>> {
@@ -323,6 +387,40 @@ impl ChunkReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signals_are_seen_ahead_however_they_are_framed() {
+        let run = encode_message(&[0xB1, 0x10, 0xB0, 0x0F]);
+        // One RESET in two chunks, with a NOOP inside the stream around it.
+        let reset = [0, 0, 0, 1, 0xB0, 0, 1, 0x0F, 0, 0];
+        let wire = [run.as_slice(), &reset, &run].concat();
+        for step in [1, 3, wire.len()] {
+            let mut reader = ChunkReader::default();
+            let mut seen_at = None;
+            for (index, bytes) in wire.chunks(step).enumerate() {
+                reader.push(bytes);
+                if reader.reset_ahead() && seen_at.is_none() {
+                    seen_at = Some(((index + 1) * step).min(wire.len()));
+                }
+            }
+            let end = run.len() + reset.len();
+            assert_eq!(
+                seen_at,
+                Some(end.div_ceil(step) * step).map(|n| n.min(wire.len()))
+            );
+            assert_eq!(reader.next_message().unwrap().len(), 4);
+            assert!(reader.reset_ahead());
+            // Compacting the buffer keeps the place.
+            reader.push(&[]);
+            assert!(reader.reset_ahead());
+            assert_eq!(reader.next_message().unwrap(), RESET);
+            assert!(!reader.reset_ahead());
+            assert!(!reader.goodbye_ahead());
+            assert_eq!(reader.next_message().unwrap().len(), 4);
+            reader.push(&encode_message(&GOODBYE));
+            assert!(reader.goodbye_ahead() && !reader.reset_ahead());
+        }
+    }
 
     #[derive(Default)]
     struct RecordingWriter {

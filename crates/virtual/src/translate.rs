@@ -426,6 +426,7 @@ impl Tx {
             Value::Float(_) => ScalarKind::Float,
             Value::Str(_) => ScalarKind::String,
             Value::List(_) | Value::Map(_) => return unsup("list or map value"),
+            Value::Bytes(_) => return unsup("bytes value"),
             Value::Temporal(_) => return unsup("temporal value"),
         };
         Ok(Tx {

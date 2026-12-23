@@ -50,8 +50,6 @@ pub(crate) struct Waiting {
     pool: Arc<IngressPool>,
     ticket: u64,
     since: Instant,
-    /// The client may be watched by reading ahead, once.
-    pub(crate) watching: bool,
     pub(crate) refused: bool,
 }
 impl Waiting {
@@ -171,7 +169,7 @@ impl IngressLease {
     fn charged(&self, bytes: usize) -> usize {
         bytes.saturating_sub(self.pool.exempt)
     }
-    /// The last refusal was not for a lack of free memory, so a wait cannot help.
+    /// The message is larger than the whole pool: neither a wait nor another try can help.
     pub(crate) fn hopeless(&self) -> bool {
         self.hopeless
     }
@@ -198,7 +196,6 @@ impl IngressLease {
             pool: Arc::clone(&self.pool),
             ticket,
             since: Instant::now(),
-            watching: true,
             refused: false,
         });
     }
@@ -226,6 +223,10 @@ impl IngressLease {
             self.bytes = bytes;
             return Ok(());
         }
+        if self.charged(bytes) > self.pool.limit {
+            self.hopeless = true;
+            return Err(Exhausted);
+        }
         if !self.in_turn() {
             return Err(Exhausted);
         }
@@ -241,11 +242,7 @@ impl IngressLease {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(extra).filter(|next| *next <= capacity)
             })
-            .map_err(|used| {
-                // Nobody else held anything: the message is too large for the pool.
-                self.hopeless = used <= self.charged(self.bytes) && capacity == self.pool.limit;
-                Exhausted
-            })?;
+            .map_err(|_| Exhausted)?;
         if let Some(credit) = credit {
             credit.commit();
         }
@@ -265,6 +262,10 @@ impl IngressLease {
     /// Size hint for a refusal: bytes this message asked for in total, and how many
     /// the shared pool could give it right now (its own share plus what is free).
     pub(crate) fn hint(&self, extra: usize) -> (u64, u64) {
+        if self.hopeless {
+            let most = self.pool.limit.saturating_add(self.pool.exempt);
+            return (self.bytes.saturating_add(extra) as u64, most as u64);
+        }
         let reserved = self.pool.reserved.load(Ordering::Acquire);
         let available = self
             .pool
