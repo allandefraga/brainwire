@@ -110,17 +110,16 @@ fn fold_unicode(word: &str) -> String {
     out
 }
 
-/// The blocks that hold the emoji. They also hold a few other pictographs, which are as
-/// searchable as an emoji is.
+/// The blocks that hold the emoji, without the skin tones. They also hold a few other
+/// pictographs, which are as searchable as an emoji is.
 fn is_emoji(c: char) -> bool {
     matches!(c, '\u{2300}'..='\u{23FF}' | '\u{2600}'..='\u{27BF}' | '\u{2B00}'..='\u{2BFF}'
         | '\u{1F000}'..='\u{1FAFF}')
+        && !is_skin_tone(c)
 }
 
-/// Drops the skin tone. The word holds something else: a tone alone is no word of a message.
-fn without_skin_tone(word: &str) -> String {
-    let tone = |c: &char| matches!(c, '\u{1F3FB}'..='\u{1F3FF}');
-    word.chars().filter(|c| !tone(c)).collect()
+fn is_skin_tone(c: char) -> bool {
+    matches!(c, '\u{1F3FB}'..='\u{1F3FF}')
 }
 
 /// Lazy token stream; callers stop at `MAX_FIELD_TOKENS`.
@@ -140,7 +139,9 @@ pub fn tokens(analyzer: Analyzer, text: &str) -> impl Iterator<Item = String> + 
             let out = match analyzer {
                 Analyzer::StandardFolding => fold(w),
                 Analyzer::StandardNoStopWords => w.chars().flat_map(char::to_lowercase).collect(),
-                Analyzer::StandardEmoji => fold(&without_skin_tone(w)),
+                Analyzer::StandardEmoji => {
+                fold(&w.chars().filter(|c| !is_skin_tone(*c)).collect::<String>())
+            }
             };
             (!out.is_empty() && out.len() <= MAX_TOKEN_BYTES).then_some(out)
         })
