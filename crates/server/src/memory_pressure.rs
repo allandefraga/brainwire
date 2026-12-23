@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::config::memory_defaults::visible_memory_groups;
-use crate::config::memory_defaults::MemoryGroup;
+use crate::config::memory_defaults::{self, MemoryGroup};
 use crate::process_memory::{ProcessMemory, ProcessRefusal};
 use brainwire_bolt::session::EngineError;
 
@@ -282,7 +282,21 @@ pub(crate) struct PressureUsage {
 /// Why a new RUN cannot start now.
 pub(crate) struct GateShut {
     refusal: EngineError,
-    cgroup_reading: Option<CgroupReading>,
+    cgroup_reading: Option<Box<CgroupReading>>,
+    /// The process's memory and its ceiling, when the ceiling is what refused.
+    process: Option<(u64, u64)>,
+}
+
+/// What the log says when `memory.limit`, not the cgroup, refuses a RUN. The limit is
+/// taken from the container once, at start: one raised later (`docker update`) changes
+/// nothing until a restart, and the refusals give no other clue. `now` is what the
+/// container allows at this moment.
+fn process_cause(rss: u64, cap: u64, now: Option<u64>) -> String {
+    let now = now.map_or("unknown".into(), |bytes| format!("{bytes} bytes"));
+    format!(
+        "; process_bytes={rss}; refused_from_bytes={cap}, from the memory.limit set at start; \
+         memory detected now: {now} (restart the server to use a limit changed since)"
+    )
 }
 
 pub(crate) struct PressureGuard {
@@ -382,12 +396,14 @@ impl PressureGuard {
     /// Whether a new RUN may start. The refusal becomes one only through [`Self::deny`].
     pub(crate) fn check(&self) -> Option<GateShut> {
         let mut cgroup_reading = None;
+        let mut process = None;
         let refusal = if let Some(reason) = (self.process)().and_then(|p| p.refusal()) {
             match reason {
                 ProcessRefusal::Limit {
                     rss_bytes: rss,
                     cap_bytes: cap,
                 } => {
+                    process = Some((rss, cap));
                     self.trace.emit(TraceDecision::ProcessLimit {
                         rss_bytes: rss,
                         cap_bytes: cap,
@@ -413,7 +429,7 @@ impl PressureGuard {
             let observed = self.observe();
             if let PressureStatus::Pressured { current, limit } = observed.status {
                 self.trace.emit(TraceDecision::Cgroup(observed));
-                cgroup_reading = observed.reading;
+                cgroup_reading = observed.reading.map(Box::new);
                 let cap = (u128::from(limit) * PRESSURE_PERCENT / 100) as u64;
                 EngineError::memory_refused(
                     "cgroup",
@@ -446,6 +462,7 @@ impl PressureGuard {
         Some(GateShut {
             refusal,
             cgroup_reading,
+            process,
         })
     }
 
@@ -454,14 +471,18 @@ impl PressureGuard {
         let GateShut {
             refusal,
             cgroup_reading,
+            process,
         } = shut;
         let count = self
             .denied_runs
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
         if should_log(count) {
+            let cause = process.map_or(String::new(), |(rss, cap)| {
+                process_cause(rss, cap, memory_defaults::detect().map(|limit| limit.bytes))
+            });
             eprintln!(
-                "brainwire memory pressure admission: RUN rejected; denied_runs={count}; cgroup_reading={cgroup_reading:?} (decision-time sequential readings; not an atomic snapshot)"
+                "brainwire memory pressure admission: RUN rejected; denied_runs={count}{cause}; cgroup_reading={cgroup_reading:?} (decision-time sequential readings; not an atomic snapshot)"
             );
         }
         refusal
@@ -660,6 +681,21 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_refusal_by_the_process_ceiling_says_the_limit_dates_from_the_start() {
+        let said = process_cause(180, 172, Some(3 << 30));
+        assert!(
+            said.contains("process_bytes=180; refused_from_bytes=172"),
+            "{said}"
+        );
+        assert!(
+            said.contains("memory detected now: 3221225472 bytes"),
+            "{said}"
+        );
+        assert!(said.contains("restart the server"), "{said}");
+        assert!(process_cause(1, 1, None).contains("detected now: unknown"));
+    }
 
     #[test]
     fn admission_trace_ignores_writer_failure() {

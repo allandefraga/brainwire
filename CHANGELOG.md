@@ -9,6 +9,10 @@
   container limit, not 1/8: fewer heavy queries are refused in small containers. A host with
   no limit, `memory.total` and explicit budgets keep their values. To keep the old
   split, set `BRAINWIRE_MEMORY_QUERY=12.5%`.
+- **The log says when `memory.limit` is what refuses.** The limit is taken from the container
+  at start. After `docker update --memory` the server kept refusing by the old one and the
+  log did not say why; it now gives the process's memory, the ceiling and the memory
+  detected now, and asks for a restart.
 
 ## 0.45.0
 
