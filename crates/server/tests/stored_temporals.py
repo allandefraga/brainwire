@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,38 @@ def same(got, want):
     """The same type, clock, offset and zone name; `==` alone compares instants."""
     assert type(got) is type(want) and got.iso_format() == want.iso_format(), (got, want)
     assert str(getattr(got, "tzinfo", None)) == str(getattr(want, "tzinfo", None)), (got, want)
+
+
+def wire(port, query):
+    """The bytes of the first row, over Bolt 5.4 without a driver."""
+    text = lambda t: b"\xd0" + bytes([len(t)]) + t.encode()
+    messages = [b"\xb1\x01\xa1" + text("user_agent") + text("wire/1"),
+                b"\xb1\x6a\xa1" + text("scheme") + text("none"),
+                b"\xb3\x10" + text(query) + b"\xa0\xa1" + text("db") + text("demo"),
+                b"\xb1\x3f\xa1" + text("n") + b"\xff"]
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock, sock.makefile("rb") as answers:
+        sock.sendall(b"\x60\x60\xb0\x17" + struct.pack(">4I", 0x0405, 0, 0, 0)
+                     + b"".join(struct.pack(">H", len(m)) + m + b"\0\0" for m in messages))
+        assert answers.read(4) == b"\0\0\x04\x05"
+        while True:
+            message = b""
+            while size := struct.unpack(">H", answers.read(2))[0]:
+                message += answers.read(size)
+            assert message[1:2] != b"\x7f", message
+            if message[1:2] == b"\x71":
+                return message
+
+
+def seconds_of_offsets(port):
+    """The server sends the seconds of an offset; driver 5.28 rounds it down to a minute as it reads."""
+    clock = (12 * 3600 + 34 * 60 + 56) * 10**9
+    for offset, seconds in (("+02:05:59", 7559), ("-02:05:07", -7507)):
+        row = wire(port, f"RETURN time('12:34:56{offset}')")
+        assert row == b"\xb1\x71\x91\xb2T\xcb" + struct.pack(">q", clock) + b"\xc9" + struct.pack(">h", seconds), row
+    # With a zone goes the instant: 1818 in Stockholm was 53 minutes and 28 seconds ahead.
+    row = wire(port, "RETURN datetime('1818-07-21T21:40:32.142[Europe/Stockholm]')")
+    instant = (datetime.datetime(1818, 7, 21, 20, 47, 4) - datetime.datetime(1970, 1, 1)).total_seconds()
+    assert row.startswith(b"\xb1\x71\x91\xb3i\xcb" + struct.pack(">q", int(instant)) + b"\xca"), row
 
 
 def run(binary):
@@ -86,6 +119,7 @@ limit = "2GiB"
                                 time.sleep(0.1)
                         with driver.session(database="demo") as session:
                             check(driver, session)
+                        seconds_of_offsets(port)
                 finally:
                     process.terminate()
                     process.wait(timeout=30)

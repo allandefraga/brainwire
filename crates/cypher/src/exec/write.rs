@@ -528,12 +528,12 @@ fn set_items(
                     values.extend(map);
                     values.remove("entity_id");
                 }
-                SetPlan::Labels { labels, .. } => {
+                SetPlan::Labels { labels, remove, .. } => {
                     let Target::Node(id) = target else {
                         return Err(semantic("labels belong to nodes"));
                     };
                     let label = graph::label_of(&ctx, id)?;
-                    if labels.iter().any(|l| *l != *label) {
+                    if labels.iter().any(|l| (*l == *label) == *remove) {
                         return Err(ExecError::Unsupported(
                             "a node's label is fixed when it is created".into(),
                         ));

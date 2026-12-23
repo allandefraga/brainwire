@@ -390,7 +390,7 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   `CREATE` without `entity_id` generates one.
 
 **Not supported.** Writes and procedures inside a subquery, `CALL { } IN
-TRANSACTIONS`, `FOREACH`, `LOAD CSV`, spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
+TRANSACTIONS`, `FOREACH`, `LOAD CSV` and spatial types. On a hybrid graph, a subquery,
 a pattern comprehension or a shortest path that can read a virtual label is refused,
 and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and
@@ -577,7 +577,8 @@ MATCH (c:Customer) WHERE size(c.name) > 3 RETURN c.entity_id, size(c.name)
 Exactly one argument is required. Numbers, maps, booleans and node values are
 rejected. Lists can hold document chunks or vector components, but `size()`
 does not provide vector similarity or ANN search. It also works in UNWIND,
-SET and `count(size(...))`; aggregates inside `size()` remain unsupported.
+SET, `count(size(...))` and `size(collect(DISTINCT x))`. A pattern has no size:
+write `COUNT { (c)-[:OWNS]->() }`.
 
 The [Python/Bolt integration check](../benchmarks/archive/2026-10-08-size/python_bolt.py)
 starts a disposable local server, verifies parameter sizes and a persisted SET,

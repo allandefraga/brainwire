@@ -16,7 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 KNOWN = HERE / "opencypher_tck_known.tsv"
-GROUPS = {"a": "unsupported", "b": "wrong", "l": "lenient", "c": "model", "h": "runner"}
+GROUPS = {"a": "unsupported", "b": "wrong", "l": "lenient", "c": "model", "d": "driver", "h": "runner"}
 TCK = None  # the `tck` directory of an openCypher checkout, from --tck
 
 # ---------------------------------------------------------------- gherkin
@@ -397,19 +397,21 @@ UNLABELLED = "TckNode"
 CLAUSE = re.compile(r"\b(OPTIONAL MATCH|MATCH|CREATE|MERGE|WITH|RETURN|UNWIND|SET|DELETE|DETACH|REMOVE|WHERE|ON|CALL|UNION|ORDER)\b", re.I)
 BARE_NODE = re.compile(r"(?<![\w`])\(\s*(\w+)?\s*(\{(?:[^{}]|\{[^{}]*\})*\})?\s*\)")
 
-def label_bare_nodes(query):
+def label_bare_nodes(query, all_bare):
     parts = CLAUSE.split(query)
     out, seen = parts[0], set()
     for keyword, body in zip(parts[1::2], parts[2::2]):
         if keyword.upper() in ("CREATE", "MERGE"):
             def named(m):
                 name, props = m.group(1), m.group(2)
-                # `MERGE (n)` matches any node, whatever its label.
+                # `MERGE (n)` matches any node, whatever its label: the same one if none has a label.
                 earlier = name and re.search(rf"\(\s*{name}\b", body[:m.start()])
-                if name in seen or earlier or keyword.upper() == "MERGE" and not props:
+                if name in seen or earlier or keyword.upper() == "MERGE" and not props and not all_bare:
                     return m.group(0)
                 return f"({name or ''}:{UNLABELLED}{' ' + props if props else ''})"
             body = BARE_NODE.sub(named, body)
+        if keyword.upper() == "WITH" and not body.lstrip().startswith("*"):
+            seen = set(re.findall(r"(?:^|,)\s*(\w+)\s*(?=,|$)", body))
         seen.update(re.findall(r"\(\s*(\w+)", body))
         seen.update(re.findall(r"\bAS\s+(\w+)", body, re.I))
         out += keyword + body
@@ -422,7 +424,8 @@ def run_scenario(eng, feature, name, steps):
     rec = {"feature": feature, "scenario": name, "status": "fail", "group": "", "query": "", "expected": "", "got": "", "kind": ""}
     text = " ".join(st.get("doc") or st["text"] for st in steps)
     if not re.search(r"\blabels\s*\(|\bREMOVE\s+\w+:|\bSET\s+\w+:", text, re.I):
-        steps = [dict(st, doc=label_bare_nodes(st["doc"])) if "doc" in st else st for st in steps]
+        all_bare = not scan_types(text)[0]
+        steps = [dict(st, doc=label_bare_nodes(st["doc"], all_bare)) if "doc" in st else st for st in steps]
     setups, main_q, params, procs = [], None, {}, False
     texts = []
     for st in steps:
@@ -636,8 +639,15 @@ def judge(server, eng, rel, name, steps):
         eng = server.engine()
     finally:
         signal.alarm(0)
-    created = [int(n) for text in (rec["expected"], rec["got"]) for n in re.findall(r'"\+relationships": (\d+)', text)]
-    if rec["kind"] == "side-effects differ" and len(created) == 2 and created[1] < created[0]:
+    if rec["kind"] == "wrong-rows" and re.search(r"[+-]\d\d:\d\d:\d\d", rec["expected"]):
+        # Driver 5.28 rounds an offset down to a minute as it reads (stored_temporals.py looks at
+        # the bytes); the same value as text has it whole.
+        value = re.fullmatch(r"\s*RETURN (.+) AS result\s*", rec["query"], re.S)
+        text = value and eng.run(f"RETURN toString({value.group(1)})")[1][0][0]
+        if text and rec["expected"].endswith(f"rows=[[\"'{text}'\"]]"):
+            rec.update(group="d", kind="the driver drops the seconds of an offset")
+    created = [int((re.search(r'"\+relationships": (\d+)', rec[k]) or [0, 0])[1]) for k in ("expected", "got")]
+    if rec["kind"] == "side-effects differ" and created[1] < created[0]:
         rec["edge_collapse"] = True
     if rec.get("edge_collapse") and rec["group"] == "b" and not rec["kind"].startswith("wrong-error-class"):
         rec.update(group="c", kind="model: one relationship per type between two nodes; was: " + rec["kind"])

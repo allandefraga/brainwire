@@ -1206,6 +1206,14 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             one(&args)?;
             match first() {
                 Val::Null => Val::Null,
+                // The id alone gives the label; only a query that wrote can have deleted the node.
+                Val::Node(id)
+                    if ctx.txn.estimated_memory_bytes() > 0
+                        && !super::hybrid::is_virtual(id)
+                        && !brainwire_store::graph::node_exists(ctx.txn, id)? =>
+                {
+                    return Err(graph::deleted("node"));
+                }
                 Val::Node(id) => Val::List(vec![Val::Str(graph::label_of(ctx, id)?.to_string())]),
                 other => return Err(type_error("labels", &other)),
             }

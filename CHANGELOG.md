@@ -31,6 +31,14 @@
   backup first if you may go back. With replication, upgrade every replica before you store one:
   an older replica refuses the write. ISO text already stored stays text and does not equal a
   date; see [stored dates](docs/local-cypher.md) to convert it.
+- **Mistakes that had no answer are named before any row is read.** `size((a)-->())`, `size()`
+  of a path and `WHERE n` failed only when a row reached them, and answered nothing on an empty
+  match; the error now says what to write (`COUNT { }`, `n IS NOT NULL`).
+- **Reading what the same query deleted is an error.** After `DELETE r`, `r.since` was null, and
+  after `DELETE n`, `labels(n)` still answered. Both are now `EntityNotFound`, as a property of a
+  deleted node was. Read it in a `WITH` before the `DELETE`. `type(r)` and `count(r)` still work.
+- **`REMOVE n:Label` on a node that does not have that label changes nothing.** It was refused.
+  Removing the label a node has is still refused.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,
