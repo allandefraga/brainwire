@@ -409,6 +409,22 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
                 None => Val::Null,
             }
         }
+        Expr::ListComp { .. }
+        | Expr::Quantifier { .. }
+        | Expr::Reduce { .. }
+        | Expr::MapProjection { .. } => return over_items(expr, row, ctx),
+        Expr::Exists(pattern, at) => Val::Bool(pattern::exists(ctx, row, pattern, *at)?),
+        Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
+    };
+    ctx.budget.charge(value.bytes())?;
+    Ok(value)
+}
+
+/// The expressions that bind a variable per item. Their locals stay out of the frame of [`eval`],
+/// which every level of a nested expression pays for.
+#[inline(never)]
+fn over_items(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Val, ExecError> {
+    let value = match expr {
         Expr::ListComp {
             var,
             list,
@@ -542,8 +558,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             }
             Val::Map(out)
         }
-        Expr::Exists(pattern, at) => Val::Bool(pattern::exists(ctx, row, pattern, *at)?),
-        Expr::Subquery { id, .. } => subquery::value(ctx, id.0, row)?,
+        _ => return Err(semantic("not an expression over items")),
     };
     ctx.budget.charge(value.bytes())?;
     Ok(value)

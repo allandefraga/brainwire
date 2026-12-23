@@ -64,7 +64,8 @@ pub(super) fn validate(name: &str, args: &[Expr]) -> Result<(), ExecError> {
         format!("{name} takes no arguments")
     } else {
         format!("{name} takes {min} to {max} arguments, got {}", args.len())
-    }))
+    })
+    .at_compile_time())
 }
 
 /// `db.idx.fulltext.queryNodes(label, query)`: the one full-text index of `label`.

@@ -1566,6 +1566,14 @@ impl Planner<'_, '_, '_> {
                 }
                 let fraction = if percentile {
                     let p = args.pop().expect("checked arity");
+                    let mut read = BTreeSet::new();
+                    free_vars(&p, &mut read);
+                    if !read.is_empty() {
+                        return Err(ExecError::statement(
+                            super::ARGUMENT,
+                            format!("the second argument of {name} is one number between 0.0 and 1.0 for the whole group"),
+                        ));
+                    }
                     self.expr(&p, &Scope::new(), false)?;
                     Some(p)
                 } else {

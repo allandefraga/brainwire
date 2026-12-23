@@ -720,6 +720,7 @@ fn a_mistake_has_its_own_code() {
             "MATCH (p:Person) RETURN percentileCont(p.age, 2)",
             "ArgumentError",
         ),
+        ("MERGE (:Person {name: null})", "SemanticError"),
         ("RETURN 1 / 0", "ArithmeticError"),
         (
             "UNWIND [9223372036854775807] AS x RETURN x + 1",

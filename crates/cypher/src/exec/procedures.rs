@@ -341,7 +341,7 @@ pub(super) fn validate(
             | "dbms.components"
     ) {
         if !args.is_empty() {
-            return Err(semantic(format!("{name} takes no arguments")));
+            return Err(semantic(format!("{name} takes no arguments")).at_compile_time());
         }
     } else if name == "knowledge.rank" {
         knowledge::options(args, ctx)?;
@@ -353,13 +353,13 @@ pub(super) fn validate(
     let mut aliases = BTreeSet::new();
     for item in yields {
         if !available.contains(&item.field.as_str()) {
-            return Err(semantic(format!(
-                "unknown YIELD field {} for {name}",
-                item.field
-            )));
+            return Err(
+                semantic(format!("unknown YIELD field {} for {name}", item.field))
+                    .at_compile_time(),
+            );
         }
         if !aliases.insert(&item.alias) {
-            return Err(semantic(format!("duplicate YIELD alias {}", item.alias)));
+            return Err(semantic(format!("duplicate YIELD alias {}", item.alias)).at_compile_time());
         }
     }
     Ok(())
@@ -1222,7 +1222,7 @@ pub(super) fn admin(txn: &mut Txn<'_>, name: &str, args: &[Value]) -> Result<(),
         if range.contains(&args.len()) {
             Ok(())
         } else {
-            Err(semantic(format!("{name} takes {range:?} arguments")))
+            Err(semantic(format!("{name} takes {range:?} arguments")).at_compile_time())
         }
     };
     match name {

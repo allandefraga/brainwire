@@ -174,7 +174,9 @@ At 512 MiB the only refusal is the list of every id, every time, with
 `reason=statement_limit`: one list must fit `memory.query`. At 1 GiB it fits, but
 not with 10% more nodes.
 
-Heavy queries wait for one of two slots, so with many clients they wait long:
+These containers give heavy queries two slots; from v0.46.0 a larger one gives more, one for
+each 256 MiB of `memory.query` and every two CPUs, up to eight.
+Heavy queries wait for a slot, so with many clients they wait long:
 the slowest waited 140 s, well inside the default `server.admission_wait_ms` of
 15 minutes. A client that gives up first, through its own transaction timeout or by
 closing the connection, leaves the line at once; a timeout ends with

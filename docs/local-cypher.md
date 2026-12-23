@@ -321,7 +321,7 @@ over it works as long as every value has the same form:
 Years go from 0001 to 9999. The zone data (IANA 2026f) is inside the server; for years
 before the zones were set, a zone follows the clock of the zone it is linked to in that
 release (`Europe/Stockholm` before 1900 reads as Berlin). Not supported: `sum` and `avg`
-of durations, and the `P2026-01-10T...` form of a duration text.
+of durations.
 
 **Aggregates.** `count`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`,
 `stdevp`, `percentileCont`, `percentileDisc`, with `DISTINCT` and grouping.
@@ -371,7 +371,8 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   properties given, and creates one when there is none. Finding them costs an
   index lookup when a property is [indexed](indexes.md) and a scan of the label
   otherwise, so a load should give an `entity_id`. In a longer pattern each node
-  is found on its own. `CREATE` without `entity_id` generates one.
+  is found on its own. A property that is null is refused: nothing equals null.
+  `CREATE` without `entity_id` generates one.
 
 **Not supported.** Writes and procedures inside a subquery, `CALL { } IN
 TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
@@ -452,7 +453,7 @@ flowchart LR
 | Call | Arguments | Yields |
 | --- | --- | --- |
 | `algo.pageRank(label, type)` | a label and a type, or `null` for all | `node, score` |
-| `algo.BFS(start, maxDepth, type)` | a node, depth (`-1` = no limit), a type or `null` | `nodes, edges` |
+| `algo.BFS(start, maxDepth, type)` | a node, depth (`0` or `-1` = no limit), a type or `null` | `nodes, edges` |
 | `algo.SPpaths({...})` | `sourceNode, targetNode, relTypes, weightProp, costProp, maxCost, maxLen, relDirection, pathCount` | `path, pathWeight, pathCost` |
 | `algo.SSpaths({...})` | as above, without `targetNode` | `path, pathWeight, pathCost` |
 | `algo.WCC({...})` | `nodeLabels, relationshipTypes` | `node, componentId` |
