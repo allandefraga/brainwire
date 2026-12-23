@@ -8,7 +8,7 @@
 use super::*;
 use brainwire_core::schema::VectorIndex;
 use brainwire_core::vector::{code_bytes, coordinate, Probe, Similarity, MAX_DIMENSIONS};
-use brainwire_store::graph::{decode_node_field_with_control, node_seq_bound, sorted_node_visible};
+use brainwire_store::graph::{decode_node_field_with_control, node_seq_bound};
 use brainwire_store::txn::Cf;
 use brainwire_store::vector::{indexed_vector, key, key_node, population_percent};
 use std::cmp::Ordering;
@@ -168,14 +168,7 @@ fn nearest(
     let scan = |_: usize, ctx: &Context<'_, '_>| -> Result<Vec<Hit>, ExecError> {
         ctx.budget.charge(size * size_of::<Hit>())?;
         let mut heap: BinaryHeap<Hit> = BinaryHeap::with_capacity(size + 1);
-        // While the heap has room every node is judged, in id order. Document grants are
-        // judged from the node itself.
-        let mut in_order = match ctx.visibility {
-            Some(policy) if policy.knowledge_grants.is_none() => {
-                Some((policy, ctx.txn.sorted_reader(Cf::Acl)?))
-            }
-            _ => None,
-        };
+        let mut judge = fulltext::judge(ctx)?;
         loop {
             let at = next.fetch_add(1, Relaxed);
             if at >= chunks {
@@ -202,15 +195,7 @@ fn nearest(
                 if full && heap.peek().is_some_and(|worst| hit >= *worst) {
                     return Ok(());
                 }
-                let visible = match &mut in_order {
-                    Some((policy, acl)) if !full => {
-                        let _scope = ctx.budget.scope();
-                        sorted_node_visible::<ExecError>(acl, hit.node, policy, |bytes| {
-                            ctx.budget.charge(bytes)
-                        })?
-                    }
-                    _ => graph::indexed_visible(ctx, hit.node)?,
-                };
+                let visible = fulltext::visible(&mut judge, ctx, hit.node)?;
                 if !visible {
                     return Ok(());
                 }

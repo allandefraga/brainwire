@@ -329,13 +329,13 @@ fn lowest(
     Ok(next)
 }
 
-fn judge<'a, 't>(ctx: &Context<'a, 't>) -> Result<Option<NodeJudge<'a, 't>>, ExecError> {
+pub(super) fn judge<'a, 't>(ctx: &Context<'a, 't>) -> Result<Option<NodeJudge<'a, 't>>, ExecError> {
     let judge = |policy| NodeJudge::new(ctx.txn, ctx.catalog, policy);
     Ok(ctx.visibility.map(judge).transpose()?)
 }
 
 /// Whether the reader sees a document, asked in node id order.
-fn visible(
+pub(super) fn visible(
     judge: &mut Option<NodeJudge<'_, '_>>,
     ctx: &Context<'_, '_>,
     node: NodeId,

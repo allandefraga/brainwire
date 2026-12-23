@@ -1283,24 +1283,6 @@ fn stored_document(
     node_bytes.map_or(Ok(true), |bytes| bytes_have_document_id(catalog, id, bytes))
 }
 
-/// [`existing_node_visible_with_control`] through a reader that moves forward, for a scan
-/// that judges most nodes of a label in id order. Not for document grants, which read the
-/// node, and the caller has validated `policy`.
-pub fn sorted_node_visible<E: From<GraphError> + From<StoreError>>(
-    acl: &mut crate::txn::SortedReader<'_, '_>,
-    id: NodeId,
-    policy: &ReadVisibility,
-    mut control: impl FnMut(usize) -> Result<(), E>,
-) -> Result<bool, E> {
-    debug_assert!(policy.knowledge_grants.is_none());
-    acl.with_get(&id.0.to_be_bytes(), |acl_bytes| {
-        if let Some(acl_bytes) = acl_bytes {
-            control(estimate_acl_allocation(acl_bytes)?)?;
-        }
-        Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
-    })
-}
-
 fn acl_visible<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     id: NodeId,
