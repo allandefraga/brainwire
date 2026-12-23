@@ -10,6 +10,8 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Str(String),
+    /// Lives in queries, parameters and results only: the store refuses to write it.
+    Bytes(Vec<u8>),
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
     /// Lives in queries, parameters and results only: writing one to a property is refused.

@@ -239,6 +239,7 @@ impl From<GraphError> for ExecError {
             // Caller mistakes, not storage failures: surface as client errors.
             e @ (GraphError::BadSignature(_)
             | GraphError::ReservedProperty(_)
+            | GraphError::UnstorableProperty(..)
             | GraphError::Acl(_)
             | GraphError::Id(brainwire_core::ids::IdError::BadElementId)) => {
                 Self::Semantic(e.to_string())

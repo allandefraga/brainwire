@@ -36,6 +36,8 @@ pub enum GraphError {
     BadSignature(String),
     #[error("property {0} is reserved")]
     ReservedProperty(String),
+    #[error("property {0} {1}")]
+    UnstorableProperty(String, &'static str),
     #[error("property {owner}.{field} requires {expected}")]
     PropertyType {
         owner: String,
@@ -712,6 +714,22 @@ pub(crate) fn decode_node(bytes: &[u8]) -> Result<(String, Row), StoreError> {
     Ok((entity_id, decode_row(&rest[n..])?))
 }
 
+/// The row format reads back [`MAX_DEPTH`](brainwire_core::codec::MAX_DEPTH) levels and has no
+/// tag for bytes.
+fn check_storable(value: &Value, depth: usize) -> Result<(), &'static str> {
+    match value {
+        _ if depth > brainwire_core::codec::MAX_DEPTH => {
+            Err("is nested too deep to be stored: the limit is 64 levels")
+        }
+        Value::Bytes(_) => {
+            Err("holds bytes, which cannot be stored: store them as text, for example Base64")
+        }
+        Value::List(items) => items.iter().try_for_each(|v| check_storable(v, depth + 1)),
+        Value::Map(map) => map.values().try_for_each(|v| check_storable(v, depth + 1)),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
     match props.keys().find(|k| {
         k.as_bytes()
@@ -719,7 +737,9 @@ pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphEr
             .is_some_and(|p| p.eq_ignore_ascii_case(b"acl_"))
     }) {
         Some(k) => Err(GraphError::ReservedProperty(k.clone())),
-        None => Ok(()),
+        None => props.iter().try_for_each(|(k, value)| {
+            check_storable(value, 0).map_err(|why| GraphError::UnstorableProperty(k.clone(), why))
+        }),
     }
 }
 

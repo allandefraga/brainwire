@@ -1497,6 +1497,7 @@ pub(super) fn map_bytes(map: &BTreeMap<String, Value>) -> usize {
 pub(super) fn value_bytes(value: &Value) -> usize {
     size_of::<Value>().saturating_add(match value {
         Value::Str(s) => s.len(),
+        Value::Bytes(b) => b.len(),
         Value::List(items) => items
             .iter()
             .fold(0usize, |sum, v| sum.saturating_add(value_bytes(v))),

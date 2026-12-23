@@ -1603,6 +1603,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     Val::Int(_) => "INTEGER NOT NULL",
                     Val::Float(_) => "FLOAT NOT NULL",
                     Val::Str(_) => "STRING NOT NULL",
+                    Val::Bytes(_) => "BYTEARRAY NOT NULL",
                     Val::List(_) => "LIST<ANY> NOT NULL",
                     Val::Map(_) => "MAP NOT NULL",
                     Val::Node(_) => "NODE NOT NULL",

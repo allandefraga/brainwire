@@ -124,6 +124,21 @@ File input still materializes the parameter document. Read-only MATCH/UNWIND
 can process intermediate rows incrementally; writes and final JSON output remain
 materialized and subject to conservative accounting.
 
+## Parameters from a Bolt driver
+
+A driver sends every Cypher value: null, booleans, integers, floats (NaN and
+infinity too), strings, bytes, lists, maps, dates, times with or without an offset,
+datetimes with an offset or a named zone, and durations. What a query returns as it
+came is equal to what was sent.
+
+- **Bytes** can be returned, compared, sorted and grouped. They cannot be stored in a
+  property: store them as text, for example Base64.
+- **Points** are refused, because a point has no type here. Send the coordinates as
+  numbers.
+- **Nesting.** A request holds lists and maps up to 400 levels deep, two of them its
+  own. A deeper one fails that query and the session goes on. A property holds up to
+  64 levels.
+
 ## Supported Cypher
 
 The clauses and functions below describe the current implementation. The fixed differential test suite covers synthetic query shapes; an older

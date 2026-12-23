@@ -4,8 +4,9 @@ use crate::ingress::IngressLease;
 
 /// Maximum nesting depth `unpack` will follow before returning
 /// [`PackError::TooDeep`]. Bounds the recursion so adversarial input (e.g. a
-/// long run of tiny-list headers) cannot overflow the stack.
-pub const MAX_DEPTH: usize = 64;
+/// long run of tiny-list headers) cannot overflow the stack: a value this deep is
+/// also converted, compared and dropped by recursion, and fits a thread of 2 MiB.
+pub const MAX_DEPTH: usize = 400;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PackValue {
@@ -810,10 +811,10 @@ mod tests {
     // as a reminder to check the message still reads correctly.
     #[test]
     fn too_deep_message_is_built_from_max_depth_and_reads_the_same_as_before() {
-        assert_eq!(MAX_DEPTH, 64);
+        assert_eq!(MAX_DEPTH, 400);
         assert_eq!(
             PackError::TooDeep.to_string(),
-            "value nested deeper than 64 levels"
+            "value nested deeper than 400 levels"
         );
     }
 

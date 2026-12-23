@@ -206,6 +206,7 @@ fn value_json(v: &Value) -> Result<Json, String> {
         Value::Bool(v) => json!(v),
         Value::Int(v) => json!(v),
         Value::Str(v) => json!(v),
+        Value::Bytes(v) => json!(v),
         Value::Float(v) => Json::Number(
             serde_json::Number::from_f64(*v)
                 .ok_or("output: nonfinite stored float cannot be represented as JSON")?,

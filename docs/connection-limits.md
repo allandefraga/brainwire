@@ -12,7 +12,8 @@ a query, with `Neo.ClientError.Statement.MemoryLimitExceeded` and a text that na
 the limit and the size: the open transaction rolls back and the session goes on
 after RESET. Invalid or trailing bytes, and a message over `server.max_message`,
 are fatal `Neo.ClientError.Request.Invalid` failures and close the session,
-including pending transaction cleanup.
+including pending transaction cleanup. A value nested deeper than 400 levels is a
+failure of its query only.
 
 The decoded default is 64 MiB per request. It is independent of the encoded
 256 MiB default and the query memory pool; it does not define RSS or an aggregate

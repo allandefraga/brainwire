@@ -1057,6 +1057,7 @@ fn to_json(v: &Value) -> serde_json::Value {
             serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, Into::into)
         }
         Value::Str(s) => s.as_str().into(),
+        Value::Bytes(b) => b.as_slice().into(),
         Value::List(l) => l.iter().map(to_json).collect(),
         Value::Map(m) => m.iter().map(|(k, v)| (k.clone(), to_json(v))).collect(),
         Value::Temporal(t) => t.to_string().into(),

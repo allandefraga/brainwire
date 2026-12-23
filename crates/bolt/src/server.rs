@@ -736,6 +736,10 @@ fn decode_refusal(error: PackError, limit: usize) -> Option<EngineError> {
                  server.max_decoded_message limit of {limit} bytes; request not executed"
             ),
         )),
+        PackError::TooDeep => Some(EngineError {
+            code: "Neo.ClientError.Statement.ArgumentError".into(),
+            message: format!("{error}; request not executed"),
+        }),
         _ => None,
     }
 }
@@ -3293,10 +3297,11 @@ mod tests {
             body.resize(start + n, 0);
             client.read_exact(&mut body[start..]).await.unwrap();
         }
-        assert!(matches!(
-            unpack(&mut body.as_slice()).unwrap(),
-            PackValue::Struct { tag: 0x70, .. }
-        ));
+        let response = unpack(&mut body.as_slice()).unwrap();
+        assert!(
+            matches!(response, PackValue::Struct { tag: 0x70, .. }),
+            "{response:?}"
+        );
     }
 
     #[tokio::test]
@@ -3330,6 +3335,42 @@ mod tests {
         send_batch(&mut client, 1).await;
         read_success(&mut client).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_parameter_nested_too_deep_fails_its_query_only() {
+        let (server, mut client) = tokio::io::duplex(1 << 16);
+        let task = tokio::spawn(handle_connection(
+            server,
+            StubEngine,
+            1 << 20,
+            AuthMode::AllowAll,
+        ));
+        login(&mut client).await;
+        for (depth, fits) in [
+            (300, true),
+            (crate::packstream::MAX_DEPTH + 1, false),
+            (100_000, false),
+        ] {
+            // RUN {query, {v: [[...]]}, {}}, the value by hand: it has no end in memory.
+            let mut run = vec![0xb3, 0x10, 0x88];
+            run.extend(b"RETURN 1");
+            run.extend([0xa1, 0x81, b'v']);
+            run.extend(std::iter::repeat_n(0x91, depth));
+            run.extend([0xc0, 0xa0]);
+            client.write_all(&encode_message(&run)).await.unwrap();
+            if fits {
+                read_success(&mut client).await;
+            } else {
+                let (code, message) = read_failure(&mut client).await;
+                assert_eq!(code, "Neo.ClientError.Statement.ArgumentError");
+                assert!(message.contains("nested deeper than 400 levels"));
+            }
+            send_request(&mut client, 0x0F, vec![]).await;
+            read_success(&mut client).await;
+        }
         drop(client);
         task.await.unwrap().unwrap();
     }

@@ -401,6 +401,7 @@ pub(super) fn call(
                 Val::Int(_) => "Integer",
                 Val::Float(_) => "Float",
                 Val::Str(_) => "String",
+                Val::Bytes(_) => "ByteArray",
                 Val::List(_) => "List",
                 Val::Map(m) if is_point(m) => "Point",
                 Val::Map(_) => "Map",

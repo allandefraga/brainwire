@@ -6,6 +6,11 @@
   (`summary.counters`), times, a bookmark, and for `EXPLAIN` a plan tree beside the rows. A
   bookmark names a commit of the graph; one that is not Brainwire's is refused. See
   [transactions](docs/transactions.md#query-summary-and-bookmarks).
+- **More parameter types over Bolt:** bytes, NaN and infinity. Bytes can be returned and
+  compared; storing them in a property is refused. Lists and maps may be nested 400 levels
+  deep instead of 64, and a deeper one fails its query instead of closing the connection.
+- **A property nested deeper than 64 levels is refused.** It was written, and the node could
+  not be read again.
 - **Several open results in one Bolt transaction.** RUN no longer needs the result before it
   read to its end; PULL and DISCARD choose one with `qid`. What an open result still has to
   read is read before the next statement runs, so a write in between does not change it. Up

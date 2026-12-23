@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::{AccessContext, GraphAccess};
-use brainwire_bolt::packstream::PackValue;
+use brainwire_bolt::packstream::{PackValue, MAX_DEPTH};
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryEngine, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
@@ -1581,15 +1581,14 @@ fn params_from_pack(value: &PackValue) -> Result<BTreeMap<String, Value>, Engine
 }
 
 fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError> {
-    if depth > 64 {
-        return Err(type_error("parameter nesting exceeds 64 levels"));
+    if depth > MAX_DEPTH {
+        return Err(type_error("a parameter is nested too deep"));
     }
     Ok(match value {
         PackValue::Null => Value::Null,
         PackValue::Bool(v) => Value::Bool(*v),
         PackValue::Int(v) => Value::Int(*v),
-        PackValue::Float(v) if v.is_finite() => Value::Float(*v),
-        PackValue::Float(_) => return Err(type_error("nonfinite parameter float")),
+        PackValue::Float(v) => Value::Float(*v),
         PackValue::String(v) => Value::Str(v.clone()),
         PackValue::List(items) => Value::List(
             items
@@ -1607,15 +1606,20 @@ fn value_from_pack(value: &PackValue, depth: usize) -> Result<Value, EngineError
         ),
         PackValue::Struct { tag, fields } => match crate::temporal_pack::from_pack(*tag, fields) {
             Some(value) => Value::Temporal(value.map_err(type_error)?),
+            None if matches!(tag, 0x58 | 0x59) => {
+                return Err(type_error(
+                    "points are not supported: pass the coordinates as numbers",
+                ))
+            }
             None => return Err(type_error("unsupported parameter value type")),
         },
-        PackValue::Bytes(_) => return Err(type_error("unsupported parameter value type")),
+        PackValue::Bytes(v) => Value::Bytes(v.clone()),
     })
 }
 
 fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
-    if depth > 64 {
-        return Err(type_error("result nesting exceeds 64 levels"));
+    if depth > MAX_DEPTH {
+        return Err(type_error("a result value is nested too deep"));
     }
     Ok(match value {
         Value::Null => PackValue::Null,
@@ -1623,6 +1627,7 @@ fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
         Value::Int(v) => PackValue::Int(v),
         Value::Float(v) => PackValue::Float(v),
         Value::Str(v) => PackValue::String(v),
+        Value::Bytes(v) => PackValue::Bytes(v),
         Value::List(items) => PackValue::List(
             items
                 .into_iter()
@@ -2263,16 +2268,83 @@ mod tests {
             ])
         );
         assert!(params_from_pack(&PackValue::List(vec![])).is_err());
-        assert!(params_from_pack(&PackValue::Map(vec![(
-            "x".into(),
-            PackValue::Bytes(vec![1])
-        )]))
-        .is_err());
-        assert!(params_from_pack(&PackValue::Map(vec![(
-            "x".into(),
-            PackValue::Float(f64::NAN)
-        )]))
-        .is_err());
+    }
+
+    #[test]
+    fn every_value_a_driver_sends_comes_back_or_is_refused_for_good() {
+        use PackValue::{Bytes, Float, Int, List};
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let param = |v: &PackValue| PackValue::Map(vec![("v".into(), v.clone())]);
+        let mut run = |query: &str, v: &PackValue| {
+            session.handle(Request::Reset);
+            let run = session.handle(Request::Run {
+                query: query.into(),
+                params: param(v),
+                extra: PackValue::Map(vec![]),
+            });
+            if let Response::Failure { code, message } = &run[0] {
+                return Err((code.clone(), message.clone()));
+            }
+            let rows = pull_n(&mut session, -1).2;
+            Ok(rows
+                .into_iter()
+                .filter_map(|response| match response {
+                    Response::Record(mut row) => Some(row.remove(0)),
+                    Response::Failure { code, message } => panic!("{code}: {message}"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>())
+        };
+        // As deep as a message carries: its fields and parameters take two levels.
+        let deep = (0..MAX_DEPTH - 2).fold(Int(1), |v, _| List(vec![v]));
+        for value in [
+            Bytes(vec![]),
+            Bytes(vec![0, 255, 7]),
+            List(vec![Bytes(vec![1]), Int(1)]),
+            Float(f64::INFINITY),
+            Float(f64::NEG_INFINITY),
+            deep.clone(),
+        ] {
+            assert_eq!(run("RETURN $v", &value).unwrap(), [value.clone()]);
+            let grouped = "UNWIND [$v, $v] AS v WITH DISTINCT v WHERE v = $v RETURN v ORDER BY v";
+            assert_eq!(run(grouped, &value).unwrap(), [value]);
+        }
+        let nan = run("RETURN $v", &Float(f64::NAN)).unwrap();
+        assert!(matches!(nan[..], [Float(v)] if v.is_nan()));
+
+        run("CALL db.createIndex('Customer', 'score')", &Int(0)).unwrap();
+        let nan = Float(f64::NAN);
+        run("CREATE (:Customer {entity_id: 'nan', score: $v})", &nan).unwrap();
+        for test in [
+            "c.score = $v",
+            "c.score > $v",
+            "c.score <= $v",
+            "c.score IN [$v]",
+        ] {
+            let query = format!("MATCH (c:Customer) WHERE {test} RETURN c.entity_id");
+            assert_eq!(run(&query, &nan).unwrap(), [], "{test}");
+        }
+
+        let point = PackValue::Struct {
+            tag: 0x58,
+            fields: vec![Int(7203), Float(1.0), Float(2.0)],
+        };
+        let write = "CREATE (:Customer {entity_id: 'x', name: $v})";
+        for (query, value, reason) in [
+            ("RETURN $v", point, "points are not supported"),
+            (write, Bytes(vec![1]), "property name holds bytes"),
+            (
+                write,
+                List(vec![Bytes(vec![1])]),
+                "property name holds bytes",
+            ),
+            (write, deep, "property name is nested too deep"),
+        ] {
+            let (code, message) = run(query, &value).unwrap_err();
+            assert!(code.starts_with("Neo.ClientError.Statement."), "{code}");
+            assert!(message.contains(reason), "{message}");
+        }
+        assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 1);
     }
 
     #[test]
@@ -2649,7 +2721,13 @@ mod tests {
             .run(
                 None,
                 "RETURN $bad",
-                &PackValue::Map(vec![("bad".into(), PackValue::Bytes(vec![1, 2]))])
+                &PackValue::Map(vec![(
+                    "bad".into(),
+                    PackValue::Struct {
+                        tag: 1,
+                        fields: vec![]
+                    }
+                )])
             )
             .is_err());
         assert!(engine.commit().is_err());

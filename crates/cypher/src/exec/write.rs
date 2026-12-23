@@ -244,6 +244,8 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
                 .map(serde_json::Value::Number)
                 .unwrap_or_else(|| f.to_string().into()),
             Value::Str(s) => s.clone().into(),
+            // Refused by the store.
+            Value::Bytes(_) => serde_json::Value::Null,
             Value::List(items) => items.iter().map(json).collect(),
             Value::Map(map) => map.iter().map(|(k, v)| (k.clone(), json(v))).collect(),
             Value::Temporal(t) => t.to_string().into(),
