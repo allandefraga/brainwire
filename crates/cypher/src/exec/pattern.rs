@@ -50,6 +50,9 @@ struct Hop<'a> {
     fixed: Option<Relationship>,
 }
 
+/// Steps the exact search takes before it starts to rule dead ends out.
+const FREE_STEPS: u32 = 256;
+
 struct Walk<'a, 'db> {
     ctx: &'a Context<'a, 'db>,
     row: &'a [Val],
@@ -57,6 +60,8 @@ struct Walk<'a, 'db> {
     hops: Vec<Hop<'a>>,
     /// [`Walk::can`], for each (hop, relationships into it, node) asked so far.
     known: RefCell<HashMap<(usize, u32, NodeId), bool>>,
+    /// How far the exact search has gone; past `FREE_STEPS` it asks `can` first.
+    steps: std::cell::Cell<u32>,
 }
 
 pub(super) fn exists(
@@ -136,6 +141,7 @@ pub(super) fn exists(
         nodes,
         hops,
         known: Default::default(),
+        steps: Default::default(),
     };
     // What the walk remembers goes with it.
     let _scope = ctx.budget.scope();
@@ -195,7 +201,9 @@ impl Walk<'_, '_> {
         let (min, max) = hop.rel.length.unwrap_or((1, Some(1)));
         // The last relationship is looked at once either way.
         let last = index + 1 == self.hops.len() && max == Some(1);
-        if !last && !self.can(index, depth, current)? {
+        // Most searches end in a few steps, for less than ruling dead ends out would cost.
+        self.steps.set(self.steps.get().saturating_add(1));
+        if !last && self.steps.get() > FREE_STEPS && !self.can(index, depth, current)? {
             return Ok(false);
         }
         if depth >= min && self.at(index + 1, current)? && self.hop(index + 1, current, 0, used)? {
