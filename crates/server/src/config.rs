@@ -2250,7 +2250,7 @@ mod tests {
         assert!(describe(&loaded)
             .iter()
             .any(|(key, value, source)| *key == "server.max_decoded_message"
-                && value == "64 MiB"
+                && value == "256 MiB"
                 && source == "default"));
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("brainwire.toml");
