@@ -18,7 +18,8 @@ flowchart LR
 | --- | --- |
 | passes | Same rows, same side effects, or the same class of error |
 | `unsupported` | Refused with a clear error; nothing is answered |
-| `wrong` | Another answer, an error that should have been raised, or another class of error |
+| `wrong` | Another answer, or another class of error |
+| `lenient` | An answer where the TCK asks for a refusal, such as `range(0.0, 3)` |
 | `model` | The scenario needs a graph Brainwire does not model |
 
 The list is
@@ -26,12 +27,14 @@ The list is
 that does not pass, with its group.
 
 The runner declares the labels and relationship types of a scenario before it runs,
-because a Brainwire graph is [schema first](online-catalog.md). It changes nothing else.
+because a Brainwire graph is [schema first](online-catalog.md), and gives a label to the nodes a
+scenario creates without one, which it takes out of the answers again. A scenario that reads or
+changes labels runs as written.
 
 ## What the model leaves out
 
-- A node has exactly one label. `CREATE ()` and `CREATE (:A:B)` are refused, and most
-  scenarios of this group only fail because their setup does this.
+- A node has exactly one label, fixed when it is created: `CREATE ()`, `CREATE (:A:B)` and
+  `REMOVE n:A` are refused.
 - There is one relationship of a type between two nodes, in each direction. Writing it again
   updates it, so a load can be repeated without duplicates.
 - A date or a duration is a value in a query, not in a property: store its ISO text.

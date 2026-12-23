@@ -148,7 +148,7 @@ fn category(e: &ExecError) -> &'static str {
         ExecError::Syntax(_) => "syntax",
         ExecError::Unsupported(_) => "unsupported",
         ExecError::Forbidden(_) => "authorization",
-        ExecError::Semantic(_) => "semantic",
+        ExecError::Semantic(_) | ExecError::Statement { .. } => "semantic",
         ExecError::ParameterMissing(_) => "parameter",
         ExecError::ConstraintViolation(_) => "constraint",
         ExecError::MemoryLimit { .. }

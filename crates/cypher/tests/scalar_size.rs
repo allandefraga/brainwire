@@ -105,7 +105,7 @@ fn rejects_invalid_types_names_arity_and_nested_aggregates() {
         assert!(
             matches!(
                 execute(&db, query, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{query}"
         );
@@ -122,7 +122,7 @@ fn rejects_invalid_types_names_arity_and_nested_aggregates() {
     .unwrap();
     assert!(matches!(
         execute(&db, "MATCH (c:Customer) RETURN size(c)", &BTreeMap::new()),
-        Err(ExecError::Semantic(_))
+        Err(ExecError::Statement { .. })
     ));
     for query in [
         "RETURN size()",
@@ -166,7 +166,7 @@ fn size_in_set_persists_and_an_invalid_argument_rolls_back_create() {
             "CREATE (c:Customer {entity_id: 'invalid'}) SET c.components = size(42)",
             &BTreeMap::new(),
         ),
-        Err(ExecError::Semantic(_)),
+        Err(ExecError::Statement { .. }),
     ));
     // A node property is row-dependent: this error happens during execution,
     // after CREATE has staged the node, rather than during constant validation.
@@ -176,7 +176,7 @@ fn size_in_set_persists_and_an_invalid_argument_rolls_back_create() {
             "CREATE (c:Customer {entity_id: 'runtime-invalid', components: 42}) SET c.components = size(c.components)",
             &BTreeMap::new(),
         ),
-        Err(ExecError::Semantic(_)),
+        Err(ExecError::Statement { .. }),
     ));
     let absent = execute(
         &db,

@@ -199,6 +199,9 @@ impl Walk<'_, '_> {
         };
         self.ctx.budget.check_deadline()?;
         let (min, max) = hop.rel.length.unwrap_or((1, Some(1)));
+        if max.is_some_and(|max| max < min) {
+            return Ok(false);
+        }
         // The last relationship is looked at once either way.
         let last = index + 1 == self.hops.len() && max == Some(1);
         // Most searches end in a few steps, for less than ruling dead ends out would cost.
@@ -249,6 +252,9 @@ impl Walk<'_, '_> {
     fn can(&self, index: usize, depth: u32, node: NodeId) -> Result<bool, Flow> {
         let hop = self.hops.get(index);
         let (min, max) = hop.and_then(|hop| hop.rel.length).unwrap_or((1, Some(1)));
+        if max.is_some_and(|max| max < min) {
+            return Ok(false);
+        }
         // With no upper bound, all depths past the lower one are the same.
         let key = (
             index,

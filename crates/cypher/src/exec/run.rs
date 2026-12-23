@@ -1704,7 +1704,7 @@ fn merge_state(
             if !*floats && !fl2 {
                 *int = int
                     .checked_add(i2)
-                    .ok_or_else(|| ExecError::Semantic("integer overflow in sum".into()))?;
+                    .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?;
             } else {
                 let mine = if *floats { *float } else { *int as f64 };
                 *float = mine + if fl2 { f2 } else { i2 as f64 };
@@ -1794,17 +1794,17 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
     let number = |v: &Val| match v {
         Val::Int(i) => Ok(*i as f64),
         Val::Float(f) => Ok(*f),
-        other => Err(ExecError::Semantic(format!(
-            "numeric aggregate does not accept {}",
-            other.type_name()
-        ))),
+        other => Err(ExecError::statement(
+            TYPE,
+            format!("numeric aggregate does not accept {}", other.type_name()),
+        )),
     };
     match state {
         AggState::Count(n) => *n += 1,
         AggState::Sum { int, float, floats } => match value {
             Val::Int(i) if !*floats => match int.checked_add(i) {
                 Some(total) => *int = total,
-                None => return Err(ExecError::Semantic("integer overflow in sum".into())),
+                None => return Err(ExecError::statement(ARITHMETIC, "integer overflow in sum")),
             },
             other => {
                 if !*floats {
@@ -1977,11 +1977,12 @@ fn percentile_fraction(spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<f64, Exe
     {
         Some(Value::Int(i)) => i as f64,
         Some(Value::Float(f)) => f,
-        _ => return Err(ExecError::Semantic("percentile needs a number".into())),
+        _ => return Err(ExecError::statement(TYPE, "percentile needs a number")),
     };
     if !(0.0..=1.0).contains(&fraction) {
-        return Err(ExecError::Semantic(
-            "percentile must be between 0.0 and 1.0".into(),
+        return Err(ExecError::statement(
+            ARGUMENT,
+            "percentile must be between 0.0 and 1.0",
         ));
     }
     Ok(fraction)
@@ -2026,7 +2027,7 @@ fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
     Ok(false)
 }
 
-fn run_match(
+pub(super) fn run_match(
     ctx: &Context<'_, '_>,
     plan: &MatchPlan,
     row: Row,
@@ -2736,10 +2737,10 @@ fn anchor(
                 next(row)
             }
             Val::Null => Ok(()),
-            other => Err(ExecError::Semantic(format!(
-                "expected a node, found {}",
-                other.type_name()
-            ))
+            other => Err(ExecError::statement(
+                TYPE,
+                format!("expected a node, found {}", other.type_name()),
+            )
             .into()),
         },
         Access::Scan | Access::IdRange(_) => scan(&mut candidate),
@@ -3185,13 +3186,16 @@ fn expand_from(
         Val::Node(id) => *id,
         Val::Null => return Ok(()),
         other => {
-            return Err(ExecError::Semantic(format!(
-                "expected a node, found {}",
-                other.type_name()
-            ))
+            return Err(ExecError::statement(
+                TYPE,
+                format!("expected a node, found {}", other.type_name()),
+            )
             .into());
         }
     };
+    if let (true, Some(range)) = (expand.rel_bound, expand.length) {
+        return follow(ctx, expand, row, from, range, next);
+    }
     if expand.rel_bound {
         let Val::Rel(rel) = row[expand.rel] else {
             return Ok(());
@@ -3245,6 +3249,76 @@ fn expand_from(
     };
     let mut path: Vec<Relationship> = vec![];
     var_length(ctx, expand, &row, from, 0, min, max, &mut path, next)
+}
+
+/// `MATCH (a)-[rs*]->(b)` where `rs` is already a list of relationships: the path is that list.
+fn follow(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    row: Row,
+    from: NodeId,
+    (min, max): (u32, Option<u32>),
+    next: &mut Emit<'_>,
+) -> Result<(), Flow> {
+    let items = match &row[expand.rel] {
+        Val::List(items) => items.clone(),
+        Val::Null => return Ok(()),
+        other => {
+            return Err(ExecError::statement(
+                TYPE,
+                format!(
+                    "expected a list of relationships, found {}",
+                    other.type_name()
+                ),
+            )
+            .into())
+        }
+    };
+    let hops = items.len();
+    if hops < min as usize || max.is_some_and(|max| hops > max as usize) {
+        return Ok(());
+    }
+    let mut order: Vec<&Val> = items.iter().collect();
+    if expand.reversed {
+        order.reverse();
+    }
+    let others: Vec<usize> = expand
+        .distinct_from
+        .iter()
+        .copied()
+        .filter(|slot| *slot != expand.rel)
+        .collect();
+    let mut current = from;
+    for (index, item) in order.iter().enumerate() {
+        let Val::Rel(rel) = item else {
+            return Ok(());
+        };
+        let other = if rel.source == current && expand.direction != Direction::In {
+            rel.target
+        } else if rel.target == current && expand.direction != Direction::Out {
+            rel.source
+        } else {
+            return Ok(());
+        };
+        if expand.no_matching_types
+            || !(expand.types.is_empty() || expand.types.contains(&rel.edge_type))
+            || order[..index].contains(item)
+            || rel_used(&row, &others, rel)
+            || !rel_props_ok(ctx, &expand.rel_props, rel, &row)?
+            || (ctx.visibility.is_some() && !graph::visible(ctx, other)?)
+        {
+            return Ok(());
+        }
+        current = other;
+    }
+    if expand.to.bound && row[expand.to.slot] != Val::Node(current)
+        || !node_ok(ctx, &expand.to, current, &row)?
+    {
+        return Ok(());
+    }
+    let mut next_row = row;
+    next_row[expand.to.slot] = Val::Node(current);
+    next(next_row)
 }
 
 #[allow(clippy::too_many_arguments)]

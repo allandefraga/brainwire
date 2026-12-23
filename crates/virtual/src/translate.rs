@@ -185,6 +185,8 @@ pub enum TranslateError {
     Unsupported { construct: &'static str },
     #[error("{0}")]
     Semantic(String),
+    #[error("missing parameter ${0}")]
+    MissingParameter(String),
 }
 
 type Res<T> = Result<T, TranslateError>;
@@ -4208,7 +4210,7 @@ impl<'a> Cx<'a> {
             Expr::Param(p) => match self.params.get(p) {
                 Some(Value::List(vs)) => vs.iter().map(Tx::val).collect(),
                 Some(_) => semantic(format!("parameter ${p} must be a list")),
-                None => semantic(format!("missing parameter ${p}")),
+                None => Err(TranslateError::MissingParameter(p.clone())),
             },
             _ => unsup("IN over a non-literal list"),
         }
@@ -4219,7 +4221,7 @@ impl<'a> Cx<'a> {
             Expr::Literal(v) => self.value(v),
             Expr::Param(p) => match self.params.get(p) {
                 Some(v) => self.value(v),
-                None => semantic(format!("missing parameter ${p}")),
+                None => Err(TranslateError::MissingParameter(p.clone())),
             },
             Expr::Var(v) if self.consts.iter().any(|(n, ..)| n == v) => {
                 let (_, e, ty) = self.consts.iter().rev().find(|(n, ..)| n == v).unwrap();

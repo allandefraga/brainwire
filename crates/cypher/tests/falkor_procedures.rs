@@ -783,7 +783,7 @@ fn a_reader_may_call_each_new_name_and_nothing_else_became_reachable() {
             .expect_err(q)
             .to_string();
         assert!(
-            error.contains("not authorized")
+            error.contains("unknown procedure")
                 || error.contains("access required")
                 || error.contains("write"),
             "{q}: {error}"

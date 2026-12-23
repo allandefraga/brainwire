@@ -5,6 +5,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 
+/// A value of a type the operator or function does not take.
+pub(super) fn mismatch(message: impl Into<String>) -> ExecError {
+    ExecError::statement(TYPE, message)
+}
+
 fn semantic(message: impl Into<String>) -> ExecError {
     ExecError::Semantic(message.into())
 }
@@ -159,7 +164,7 @@ fn check_regex(pattern: &Expr, anchored: bool, ctx: &Context<'_, '_>) -> Result<
 }
 
 pub(super) fn type_error(what: &str, value: &Val) -> ExecError {
-    ExecError::Semantic(format!("{what} does not accept {}", value.type_name()))
+    mismatch(format!("{what} does not accept {}", value.type_name()))
 }
 
 pub(super) fn truth(value: Option<bool>) -> Val {
@@ -171,7 +176,7 @@ pub(super) fn boolean(value: Val) -> Result<Option<bool>, ExecError> {
     match value {
         Val::Null => Ok(None),
         Val::Bool(b) => Ok(Some(b)),
-        other => Err(semantic(format!(
+        other => Err(mismatch(format!(
             "expected boolean or null, found {}",
             other.type_name()
         ))),
@@ -185,10 +190,7 @@ pub(super) fn constant(expr: &Expr, ctx: &Context<'_, '_>) -> Result<Value, Exec
 
 /// Neo4j's error for an integer division or modulo by zero.
 pub(super) fn by_zero() -> ExecError {
-    ExecError::External {
-        code: "Neo.ClientError.Statement.ArithmeticError",
-        message: "/ by zero".into(),
-    }
+    ExecError::statement(ARITHMETIC, "/ by zero")
 }
 
 pub(super) fn predicate(
@@ -318,7 +320,7 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             Val::Null => Val::Null,
             Val::Int(i) => Val::Int(
                 i.checked_neg()
-                    .ok_or_else(|| semantic("integer overflow"))?,
+                    .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow"))?,
             ),
             Val::Float(f) => Val::Float(-f),
             other => return Err(type_error("unary minus", &other)),
@@ -369,6 +371,10 @@ pub(super) fn eval(expr: &Expr, row: &[Val], ctx: &Context<'_, '_>) -> Result<Va
             Val::Node(id) => {
                 let label = graph::label_of(ctx, id)?;
                 Val::Bool(labels.iter().all(|l| *l == *label))
+            }
+            Val::Rel(rel) => {
+                let ty = graph::type_of(ctx, &rel)?;
+                Val::Bool(labels.iter().all(|l| *l == *ty))
             }
             other => return Err(type_error("a label predicate", &other)),
         },
@@ -558,7 +564,7 @@ fn borrowed_property(base: &Val, name: &str, ctx: &Context<'_, '_>) -> Result<Va
         Val::Rel(edge) => Ok(Val::from(graph::edge_property(ctx, edge, name)?)),
         Val::Temporal(t) => temporal::component(t, name),
         Val::Null => Ok(Val::Null),
-        other => Err(semantic(format!(
+        other => Err(mismatch(format!(
             "property access needs a node, relationship or map, found {}",
             other.type_name()
         ))),
@@ -573,7 +579,7 @@ pub(super) fn property(base: Val, name: &str, ctx: &Context<'_, '_>) -> Result<V
         Val::Temporal(t) => temporal::component(&t, name)?,
         Val::Null => Val::Null,
         other => {
-            return Err(semantic(format!(
+            return Err(mismatch(format!(
                 "property access needs a node, relationship or map, found {}",
                 other.type_name()
             )));
@@ -841,7 +847,7 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
     if a.is_null() || b.is_null() {
         return Ok(Val::Null);
     }
-    let overflow = || semantic("integer overflow");
+    let overflow = || ExecError::statement(ARITHMETIC, "integer overflow");
     Ok(match (op, a, b) {
         (ArithOp::Add, Val::List(mut a), Val::List(b)) => {
             a.extend(b);
@@ -873,7 +879,7 @@ fn arith(a: Val, op: ArithOp, b: Val) -> Result<Val, ExecError> {
         },
         (op, a, b) => {
             let (Some(x), Some(y)) = (float(&a), float(&b)) else {
-                return Err(semantic(format!(
+                return Err(mismatch(format!(
                     "cannot apply arithmetic to {} and {}",
                     a.type_name(),
                     b.type_name()
@@ -964,7 +970,7 @@ fn borrowed_index(base: &Val, index: Val, ctx: &Context<'_, '_>) -> Result<Val, 
         (base @ (Val::Map(_) | Val::Node(_) | Val::Rel(_)), Val::Str(key)) => {
             borrowed_property(base, &key, ctx)
         }
-        (base, index) => Err(semantic(format!(
+        (base, index) => Err(mismatch(format!(
             "cannot index {} with {}",
             base.type_name(),
             index.type_name()
@@ -988,7 +994,7 @@ fn index_value(base: Val, index: Val, ctx: &Context<'_, '_>) -> Result<Val, Exec
             property(base, &key, ctx)?
         }
         (base, index) => {
-            return Err(semantic(format!(
+            return Err(mismatch(format!(
                 "cannot index {} with {}",
                 base.type_name(),
                 index.type_name()
@@ -1385,7 +1391,10 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 None => None,
             };
             if start < 0 || length.is_some_and(|n| n < 0) {
-                return Err(semantic("substring bounds must be nonnegative"));
+                return Err(ExecError::statement(
+                    ARGUMENT,
+                    "substring bounds must be nonnegative",
+                ));
             }
             let chars = s.chars().skip(start as usize);
             Val::Str(match length {
@@ -1399,7 +1408,10 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 return Ok(Val::Null);
             };
             if n < 0 {
-                return Err(semantic(format!("{name} length must be nonnegative")));
+                return Err(ExecError::statement(
+                    ARGUMENT,
+                    format!("{name} length must be nonnegative"),
+                ));
             }
             let count = s.chars().count();
             let n = (n as usize).min(count);
@@ -1453,7 +1465,12 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 let precision = u32::try_from(precision)
                     .ok()
                     .filter(|precision| *precision <= i32::MAX as u32)
-                    .ok_or_else(|| semantic("round precision must be between 0 and 2147483647"))?;
+                    .ok_or_else(|| {
+                        ExecError::statement(
+                            ARGUMENT,
+                            "round precision must be between 0 and 2147483647",
+                        )
+                    })?;
                 Val::Float(round_number(x, precision))
             }
         }
@@ -1463,7 +1480,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                 (_, Val::Null) => Val::Null,
                 ("abs", Val::Int(i)) => Val::Int(
                     i.checked_abs()
-                        .ok_or_else(|| semantic("integer overflow"))?,
+                        .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow"))?,
                 ),
                 ("sign", Val::Int(i)) => Val::Int(i.signum()),
                 (_, v) => {
@@ -1503,18 +1520,27 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         }
         "range" => {
             arity(name, &args, 2, 3)?;
+            let bound = |v: &Val| match v {
+                Val::Null | Val::Int(_) => int_arg(v, name),
+                Val::Float(f) if f.fract() == 0.0 => int_arg(v, name),
+                v => Err(ExecError::statement(
+                    ARGUMENT,
+                    format!("range does not accept {}", v.type_name()),
+                )),
+            };
             let step = match args.get(2) {
-                Some(v) => {
-                    int_arg(v, name)?.ok_or_else(|| semantic("range step cannot be null"))?
-                }
+                Some(v) => bound(v)?
+                    .ok_or_else(|| ExecError::statement(ARGUMENT, "range step cannot be null"))?,
                 None => 1,
             };
-            let (Some(from), Some(to)) = (int_arg(&args[0], name)?, int_arg(&args[1], name)?)
-            else {
-                return Err(semantic("range bounds cannot be null"));
+            let (Some(from), Some(to)) = (bound(&args[0])?, bound(&args[1])?) else {
+                return Err(ExecError::statement(
+                    ARGUMENT,
+                    "range bounds cannot be null",
+                ));
             };
             if step == 0 {
-                return Err(semantic("range step cannot be zero"));
+                return Err(ExecError::statement(ARGUMENT, "range step cannot be zero"));
             }
             let count = if (step > 0 && from > to) || (step < 0 && from < to) {
                 0
@@ -1630,7 +1656,10 @@ pub(super) fn limit(expr: &Expr, ctx: &Context<'_, '_>) -> Result<usize, ExecErr
         Value::Int(n) if n >= 0 => {
             usize::try_from(n).map_err(|_| semantic("LIMIT exceeds platform capacity"))
         }
-        _ => Err(semantic("SKIP and LIMIT need a nonnegative integer")),
+        _ => Err(ExecError::statement(
+            SYNTAX,
+            "SKIP and LIMIT need a nonnegative integer",
+        )),
     }
 }
 

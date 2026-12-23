@@ -1077,9 +1077,13 @@ fn virtual_arithmetic_nan_and_order_by_alias_match_stored() {
                 assert!(message.contains(&want_message), "{q}: {message} / {want_message}");
                 assert_eq!(code, want_code, "{q}");
             }
-            (Err(ExecError::External { code, .. }), Err(ExecError::Semantic(w))) => {
-                // An overflow: the stored engine's is a semantic error.
-                assert!(w.contains("overflow"), "{q}: {code} / {w}");
+            (
+                Err(ExecError::External { code, .. }),
+                Err(ExecError::Statement {
+                    code: want_code, ..
+                }),
+            ) => {
+                assert_eq!(code, want_code, "{q}");
             }
             (g, w) => panic!("{q}: hybrid {g:?}, stored {w:?}"),
         }

@@ -913,8 +913,8 @@ DISCOVERY = [
     ("CALL db.relationshipTypes() YIELD relationshipType RETURN relationshipType", {}, None),
     ("CALL db.propertyKeys() YIELD propertyKey WHERE propertyKey <> 'entity_id' RETURN propertyKey", {}, None),
     ("CALL db.propertyKeys()", {}, None),
-    ("CALL db.labels(1) YIELD label RETURN label", {}, "Neo.ClientError.Statement.SemanticError"),
-    ("CALL db.labels() YIELD nope RETURN nope", {}, "Neo.ClientError.Statement.SemanticError"),
+    ("CALL db.labels(1) YIELD label RETURN label", {}, "Neo.ClientError.Statement.SyntaxError"),
+    ("CALL db.labels() YIELD nope RETURN nope", {}, "Neo.ClientError.Statement.SyntaxError"),
 ]
 
 

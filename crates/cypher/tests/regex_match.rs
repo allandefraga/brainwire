@@ -64,7 +64,7 @@ fn invalid_or_unsupported_patterns_fail_atomically() {
                 "CREATE (:Customer {entity_id:'rollback'}) RETURN 'ax' =~ $pattern",
                 &params
             ),
-            Err(ExecError::Semantic(_))
+            Err(ExecError::Statement { .. })
         ));
         assert_eq!(
             execute(&db, "MATCH (n:Customer) RETURN count(n)", &BTreeMap::new())
@@ -82,7 +82,7 @@ fn pattern_length_and_compiled_program_are_bounded() {
         let params = BTreeMap::from([("pattern".into(), Value::Str(pattern))]);
         assert!(matches!(
             execute(&db, "RETURN 'a' =~ $pattern", &params),
-            Err(ExecError::Semantic(_))
+            Err(ExecError::Statement { .. })
         ));
     }
 }

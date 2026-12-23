@@ -1442,8 +1442,7 @@ fn value_to_pack(value: Value, depth: usize) -> Result<PackValue, EngineError> {
         Value::Null => PackValue::Null,
         Value::Bool(v) => PackValue::Bool(v),
         Value::Int(v) => PackValue::Int(v),
-        Value::Float(v) if v.is_finite() => PackValue::Float(v),
-        Value::Float(_) => return Err(type_error("nonfinite stored float")),
+        Value::Float(v) => PackValue::Float(v),
         Value::Str(v) => PackValue::String(v),
         Value::List(items) => PackValue::List(
             items
@@ -1580,6 +1579,7 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::Syntax(_) | ExecError::Unsupported(_) => "Neo.ClientError.Statement.SyntaxError",
         ExecError::Forbidden(_) => "Neo.ClientError.Security.Forbidden",
         ExecError::Semantic(_) => "Neo.ClientError.Statement.SemanticError",
+        ExecError::Statement { code, .. } => code,
         ExecError::ParameterMissing(_) => "Neo.ClientError.Statement.ParameterMissing",
         ExecError::ConstraintViolation(_) => "Neo.ClientError.Schema.ConstraintValidationFailed",
         ExecError::MemoryLimit { .. }

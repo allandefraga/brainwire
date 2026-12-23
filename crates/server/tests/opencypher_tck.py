@@ -6,8 +6,9 @@
     python crates/server/tests/opencypher_tck.py --binary target/debug/brainwire --tck /tmp/openCypher/tck
 
 opencypher_tck_known.tsv lists every scenario that does not pass, by group: `unsupported`
-(refused with a clear error), `wrong` (another answer, or another error class), `model` (the
-scenario needs a graph Brainwire does not model, such as a node without a label). The run
+(refused with a clear error), `wrong` (another answer, or another error class), `lenient` (an
+answer where the TCK asks for a refusal), `model` (the scenario needs a graph Brainwire does
+not model, such as a node with two labels). The run
 fails when the list and the result differ, in either direction; `--update` rewrites it.
 """
 import argparse, json, math, os, re, signal, socket, subprocess, sys, tempfile, time
@@ -15,7 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 KNOWN = HERE / "opencypher_tck_known.tsv"
-GROUPS = {"a": "unsupported", "b": "wrong", "c": "model", "h": "runner"}
+GROUPS = {"a": "unsupported", "b": "wrong", "l": "lenient", "c": "model", "h": "runner"}
 TCK = None  # the `tck` directory of an openCypher checkout, from --tck
 
 # ---------------------------------------------------------------- gherkin
@@ -274,7 +275,7 @@ def canon(v, prev=None):
     if isinstance(v, str): return ("s", v)
     if isinstance(v, (list, tuple)): return ("L", tuple(canon(x) for x in v))
     if isinstance(v, dict): return ("M", tuple(sorted((k, canon(x)) for k, x in v.items())))
-    if isinstance(v, Node): return ("N", tuple(sorted(v.labels)), props_c(v.items()))
+    if isinstance(v, Node): return ("N", tuple(sorted(v.labels - {UNLABELLED})), props_c(v.items()))
     if isinstance(v, Relationship): return ("R", v.type, props_c(v.items()))
     if isinstance(v, GraphPath):
         els, cur = [canon(v.start_node)], v.start_node
@@ -346,7 +347,7 @@ class Engine:
         rs = {r[0].element_id for r in rels}
         props = set(); labels = set()
         for (n,) in nodes:
-            labels |= set(n.labels)
+            labels |= set(n.labels) - {UNLABELLED}
             for k, v in n.items():
                 if k != "entity_id": props.add((n.element_id, k, canon(v)))
         for (r,) in rels:
@@ -364,12 +365,14 @@ def emsg(e):
 
 def err_class(e):
     code = getattr(e, "code", None) or ""
-    return code.split(".")[-1] if code else type(e).__name__
+    # Two errors the TCK knows by another name than the Neo4j drivers.
+    name = code.split(".")[-1] if code else type(e).__name__
+    return {"ConstraintValidationFailed": "ConstraintVerificationFailed", "ProcedureNotFound": "ProcedureError"}.get(name, name)
 
 class Timeout(Exception): pass
 def _alarm(sig, frm): raise Timeout("scenario exceeded 30s")
 
-MODEL_ERR = re.compile(r"cannot be stored in a property|MERGE of a node without entity_id|node writes need exactly one label|unknown label|does not connect these labels|exactly one type|needs a relationship direction|variable-length relationships in writes|requires a label|no label", re.I)
+MODEL_ERR = re.compile(r"cannot be stored in a property|MERGE of a node without entity_id|node writes need exactly one label|unknown label|does not connect these labels|exactly one type|needs a relationship direction|variable-length relationships in writes|requires a label|no label|label is fixed when it is created", re.I)
 UNSUP_ERR = re.compile(r"use a fixed offset|use (its )?ISO|is not a (date|duration|time zone|time|datetime|localtime|localdatetime)|unsupported|not supported|expected a clause|expected an expression|unknown function|unknown procedure|unknown call|no such (function|procedure)|not implemented|expected [^,]*, found|unexpected|cannot parse|syntax", re.I)
 
 LABEL_RES = [re.compile(r"\(\s*(?:[A-Za-z_]\w*)?\s*((?::\s*(?:`[^`]+`|\w+)\s*)+)"), re.compile(r"\b[A-Za-z_]\w*((?::(?:`[^`]+`|\w+))+)")]
@@ -388,11 +391,38 @@ def scan_types(text):
             if re.match(r"[A-Za-z_]", n): rels.add(n)
     return labels, rels
 
+# A Brainwire node has one label, so a node a scenario creates without one gets this one. It is
+# taken out of the answers again; a scenario that reads labels is left alone.
+UNLABELLED = "TckNode"
+CLAUSE = re.compile(r"\b(OPTIONAL MATCH|MATCH|CREATE|MERGE|WITH|RETURN|UNWIND|SET|DELETE|DETACH|REMOVE|WHERE|ON|CALL|UNION|ORDER)\b", re.I)
+BARE_NODE = re.compile(r"(?<![\w`])\(\s*(\w+)?\s*(\{[^{}]*\})?\s*\)")
+
+def label_bare_nodes(query):
+    parts = CLAUSE.split(query)
+    out, seen = parts[0], set()
+    for keyword, body in zip(parts[1::2], parts[2::2]):
+        if keyword.upper() in ("CREATE", "MERGE"):
+            def named(m):
+                name, props = m.group(1), m.group(2)
+                # `MERGE (n)` matches any node, whatever its label.
+                earlier = name and re.search(rf"\(\s*{name}\b", body[:m.start()])
+                if name in seen or earlier or keyword.upper() == "MERGE" and not props:
+                    return m.group(0)
+                return f"({name or ''}:{UNLABELLED}{' ' + props if props else ''})"
+            body = BARE_NODE.sub(named, body)
+        seen.update(re.findall(r"\(\s*(\w+)", body))
+        seen.update(re.findall(r"\bAS\s+(\w+)", body, re.I))
+        out += keyword + body
+    return out
+
 # ---------------------------------------------------------------- scenario execution
 def table_rows(step): return step.get("table", [])
 
 def run_scenario(eng, feature, name, steps):
     rec = {"feature": feature, "scenario": name, "status": "fail", "group": "", "query": "", "expected": "", "got": "", "kind": ""}
+    text = " ".join(st.get("doc") or st["text"] for st in steps)
+    if not re.search(r"\blabels\s*\(|\bREMOVE\s+\w+:|\bSET\s+\w+:", text, re.I):
+        steps = [dict(st, doc=label_bare_nodes(st["doc"])) if "doc" in st else st for st in steps]
     setups, main_q, params, procs = [], None, {}, False
     texts = []
     for st in steps:
@@ -481,7 +511,7 @@ def run_scenario(eng, feature, name, steps):
             if setup_fail:
                 return finish_setup_fail(rec, setup_fail[1], procs)
             if cur[0] == "ok":
-                rec.update(group="b", kind="accepted-should-error", got=f"returned {len(cur[2])} row(s): " + show_rows(cur[1], cur[2]))
+                rec.update(group="l", kind="accepted-should-error", got=f"returned {len(cur[2])} row(s): " + show_rows(cur[1], cur[2]))
                 return rec
             e = cur[1]; cls = err_class(e); msg = emsg(e)[:300]
             rec["got"] = f"{cls}: {msg}"
@@ -606,6 +636,9 @@ def judge(server, eng, rel, name, steps):
         eng = server.engine()
     finally:
         signal.alarm(0)
+    created = [int(n) for text in (rec["expected"], rec["got"]) for n in re.findall(r'"\+relationships": (\d+)', text)]
+    if rec["kind"] == "side-effects differ" and len(created) == 2 and created[1] < created[0]:
+        rec["edge_collapse"] = True
     if rec.get("edge_collapse") and rec["group"] == "b" and not rec["kind"].startswith("wrong-error-class"):
         rec.update(group="c", kind="model: one relationship per type between two nodes; was: " + rec["kind"])
     if rec.get("needs_proc") and rec["group"] != "a":

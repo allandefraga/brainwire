@@ -422,7 +422,7 @@ fn query_errors_from_the_source_are_client_errors() {
         "{e:?}"
     );
     let e = err("MATCH (c:Customer) RETURN c, count(*) ORDER BY c.name");
-    assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError", "{e:?}");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SyntaxError", "{e:?}");
     // Not blamed on a table that is there.
     assert!(!e.to_string().contains("missing"), "{e}");
 }
@@ -1032,7 +1032,7 @@ fn discovery_is_the_same_for_every_reader_and_other_calls_stay_refused() {
     )
     .err()
     .unwrap();
-    assert_eq!(e.code(), "Neo.ClientError.Statement.SemanticError");
+    assert_eq!(e.code(), "Neo.ClientError.Statement.SyntaxError");
 }
 
 #[test]

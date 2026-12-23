@@ -139,7 +139,7 @@ fn static_errors_survive_empty_input() {
         assert!(
             matches!(
                 execute(&db, q, &BTreeMap::new()),
-                Err(ExecError::Semantic(_)) | Err(ExecError::Unsupported(_))
+                Err(ExecError::Statement { .. }) | Err(ExecError::Unsupported(_))
             ),
             "{q}"
         );
@@ -255,7 +255,7 @@ fn mixed_comparisons_and_empty_boolean_operand_validation() {
         assert!(
             matches!(
                 execute(&db, q, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{q}"
         );

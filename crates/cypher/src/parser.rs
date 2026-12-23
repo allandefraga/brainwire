@@ -432,7 +432,18 @@ impl<'a> Parser<'a> {
             }
             self.expect(Tok::RParen, "')'")?;
         }
-        let (yields, where_) = self.parse_yield()?;
+        let (yields, where_) = if self.check_keyword("YIELD") && self.peek_at(1) == Some(&Tok::Star)
+        {
+            // Every column, which is what a call on its own answers.
+            self.advance();
+            self.advance();
+            if !self.is_eof() && !self.check(&Tok::Semicolon) {
+                return Err(self.error_here("YIELD * must end the query: name the fields instead"));
+            }
+            (vec![], None)
+        } else {
+            self.parse_yield()?
+        };
         Ok(Clause::Call {
             name: crate::procnames::canonical(parts.join(".")),
             args,
@@ -724,7 +735,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_item(&mut self) -> Result<SetItem, ParseError> {
+        // `SET (n).name = 1` names the same variable.
+        let parens = self.check(&Tok::LParen);
+        if parens {
+            self.advance();
+        }
         let var = self.expect_ident("a variable")?;
+        if parens {
+            self.expect(Tok::RParen, "')'")?;
+        }
         match self.peek() {
             Tok::Dot => {
                 self.advance();
@@ -1037,9 +1056,6 @@ impl<'a> Parser<'a> {
             self.advance();
             let max = bound(self)?;
             let min = min.unwrap_or(1);
-            if max.is_some_and(|max| max < min) {
-                return Err(self.error_here("variable-length maximum is below the minimum"));
-            }
             Ok((min, max))
         } else {
             match min {
@@ -1988,7 +2004,6 @@ mod tests {
             };
             assert_eq!(patterns[0].hops[0].0.length, Some(length), "{source}");
         }
-        assert!(parse("MATCH (a)-[*3..1]->(b) RETURN b").is_err());
         assert!(parse("MATCH (a)-[*1..65]->(b) RETURN b").is_err());
     }
 

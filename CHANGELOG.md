@@ -25,7 +25,25 @@
   `RETURN p.age AS age, count(*) AS n ORDER BY age + count(*)` was refused.
 - **Queries that can never mean anything are refused before they read a row:** a node or path
   variable bound twice (`MATCH (a) CREATE (a)`, `MATCH p = (p)-->()`), one relationship
-  variable used twice in one `MATCH`, and `DELETE` of a computed value.
+  variable used twice in one `MATCH`, `DELETE` of a computed value, a literal where a node or
+  relationship is matched, and `type()` of a node.
+- **Behaviour change: a mistake has the error code Neo4j gives it.** `SyntaxError` when the
+  text is wrong whatever the data, `TypeError`, `ArgumentError`, `ArithmeticError` and
+  `EntityNotFound` while reading rows. All of them were `SemanticError`, which stays for the
+  rest ([the table](docs/local-cypher.md)). Drivers raise the same `ClientError` for each. The
+  text of these errors no longer starts with `semantic error:`.
+- **Behaviour change: `MERGE` without an `entity_id` finds the nodes that already have the
+  properties,** however they were created, before it creates one. It only found those an
+  earlier `MERGE` of the same properties had created, so it could duplicate a node, and it
+  could write old values over a node that had changed since. Without an index on a property
+  it scans the label: give an `entity_id` in a load. `MERGE (n:Label)` works without
+  properties.
+- **More of the language:** hexadecimal and octal integers (`0x1F`, `0o17`), `.5`,
+  `SET (n).name = 1`, `r:TYPE` as a test on a relationship, `YIELD *`, `rand()` in `SKIP` and
+  `LIMIT`, `(a)-[rs*]->(b)` where `rs` is already a list of relationships, and
+  `WITH a.name AS name, count(*) AS n ORDER BY a.name + 'x'`. A range that ends before it
+  starts (`*2..1`) finds nothing. NaN and infinity can be returned over Bolt. A procedure that
+  does not exist is `ProcedureNotFound`, not `Forbidden`.
 
 ## 0.45.0
 

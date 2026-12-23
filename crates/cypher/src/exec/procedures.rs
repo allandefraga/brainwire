@@ -107,7 +107,7 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         "db.index.fulltext.createRelationshipIndex" | "db.index.fulltext.queryRelationships" => Err(
             ExecError::Unsupported("full-text indexes on relationships are not supported".into()),
         ),
-        _ => Err(ExecError::Unsupported(format!("unknown procedure {name}"))),
+        _ => Err(ExecError::unknown_procedure(name)),
     }
 }
 

@@ -58,7 +58,7 @@ fn names_and_aggregate_shapes_are_validated_even_in_skipped_arguments() {
         assert!(
             matches!(
                 execute(&db, query, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{query}"
         );
@@ -116,7 +116,7 @@ fn later_row_error_rolls_back_writes_and_memory_guards_remain_active() {
     let (_dir, db) = setup();
     assert!(matches!(
         execute(&db, "UNWIND [{id: 'one', priority: 'high'}, {id: 'two', priority: null}] AS x CREATE (c:Customer {entity_id: x.id}) SET c.priority = coalesce(x.priority, size(42))", &BTreeMap::new()),
-        Err(ExecError::Semantic(_))
+        Err(ExecError::Statement { .. })
     ));
     assert_eq!(
         rows(&db, "MATCH (c:Customer) RETURN count(*)"),

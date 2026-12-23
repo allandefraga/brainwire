@@ -481,7 +481,10 @@ pub(crate) fn classify_text(m: String) -> VirtualError {
         .filter(|r| r.ends_with(" must be nonnegative"))
     {
         // `error(...)`, written by the translator for a negative substring/left/right bound.
-        VirtualError::Semantic(r.to_string())
+        VirtualError::Procedure(brainwire_cypher::ExecError::Statement {
+            code: "Neo.ClientError.Statement.ArgumentError",
+            message: r.to_string(),
+        })
     } else if is("Invalid Input Error: Cannot execute statement of type")
         && m.contains("read-only mode")
     {

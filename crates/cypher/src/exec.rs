@@ -137,6 +137,10 @@ pub enum ExecError {
     Unsupported(String),
     #[error("semantic error: {0}")]
     Semantic(String),
+    /// A mistake in the query's text or values that has its own Bolt code, as in Neo4j. The
+    /// message names types and variables, never a stored value.
+    #[error("{message}")]
+    Statement { code: &'static str, message: String },
     #[error("missing parameter: {0}")]
     ParameterMissing(String),
     #[error("constraint violation: {0}")]
@@ -177,6 +181,44 @@ pub enum ExecError {
     #[error("{message}")]
     External { code: &'static str, message: String },
 }
+
+/// The Bolt codes of [`ExecError::Statement`].
+pub(crate) const SYNTAX: &str = "Neo.ClientError.Statement.SyntaxError";
+pub(crate) const TYPE: &str = "Neo.ClientError.Statement.TypeError";
+pub(crate) const SEMANTIC: &str = "Neo.ClientError.Statement.SemanticError";
+pub(crate) const ARGUMENT: &str = "Neo.ClientError.Statement.ArgumentError";
+pub(crate) const ARITHMETIC: &str = "Neo.ClientError.Statement.ArithmeticError";
+
+impl ExecError {
+    pub(crate) fn statement(code: &'static str, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self::Statement { code, message }
+    }
+
+    fn unknown_procedure(name: &str) -> Self {
+        Self::statement(
+            "Neo.ClientError.Procedure.ProcedureNotFound",
+            format!("unknown procedure {name}: CALL dbms.procedures() lists them"),
+        )
+    }
+
+    /// A refusal of a procedure, which reads the database before the first row: an index that
+    /// does not exist or a checkpoint name that is taken is not a mistake in the text.
+    fn from_procedure(self) -> Self {
+        match self {
+            Self::Semantic(message) => Self::statement(SEMANTIC, message),
+            e => e,
+        }
+    }
+
+    /// A mistake found while planning: the text of the query is wrong, whatever its rows.
+    fn at_compile_time(self) -> Self {
+        match self {
+            Self::Semantic(message) => Self::statement(SYNTAX, message),
+            e => e,
+        }
+    }
+}
 impl From<brainwire_store::replicated_apply::ApplyError> for ExecError {
     fn from(error: brainwire_store::replicated_apply::ApplyError) -> Self {
         match error {
@@ -198,9 +240,12 @@ impl From<GraphError> for ExecError {
             e @ (GraphError::BadSignature(_)
             | GraphError::ReservedProperty(_)
             | GraphError::Acl(_)
-            | GraphError::NodeNotFound(_)
             | GraphError::Id(brainwire_core::ids::IdError::BadElementId)) => {
                 Self::Semantic(e.to_string())
+            }
+            // Read after the same query deleted it.
+            e @ GraphError::NodeNotFound(_) => {
+                Self::statement("Neo.ClientError.Statement.EntityNotFound", e.to_string())
             }
             e => Self::Graph(e),
         }
@@ -449,7 +494,9 @@ impl QueryAccess {
                             ));
                         }
                     }
-                    _ => return Err(ExecError::Forbidden("procedure is not authorized")),
+                    _ => {
+                        return Err(ExecError::unknown_procedure(name));
+                    }
                 },
                 Clause::Match { .. }
                 | Clause::Unwind { .. }
@@ -1660,7 +1707,8 @@ fn execute_clauses_with<T: FromOutput>(
             partition: None,
             hybrid,
         },
-    )?;
+    )
+    .map_err(ExecError::at_compile_time)?;
     let remotes = plan
         .parts
         .iter()

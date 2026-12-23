@@ -267,7 +267,7 @@ fn literals_are_bound_not_inlined() {
 #[test]
 fn missing_parameter_is_semantic() {
     match run("MATCH (c:Customer {customer_id:$id}) RETURN c", &[]) {
-        Err(TranslateError::Semantic(m)) => assert_eq!(m, "missing parameter $id"),
+        Err(TranslateError::MissingParameter(p)) => assert_eq!(p, "id"),
         other => panic!("{:?}", other.map(|t| t.sql)),
     }
 }

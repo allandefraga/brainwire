@@ -80,7 +80,7 @@ fn percentile_rejects_non_numeric_inputs_and_invalid_fractions() {
         assert!(
             matches!(
                 execute(&db, query, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{query}"
         );

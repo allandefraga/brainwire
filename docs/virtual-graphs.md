@@ -530,7 +530,7 @@ operations above over a list whose item type is unknown.
 
 The string functions count characters (code points) as the stored engine does,
 and a negative `substring`, `left` or `right` bound fails with the same
-semantic error. A date or timestamp column reads as ISO-8601 text, so
+error. A date or timestamp column reads as ISO-8601 text, so
 `substring(o.placed_at, 0, 7)` is its month (`2024-03`) and `left(o.placed_at,
 10)` its day. The temporal functions of the
 stored engine (`date()`, `datetime()`, truncation, `.year`) are not available on a

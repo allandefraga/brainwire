@@ -45,7 +45,7 @@ pub(super) fn arith(a: &Val, op: ArithOp, b: &Val) -> Result<Val, ExecError> {
         (ArithOp::Add, Val::Temporal(a), Val::Temporal(b)) => a.plus(b, 1),
         (ArithOp::Sub, Val::Temporal(a), Val::Temporal(b)) => {
             if a.kind().is_some() && b.kind().is_some() {
-                return Err(semantic(format!(
+                return Err(super::eval::mismatch(format!(
                     "cannot subtract a {} from a {}: use duration.between(from, to)",
                     b.type_name(),
                     a.type_name()
@@ -66,7 +66,7 @@ pub(super) fn arith(a: &Val, op: ArithOp, b: &Val) -> Result<Val, ExecError> {
         _ => None,
     };
     done(result.ok_or_else(|| {
-        semantic(format!(
+        super::eval::mismatch(format!(
             "cannot apply arithmetic to {} and {}",
             a.type_name(),
             b.type_name()

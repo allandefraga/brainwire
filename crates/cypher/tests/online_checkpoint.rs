@@ -81,7 +81,8 @@ fn admin_checkpoint_captures_committed_data_while_open() {
             "nightly-1",
             QueryAccess::UNRESTRICTED
         ),
-        Err(ExecError::Semantic(message)) if message.contains("already exists")
+        Err(ExecError::Statement { code: "Neo.ClientError.Statement.SemanticError", message })
+            if message.contains("already exists")
     ));
 }
 

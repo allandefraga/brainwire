@@ -56,7 +56,9 @@ fn check(db: &Database, cases: &[(&str, &str)]) {
 fn refuse(db: &Database, cases: &[(&str, &str)]) {
     for (query, want) in cases {
         match execute(db, query, &BTreeMap::new()) {
-            Err(ExecError::Semantic(m)) => assert!(m.contains(want), "{query}: {m}"),
+            Err(ExecError::Semantic(m) | ExecError::Statement { message: m, .. }) => {
+                assert!(m.contains(want), "{query}: {m}")
+            }
             other => panic!("{query}: {other:?}"),
         }
     }
@@ -367,7 +369,9 @@ fn storing_one_is_refused_and_writes_nothing() {
         "CALL db.setNodeAcls([{at: $d}])",
     ] {
         match execute(&db, query, &params) {
-            Err(ExecError::Semantic(m)) => assert!(m.contains("toString("), "{query}: {m}"),
+            Err(ExecError::Semantic(m) | ExecError::Statement { message: m, .. }) => {
+                assert!(m.contains("toString("), "{query}: {m}")
+            }
             other => panic!("{query}: {other:?}"),
         }
     }

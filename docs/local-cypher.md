@@ -166,7 +166,7 @@ pattern, never a subtraction.
 
 **`SKIP` and `LIMIT`** take any expression over constants and parameters, `CASE`
 and list expressions included. It is computed once, before the first row. A row
-variable, an aggregate, a random value, a pattern or a subquery there is an error.
+variable, an aggregate, a pattern or a subquery there is an error.
 
 **Aggregates inside an expression.** `[x IN collect(p.name) | toUpper(x)]`,
 `reduce(s = 0, x IN collect(p.n) | s + x)` and `any(x IN collect(p.n) WHERE x > 1)`
@@ -347,9 +347,11 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
 
 - A node has exactly one label, fixed at creation. Writes (`CREATE`, `MERGE`)
   need a label; reads may omit it.
-- `MERGE` without `entity_id` derives the id from the node's properties, so
-  the same properties find the same node. `CREATE` without `entity_id`
-  generates one.
+- `MERGE` without `entity_id` uses every node of the label that has the
+  properties given, and creates one when there is none. Finding them costs an
+  index lookup when a property is [indexed](indexes.md) and a scan of the label
+  otherwise, so a load should give an `entity_id`. In a longer pattern each node
+  is found on its own. `CREATE` without `entity_id` generates one.
 
 **Not supported.** Writes and procedures inside a subquery, `CALL { } IN
 TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
@@ -381,10 +383,18 @@ uses the same executor and store.
 The CLI uses configured `memory.query` as a [conservative allocation guard](query-allocation-guards.md).
 An exceeded guard fails atomically. `LIMIT` stops read pipelines early.
 `server.query_timeout_ms` sets a cooperative execution deadline, including
-rollback on expiry. Caller mistakes (reserved properties, bad signatures, ACL
-validation, unknown nodes, bad element ids) are reported as client errors
-(`Neo.ClientError.Statement.SemanticError`); storage and IO failures stay
+rollback on expiry. A mistake is a client error, with the code Neo4j gives it
+(`Neo.ClientError.Statement.` and the name below); storage and IO failures stay
 database errors.
+
+| Code | Mistake |
+| --- | --- |
+| `SyntaxError` | The text is wrong whatever the data: an unknown variable, a name bound twice, `RETURN 1 AND true`, a negative `LIMIT`, an unsupported construct |
+| `TypeError` | A value of a type the operator or function does not take, found while reading rows |
+| `ArgumentError` | A value out of range, such as a zero step in `range()` |
+| `ArithmeticError` | Integer overflow or division by zero |
+| `EntityNotFound` | A property of a node this query deleted |
+| `SemanticError` | The rest: reserved properties, bad signatures, ACL validation, bad element ids |
 
 A read pattern using an undeclared node label or relationship type produces no
 matches. `OPTIONAL MATCH` preserves the input row with nulls for newly introduced

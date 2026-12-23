@@ -877,7 +877,6 @@ fn skip_and_limit_take_any_constant_expression_and_never_read_the_graph() {
         for e in [
             "x",
             "count(*)",
-            "toInteger(rand() * 3)",
             "CASE WHEN (:Item {name:'a'})-[:NEXT]-(:Item) THEN 1 ELSE 2 END",
             "CASE WHEN exists((:Item)-[:NEXT]->()) THEN 1 ELSE 2 END",
             "CASE WHEN EXISTS { (:Item) } THEN 1 ELSE 2 END",

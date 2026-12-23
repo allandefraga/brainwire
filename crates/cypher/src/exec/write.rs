@@ -3,7 +3,7 @@
 use super::eval::eval;
 use super::plan::*;
 use super::run::{Env, Flow, Row};
-use super::val::Val;
+use super::val::{PathVal, Val};
 use super::*;
 use brainwire_store::graph as store;
 
@@ -91,6 +91,27 @@ fn apply_rows(
         } => {
             let mut out = vec![];
             for mut row in rows {
+                if let ([node], []) = (&pattern.nodes[..], &pattern.rels[..]) {
+                    let found = existing(txn, env, node, &row)?;
+                    if !found.is_empty() {
+                        for id in found {
+                            let mut row = row.clone();
+                            row[node.slot] = Val::Node(id);
+                            if let Some(path) = pattern.path {
+                                row[path] = Val::Path(Box::new(PathVal {
+                                    nodes: vec![id],
+                                    rels: vec![],
+                                }));
+                            }
+                            if !on_match.is_empty() {
+                                *wrote |= set_items(txn, env, on_match, &row, &mut overlay)?;
+                            }
+                            env.budget.row(&row)?;
+                            out.push(row);
+                        }
+                        continue;
+                    }
+                }
                 let track = !on_create.is_empty() || !on_match.is_empty();
                 let created =
                     write_pattern(txn, env, pattern, &mut row, false, track, &mut overlay)?;
@@ -228,11 +249,6 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
             Value::Temporal(t) => t.to_string().into(),
         }
     }
-    if props.is_empty() {
-        return Err(semantic(
-            "MERGE of a node without entity_id needs at least one property",
-        ));
-    }
     let text = serde_json::to_string(&json(&Value::Map(props.clone())))
         .map_err(|e| semantic(e.to_string()))?;
     if text.len() > 1000 {
@@ -241,6 +257,46 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
         ));
     }
     Ok(format!("~{text}"))
+}
+
+/// The nodes a MERGE without an `entity_id` finds: all those with its label and properties. One
+/// that an earlier MERGE of the same properties created is found by its id, and ends the search.
+fn existing(
+    txn: &Txn<'_>,
+    env: &Env<'_>,
+    node: &WriteNode,
+    row: &Row,
+) -> Result<Vec<NodeId>, ExecError> {
+    let Some(find) = &node.find else {
+        return Ok(vec![]);
+    };
+    let ctx = env_ctx(env, txn);
+    let ty = node
+        .label
+        .as_deref()
+        .and_then(|label| env.catalog.node_type(label))
+        .expect("validated label");
+    let values = props(env, txn, row, &node.props)?;
+    for id in store::find_by_entity_id(txn, &derived_entity_id(&values)?, Some(ty.id))? {
+        let same = values.iter().try_fold(true, |same, (name, want)| {
+            Ok::<_, ExecError>(same && graph::node_property(&ctx, id, name)? == *want)
+        })?;
+        if same {
+            return Ok(vec![id]);
+        }
+    }
+    let mut found = vec![];
+    let result = super::run::run_match(&ctx, find, row.clone(), &mut |row| {
+        if let Val::Node(id) = row[node.slot] {
+            ctx.budget.charge(std::mem::size_of::<NodeId>())?;
+            found.push(id);
+        }
+        Ok(())
+    });
+    match result {
+        Err(Flow::Error(error)) => Err(error),
+        _ => Ok(found),
+    }
 }
 
 fn generated_entity_id() -> String {
@@ -275,6 +331,12 @@ fn write_pattern(
             }
             continue;
         }
+        // In a longer pattern each node is found on its own: the one written first.
+        if let Some(id) = existing(txn, env, node, row)?.into_iter().min() {
+            row[node.slot] = Val::Node(id);
+            ids.push(id);
+            continue;
+        }
         let label = node.label.as_deref().expect("planned label");
         let ty = env.catalog.node_type(label).expect("validated label");
         let mut values = props(env, txn, row, &node.props)?;
@@ -282,7 +344,15 @@ fn write_pattern(
             Some(Value::Str(entity_id)) => entity_id,
             Some(_) => return Err(semantic("entity_id needs a string")),
             None if create => generated_entity_id(),
-            None => derived_entity_id(&values)?,
+            // The id is taken when the node an earlier MERGE created changed since.
+            None => {
+                let derived = derived_entity_id(&values)?;
+                if store::find_by_entity_id(txn, &derived, Some(ty.id))?.is_empty() {
+                    derived
+                } else {
+                    generated_entity_id()
+                }
+            }
         };
         // A plain MERGE needs no existence probe: merge_node upserts.
         let exists =

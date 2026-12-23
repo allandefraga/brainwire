@@ -104,7 +104,8 @@ impl Planner<'_, '_, '_> {
                 rel: rel_slot,
                 rel_list: rel.length.is_some(),
                 path,
-                no_matching_types: !rel.types.is_empty() && types.is_empty(),
+                no_matching_types: (!rel.types.is_empty() && types.is_empty())
+                    || max.is_some_and(|max| max < min),
                 types,
                 direction: rel.direction,
                 rel_props: rel.props.clone(),

@@ -2007,7 +2007,7 @@ mod tests {
         for function in ["head", "last", "tail", "reverse"] {
             assert!(matches!(
                 execute(&db, &format!("RETURN {function}(1)"), &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ));
         }
     }
@@ -2118,7 +2118,7 @@ mod tests {
         );
         assert!(matches!(
             eval::eval(&invalid, &list_row, &ctx),
-            Err(ExecError::Semantic(_))
+            Err(ExecError::Statement { .. })
         ));
         let large = Expr::Index(
             Box::new(Expr::Var("doc".into())),

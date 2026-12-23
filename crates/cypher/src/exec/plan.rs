@@ -14,6 +14,10 @@ fn unsupported(s: impl Into<String>) -> ExecError {
     ExecError::Unsupported(s.into())
 }
 
+fn has_param(e: &Expr) -> bool {
+    matches!(e, Expr::Param(_)) || e.children().iter().any(|child| has_param(child))
+}
+
 /// One slot per variable name; rows are `Vec<Val>` indexed by slot.
 #[derive(Default)]
 pub(crate) struct Vars {
@@ -47,6 +51,8 @@ pub(super) enum Kind {
     /// A variable-length relationship variable: a list of relationships.
     RelList,
     Path,
+    /// A literal or a map: never a node, a relationship or a path.
+    Value,
     Any,
 }
 
@@ -301,6 +307,8 @@ pub(super) struct WriteNode {
     pub bound: bool,
     pub label: Option<String>,
     pub props: Vec<(String, Expr)>,
+    /// MERGE without an `entity_id`: how to find the nodes that already have these properties.
+    pub find: Option<MatchPlan>,
 }
 
 pub(super) struct WriteRel {
@@ -474,6 +482,45 @@ fn local_vars(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// Why an expression reads something its variable can never have: a property of a path, or the
+/// `type()` of a node.
+fn wrong_kind(e: &Expr, scope: &Scope, locals: &[String]) -> Option<String> {
+    let kind = |e: &Expr| match e {
+        Expr::Var(name) if !locals.contains(name) => match scope.get(name)? {
+            Kind::Node => Some((name.clone(), "node")),
+            Kind::Rel => Some((name.clone(), "relationship")),
+            Kind::RelList => Some((name.clone(), "list of relationships")),
+            Kind::Path => Some((name.clone(), "path")),
+            Kind::Value | Kind::Any => None,
+        },
+        _ => None,
+    };
+    match e {
+        Expr::Prop(base, _) => {
+            if let Some((name, what @ ("path" | "list of relationships"))) = kind(base) {
+                return Some(format!("{name} is a {what}, which has no properties"));
+            }
+        }
+        Expr::Call { name, args, .. } => {
+            let takes = match name.as_str() {
+                "type" | "startnode" | "endnode" => "relationship",
+                "labels" => "node",
+                "length" | "nodes" | "relationships" => "path",
+                _ => "",
+            };
+            if let Some((var, what)) = args.first().and_then(kind) {
+                if !takes.is_empty() && what != takes {
+                    return Some(format!("{name}() takes a {takes}, and {var} is a {what}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    e.children()
+        .iter()
+        .find_map(|child| wrong_kind(child, scope, locals))
+}
+
 fn conjuncts(expr: Expr, out: &mut Vec<Expr>) {
     match expr {
         Expr::And(a, b) => {
@@ -585,6 +632,9 @@ impl Planner<'_, '_, '_> {
                 self.vars.free.extend(at.map(|at| (at, name)));
             }
         }
+        if let Some(why) = wrong_kind(e, scope, &locals) {
+            return Err(semantic(why));
+        }
         if !aggregates && e.has_aggregate() {
             return Err(unsupported(
                 "aggregates are only supported in WITH and RETURN items",
@@ -606,12 +656,29 @@ impl Planner<'_, '_, '_> {
         free_vars(e, &mut free);
         let mut locals = vec![];
         local_vars(e, &mut locals);
-        if free.is_empty() && locals.is_empty() && !e.has_aggregate() && !e.reads_graph() {
-            let value = eval::eval(e, &[], self.ctx)?;
-            if boolean {
-                eval::boolean(value)?;
-            }
-            return Ok(());
+        // A predicate over a constant list is cheap to judge here; other expressions with
+        // names of their own can build large lists, and wait for their row.
+        let constant = locals.is_empty() || matches!(e, Expr::Quantifier { .. });
+        if free.is_empty() && constant && !e.has_aggregate() && !e.reads_graph() {
+            let ctx = Context {
+                vars: &self.vars,
+                ..*self.ctx
+            };
+            let checked = eval::eval(e, &[], &ctx).and_then(|value| {
+                if boolean {
+                    eval::boolean(value).map(drop)
+                } else {
+                    Ok(())
+                }
+            });
+            // The text alone is wrong, unless a parameter brought the value.
+            return checked.map_err(|error| match error {
+                ExecError::Statement {
+                    code: TYPE,
+                    message,
+                } if !has_param(e) => semantic(message),
+                error => error,
+            });
         }
         let operands_boolean = matches!(
             e,
@@ -788,7 +855,8 @@ impl Planner<'_, '_, '_> {
                             )));
                         }
                     } else {
-                        procedures::validate(name, args, &yields, self.ctx)?;
+                        procedures::validate(name, args, &yields, self.ctx)
+                            .map_err(ExecError::from_procedure)?;
                     }
                     let mut slots = vec![];
                     for item in &yields {
@@ -1178,10 +1246,27 @@ impl Planner<'_, '_, '_> {
                 Some(var) => planner.vars.add(var),
                 None => planner.hidden("n"),
             };
+            let find =
+                if !create && !bound && !pat.props.iter().any(|(name, _)| name == "entity_id") {
+                    let start = NodePat {
+                        var: Some(planner.slot_name(slot)),
+                        ..pat.clone()
+                    };
+                    let pattern = Pattern {
+                        path: None,
+                        shortest: None,
+                        start,
+                        hops: vec![],
+                    };
+                    Some(planner.match_clause(false, &[pattern], None, &mut scope.clone())?)
+                } else {
+                    None
+                };
             if let Some(var) = &pat.var {
                 scope.insert(var.clone(), Kind::Node);
             }
             Ok(WriteNode {
+                find,
                 slot,
                 bound,
                 label: pat.labels.first().cloned(),
@@ -1252,7 +1337,7 @@ impl Planner<'_, '_, '_> {
                 .keys()
                 .filter(|k| !k.starts_with(' ') && !self.outer.contains_key(*k))
                 .collect();
-            if visible.is_empty() && self.outer.is_empty() {
+            if is_return && visible.is_empty() && self.outer.is_empty() {
                 return Err(semantic("RETURN * needs variables in scope"));
             }
             for name in visible {
@@ -1289,6 +1374,9 @@ impl Planner<'_, '_, '_> {
         for item in &items {
             let kind = match &item.expr {
                 Expr::Var(v) => scope.get(v).copied().unwrap_or(Kind::Any),
+                Expr::Literal(Value::Null) => Kind::Any,
+                Expr::Literal(_) | Expr::Map(_) => Kind::Value,
+                Expr::List(_) if !item.expr.has_aggregate() => Kind::Value,
                 _ => Kind::Any,
             };
             let slot = self.vars.add(item.name());
@@ -1317,6 +1405,17 @@ impl Planner<'_, '_, '_> {
             }
             aggregate = Some(AggPlan { keys, aggs });
         }
+        // Past an aggregate or DISTINCT only the columns are left. An expression may still spell
+        // out what a column holds: `WITH a.name AS name, count(*) AS n ORDER BY a.name + 'x'`.
+        let columns_for = |expr: &Expr| {
+            (aggregating || projection.distinct).then(|| {
+                let grouping = Grouping {
+                    projected: true,
+                    ..Grouping::new(&items, scope)
+                };
+                name_columns(expr.clone(), &grouping)
+            })
+        };
         let mut order = vec![];
         for sort in &projection.order {
             // An ORDER BY expression equal to an item sorts by that column.
@@ -1337,10 +1436,13 @@ impl Planner<'_, '_, '_> {
                     };
                     self.extract_aggregates(sort.expr.clone(), &mut agg.aggs, &grouping)?
                 }
-                None => {
-                    self.expr(&sort.expr, &order_scope, false)?;
-                    sort.expr.clone()
-                }
+                None => match self.expr(&sort.expr, &order_scope, false) {
+                    Ok(()) => sort.expr.clone(),
+                    Err(e) => match columns_for(&sort.expr).transpose()? {
+                        Some(named) if self.expr(&named, &order_scope, false).is_ok() => named,
+                        _ => return Err(e),
+                    },
+                },
             };
             if aggregating {
                 let mut free = BTreeSet::new();
@@ -1358,11 +1460,19 @@ impl Planner<'_, '_, '_> {
         }
         let skip = self.row_count(projection.skip.as_ref(), "SKIP")?;
         let limit = self.row_count(projection.limit.as_ref(), "LIMIT")?;
+        let mut where_ = projection.where_.clone();
         if let Some(predicate) = &projection.where_ {
             for (k, v) in &self.outer {
                 order_scope.entry(k.clone()).or_insert(*v);
             }
-            self.predicate(predicate, &order_scope)?;
+            if let Err(e) = self.predicate(predicate, &order_scope) {
+                match columns_for(predicate).transpose()? {
+                    Some(named) if self.predicate(&named, &order_scope).is_ok() => {
+                        where_ = Some(named)
+                    }
+                    _ => return Err(e),
+                }
+            }
         }
         let columns: Vec<String> = items.iter().map(|i| i.name().to_string()).collect();
         let outputs = plan_items.iter().map(|(_, slot)| *slot).collect();
@@ -1381,7 +1491,7 @@ impl Planner<'_, '_, '_> {
                 order,
                 skip,
                 limit,
-                where_: projection.where_.clone(),
+                where_,
                 presorted: false,
             },
             next,
@@ -1391,14 +1501,14 @@ impl Planner<'_, '_, '_> {
     }
 
     /// SKIP or LIMIT, computed here once: it may use constants, parameters and functions of
-    /// them, never a row, an aggregate, chance or the graph.
+    /// them, never a row, an aggregate or the graph.
     fn row_count(&mut self, e: Option<&Expr>, what: &str) -> Result<Option<Expr>, ExecError> {
         let Some(e) = e else {
             return Ok(None);
         };
         if !row_independent(e) {
             return Err(semantic(format!(
-                "{what} must be row-independent: only constants, parameters and functions of them, no variable, aggregate, random value, pattern or subquery"
+                "{what} must be row-independent: only constants, parameters and functions of them, no variable, aggregate, pattern or subquery"
             )));
         }
         self.expr(e, &Scope::new(), false)?;
@@ -1615,6 +1725,8 @@ impl Planner<'_, '_, '_> {
                 |name: &Option<String>, kind: Kind, scope: &mut Scope| -> Result<(), ExecError> {
                     if let Some(name) = name {
                         match scope.get(name) {
+                            // A list of relationships may be bound to `[r*]`.
+                            Some(Kind::Value) if kind == Kind::RelList => {}
                             Some(existing) if *existing != kind && *existing != Kind::Any => {
                                 return Err(semantic(format!(
                                     "{name} is already bound as a different kind"
@@ -1850,9 +1962,6 @@ impl Planner<'_, '_, '_> {
             let node = chain[target];
             let to_bound = is_bound(node, bound);
             let rel_bound = rel.var.as_ref().is_some_and(|v| before.contains_key(v));
-            if rel_bound && rel.length.is_some() {
-                return Err(unsupported("a bound variable-length relationship"));
-            }
             steps.push(Step {
                 kind: StepKind::Expand(Expand {
                     from,
@@ -2149,7 +2258,15 @@ pub(super) fn step_binds(step: &Step) -> Vec<usize> {
 pub(super) fn row_independent(e: &Expr) -> bool {
     let mut free = BTreeSet::new();
     free_vars(e, &mut free);
-    free.is_empty() && !e.reads_graph() && !e.has_aggregate() && !e.is_random()
+    free.is_empty() && !e.reads_graph() && !e.has_aggregate()
+}
+
+/// `expr` with each part that a column holds replaced by that column.
+fn name_columns(expr: Expr, grouping: &Grouping<'_>) -> Result<Expr, ExecError> {
+    match grouping.key(&expr) {
+        Some(name) => Ok(Expr::Var(name)),
+        None => map_children(expr, &mut |child| name_columns(child, grouping)),
+    }
 }
 
 /// What an expression next to an aggregate may read: the grouping keys and its own loop

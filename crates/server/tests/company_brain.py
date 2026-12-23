@@ -117,7 +117,7 @@ def verify_memory_acl_failure(graph, record):
             remember(graph, "project-release", "Incomplete memory", "Discard this write.",
                      "Synthetic notes", "https://example.invalid/rollback", allow=["reader"])
         except Neo4jError as error:
-            assert error.code == "Neo.ClientError.Statement.SemanticError", error
+            assert error.code == "Neo.ClientError.Statement.EntityNotFound", error
             assert "node not found" in str(error)
         else:
             raise AssertionError("memory write committed after its ACL procedure failed")

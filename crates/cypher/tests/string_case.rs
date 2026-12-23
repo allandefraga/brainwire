@@ -66,7 +66,7 @@ fn arity_types_names_and_zero_rows_are_validated() {
         assert!(
             matches!(
                 execute(&db, query, &BTreeMap::new()),
-                Err(ExecError::Semantic(_))
+                Err(ExecError::Statement { .. })
             ),
             "{query}"
         );
@@ -130,7 +130,7 @@ fn indexed_set_overwrite_and_reopen() {
 #[test]
 fn later_row_type_error_rolls_back_all_writes() {
     let (_dir, db) = setup();
-    assert!(matches!(execute(&db, "UNWIND [{id: 'one', name: 'OK'}, {id: 'two', name: 42}] AS x CREATE (c:Customer {entity_id: x.id}) SET c.name = toLower(x.name)", &BTreeMap::new()), Err(ExecError::Semantic(_))));
+    assert!(matches!(execute(&db, "UNWIND [{id: 'one', name: 'OK'}, {id: 'two', name: 42}] AS x CREATE (c:Customer {entity_id: x.id}) SET c.name = toLower(x.name)", &BTreeMap::new()), Err(ExecError::Statement { .. })));
     assert_eq!(
         rows(&db, "MATCH (c:Customer) RETURN count(*)"),
         vec![vec![int(0)]]

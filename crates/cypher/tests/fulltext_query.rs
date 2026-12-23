@@ -321,7 +321,10 @@ fn refusals_are_stable_and_read_nothing() {
     );
     let semantic =
         |index: &str, q: &str, options: &str, message: &str| match refuse(index, q, options) {
-            ExecError::Semantic(m) => assert_eq!(m, message, "{q} {options}"),
+            ExecError::Statement {
+                code: "Neo.ClientError.Statement.SemanticError",
+                message: m,
+            } => assert_eq!(m, message, "{q} {options}"),
             other => panic!("{q} {options}: {other:?}"),
         };
     let many: Vec<String> = (0..33).map(|i| format!("t{i}")).collect();

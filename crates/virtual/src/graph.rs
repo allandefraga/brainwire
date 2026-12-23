@@ -497,6 +497,7 @@ pub(crate) fn exec(e: ExecError) -> VirtualError {
         | ExecError::MemoryPoolExhausted { .. }
         | ExecError::ListTooLarge { .. }
         | ExecError::ProcessMemoryLimit { .. }) => VirtualError::Memory(e),
+        e @ ExecError::Statement { .. } => VirtualError::Procedure(e),
         e => VirtualError::Semantic(e.to_string()),
     }
 }
@@ -1134,6 +1135,9 @@ fn translate_error(e: TranslateError) -> VirtualError {
             construct: construct.into(),
         },
         TranslateError::Semantic(m) => VirtualError::Semantic(m),
+        TranslateError::MissingParameter(p) => {
+            VirtualError::Procedure(ExecError::ParameterMissing(p))
+        }
     }
 }
 
