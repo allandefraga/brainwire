@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use brainwire_store::db::MAX_FULLTEXT_BUILD_THREADS;
 use serde::Deserialize;
@@ -463,19 +464,19 @@ struct FileServerSection {
 #[serde(deny_unknown_fields)]
 struct FileMemorySection {
     #[serde(default)]
-    cache: Option<ByteSize>,
+    cache: Option<Amount>,
     #[serde(default)]
-    memtables: Option<ByteSize>,
+    memtables: Option<Amount>,
     #[serde(default)]
-    query: Option<ByteSize>,
+    query: Option<Amount>,
     #[serde(default)]
-    ingress: Option<ByteSize>,
+    ingress: Option<Amount>,
     #[serde(default)]
-    limit: Option<ByteSize>,
+    limit: Option<Amount>,
     #[serde(default, rename = "virtual")]
-    virtual_graphs: Option<ByteSize>,
+    virtual_graphs: Option<Amount>,
     #[serde(default)]
-    total: Option<ByteSize>,
+    total: Option<Amount>,
 }
 
 /// Looks for `brainwire.toml` in `cwd`, for the implicit lookup `load` itself
@@ -529,11 +530,17 @@ fn load_with_limit(
             );
         }
     }
+    let mut shares = Shares::new();
     if let Some(path) = path {
-        apply_file(path, &mut config, &mut sources)?;
+        apply_file(path, &mut config, &mut sources, &mut shares)?;
     }
-    apply_env(env, &mut config, &mut sources)?;
+    apply_env(env, &mut config, &mut sources, &mut shares)?;
+    let detected = limit.as_ref().map(|limit| limit.bytes);
+    resolve_shares(&mut config, &shares, detected)?;
     split_total(&mut config, &mut sources)?;
+    if !shares.is_empty() && config.memory.total.0 == 0 {
+        shares_fit(&config, detected)?;
+    }
     if let Some(limit) = &limit {
         if limit.bytes < 256 << 20 && matches!(sources["memory.cache"], Source::Detected(_)) {
             return Err(ConfigError::Invalid(format!(
@@ -618,10 +625,140 @@ fn split_total(
     Ok(())
 }
 
+/// A memory budget as written: a size, or a percentage of the memory there is.
+#[derive(Debug, Clone, Copy)]
+enum Amount {
+    Size(ByteSize),
+    Percent(f64),
+}
+
+/// The budgets given as a percentage, until [`resolve_shares`] makes them sizes.
+type Shares = BTreeMap<&'static str, f64>;
+
+impl FromStr for Amount {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let Some(number) = text.trim().strip_suffix('%') else {
+            return text
+                .parse()
+                .map(Amount::Size)
+                .map_err(|e: crate::size::ParseByteSizeError| e.to_string());
+        };
+        match number.trim().parse::<f64>() {
+            Ok(percent) if percent > 0.0 && percent <= 100.0 => Ok(Amount::Percent(percent)),
+            _ => Err(format!(
+                "invalid percentage {text:?}: expected more than 0% and at most 100%"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written {
+            Bytes(u64),
+            Text(String),
+        }
+        match Written::deserialize(deserializer)? {
+            Written::Bytes(bytes) => Ok(Amount::Size(ByteSize(bytes))),
+            Written::Text(text) => text.parse().map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+fn parse_amount(value: &str, key: &str) -> Result<Amount, ConfigError> {
+    value.parse().map_err(|message| ConfigError::BadValue {
+        key: key.to_string(),
+        message,
+    })
+}
+
+fn set_memory(slot: &mut ByteSize, key: &'static str, amount: Amount, shares: &mut Shares) {
+    match amount {
+        Amount::Size(size) => {
+            *slot = size;
+            shares.remove(key); // the environment overrides a percentage of the file
+        }
+        Amount::Percent(percent) => {
+            shares.insert(key, percent);
+        }
+    }
+}
+
+/// Percentages become whole MiB of `memory.total` when it is set, else of the memory
+/// detected; `memory.total` itself is always of the memory detected.
+fn resolve_shares(
+    config: &mut Config,
+    shares: &Shares,
+    detected: Option<u64>,
+) -> Result<(), ConfigError> {
+    let m = &mut config.memory;
+    let part = |key: &str, base: Option<u64>| -> Result<Option<ByteSize>, ConfigError> {
+        let Some(percent) = shares.get(key) else {
+            return Ok(None);
+        };
+        let base = base.ok_or_else(|| ConfigError::BadValue {
+            key: key.to_string(),
+            message: "no memory limit was detected to take a percentage of; set memory.total \
+                      or a size"
+                .into(),
+        })?;
+        Ok(Some(ByteSize(
+            ((base as f64 * percent / 100.0) as u64) >> 20 << 20,
+        )))
+    };
+    if let Some(size) = part("memory.total", detected)? {
+        m.total = size;
+    }
+    let base = (m.total.0 != 0).then_some(m.total.0).or(detected);
+    for (key, slot) in [
+        ("memory.cache", &mut m.cache),
+        ("memory.memtables", &mut m.memtables),
+        ("memory.query", &mut m.query),
+        ("memory.ingress", &mut m.ingress),
+        ("memory.virtual", &mut m.virtual_graphs),
+        ("memory.limit", &mut m.limit),
+    ] {
+        if let Some(size) = part(key, base)? {
+            *slot = size;
+        }
+    }
+    Ok(())
+}
+
+/// Percentages divide the memory there is, so a division that cannot work is refused
+/// ([`split_total`] does it for those of `memory.total`).
+/// Sizes that do not fit are only warned about ([`memory_overcommit_warning`]).
+fn shares_fit(config: &Config, detected: Option<u64>) -> Result<(), ConfigError> {
+    let m = &config.memory;
+    let room = [m.limit.0, detected.unwrap_or(0)]
+        .into_iter()
+        .filter(|bytes| *bytes != 0)
+        .min()
+        .unwrap_or(u64::MAX);
+    let sum = [m.cache.0, m.query.0, m.ingress.0, m.virtual_graphs.0]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+    if sum > room {
+        return Err(ConfigError::Invalid(format!(
+            "memory.cache, memory.query, memory.ingress and memory.virtual add up to {} MiB, \
+             more than the {} MiB the server may use (memory.limit, or the memory detected \
+             when it is lower); lower the percentages",
+            sum >> 20,
+            room >> 20
+        )));
+    }
+    Ok(())
+}
+
 fn apply_file(
     path: &Path,
     config: &mut Config,
     sources: &mut BTreeMap<&'static str, Source>,
+    shares: &mut Shares,
 ) -> Result<(), ConfigError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
@@ -756,23 +893,23 @@ fn apply_file(
         sources.insert("server.request_ledger", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.cache {
-        config.memory.cache = v;
+        set_memory(&mut config.memory.cache, "memory.cache", v, shares);
         sources.insert("memory.cache", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.memtables {
-        config.memory.memtables = v;
+        set_memory(&mut config.memory.memtables, "memory.memtables", v, shares);
         sources.insert("memory.memtables", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.query {
-        config.memory.query = v;
+        set_memory(&mut config.memory.query, "memory.query", v, shares);
         sources.insert("memory.query", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.ingress {
-        config.memory.ingress = v;
+        set_memory(&mut config.memory.ingress, "memory.ingress", v, shares);
         sources.insert("memory.ingress", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.limit {
-        config.memory.limit = v;
+        set_memory(&mut config.memory.limit, "memory.limit", v, shares);
         sources.insert("memory.limit", Source::File(path.to_path_buf()));
     }
     for (name, value) in &file.housekeeping {
@@ -793,11 +930,16 @@ fn apply_file(
         sources.insert(key, Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.virtual_graphs {
-        config.memory.virtual_graphs = v;
+        set_memory(
+            &mut config.memory.virtual_graphs,
+            "memory.virtual",
+            v,
+            shares,
+        );
         sources.insert("memory.virtual", Source::File(path.to_path_buf()));
     }
     if let Some(v) = file.memory.total {
-        config.memory.total = v;
+        set_memory(&mut config.memory.total, "memory.total", v, shares);
         sources.insert("memory.total", Source::File(path.to_path_buf()));
     }
 
@@ -808,6 +950,7 @@ fn apply_env(
     env: &BTreeMap<String, String>,
     config: &mut Config,
     sources: &mut BTreeMap<&'static str, Source>,
+    shares: &mut Shares,
 ) -> Result<(), ConfigError> {
     let var = env_var_name("server.listen");
     if let Some(v) = env.get(&var) {
@@ -1023,31 +1166,56 @@ fn apply_env(
 
     let var = env_var_name("memory.cache");
     if let Some(v) = env.get(&var) {
-        config.memory.cache = parse_byte_size(v, "memory.cache")?;
+        set_memory(
+            &mut config.memory.cache,
+            "memory.cache",
+            parse_amount(v, "memory.cache")?,
+            shares,
+        );
         sources.insert("memory.cache", Source::Env(var));
     }
 
     let var = env_var_name("memory.memtables");
     if let Some(v) = env.get(&var) {
-        config.memory.memtables = parse_byte_size(v, "memory.memtables")?;
+        set_memory(
+            &mut config.memory.memtables,
+            "memory.memtables",
+            parse_amount(v, "memory.memtables")?,
+            shares,
+        );
         sources.insert("memory.memtables", Source::Env(var));
     }
 
     let var = env_var_name("memory.query");
     if let Some(v) = env.get(&var) {
-        config.memory.query = parse_byte_size(v, "memory.query")?;
+        set_memory(
+            &mut config.memory.query,
+            "memory.query",
+            parse_amount(v, "memory.query")?,
+            shares,
+        );
         sources.insert("memory.query", Source::Env(var));
     }
 
     let var = env_var_name("memory.ingress");
     if let Some(v) = env.get(&var) {
-        config.memory.ingress = parse_byte_size(v, "memory.ingress")?;
+        set_memory(
+            &mut config.memory.ingress,
+            "memory.ingress",
+            parse_amount(v, "memory.ingress")?,
+            shares,
+        );
         sources.insert("memory.ingress", Source::Env(var));
     }
 
     let var = env_var_name("memory.limit");
     if let Some(v) = env.get(&var) {
-        config.memory.limit = parse_byte_size(v, "memory.limit")?;
+        set_memory(
+            &mut config.memory.limit,
+            "memory.limit",
+            parse_amount(v, "memory.limit")?,
+            shares,
+        );
         sources.insert("memory.limit", Source::Env(var));
     }
     for key in KEYS.iter().filter(|k| k.starts_with("housekeeping.")) {
@@ -1060,12 +1228,22 @@ fn apply_env(
 
     let var = env_var_name("memory.virtual");
     if let Some(v) = env.get(&var) {
-        config.memory.virtual_graphs = parse_byte_size(v, "memory.virtual")?;
+        set_memory(
+            &mut config.memory.virtual_graphs,
+            "memory.virtual",
+            parse_amount(v, "memory.virtual")?,
+            shares,
+        );
         sources.insert("memory.virtual", Source::Env(var));
     }
     let var = env_var_name("memory.total");
     if let Some(v) = env.get(&var) {
-        config.memory.total = parse_byte_size(v, "memory.total")?;
+        set_memory(
+            &mut config.memory.total,
+            "memory.total",
+            parse_amount(v, "memory.total")?,
+            shares,
+        );
         sources.insert("memory.total", Source::Env(var));
     }
 
@@ -1286,6 +1464,7 @@ pub fn default_file() -> String {
          \n\
          [memory]\n\
          # Leave these unset for detected host/container defaults. Commented values are legacy examples, not detected defaults.\n\
+         # Each may also be a percentage of `total`, else of the detected memory: \"40%\".\n\
          # RocksDB block cache. The memtables below are charged inside it.\n\
          # cache = \"{cache}\"\n\
          # Total memtable budget across all open databases, charged inside `cache`.\n\
@@ -1783,6 +1962,85 @@ mod tests {
 
     /// One knob for the whole process: every budget is a share of `memory.total`, the RSS
     /// guard refuses new queries at 90% of it, and an explicit key still wins.
+    #[test]
+    fn a_memory_budget_may_be_a_percentage() {
+        let load = |file: Option<&str>, vars: &[(&str, &str)], bytes: Option<u64>| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("brainwire.toml");
+            std::fs::write(&path, file.unwrap_or_default()).unwrap();
+            load_with_limit(file.map(|_| &*path), &env(vars), bytes.and_then(limit))
+        };
+        let mib = |size: ByteSize| size.0 >> 20;
+        let three = Some(3 << 30);
+
+        // Of the detected memory, in whole MiB; what is not set keeps its default.
+        let got = load(
+            None,
+            &[
+                ("BRAINWIRE_MEMORY_CACHE", "40%"),
+                ("BRAINWIRE_MEMORY_QUERY", " 12.5 % "),
+            ],
+            three,
+        )
+        .unwrap();
+        assert_eq!(mib(got.config.memory.cache), 1228);
+        assert_eq!(mib(got.config.memory.query), 384);
+        assert_eq!(mib(got.config.memory.ingress), 384);
+        assert_eq!(
+            got.sources["memory.cache"],
+            Source::Env("BRAINWIRE_MEMORY_CACHE".into())
+        );
+
+        // Of memory.total when there is one, itself a percentage of the detected memory.
+        let file = "[memory]\ntotal = \"50%\"\ncache = \"50%\"\nquery = 134217728\n";
+        let got = load(Some(file), &[], Some(4 << 30)).unwrap();
+        assert_eq!(mib(got.config.memory.total), 2048);
+        assert_eq!(mib(got.config.memory.cache), 1024);
+        assert_eq!(mib(got.config.memory.query), 128);
+        // The environment wins over the file, whichever of the two is a percentage.
+        let vars = [("BRAINWIRE_MEMORY_CACHE", "300MiB")];
+        let got = load(Some(file), &vars, Some(4 << 30)).unwrap();
+        assert_eq!(mib(got.config.memory.cache), 300);
+        let vars = [("BRAINWIRE_MEMORY_QUERY", "10%")];
+        let got = load(Some(file), &vars, Some(4 << 30)).unwrap();
+        assert_eq!(mib(got.config.memory.query), 204);
+
+        for (name, value, bytes, message) in [
+            ("BRAINWIRE_MEMORY_CACHE", "0%", three, "invalid percentage"),
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "101%",
+                three,
+                "invalid percentage",
+            ),
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "NaN%",
+                three,
+                "invalid percentage",
+            ),
+            ("BRAINWIRE_MEMORY_CACHE", "x%", three, "invalid percentage"),
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "40%",
+                None,
+                "no memory limit was detected",
+            ),
+            // 70 + 12.5 + 12.5 is more than the 90% new queries are admitted under.
+            (
+                "BRAINWIRE_MEMORY_CACHE",
+                "70%",
+                three,
+                "lower the percentages",
+            ),
+        ] {
+            let error = load(None, &[(name, value)], bytes).unwrap_err().to_string();
+            assert!(error.contains(message), "{value}: {error}");
+        }
+        let error = load(Some("[memory]\ncache = \"140%\"\n"), &[], three).unwrap_err();
+        assert!(error.to_string().contains("invalid percentage"), "{error}");
+    }
+
     #[test]
     fn a_memory_total_splits_into_every_budget_unless_one_is_set() {
         let loaded = load_with_limit(

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Memory budgets as percentages.** `memory.cache`, `query`, `ingress`, `memtables`,
+  `virtual`, `limit` and `total` also take a percentage (`BRAINWIRE_MEMORY_CACHE=40%`) of
+  `memory.total`, else of the memory detected, so one setting fits a container of any size.
+
 ## 0.45.0
 
 - **Behaviour change: comparisons chain.** `a < b < c` means `a < b AND b < c`, as in

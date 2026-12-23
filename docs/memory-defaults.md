@@ -49,6 +49,20 @@ for a minimum 64 MiB cache and positive query budgets still applies.
 If neither host memory nor cgroup bounds can be detected, legacy fixed defaults
 remain; inspect `config show` and configure explicit budgets on unsupported hosts.
 
+**Any memory budget may be a percentage** instead of a size: `cache = "40%"` in the
+file, or `BRAINWIRE_MEMORY_CACHE=40%`. It is taken from `memory.total` when that is
+set, else from the detected memory, and rounded down to a whole MiB, so the same
+setting fits a container of any size. `memory.total` itself is a percentage of the
+detected memory. The server refuses to start when a value is not above 0% and up to
+100%, when no memory was detected, and when cache + query + ingress + virtual come to
+more than `memory.limit` (with `memory.total`: more than it). `config show` prints the
+resulting sizes.
+
+```sh
+docker run --memory 3g --env BRAINWIRE_MEMORY_CACHE=40% \
+  --env BRAINWIRE_MEMORY_QUERY=25% ...   # 1228 MiB and 768 MiB
+```
+
 `memory.total` (`BRAINWIRE_MEMORY_TOTAL`) is the one-knob alternative to
 detection: every budget left unset becomes a share of it (cache 1/4,
 memtables 1/16 up to 256 MiB, query 1/8, ingress 1/8 at most 512 MiB, virtual 1/4, limit
