@@ -29,9 +29,17 @@ const STALL_GRACE: Duration = Duration::from_millis(20);
 const PROCESS_GRACE: Duration = Duration::from_millis(2_500);
 /// A query is heavy once it holds more than `1 / HEAVY_SHARE` of the pool.
 const HEAVY_SHARE: usize = 8;
-/// Heavy autocommit reads that run at once; the light ones keep flowing beside them.
-// ponytail: fixed; a setting if a large pool turns out to want more.
+/// Heavy autocommit reads that run at once, at least; the light ones keep flowing beside them.
 const HEAVY_SLOTS: usize = 2;
+/// One slot for each of these in the pool and for every two CPUs, up to `MAX_HEAVY_SLOTS`.
+const HEAVY_SLOT_BYTES: usize = 256 << 20;
+const MAX_HEAVY_SLOTS: usize = 8;
+
+fn heavy_slots(pool_bytes: usize, cpus: usize) -> usize {
+    (pool_bytes / HEAVY_SLOT_BYTES)
+        .min(cpus / 2)
+        .clamp(HEAVY_SLOTS, MAX_HEAVY_SLOTS)
+}
 /// Texts remembered as heavy, so the next run waits for its slot before it holds anything.
 const HEAVY_TEXTS: usize = 1024;
 /// At most one log line about waiting in this time.
@@ -121,7 +129,7 @@ impl Turn {
         if self.slot.load(Ordering::Relaxed) {
             return true;
         }
-        if heavy.running >= HEAVY_SLOTS || !heavy.places.is_empty() {
+        if heavy.running >= self.pool.heavy_slots || !heavy.places.is_empty() {
             return false;
         }
         heavy.running += 1;
@@ -267,6 +275,7 @@ pub struct QueryMemoryPool {
     process_memory: std::sync::OnceLock<(usize, ProcessRss)>,
     shared_admission: std::sync::OnceLock<Arc<brainwire_core::admission::MemoryAdmission>>,
     limit: usize,
+    heavy_slots: usize,
     /// Private embedded budgets must not appear as server-wide pool telemetry.
     observable: bool,
     reserved: AtomicUsize,
@@ -304,6 +313,10 @@ impl QueryMemoryPool {
             process_memory: std::sync::OnceLock::new(),
             shared_admission: std::sync::OnceLock::new(),
             limit: limit_bytes,
+            heavy_slots: heavy_slots(
+                limit_bytes,
+                std::thread::available_parallelism().map_or(1, usize::from),
+            ),
             observable: true,
             reserved: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -655,7 +668,8 @@ impl Reservation {
         let started = Instant::now();
         let result = loop {
             let room = self.pool.reserved.load(Ordering::Relaxed) + need <= self.pool.limit;
-            if heavy.places.first() == Some(&place) && heavy.running < HEAVY_SLOTS && room {
+            if heavy.places.first() == Some(&place) && heavy.running < self.pool.heavy_slots && room
+            {
                 heavy.running += 1;
                 turn.slot.store(true, Ordering::Relaxed);
                 break Ok(());
@@ -2823,6 +2837,19 @@ mod tests {
         assert!(!wait(200));
         drop(rest);
         assert!(wait(200));
+    }
+
+    #[test]
+    fn heavy_slots_follow_the_memory_and_the_cpus() {
+        for (mib, cpus, want) in [
+            (128, 8, 2),
+            (1024, 2, 2),
+            (1024, 8, 4),
+            (8192, 8, 4),
+            (8192, 64, 8),
+        ] {
+            assert_eq!(heavy_slots(mib << 20, cpus), want, "{mib} MiB, {cpus} CPUs");
+        }
     }
 
     #[test]

@@ -704,6 +704,16 @@ pub fn parse_duration(text: &str) -> Res<Temporal> {
     if !eat(s, b'P') || s.is_empty() {
         return Err(wrong());
     }
+    if s.get(4) == Some(&b'-') {
+        let [years, months, days, hours, minutes, seconds, nanos] =
+            duration_as_date(s).ok_or_else(wrong)?;
+        return duration(
+            all * (years * 12 + months),
+            all * days,
+            all * (hours * 3600 + minutes * 60 + seconds),
+            all * nanos,
+        );
+    }
     let mut sum = DurationSum::default();
     // Each unit once and in this order; `T` starts the clock ones.
     const UNITS: [(u8, bool, usize, i64); 7] = [
@@ -754,6 +764,33 @@ pub fn parse_duration(text: &str) -> Res<Temporal> {
         }
     }
     sum.build()
+}
+
+/// The other form of ISO 8601, after the `P`: `2012-02-02T14:37:21.545`, two years, two
+/// months, two days and so on.
+fn duration_as_date(s: &mut &[u8]) -> Option<[i64; 7]> {
+    let mut parts = [0; 7];
+    for (i, (width, after)) in [
+        (4, b'-'),
+        (2, b'-'),
+        (2, b'T'),
+        (2, b':'),
+        (2, b':'),
+        (2, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        parts[i] = digits(s, width)?;
+        if i == 2 && s.is_empty() {
+            return Some(parts);
+        }
+        if after != 0 && !eat(s, after) {
+            return None;
+        }
+    }
+    parts[6] = fraction(s)?;
+    s.is_empty().then_some(parts)
 }
 
 /// Which parts `duration.between` keeps.
@@ -1593,6 +1630,8 @@ mod tests {
             ("-P1DT1S", "P-1DT-1S"),
             ("P0D", "PT0S"),
             ("PT1.000000001S", "PT1.000000001S"),
+            ("P2012-02-02T14:37:21.545", "P2012Y2M2DT14H37M21.545S"),
+            ("-P0001-00-02", "P-1Y-2D"),
         ] {
             assert_eq!(long(text).to_string(), want, "{text}");
             assert_eq!(long(want), long(text), "{text}");
@@ -1608,6 +1647,9 @@ mod tests {
             "P1DT",
             "P99999999999Y",
             "P1DP1D",
+            "P2012-02",
+            "P2012-02-02T14",
+            "P2012-02-02T14:37:21Z",
         ] {
             assert!(parse_duration(text).is_err(), "{text}");
         }

@@ -17,6 +17,13 @@
   container limit, not 1/8: fewer heavy queries are refused in small containers. A host with
   no limit, `memory.total` and explicit budgets keep their values. To keep the old
   split, set `BRAINWIRE_MEMORY_QUERY=12.5%`.
+- **A start warms up by itself.** The server reads the table files once in the background, up
+  to the size of the block cache, so the first queries do not wait for the disk.
+- **More heavy queries at once on a larger server.** Two slots, plus one for each 256 MiB of
+  `memory.query` and every two CPUs, up to eight. It was always two.
+- **`db.memory()` shows the cache size in force.** Near the memory limit the server gives part
+  of the block cache back; the procedure kept showing the configured size. Once the pressure
+  is over the cache now grows back in eight steps instead of at once.
 - **The log says when `memory.limit` is what refuses.** The limit is taken from the container
   at start. After `docker update --memory` the server kept refusing by the old one and the
   log did not say why; it now gives the process's memory, the ceiling and the memory

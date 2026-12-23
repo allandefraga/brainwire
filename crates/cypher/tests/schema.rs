@@ -253,7 +253,7 @@ fn rejects_arguments_and_invalid_yields_and_rolls_back_staged_writes() {
     ] {
         assert!(matches!(
             execute(&db, query, &BTreeMap::new()),
-            Err(ExecError::Semantic(_))
+            Err(ExecError::Statement { .. })
         ));
     }
     let mut tx = QueryTransaction::begin(&db).unwrap();

@@ -115,6 +115,7 @@ pub fn run(
                 loaded.config.server.admission_wait_ms,
             ));
         crate::housekeeping::start(&databases);
+        warm_up(&databases);
         if !crate::process_memory::init_allocator() {
             eprintln!("warning: allocator background decay unavailable; idle memory returns only on activity");
         }
@@ -160,7 +161,9 @@ pub fn run(
                     None => {
                         if databases.resources().shed_bytes() > 0 {
                             databases.resources().restore_cache();
-                            eprintln!("brainwire memory: pressure cleared; block cache capacity restored");
+                            if databases.resources().shed_bytes() == 0 {
+                                eprintln!("brainwire memory: pressure cleared; block cache capacity restored");
+                            }
                         }
                     }
                 }
@@ -235,9 +238,35 @@ pub fn run(
     }
 }
 
-/// Engine worker threads release their store handles after their sessions
-/// end. Close RocksDB on this thread before `exit()` runs C++ static
-/// destructors: a store closing concurrently with them aborts the process.
+/// Reads the table files once, in the background, so the first queries after a start find them
+/// in the file cache of the system. At most the size of the block cache: a larger graph is not
+/// read whole, and the pages are the first thing the system gives back.
+fn warm_up(databases: &Databases) {
+    let mut files: Vec<_> = databases
+        .names()
+        .iter()
+        .filter_map(|name| databases.get(name)?.table_files().ok())
+        .flatten()
+        .collect();
+    files.sort_by_key(|(_, size)| *size);
+    let mut left = databases.resources().cache_bytes() as u64;
+    let read = move || {
+        for (path, size) in files {
+            if size > left {
+                break;
+            }
+            left -= size;
+            // A file a compaction has just replaced is not missed.
+            if let Ok(mut file) = std::fs::File::open(path) {
+                let _ = std::io::copy(&mut file, &mut std::io::sink());
+            }
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("brainwire-warm-up".into())
+        .spawn(read);
+}
+
 fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, String> {
     let Some(cert_path) = &server.tls_cert_file else {
         return Ok(None);
@@ -274,6 +303,9 @@ fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, S
     Ok(Some(TlsAcceptor::from(Arc::new(tls))))
 }
 
+/// Engine worker threads release their store handles after their sessions
+/// end. Close RocksDB on this thread before `exit()` runs C++ static
+/// destructors: a store closing concurrently with them aborts the process.
 fn close_stores(stores: Arc<Databases>) {
     // A running housekeeping pass stops at its next step and lets the stores go.
     stores.housekeeping().stop();

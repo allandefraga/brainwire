@@ -48,7 +48,7 @@ flowchart LR
   M[Message] -->|first 16 KiB always read| R[RUN]
   M -->|large batch| I[Waits for input memory] --> R
   R --> G[Waits for process memory] --> X[Runs]
-  X -->|holds over 1/8 of memory.query, or spills| H{One of 2 heavy slots free?}
+  X -->|holds over 1/8 of memory.query, or spills| H{A heavy slot free?}
   H -->|yes| X
   H -->|no: gives its memory back| W[Waits for a slot, holding nothing] --> X
 ```
@@ -56,7 +56,8 @@ flowchart LR
 - **Order.** Running queries go before new ones, older before younger. A later
   RUN of an open transaction goes before every new query. COMMIT, ROLLBACK and
   RESET never wait behind a query.
-- **Heavy reads run two at a time**, so light ones keep flowing. A query is heavy
+- **Few heavy reads run at once** (two, and more on a larger server: one for each
+  256 MiB of `memory.query` and every two CPUs, up to eight), so light ones keep flowing. A query is heavy
   once it holds more than 1/8 of `memory.query` or writes to disk. The server remembers its text
   and lets it wait for a slot before it starts the next time.
 - **A read that must give way starts again by itself**, as long as no row of it

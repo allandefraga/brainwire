@@ -101,7 +101,8 @@ pub struct Resources {
     /// before it rotates (docs/guides/housekeeping.md).
     info_log: (usize, usize),
     /// Bytes the cache currently gives back to relieve process memory pressure (0: none).
-    shed: std::sync::atomic::AtomicUsize,
+    /// Every database reads it, so `db.memory()` reports the capacity in force.
+    shed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The block cache never shrinks below this while shedding under pressure: index and filter
@@ -135,8 +136,13 @@ impl Resources {
             cache,
             write_buffers,
             info_log: (DEFAULT_INFO_LOG_KEEP, DEFAULT_INFO_LOG_MAX_BYTES),
-            shed: std::sync::atomic::AtomicUsize::new(0),
+            shed: Default::default(),
         }
+    }
+
+    /// The configured size of the block cache.
+    pub fn cache_bytes(&self) -> usize {
+        self.config.cache_bytes
     }
 
     /// Gives `bytes` more of the block cache back to the allocator now, evicting
@@ -157,12 +163,16 @@ impl Resources {
         target
     }
 
-    /// Restores the configured cache capacity after [`Resources::shed_cache`].
+    /// Gives an eighth of the configured capacity back to the cache after
+    /// [`Resources::shed_cache`]. In steps: the pressure that shrank it may still be there,
+    /// and a cache that grows back whole refills and is shed again.
     pub fn restore_cache(&self) {
         use std::sync::atomic::Ordering;
-        if self.shed.swap(0, Ordering::Relaxed) != 0 {
-            self.cache.clone().set_capacity(self.config.cache_bytes);
-        }
+        let configured = self.config.cache_bytes;
+        let step = (configured / 8).max(MIN_SHED_CACHE_BYTES);
+        let shed = self.shed.load(Ordering::Relaxed).saturating_sub(step);
+        self.shed.store(shed, Ordering::Relaxed);
+        self.cache.clone().set_capacity(configured - shed);
     }
 
     /// Bytes of block cache currently given back by [`Resources::shed_cache`].
@@ -226,8 +236,9 @@ pub struct Database {
     /// The DB options, kept to read RocksDB's tickers (WAL syncs in tests, block cache
     /// hits and misses for `db.memory()`); `None` for a database opened by `for_test`.
     pub(crate) statistics: Option<Options>,
-    /// The process-wide block cache this database reads through, and its configured size.
-    cache: Option<(Cache, usize)>,
+    /// The process-wide block cache this database reads through, its configured size and the
+    /// bytes of it given back for now.
+    cache: Option<(Cache, usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
     /// Relationship types written while a bulk load is open, see [`crate::bulk::BulkWatch`].
     pub(crate) bulk_watch: std::sync::Arc<crate::bulk::BulkWatch>,
 }
@@ -418,7 +429,7 @@ impl Database {
             build_threads: res.config.build_threads(),
             disk_reserve: wal_limit(res),
             statistics: Some(opts),
-            cache: Some((res.cache.clone(), res.config.cache_bytes)),
+            cache: Some((res.cache.clone(), res.config.cache_bytes, res.shed.clone())),
             bulk_watch: Default::default(),
         };
         if !create_typed
@@ -600,10 +611,11 @@ impl Database {
                 o.get_ticker_count(Ticker::BlockCacheDataMiss),
             )
         });
-        let (usage_bytes, capacity_bytes) = self
-            .cache
-            .as_ref()
-            .map_or((0, 0), |(cache, size)| (cache.get_usage(), *size));
+        let (usage_bytes, capacity_bytes) =
+            self.cache.as_ref().map_or((0, 0), |(cache, size, shed)| {
+                let shed = shed.load(std::sync::atomic::Ordering::Relaxed);
+                (cache.get_usage(), size - shed)
+            });
         BlockCacheStats {
             data_hits,
             data_misses,
@@ -619,6 +631,21 @@ impl Database {
     /// Current SST metadata from RocksDB; no graph records are scanned.
     pub fn live_sst_files(&self) -> Result<Vec<rocksdb::LiveFile>, StoreError> {
         Ok(self.db.live_files()?)
+    }
+
+    /// The table files on disk and their sizes, smallest first: what to read once after a
+    /// start so the first queries do not wait for the disk.
+    pub fn table_files(&self) -> Result<Vec<(std::path::PathBuf, u64)>, StoreError> {
+        let mut files: Vec<_> = self
+            .live_sst_files()?
+            .into_iter()
+            .map(|f| {
+                let path = self.directory().join(f.name.trim_start_matches('/'));
+                (path, f.size as u64)
+            })
+            .collect();
+        files.sort_by_key(|(_, size)| *size);
+        Ok(files)
     }
 
     pub(crate) fn cf(
@@ -991,8 +1018,23 @@ mod tests {
         assert_eq!(capacity, MIN_SHED_CACHE_BYTES);
         assert!(resources.memory_usage().0 <= MIN_SHED_CACHE_BYTES + (1 << 20));
         assert!(resources.shed_bytes() > 0);
+        assert_eq!(
+            db.block_cache_stats().capacity_bytes,
+            MIN_SHED_CACHE_BYTES,
+            "the capacity in force"
+        );
+        // It comes back in steps, and is whole after eight.
         resources.restore_cache();
+        assert_eq!(
+            db.block_cache_stats().capacity_bytes,
+            MIN_SHED_CACHE_BYTES + (32 << 20)
+        );
+        for _ in 0..7 {
+            assert!(resources.shed_bytes() > 0);
+            resources.restore_cache();
+        }
         assert_eq!(resources.shed_bytes(), 0);
+        assert_eq!(db.block_cache_stats().capacity_bytes, 256 << 20);
         for i in 0..30_000_u64 {
             txn.get(Cf::Node, &i.to_be_bytes()).unwrap().unwrap();
         }
