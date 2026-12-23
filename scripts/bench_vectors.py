@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Compare vector search in Brainwire, FalkorDB and Qdrant on the same synthetic vectors.
 
-The three servers must already be running (see --help for the addresses). Data is clustered,
-like text embeddings: unit vectors around topics of uneven size. Loads go one after the
-other; searches are interleaved query by query so that noise on the machine reaches all three.
-The truth for recall comes from numpy. Prints one JSON report.
+The servers must already be running (see --help for the addresses). Data is clustered, like
+text embeddings: unit vectors around topics of uneven size. The truth for recall comes from
+numpy. With --steps the load stops at each size to measure it: run one system at a time, alone.
+Searches of several systems are interleaved. Prints one JSON line per size, with the load
+average of the machine beside the latencies.
 
     uv run --no-project --with numpy --with neo4j --with falkordb --with qdrant-client \\
-        python scripts/bench_vectors.py --vectors 100000
+        python scripts/bench_vectors.py --steps 100000,1000000 --systems brainwire
 """
 import argparse
 import json
@@ -141,6 +142,7 @@ class Qdrant:
             ids=list(range(at, at + len(vectors))), vectors=vectors.tolist()))
 
     def wait(self):
+        time.sleep(3)  # the optimizer starts a moment after the last insert
         while True:
             info = self.client.get_collection("bench")
             if info.status == self.m.CollectionStatus.GREEN:
@@ -172,7 +174,7 @@ def container(name):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--vectors", type=int, default=100_000)
+    p.add_argument("--steps", default="100000", help="sizes to measure, growing")
     p.add_argument("--dimensions", type=int, default=768)
     p.add_argument("--queries", type=int, default=200)
     p.add_argument("--batch", type=int, default=500)
@@ -184,24 +186,33 @@ def main():
     p.add_argument("--falkordb", default="127.0.0.1:16379")
     p.add_argument("--qdrant", default="127.0.0.1:16333:16334", help="host:http port:grpc port")
     args = p.parse_args()
-    data, queries = dataset(args.vectors, args.dimensions, args.queries)
-    exact = truth(data, queries)
+    steps = [int(n) for n in args.steps.split(",")]
+    data, queries = dataset(steps[-1], args.dimensions, args.queries)
     kinds = {c.name: c for c in (Brainwire, FalkorDB, Qdrant)}
     systems = [kinds[name](args) for name in args.systems.split(",")]
-    report = {"vectors": args.vectors, "dimensions": args.dimensions, "k": K, "ef": args.ef, "systems": {}}
-    for system in systems:
-        row = report["systems"][system.name] = {}
-        if not args.skip_load:
-            started = time.monotonic()
+    if not args.skip_load:
+        for system in systems:
             system.create(args.dimensions)
-            for at in range(0, len(data), args.batch):
-                system.insert(at, data[at:at + args.batch])
-            row["insert_s"] = round(time.monotonic() - started, 1)
+    before = 0
+    for step in steps:
+        report = {"vectors": step, "ef": args.ef, "systems": {s.name: {} for s in systems}}
+        for system in systems if not args.skip_load else []:
+            started = time.monotonic()
+            for at in range(before, step, args.batch):
+                system.insert(at, data[at:min(at + args.batch, step)])
+            inserted = time.monotonic() - started
             system.wait()
-            row["ready_s"] = round(time.monotonic() - started, 1)
-        print(json.dumps({system.name: row}), flush=True)
+            report["systems"][system.name] = {"added": step - before, "insert_s": round(inserted, 1),
+                                              "ready_s": round(time.monotonic() - started, 1)}
+        before = step
+        measure(report, systems, queries, truth(data[:step], queries))
+        print(json.dumps(report), flush=True)
+
+
+def measure(report, systems, queries, exact):
     times = {s.name: [] for s in systems}
     recall = {s.name: [] for s in systems}
+    report["load_average_before"] = round(os.getloadavg()[0], 1)
     for i, q in enumerate(queries.tolist()):
         for system in systems[i % len(systems):] + systems[:i % len(systems)]:
             if i < 5:
@@ -210,7 +221,7 @@ def main():
             found = system.search(q)
             times[system.name].append((time.perf_counter() - started) * 1000)
             recall[system.name].append(len(found & exact[i]) / K)
-    report["load_average"] = os.getloadavg()
+    report["load_average_after"] = round(os.getloadavg()[0], 1)
     for system in systems:
         ms = sorted(times[system.name])
         report["systems"][system.name] |= {
@@ -218,7 +229,6 @@ def main():
             "min_ms": round(ms[0], 1), "recall_at_10": round(statistics.mean(recall[system.name]), 4),
             **container({"brainwire": "bw-vec-brainwire", "falkordb": "bw-vec-falkor",
                          "qdrant": "bw-vec-qdrant"}[system.name])}
-    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
