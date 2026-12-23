@@ -3753,7 +3753,7 @@ mod tests {
                 .unwrap();
         mapping.nodes[0].indexed_fields.push("name".into());
         let mut migration = db.begin();
-        db.stage_ontology(&mut migration, &mapping).unwrap();
+        db.stage_ontology(&mut migration, &mapping, true).unwrap();
         let mut writer = db.begin();
         merge_node(
             &mut writer,
