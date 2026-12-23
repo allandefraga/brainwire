@@ -602,6 +602,15 @@ fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
             true,
         ),
         (
+            "document grants and no document",
+            ReadVisibility {
+                knowledge_grants: Some(vec![]),
+                ..reader("carla", None, false)
+            },
+            &["n1", "n3", "n4", "n6", "n7", "n8"],
+            true,
+        ),
+        (
             "allow_all with a deny",
             all(&["carla"], false),
             &["n1", "n2", "n3", "n4", "n6", "n7", "n8"],
@@ -674,13 +683,24 @@ fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
         allow_all: true,
         ..Default::default()
     };
+    // Full-text scores of a reader who may miss something are measured on the documents that
+    // match, so the reader they are compared with is one of those, who here misses nothing.
+    let measured = ReadVisibility {
+        principals: vec!["nobody".into()],
+        ..everyone.clone()
+    };
     let mut wrong = vec![];
     for (who, visibility, nodes, links) in &profiles {
         let (_m, mirror) = matrix_graph(Some((nodes, *links)));
         for q in queries {
+            let whole = if q.contains("fulltext") && !visibility.sees_everything() {
+                &measured
+            } else {
+                &everyone
+            };
             let (got, want) = (
                 read_with(&db, visibility, q).map(names),
-                read_with(&mirror, &everyone, q).map(names),
+                read_with(&mirror, whole, q).map(names),
             );
             if got != want {
                 wrong.push(format!("{who}: {q}\n   got {got:?}\n  want {want:?}"));

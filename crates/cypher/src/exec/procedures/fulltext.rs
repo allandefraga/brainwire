@@ -5,7 +5,10 @@ use brainwire_core::fulltext::{
     parse_query, Occur, QueryError, B, DEFAULT_LIMIT, K1, MAX_FIELDS, MAX_WINDOW,
 };
 use brainwire_core::schema::{FulltextIndex, FulltextState};
-use brainwire_store::fulltext::{decode_posting, key_node, population_percent, term_prefix};
+use brainwire_store::fulltext::{
+    decode_posting, key_node, population_percent, term_prefix, FieldStats, IndexStats,
+};
+use brainwire_store::graph::NodeJudge;
 use brainwire_store::txn::Cf;
 use std::{cmp::Ordering, collections::BinaryHeap, collections::VecDeque};
 
@@ -171,6 +174,38 @@ impl Cursor {
     }
 }
 
+/// The lowest node id any of the `positive` cursors is at.
+fn lowest(
+    cursors: &mut [Cursor],
+    positive: &[usize],
+    ctx: &Context<'_, '_>,
+) -> Result<Option<NodeId>, ExecError> {
+    let mut next: Option<NodeId> = None;
+    for &i in positive {
+        if let Some(node) = cursors[i].head(ctx)? {
+            next = Some(next.map_or(node, |n| n.min(node)));
+        }
+    }
+    Ok(next)
+}
+
+fn judge<'a, 't>(ctx: &Context<'a, 't>) -> Result<Option<NodeJudge<'a, 't>>, ExecError> {
+    let judge = |policy| NodeJudge::new(ctx.txn, ctx.catalog, policy);
+    Ok(ctx.visibility.map(judge).transpose()?)
+}
+
+/// Whether the reader sees a document, asked in node id order.
+fn visible(
+    judge: &mut Option<NodeJudge<'_, '_>>,
+    ctx: &Context<'_, '_>,
+    node: NodeId,
+) -> Result<bool, ExecError> {
+    let _scope = ctx.budget.scope();
+    judge.as_mut().map_or(Ok(true), |judge| {
+        judge.visible(node, |bytes| ctx.budget.charge(bytes))
+    })
+}
+
 struct Hit {
     node: NodeId,
     score: f64,
@@ -208,43 +243,84 @@ pub(super) fn run(
 ) -> Result<Vec<Bindings>, ExecError> {
     let query = prepare(args, ctx)?;
     let k = query.skip + query.limit;
-    ctx.budget.charge(
-        k.saturating_mul(HIT_BYTES)
-            .saturating_add(query.terms.len() * REFILL * REFILL_BYTES),
-    )?;
+    let cursor_bytes = query.terms.len() * REFILL * REFILL_BYTES;
+    ctx.budget
+        .charge(k.saturating_mul(HIT_BYTES).saturating_add(cursor_bytes))?;
     let id = query.index.id;
+    let open = || -> Vec<Cursor> {
+        let cursor = |(term, occur): &(String, Occur)| Cursor {
+            prefix: term_prefix(id, term),
+            occur: *occur,
+            buffer: VecDeque::new(),
+            next: None,
+            exhausted: false,
+        };
+        query.terms.iter().map(cursor).collect()
+    };
+    let positive: Vec<usize> = (0..query.terms.len())
+        .filter(|&i| query.terms[i].1 != Occur::MustNot)
+        .collect();
+    let mut df = vec![0u64; query.terms.len()];
     let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+    // Pass 1: df per positive term, also for a single term, so every score is
+    // final before it enters the heap and ties are exact at the K boundary.
+    // ponytail: one extra key scan per single-term query; skip it (scaling by
+    // IDF afterwards) only if the benchmark shows that scan matters.
     let stats = if restricted {
-        use brainwire_store::fulltext::{decode_doc, index_prefix, FieldStats, IndexStats};
+        // The collection a restricted reader's scores are measured on is the documents it can
+        // see that hold a query term: a hidden document moves nothing (M3), and the cost
+        // follows the matches instead of the size of the index.
+        let _scope = ctx.budget.scope();
+        ctx.budget.charge(cursor_bytes)?;
         let mut stats = IndexStats {
             fields: vec![FieldStats::default(); MAX_FIELDS],
             ..Default::default()
         };
-        let mut prefix = index_prefix(id);
-        prefix.push(b'd');
-        ctx.txn
-            .visit_prefix::<ExecError>(Cf::Idx, &prefix, |key, bytes| {
-                ctx.budget.tick()?;
-                if graph::indexed_visible(ctx, key_node(key)?)? {
-                    let _scope = ctx.budget.scope();
-                    ctx.budget.charge(bytes.len().saturating_mul(8))?;
-                    let doc = decode_doc(bytes)?;
-                    if !doc.lengths.is_empty() {
-                        stats.documents += 1;
-                    }
-                    for (field, len) in doc.lengths {
-                        let f = stats
-                            .fields
-                            .get_mut(usize::from(field))
-                            .ok_or_else(|| StoreError::Corrupt("invalid fulltext field".into()))?;
-                        f.documents += 1;
-                        f.length += u64::from(len);
+        let (mut cursors, mut judge) = (open(), judge(ctx)?);
+        while let Some(node) = lowest(&mut cursors, &positive, ctx)? {
+            let _scope = ctx.budget.scope();
+            ctx.budget.tick()?;
+            let visible = visible(&mut judge, ctx, node)?;
+            let mut lengths = [None; MAX_FIELDS];
+            for &i in &positive {
+                if cursors[i].head(ctx)? != Some(node) {
+                    continue;
+                }
+                let value = cursors[i].pop().expect("present posting");
+                if !visible {
+                    continue;
+                }
+                df[i] += 1;
+                ctx.budget.charge(value.len().saturating_mul(4))?;
+                for hit in decode_posting(&value)? {
+                    *lengths
+                        .get_mut(usize::from(hit.field))
+                        .ok_or_else(|| StoreError::Corrupt("invalid fulltext field".into()))? =
+                        Some(hit.len);
+                }
+            }
+            if visible {
+                stats.documents += 1;
+                for (field, length) in stats.fields.iter_mut().zip(lengths) {
+                    if let Some(length) = length {
+                        field.documents += 1;
+                        field.length += u64::from(length);
                     }
                 }
-                Ok(())
-            })?;
+            }
+        }
         stats
     } else {
+        for &i in &positive {
+            ctx.txn.visit_prefix::<ExecError>(
+                Cf::Idx,
+                &term_prefix(id, &query.terms[i].0),
+                |_, _| {
+                    df[i] += 1;
+                    ctx.budget.tick()
+                },
+            )?;
+        }
         ctx.txn.fulltext_stats(id)
     };
     let avgdl: Vec<f64> = stats
@@ -258,48 +334,12 @@ pub(super) fn run(
             }
         })
         .collect();
-    let mut cursors: Vec<Cursor> = query
-        .terms
-        .iter()
-        .map(|(term, occur)| Cursor {
-            prefix: term_prefix(id, term),
-            occur: *occur,
-            buffer: VecDeque::new(),
-            next: None,
-            exhausted: false,
-        })
-        .collect();
-    let positive: Vec<usize> = (0..cursors.len())
-        .filter(|&i| cursors[i].occur != Occur::MustNot)
-        .collect();
-    // Pass 1: df per positive term, also for a single term, so every score is
-    // final before it enters the heap and ties are exact at the K boundary.
-    // ponytail: one extra key scan per single-term query; skip it (scaling by
-    // IDF afterwards) only if the benchmark shows that scan matters.
-    let mut weights = vec![1.0; cursors.len()];
-    for &i in &positive {
-        let mut df = 0u64;
-        // A restricted reader's IDF counts the documents it can see: a hidden document with
-        // the term would otherwise move its scores (M3).
-        ctx.txn
-            .visit_prefix::<ExecError>(Cf::Idx, &cursors[i].prefix, |key, _| {
-                if !restricted || graph::indexed_visible(ctx, key_node(key)?)? {
-                    df += 1;
-                }
-                ctx.budget.tick()
-            })?;
-        weights[i] = idf(stats.documents, df);
-    }
+    let weights: Vec<f64> = df.iter().map(|&df| idf(stats.documents, df)).collect();
+    let mut cursors = open();
+    let mut judge = judge(ctx)?;
     // Pass 2: merge the positive cursors in node id order.
     let mut heap = BinaryHeap::with_capacity(k);
-    loop {
-        let mut next = None;
-        for &i in &positive {
-            if let Some(node) = cursors[i].head(ctx)? {
-                next = Some(next.map_or(node, |n: NodeId| n.min(node)));
-            }
-        }
-        let Some(node) = next else { break };
+    while let Some(node) = lowest(&mut cursors, &positive, ctx)? {
         let _scope = ctx.budget.scope();
         ctx.budget.tick()?;
         let mut matched = true;
@@ -331,7 +371,7 @@ pub(super) fn run(
         if heap.len() == k && heap.peek().is_some_and(|worst: &Hit| score <= worst.score) {
             continue;
         }
-        if !graph::indexed_visible(ctx, node)? {
+        if !visible(&mut judge, ctx, node)? {
             continue;
         }
         heap.push(Hit { node, score });

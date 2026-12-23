@@ -121,7 +121,7 @@ flowchart TD
   E --> F[score from the posting values]
   F --> G{heap holds K and score does not beat the minimum?}
   G -- yes --> D
-  G -- no --> H[visible to this reader? ACL point read]
+  G -- no --> H[visible to this reader? ACL row]
   H -- hidden --> D
   H -- visible --> I[push, evict the minimum above K]
   I --> D
@@ -141,10 +141,12 @@ an empty result.
 
 ### Statistics and the snapshot
 
-For restricted readers the engine scans document metadata in the transaction
-snapshot, checks visibility and computes the document count, document
-frequencies and mean field lengths over visible documents. This adds a pass
-over the index even for a rare term. Hidden text cannot change these scores.
+A restricted reader's scores are measured on the documents it can see that hold a
+term of the query: the document count, the document frequencies and the mean field
+lengths all come from those, in the transaction snapshot. Hidden text cannot change
+these scores, and the cost follows the number of matches, not the size of the index:
+a rare term is fast on an index of any size. The scores of a restricted reader and an
+unrestricted one are therefore not on the same scale; compare them within one result.
 
 Unrestricted readers use the latest committed totals plus their own writes.
 A concurrent commit can move a score without changing the matching nodes.
@@ -156,8 +158,9 @@ A concurrent commit can move a score without changing the matching nodes.
 | --- | --- |
 | `standard-folding` (default) | Split words with Unicode UAX #29, lowercase, decompose (NFD), drop combining marks, recompose (NFC), then map letters that do not decompose (`ø`, `æ`, `œ`, `ß`, `ł`, `đ`, `ŧ`, `þ`, ...) to ASCII. `São` in NFC or NFD becomes `sao`; `acao` finds `ação`. |
 | `standard-no-stop-words` | The same split and lowercase, no folding. NFC and NFD spellings are different terms. |
+| `standard-emoji` | `standard-folding`, and each emoji is a term too (`🚀`), whatever its skin tone. The other two drop emoji. A store with such an index does not open in a version before 0.46. |
 
-Neither removes stop words or stems. The default differs from Neo4j's, which is
+None removes stop words or stems. The default differs from Neo4j's, which is
 `standard-no-stop-words`; Brainwire folds because Portuguese users type *acao*
 as often as *ação*. An analyzer is frozen in the declaration. A different
 pipeline is a new name and a recreated index. List them with:
@@ -258,7 +261,7 @@ Every message below is the exact text the server returns.
 | Options | `skip must be a non-negative integer` |
 | DDL | `full-text indexes on several labels are not supported` |
 | DDL | `full-text indexes on relationships are not supported` |
-| DDL | `unknown full-text analyzer <name>; available: standard-folding, standard-no-stop-words` |
+| DDL | `unknown full-text analyzer <name>; available: standard-folding, standard-no-stop-words, standard-emoji` |
 | DDL | `fulltext.eventually_consistent is not supported; full-text indexes are consistent at commit` |
 | DDL | `a full-text index covers at most 16 properties` |
 | DDL | `a graph has at most 32 full-text indexes` |

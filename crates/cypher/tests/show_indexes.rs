@@ -405,7 +405,14 @@ fn list_available_analyzers() {
     .unwrap()
     .rows;
     let names: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
-    assert_eq!(names, [s("standard-folding"), s("standard-no-stop-words")]);
+    assert_eq!(
+        names,
+        [
+            s("standard-folding"),
+            s("standard-no-stop-words"),
+            s("standard-emoji")
+        ]
+    );
     for row in &rows {
         assert!(matches!(&row[1], Out::Value(Value::Str(d)) if !d.is_empty()));
         assert_eq!(row[2], v(Value::List(vec![])));

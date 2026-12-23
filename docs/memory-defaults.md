@@ -221,7 +221,8 @@ batch. Start with bounded batches and a few clients, then measure peak and
 idle memory while increasing the representative load.
 
 A `Neo.TransientError.General.MemoryPressure` refusal means reduce concurrent
-work or batch size. A missing write acknowledgement is different: reconcile
+work; `Neo.ClientError.Statement.MemoryLimitExceeded` means one statement needs
+more than `memory.query`: send it smaller or raise the setting. A missing write acknowledgement is different: reconcile
 its outcome before retrying. Container restart after a kernel OOM is recovery,
 not evidence that the load is safe. Sustained 2/4/8 GiB production-load
 qualification remains open for this beta.

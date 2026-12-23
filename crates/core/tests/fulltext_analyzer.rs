@@ -1,5 +1,5 @@
 use brainwire_core::fulltext::{parse_query, tokens, Analyzer, Occur, QueryError};
-use Analyzer::{StandardFolding as F, StandardNoStopWords as N};
+use Analyzer::{StandardEmoji as E, StandardFolding as F, StandardNoStopWords as N};
 
 fn toks(a: Analyzer, t: &str) -> Vec<String> {
     tokens(a, t).collect()
@@ -33,6 +33,24 @@ fn segmentation_cases() {
     assert!(toks(F, &"a".repeat(129)).is_empty());
     assert_eq!(toks(F, &"a".repeat(128)).len(), 1);
     assert_eq!(toks(F, "de o the não"), ["de", "o", "the", "nao"]);
+}
+
+#[test]
+fn emoji_are_terms_of_their_analyzer() {
+    assert_eq!(toks(E, "🚀 Ação, já!"), ["🚀", "acao", "ja"]);
+    assert_eq!(toks(E, "ok🎉🎉"), ["ok", "🎉", "🎉"]);
+    // Neither the skin tone nor the presentation selector makes another term.
+    assert_eq!(toks(E, "👍🏽 👍"), ["👍"; 2]);
+    assert_eq!(toks(E, "\u{2764}\u{FE0F} \u{2764}"), ["\u{2764}"; 2]);
+    // A flag and a joined family stay whole.
+    assert_eq!(toks(E, "🇧🇷"), ["🇧🇷"]);
+    assert_eq!(toks(E, "👨‍👩‍👧").len(), 1);
+    assert!(toks(E, "... - / \u{1F3FD}").is_empty());
+    let text = "Relatório de São João 3.14 e-mail don't Straße 42";
+    assert_eq!(toks(E, text), toks(F, text));
+    let query = parse_query(E, "deploy -🚀").unwrap().terms;
+    assert_eq!(query[1], ("🚀".into(), Occur::MustNot));
+    assert_eq!(parse_query(F, "🚀"), Err(QueryError::NoPositiveTerm));
 }
 
 #[test]

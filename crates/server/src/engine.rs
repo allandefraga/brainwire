@@ -1582,9 +1582,10 @@ fn error_code(error: &ExecError) -> &'static str {
         ExecError::Statement { code, .. } => code,
         ExecError::ParameterMissing(_) => "Neo.ClientError.Statement.ParameterMissing",
         ExecError::ConstraintViolation(_) => "Neo.ClientError.Schema.ConstraintValidationFailed",
-        ExecError::MemoryLimit { .. }
-        | ExecError::MemoryPoolExhausted { .. }
-        | ExecError::ListTooLarge { .. }
+        ExecError::MemoryLimit { .. } | ExecError::ListTooLarge { .. } => {
+            brainwire_bolt::session::MEMORY_LIMIT
+        }
+        ExecError::MemoryPoolExhausted { .. }
         | ExecError::ProcessMemoryLimit { .. }
         | ExecError::Spill(_) => brainwire_bolt::session::MEMORY_REFUSED,
         ExecError::TimedOut => "Neo.ClientError.Statement.ExecutionTimedOut",
@@ -3298,7 +3299,7 @@ mod tests {
             .run(None, "RETURN $large", &params)
             .err()
             .expect("guard must reject oversized parameter");
-        assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        assert_eq!(error.code, brainwire_bolt::session::MEMORY_LIMIT);
         assert!(
             error.message.contains("reason=statement_limit")
                 && error.message.contains("rolled_back=true"),
@@ -4230,7 +4231,7 @@ mod tests {
         let batch = session.handle(Request::Pull {
             extra: PackValue::Map(vec![("n".into(), PackValue::Int(-1))]),
         });
-        assert!(batch.iter().any(|r| matches!(r, Response::Failure { code, .. } if code == brainwire_bolt::session::MEMORY_REFUSED)), "an unconsumed materialized batch must respect the pool");
+        assert!(batch.iter().any(|r| matches!(r, Response::Failure { code, .. } if code == brainwire_bolt::session::MEMORY_LIMIT)), "an unconsumed materialized batch must respect the pool");
         assert!(databases.query_pool().usage().reserved_bytes <= 400_000);
         session.handle(Request::Reset);
         drop(batch);

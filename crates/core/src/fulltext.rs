@@ -24,15 +24,23 @@ pub enum Analyzer {
     StandardFolding,
     #[serde(rename = "standard-no-stop-words")]
     StandardNoStopWords,
+    /// Not the default: a store with such an index cannot go back to a build before 0.46.
+    #[serde(rename = "standard-emoji")]
+    StandardEmoji,
 }
 
 impl Analyzer {
-    pub const ALL: [Analyzer; 2] = [Analyzer::StandardFolding, Analyzer::StandardNoStopWords];
+    pub const ALL: [Analyzer; 3] = [
+        Analyzer::StandardFolding,
+        Analyzer::StandardNoStopWords,
+        Analyzer::StandardEmoji,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Analyzer::StandardFolding => "standard-folding",
             Analyzer::StandardNoStopWords => "standard-no-stop-words",
+            Analyzer::StandardEmoji => "standard-emoji",
         }
     }
 
@@ -48,6 +56,7 @@ impl Analyzer {
             Analyzer::StandardNoStopWords => {
                 "Unicode word segmentation, lowercase, no folding, no stop words"
             }
+            Analyzer::StandardEmoji => "standard-folding that also keeps emoji, without skin tone",
         }
     }
 }
@@ -101,17 +110,40 @@ fn fold_unicode(word: &str) -> String {
     out
 }
 
+/// The blocks that hold the emoji. They also hold a few other pictographs, which are as
+/// searchable as an emoji is.
+fn is_emoji(c: char) -> bool {
+    matches!(c, '\u{2300}'..='\u{23FF}' | '\u{2600}'..='\u{27BF}' | '\u{2B00}'..='\u{2BFF}'
+        | '\u{1F000}'..='\u{1FAFF}')
+}
+
+/// Drops the skin tone. The word holds something else: a tone alone is no word of a message.
+fn without_skin_tone(word: &str) -> String {
+    let tone = |c: &char| matches!(c, '\u{1F3FB}'..='\u{1F3FF}');
+    word.chars().filter(|c| !tone(c)).collect()
+}
+
 /// Lazy token stream; callers stop at `MAX_FIELD_TOKENS`.
 /// `StandardNoStopWords` does no normalization: NFC and NFD spellings differ.
 /// The 128-byte token limit applies after lowercasing and folding.
 pub fn tokens(analyzer: Analyzer, text: &str) -> impl Iterator<Item = String> + '_ {
-    text.unicode_words().filter_map(move |w| {
-        let out = match analyzer {
-            Analyzer::StandardFolding => fold(w),
-            Analyzer::StandardNoStopWords => w.chars().flat_map(char::to_lowercase).collect(),
-        };
-        (!out.is_empty() && out.len() <= MAX_TOKEN_BYTES).then_some(out)
-    })
+    let emoji = analyzer == Analyzer::StandardEmoji;
+    let words = (!emoji).then(|| text.unicode_words());
+    let or_emoji = emoji.then(|| {
+        text.split_word_bounds()
+            .filter(|w| w.chars().any(|c| c.is_alphanumeric() || is_emoji(c)))
+    });
+    let words = words.into_iter().flatten();
+    words
+        .chain(or_emoji.into_iter().flatten())
+        .filter_map(move |w| {
+            let out = match analyzer {
+                Analyzer::StandardFolding => fold(w),
+                Analyzer::StandardNoStopWords => w.chars().flat_map(char::to_lowercase).collect(),
+                Analyzer::StandardEmoji => fold(&without_skin_tone(w)),
+            };
+            (!out.is_empty() && out.len() <= MAX_TOKEN_BYTES).then_some(out)
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

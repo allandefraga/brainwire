@@ -137,7 +137,7 @@ fn fulltext_analyzer(options: Option<&Value>) -> Result<Analyzer, ExecError> {
                 ("fulltext.analyzer", Value::Str(name)) => {
                     analyzer = Analyzer::from_name(name).ok_or_else(|| {
                         semantic(format!(
-                            "unknown full-text analyzer {name}; available: standard-folding, standard-no-stop-words"
+                            "unknown full-text analyzer {name}; available: standard-folding, standard-no-stop-words, standard-emoji"
                         ))
                     })?;
                 }

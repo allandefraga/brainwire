@@ -326,3 +326,101 @@ fn comparable_non_string_ranges_match_scan_instead_of_silent_empty() {
         rows(&scan, query, params)
     );
 }
+
+/// Every pair of bounds over a list that crosses each edge of the key format: signs, zeros,
+/// integers next to 2^53 and 2^63, floats beyond i64, infinities, and values that are not numbers.
+#[test]
+fn a_number_range_with_two_bounds_matches_the_scan() {
+    let values = [
+        Value::Float(f64::NEG_INFINITY),
+        Value::Float(-1e300),
+        Value::Int(i64::MIN),
+        Value::Float(-9.3e18),
+        Value::Int(-9_007_199_254_740_993),
+        Value::Float(-2.5),
+        Value::Int(-2),
+        Value::Float(-1.5),
+        Value::Int(-1),
+        Value::Float(-f64::MIN_POSITIVE),
+        Value::Float(-0.0),
+        Value::Int(0),
+        Value::Float(f64::MIN_POSITIVE),
+        Value::Float(0.5),
+        Value::Int(1),
+        Value::Float(1.5),
+        Value::Int(9_007_199_254_740_993),
+        Value::Float(9_007_199_254_740_994.0),
+        Value::Int(i64::MAX - 1),
+        Value::Int(i64::MAX),
+        Value::Float(9_223_372_036_854_775_808.0),
+        Value::Float(1e300),
+        Value::Float(f64::INFINITY),
+        Value::Str("1".into()),
+        Value::Bool(true),
+        Value::List(vec![Value::Int(1)]),
+        Value::Null,
+    ];
+    let (_a, indexed) = setup(true, &values);
+    let (_b, scan) = setup(false, &values);
+    let mut found = 0;
+    for ops in [(">=", "<="), (">", "<"), (">=", "<"), (">", "<=")] {
+        let query = format!(
+            "MATCH (n:Item) WHERE n.x {} $a AND n.x {} $b RETURN n.entity_id ORDER BY n.entity_id",
+            ops.0, ops.1
+        );
+        for a in &values {
+            for b in &values {
+                let params = BTreeMap::from([("a".into(), a.clone()), ("b".into(), b.clone())]);
+                let got = rows(&indexed, &query, params.clone());
+                assert_eq!(got, rows(&scan, &query, params), "{a:?} {} {b:?}", ops.0);
+                found += got.len();
+            }
+        }
+    }
+    assert!(found > 1000, "{found}");
+}
+
+/// More rows than one batch: a narrow range streams, a wide one falls back to the scan, and
+/// both stop at LIMIT and see the writes of their own transaction.
+#[test]
+fn a_large_number_range_streams_or_scans() {
+    let (_dir, db) = setup(true, &[]);
+    execute(
+        &db,
+        "UNWIND range(1, 80000) AS i CREATE (:Item {entity_id: toString(i), x: i})",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let count = |q: &str| rows(&db, q, BTreeMap::new());
+    let int = |n| vec![vec![Out::Value(Value::Int(n))]];
+    for (from, to) in [
+        (100, 200),
+        (1, 17_000),
+        (1_000, 19_000),
+        (0, 90_000),
+        (5, 4),
+    ] {
+        let expected = (to.min(80_000) - from.max(1) + 1).max(0);
+        assert_eq!(
+            count(&format!(
+                "MATCH (n:Item) WHERE n.x >= {from} AND n.x <= {to} RETURN count(DISTINCT n.x)"
+            )),
+            int(expected),
+            "{from}..{to}"
+        );
+        assert_eq!(
+            count(&format!(
+                "MATCH (n:Item) WHERE {from} <= n.x <= {to} WITH n LIMIT 7 RETURN count(n)"
+            )),
+            int(expected.min(7))
+        );
+    }
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    tx.run(
+        "MATCH (n:Item) WHERE n.x > 10 AND n.x < 20001 SET n.x = -n.x",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let q = "MATCH (n:Item) WHERE n.x >= -20000 AND n.x <= 10 RETURN count(n)";
+    assert_eq!(tx.run(q, &BTreeMap::new()).unwrap().rows, int(20_000));
+}

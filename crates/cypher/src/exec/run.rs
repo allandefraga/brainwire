@@ -2697,16 +2697,21 @@ fn anchor(
             _ => 0,
         };
         // A restricted reader's scan reads each ACL row beside the node row, in id order.
-        let policy = ctx.visibility.filter(|p| p.knowledge_grants.is_none());
+        let policy = ctx.visibility;
         for ty in types {
             let (lo, hi) = owner_range(ty, partition)?;
             let lo = NodeId(lo.0.max(first).min(hi.0));
             if let Some(policy) = policy {
                 store::visit_nodes_in_range_with_acl::<Flow>(ctx.txn, lo, hi, |id, bytes, acl| {
                     let _scope = ctx.budget.scope();
-                    if !store::node_acl_bytes_visible::<ExecError>(bytes, acl, policy, |b| {
-                        ctx.budget.charge(b)
-                    })? {
+                    if !store::node_acl_bytes_visible::<ExecError>(
+                        ctx.catalog,
+                        id,
+                        bytes,
+                        acl,
+                        policy,
+                        |b| ctx.budget.charge(b),
+                    )? {
                         return Ok(());
                     }
                     judged.set(true);
@@ -2970,19 +2975,72 @@ fn anchor(
             if matches!(lower, Some(Value::Null)) || matches!(upper, Some(Value::Null)) {
                 return Ok(());
             }
-            let ready = store::visit_index_range::<Flow>(
-                ctx.txn,
-                ty,
-                field,
-                lower.as_ref(),
-                upper.as_ref(),
-                None,
-                |id| candidate(id, None),
-            )?;
-            if !ready {
-                return scan(&mut candidate);
+            let visit = |f: &mut dyn FnMut(NodeId) -> Result<(), Flow>| {
+                store::visit_index_range::<Flow>(
+                    ctx.txn,
+                    ty,
+                    field,
+                    lower.as_ref(),
+                    upper.as_ref(),
+                    None,
+                    f,
+                )
+            };
+            if matches!(lower.as_ref().or(upper.as_ref()), Some(Value::Str(_))) {
+                if !visit(&mut |id| candidate(id, None))? {
+                    return scan(&mut candidate);
+                }
+                return Ok(());
             }
-            Ok(())
+            // Numbers: read the rows in id order, a batch at a time. A range that holds a
+            // large part of the label costs more by index than by a scan.
+            const BATCH: usize = 16 * 1024;
+            const ROW_BATCH: usize = 128;
+            const SCAN_SHARE: u64 = 4;
+            let _input_scope = ctx.budget.scope();
+            ctx.budget.charge(BATCH * std::mem::size_of::<NodeId>())?;
+            let mut ids: Vec<NodeId> = Vec::new();
+            let mut wide = None;
+            let mut flush = |ids: &mut Vec<NodeId>| -> Result<(), Flow> {
+                ids.sort_unstable();
+                for chunk in ids.chunks(ROW_BATCH) {
+                    store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
+                }
+                ids.clear();
+                Ok(())
+            };
+            let result = visit(&mut |id| {
+                ctx.budget.tick()?;
+                if ids.len() == BATCH {
+                    if wide.is_none() {
+                        let nodes = ctx.txn.counts()?;
+                        let nodes = nodes.and_then(|c| c.nodes.get(&ty.id).copied());
+                        let mut left = nodes.map_or(u64::MAX, |n| n / SCAN_SHARE);
+                        let counted = visit(&mut |_| {
+                            ctx.budget.tick()?;
+                            left = left.checked_sub(1).ok_or(Flow::Stop)?;
+                            Ok(())
+                        });
+                        wide = Some(match counted {
+                            Ok(_) => false,
+                            Err(Flow::Stop) => true,
+                            Err(error) => return Err(error),
+                        });
+                    }
+                    if wide == Some(true) {
+                        return Err(Flow::Stop);
+                    }
+                    flush(&mut ids)?;
+                }
+                ids.push(id);
+                Ok(())
+            });
+            match result {
+                Err(Flow::Stop) if wide == Some(true) => scan(&mut candidate),
+                Ok(false) => scan(&mut candidate),
+                Ok(true) => flush(&mut ids),
+                Err(error) => Err(error),
+            }
         }
         Access::IndexPrefix(field, expr) => {
             let ty = ty.expect("index access has a label");

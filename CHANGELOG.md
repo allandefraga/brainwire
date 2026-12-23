@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **A statement too large for `memory.query` is a client error.** It answers
+  `Neo.ClientError.Statement.MemoryLimitExceeded` (it was the transient `MemoryPressure`),
+  so a driver reports it at once; writing one 128 MiB text took 50 seconds of useless
+  retries. The hint with `reason=statement_limit` and the sizes is the same.
+- **Emoji can be searched:** the full-text analyzer `standard-emoji` keeps each emoji as a
+  term. The default analyzer still drops them, so existing indexes do not change.
+- **Document grants no longer slow every read.** A reader whose policy carries document
+  grants, even an empty list, had each node read and decoded in full to learn whether it is
+  a document. Its ACL row now settles most nodes, and only that one property is read for the
+  others.
+- **Full-text search is fast for restricted readers.** Every search judged every document of
+  the index, so a rare term over a million messages passed the 30 s limit. It now judges only
+  the documents that hold a term of the query. Behaviour change: the scores of a restricted
+  reader are measured on those documents, not on every document it can see, so their scale
+  changes; a hidden document still moves nothing.
+- **A number range with two bounds uses the property's index:** `m.created >= $a AND
+  m.created < $b` read every node of the label. A range open at one end still scans.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,

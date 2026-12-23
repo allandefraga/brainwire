@@ -119,7 +119,8 @@ limit = "2GiB"
                         analyzers = session.run("CALL db.index.fulltext.listAvailableAnalyzers() "
                             "YIELD analyzer, stopwords RETURN analyzer, stopwords").data()
                         assert analyzers == [{"analyzer": "standard-folding", "stopwords": []},
-                            {"analyzer": "standard-no-stop-words", "stopwords": []}]
+                            {"analyzer": "standard-no-stop-words", "stopwords": []},
+                            {"analyzer": "standard-emoji", "stopwords": []}]
                         admin = session.run(QUERY.format(opts=""), index="doc_text", q="deploy").data()
                         assert {r["id"] for r in admin} == {"a", "b", "c"}
                         assert admin == sorted(admin, key=lambda r: -r["score"])

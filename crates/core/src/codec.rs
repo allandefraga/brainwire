@@ -357,6 +357,14 @@ pub fn locate_row_field<'a>(
 }
 
 impl LocatedField<'_> {
+    /// Whether the declared or the extra property holds something other than null.
+    pub fn has_value(&self) -> bool {
+        [self.column, self.extra]
+            .into_iter()
+            .flatten()
+            .any(|start| start.first() != Some(&T_NULL))
+    }
+
     /// What `decode_row_field` returns for the same arguments.
     pub fn decode(&self) -> Result<Option<Value>, CodecError> {
         let column = match self.column {

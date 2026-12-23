@@ -3,15 +3,17 @@
 Status: implemented in the working tree; standalone request lookup is available
 only through the experimental opt-in mode described below.
 
-## One memory refusal
+## Two memory refusals
 
-Every memory refusal uses one code, `Neo.TransientError.General.MemoryPressure`,
-whatever refused: the per-statement allocation guard, the shared query pool, the
-process ceiling, the cgroup admission or the shared Bolt input pool. It
-replaces `MemoryLimitExceeded`, `QueryMemoryPoolExhausted` and
-`IngressMemoryPoolExhausted`. Guarantee: **nothing of the transaction was
+A refusal another try may not meet (the shared query pool, the process ceiling, the
+cgroup admission, the shared Bolt input pool, the spill space) uses
+`Neo.TransientError.General.MemoryPressure`. A statement that needs more than
+`memory.query` by itself uses `Neo.ClientError.Statement.MemoryLimitExceeded` (since
+0.46): it fails the same way every time, and drivers repeated the transient code for as
+long as 30 seconds before they reported it. Both carry the same hint, and `reason` tells
+them apart for a client that reads only that. Guarantee: **nothing of the transaction was
 applied** (an explicit transaction is rolled back with the failed statement),
-so the caller may retry it. The message ends with a machine-readable hint:
+so the caller may retry it, smaller when the statement itself was too large. The message ends with a machine-readable hint:
 
 ```
 ... [brainwire.memory reason=<reason> requested_bytes=<n> available_bytes=<m> rolled_back=true]
@@ -43,7 +45,7 @@ batch reads `requested_bytes` and `available_bytes`.
 state. When it outgrows `memory.query` it goes to disk, within
 `server.query_spill_mib`, and a result on disk is streamed to the client. One
 value must still fit in memory: a `collect()` list that does not fails with
-`MemoryPressure`, `reason=statement_limit` and a message that names the limit.
+`MemoryLimitExceeded`, `reason=statement_limit` and a message that names the limit.
 Without a spill directory (embedded use, `server.query_spill_mib = 0`) the query
 fails with `reason=statement_limit` as soon as the state does not fit. In every
 case the whole explicit transaction is rolled back.

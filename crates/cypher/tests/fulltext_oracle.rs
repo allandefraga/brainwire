@@ -238,7 +238,8 @@ fn queries() -> impl Strategy<Value = Vec<QuerySpec>> {
 fn analyzer() -> impl Strategy<Value = Analyzer> {
     prop_oneof![
         Just(Analyzer::StandardFolding),
-        Just(Analyzer::StandardNoStopWords)
+        Just(Analyzer::StandardNoStopWords),
+        Just(Analyzer::StandardEmoji)
     ]
 }
 
@@ -528,19 +529,24 @@ fn read_docs(db: &Database, analyzer: Analyzer) -> Vec<Doc> {
 }
 
 /// Corpus statistics from scratch: documents with a kept token, and per field
-/// the documents holding tokens and the token total.
-fn corpus(docs: &[Doc], reader: Option<&ReadVisibility>) -> (u64, [(u64, u64); 3]) {
+/// the documents holding tokens and the token total. For a reader, over the documents it
+/// sees and the fields of them that hold one of the positive `terms`.
+fn corpus(docs: &[Doc], reader: Option<&ReadVisibility>, terms: &[&str]) -> (u64, [(u64, u64); 3]) {
+    let counts = |t: &[String]| match reader {
+        None => !t.is_empty(),
+        Some(_) => t.iter().any(|t| terms.contains(&t.as_str())),
+    };
     let mut n = 0;
     let mut f = [(0u64, 0u64); 3];
     for d in docs {
         if reader.is_some_and(|r| !r.is_visible(d.acl.as_ref(), false)) {
             continue;
         }
-        if d.toks.iter().any(|t| !t.is_empty()) {
+        if d.toks.iter().any(|t| counts(t)) {
             n += 1;
         }
         for (i, t) in d.toks.iter().enumerate() {
-            if !t.is_empty() {
+            if counts(t) {
                 f[i].0 += 1;
                 f[i].1 += t.len() as u64;
             }
@@ -577,7 +583,14 @@ fn rank(
             }
         }
     }
-    let (n, fs) = corpus(docs, policy.as_ref());
+    let positive: Vec<&str> = query
+        .iter()
+        .filter(|(_, &o)| o != 2)
+        .map(|(t, _)| t.as_str())
+        .collect();
+    // A reader who sees everything shares the index totals of an unrestricted one.
+    let reader = policy.as_ref().filter(|p| !p.sees_everything());
+    let (n, fs) = corpus(docs, reader, &positive);
     let avgdl = |f: usize| {
         if fs[f].0 == 0 {
             1.0
@@ -748,7 +761,7 @@ fn check(what: &str, db: &Database, analyzer: Analyzer, qs: &[QuerySpec]) {
         "{what}: stats vs recount"
     );
     let docs = read_docs(db, analyzer);
-    let (n, fs) = corpus(&docs, None);
+    let (n, fs) = corpus(&docs, None, &[]);
     assert_eq!(stats.documents, n, "{what}: documents");
     assert_eq!(stats.truncated, 0, "{what}: truncated");
     for (f, field) in stats.fields.iter().enumerate() {

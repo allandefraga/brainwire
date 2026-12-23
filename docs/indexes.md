@@ -56,9 +56,11 @@ unready declarations scan. Equality, `IN`, string ranges and `STARTS WITH`
 can use an indexed property as an anchor (see
 [how queries are planned](local-cypher.md#how-queries-are-planned)). String
 range and prefix candidates are visited incrementally, so an unordered `LIMIT`
-can stop early. Numeric and other non-string ranges fall back to a label scan:
-the current index cannot prove completeness for all values, including stored
-nonfinite floats. Use `ORDER BY` when a stable result order is needed; unordered
+can stop early. A number range with two bounds, `x >= $a AND x < $b`, uses the
+index too: rows are read a batch at a time in ID order, and a range that holds
+more than a quarter of a large label is scanned instead. A number range open at
+one end falls back to a label scan, because the index leaves out the infinities
+that match it: give both ends, for example the current time as the upper one. Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
 lookup keys and candidate IDs are conservatively charged to the query budget.
 This accounting does not impose an RSS ceiling. A safe equality outside an OR

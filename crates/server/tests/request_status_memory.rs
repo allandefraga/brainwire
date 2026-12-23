@@ -188,7 +188,7 @@ fn request_status_refuses_oversized_unused_parameter_and_recovers_with_reset() {
     assert_eq!(
         failure.get("code"),
         Some(&PackValue::String(
-            "Neo.TransientError.General.MemoryPressure".into()
+            "Neo.ClientError.Statement.MemoryLimitExceeded".into()
         ))
     );
     let Some(PackValue::String(message)) = failure.get("message") else {
