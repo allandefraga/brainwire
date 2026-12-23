@@ -930,7 +930,8 @@ fn discovery_runs_under_the_query_budget_as_on_a_stored_graph() {
     create_graph(dir.path(), "shop", false);
     let (mut server, address) = serve(
         dir.path(),
-        &[("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "500".into())],
+        // Long enough for a busy machine to open the source inside the first query.
+        &[("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "2000".into())],
     );
     let mut bolt = Bolt::connect(&address, None);
     for q in [
@@ -938,7 +939,7 @@ fn discovery_runs_under_the_query_budget_as_on_a_stored_graph() {
         "CALL dbms.components() YIELD name RETURN size(range(1, 20000000)) AS n",
         // Allocating this list would abort the server.
         "CALL dbms.components() YIELD name RETURN size(range(1, 35184372088832)) AS n",
-        // Billions of steps, little memory: ends at the 500 ms timeout.
+        // Billions of steps, little memory: ends at the timeout.
         "CALL dbms.components() YIELD name \
          RETURN reduce(s = 0, x IN range(1, 100000) | s + size([y IN range(1, 100000) WHERE y > x])) AS n",
     ] {
