@@ -119,7 +119,8 @@ limit = "2GiB"
                         analyzers = session.run("CALL db.index.fulltext.listAvailableAnalyzers() "
                             "YIELD analyzer, stopwords RETURN analyzer, stopwords").data()
                         assert analyzers == [{"analyzer": "standard-folding", "stopwords": []},
-                            {"analyzer": "standard-no-stop-words", "stopwords": []}]
+                            {"analyzer": "standard-no-stop-words", "stopwords": []},
+                            {"analyzer": "standard-emoji", "stopwords": []}]
                         admin = session.run(QUERY.format(opts=""), index="doc_text", q="deploy").data()
                         assert {r["id"] for r in admin} == {"a", "b", "c"}
                         assert admin == sorted(admin, key=lambda r: -r["score"])
@@ -133,11 +134,11 @@ limit = "2GiB"
                             "'x', ['Document'], ['title'])")
                         assert "use CREATE FULLTEXT INDEX <name> FOR (n:Label) ON EACH [n.property]" \
                             in hint.message, hint.message
-                        syntax = fails(session, QUERY.format(opts=""), index="doc_text", q="dep*")
+                        syntax = fails(session, QUERY.format(opts=""), index="doc_text", q="d*p")
                         assert syntax.code == SYNTAX, syntax.code
                         assert syntax.message.endswith(
-                            "fulltext query syntax not supported: prefix/wildcard at offset 3; "
-                            "supported: terms, +term, -term"), syntax.message
+                            "fulltext query syntax not supported: wildcard at offset 1; "
+                            'supported: words, "a phrase", prefix*, +required, -excluded'), syntax.message
                         missing = fails(session, QUERY.format(opts=""), index="nope", q="deploy")
                         assert (hint.code, missing.code) == (SYNTAX, "Neo.ClientError.Statement.SemanticError")
                         assert missing.message.endswith("no full-text index named nope"), missing.message

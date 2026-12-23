@@ -37,9 +37,12 @@ flowchart LR
 A graph has these column families (`COLUMN_FAMILIES` in `db.rs`): `meta`,
 `node`, `pk`, `out`, `in`, `lbl`, `idx`, `ident`, `event`, `acl`, `note`.
 Some formats add one: `relationship_index_v1` (`server.relationship_indexes`),
-`typed_properties_v1` (typed graphs), `request_ledger`
+`typed_properties_v1` (typed graphs), `temporal_values_v1` (from the first commit that
+stores a date, a time or a duration; it holds nothing), `request_ledger`
 (`server.request_ledger`) and `bulk_load_pending_v1` (only while a bulk load
-is being published).
+is being published). A server that does not know one of them refuses to open the graph and
+names it. So once a graph holds a date, going back to a release without stored dates takes a
+backup from before; a graph that never held one opens in either.
 
 Every family uses the same table options (`table_options` in `db.rs`):
 
@@ -279,7 +282,7 @@ flowchart TD
 ### What uses memory under writes
 
 - **Block cache.** Grows to `memory.cache` with reads and with the memtable
-  reservation. The guard's log line prints `cache=` (block cache usage,
+  reservation; a quarter of it holds [hot nodes](memory-defaults.md#hot-nodes-and-relationship-lists). The guard's log line prints `cache=` (block cache usage,
   memtable reservation included) and `memtables=`.
 - **Memtables.** When the total reaches `memory.memtables`, RocksDB flushes
   (the write buffer manager is created with `allow_stall = false`, so one busy

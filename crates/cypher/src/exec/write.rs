@@ -229,7 +229,7 @@ fn props(
     let ctx = env_ctx(env, txn);
     items
         .iter()
-        .map(|(name, e)| Ok((name.clone(), eval(e, row, &ctx)?.into_stored()?)))
+        .map(|(name, e)| Ok((name.clone(), eval(e, row, &ctx)?.into_value()?)))
         .collect()
 }
 
@@ -246,7 +246,8 @@ fn derived_entity_id(props: &BTreeMap<String, Value>) -> Result<String, ExecErro
             Value::Str(s) => s.clone().into(),
             Value::List(items) => items.iter().map(json).collect(),
             Value::Map(map) => map.iter().map(|(k, v)| (k.clone(), json(v))).collect(),
-            Value::Temporal(t) => t.to_string().into(),
+            // Not the text alone, which is another value.
+            Value::Temporal(t) => serde_json::json!({ t.type_name(): t.to_string() }),
         }
     }
     let text = serde_json::to_string(&json(&Value::Map(props.clone())))
@@ -277,6 +278,13 @@ fn existing(
         .and_then(|label| env.catalog.node_type(label))
         .expect("validated label");
     let values = props(env, txn, row, &node.props)?;
+    if let Some((name, _)) = values.iter().find(|(_, value)| **value == Value::Null) {
+        // Nothing equals null: every run would create one more node.
+        return Err(ExecError::statement(
+            super::SEMANTIC,
+            format!("cannot merge a node by {name}: its value is null"),
+        ));
+    }
     for id in store::find_by_entity_id(txn, &derived_entity_id(&values)?, Some(ty.id))? {
         let same = values.iter().try_fold(true, |same, (name, want)| {
             Ok::<_, ExecError>(same && graph::node_property(&ctx, id, name)? == *want)
@@ -488,13 +496,13 @@ fn set_items(
             let mut values = BTreeMap::new();
             match item {
                 SetPlan::Prop { prop, value, .. } => {
-                    values.insert(prop.clone(), eval(value, row, &ctx)?.into_stored()?);
+                    values.insert(prop.clone(), eval(value, row, &ctx)?.into_value()?);
                 }
                 SetPlan::Replace { value, .. } | SetPlan::Merge { value, .. } => {
                     let map = match eval(value, row, &ctx)? {
                         Val::Map(map) => map
                             .into_iter()
-                            .map(|(k, v)| Ok((k, v.into_stored()?)))
+                            .map(|(k, v)| Ok((k, v.into_value()?)))
                             .collect::<Result<BTreeMap<_, _>, ExecError>>()?,
                         Val::Node(id) => graph::node_out(&ctx, id)?.props,
                         Val::Rel(rel) => graph::edge_props(&ctx, &rel)?,

@@ -98,6 +98,11 @@ impl Records {
         self.pool.used.load(Ordering::Relaxed)
     }
 
+    /// Bytes they may hold.
+    pub(crate) fn limit(&self) -> usize {
+        self.pool.limit.load(Ordering::Relaxed)
+    }
+
     /// The longest record worth keeping: a larger one would push out too much of its shard.
     pub(crate) fn longest(&self) -> usize {
         self.pool.limit.load(Ordering::Relaxed) / SHARDS / 8
@@ -160,6 +165,10 @@ impl Records {
     pub(crate) fn forget<'k>(&self, seq: u64, keys: impl Iterator<Item = (Cf, &'k [u8])>) {
         let (mut last, mut last_page) = (None, None);
         for (cf, key) in keys {
+            // The schema says which column makes a node a document.
+            if cf == Cf::Meta && key == crate::graph::CATALOG_KEY {
+                self.clear(seq);
+            }
             let Some(key) = record_key(cf, key) else {
                 continue;
             };
@@ -170,9 +179,9 @@ impl Records {
             let (id, family, kind) = key;
             self.forget_in(seq, [(id, family, 0), (id, family, kind)]);
             if matches!(family, Cf::Node | Cf::Acl) {
-                let page = acl_page_key(id);
+                let page = acl_page_key(id, false);
                 if last_page.replace(page) != Some(page) {
-                    self.forget_in(seq, [page, page]);
+                    self.forget_in(seq, [page, acl_page_key(id, true)]);
                 }
             }
         }
@@ -230,9 +239,10 @@ fn lock(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
     })
 }
 
-/// Where the ACL rows of the page of node `id` are kept together.
-pub(crate) fn acl_page_key(id: u64) -> Key {
-    (id - id % ACL_PAGE, Cf::Acl, 1)
+/// Where the ACL rows of the page of node `id` are kept together, with or without which of
+/// its nodes are documents.
+pub(crate) fn acl_page_key(id: u64, documents: bool) -> Key {
+    (id - id % ACL_PAGE, Cf::Acl, 1 + u32::from(documents))
 }
 
 /// The record a stored key, or a prefix of one, belongs to: these families key everything by
@@ -256,7 +266,7 @@ pub(crate) fn record_key(cf: Cf, key: &[u8]) -> Option<Key> {
 mod tests {
     use super::*;
     use crate::db::{Database, Resources, StoreConfig, StoreError};
-    use crate::graph::{visible_page, GraphError as Error};
+    use crate::graph::{read_acl_page, visible_page, GraphError as Error};
     use brainwire_core::{acl::ReadVisibility, ids::NodeId};
 
     fn edge(node: u64, kind: u16, other: u64) -> Vec<u8> {
@@ -280,6 +290,17 @@ mod tests {
             *state >> 33
         };
         let policy = ReadVisibility::default();
+        let grants = ReadVisibility {
+            knowledge_grants: Some(vec![]),
+            ..Default::default()
+        };
+        let catalog = &brainwire_core::schema::Catalog {
+            version: 1,
+            node_types: vec![],
+            edge_types: vec![],
+            streams: vec![],
+            virtual_source: None,
+        };
         let node_row = crate::graph::encode_node("", &Default::default());
         let check = |txn: &crate::txn::Txn<'_>, node: u64, kind: u64| {
             for cf in [Cf::Node, Cf::Acl] {
@@ -295,10 +316,12 @@ mod tests {
             }
             // Reading the page keeps it (these ACLs only look like one, so it judges nothing);
             // what was kept is what the rows say.
-            let read = crate::graph::read_acl_page::<Error>(txn, NodeId(0), &mut |_| Ok(()));
-            let _ = visible_page::<Error>(txn, NodeId(0), &policy, |_| Ok(()));
-            if let Some(kept) = txn.acl_page(0) {
-                assert_eq!(Some(kept.to_vec()), read.unwrap());
+            for (documents, policy) in [(None, &policy), (Some(catalog), &grants)] {
+                let read = read_acl_page::<Error>(txn, documents, NodeId(0), &mut |_| Ok(()));
+                let _ = visible_page::<Error>(txn, catalog, NodeId(0), policy, |_| Ok(()));
+                if let Some(kept) = txn.acl_page(0, documents.is_some()) {
+                    assert_eq!(Some(kept.to_vec()), read.unwrap());
+                }
             }
             for prefix in [
                 node.to_be_bytes().to_vec(),

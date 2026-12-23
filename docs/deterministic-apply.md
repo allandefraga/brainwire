@@ -14,6 +14,8 @@ sorted by CF name and key with length-prefixed CF/key and tagged optional value.
 SHA-256 binds the complete encoding, including its index. Decoding rejects
 truncation, trailing bytes, unsupported versions, invalid operations and
 noncanonical order; announced lengths/counts are checked before copying.
+Version 2 is the same encoding with a row that holds a date, a time or a duration:
+a replica too old to read one refuses the batch.
 
 Default bounds are 100,000 mutations, 64 MiB canonical bytes, 64 KiB keys and
 16 MiB values. These do not define RSS or total process memory. The caller already

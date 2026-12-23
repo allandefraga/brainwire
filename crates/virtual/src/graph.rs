@@ -519,6 +519,14 @@ fn is_fulltext(c: &Clause) -> bool {
         if name == "db.createFulltextIndex" || name.starts_with("db.index.fulltext."))
 }
 
+/// Vector indexes too.
+fn is_vector(c: &Clause) -> bool {
+    matches!(c, Clause::Call { name, .. }
+        if name == "db.createVectorIndex"
+            || name.starts_with("db.index.vector.")
+            || name.starts_with("db.idx.vector."))
+}
+
 /// `EXPLAIN` (any case) and the rest of the statement.
 fn explain_prefix(q: &str) -> Option<&str> {
     let q = q.trim_start();
@@ -826,6 +834,9 @@ impl VirtualTxn {
         };
         if clauses().any(is_fulltext) {
             return Err(VirtualError::FulltextUnavailable);
+        }
+        if clauses().any(is_vector) {
+            return Err(VirtualError::VectorUnavailable);
         }
         let writes = clauses().any(is_write);
         if writes {

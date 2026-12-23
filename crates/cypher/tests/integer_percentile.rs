@@ -76,6 +76,7 @@ fn percentile_rejects_non_numeric_inputs_and_invalid_fractions() {
         "UNWIND [1] AS n RETURN percentileDisc(n, -0.1)",
         "UNWIND [1] AS n RETURN percentileDisc(n, 1.1)",
         "UNWIND [1] AS n RETURN percentileDisc(n, null)",
+        "UNWIND [1] AS n RETURN percentileDisc(0.9, n)",
     ] {
         assert!(
             matches!(

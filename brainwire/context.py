@@ -4,7 +4,7 @@ import json
 import math
 import re
 
-from .client import identifier
+from .client import identifier, iso_text
 
 
 class ContextLimitError(ValueError):
@@ -163,7 +163,8 @@ class ContextClient:
                 if len(result['records']) >= limit:
                     raise ContextLimitError('context returned more than limit records')
                 record = {'label': label, 'entity_id': row['entity_id'],
-                          'properties': {name: row[f'p{index}'] for index, name in enumerate(names)}}
+                          'properties': {name: iso_text(row[f'p{index}'])
+                                         for index, name in enumerate(names)}}
                 if _oversized_string([record['entity_id'], *record['properties'].values()],
                                      max_bytes - size):
                     raise ContextLimitError(
@@ -238,7 +239,7 @@ class ContextClient:
             for row in rows:
                 if len(result['records']) >= limit:
                     raise ContextLimitError('context returned more than limit records')
-                values = {name: row[f'p{index}'] for index, name in enumerate(requested)}
+                values = {name: iso_text(row[f'p{index}']) for index, name in enumerate(requested)}
                 identity = _entity(row['entity_id'])
                 if identity in seen:
                     raise ValueError('evidence record identities must be unique')

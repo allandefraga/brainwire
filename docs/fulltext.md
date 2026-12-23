@@ -8,9 +8,9 @@ ACL as every other read; scores use reader-specific statistics (see
 with the owner decisions, is in
 [the design note](design/2026-12-04-fulltext-bm25-design.md).
 
-V1 supports ranked term queries over node properties. It does not support
-phrases, prefixes, fuzzy matching, field boosts, stemming, relationship
-indexes, vector search or fusion.
+It ranks words, phrases and prefixes over node properties. It does not support
+fuzzy matching, wildcards inside a word, field boosts, stemming, relationship
+indexes or fusion with [vector search](vectors.md).
 
 ## Create an index
 
@@ -95,6 +95,8 @@ bounded top-K budget.
 | Syntax | Meaning |
 | --- | --- |
 | `falha deploy` | Terms, combined with OR |
+| `"falha no deploy"` | The words side by side, in this order, in one field |
+| `depl*` | Every word that starts with `depl` |
 | `+deploy` | The term is required |
 | `-rollback` | The term excludes a document |
 | `\+`, `\"`, `\\` | A Lucene escape: the character is text |
@@ -102,7 +104,19 @@ bounded top-K budget.
 The query text goes through the index's analyzer, so `Ação` and `acao` are the
 same term under the default analyzer. A term repeated in the query counts
 **once** (Lucene counts it twice). A query needs at least one term that is not
-excluded.
+excluded. `+` and `-` also go before a phrase and a prefix. Inside quotes only `\`
+has a meaning, and one word in quotes is that word.
+
+A phrase or a prefix scores as one term: its frequency is how often the phrase
+occurs, or how many words of the field start with the prefix, and its IDF counts the
+documents where it does. Their cost is not that of a word:
+
+- **A prefix** reads the postings of every word it starts, and keeps them in memory
+  for the query. A short one (`a*`) on a large index can pass `memory.query`, which
+  refuses it.
+- **A phrase** reads the text of each document that holds all its words in one
+  field, because the index keeps no positions. A phrase with one rare word is fast.
+  Text past the limits below is not matched.
 
 ### Scoring
 
@@ -121,7 +135,7 @@ flowchart TD
   E --> F[score from the posting values]
   F --> G{heap holds K and score does not beat the minimum?}
   G -- yes --> D
-  G -- no --> H[visible to this reader? ACL point read]
+  G -- no --> H[visible to this reader? ACL row]
   H -- hidden --> D
   H -- visible --> I[push, evict the minimum above K]
   I --> D
@@ -141,10 +155,12 @@ an empty result.
 
 ### Statistics and the snapshot
 
-For restricted readers the engine scans document metadata in the transaction
-snapshot, checks visibility and computes the document count, document
-frequencies and mean field lengths over visible documents. This adds a pass
-over the index even for a rare term. Hidden text cannot change these scores.
+A restricted reader's scores are measured on the documents it can see that hold a
+term of the query: the document count, the document frequencies and the mean field
+lengths all come from those, in the transaction snapshot. Hidden text cannot change
+these scores, and the cost follows the number of matches, not the size of the index:
+a rare term is fast on an index of any size. The scores of a restricted reader and an
+unrestricted one are therefore not on the same scale; compare them within one result.
 
 Unrestricted readers use the latest committed totals plus their own writes.
 A concurrent commit can move a score without changing the matching nodes.
@@ -156,8 +172,9 @@ A concurrent commit can move a score without changing the matching nodes.
 | --- | --- |
 | `standard-folding` (default) | Split words with Unicode UAX #29, lowercase, decompose (NFD), drop combining marks, recompose (NFC), then map letters that do not decompose (`ø`, `æ`, `œ`, `ß`, `ł`, `đ`, `ŧ`, `þ`, ...) to ASCII. `São` in NFC or NFD becomes `sao`; `acao` finds `ação`. |
 | `standard-no-stop-words` | The same split and lowercase, no folding. NFC and NFD spellings are different terms. |
+| `standard-emoji` | `standard-folding`, and each emoji is a term too (`🚀`), whatever its skin tone. The other two drop emoji. A store with such an index does not open in a version before 0.46. |
 
-Neither removes stop words or stems. The default differs from Neo4j's, which is
+None removes stop words or stems. The default differs from Neo4j's, which is
 `standard-no-stop-words`; Brainwire folds because Portuguese users type *acao*
 as often as *ação*. An analyzer is frozen in the declaration. A different
 pipeline is a new name and a recreated index. List them with:
@@ -246,7 +263,7 @@ Every message below is the exact text the server returns.
 
 | Where | Message |
 | --- | --- |
-| Query syntax | `fulltext query syntax not supported: <construct> at offset <n>; supported: terms, +term, -term` where `<construct>` is `phrase`, `prefix/wildcard`, `fuzzy`, `boost`, `field`, `group`, `range` or `boolean keyword` |
+| Query syntax | `fulltext query syntax not supported: <construct> at offset <n>; supported: words, "a phrase", prefix*, +required, -excluded` where `<construct>` is `wildcard`, `phrase inside a word`, `phrase without its closing quote`, `text right after a phrase`, `fuzzy`, `boost`, `field`, `group`, `range` or `boolean keyword` |
 | Query | `fulltext query exceeds 4096 bytes` |
 | Query | `fulltext query has more than 32 distinct terms` |
 | Query | `fulltext query has no positive term` |
@@ -258,7 +275,7 @@ Every message below is the exact text the server returns.
 | Options | `skip must be a non-negative integer` |
 | DDL | `full-text indexes on several labels are not supported` |
 | DDL | `full-text indexes on relationships are not supported` |
-| DDL | `unknown full-text analyzer <name>; available: standard-folding, standard-no-stop-words` |
+| DDL | `unknown full-text analyzer <name>; available: standard-folding, standard-no-stop-words, standard-emoji` |
 | DDL | `fulltext.eventually_consistent is not supported; full-text indexes are consistent at commit` |
 | DDL | `a full-text index covers at most 16 properties` |
 | DDL | `a graph has at most 32 full-text indexes` |
@@ -292,7 +309,7 @@ they were persisted is recounted once on open.
 | `queryNodes(...) YIELD node, score` | yes | same |
 | Default analyzer | `standard-no-stop-words` | `standard-folding` |
 | Default result count | all hits | `limit` of 1,000, maximum 10,000 |
-| Query syntax | full Lucene | terms, `+`, `-`, escapes; the rest refused |
+| Query syntax | full Lucene | words, phrases, `prefix*`, `+`, `-`, escapes; the rest refused |
 | Repeated query term | counted twice | counted once |
 | Score values | Lucene BM25 | BM25F with unit weights: rank is comparable, values are not |
 | `queryRelationships`, multiple labels | yes | refused |

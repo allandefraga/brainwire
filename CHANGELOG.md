@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- **Reads over several hops are 3 to 17 times cheaper in CPU.** A quarter of `memory.cache` now
+  keeps hot node rows, relationship lists and access lists ready to use, and a query that only
+  counts its last hop no longer builds a row per match. On 200,000 nodes and 2.9 million
+  relationships in cache: three hops with a sum 219 to 63 ms, a count over two hops for a
+  restricted reader 84 to 5 ms. Access is still judged on every read. See
+  [hot nodes](docs/memory-defaults.md#hot-nodes-and-relationship-lists).
+- **A statement too large for `memory.query` is a client error.** It answers
+  `Neo.ClientError.Statement.MemoryLimitExceeded` (it was the transient `MemoryPressure`),
+  so a driver reports it at once; writing one 128 MiB text took 50 seconds of useless
+  retries. The hint with `reason=statement_limit` and the sizes is the same.
+- **A request may decode to 256 MiB** (it was 64 MiB), the size it may already have on the
+  wire, so a text over 64 MiB needs no server setting other than memory. The shared
+  `memory.ingress` pool bounds all requests together, as before.
+- **Phrases and prefixes in full-text search:** `"falha no deploy"` finds the words side by
+  side and `depl*` every word that starts so, alone or after `+` and `-`. Existing indexes
+  answer them as they are.
+- **Emoji can be searched:** the full-text analyzer `standard-emoji` keeps each emoji as a
+  term. The default analyzer still drops them, so existing indexes do not change.
+- **Document grants no longer slow every read.** A reader whose policy carries document
+  grants, even an empty list, had each node read and decoded in full to learn whether it is
+  a document. Its ACL row now settles most nodes, and only that one property is read for the
+  others.
+- **Full-text search is fast for restricted readers.** Every search judged every document of
+  the index, so a rare term over a million messages passed the 30 s limit. It now judges only
+  the documents that hold a term of the query. Behaviour change: the scores of a restricted
+  reader are measured on those documents, not on every document it can see, so their scale
+  changes; a hidden document still moves nothing.
+- **A number range with two bounds uses the property's index:** `m.created >= $a AND
+  m.created < $b` read every node of the label. A range open at one end still scans.
+- **Dates, times and durations in properties.** `SET c.ends_at = date('2027-01-31')` works, on
+  nodes and relationships, inside lists and maps, from drivers, `db.bulk.*` and the Python
+  client, and every value comes back exactly, with its zone. An index on the property serves
+  `=`, `IN` and ranges (durations: `=` and `IN`). It was an error asking for ISO text.
+  **Upgrade:** nothing changes for a graph until the first of these values is committed. From
+  then on an older server refuses to open the graph (it names `temporal_values_v1`), so take a
+  backup first if you may go back. With replication, upgrade every replica before you store one:
+  an older replica refuses the write. ISO text already stored stays text and does not equal a
+  date; see [stored dates](docs/local-cypher.md) to convert it.
+- **Vector search.** `CREATE VECTOR INDEX` and `db.index.vector.queryNodes` as in Neo4j, or
+  `db.idx.vector.queryNodes` as in FalkorDB, plus `vector.similarity.cosine` and
+  `.euclidean`. Scores are exact, own writes are found inside their transaction, and the node
+  ACL is judged before the `k` are cut, so a reader always gets the `k` nearest nodes they may
+  see. See [vector search](docs/vectors.md). **Upgrade note:** the first vector index changes
+  the store's format, and an older version then refuses to open it; other stores are unchanged.
+- **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
 - **`time()` and named time zones in Cypher.** `time` is a time of day with an offset
   (constructors, `time.truncate`, the now forms, components, arithmetic, comparison,
   `duration.between`; Bolt type `Time`). A datetime takes a named zone, `timezone:
@@ -17,6 +62,13 @@
   container limit, not 1/8: fewer heavy queries are refused in small containers. A host with
   no limit, `memory.total` and explicit budgets keep their values. To keep the old
   split, set `BRAINWIRE_MEMORY_QUERY=12.5%`.
+- **A start warms up by itself.** The server reads the table files once in the background, up
+  to the size of the block cache, so the first queries do not wait for the disk.
+- **More heavy queries at once on a larger server.** Two slots, plus one for each 256 MiB of
+  `memory.query` and every two CPUs, up to eight. It was always two.
+- **`db.memory()` shows the cache size in force.** Near the memory limit the server gives part
+  of the block cache back; the procedure kept showing the configured size. Once the pressure
+  is over the cache now grows back an eighth at a time instead of at once.
 - **The log says when `memory.limit` is what refuses.** The limit is taken from the container
   at start. After `docker update --memory` the server kept refusing by the old one and the
   log did not say why; it now gives the process's memory, the ceiling and the memory
@@ -45,7 +97,7 @@
   earlier `MERGE` of the same properties had created, so it could duplicate a node, and it
   could write old values over a node that had changed since. Without an index on a property
   it scans the label: give an `entity_id` in a load. `MERGE (n:Label)` works without
-  properties.
+  properties. A property that is null is refused.
 - **More of the language:** hexadecimal and octal integers (`0x1F`, `0o17`), `.5`,
   `SET (n).name = 1`, `r:TYPE` as a test on a relationship, `YIELD *`, `rand()` in `SKIP` and
   `LIMIT`, `(a)-[rs*]->(b)` where `rs` is already a list of relationships, and

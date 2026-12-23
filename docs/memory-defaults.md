@@ -174,7 +174,9 @@ At 512 MiB the only refusal is the list of every id, every time, with
 `reason=statement_limit`: one list must fit `memory.query`. At 1 GiB it fits, but
 not with 10% more nodes.
 
-Heavy queries wait for one of two slots, so with many clients they wait long:
+These containers give heavy queries two slots; from v0.46.0 a larger one gives more, one for
+each 256 MiB of `memory.query` and every two CPUs, up to eight.
+Heavy queries wait for a slot, so with many clients they wait long:
 the slowest waited 140 s, well inside the default `server.admission_wait_ms` of
 15 minutes. A client that gives up first, through its own transaction timeout or by
 closing the connection, leaves the line at once; a timeout ends with
@@ -219,7 +221,8 @@ batch. Start with bounded batches and a few clients, then measure peak and
 idle memory while increasing the representative load.
 
 A `Neo.TransientError.General.MemoryPressure` refusal means reduce concurrent
-work or batch size. A missing write acknowledgement is different: reconcile
+work; `Neo.ClientError.Statement.MemoryLimitExceeded` means one statement needs
+more than `memory.query`: send it smaller or raise the setting. A missing write acknowledgement is different: reconcile
 its outcome before retrying. Container restart after a kernel OOM is recovery,
 not evidence that the load is safe. Sustained 2/4/8 GiB production-load
 qualification remains open for this beta.
@@ -250,10 +253,31 @@ flowchart LR
     B --> D[(disk)]
 ```
 
+### Hot nodes and relationship lists
+
+A quarter of `memory.cache` holds what queries read most, ready to use: node rows, the
+relationship list of a node, and the access lists of 1,024 neighbouring nodes at a time. A
+hop then costs a lookup in memory instead of a search inside RocksDB blocks.
+
+```mermaid
+flowchart LR
+    H[a hop of a query] --> M{"kept in memory?"}
+    M -->|yes| J["judge this reader's access"]
+    M -->|no| R[(RocksDB)] -->|keep the bytes| J
+    J --> A[answer]
+    W[a commit] -->|before anyone can see it,<br/>drops what it changed| M
+```
+
+- It keeps stored bytes, never a decision: what a reader may see is judged on every read.
+- A query sees exactly its own snapshot. One that began before a commit neither uses nor
+  keeps what that commit changed.
+- A row or a list longer than 1/2,048 of `memory.cache` (512 KiB for 1 GiB) is not kept.
+- Under memory pressure all of it is given back at once, before the block cache shrinks.
+
 `CALL db.memory()` shows whether the cache works: `blockCacheDataHits` and
 `blockCacheDataMisses` (data blocks of this database since it opened; index and
 filter blocks are not counted), `blockCacheUsageBytes` (the shared cache now,
-memtables included) and `blockCacheCapacityBytes` (the configured size). A load
+memtables and hot nodes included) and `blockCacheCapacityBytes` (the size in force). A load
 that leaves the hit rate of your queries unchanged is not evicting them. The
 counters are RocksDB statistics at the `ExceptDetailedTimers` level: atomic
 increments, no timers on the read path.

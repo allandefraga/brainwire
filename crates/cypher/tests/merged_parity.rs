@@ -193,11 +193,19 @@ fn a_temporal_value_against_an_indexed_property_matches_the_unindexed_answer() {
         ),
         [["1"]]
     );
-    assert!(fails(
+    // Now one node of each type under the index: text and date never match each other.
+    run(
         &db,
-        "CREATE (:Item {entity_id:'c', day: date('2026-01-10')})"
-    )
-    .contains("toString"));
+        "CREATE (:Item {entity_id:'c', day: date('2026-01-10'), at: date('2026-01-10')})",
+    );
+    for op in ["=", "<", "<=", ">", ">=", "<>"] {
+        for value in ["date('2026-01-10')", "'2026-01-10'"] {
+            let q = |f: &str| {
+                format!("MATCH (n:Item) WHERE n.{f} {op} {value} RETURN n.entity_id ORDER BY 1")
+            };
+            assert_eq!(run(&db, &q("day")), run(&db, &q("at")), "{op} {value}");
+        }
+    }
 }
 
 fn governed() -> (tempfile::TempDir, Database) {
@@ -602,6 +610,15 @@ fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
             true,
         ),
         (
+            "document grants and no document",
+            ReadVisibility {
+                knowledge_grants: Some(vec![]),
+                ..reader("carla", None, false)
+            },
+            &["n1", "n3", "n4", "n6", "n7", "n8"],
+            true,
+        ),
+        (
             "allow_all with a deny",
             all(&["carla"], false),
             &["n1", "n2", "n3", "n4", "n6", "n7", "n8"],
@@ -674,13 +691,24 @@ fn every_construct_answers_as_if_the_hidden_part_did_not_exist() {
         allow_all: true,
         ..Default::default()
     };
+    // Full-text scores of a reader who may miss something are measured on the documents that
+    // match, so the reader they are compared with is one of those, who here misses nothing.
+    let measured = ReadVisibility {
+        principals: vec!["nobody".into()],
+        ..everyone.clone()
+    };
     let mut wrong = vec![];
     for (who, visibility, nodes, links) in &profiles {
         let (_m, mirror) = matrix_graph(Some((nodes, *links)));
         for q in queries {
+            let whole = if q.contains("fulltext") && !visibility.sees_everything() {
+                &measured
+            } else {
+                &everyone
+            };
             let (got, want) = (
                 read_with(&db, visibility, q).map(names),
-                read_with(&mirror, &everyone, q).map(names),
+                read_with(&mirror, whole, q).map(names),
             );
             if got != want {
                 wrong.push(format!("{who}: {q}\n   got {got:?}\n  want {want:?}"));
@@ -1237,7 +1265,7 @@ fn names_a_client_depends_on_stay_the_same() {
         ("CALL algo.pageRank('Item', 'NEXT') YIELD node, score RETURN count(node)", "4"),
         ("CALL algo.pageRank(null, null) YIELD node, score RETURN count(node)", "5"),
         ("CALL algo.BFS(a, 1, 'NEXT') YIELD nodes, edges RETURN size(nodes), size(edges)", "2|2"),
-        ("CALL algo.BFS(a, 0, null) YIELD nodes, edges RETURN size(nodes)", "0"),
+        ("CALL algo.BFS(a, 0, 'NEXT') YIELD nodes, edges RETURN size(nodes)", "3"),
         ("CALL algo.BFS(a, -1, 'NEXT') YIELD nodes, edges RETURN size(nodes)", "3"),
         // CALL ... YIELD after a MATCH also takes WHERE and an alias.
         ("CALL algo.WCC() YIELD node AS n WHERE n.name = a.name RETURN n.name, d.name", "a|d"),

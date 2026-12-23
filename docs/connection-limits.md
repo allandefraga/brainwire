@@ -11,11 +11,21 @@ storage than its wire representation. Invalid, trailing or over-budget decoded
 messages are fatal `Neo.ClientError.Request.Invalid` failures and close the
 session, including pending transaction cleanup.
 
-The decoded default is 64 MiB per request. It is independent of the encoded
-256 MiB default and the query memory pool; it does not define RSS or an aggregate
-server memory ceiling. Up to 64 admitted connections can each have their own
-request allocation allowance, plus encoded buffers, query data and storage
-caches. Choose smaller message/batch limits for a constrained pilot.
+Both defaults are 256 MiB per request. They say how large one request may be, not how
+much memory the server uses: every byte of a request past its first 16 KiB, as it arrives
+and decoded, comes from the shared `memory.ingress` pool, which all connections divide.
+
+### One very large text
+
+A property can hold a text of 100 MB or more. Three settings bound it:
+
+| Setting | Why |
+| --- | --- |
+| `server.max_message`, `server.max_decoded_message` | The request that carries it (256 MiB each) |
+| `memory.ingress` | Holds the request twice, as it arrived and decoded |
+| `memory.query` | One statement that writes or returns it needs several times its size |
+
+For texts of 100 MB, 1 GiB of `memory.query` and 512 MiB of `memory.ingress` are enough.
 
 Before a client logs on, each of its messages is limited to 64 KiB. When all 64
 places are taken, the oldest connection that has not logged on is closed to make

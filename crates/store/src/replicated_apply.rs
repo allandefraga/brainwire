@@ -16,6 +16,8 @@ const MAGIC: &[u8] = b"BWAP";
 const LEDGER_PREFIX: &[u8] = b"replicated-apply/";
 const LEDGER_KEY: &[u8] = b"replicated-apply/v1";
 const VERSION: u8 = 1;
+/// Version 1 with rows that hold a date, a time or a duration.
+const TEMPORAL_VERSION: u8 = 2;
 const FAMILIES: [Cf; 11] = [
     Cf::Meta,
     Cf::Node,
@@ -120,7 +122,7 @@ type PreparedMutations<'a> = Vec<(&'a Mutation, Cf)>;
 
 impl Batch {
     fn prepare(&self, limits: ApplyLimits) -> Result<(PreparedMutations<'_>, usize), ApplyError> {
-        if self.version != VERSION {
+        if !(VERSION..=TEMPORAL_VERSION).contains(&self.version) {
             return Err(ApplyError::UnsupportedVersion(self.version));
         }
         if self.index == 0 || self.index == u64::MAX {
@@ -173,6 +175,11 @@ impl Batch {
                     "full-text indexes require standalone storage",
                 ));
             }
+            if crate::vector::is_vector_meta(cf, &mutation.key) {
+                return Err(ApplyError::Invalid(
+                    "vector indexes require standalone storage",
+                ));
+            }
             let overhead =
                 1 + mutation.cf.len() + 4 + 1 + mutation.value.as_ref().map_or(0, |v| 4 + v.len());
             size = size
@@ -211,6 +218,11 @@ impl Batch {
             if catalog.node_types.iter().any(|ty| !ty.fulltext.is_empty()) {
                 return Err(ApplyError::Invalid(
                     "full-text indexes require standalone storage",
+                ));
+            }
+            if catalog.node_types.iter().any(|ty| !ty.vector.is_empty()) {
+                return Err(ApplyError::Invalid(
+                    "vector indexes require standalone storage",
                 ));
             }
         }
@@ -287,7 +299,7 @@ impl Batch {
             return Err(ApplyError::Invalid("encoding magic"));
         }
         let version = take(&mut input, 1)?[0];
-        if version != VERSION {
+        if !(VERSION..=TEMPORAL_VERSION).contains(&version) {
             return Err(ApplyError::UnsupportedVersion(version));
         }
         let index = u64::from_be_bytes(take(&mut input, 8)?.try_into().unwrap());
@@ -394,6 +406,11 @@ pub fn apply(
     if database.has_relationship_index_format() {
         return Err(ApplyError::Invalid(
             "relationship indexes require standalone storage",
+        ));
+    }
+    if database.has_vector_index_format() {
+        return Err(ApplyError::Invalid(
+            "vector indexes require standalone storage",
         ));
     }
     let (entries, _) = batch.prepare(limits)?;

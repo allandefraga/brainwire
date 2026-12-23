@@ -2002,6 +2002,21 @@ fn an_interrupt_from_outside_leaves_the_transaction_usable() {
 }
 
 #[test]
+fn vector_indexes_are_refused_on_virtual_graphs() {
+    let d = tempfile::tempdir().unwrap();
+    let g = graph(d.path());
+    for q in [
+        "CALL db.index.vector.queryNodes('x', 1, [1.0]) YIELD node RETURN node",
+        "CALL db.idx.vector.queryNodes('L', 'p', 1, vecf32([1.0])) YIELD node RETURN node",
+        "CREATE VECTOR INDEX x FOR (n:L) ON (n.p) OPTIONS {dimension: 1}",
+    ] {
+        let e = go(&mut g.begin(None).unwrap(), q, &[]).unwrap_err();
+        assert!(matches!(e, VirtualError::VectorUnavailable), "{q}: {e:?}");
+        assert_eq!(e.code(), "Neo.ClientError.Statement.NotSupported");
+    }
+}
+
+#[test]
 fn fulltext_is_refused_on_virtual_graphs() {
     let d = tempfile::tempdir().unwrap();
     let g = graph(d.path());

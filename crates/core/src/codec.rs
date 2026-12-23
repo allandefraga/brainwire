@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::temporal::{Temporal, Zone, DAY};
 use crate::value::Value;
 
 pub const MAX_DEPTH: usize = 64;
@@ -26,6 +27,8 @@ pub enum CodecError {
     BadUtf8,
     #[error("varint overflow")]
     VarintOverflow,
+    #[error("invalid date, time or duration")]
+    BadTemporal,
     #[error("value nested deeper than 64 levels")]
     TooDeep,
     #[error("row allocation estimate exceeds addressable capacity")]
@@ -40,6 +43,30 @@ const T_FLOAT: u8 = 4;
 const T_STR: u8 = 5;
 const T_LIST: u8 = 6;
 const T_MAP: u8 = 7;
+// Dates, times and durations: varints in the field order of `Temporal`, signed ones in zigzag
+// (a date of this century takes 4 bytes with its tag). A server older than these tags cannot
+// read them, see `Database::ensure_temporal_format`. A tag never changes meaning: another
+// layout takes another tag.
+const T_DATE: u8 = 8;
+const T_LOCAL_TIME: u8 = 9;
+const T_TIME: u8 = 10;
+const T_LOCAL_DATETIME: u8 = 11;
+const T_DATETIME: u8 = 12;
+/// `T_DATETIME`, then the name of the zone. The name, not its place in the zone table, which
+/// another release may number otherwise. The offset is for a release that lacks the zone.
+const T_ZONED_DATETIME: u8 = 13;
+const T_DURATION: u8 = 14;
+
+/// How many varints a temporal value has after its tag; `None` for the other tags.
+fn temporal_varints(tag: u8) -> Option<usize> {
+    Some(match tag {
+        T_DATE | T_LOCAL_TIME => 1,
+        T_TIME | T_LOCAL_DATETIME => 2,
+        T_DATETIME | T_ZONED_DATETIME => 3,
+        T_DURATION => 4,
+        _ => return None,
+    })
+}
 
 pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -60,6 +87,15 @@ pub fn get_varint(input: &mut &[u8]) -> Result<u64, CodecError> {
         }
     }
     Err(CodecError::VarintOverflow)
+}
+
+fn put_zigzag(out: &mut Vec<u8>, i: i64) {
+    put_varint(out, ((i << 1) ^ (i >> 63)) as u64);
+}
+
+fn get_zigzag(input: &mut &[u8]) -> Result<i64, CodecError> {
+    let z = get_varint(input)?;
+    Ok(((z >> 1) as i64) ^ -((z & 1) as i64))
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -84,7 +120,7 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
         Value::Bool(true) => out.push(T_TRUE),
         Value::Int(i) => {
             out.push(T_INT);
-            put_varint(out, ((i << 1) ^ (i >> 63)) as u64);
+            put_zigzag(out, *i);
         }
         Value::Float(f) => {
             out.push(T_FLOAT);
@@ -109,13 +145,111 @@ fn put_value(out: &mut Vec<u8>, v: &Value) {
                 put_value(out, item);
             }
         }
-        // Every writer refuses these first; the row format has no tag for them, so one that
-        // slipped through is kept as the ISO text the refusal asks for.
-        Value::Temporal(t) => {
-            out.push(T_STR);
-            put_str(out, &t.to_string());
+        Value::Temporal(t) => put_temporal(out, t),
+    }
+}
+
+fn put_temporal(out: &mut Vec<u8>, value: &Temporal) {
+    match *value {
+        Temporal::Date(days) => {
+            out.push(T_DATE);
+            put_zigzag(out, days.into());
+        }
+        Temporal::LocalTime(nanos) => {
+            out.push(T_LOCAL_TIME);
+            put_zigzag(out, nanos);
+        }
+        Temporal::Time { nanos, offset } => {
+            out.push(T_TIME);
+            put_zigzag(out, nanos);
+            put_zigzag(out, offset.into());
+        }
+        Temporal::LocalDateTime { seconds, nanos } => {
+            out.push(T_LOCAL_DATETIME);
+            put_zigzag(out, seconds);
+            put_varint(out, nanos.into());
+        }
+        Temporal::DateTime {
+            seconds,
+            nanos,
+            offset,
+            zone,
+        } => {
+            out.push(zone.map_or(T_DATETIME, |_| T_ZONED_DATETIME));
+            put_zigzag(out, seconds);
+            put_varint(out, nanos.into());
+            put_zigzag(out, offset.into());
+            if let Some(zone) = zone {
+                put_str(out, zone.name());
+            }
+        }
+        Temporal::Duration {
+            months,
+            days,
+            seconds,
+            nanos,
+        } => {
+            out.push(T_DURATION);
+            put_zigzag(out, months.into());
+            put_zigzag(out, days.into());
+            put_zigzag(out, seconds);
+            put_varint(out, nanos.into());
         }
     }
+}
+
+fn get_temporal(tag: u8, input: &mut &[u8]) -> Result<Temporal, CodecError> {
+    fn small(input: &mut &[u8]) -> Result<i32, CodecError> {
+        i32::try_from(get_zigzag(input)?).map_err(|_| CodecError::BadTemporal)
+    }
+    fn time_of_day(input: &mut &[u8]) -> Result<i64, CodecError> {
+        Some(get_zigzag(input)?)
+            .filter(|nanos| (0..DAY).contains(nanos))
+            .ok_or(CodecError::BadTemporal)
+    }
+    fn fraction(input: &mut &[u8]) -> Result<u32, CodecError> {
+        u32::try_from(get_varint(input)?)
+            .ok()
+            .filter(|nanos| *nanos < 1_000_000_000)
+            .ok_or(CodecError::BadTemporal)
+    }
+    Ok(match tag {
+        T_DATE => Temporal::Date(small(input)?),
+        T_LOCAL_TIME => Temporal::LocalTime(time_of_day(input)?),
+        T_TIME => Temporal::Time {
+            nanos: time_of_day(input)?,
+            offset: small(input)?,
+        },
+        T_LOCAL_DATETIME => Temporal::LocalDateTime {
+            seconds: get_zigzag(input)?,
+            nanos: fraction(input)?,
+        },
+        T_DATETIME | T_ZONED_DATETIME => {
+            let (seconds, nanos) = (get_zigzag(input)?, fraction(input)?);
+            let mut offset = small(input)?;
+            let zone = match tag {
+                T_ZONED_DATETIME => Zone::stored(&get_str(input)?),
+                _ => None,
+            };
+            // The rules of a zone may have changed since the row was written.
+            if let Some(Ok(now)) = zone.map(|zone| zone.offset_at(seconds)) {
+                offset = now;
+            }
+            Temporal::DateTime {
+                seconds,
+                nanos,
+                offset,
+                zone,
+            }
+        }
+        T_DURATION => Temporal::Duration {
+            months: small(input)?,
+            days: small(input)?,
+            seconds: get_zigzag(input)?,
+            nanos: fraction(input)?,
+        },
+        other => return Err(CodecError::UnknownTag(other)),
+    })
 }
 
 fn get_value(input: &mut &[u8]) -> Result<Value, CodecError> {
@@ -132,10 +266,7 @@ fn get_value_at(input: &mut &[u8], depth: usize) -> Result<Value, CodecError> {
         T_NULL => Value::Null,
         T_FALSE => Value::Bool(false),
         T_TRUE => Value::Bool(true),
-        T_INT => {
-            let z = get_varint(input)?;
-            Value::Int(((z >> 1) as i64) ^ -((z & 1) as i64))
-        }
+        T_INT => Value::Int(get_zigzag(input)?),
         T_FLOAT => {
             if input.len() < 8 {
                 return Err(CodecError::Truncated);
@@ -162,7 +293,7 @@ fn get_value_at(input: &mut &[u8], depth: usize) -> Result<Value, CodecError> {
             }
             Value::Map(map)
         }
-        other => return Err(CodecError::UnknownTag(other)),
+        other => Value::Temporal(get_temporal(other, input)?),
     })
 }
 
@@ -183,8 +314,26 @@ pub fn encode_row(row: &Row) -> Vec<u8> {
     out
 }
 
-/// Skip one encoded value without allocating.
-fn skip_value(input: &mut &[u8], depth: usize) -> Result<(), CodecError> {
+/// Whether a row holds a date, a time or a duration, at any depth.
+pub fn row_has_temporal(bytes: &[u8]) -> Result<bool, CodecError> {
+    let mut input = bytes;
+    get_varint(&mut input)?;
+    get_varint(&mut input)?;
+    let mut found = false;
+    for _ in 0..get_varint(&mut input)? {
+        get_varint(&mut input)?;
+        found |= skip_value(&mut input, 0)?;
+    }
+    for _ in 0..get_varint(&mut input)? {
+        let len = get_varint(&mut input)? as usize;
+        input = input.get(len..).ok_or(CodecError::Truncated)?;
+        found |= skip_value(&mut input, 0)?;
+    }
+    Ok(found)
+}
+
+/// Skip one encoded value without allocating; returns whether it holds a temporal one.
+fn skip_value(input: &mut &[u8], depth: usize) -> Result<bool, CodecError> {
     if depth > MAX_DEPTH {
         return Err(CodecError::TooDeep);
     }
@@ -197,6 +346,7 @@ fn skip_value(input: &mut &[u8], depth: usize) -> Result<(), CodecError> {
         *input = &input[n..];
         Ok(())
     };
+    let mut temporal = false;
     match tag {
         T_NULL | T_FALSE | T_TRUE => {}
         T_INT => {
@@ -209,19 +359,28 @@ fn skip_value(input: &mut &[u8], depth: usize) -> Result<(), CodecError> {
         }
         T_LIST => {
             for _ in 0..get_varint(input)? {
-                skip_value(input, depth + 1)?;
+                temporal |= skip_value(input, depth + 1)?;
             }
         }
         T_MAP => {
             for _ in 0..get_varint(input)? {
                 let len = get_varint(input)? as usize;
                 skip(len, input)?;
-                skip_value(input, depth + 1)?;
+                temporal |= skip_value(input, depth + 1)?;
             }
         }
-        other => return Err(CodecError::UnknownTag(other)),
+        other => {
+            temporal = true;
+            for _ in 0..temporal_varints(other).ok_or(CodecError::UnknownTag(other))? {
+                get_varint(input)?;
+            }
+            if other == T_ZONED_DATETIME {
+                let len = get_varint(input)? as usize;
+                skip(len, input)?;
+            }
+        }
     }
-    Ok(())
+    Ok(temporal)
 }
 
 /// Decode one property of an encoded row: the `extra` entry named `name`
@@ -357,6 +516,14 @@ pub fn locate_row_field<'a>(
 }
 
 impl LocatedField<'_> {
+    /// Whether the declared or the extra property holds something other than null.
+    pub fn has_value(&self) -> bool {
+        [self.column, self.extra]
+            .into_iter()
+            .flatten()
+            .any(|start| start.first() != Some(&T_NULL))
+    }
+
     /// What `decode_row_field` returns for the same arguments.
     pub fn decode(&self) -> Result<Option<Value>, CodecError> {
         let column = match self.column {
@@ -474,7 +641,15 @@ fn estimate_value(input: &mut &[u8], depth: usize, total: &mut usize) -> Result<
                 estimate_value(input, depth + 1, total)?;
             }
         }
-        other => return Err(CodecError::UnknownTag(other)),
+        // They live inside the `Value`; the name of a zone is one of a static table.
+        other => {
+            for _ in 0..temporal_varints(other).ok_or(CodecError::UnknownTag(other))? {
+                get_varint(input)?;
+            }
+            if other == T_ZONED_DATETIME {
+                estimate_string(input, total)?;
+            }
+        }
     }
     Ok(())
 }
@@ -673,6 +848,137 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn arb_temporal() -> impl Strategy<Value = Temporal> {
+        let nanos = 0..1_000_000_000u32;
+        let offset = -64_800..=64_800i32;
+        // 0001-01-01 to 9999-12-31, with a day to spare for the offset.
+        let seconds = -62_135_510_400..=253_402_214_400i64;
+        prop_oneof![
+            (-719_162..=2_932_896i32).prop_map(Temporal::Date),
+            (0..DAY).prop_map(Temporal::LocalTime),
+            (0..DAY, offset.clone()).prop_map(|(nanos, offset)| Temporal::Time { nanos, offset }),
+            (seconds.clone(), nanos.clone())
+                .prop_map(|(seconds, nanos)| Temporal::LocalDateTime { seconds, nanos }),
+            (seconds.clone(), nanos.clone(), offset).prop_map(|(seconds, nanos, offset)| {
+                Temporal::DateTime {
+                    seconds,
+                    nanos,
+                    offset,
+                    zone: None,
+                }
+            }),
+            (seconds, nanos.clone(), 1..590u16).prop_map(|(seconds, nanos, zone)| {
+                let zone = Zone::from_id(zone).unwrap();
+                Temporal::DateTime {
+                    seconds,
+                    nanos,
+                    offset: zone.offset_at(seconds).unwrap(),
+                    zone: Some(zone),
+                }
+            }),
+            (any::<i32>(), any::<i32>(), any::<i64>(), nanos).prop_map(
+                |(months, days, seconds, nanos)| Temporal::Duration {
+                    months,
+                    days,
+                    seconds,
+                    nanos,
+                }
+            ),
+        ]
+    }
+
+    /// The bytes on disk are a contract: a change here breaks every store that has one.
+    #[test]
+    fn temporal_values_have_fixed_bytes() {
+        let read = |kind, text| crate::temporal::parse(kind, text).unwrap();
+        use crate::temporal::{parse_duration, Kind};
+        for (value, bytes) in [
+            (read(Kind::Date, "1970-01-01"), vec![8, 0]),
+            (read(Kind::Date, "1969-12-31"), vec![8, 1]),
+            (read(Kind::Date, "2026-12-23"), vec![8, 0x94, 0xc5, 0x02]),
+            (read(Kind::LocalTime, "00:00:00.000000001"), vec![9, 2]),
+            (
+                read(Kind::Time, "00:00:00.000000001-00:01"),
+                vec![10, 2, 119],
+            ),
+            (
+                read(Kind::LocalDateTime, "1970-01-01T00:00:01.000000003"),
+                vec![11, 2, 3],
+            ),
+            (
+                read(Kind::DateTime, "1970-01-01T00:01:01.000000003+00:01"),
+                vec![12, 2, 3, 120],
+            ),
+            (
+                read(Kind::DateTime, "1970-01-01T01:00:01[Europe/Rome]"),
+                [&[13, 2, 0, 0xa0, 0x38, 11], b"Europe/Rome".as_slice()].concat(),
+            ),
+            (
+                parse_duration("P1M-1DT2.000000003S").unwrap(),
+                vec![14, 2, 1, 4, 3],
+            ),
+        ] {
+            let mut out = Vec::new();
+            put_value(&mut out, &Value::Temporal(value));
+            assert_eq!(out, bytes, "{value}");
+            assert_eq!(
+                get_value(&mut out.as_slice()),
+                Ok(Value::Temporal(value)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zone_of_another_release_reads_with_its_name_and_offset() {
+        // 2026-06-01T12:00:00+05:30 in a zone the bundled database lacks.
+        let mut value = vec![T_ZONED_DATETIME];
+        put_zigzag(&mut value, 1_780_295_400);
+        put_varint(&mut value, 0);
+        put_zigzag(&mut value, 19_800);
+        put_str(&mut value, "Mars/Olympus");
+        let row = [&[1, 0, 1, 0], value.as_slice(), &[0]].concat();
+        let read = decode_row(&row).unwrap();
+        assert_eq!(encode_row(&read), row, "written back as it was");
+        assert!(estimate_row_allocation(&row).is_ok());
+        assert!(row_has_temporal(&row).unwrap());
+        let Value::Temporal(t) = &read.columns[&0] else {
+            panic!()
+        };
+        assert_eq!(t.to_string(), "2026-06-01T12:00:00+05:30[Mars/Olympus]");
+        assert_eq!(t.component("hour"), Some(Value::Int(12)));
+        assert_eq!(decode_row(&row).unwrap(), read, "equal to itself");
+        // Adding needs the rules of the zone.
+        let day = crate::temporal::parse_duration("P1D").unwrap();
+        let error = t.plus(&day, 1).unwrap().unwrap_err();
+        assert!(error.contains("Mars/Olympus"), "{error}");
+        // An offset the zone no longer has is worked out again; the instant stays.
+        let mut old = vec![T_ZONED_DATETIME];
+        put_zigzag(&mut old, 1_780_295_400);
+        put_varint(&mut old, 0);
+        put_zigzag(&mut old, 60);
+        put_str(&mut old, "Europe/Paris");
+        let Value::Temporal(t) = get_value(&mut old.as_slice()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(t.to_string(), "2026-06-01T08:30:00+02:00[Europe/Paris]");
+    }
+
+    #[test]
+    fn a_temporal_value_that_cannot_be_is_an_error() {
+        for (value, error) in [
+            (vec![T_DATE], CodecError::Truncated),
+            (vec![T_LOCAL_TIME, 1], CodecError::BadTemporal),
+            (
+                [&[T_LOCAL_DATETIME, 0][..], &[0xff, 0xff, 0xff, 0xff, 0x0f]].concat(),
+                CodecError::BadTemporal,
+            ),
+            (vec![T_DURATION + 1, 0], CodecError::UnknownTag(15)),
+        ] {
+            assert_eq!(get_value(&mut value.as_slice()), Err(error), "{value:?}");
+        }
+    }
+
     fn arb_value() -> impl Strategy<Value = crate::value::Value> {
         let leaf = prop_oneof![
             Just(crate::value::Value::Null),
@@ -682,6 +988,7 @@ mod tests {
                 .prop_filter("NaN never equals itself", |f| !f.is_nan())
                 .prop_map(crate::value::Value::Float),
             ".{0,16}".prop_map(crate::value::Value::Str),
+            arb_temporal().prop_map(Value::Temporal),
         ];
         leaf.prop_recursive(3, 32, 4, |inner| {
             prop_oneof![
@@ -816,7 +1123,10 @@ mod tests {
             extra in prop::collection::btree_map(".{0,8}", arb_value(), 0..4),
         ) {
             let row = Row { schema_version, acl_set, columns, extra };
-            prop_assert_eq!(decode_row(&encode_row(&row)).unwrap(), row);
+            let bytes = encode_row(&row);
+            let temporal = row.columns.values().chain(row.extra.values()).any(|v| v.temporal().is_some());
+            prop_assert_eq!(row_has_temporal(&bytes).unwrap(), temporal);
+            prop_assert_eq!(decode_row(&bytes).unwrap(), row);
         }
     }
     #[test]

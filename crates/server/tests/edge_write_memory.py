@@ -19,7 +19,7 @@ from examples.python.create_service_tokens import create
 from examples.python.duckdb_acceptance import server
 
 
-MEMORY_REFUSED = "Neo.TransientError.General.MemoryPressure"
+MEMORY_REFUSED = "Neo.ClientError.Statement.MemoryLimitExceeded"
 CONSTRAINT_REFUSED = "Neo.ClientError.Schema.ConstraintValidationFailed"
 DATABASE = "edge_budget"
 MATCH_PAIR = "MATCH (a:Item {entity_id:'a'}), (b:Item {entity_id:'b'}) "

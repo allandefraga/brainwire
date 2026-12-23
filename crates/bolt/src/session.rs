@@ -87,16 +87,23 @@ pub struct EngineError {
     pub message: String,
 }
 
-/// The one memory-refusal code (docs/design/memory-error-contract.md): nothing of the
-/// transaction was applied, so the caller may retry it, smaller or later.
+/// A memory refusal another try may not meet (docs/design/memory-error-contract.md): nothing
+/// of the transaction was applied, so the caller may retry it, smaller or later.
 pub const MEMORY_REFUSED: &str = "Neo.TransientError.General.MemoryPressure";
+/// A statement that needs more than `memory.query` by itself. The same statement fails every
+/// time, so this is a client error: drivers retry transient ones for as long as 30 seconds.
+pub const MEMORY_LIMIT: &str = "Neo.ClientError.Statement.MemoryLimitExceeded";
 
 impl EngineError {
     /// A memory refusal with its machine-readable size hint. `reason` is one of
     /// `statement_limit`, `query_pool`, `process_limit`, `process_monitor`, `cgroup`, `ingress`.
     pub fn memory_refused(reason: &str, requested: u64, available: u64, detail: &str) -> Self {
         EngineError {
-            code: MEMORY_REFUSED.into(),
+            code: match reason {
+                "statement_limit" => MEMORY_LIMIT,
+                _ => MEMORY_REFUSED,
+            }
+            .into(),
             message: format!(
                 "{detail}; the transaction was rolled back and may be retried smaller \
                  [brainwire.memory reason={reason} requested_bytes={requested} \

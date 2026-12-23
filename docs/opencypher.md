@@ -37,7 +37,6 @@ changes labels runs as written.
   `REMOVE n:A` are refused.
 - There is one relationship of a type between two nodes, in each direction. Writing it again
   updates it, so a load can be repeated without duplicates.
-- A date or a duration is a value in a query, not in a property: store its ISO text.
 
 ## Run it
 

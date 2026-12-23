@@ -230,7 +230,7 @@ filters the paths found.
 `toBooleanList`, `toIntegerList` and `toFloatList` convert each list item using
 the corresponding `...OrNull` conversion. Unconvertible values become `null`;
 a `null` list returns `null`, and a non-list argument is an error. These are
-list conversions, not native vector indexes.
+list conversions; for embeddings see [vector search](vectors.md).
 
 `toBooleanOrNull` accepts booleans, strings and integers; unsupported value types
 and invalid strings return `null`. `toBoolean` retains its stricter type errors.
@@ -256,12 +256,14 @@ contract](cypher-regex.md) for flags, memory, errors and performance limits.
 
 **Dates and times.** `date`, `localtime`, `time`, `localdatetime`, `datetime` and
 `duration` build values from ISO 8601 text, from a map of components, or from
-another value. Keep dates in the graph as ISO text and convert them in the query:
+another value. A property holds them as they are:
 
 ```cypher
+MERGE (c:Contract {entity_id: 'c-1'}) SET c.ends_at = date('2027-01-31')
+
 MATCH (c:Contract)
-WHERE date(c.ends_at) >= date() AND date(c.ends_at) < date() + duration('P30D')
-RETURN c.name, duration.inDays(date(), date(c.ends_at)).days AS days_left
+WHERE c.ends_at >= date() AND c.ends_at < date() + duration('P30D')
+RETURN c.name, duration.inDays(date(), c.ends_at).days AS days_left
 ORDER BY days_left
 ```
 
@@ -312,16 +314,29 @@ ORDER BY days_left
   a named zone travels as a zoned datetime, a time as a time with an offset). The CLI's
   JSON prints ISO text.
 
-A temporal value **cannot be stored in a property** or passed to a procedure: store
-`toString(value)`. Text in `YYYY-MM-DD` form sorts in time order, so an index range
-over it works as long as every value has the same form:
-`WHERE c.ends_at < toString(date() + duration('P30D'))`. A predicate over
-`date(c.ends_at)` reads every node of the label.
+**Stored dates, times and durations.** A property of a node or a relationship takes any of
+the six types, also inside a list or a map, and gives back the same value to the nanosecond.
+An [index](indexes.md) on it serves `=`, `IN` and, except for durations, `<`, `<=`, `>` and
+`>=`.
+
+- A datetime keeps its instant and its zone, the zone by name. When the rules of a zone
+  change, a newer server shows the same instant with the new offset. If a release lacks the
+  zone, the value still reads, with its name and the offset it was written with; only
+  adding to it or truncating it is an error.
+- ISO text is another value: `c.ends_at = '2027-01-31'` is `false` for a stored date, and
+  `<` between the two is `null`. Keep one form per property. To convert text already in
+  the graph: `MATCH (c:Contract) SET c.ends_at = date(c.ends_at)`, which reads a date as
+  well as text, so it can run twice.
+- `entity_id`, the keys of a relationship and the `acl_*` properties stay text. A
+  [declared property type](typed-properties.md) has no date type: leave the property
+  undeclared. A [virtual graph](virtual-graphs.md) refuses a temporal value in a query.
+- An older server cannot read them and refuses to open the store, see
+  [durability](durability.md#rocksdb-in-one-picture).
 
 Years go from 0001 to 9999. The zone data (IANA 2026f) is inside the server; for years
 before the zones were set, a zone follows the clock of the zone it is linked to in that
 release (`Europe/Stockholm` before 1900 reads as Berlin). Not supported: `sum` and `avg`
-of durations, and the `P2026-01-10T...` form of a duration text.
+of durations.
 
 **Aggregates.** `count`, `sum`, `avg`, `min`, `max`, `collect`, `stdev`,
 `stdevp`, `percentileCont`, `percentileDisc`, with `DISTINCT` and grouping.
@@ -371,11 +386,11 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   properties given, and creates one when there is none. Finding them costs an
   index lookup when a property is [indexed](indexes.md) and a scan of the label
   otherwise, so a load should give an `entity_id`. In a longer pattern each node
-  is found on its own. `CREATE` without `entity_id` generates one.
+  is found on its own. A property that is null is refused: nothing equals null.
+  `CREATE` without `entity_id` generates one.
 
 **Not supported.** Writes and procedures inside a subquery, `CALL { } IN
-TRANSACTIONS`, `FOREACH`, `LOAD CSV`, temporal properties (temporal values work in
-queries), spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
+TRANSACTIONS`, `FOREACH`, `LOAD CSV`, spatial types, and aggregates inside `size()`. On a hybrid graph, a subquery,
 a pattern comprehension or a shortest path that can read a virtual label is refused,
 and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and
@@ -452,7 +467,7 @@ flowchart LR
 | Call | Arguments | Yields |
 | --- | --- | --- |
 | `algo.pageRank(label, type)` | a label and a type, or `null` for all | `node, score` |
-| `algo.BFS(start, maxDepth, type)` | a node, depth (`-1` = no limit), a type or `null` | `nodes, edges` |
+| `algo.BFS(start, maxDepth, type)` | a node, depth (`0` or `-1` = no limit), a type or `null` | `nodes, edges` |
 | `algo.SPpaths({...})` | `sourceNode, targetNode, relTypes, weightProp, costProp, maxCost, maxLen, relDirection, pathCount` | `path, pathWeight, pathCost` |
 | `algo.SSpaths({...})` | as above, without `targetNode` | `path, pathWeight, pathCost` |
 | `algo.WCC({...})` | `nodeLabels, relationshipTypes` | `node, componentId` |
@@ -465,6 +480,7 @@ flowchart LR
 | `db.meta.stats()` | none | `labels, relTypes, relCount, nodeCount, labelCount, relTypeCount, propertyKeyCount` |
 | `dbms.procedures()`, `dbms.functions()` | none | `name, mode` / `name` |
 | `db.idx.fulltext.queryNodes(label, query)` | a label with one full-text index | `node, score` |
+| `db.idx.vector.queryNodes(label, property, k, vector)` | a [vector index](vectors.md) | `node, score` (a distance) |
 
 Path searches return simple paths by increasing weight. `pathCount` is how many (default 1);
 `0` means every path of the lightest weight. With `pathCount: 1` each node is expanded once,
@@ -496,7 +512,7 @@ budget has room to keep it, but the algorithm still runs for each row: call them
 - A relationship that lacks the numeric property a call needs is an error, never a zero.
 - `db.constraints` has no rows. `db.propertyKeys` still lists declared columns only: an
   undeclared property is stored in the row, and finding its name would scan the graph.
-- Not available: the vector procedures (`db.idx.vector.*`), `db.idx.fulltext.createNodeIndex`
+- Not available: `db.idx.fulltext.createNodeIndex`
   and `drop` (use `CREATE FULLTEXT INDEX`), and any `algo.*` on a [virtual graph](hybrid-graphs.md).
 
 ## How queries are planned
@@ -507,9 +523,10 @@ Each pattern starts from its cheapest node (the anchor), then expands:
 2. `id(n)` / `elementId(n)` equality;
 3. `entity_id` equality or `IN` (primary-key lookups), then an `entity_id`
    range or `STARTS WITH`;
-4. an indexed property with `=`, `IN`, a string range or `STARTS WITH`;
-5. a label scan (including numeric and other non-string ranges, until the
-   scalar index can prove complete coverage).
+4. an indexed property with `=`, `IN`, a string range, a number range with two
+   bounds or `STARTS WITH`;
+5. a label scan (including a number range open at one end, until the scalar index
+   can prove complete coverage).
 
 `WHERE` conjuncts run right after the step that binds their variables.
 A label scan expanded in one direction streams the adjacency column family
@@ -560,7 +577,7 @@ MATCH (c:Customer) WHERE size(c.name) > 3 RETURN c.entity_id, size(c.name)
 
 Exactly one argument is required. Numbers, maps, booleans and node values are
 rejected. Lists can hold document chunks or vector components, but `size()`
-does not provide vector similarity or ANN search. It also works in UNWIND,
+does not compare vectors; see [vector search](vectors.md). It also works in UNWIND,
 SET and `count(size(...))`; aggregates inside `size()` remain unsupported.
 
 The [Python/Bolt integration check](../benchmarks/archive/2026-10-08-size/python_bolt.py)
@@ -648,7 +665,7 @@ label. Only in `MATCH`; `CREATE` and `MERGE` refuse it. A node has one label.
 | Math | `pow`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `degrees`, `radians`, `haversin`, `log2`, `isNaN` |
 | Other | `typeOf`, `randomUUID`, `toJSON`, `hasLabels(n, [labels])` |
 | Graph | `inDegree(n[, type, ...])`, `outDegree(n[, type, ...])`: count only relationships you may read, to nodes you may read |
-| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance` |
+| Points, vectors | `point({latitude, longitude})`, `distance(p1, p2)` (meters, great circle), `vecf32(list)`, `vec.euclideanDistance`, `vec.cosineDistance`, `vector.similarity.cosine`, `vector.similarity.euclidean` |
 
 A null argument gives null. A wrong type or a bad argument is an error. Regular
 expressions follow the same limits as `=~` (see [regular expressions](cypher-regex.md)).

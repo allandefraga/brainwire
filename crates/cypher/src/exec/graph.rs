@@ -180,7 +180,7 @@ fn page_verdict(
     let Some(verdicts) = ctx.cache.map(|cache| &cache.4) else {
         return Ok(None);
     };
-    if policy.knowledge_grants.is_some() || id.partition() != 0 {
+    if id.partition() != 0 {
         return Ok(None);
     }
     if verdicts.types.get().is_none()
@@ -226,11 +226,16 @@ fn page_verdict(
             if !scan && page.judged.fetch_add(1, Ordering::Relaxed) < PAGE_AFTER {
                 return Ok(None);
             }
-            let filled =
-                visible_page::<ExecError>(ctx.txn, NodeId(id.0 - at as u64), policy, |bytes| {
+            let filled = visible_page::<ExecError>(
+                ctx.txn,
+                ctx.catalog,
+                NodeId(id.0 - at as u64),
+                policy,
+                |bytes| {
                     let _scope = ctx.budget.scope();
                     ctx.budget.charge(bytes)
-                });
+                },
+            );
             let filled = match filled {
                 Ok(Some(filled)) => Some(Box::new(filled)),
                 Ok(None) => {
@@ -320,21 +325,6 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
             }
             Ok(visible)
         }
-    }
-}
-
-/// `visible` for a node a full-text posting names: it exists in this view.
-pub(super) fn indexed_visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecError> {
-    let _scope = ctx.budget.scope();
-    match ctx.visibility {
-        None => Ok(true),
-        Some(policy) => existing_node_visible_with_control::<ExecError>(
-            ctx.txn,
-            ctx.catalog,
-            id,
-            policy,
-            |bytes| ctx.budget.charge(bytes),
-        ),
     }
 }
 

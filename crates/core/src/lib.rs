@@ -10,6 +10,7 @@ pub mod schema;
 pub mod sparse;
 pub mod temporal;
 pub mod value;
+pub mod vector;
 
 #[cfg(test)]
 mod smoke {

@@ -138,9 +138,25 @@ enum Op {
     },
 }
 
+/// A word of the pool, how it occurs (0 = plain, 1 = `+`, 2 = `-`) and what it is: itself, a
+/// phrase with a second word, or its first characters as a prefix.
+#[derive(Clone, Copy, Debug)]
+struct Clause {
+    word: usize,
+    occur: u8,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Word,
+    Phrase(usize),
+    Prefix(usize),
+}
+
 #[derive(Clone, Debug)]
 struct QuerySpec {
-    clauses: Vec<(usize, u8)>,
+    clauses: Vec<Clause>,
     skip: usize,
     limit: usize,
     with_options: bool,
@@ -210,15 +226,29 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
     prop::collection::vec(op(), 1..110)
 }
 
+fn clause() -> impl Strategy<Value = Clause> {
+    let words = VOCAB.len() + QUERY_EXTRA + ABSENT.len();
+    // Early words are the frequent ones: two of them do stand side by side.
+    let kind = prop_oneof![
+        5 => Just(Kind::Word),
+        3 => (0..8usize).prop_map(Kind::Phrase),
+        2 => (1..5usize).prop_map(Kind::Prefix),
+    ];
+    let occur = prop_oneof![6 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)];
+    (0..words, 0..8usize, occur, kind).prop_map(|(any, early, occur, kind)| Clause {
+        word: if matches!(kind, Kind::Phrase(_)) {
+            early
+        } else {
+            any
+        },
+        occur,
+        kind,
+    })
+}
+
 fn query() -> impl Strategy<Value = QuerySpec> {
     (
-        prop::collection::vec(
-            (
-                0..VOCAB.len() + QUERY_EXTRA + ABSENT.len(),
-                prop_oneof![6 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)],
-            ),
-            1..=4,
-        ),
+        prop::collection::vec(clause(), 1..=4),
         0..=5usize,
         1..=10usize,
         any::<bool>(),
@@ -238,7 +268,8 @@ fn queries() -> impl Strategy<Value = Vec<QuerySpec>> {
 fn analyzer() -> impl Strategy<Value = Analyzer> {
     prop_oneof![
         Just(Analyzer::StandardFolding),
-        Just(Analyzer::StandardNoStopWords)
+        Just(Analyzer::StandardNoStopWords),
+        Just(Analyzer::StandardEmoji)
     ]
 }
 
@@ -256,23 +287,77 @@ fn query_word(i: usize) -> &'static str {
 /// Query text: occurrence 0 = term, 1 = `+term`, 2 = `-term`. A query needs a
 /// positive term, so a query without one gets its first clause demoted to a
 /// plain term.
-fn normalize(spec: &QuerySpec) -> Vec<(usize, u8)> {
+fn normalize(spec: &QuerySpec) -> Vec<Clause> {
     let mut clauses = spec.clauses.clone();
-    if clauses.iter().all(|c| c.1 == 2) {
-        clauses[0].1 = 0;
+    if clauses.iter().all(|c| c.occur == 2) {
+        clauses[0].occur = 0;
     }
     clauses
 }
 
-fn query_text(clauses: &[(usize, u8)]) -> String {
+/// The first `n` characters of a word, without a separator at the end.
+fn start_of(word: &str, n: usize) -> String {
+    let start: String = word.chars().take(n).collect();
+    start.trim_end_matches(['-', '.']).into()
+}
+
+fn query_text(clauses: &[Clause]) -> String {
     clauses
         .iter()
-        .map(|&(w, occur)| {
-            let prefix = ["", "+", "-"][occur as usize];
-            format!("{prefix}{}", query_word(w))
+        .map(|c| {
+            let sign = ["", "+", "-"][c.occur as usize];
+            let word = query_word(c.word);
+            match c.kind {
+                Kind::Word => format!("{sign}{word}"),
+                Kind::Phrase(next) => format!("{sign}\"{word} {}\"", query_word(next)),
+                Kind::Prefix(n) => format!("{sign}{}*", start_of(word, n)),
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// What a clause looks for: `n` words side by side, the last one maybe only started.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Sought {
+    words: Vec<String>,
+    started: bool,
+}
+
+impl Sought {
+    fn of(analyzer: Analyzer, clause: &Clause) -> Vec<Sought> {
+        let word = query_word(clause.word);
+        let single = |started| {
+            move |word: String| Sought {
+                words: vec![word],
+                started,
+            }
+        };
+        match clause.kind {
+            Kind::Word => tokens(analyzer, word).map(single(false)).collect(),
+            Kind::Phrase(next) => vec![Sought {
+                words: tokens(analyzer, &format!("{word} {}", query_word(next))).collect(),
+                started: false,
+            }],
+            Kind::Prefix(n) => {
+                let mut words: Vec<String> = tokens(analyzer, &start_of(word, n)).collect();
+                let last = words.pop().map(single(true));
+                words.into_iter().map(single(false)).chain(last).collect()
+            }
+        }
+    }
+
+    fn count(&self, field: &[String]) -> u32 {
+        let here = |at: &[String]| {
+            at.iter().zip(&self.words).all(|(token, word)| {
+                token == word || (self.started && token.starts_with(word.as_str()))
+            })
+        };
+        field
+            .windows(self.words.len())
+            .filter(|at| here(at))
+            .count() as u32
+    }
 }
 
 /// Readers: unrestricted, see-nothing, partial, delegated (connectors, open
@@ -528,19 +613,28 @@ fn read_docs(db: &Database, analyzer: Analyzer) -> Vec<Doc> {
 }
 
 /// Corpus statistics from scratch: documents with a kept token, and per field
-/// the documents holding tokens and the token total.
-fn corpus(docs: &[Doc], reader: Option<&ReadVisibility>) -> (u64, [(u64, u64); 3]) {
+/// the documents holding tokens and the token total. For a reader, over the documents it
+/// sees and the fields of them that hold one of the positive `terms`.
+fn corpus(
+    docs: &[Doc],
+    reader: Option<&ReadVisibility>,
+    terms: &[&Sought],
+) -> (u64, [(u64, u64); 3]) {
+    let counts = |t: &[String]| match reader {
+        None => !t.is_empty(),
+        Some(_) => terms.iter().any(|term| term.count(t) > 0),
+    };
     let mut n = 0;
     let mut f = [(0u64, 0u64); 3];
     for d in docs {
         if reader.is_some_and(|r| !r.is_visible(d.acl.as_ref(), false)) {
             continue;
         }
-        if d.toks.iter().any(|t| !t.is_empty()) {
+        if d.toks.iter().any(|t| counts(t)) {
             n += 1;
         }
         for (i, t) in d.toks.iter().enumerate() {
-            if !t.is_empty() {
+            if counts(t) {
                 f[i].0 += 1;
                 f[i].1 += t.len() as u64;
             }
@@ -554,30 +648,38 @@ fn corpus(docs: &[Doc], reader: Option<&ReadVisibility>) -> (u64, [(u64, u64); 3
 fn rank(
     docs: &[Doc],
     analyzer: Analyzer,
-    clauses: &[(usize, u8)],
+    clauses: &[Clause],
     policy: &Option<ReadVisibility>,
 ) -> Option<Vec<(u64, f64)>> {
     // term -> occurrence; a repeated term keeps the strongest (2 > 1 > 0).
-    let mut query: BTreeMap<String, u8> = BTreeMap::new();
-    for &(w, occur) in clauses {
-        for t in tokens(analyzer, query_word(w)) {
-            let e = query.entry(t).or_insert(occur);
-            *e = (*e).max(occur);
+    let mut query: BTreeMap<Sought, u8> = BTreeMap::new();
+    for clause in clauses {
+        for t in Sought::of(analyzer, clause) {
+            let e = query.entry(t).or_insert(clause.occur);
+            *e = (*e).max(clause.occur);
         }
     }
     if query.values().all(|&o| o == 2) {
         return None;
     }
     // postings: term -> doc index -> tf per field
-    let mut postings: HashMap<&str, HashMap<usize, [u32; 3]>> = HashMap::new();
-    for (i, d) in docs.iter().enumerate() {
-        for (f, toks) in d.toks.iter().enumerate() {
-            for t in toks {
-                postings.entry(t).or_default().entry(i).or_default()[f] += 1;
+    let mut postings: HashMap<&Sought, HashMap<usize, [u32; 3]>> = HashMap::new();
+    for t in query.keys() {
+        for (i, d) in docs.iter().enumerate() {
+            let tf = [0, 1, 2].map(|f: usize| t.count(&d.toks[f]));
+            if tf != [0; 3] {
+                postings.entry(t).or_default().insert(i, tf);
             }
         }
     }
-    let (n, fs) = corpus(docs, policy.as_ref());
+    let positive: Vec<&Sought> = query
+        .iter()
+        .filter(|(_, &o)| o != 2)
+        .map(|(t, _)| t)
+        .collect();
+    // A reader who sees everything shares the index totals of an unrestricted one.
+    let reader = policy.as_ref().filter(|p| !p.sees_everything());
+    let (n, fs) = corpus(docs, reader, &positive);
     let avgdl = |f: usize| {
         if fs[f].0 == 0 {
             1.0
@@ -586,7 +688,7 @@ fn rank(
         }
     };
     // Document frequencies and corpus totals use the same visible population.
-    let df = |t: &str| {
+    let df = |t: &Sought| {
         postings.get(t).map_or(0, |p| {
             p.keys()
                 .filter(|&&i| {
@@ -599,7 +701,7 @@ fn rank(
     };
     let mut scored = Vec::new();
     for (i, d) in docs.iter().enumerate() {
-        let has = |t: &str| postings.get(t).is_some_and(|p| p.contains_key(&i));
+        let has = |t: &Sought| postings.get(t).is_some_and(|p| p.contains_key(&i));
         let must_ok = query.iter().all(|(t, &o)| o != 1 || has(t));
         let not_hit = query.iter().any(|(t, &o)| o == 2 && has(t));
         let positive = query.iter().any(|(t, &o)| o != 2 && has(t));
@@ -614,7 +716,7 @@ fn rank(
             let dfv = df(t);
             let big_n = n as f64;
             let idf = (1.0 + (big_n - dfv as f64 + 0.5) / (dfv as f64 + 0.5)).ln();
-            let tf = postings[t.as_str()][&i];
+            let tf = postings[t][&i];
             let mut sat = 0.0;
             for f in 0..3 {
                 if tf[f] > 0 {
@@ -693,7 +795,7 @@ fn run_query(
     db: &Database,
     index: &str,
     spec: &QuerySpec,
-    clauses: &[(usize, u8)],
+    clauses: &[Clause],
     policy: &Option<ReadVisibility>,
 ) -> Result<Vec<(u64, f64)>, String> {
     let options = if spec.with_options {
@@ -748,7 +850,7 @@ fn check(what: &str, db: &Database, analyzer: Analyzer, qs: &[QuerySpec]) {
         "{what}: stats vs recount"
     );
     let docs = read_docs(db, analyzer);
-    let (n, fs) = corpus(&docs, None);
+    let (n, fs) = corpus(&docs, None, &[]);
     assert_eq!(stats.documents, n, "{what}: documents");
     assert_eq!(stats.truncated, 0, "{what}: truncated");
     for (f, field) in stats.fields.iter().enumerate() {

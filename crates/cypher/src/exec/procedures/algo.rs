@@ -639,7 +639,7 @@ fn bfs(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     let mut level = vec![start];
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     let mut reached = 0;
-    while !level.is_empty() && (depth < 0 || reached < depth) {
+    while !level.is_empty() && (depth <= 0 || reached < depth) {
         // Ascending id within a level; the lowest-id parent claims a node.
         let mut next: BTreeMap<NodeId, Relationship> = BTreeMap::new();
         for &u in &level {

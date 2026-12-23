@@ -668,7 +668,7 @@ fn null_heavy_payloads_are_guarded_only_when_the_read_needs_them() {
         assert_eq!(pool.usage().reserved_bytes, 0);
         assert_eq!(pool.usage().rejections, 1);
     }
-    // Some(empty) remains authoritative and retains the guarded document path.
+    // Document grants, even none, read whether the node is a document and not its payload.
     let mut grants = policy();
     grants.knowledge_grants = Some(vec![]);
     let mut tx = QueryTransaction::begin_with_limits(
@@ -681,13 +681,11 @@ fn null_heavy_payloads_are_guarded_only_when_the_read_needs_them() {
     .unwrap()
     .with_read_visibility(grants)
     .unwrap();
-    assert!(matches!(
-        tx.run(
-            "MATCH (n:Doc {entity_id:'null-visible'}) RETURN n.entity_id",
-            &BTreeMap::new()
-        ),
-        Err(ExecError::MemoryLimit { .. })
-    ));
+    let read = tx.run(
+        "MATCH (n:Doc {entity_id:'null-visible'}) RETURN n.entity_id",
+        &BTreeMap::new(),
+    );
+    assert_eq!(read.unwrap().rows, vec![vec![string("null-visible")]]);
 }
 
 #[test]

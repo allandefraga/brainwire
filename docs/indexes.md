@@ -5,7 +5,8 @@ an indexed field in the ontology or creating an index on a running standalone
 server. See [online catalog changes](online-catalog.md) for permissions and
 transaction rules. For edge predicates, see
 [relationship property indexes](relationship-property-indexes.md). For ranked text
-search, see [full-text search with BM25](fulltext.md).
+search, see [full-text search with BM25](fulltext.md). For the nearest embeddings, see
+[vector search](vectors.md).
 
 ## Create and inspect an online index
 
@@ -25,7 +26,7 @@ available for supported predicates. The builder resumes after a server restart.
 
 ## Supported query paths
 
-Ontology `indexed_fields` and `er_fields` declare string, Boolean and finite numeric equality
+Ontology `indexed_fields` and `er_fields` declare string, Boolean, finite numeric, date, time and duration equality
 indexes. `entity_id` has a separate primary lookup. Node writes, overwrites,
 NULL removal and deletion update index keys in the same RocksDB transaction;
 commit syncs the WAL. Ready declarations have been atomically backfilled.
@@ -52,13 +53,18 @@ RETURN c.entity_id
 ```
 
 Standalone OR/NOT, row-dependent expressions, unsupported values and
-unready declarations scan. Equality, `IN`, string ranges and `STARTS WITH`
+unready declarations scan. Equality, `IN`, string, date and time ranges and `STARTS WITH`
 can use an indexed property as an anchor (see
 [how queries are planned](local-cypher.md#how-queries-are-planned)). String
 range and prefix candidates are visited incrementally, so an unordered `LIMIT`
-can stop early. Numeric and other non-string ranges fall back to a label scan:
-the current index cannot prove completeness for all values, including stored
-nonfinite floats. Use `ORDER BY` when a stable result order is needed; unordered
+can stop early. A number, date or time range with two bounds, `x >= $a AND x < $b`,
+uses the index too: rows are read a batch at a time in ID order, and a range that
+holds more than a quarter of a large label is scanned instead. A number range open
+at one end falls back to a label scan, because the index leaves out the infinities
+that match it: give both ends. A range over dates or times reads the values of the
+type of its bounds; datetimes and times are kept by instant, whatever their offset
+or zone. A duration has no order, so only `=` and `IN` use the index.
+Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
 lookup keys and candidate IDs are conservatively charged to the query budget.
 This accounting does not impose an RSS ceiling. A safe equality outside an OR

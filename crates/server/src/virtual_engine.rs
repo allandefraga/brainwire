@@ -771,7 +771,7 @@ mod tests {
         let Err(error) = engine.run(Some("shop"), ALL, &PackValue::Map(vec![])) else {
             panic!("an oversized page must be refused");
         };
-        assert_eq!(error.code, brainwire_bolt::session::MEMORY_REFUSED);
+        assert_eq!(error.code, brainwire_bolt::session::MEMORY_LIMIT);
         engine.abort().unwrap();
         assert_eq!(reserved(&databases), 0);
         drop(engine);

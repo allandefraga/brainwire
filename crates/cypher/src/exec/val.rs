@@ -52,7 +52,7 @@ impl Val {
         matches!(self, Val::Null)
     }
 
-    /// The plain value; graph entities have none. To write a property use [`Self::into_stored`].
+    /// The plain value, as a property or a procedure takes it; graph entities have none.
     pub fn into_value(self) -> Result<Value, ExecError> {
         Ok(match self {
             Val::Null => Value::Null,
@@ -78,18 +78,6 @@ impl Val {
                 ));
             }
         })
-    }
-
-    /// A value a property or a procedure takes: the disk format has no temporal types.
-    pub fn into_stored(self) -> Result<Value, ExecError> {
-        let value = self.into_value()?;
-        match value.temporal() {
-            Some(t) => Err(ExecError::Semantic(format!(
-                "a {} cannot be stored in a property or passed to a procedure: use its ISO text, toString(...)",
-                t.type_name()
-            ))),
-            None => Ok(value),
-        }
     }
 
     pub fn has_entity(&self) -> bool {

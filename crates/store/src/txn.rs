@@ -15,7 +15,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
-use crate::records::{acl_page_key, record_key, Key as RecordKey, Records};
+use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PAGE};
 
 /// Keys a range scan reads through the block cache before it switches to an
 /// uncached, read-ahead iterator (see `visit_matching`).
@@ -37,6 +37,7 @@ pub enum Cf {
     Acl,
     Note,
     RelationshipIdx,
+    VectorIdx,
 }
 
 impl Cf {
@@ -54,6 +55,7 @@ impl Cf {
             Cf::Acl => "acl",
             Cf::Note => "note",
             Cf::RelationshipIdx => crate::db::RELATIONSHIP_INDEX_FAMILY,
+            Cf::VectorIdx => crate::db::VECTOR_INDEX_FAMILY,
         }
     }
 }
@@ -574,10 +576,10 @@ pub struct Txn<'db> {
     /// at commit after `writes`, invisible to this transaction's reads, and
     /// never in the conflict history (like every posting key).
     postings: Vec<(Vec<u8>, Vec<u8>)>,
-    /// `idx` key ranges `[from, to)` deleted at commit before `writes`, by a
-    /// full-text drop (`delete_fulltext_range`); invisible to this
+    /// Key ranges `[from, to)` deleted at commit before `writes`, by the drop
+    /// of a full-text or vector index (`delete_index_range`); invisible to this
     /// transaction's reads and never in the conflict history.
-    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    range_deletes: Vec<(Cf, Vec<u8>, Vec<u8>)>,
     depends: BTreeSet<Key>,
     /// Range dependencies recorded by `scan_prefix_for_update`: (cf, prefix)
     /// pairs such that a write landing anywhere under that prefix, by a
@@ -780,20 +782,20 @@ impl<'db> Txn<'db> {
 
     /// What [`Self::keep_acl_page`] kept for the ids from `lo`, when it is what this
     /// transaction would read.
-    pub(crate) fn acl_page(&self, lo: u64) -> Option<std::sync::Arc<[u8]>> {
+    pub(crate) fn acl_page(&self, lo: u64, documents: bool) -> Option<std::sync::Arc<[u8]>> {
         let (records, seq, _) = self
             .record(Cf::Acl, &lo.to_be_bytes())
-            .filter(|_| self.writes.is_empty())?;
-        records.get(acl_page_key(lo), seq).flatten()
+            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)?;
+        records.get(acl_page_key(lo, documents), seq).flatten()
     }
 
     /// Keep what was read of the [`ACL_PAGE`] ids from `lo`, for later snapshots too.
-    pub(crate) fn keep_acl_page(&self, lo: u64, page: Vec<u8>) {
+    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: Vec<u8>) {
         if let Some((records, seq, _)) = self
             .record(Cf::Acl, &lo.to_be_bytes())
-            .filter(|_| self.writes.is_empty())
+            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)
         {
-            records.put(acl_page_key(lo), seq, Some(page.into()));
+            records.put(acl_page_key(lo, documents), seq, Some(page.into()));
         }
     }
 
@@ -979,12 +981,12 @@ impl<'db> Txn<'db> {
         self.postings.push((key, value));
     }
 
-    /// Delete every `idx` key in `[from, to)` with one range tombstone. For
-    /// a dropped full-text id only, which nothing writes any more.
-    pub(crate) fn delete_fulltext_range(&mut self, from: Vec<u8>, to: Vec<u8>) {
-        debug_assert!(crate::fulltext::is_fulltext_key(Cf::Idx, &from));
+    /// Delete every key of `cf` in `[from, to)` with one range tombstone. For
+    /// a dropped full-text or vector index id only, which nothing writes any more.
+    pub(crate) fn delete_index_range(&mut self, cf: Cf, from: Vec<u8>, to: Vec<u8>) {
+        debug_assert!(cf == Cf::VectorIdx || crate::fulltext::is_fulltext_key(cf, &from));
         self.touch();
-        self.range_deletes.push((from, to));
+        self.range_deletes.push((cf, from, to));
     }
 
     fn stage(&mut self, cf: Cf, key: Vec<u8>, value: Option<Vec<u8>>) {
@@ -1033,6 +1035,7 @@ impl<'db> Txn<'db> {
             prefix,
             prefix_end(prefix),
             |key| key.starts_with(prefix),
+            false,
             visit,
         )
     }
@@ -1048,7 +1051,22 @@ impl<'db> Txn<'db> {
         if lo >= hi {
             return Ok(());
         }
-        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, visit)
+        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, false, visit)
+    }
+
+    /// [`Self::visit_range`] that never fills the block cache, not even with its first
+    /// keys: for one long scan split over many short ranges.
+    pub fn visit_range_uncached<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        lo: &[u8],
+        hi: &[u8],
+        visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if lo >= hi {
+            return Ok(());
+        }
+        self.visit_matching(cf, lo, Some(hi.to_vec()), |key| key < hi, true, visit)
     }
 
     /// Stream every key of a family from `lo` (inclusive) to its end.
@@ -1058,7 +1076,7 @@ impl<'db> Txn<'db> {
         lo: &[u8],
         visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.visit_matching(cf, lo, None, |_| true, visit)
+        self.visit_matching(cf, lo, None, |_| true, false, visit)
     }
 
     fn visit_matching<E: From<StoreError>>(
@@ -1067,6 +1085,7 @@ impl<'db> Txn<'db> {
         lo: &[u8],
         upper: Option<Vec<u8>>,
         in_range: impl Fn(&[u8]) -> bool,
+        uncached: bool,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         // An upper bound stops RocksDB at the end of the range instead of
@@ -1087,7 +1106,7 @@ impl<'db> Txn<'db> {
             }
             self.snapshot.raw_iterator_cf_opt(&handle, options)
         };
-        let mut disk = iterator(false);
+        let mut disk = iterator(uncached);
         disk.seek(lo);
         let mut read = 0_usize;
         let mut overlay = self
@@ -1098,7 +1117,7 @@ impl<'db> Txn<'db> {
         loop {
             disk.status().map_err(StoreError::from)?;
             read += 1;
-            if read == LONG_SCAN_KEYS {
+            if read == LONG_SCAN_KEYS && !uncached {
                 if let Some(key) = disk.key().map(<[u8]>::to_vec) {
                     disk = iterator(true);
                     disk.seek(&key);
@@ -1271,6 +1290,11 @@ impl<'db> Txn<'db> {
                 "relationship indexes require standalone storage",
             ));
         }
+        if self.db.has_vector_index_format() {
+            return Err(ApplyError::Invalid(
+                "vector indexes require standalone storage",
+            ));
+        }
         if self.db.committer.lock().unknown_write {
             return Err(ApplyError::Invalid(
                 "uncertain storage write requires reopen",
@@ -1307,9 +1331,11 @@ impl<'db> Txn<'db> {
         if self.has_conflict(&st) {
             return Err(TxnError::Conflict.into());
         }
+        // A replica that cannot read these rows must refuse the batch, not store it.
+        let version = if self.stages_temporals() { 2 } else { 1 };
         let writes = std::mem::take(&mut self.writes);
         let batch = Batch {
-            version: 1,
+            version,
             index,
             mutations: writes
                 .into_iter()
@@ -1325,6 +1351,26 @@ impl<'db> Txn<'db> {
         st.release(self.registered, self.writer);
         self.done = true;
         Ok(Some(batch))
+    }
+
+    /// Whether a staged node or relationship holds a date, a time or a duration.
+    fn stages_temporals(&self) -> bool {
+        [Cf::Node, Cf::Out].into_iter().any(|cf| {
+            self.writes
+                .range((cf, Vec::new())..)
+                .take_while(|((family, _), _)| *family == cf)
+                .filter_map(|(_, value)| value.as_deref())
+                .any(|value| {
+                    let row = match cf {
+                        Cf::Node => crate::graph::split_node(value).map(|(_, row)| row),
+                        _ => Ok(value),
+                    };
+                    // A row that does not read is not this check's to report.
+                    row.is_ok_and(|row| {
+                        brainwire_core::codec::row_has_temporal(row).unwrap_or(false)
+                    })
+                })
+        })
     }
 
     /// Whether this transaction stages a node or adjacency change.
@@ -1480,6 +1526,11 @@ impl<'db> Txn<'db> {
         {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
         }
+        // Here, not where rows are encoded: this is the one place every row passes, a replicated
+        // batch included, and a transaction that never commits must not change the format.
+        if !db.has_temporal_format() && self.stages_temporals() {
+            db.ensure_temporal_format()?;
+        }
         // The staged mutations go into the batch before the committer lock:
         // a full-text build batch sorts up to 262,144 postings, and writers
         // would wait on it. Under the lock only the request ledger (its own
@@ -1488,8 +1539,8 @@ impl<'db> Txn<'db> {
         let mut batch = rocksdb::WriteBatch::default();
         // Range deletions first, so a put of this batch inside a range survives.
         let idx = db.cf(Cf::Idx.name())?;
-        for (from, to) in &self.range_deletes {
-            batch.delete_range_cf(&idx, from, to);
+        for (cf, from, to) in &self.range_deletes {
+            batch.delete_range_cf(&db.cf(cf.name())?, from, to);
         }
         for ((cf, key), value) in &self.writes {
             let handle = db.cf(cf.name())?;

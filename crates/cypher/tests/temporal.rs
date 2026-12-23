@@ -1,5 +1,5 @@
 use brainwire_core::{schema::GraphMapping, temporal, temporal::Kind, value::Value};
-use brainwire_cypher::{execute, ExecError, Out};
+use brainwire_cypher::{execute, ExecError, Out, QueryTransaction};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
 
@@ -219,6 +219,8 @@ fn arithmetic_and_truncation() {
             ("duration('P1DT12H') * 2", "P2DT24H"),
             ("0.5 * duration('P1M')", "P15DT5H14M33S"),
             ("duration('P1D') / 2", "PT12H"),
+            ("duration('PT0.000000003S') / 2", "PT0.000000001S"),
+            ("duration('PT-7S') * 0.1", "PT-0.7S"),
             ("date('2026-01-31') + null", "null"),
             ("[1] + date('2026-01-31')", "1 2026-01-31"),
             ("duration.between(date('2026-01-01'), date('2026-02-03'))", "P1M2D"),
@@ -275,7 +277,7 @@ fn arithmetic_and_truncation() {
     );
     assert!(matches!(
         execute(&db, "RETURN duration('P1D') / 0", &BTreeMap::new()),
-        Err(ExecError::External { .. })
+        Err(ExecError::Statement { .. })
     ));
 }
 
@@ -467,45 +469,286 @@ fn dates_kept_as_text_filter_nodes_with_and_without_an_index() {
 }
 
 #[test]
-fn storing_one_is_refused_and_writes_nothing() {
+fn a_property_holds_one_exactly() {
     let (_dir, db) = database();
     let params = BTreeMap::from([(
         "d".to_string(),
         Value::Temporal(temporal::parse(Kind::Date, "2026-01-01").unwrap()),
     )]);
     for query in [
-        "CREATE (:Customer {entity_id: 'x', at: date()})",
+        "CREATE (:Customer {entity_id: 'x', at: date('2026-01-01')})",
         "CREATE (:Customer {entity_id: 'x', at: $d})",
         "MERGE (c:Customer {entity_id: 'x'}) SET c.at = $d",
-        "MERGE (c:Customer {entity_id: 'x'}) SET c += {at: [{deep: $d}]}",
-        "MERGE (c:Customer {entity_id: 'x'}) ON CREATE SET c.at = duration('P1D')",
-        "MERGE (c:Customer {at: $d})",
+        "MERGE (c:Customer {entity_id: 'x'}) SET c += {at: $d}",
+        "MERGE (c:Customer {entity_id: 'x'}) ON CREATE SET c.at = $d",
         "UNWIND [{at: $d}] AS row MERGE (c:Customer {entity_id: 'x'}) SET c += row",
-        "CALL db.setNodeAcls([{at: $d}])",
+        "MERGE (c:Customer {at: $d})",
     ] {
-        match execute(&db, query, &params) {
-            Err(ExecError::Semantic(m) | ExecError::Statement { message: m, .. }) => {
-                assert!(m.contains("toString("), "{query}: {m}")
-            }
-            other => panic!("{query}: {other:?}"),
-        }
+        execute(&db, query, &params).unwrap_or_else(|e| panic!("{query}: {e}"));
+        assert_eq!(
+            text(&rows(&db, "MATCH (c:Customer) RETURN [c.at, c.at.year, c.at + duration('P1D'), valueType(c.at), properties(c).at]")[0][0]),
+            "2026-01-01 2026 2026-01-02 DATE NOT NULL 2026-01-01",
+            "{query}"
+        );
+        execute(&db, "MATCH (c:Customer) DETACH DELETE c", &params).unwrap();
     }
-    assert_eq!(
-        rows(&db, "MATCH (c:Customer {entity_id: 'x'}) RETURN count(c)"),
-        [[Value::Int(0)]]
-    );
+    // Any type, at any depth, on nodes and relationships.
+    let all = "[date('0001-01-01'), localtime('23:59:59.999999999'), time('10:00-03:00'), \
+        localdatetime('9999-12-31T23:59:59.999999999'), datetime('2026-10-25T02:30+01:00[Europe/Paris]'), \
+        duration('P-1M2DT-3.5S'), {in: [date('2026-01-01')]}]";
     execute(
         &db,
-        "CREATE (:Customer {entity_id: 'x', at: toString($d)})",
+        &format!("CREATE (:Customer {{entity_id: 'x', at: {all}}})-[:WORKS_AT {{at: {all}}}]->(:Company {{entity_id: 'y'}})"),
         &params,
     )
     .unwrap();
+    let got = rows(
+        &db,
+        &format!("MATCH (a:Customer)-[r:WORKS_AT]->() RETURN a.at, r.at, {all}"),
+    );
+    assert_eq!(got[0][0], got[0][2]);
+    assert_eq!(got[0][1], got[0][2]);
+    let guard = |at: &str| {
+        execute(
+            &db,
+            &format!("CALL db.assertNodeState('Customer', 'x', {{on: {at}}})"),
+            &BTreeMap::new(),
+        )
+    };
+    execute(&db, "MATCH (c:Customer) SET c.on = $d", &params).unwrap();
+    guard("date('2026-01-01')").unwrap();
+    assert!(guard("date('2026-01-02')").is_err() && guard("'2026-01-01'").is_err());
+    // The text of a date is another value: MERGE must not find or replace the node of one.
+    execute(&db, "MATCH (c) DETACH DELETE c", &params).unwrap();
+    for _ in 0..2 {
+        execute(&db, "MERGE (:Customer {at: $d})", &params).unwrap();
+        execute(&db, "MERGE (:Customer {at: '2026-01-01'})", &params).unwrap();
+    }
     assert_eq!(
         rows(
             &db,
-            "MATCH (c:Customer {entity_id: 'x'}) RETURN date(c.at).year"
+            "MATCH (c:Customer) RETURN count(c), count(DISTINCT c.at)"
         ),
-        [[Value::Int(2026)]]
+        [[Value::Int(2), Value::Int(2)]]
+    );
+    // Access metadata stays text.
+    assert!(execute(
+        &db,
+        "CREATE (:Customer {entity_id: 'z', acl_allow: [$d]})",
+        &params
+    )
+    .is_err());
+    refuse(
+        &db,
+        &[(
+            "CALL db.setNodeAcls([{label: 'Customer', entityId: 'x', allow: [date()]}])",
+            "allow requires a list of strings",
+        )],
+    );
+}
+
+/// Values of every type, many sharing an instant, around the clock changes of a zone.
+fn sample() -> Vec<Value> {
+    let mut out = vec![Value::Null, Value::Int(5), Value::Str("2026-03-29".into())];
+    for day in [
+        "0001-01-01",
+        "1969-12-31",
+        "1970-01-01",
+        "2026-03-29",
+        "9999-12-31",
+    ] {
+        out.push(Value::Temporal(temporal::parse(Kind::Date, day).unwrap()));
+        for time in ["00:00", "02:30", "02:30:00.000000001", "23:59:59.999999999"] {
+            let text = format!("{day}T{time}");
+            out.push(Value::Temporal(
+                temporal::parse(Kind::LocalDateTime, &text).unwrap(),
+            ));
+            for zone in [
+                "Z",
+                "+01:00",
+                "-03:00",
+                "[Europe/Paris]",
+                "[UTC]",
+                "[America/Sao_Paulo]",
+            ] {
+                // The ends of the range do not exist in every zone.
+                out.extend(
+                    temporal::parse(Kind::DateTime, &format!("{text}{zone}")).map(Value::Temporal),
+                );
+            }
+        }
+    }
+    // Both sides of a fold: one wall clock, two instants.
+    for text in [
+        "2026-10-25T02:30+02:00[Europe/Paris]",
+        "2026-10-25T02:30+01:00[Europe/Paris]",
+    ] {
+        out.push(Value::Temporal(
+            temporal::parse(Kind::DateTime, text).unwrap(),
+        ));
+    }
+    for text in ["00:00", "12:00:00.5", "23:59:59.999999999"] {
+        out.push(Value::Temporal(
+            temporal::parse(Kind::LocalTime, text).unwrap(),
+        ));
+        for offset in ["Z", "+14:00", "-12:00", "+00:01"] {
+            let text = format!("{text}{offset}");
+            out.push(Value::Temporal(temporal::parse(Kind::Time, &text).unwrap()));
+        }
+    }
+    for text in ["P0D", "P1M", "P30D", "PT24H", "P1D", "P-1D"] {
+        out.push(Value::Temporal(temporal::parse_duration(text).unwrap()));
+    }
+    out
+}
+
+/// `at` has an index, `raw` holds the same value without one: every predicate must answer
+/// alike, on nodes and on relationships.
+#[test]
+fn an_index_on_temporal_values_answers_as_a_scan_does() {
+    use brainwire_store::graph::{visit_index_range, GraphError};
+    let (_dir, db) = database();
+    execute(
+        &db,
+        "CREATE INDEX FOR (c:Customer) ON (c.at)",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    execute(
+        &db,
+        "CREATE INDEX FOR ()-[r:WORKS_AT]-() ON (r.at)",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    while db.index_step(1024).unwrap() {}
+    let sample = sample();
+    let items = sample.iter().enumerate().map(|(i, value)| {
+        Value::Map(BTreeMap::from([
+            ("id".to_string(), Value::Str(format!("c{i}"))),
+            ("i".to_string(), Value::Int(i as i64)),
+            ("v".to_string(), value.clone()),
+        ]))
+    });
+    let mut params = BTreeMap::from([("rows".to_string(), Value::List(items.collect()))]);
+    with(
+        &db,
+        "UNWIND $rows AS row CREATE (:Customer {entity_id: row.id, i: row.i, at: row.v, raw: row.v})
+         -[:WORKS_AT {i: row.i, at: row.v, raw: row.v}]->(:Company {entity_id: row.id})",
+        &params,
+    );
+    params.remove("rows");
+    let check = |params: &BTreeMap<String, Value>, predicate: &str| {
+        let ask = |pattern: &str, field: &str| {
+            let predicate = predicate.replace("x.at", &format!("x.{field}"));
+            let query = format!("MATCH {pattern} WHERE {predicate} RETURN x.i ORDER BY x.i");
+            with(&db, &query, params)
+        };
+        let want = ask("(x:Customer)", "raw");
+        for pattern in ["(x:Customer)", "()-[x:WORKS_AT]->()"] {
+            assert_eq!(ask(pattern, "at"), want, "{pattern} {predicate} {params:?}");
+        }
+        want.len()
+    };
+    let mut matched = 0;
+    for (i, value) in sample.iter().enumerate() {
+        params.insert("p".into(), value.clone());
+        params.insert("q".into(), sample[(i * 7 + 3) % sample.len()].clone());
+        for predicate in [
+            "x.at = $p",
+            "x.at < $p",
+            "x.at <= $p",
+            "x.at > $p",
+            "$p <= x.at",
+            "$p <= x.at AND x.at < $q",
+            "$q < x.at AND x.at <= $p",
+            "x.at IN [$p, $q]",
+        ] {
+            matched += check(&params, predicate);
+        }
+        assert_eq!(
+            check(&params, "x.at = $p") > 0,
+            !matches!(value, Value::Null),
+            "{value:?}"
+        );
+    }
+    assert!(matched > 5_000, "{matched}");
+
+    // And the index did answer: only the neighbours of the bounds were read.
+    let catalog = db.catalog().unwrap().unwrap();
+    let ty = catalog.node_type("Customer").unwrap();
+    let candidates = |lower: &str, upper: Option<Value>| {
+        let mut n = 0;
+        let lower = Value::Temporal(temporal::parse(Kind::Date, lower).unwrap());
+        let used = visit_index_range::<GraphError>(
+            &db.begin(),
+            ty,
+            "at",
+            Some(&lower),
+            upper.as_ref(),
+            None,
+            |_| {
+                n += 1;
+                Ok(())
+            },
+        );
+        used.unwrap().then_some(n)
+    };
+    assert_eq!(candidates("1970-01-01", None), Some(3));
+    let month = Value::Temporal(temporal::parse_duration("P1M").unwrap());
+    assert_eq!(candidates("1970-01-01", Some(month)), None);
+
+    // Ordering, grouping and min/max do not depend on the index either.
+    let ask = |field: &str| {
+        let q = |tail: &str| rows(&db, &tail.replace("FIELD", field));
+        [
+            q("MATCH (c:Customer) RETURN c.FIELD AS v, c.i ORDER BY v, c.i"),
+            q("MATCH (c:Customer) WITH c.FIELD AS v, count(*) AS n RETURN v, n ORDER BY v, n"),
+            q("MATCH (c:Customer) WHERE valueType(c.FIELD) STARTS WITH 'DATE' RETURN min(c.FIELD), max(c.FIELD)"),
+        ]
+    };
+    assert_eq!(ask("at"), ask("raw"));
+}
+
+#[test]
+fn an_indexed_temporal_value_moves_and_goes_with_its_node() {
+    let (_dir, db) = database();
+    execute(
+        &db,
+        "CREATE INDEX FOR (c:Customer) ON (c.at)",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    while db.index_step(1024).unwrap() {}
+    let count = |query: &str| {
+        rows(
+            &db,
+            &format!("MATCH (c:Customer) WHERE {query} RETURN count(c)"),
+        )
+    };
+    let run = |query: &str| execute(&db, query, &BTreeMap::new()).unwrap();
+    run("CREATE (:Customer {entity_id: 'x', at: datetime('2026-01-01T00:00Z')})");
+    run("MATCH (c:Customer) SET c.at = c.at + duration('P1D')");
+    assert_eq!(
+        count("c.at = datetime('2026-01-01T00:00Z')"),
+        [[Value::Int(0)]]
+    );
+    assert_eq!(
+        count("c.at > datetime('2026-01-01T00:00Z')"),
+        [[Value::Int(1)]]
+    );
+    let mut tx = QueryTransaction::begin(&db).unwrap();
+    tx.run("MATCH (c:Customer) REMOVE c.at", &BTreeMap::new())
+        .unwrap();
+    drop(tx);
+    assert_eq!(
+        count("c.at = datetime('2026-01-02T00:00Z')"),
+        [[Value::Int(1)]]
+    );
+    run("MATCH (c:Customer) DETACH DELETE c");
+    brainwire_store::graph::check_invariants(&db).unwrap();
+    assert_eq!(
+        count("c.at > datetime('2026-01-01T00:00Z')"),
+        [[Value::Int(0)]]
     );
 }
 

@@ -238,7 +238,7 @@ mod tests {
     fn status_parser_refuses_source_before_building_an_ast() {
         let failure =
             status_query(&"invalid source ".repeat(1000), &BTreeMap::new(), 1024).unwrap_err();
-        assert_eq!(failure.code, "Neo.TransientError.General.MemoryPressure");
+        assert_eq!(failure.code, brainwire_bolt::session::MEMORY_LIMIT);
         assert!(failure.message.contains("reason=statement_limit"));
     }
 
@@ -600,7 +600,7 @@ mod integration_tests {
         .unwrap();
         let source = "RETURN '".to_owned() + &"x".repeat(100_000) + "'";
         let failure = e.run(None, &source, &PackValue::Map(vec![])).err().unwrap();
-        assert_eq!(failure.code, "Neo.TransientError.General.MemoryPressure");
+        assert_eq!(failure.code, brainwire_bolt::session::MEMORY_LIMIT);
         e.abort().unwrap();
         assert_eq!(databases.get("default").unwrap().stats().unwrap().nodes, 0);
         assert_eq!(
