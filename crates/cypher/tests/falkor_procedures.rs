@@ -206,12 +206,13 @@ fn bfs_and_paths_match_falkordb() {
         ),
         [["4"]]
     );
+    // Measured on FalkorDB 4.4.1; a later release answers depth 0 with no row.
     assert_eq!(
         rows(
             &db,
             &format!("{from_a}CALL algo.BFS(a,0,null) YIELD nodes RETURN size(nodes)")
         ),
-        [["0"]]
+        [["4"]]
     );
     // A null start gives no row; an unknown type reaches nothing; a non-node is refused.
     assert!(rows(&db, "CALL algo.BFS(null,2,null) YIELD nodes RETURN nodes").is_empty());
