@@ -88,6 +88,13 @@ jobs:
       - name: Install Neo4j Bolt driver
         run: python -m pip install neo4j==5.28.4 duckdb==2.0.1
 
+      - name: Verify openCypher conformance against the recorded result
+        run: |
+          git init -q "$RUNNER_TEMP/openCypher"
+          git -C "$RUNNER_TEMP/openCypher" fetch -q --depth 1 https://github.com/opencypher/openCypher.git 677cbafabb8c3c5eed458fd3b1ec0daec8d67d23
+          git -C "$RUNNER_TEMP/openCypher" checkout -q FETCH_HEAD
+          python crates/server/tests/opencypher_tck.py --binary target/debug/brainwire --tck "$RUNNER_TEMP/openCypher/tck"
+
       - name: Install optional agent integration
         run: python -m pip install '.[mcp]'
 

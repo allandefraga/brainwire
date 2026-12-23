@@ -13,6 +13,8 @@
   at start. After `docker update --memory` the server kept refusing by the old one and the
   log did not say why; it now gives the process's memory, the ceiling and the memory
   detected now, and asks for a restart.
+- **The openCypher TCK runs on every change,** and a scenario that stops passing fails the
+  build. What does not pass is listed by name; see [conformance](docs/opencypher.md).
 - **Behaviour change: `IS NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~`
   are read before a comparison,** as in openCypher. `a = b IS NULL` means `a = (b IS NULL)`
   and `a = b IN c` means `a = (b IN c)`; both used to group the comparison first and could

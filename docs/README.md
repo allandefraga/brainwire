@@ -44,6 +44,7 @@ start with the [table in the README](../README.md#choose-memory) and then read
 | Load a large first batch into a running server | [Online bulk load sessions](online-bulk-load.md) |
 | Enforce scalar types in a new standalone graph | [Typed properties](typed-properties.md) |
 | Query relationships | [Supported Cypher and CLI](local-cypher.md) |
+| See how much of openCypher is covered | [openCypher conformance](opencypher.md) |
 | Inspect a running graph | [Connected terminal workspace](connected-status.md) |
 | Read the status panel (memory, disk, RocksDB) | [Reading the status panel](guides/status-panel.md) |
 | Add an index | [Node indexes](indexes.md) · [Relationship property indexes](relationship-property-indexes.md) · [Full-text search](fulltext.md) |
