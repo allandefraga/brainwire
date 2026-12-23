@@ -55,8 +55,9 @@ file, or `BRAINWIRE_MEMORY_CACHE=40%`. It is taken from `memory.total` when that
 set, else from the detected memory, and rounded down to a whole MiB, so the same
 setting fits a container of any size. `memory.total` itself is a percentage of the
 detected memory. The server refuses to start when a value is not above 0% and up to
-100%, when no memory was detected, and when cache + query + ingress + virtual come to
-more than `memory.limit` (with `memory.total`: more than it). `config show` prints the
+100%, when a percentage has no detected memory to be taken of, and when, with any
+percentage set, cache + query + ingress + virtual come to more than `memory.limit` or
+the detected memory (with `memory.total`: more than it). `config show` prints the
 resulting sizes.
 
 ```sh
@@ -67,10 +68,13 @@ docker run --memory 3g --env BRAINWIRE_MEMORY_CACHE=40% \
 **Why queries got more and the cache did not.** Measured on v0.45.0 with explicit
 budgets, no swap, every answer checked. With 1M nodes and up to 32 clients, a quarter
 for queries (beside a larger cache) cut refused queries from 65 to 22 at 512 MiB and
-from 23 to 0 at 1 GiB. With 6M nodes and more than 2 GiB of tables in a 2 GiB
+from 23 to 0 at 1 GiB. All of them were one query, a `collect()` of 1M values: at
+1 GiB it needs the larger share to be answered beside writes, and at 512 MiB it is
+still refused after an update. With 6M nodes and more than 2 GiB of tables in a 2 GiB
 container, killed four times during writes, three splits kept every acknowledged write
 and had no OOM kill; a 40% cache only used more memory (anonymous peak 1,507 MiB,
-against 1,407 with 25% for cache and queries and 1,130 with 1/8 for queries). Heavy
+against 1,407 with 25% for cache and queries and 1,130 with 1/8 for queries; in the
+40% run no kill landed inside a flush). Heavy
 stored and virtual reads together peaked near 1,440 MiB of 2 GiB, also without an OOM
 kill. One run each: they show that the split holds, not how much faster it is.
 

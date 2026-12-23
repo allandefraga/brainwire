@@ -68,9 +68,9 @@ flowchart TB
   G["RSS guard memory.limit (90%): warn 80% of it, refuse new RUNs at 95%"] -.-> L
 ```
 
-Memtables are inside the cache; do not add them twice. At 4 GiB the defaults
-are 1 GiB cache (256 MiB memtables), 512 MiB query and 512 MiB ingress, which
-matches the example's 512 MB pool.
+Memtables are inside the cache; do not add them twice. A 4 GiB
+container gets 1 GiB cache (256 MiB memtables), 1 GiB query and 512 MiB ingress;
+the example's 512 MB pool is that of a 2 GiB container.
 
 | Reading | Healthy | Act |
 | --- | --- | --- |

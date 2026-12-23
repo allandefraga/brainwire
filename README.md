@@ -177,12 +177,13 @@ itself. Check what it chose with `brainwire config show`. For 1, 2 and 4 GiB
 
 | Container memory | Block cache | Memtables (inside the cache) | Query budget | Bolt ingress |
 | --- | --- | --- | --- | --- |
-| 1 GiB | 256 MiB | 64 MiB | 128 MiB | 128 MiB |
-| 2 GiB | 512 MiB | 128 MiB | 256 MiB | 256 MiB |
-| 4 GiB | 1 GiB | 256 MiB | 512 MiB | 512 MiB |
+| 1 GiB | 256 MiB | 64 MiB | 256 MiB | 128 MiB |
+| 2 GiB | 512 MiB | 128 MiB | 512 MiB | 256 MiB |
+| 4 GiB | 1 GiB | 256 MiB | 1 GiB | 512 MiB |
 
 Override with `BRAINWIRE_MEMORY_CACHE`, `BRAINWIRE_MEMORY_MEMTABLES`,
-`BRAINWIRE_MEMORY_QUERY` or `BRAINWIRE_MEMORY_TOTAL`. These are budgets, not a
+`BRAINWIRE_MEMORY_QUERY` or `BRAINWIRE_MEMORY_TOTAL`, each a size (`1GiB`) or a
+percentage (`40%`). These are budgets, not a
 guarantee against running out of memory: [memory defaults](docs/memory-defaults.md)
 explains what is and is not enforced, and [BENCHMARKS.md](BENCHMARKS.md) has
 the measured runs.

@@ -704,13 +704,11 @@ fn resolve_shares(
         };
         let base = base.ok_or_else(|| ConfigError::BadValue {
             key: key.to_string(),
-            message: "no memory limit was detected to take a percentage of; set memory.total \
-                      or a size"
-                .into(),
+            message: "no memory limit was detected to take a percentage of; set a size".into(),
         })?;
-        Ok(Some(ByteSize(
-            ((base as f64 * percent / 100.0) as u64) >> 20 << 20,
-        )))
+        // Never 0, which means "unset" or "no limit" for some of them.
+        let mib = ((base as f64 * percent / 100.0) as u64 >> 20).max(1);
+        Ok(Some(ByteSize(mib << 20)))
     };
     if let Some(size) = part("memory.total", detected)? {
         m.total = size;
@@ -2030,7 +2028,13 @@ mod tests {
                 None,
                 "no memory limit was detected",
             ),
-            // 70 + 12.5 + 12.5 is more than the 90% new queries are admitted under.
+            (
+                "BRAINWIRE_MEMORY_TOTAL",
+                "0.001%",
+                three,
+                "at least 256 MiB",
+            ),
+            // 70 + 25 + 12.5 is more than the 90% new queries are admitted under.
             (
                 "BRAINWIRE_MEMORY_CACHE",
                 "70%",
