@@ -277,7 +277,7 @@ fn arithmetic_and_truncation() {
     );
     assert!(matches!(
         execute(&db, "RETURN duration('P1D') / 0", &BTreeMap::new()),
-        Err(ExecError::External { .. })
+        Err(ExecError::Statement { .. })
     ));
 }
 

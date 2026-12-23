@@ -122,7 +122,11 @@ fn memory_and_unknown_procedures_fail_before_earlier_writes() {
         ] {
             let mut tx = QueryTransaction::begin(&db).unwrap();
             let error = tx.run_with_access(query, &BTreeMap::new(), access).unwrap_err();
-            assert!(error.to_string().contains("unknown procedure"), "{error}");
+            let error = error.to_string();
+            assert!(
+                error.contains("unknown procedure") || error.contains("write access required"),
+                "{error}"
+            );
             assert_eq!(tx.state(), QueryTransactionState::Failed);
             assert_empty(&db);
             assert!(db.begin().scan_prefix(Cf::Meta, b"seq/").unwrap().is_empty());

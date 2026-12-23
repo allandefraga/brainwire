@@ -1245,7 +1245,7 @@ fn names_a_client_depends_on_stay_the_same() {
         ("CALL algo.pageRank('Item', 'NEXT') YIELD node, score RETURN count(node)", "4"),
         ("CALL algo.pageRank(null, null) YIELD node, score RETURN count(node)", "5"),
         ("CALL algo.BFS(a, 1, 'NEXT') YIELD nodes, edges RETURN size(nodes), size(edges)", "2|2"),
-        ("CALL algo.BFS(a, 0, null) YIELD nodes, edges RETURN size(nodes)", "0"),
+        ("CALL algo.BFS(a, 0, 'NEXT') YIELD nodes, edges RETURN size(nodes)", "3"),
         ("CALL algo.BFS(a, -1, 'NEXT') YIELD nodes, edges RETURN size(nodes)", "3"),
         // CALL ... YIELD after a MATCH also takes WHERE and an alias.
         ("CALL algo.WCC() YIELD node AS n WHERE n.name = a.name RETURN n.name, d.name", "a|d"),

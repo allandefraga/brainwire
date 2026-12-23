@@ -204,7 +204,7 @@ impl ExecError {
 
     /// A refusal of a procedure, which reads the database before the first row: an index that
     /// does not exist or a checkpoint name that is taken is not a mistake in the text.
-    fn from_procedure(self) -> Self {
+    fn at_procedure(self) -> Self {
         match self {
             Self::Semantic(message) => Self::statement(SEMANTIC, message),
             e => e,
