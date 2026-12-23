@@ -1,8 +1,9 @@
 //! Temporal values: dates, times, datetimes and durations.
 //!
-//! The row codec stores them (`codec`), a named zone by its name. The calendar is the proleptic Gregorian one, years 0001 to 9999. A zone is an offset
-//! (`+03:00`) or, for a datetime, a name of the IANA database, which is part of the binary. All
-//! arithmetic is checked: a value out of range is an error message, never a wrap or a panic.
+//! The row codec stores them (`codec`), a named zone by its name. The calendar is the proleptic
+//! Gregorian one, years 0001 to 9999. A zone is an offset (`+03:00`) or, for a datetime, a name
+//! of the IANA database, which is part of the binary. All arithmetic is checked: a value out of
+//! range is an error message, never a wrap or a panic.
 use crate::value::Value;
 use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
 use jiff::Timestamp;
@@ -715,7 +716,9 @@ impl DurationSum {
             whole[slot] += part[slot].trunc() as i128;
             part[slot + 1] += part[slot].fract() * length;
         }
-        whole[3] += part[3].round() as i128;
+        // A nanosecond is not split: the rest is dropped, as Neo4j does. The tenth is for what a
+        // float misses (0.7 s is 699,999,999.9999993 ns).
+        whole[3] += ((part[3].abs() + 0.1).floor() * part[3].signum()) as i128;
         let second = i128::from(SECOND);
         let small = |v: i128| i32::try_from(v).map_err(|_| TOO_LONG.to_string());
         Ok(Temporal::Duration {

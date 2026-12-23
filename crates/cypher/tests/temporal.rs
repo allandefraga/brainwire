@@ -219,6 +219,8 @@ fn arithmetic_and_truncation() {
             ("duration('P1DT12H') * 2", "P2DT24H"),
             ("0.5 * duration('P1M')", "P15DT5H14M33S"),
             ("duration('P1D') / 2", "PT12H"),
+            ("duration('PT0.000000003S') / 2", "PT0.000000001S"),
+            ("duration('PT-7S') * 0.1", "PT-0.7S"),
             ("date('2026-01-31') + null", "null"),
             ("[1] + date('2026-01-31')", "1 2026-01-31"),
             ("duration.between(date('2026-01-01'), date('2026-02-03'))", "P1M2D"),

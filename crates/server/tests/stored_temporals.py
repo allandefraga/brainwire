@@ -10,28 +10,30 @@ import subprocess
 import sys
 import tempfile
 import time
-from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from neo4j import GraphDatabase
 from neo4j.time import Date, DateTime, Duration, Time
+from pytz import FixedOffset, timezone  # a dependency of the driver
 
 from brainwire import GraphClient
 
-PARIS = ZoneInfo("Europe/Paris")
+# Of pytz, as the driver reads it back. A `zoneinfo.ZoneInfo` makes CPython 3.12 crash now and then
+# inside driver 5.28.4, before anything is sent.
+PARIS = timezone("Europe/Paris")
 VALUES = [
     Date(1, 1, 1),
     Date(9999, 12, 31),
     Time(23, 59, 59, 999999999),
-    Time(1, 2, 3, 4, tzinfo=datetime.timezone(datetime.timedelta(hours=-3))),
+    Time(1, 2, 3, 4, tzinfo=FixedOffset(-180)),
     DateTime(2026, 12, 23, 1, 2, 3, 123456789),
-    DateTime(2026, 12, 23, 1, 2, 3, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=45))),
-    DateTime.from_native(datetime.datetime(2026, 7, 1, 12, tzinfo=PARIS)),
+    DateTime(2026, 12, 23, 1, 2, 3, 5, tzinfo=FixedOffset(345)),
+    DateTime.from_native(PARIS.localize(datetime.datetime(2026, 7, 1, 12))),
     # The hour the clock shows twice, both times.
-    DateTime.from_native(datetime.datetime(2026, 10, 25, 2, 30, tzinfo=PARIS)),
-    DateTime.from_native(datetime.datetime(2026, 10, 25, 2, 30, tzinfo=PARIS, fold=1)),
+    DateTime.from_native(PARIS.localize(datetime.datetime(2026, 10, 25, 2, 30), is_dst=True)),
+    DateTime.from_native(PARIS.localize(datetime.datetime(2026, 10, 25, 2, 30), is_dst=False)),
     Duration(months=14, days=-3, seconds=5, nanoseconds=6),
 ]
 
@@ -39,9 +41,7 @@ VALUES = [
 def same(got, want):
     """The same type, clock, offset and zone name; `==` alone compares instants."""
     assert type(got) is type(want) and got.iso_format() == want.iso_format(), (got, want)
-    zone = getattr(want, "tzinfo", None)
-    if isinstance(zone, ZoneInfo):
-        assert str(got.tzinfo) == zone.key, (got.tzinfo, zone)
+    assert str(getattr(got, "tzinfo", None)) == str(getattr(want, "tzinfo", None)), (got, want)
 
 
 def run(binary):
@@ -107,6 +107,15 @@ limit = "2GiB"
             assert day == 3, day
 
         def write(driver, session):
+            # First: a bulk load wants labels with no nodes.
+            bulk = session.run("CALL db.bulk.begin(['Event'], ['NEXT']) YIELD session").single()["session"]
+            session.run("CALL db.bulk.nodes($s, 'Event', $rows)", s=bulk, rows=[
+                {"key": f"bulk-{i}", "props": {"i": i, "at": v, "all": {"deep": [v]}}}
+                for i, v in enumerate(VALUES)]).consume()
+            session.run("CALL db.bulk.edges($s, 'NEXT', 'Event', 'Event', $rows)", s=bulk, rows=[
+                {"src": f"bulk-{i}", "dst": f"bulk-{i}", "props": {"at": v}}
+                for i, v in enumerate(VALUES)]).consume()
+            session.run("CALL db.bulk.publish($s)", s=bulk).consume()
             for i, value in enumerate(VALUES):
                 session.run("CREATE (e:Event {entity_id: $id, i: $i, at: $v, all: {deep: [$v]}}) "
                             "CREATE (e)-[:NEXT {at: $v}]->(e)", id=f"query-{i}", i=i, v=value).consume()
@@ -116,16 +125,8 @@ limit = "2GiB"
             graph.load_edges("Event", "NEXT", "Event", [
                 {"source_id": f"client-{i}", "target_id": f"client-{i}", "at": v}
                 for i, v in enumerate(VALUES)])
-            bulk = session.run("CALL db.bulk.begin(['Event'], ['NEXT']) YIELD session").single()["session"]
-            session.run("CALL db.bulk.nodes($s, 'Event', $rows)", s=bulk, rows=[
-                {"key": f"bulk-{i}", "props": {"i": i, "at": v, "all": {"deep": [v]}}}
-                for i, v in enumerate(VALUES)]).consume()
-            session.run("CALL db.bulk.edges($s, 'NEXT', 'Event', 'Event', $rows)", s=bulk, rows=[
-                {"src": f"bulk-{i}", "dst": f"bulk-{i}", "props": {"at": v}}
-                for i, v in enumerate(VALUES)]).consume()
-            session.run("CALL db.bulk.publish($s)", s=bulk).consume()
             # What the driver sends for the types of the standard library.
-            native = datetime.datetime(2026, 7, 1, 12, 0, 0, 5, PARIS)
+            native = PARIS.localize(datetime.datetime(2026, 7, 1, 12, 0, 0, 5))
             got = session.run("CREATE (e:Event {entity_id: 'native', v: $v, took: $d}) RETURN e.v AS v, e.took AS d",
                               v=native, d=datetime.timedelta(days=2, seconds=3)).single()
             assert got["v"].to_native() == native and str(got["v"].tzinfo) == "Europe/Paris", got

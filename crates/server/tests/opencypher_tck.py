@@ -395,7 +395,7 @@ def scan_types(text):
 # taken out of the answers again; a scenario that reads labels is left alone.
 UNLABELLED = "TckNode"
 CLAUSE = re.compile(r"\b(OPTIONAL MATCH|MATCH|CREATE|MERGE|WITH|RETURN|UNWIND|SET|DELETE|DETACH|REMOVE|WHERE|ON|CALL|UNION|ORDER)\b", re.I)
-BARE_NODE = re.compile(r"(?<![\w`])\(\s*(\w+)?\s*(\{[^{}]*\})?\s*\)")
+BARE_NODE = re.compile(r"(?<![\w`])\(\s*(\w+)?\s*(\{(?:[^{}]|\{[^{}]*\})*\})?\s*\)")
 
 def label_bare_nodes(query):
     parts = CLAUSE.split(query)
