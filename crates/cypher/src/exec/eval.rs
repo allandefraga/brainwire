@@ -1064,6 +1064,43 @@ fn str_arg<'v>(v: &'v Val, what: &str) -> Result<Option<&'v str>, ExecError> {
     }
 }
 
+/// How many values `range(from, to[, step])` has, and the values one by one.
+pub(super) fn range_values(args: &[Val]) -> Result<(u128, impl Iterator<Item = Val>), ExecError> {
+    let name = "range";
+    arity(name, args, 2, 3)?;
+    let bound = |v: &Val| match v {
+        Val::Null | Val::Int(_) => int_arg(v, name),
+        Val::Float(f) if f.fract() == 0.0 => int_arg(v, name),
+        v => Err(ExecError::statement(
+            ARGUMENT,
+            format!("range does not accept {}", v.type_name()),
+        )),
+    };
+    let step = match args.get(2) {
+        Some(v) => {
+            bound(v)?.ok_or_else(|| ExecError::statement(ARGUMENT, "range step cannot be null"))?
+        }
+        None => 1,
+    };
+    let (Some(from), Some(to)) = (bound(&args[0])?, bound(&args[1])?) else {
+        return Err(ExecError::statement(
+            ARGUMENT,
+            "range bounds cannot be null",
+        ));
+    };
+    if step == 0 {
+        return Err(ExecError::statement(ARGUMENT, "range step cannot be zero"));
+    }
+    let count = if (step > 0 && from > to) || (step < 0 && from < to) {
+        0
+    } else {
+        ((to as i128 - from as i128) / step as i128 + 1) as u128
+    };
+    let (from, step) = (i128::from(from), i128::from(step));
+    let values = (0..count).map(move |n| Val::Int((from + n as i128 * step) as i64));
+    Ok((count, values))
+}
+
 fn arity(name: &str, args: &[Val], min: usize, max: usize) -> Result<(), ExecError> {
     if args.len() < min || args.len() > max {
         return Err(semantic(format!("wrong number of arguments for {name}")));
@@ -1542,46 +1579,13 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             }
         }
         "range" => {
-            arity(name, &args, 2, 3)?;
-            let bound = |v: &Val| match v {
-                Val::Null | Val::Int(_) => int_arg(v, name),
-                Val::Float(f) if f.fract() == 0.0 => int_arg(v, name),
-                v => Err(ExecError::statement(
-                    ARGUMENT,
-                    format!("range does not accept {}", v.type_name()),
-                )),
-            };
-            let step = match args.get(2) {
-                Some(v) => bound(v)?
-                    .ok_or_else(|| ExecError::statement(ARGUMENT, "range step cannot be null"))?,
-                None => 1,
-            };
-            let (Some(from), Some(to)) = (bound(&args[0])?, bound(&args[1])?) else {
-                return Err(ExecError::statement(
-                    ARGUMENT,
-                    "range bounds cannot be null",
-                ));
-            };
-            if step == 0 {
-                return Err(ExecError::statement(ARGUMENT, "range step cannot be zero"));
-            }
-            let count = if (step > 0 && from > to) || (step < 0 && from < to) {
-                0
-            } else {
-                ((to as i128 - from as i128) / step as i128 + 1) as u128
-            };
+            let (count, values) = range_values(&args)?;
             ctx.budget.charge(
                 usize::try_from(count)
                     .unwrap_or(usize::MAX)
                     .saturating_mul(std::mem::size_of::<Val>()),
             )?;
-            let mut out = Vec::with_capacity(count as usize);
-            let mut current = from as i128;
-            for _ in 0..count {
-                out.push(Val::Int(current as i64));
-                current += step as i128;
-            }
-            Val::List(out)
+            Val::List(values.collect())
         }
         "pi" => Val::Float(std::f64::consts::PI),
         "e" => Val::Float(std::f64::consts::E),

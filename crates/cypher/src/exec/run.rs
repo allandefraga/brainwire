@@ -456,6 +456,47 @@ pub(super) fn run_tail(
     Ok(rows)
 }
 
+/// One row for each of `items`, in `slot`.
+fn unwind(
+    ctx: &Context<'_, '_>,
+    rest: &[Op],
+    row: Row,
+    slot: usize,
+    items: &mut dyn Iterator<Item = Val>,
+    emit: &mut dyn FnMut(Row) -> Result<(), Flow>,
+) -> Result<(), Flow> {
+    // Prefetch one chunk at a time: rows reach the client after the first chunk's lookup, not
+    // after the whole list's, and what a chunk pins is bounded.
+    const CHUNK: usize = 1024;
+    loop {
+        let chunk: Vec<Val> = (&mut *items).take(CHUNK).collect();
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let prefetched = match prefetch_unwind_keys(ctx, rest, slot, &chunk) {
+            Ok(prefetched) => prefetched,
+            Err(error) => {
+                release_unwind_cache(ctx);
+                return Err(error);
+            }
+        };
+        let result: Result<(), Flow> = (|| {
+            for item in chunk {
+                let _row_scope = ctx.budget.scope();
+                let mut next = row.clone();
+                next[slot] = item;
+                ctx.budget.row(&next)?;
+                stream(ctx, rest, next, emit)?;
+            }
+            Ok(())
+        })();
+        if prefetched {
+            release_unwind_cache(ctx);
+        }
+        result?;
+    }
+}
+
 /// Run streaming operators for one row, calling `emit` for each result.
 pub(super) fn stream(
     ctx: &Context<'_, '_>,
@@ -475,42 +516,18 @@ pub(super) fn stream(
         Op::Alternatives(alt) => super::hybrid::alternatives(ctx, alt, rest, row, emit),
         Op::Unwind { expr, slot } => {
             let _scope = ctx.budget.scope();
+            // The numbers of a range() are made as they are read: a long one takes no memory.
+            if let Expr::Call { name, args, .. } = expr {
+                if name == "range" {
+                    let args = args.iter().map(|arg| eval(arg, &row, ctx));
+                    let (_, mut values) =
+                        super::eval::range_values(&args.collect::<Result<Vec<_>, _>>()?)?;
+                    return unwind(ctx, rest, row, *slot, &mut values, emit);
+                }
+            }
             match eval(expr, &row, ctx)? {
                 Val::Null => Ok(()),
-                Val::List(items) => {
-                    // Prefetch one chunk at a time: rows reach the client after
-                    // the first chunk's lookup, not after the whole list's, and
-                    // what a chunk pins is bounded.
-                    const CHUNK: usize = 1024;
-                    let mut items = items.into_iter();
-                    loop {
-                        let chunk: Vec<Val> = items.by_ref().take(CHUNK).collect();
-                        if chunk.is_empty() {
-                            return Ok(());
-                        }
-                        let prefetched = match prefetch_unwind_keys(ctx, rest, *slot, &chunk) {
-                            Ok(prefetched) => prefetched,
-                            Err(error) => {
-                                release_unwind_cache(ctx);
-                                return Err(error);
-                            }
-                        };
-                        let result: Result<(), Flow> = (|| {
-                            for item in chunk {
-                                let _row_scope = ctx.budget.scope();
-                                let mut next = row.clone();
-                                next[*slot] = item;
-                                ctx.budget.row(&next)?;
-                                stream(ctx, rest, next, emit)?;
-                            }
-                            Ok(())
-                        })();
-                        if prefetched {
-                            release_unwind_cache(ctx);
-                        }
-                        result?;
-                    }
-                }
+                Val::List(items) => unwind(ctx, rest, row, *slot, &mut items.into_iter(), emit),
                 other => {
                     let mut next = row;
                     next[*slot] = other;

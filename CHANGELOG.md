@@ -86,6 +86,8 @@
 - **Reading what the same query deleted is an error.** After `DELETE r`, `r.since` was null, and
   after `DELETE n`, `labels(n)` still answered. Both are now `EntityNotFound`, as a property of a
   deleted node was. Read it in a `WITH` before the `DELETE`. `type(r)` and `count(r)` still work.
+- **`UNWIND range(...)` takes no memory.** The numbers were made as one list first, so ten
+  million of them were refused under the default query memory.
 - **`REMOVE n:Label` on a node that does not have that label changes nothing.** It was refused.
   Removing the label a node has is still refused.
 - **`algo.BFS` with depth 0 has no limit**, as in FalkorDB. It returned no nodes.
