@@ -211,7 +211,7 @@ fn phrases_and_prefixes() {
     );
     // One word in quotes is a word, and operators inside are text.
     assert_eq!(q("\"deploy\""), [("deploy".into(), Should)]);
-    assert_eq!(q("\"a* (b) c:d\""), [(phrase("a b c d"), Should)]);
+    assert_eq!(q("\"a* (b) c/d\""), [(phrase("a b c d"), Should)]);
     assert_eq!(q("\"a \\\" b\""), [(phrase("a b"), Should)]);
     assert_eq!(parse_query(F, "\"\""), Err(QueryError::NoPositiveTerm));
     assert_eq!(

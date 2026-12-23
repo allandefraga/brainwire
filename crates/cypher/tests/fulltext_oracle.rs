@@ -318,7 +318,7 @@ fn query_text(clauses: &[Clause]) -> String {
 }
 
 /// What a clause looks for: `n` words side by side, the last one maybe only started.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Sought {
     words: Vec<String>,
     started: bool,
