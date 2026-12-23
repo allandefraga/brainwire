@@ -115,57 +115,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let db = Database::open(dir, &resources)?;
     let from = "UNWIND $ids AS i MATCH (a:Person {entity_id:i})";
-    // name, pattern and tail, ids, restricted reader
+    // name, pattern and tail, ids, restricted reader. The middle nodes have names because
+    // FalkorDB, given `()`, returns each pair of ends once instead of every path.
     let queries: &[(&str, &str, u64, bool)] = &[
         ("point", " RETURN sum(a.age)", 500, false),
         ("h1_count", "-[:KNOWS]->(b) RETURN count(*)", 300, false),
         ("h1_sum", "-[:KNOWS]->(b) RETURN sum(b.age)", 300, false),
         (
             "h2_count",
-            "-[:KNOWS]->()-[:KNOWS]->(b) RETURN count(*)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(b) RETURN count(*)",
             40,
             false,
         ),
         (
             "h2_sum",
-            "-[:KNOWS]->()-[:KNOWS]->(b) RETURN sum(b.age)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(b) RETURN sum(b.age)",
             40,
             false,
         ),
         (
             "h3_count",
-            "-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(b) RETURN count(*)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(n)-[:KNOWS]->(b) RETURN count(*)",
             5,
             false,
         ),
         (
             "h3_distinct",
-            "-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(b) RETURN count(DISTINCT b)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(n)-[:KNOWS]->(b) RETURN count(DISTINCT b)",
             5,
             false,
         ),
         (
             "h3_sum",
-            "-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(b) RETURN sum(b.age)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(n)-[:KNOWS]->(b) RETURN sum(b.age)",
             5,
             false,
         ),
         (
             "h3_where",
-            "-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(b) WHERE b.age < 30 RETURN count(b)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(n)-[:KNOWS]->(b) WHERE b.age < 30 RETURN count(b)",
             5,
             false,
         ),
         (
             "h2_rows",
-            "-[:KNOWS]->()-[:KNOWS]->(b) RETURN b.name",
+            "-[:KNOWS]->(m)-[:KNOWS]->(b) RETURN b.name",
             40,
             false,
         ),
-        ("h2_untyped", "-->()-->(b) RETURN sum(b.age)", 40, false),
+        ("h2_untyped", "-->(m)-->(b) RETURN sum(b.age)", 40, false),
         (
             "h2_in",
-            "<-[:KNOWS]-()<-[:KNOWS]-(b) RETURN sum(b.age)",
+            "<-[:KNOWS]-(m)<-[:KNOWS]-(b) RETURN sum(b.age)",
             40,
             false,
         ),
@@ -179,13 +180,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("acl_h1_sum", "-[:KNOWS]->(b) RETURN sum(b.age)", 300, true),
         (
             "acl_h2_count",
-            "-[:KNOWS]->()-[:KNOWS]->(b) RETURN count(*)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(b) RETURN count(*)",
             60,
             true,
         ),
         (
             "acl_h3_sum",
-            "-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(b) RETURN sum(b.age)",
+            "-[:KNOWS]->(m)-[:KNOWS]->(n)-[:KNOWS]->(b) RETURN sum(b.age)",
             10,
             true,
         ),
@@ -231,8 +232,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if acl {
             txn = txn.with_read_visibility(reader.clone())?;
         }
-        std::hint::black_box(txn.run(text, &params)?);
-        Ok(spent() - started)
+        let answer = std::hint::black_box(txn.run(text, &params)?);
+        let spent = spent() - started;
+        if samples == 1 {
+            eprintln!("{} rows, first {:?}", answer.rows.len(), answer.rows[0]);
+        }
+        Ok(spent)
     };
     let mut out = serde_json::Map::new();
     for (name, tail, ids, acl) in queries {
