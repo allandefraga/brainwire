@@ -444,6 +444,7 @@ fn declarations_in_both_dialects() {
     )
     .contains("already exists"));
     assert!(error(&db, "CALL db.dropProperty('Doc', 'embedding')").contains("drop index"));
+    run(&db, "CREATE (:Doc {entity_id: 'a', embedding: [1.0, 2.0]})");
     // A scalar index on the same property is another index.
     run(&db, "CREATE INDEX plain FOR (d:Doc) ON (d.embedding)");
     run(&db, "DROP VECTOR INDEX FOR (d:Doc) ON (d.embedding)");
@@ -451,11 +452,17 @@ fn declarations_in_both_dialects() {
         .contains("no vector index on Doc.embedding"));
     assert!(error(&db, pending).contains("no vector index on Doc.embedding"));
     run(&db, "DROP INDEX plain");
+    // The job removes the codes, and a new index starts from what is stored now.
     db.build_pending_indexes().unwrap();
-    assert_eq!(
-        db.storage_metrics().unwrap()["vector_index_v1"]["estimated_keys"],
-        Some(0)
-    );
+    let codes = || {
+        db.begin()
+            .scan_prefix(brainwire_store::txn::Cf::VectorIdx, &[])
+            .unwrap()
+            .len()
+    };
+    assert_eq!(codes(), 0);
+    create(&db, "cosine", 2);
+    assert_eq!(codes(), 1);
 }
 
 #[test]

@@ -86,11 +86,19 @@ class FalkorDB:
         from falkordb import FalkorDB as Client
         host, port = args.falkordb.split(":")
         self.graph = Client(host=host, port=int(port)).select_graph("bench")
+        self.ef = f", efRuntime:{args.ef}" if args.ef else ""
+        if args.ef and args.skip_load:  # part of the index in FalkorDB
+            self.graph.query(f"DROP VECTOR INDEX FOR (n:{LABEL}) ON (n.embedding)")
+            self.create_index(args.dimensions)
+            self.wait()
 
     def create(self, dim):
         self.graph.query(f"CREATE INDEX FOR (n:{LABEL}) ON (n.id)")
+        self.create_index(dim)
+
+    def create_index(self, dim):
         self.graph.query(f"CREATE VECTOR INDEX FOR (n:{LABEL}) ON (n.embedding) "
-                         f"OPTIONS {{dimension:{dim}, similarityFunction:'cosine'}}")
+                         f"OPTIONS {{dimension:{dim}, similarityFunction:'cosine'{self.ef}}}")
 
     def insert(self, at, vectors):
         rows = [{"id": at + i, "v": v} for i, v in enumerate(vectors.tolist())]
@@ -118,6 +126,8 @@ class Qdrant:
         host, port, grpc = args.qdrant.split(":")
         self.client = QdrantClient(host=host, port=int(port), grpc_port=int(grpc), prefer_grpc=True,
                                    timeout=600)
+        self.params = models.SearchParams(hnsw_ef=args.ef, quantization=models.QuantizationSearchParams(
+            rescore=True, oversampling=4)) if args.ef else None
 
     def create(self, dim):
         m = self.m
@@ -138,7 +148,8 @@ class Qdrant:
             time.sleep(.5)
 
     def search(self, q):
-        hits = self.client.query_points("bench", query=q, limit=K, with_payload=False).points
+        hits = self.client.query_points("bench", query=q, limit=K, with_payload=False,
+                                        search_params=self.params).points
         return {h.id for h in hits}
 
 
@@ -167,6 +178,7 @@ def main():
     p.add_argument("--batch", type=int, default=500)
     p.add_argument("--systems", default="brainwire,falkordb,qdrant")
     p.add_argument("--skip-load", action="store_true")
+    p.add_argument("--ef", type=int, help="candidates the two HNSW indexes keep per search")
     p.add_argument("--brainwire", default="bolt://127.0.0.1:17687")
     p.add_argument("--brainwire-db", default="bench")
     p.add_argument("--falkordb", default="127.0.0.1:16379")
@@ -176,7 +188,7 @@ def main():
     exact = truth(data, queries)
     kinds = {c.name: c for c in (Brainwire, FalkorDB, Qdrant)}
     systems = [kinds[name](args) for name in args.systems.split(",")]
-    report = {"vectors": args.vectors, "dimensions": args.dimensions, "k": K, "systems": {}}
+    report = {"vectors": args.vectors, "dimensions": args.dimensions, "k": K, "ef": args.ef, "systems": {}}
     for system in systems:
         row = report["systems"][system.name] = {}
         if not args.skip_load:
