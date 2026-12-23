@@ -201,8 +201,10 @@ requires explicit `instance_admin: true`, since its pool telemetry spans graphs;
 that flag still does not grant access to unnamed graphs or online admin commands.
 Local offline CLI/file access retains its separate OS authority.
 
-LOGOFF discards pending writes and queued results before revoking identity;
-RESET cannot restore a revoked login. Invalid or misplaced LOGON closes the
+LOGOFF discards queued results before revoking identity. Inside an explicit
+transaction it is refused and the transaction rolls back. After LOGOFF the
+connection takes LOGON, RESET and GOODBYE; any other request fails. RESET cannot
+restore a revoked login. Invalid or misplaced LOGON closes the
 connection. Impersonation metadata is unsupported and rejected. Token rotation
 and permission changes require replacing the policy **and restarting the server**;
 existing sessions do not hot-reload revocations. Update client secrets coherently.

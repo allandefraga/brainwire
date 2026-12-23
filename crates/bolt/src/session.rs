@@ -476,6 +476,8 @@ pub struct Session<E: QueryEngine> {
     pending: bool,
     /// The request in hand reached the engine's commit.
     settled: bool,
+    /// LOGOFF ended the last login of this connection.
+    logged_off: bool,
     /// The address this server is reached by, for the routing table: what the client says it
     /// connected to, or else the socket's own.
     address: Option<String>,
@@ -549,6 +551,7 @@ impl<E: QueryEngine> Session<E> {
             db: None,
             pending: false,
             settled: false,
+            logged_off: false,
             address: None,
             auth,
         }
@@ -1096,18 +1099,26 @@ impl<E: QueryEngine> Session<E> {
                 self.state = Defunct;
                 vec![invalid("LOGON is only valid in authentication state")]
             }
-            (Ready | Streaming | TxReady | TxStreaming | Failed, Request::Logoff) => {
-                match self.revoke() {
-                    Ok(()) => {
-                        self.state = Authentication;
-                        vec![meta(vec![])]
-                    }
-                    Err(error) => {
-                        self.state = Defunct;
-                        vec![Self::engine_failure(error)]
-                    }
+            (TxReady | TxStreaming, Request::Logoff) => self.fail(invalid(
+                "LOGOFF is not allowed in a transaction: COMMIT or ROLLBACK first",
+            )),
+            (Ready | Streaming | Failed, Request::Logoff) => match self.revoke() {
+                Ok(()) => {
+                    self.state = Authentication;
+                    self.logged_off = true;
+                    vec![meta(vec![])]
                 }
-            }
+                Err(error) => {
+                    self.state = Defunct;
+                    vec![Self::engine_failure(error)]
+                }
+            },
+            // After LOGOFF a pool may still send RESET, and a request that needs an identity
+            // only fails: LOGON is next either way.
+            (Authentication, Request::Reset) if self.logged_off => vec![meta(vec![])],
+            (Authentication, _) if self.logged_off => vec![invalid(
+                "a session that logged off accepts only LOGON, RESET and GOODBYE",
+            )],
             // Anything else while the session has not logged on yet is a
             // protocol violation, and unlike the same violation post-login it
             // is fatal (3.1, 3.5, 6.6): no RESET recovers a connection that
@@ -2335,6 +2346,15 @@ mod protected_tests {
                 s.handle(Request::Begin { extra: empty() });
             }
             s.handle(run());
+            if explicit {
+                assert!(matches!(
+                    s.handle(Request::Logoff)[0],
+                    Response::Failure { .. }
+                ));
+                assert_eq!(s.state(), State::Failed);
+                assert_eq!(t.lock().unwrap().events.last(), Some(&"abort"));
+                s.handle(Request::Reset);
+            }
             assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
             assert_eq!(s.state(), State::Authentication);
             let trace = t.lock().unwrap();
@@ -2359,11 +2379,16 @@ mod protected_tests {
                 t.lock().unwrap().access.last(),
                 Some(&AccessContext::Unauthenticated)
             );
-            assert!(matches!(
-                s.handle(Request::Reset)[0],
-                Response::Failure { .. }
-            ));
-            assert_eq!(s.state(), State::Defunct);
+            // RESET is accepted and gives nothing back; a query fails before the engine sees it.
+            for request in [Request::Reset, run(), Request::Reset] {
+                let reset = request == Request::Reset;
+                let answer = s.handle(request);
+                assert_eq!(matches!(answer[0], Response::Success(_)), reset);
+                assert_eq!(s.state(), State::Authentication);
+            }
+            assert!(!t.lock().unwrap().events.contains(&"begin"));
+            login(&mut s);
+            assert_eq!(s.state(), State::Ready);
         }
     }
     #[test]
@@ -2441,18 +2466,24 @@ mod protected_tests {
         }
     }
     #[test]
-    fn logoff_ready_and_tx_ready_revoke_without_committing() {
+    fn logoff_revokes_when_ready_and_is_refused_in_a_transaction() {
         for explicit in [false, true] {
             let (mut s, t) = session(required());
             login(&mut s);
             if explicit {
                 s.handle(Request::Begin { extra: empty() });
             }
-            assert!(matches!(s.handle(Request::Logoff)[0], Response::Success(_)));
-            assert_eq!(s.state(), State::Authentication);
+            let refused = matches!(s.handle(Request::Logoff)[0], Response::Failure { .. });
+            assert_eq!(refused, explicit);
             let trace = t.lock().unwrap();
-            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
             assert!(!trace.events.contains(&"commit"));
+            if explicit {
+                assert_eq!(trace.events.last(), Some(&"abort"));
+                assert_eq!(s.state(), State::Failed);
+            } else {
+                assert_eq!(s.state(), State::Authentication);
+                assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            }
         }
     }
 

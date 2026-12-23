@@ -3584,6 +3584,14 @@ mod tests {
         let (_directory, databases, engine) = scoped_engine_fixture();
         let mut session = protected_session(engine);
         stage_session_write(&mut session, &databases, explicit);
+        if explicit {
+            // Refused, and the transaction is gone.
+            assert!(matches!(
+                session.handle(Request::Logoff)[0],
+                Response::Failure { .. }
+            ));
+            assert_session_write_discarded(&databases);
+        }
         let result = session.handle(Request::Logoff);
         assert_eq!(result, vec![Response::Success(vec![])]);
         assert_eq!(
@@ -3644,16 +3652,15 @@ mod tests {
             let (_directory, databases, engine) = scoped_engine_fixture();
             let mut session = protected_session(engine);
             stage_session_write(&mut session, &databases, explicit);
+            if explicit {
+                session.handle(Request::Rollback);
+            }
             session.handle(Request::Logoff);
             assert!(matches!(
                 session.handle(Request::Reset)[0],
-                Response::Failure { .. }
+                Response::Success(_)
             ));
-            assert_eq!(session.state(), brainwire_bolt::session::State::Defunct);
             for request in [
-                Request::Logon {
-                    auth: service_credentials("writer"),
-                },
                 Request::Run {
                     query: "RETURN 1".into(),
                     params: PackValue::Map(vec![]),
@@ -3664,7 +3671,14 @@ mod tests {
                 },
                 Request::Commit,
             ] {
-                assert!(session.handle(request).is_empty());
+                assert!(matches!(
+                    session.handle(request)[0],
+                    Response::Failure { .. }
+                ));
+                assert_eq!(
+                    session.state(),
+                    brainwire_bolt::session::State::Authentication
+                );
             }
             assert_session_write_discarded(&databases);
         }

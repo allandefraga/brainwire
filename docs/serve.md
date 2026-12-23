@@ -198,7 +198,7 @@ run one instance; extra pods are not automatic replicas.
 
 | Setting | Default / role |
 | --- | --- |
-| Connections | At most 64 admitted sessions |
+| Connections | At most 64 admitted sessions. A client over that gets `Neo.TransientError.Request.NoThreadsAvailable`, which drivers retry; when many come at once some are closed without it |
 | Handshake | Absolute 10-second IO deadline shared by TLS (when enabled) and Bolt negotiation |
 | Authentication | Separate absolute 10-second IO deadline; LOGOFF starts another |
 | `server.io_timeout_ms` | 300,000 ms for each complete authenticated request read and response write |

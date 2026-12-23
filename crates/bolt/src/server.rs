@@ -33,6 +33,9 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_DECODED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_INGRESS_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// Clients over the limit that are being told so, and how long that may take.
+const MAX_REFUSALS: usize = 16;
+const REFUSAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Cap on each message before login. HELLO and LOGON are small; a client that proved nothing
 /// must not fill the input memory that logged-on sessions share.
 const MAX_UNAUTHENTICATED_MESSAGE_BYTES: usize = 64 * 1024;
@@ -334,6 +337,7 @@ where
     .exempting(DEFAULT_MAX_CONNECTIONS);
     let make_engine = Arc::new(make_engine);
     let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+    let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let unproven = Unproven::default();
     let mut accepted_count = 0u64;
     let (drain, draining) = watch::channel(false);
@@ -371,16 +375,31 @@ where
             continue;
         }
         let permit = match Arc::clone(&permits).try_acquire_owned() {
-            Ok(permit) => permit,
+            Ok(permit) => Some(permit),
             // The evicted connection frees its place as soon as its task is polled.
             Err(_) if unproven.evict_oldest() => {
                 let freed = Arc::clone(&permits).acquire_owned();
-                match tokio::time::timeout(std::time::Duration::from_secs(1), freed).await {
-                    Ok(Ok(permit)) => permit,
-                    _ => continue,
-                }
+                let freed = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
+                freed.ok().and_then(Result::ok)
             }
-            Err(_) => continue,
+            Err(_) => None,
+        };
+        let Some(permit) = permit else {
+            // Few at a time and not for long; the others are closed without a word.
+            if let Ok(refusal) = Arc::clone(&refusals).try_acquire_owned() {
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    let _refusal = refusal;
+                    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, async {
+                        match tls {
+                            Some(tls) => turn_away(tls.accept(stream).await?).await,
+                            None => turn_away(stream).await,
+                        }
+                    })
+                    .await;
+                });
+            }
+            continue;
         };
         accepted_count += 1;
         let (place, evicted) = unproven.enter(accepted_count);
@@ -791,6 +810,38 @@ async fn wait_for_ingress<S: AsyncRead + Unpin>(
     false
 }
 
+/// Reads the client's proposals and answers with the version chosen. False: there is none.
+async fn shake_hands<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::io::Result<bool> {
+    let mut hello = [0u8; 20];
+    stream.read_exact(&mut hello).await?;
+    if hello[..4] != MAGIC {
+        return Ok(false);
+    }
+    let proposals: [u8; 16] = hello[4..].try_into().expect("16 bytes");
+    let version = negotiate(&proposals);
+    stream.write_all(&response(version)).await?;
+    stream.flush().await?;
+    Ok(version.is_some())
+}
+
+/// Tells a client over the connection limit why it is turned away. Its messages are thrown
+/// away unread, until it closes: closing first could lose the answer on its way.
+async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> std::io::Result<()> {
+    if shake_hands(&mut stream).await? {
+        let message = format!(
+            "all {DEFAULT_MAX_CONNECTIONS} connections of this server are in use; \
+             close idle ones or try again"
+        );
+        // As Neo4j answers when it has no thread for a connection; drivers try again.
+        let code = "Neo.TransientError.Request.NoThreadsAvailable";
+        write_failure(&mut stream, code, &message).await?;
+        stream.shutdown().await?;
+        let mut unread = (&mut stream).take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
+        while unread.read(&mut [0u8; 1024]).await? > 0 {}
+    }
+    Ok(())
+}
+
 async fn handle_connection_with_ingress<
     E: QueryEngine + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -808,18 +859,7 @@ async fn handle_connection_with_ingress<
         Option<std::net::SocketAddr>,
     ),
 ) -> std::io::Result<()> {
-    let handshake = tokio::time::timeout(handshake_timeout, async {
-        let mut hello = [0u8; 20];
-        stream.read_exact(&mut hello).await?;
-        if hello[..4] != MAGIC {
-            return Ok::<_, std::io::Error>(false);
-        }
-        let proposals: [u8; 16] = hello[4..].try_into().expect("16 bytes");
-        let version = negotiate(&proposals);
-        stream.write_all(&response(version)).await?;
-        stream.flush().await?;
-        Ok(version.is_some())
-    });
+    let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
     let negotiated = tokio::select! {
         negotiated = handshake => negotiated,
         () = drain_started(&mut draining) => return Ok(()),
@@ -4088,9 +4128,24 @@ mod tests {
             login(&mut client).await;
             members.push(client);
         }
+        // A few are told why, whatever others do with their time; the rest are closed at once.
         let mut refused = TcpStream::connect(address).await.unwrap();
+        handshake(&mut refused).await;
+        send_request(&mut refused, 0x01, vec![PackValue::Map(vec![])]).await;
+        let (code, message) = read_failure(&mut refused).await;
+        assert_eq!(code, "Neo.TransientError.Request.NoThreadsAvailable");
+        assert!(message.contains("all 64 connections"), "{message}");
         let mut byte = [0];
         assert!(matches!(refused.read(&mut byte).await, Ok(0) | Err(_)));
+        drop(refused);
+        let mut idle = Vec::new();
+        for _ in 0..MAX_REFUSALS + 1 {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        let mut last = TcpStream::connect(address).await.unwrap();
+        let closed = last.read(&mut byte);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), closed).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))));
         send_request(&mut member, 0x0F, vec![]).await;
         read_success(&mut member).await;
         server.abort();

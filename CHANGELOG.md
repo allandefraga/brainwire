@@ -11,6 +11,10 @@
   deep instead of 64, and a deeper one fails its query instead of closing the connection.
 - **A property nested deeper than 64 levels is refused.** It was written, and the node could
   not be read again.
+- **A client over the connection limit is told so.** It gets the retryable failure
+  `Neo.TransientError.Request.NoThreadsAvailable`; before, the socket just closed.
+- **LOGOFF inside an explicit transaction is refused** and the transaction rolls back, as in
+  Neo4j. It ended the transaction in silence. After LOGOFF a session accepts RESET.
 - **Several open results in one Bolt transaction.** RUN no longer needs the result before it
   read to its end; PULL and DISCARD choose one with `qid`. What an open result still has to
   read is read before the next statement runs, so a write in between does not change it. Up

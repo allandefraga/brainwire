@@ -23,7 +23,11 @@ caches. Choose smaller message/batch limits for a constrained pilot.
 
 Before a client logs on, each of its messages is limited to 64 KiB. When all 64
 places are taken, the oldest connection that has not logged on is closed to make
-room for a new one; a session that logged on is never closed for that. Many new
+room for a new one; a session that logged on is never closed for that. When all 64
+are logged on, a new client gets the retryable failure
+`Neo.TransientError.Request.NoThreadsAvailable` after the handshake, then the
+connection closes. At most 16 clients at a time are told so, for up to 5 seconds
+each; the others are closed at once. Many new
 connections at once can still fill the server: keep the port on a trusted network.
 
 ```sh
