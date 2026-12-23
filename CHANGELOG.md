@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Drivers get a full query summary:** the query type, the graph, what a write changed
+  (`summary.counters`), times, a bookmark, and for `EXPLAIN` a plan tree beside the rows. A
+  bookmark names a commit of the graph; one that is not Brainwire's is refused. See
+  [transactions](docs/transactions.md#query-summary-and-bookmarks).
 - **Several open results in one Bolt transaction.** RUN no longer needs the result before it
   read to its end; PULL and DISCARD choose one with `qid`. What an open result still has to
   read is read before the next statement runs, so a write in between does not change it. Up

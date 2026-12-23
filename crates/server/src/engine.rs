@@ -14,8 +14,10 @@ use brainwire_bolt::session::{EngineError, OutputMemory, QueryEngine, QueryResul
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{
-    ExecError, LazyRun, Out, QueryAccess, QueryOutput, QueryStream, QueryTransaction, RunOutput,
+    explain_prefix, ExecError, LazyRun, Out, QueryAccess, QueryOutput, QueryStream,
+    QueryTransaction, RunOutput,
 };
+use brainwire_store::txn::Changes;
 
 use crate::cluster::Replica;
 use crate::databases::Databases;
@@ -863,8 +865,9 @@ fn worker(
                                                 if result.is_err() {
                                                     transaction.rollback();
                                                 }
-                                                let _ =
-                                                    reply.send(result.map(|result| (result, 0)));
+                                                let _ = reply.send(result.map(|result| {
+                                                    (described(result, name, "r", NONE), 0)
+                                                }));
                                                 continue;
                                             }
                                             Err(error) => {
@@ -914,7 +917,10 @@ fn worker(
                                             name,
                                         )
                                         .expect("a bulk publish call");
-                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        let _ =
+                                            reply.send(result.map(|result| {
+                                                (described(result, name, "s", NONE), 0)
+                                            }));
                                         bulk_ended = true;
                                         break;
                                     }
@@ -931,7 +937,10 @@ fn worker(
                                         if result.is_err() {
                                             transaction.rollback();
                                         }
-                                        let _ = reply.send(result.map(|result| (result, 0)));
+                                        let _ =
+                                            reply.send(result.map(|result| {
+                                                (described(result, name, "s", NONE), 0)
+                                            }));
                                         continue;
                                     }
                                     ran_query = true;
@@ -941,6 +950,7 @@ fn worker(
                                         deadline,
                                         &admission.gone,
                                         (&query, &params, query_access),
+                                        name,
                                         &reply,
                                     );
                                     transaction = back;
@@ -963,6 +973,7 @@ fn worker(
                                             memory: None,
                                             fields: rows.fields().to_vec(),
                                             rows: vec![],
+                                            summary: vec![],
                                         },
                                         Some(rows),
                                     )),
@@ -971,7 +982,12 @@ fn worker(
                                     transaction
                                         .check_transaction_deadline()
                                         .map(|()| {
-                                            let mut output = output;
+                                            let (kind, changes) = transaction.take_summary();
+                                            let mut output = described(output, name, kind, changes);
+                                            if explain_prefix(&query).is_some() {
+                                                let plan = plan(&output.fields, &output.rows);
+                                                output.summary.extend(plan);
+                                            }
                                             output.memory = Some(OutputMemory::new(
                                                 transaction.output_memory_lease(),
                                             ));
@@ -1088,12 +1104,18 @@ fn worker(
                                     Err(err) => Err(execution_error(err)),
                                 }
                             } else if let Some((scope, seed)) = &standalone_request {
-                                transaction.commit_identified(scope, seed).map(|_| None).map_err(|error| match error {
+                                transaction.commit_identified(scope, seed).map(|receipt| Some(bookmark(name, receipt.sequence))).map_err(|error| match error {
                                     brainwire_cypher::exec::IdentifiedCommitError::Execution(error) => commit_error(error),
                                     brainwire_cypher::exec::IdentifiedCommitError::Ledger(error) => standalone_requests::ledger_error(error),
                                 })
                             } else {
-                                transaction.commit().map(|_| None).map_err(commit_error)
+                                // A write names its commit, a read the last commit it saw.
+                                let read = transaction.snapshot_sequence().filter(|_| !restricted);
+                                transaction
+                                    .commit()
+                                    .map(|wrote| wrote.or(read))
+                                    .map(|sequence| sequence.map(|n| bookmark(name, n)))
+                                    .map_err(commit_error)
                             };
                             let _ = reply.send(result);
                             break;
@@ -1293,12 +1315,14 @@ impl LazyRows {
 /// streams answers RUN with its fields and no records; PULL drains the bounded
 /// producer queue (at most two pages). Any other command stops the
 /// producer and is handed back; the transaction always comes back.
+#[allow(clippy::too_many_arguments)]
 fn lazy_run<'db>(
     transaction: QueryTransaction<'db>,
     receiver: &mpsc::Receiver<Command>,
     deadline: Option<Instant>,
     gone: &Arc<AtomicBool>,
     (query, params, access): (&str, &BTreeMap<String, Value>, QueryAccess),
+    name: &str,
     reply: &mpsc::Sender<Result<(QueryResult, usize), EngineError>>,
 ) -> (QueryTransaction<'db>, Lazy) {
     let lease = transaction.output_memory_lease();
@@ -1401,11 +1425,18 @@ fn lazy_run<'db>(
         // Fields are enough to answer RUN; scanning belongs to PULL. In particular,
         // a parallel scan with no matches must remain cancellable before its first page.
         let _ = reply.send(Ok((
-            QueryResult {
-                memory: Some(OutputMemory::new(lease)),
-                fields,
-                rows: vec![],
-            },
+            // Only a read answers before it is done.
+            described(
+                QueryResult {
+                    memory: Some(OutputMemory::new(lease)),
+                    fields,
+                    rows: vec![],
+                    summary: vec![],
+                },
+                name,
+                "r",
+                NONE,
+            ),
             LAZY_OPEN,
         )));
         let interrupted = loop {
@@ -1718,7 +1749,94 @@ fn output_to_bolt(output: QueryOutput) -> Result<QueryResult, EngineError> {
         memory: None,
         fields: output.fields,
         rows,
+        summary: vec![],
     })
+}
+
+const NONE: Changes = Changes {
+    nodes_created: 0,
+    nodes_deleted: 0,
+    relationships_created: 0,
+    relationships_deleted: 0,
+    properties_set: 0,
+    labels_added: 0,
+};
+
+/// `result` with what the summary tells of its RUN: the query type, the database and, for a
+/// write, what it changed under the names Neo4j uses.
+fn described(mut result: QueryResult, db: &str, kind: &str, changes: Changes) -> QueryResult {
+    let text = |text: &str| PackValue::String(text.into());
+    result.summary.push(("type".into(), text(kind)));
+    result.summary.push(("db".into(), text(db)));
+    let mut stats: Vec<_> = [
+        ("nodes-created", changes.nodes_created),
+        ("nodes-deleted", changes.nodes_deleted),
+        ("relationships-created", changes.relationships_created),
+        ("relationships-deleted", changes.relationships_deleted),
+        ("properties-set", changes.properties_set),
+        ("labels-added", changes.labels_added),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(name, count)| (name.to_owned(), PackValue::Int(count as i64)))
+    .collect();
+    if !stats.is_empty() {
+        stats.push(("contains-updates".into(), PackValue::Bool(true)));
+        result.summary.push(("stats".into(), PackValue::Map(stats)));
+    }
+    result
+}
+
+fn bookmark(db: &str, sequence: u64) -> String {
+    format!("brainwire:{db}:{sequence}")
+}
+
+/// Drivers read a plan recursively (Python stops near 1000 calls); a longer chain of operators
+/// is only in the rows.
+const MAX_PLAN_DEPTH: usize = 100;
+
+/// The rows of EXPLAIN as the operator tree drivers expect. Each row is an operator; `id` and
+/// `parent`, when the rows have them, are its place, and a parent comes before its children.
+fn plan(fields: &[String], rows: &[Vec<PackValue>]) -> Option<(String, PackValue)> {
+    let text = |text: &str| PackValue::String(text.into());
+    let operator = |name: PackValue, args, children| {
+        PackValue::Map(vec![
+            ("operatorType".into(), name),
+            ("args".into(), PackValue::Map(args)),
+            ("identifiers".into(), PackValue::List(vec![])),
+            ("children".into(), PackValue::List(children)),
+        ])
+    };
+    let mut children: BTreeMap<i64, (usize, Vec<PackValue>)> = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate().rev() {
+        let (mut id, mut parent) = (at as i64 + 1, 0);
+        let (mut name, mut args) = (text("SQL"), vec![]);
+        for (field, value) in fields.iter().zip(row) {
+            match (field.as_str(), value) {
+                (_, PackValue::Null) => {}
+                ("id", PackValue::Int(n)) => id = *n,
+                ("parent", PackValue::Int(n)) => parent = *n,
+                ("operator", value) => name = value.clone(),
+                (_, value) => args.push((field.clone(), value.clone())),
+            }
+        }
+        let (depth, mut below) = children.remove(&id).unwrap_or_default();
+        below.reverse();
+        if depth >= MAX_PLAN_DEPTH {
+            return None;
+        }
+        let siblings = children.entry(parent).or_default();
+        siblings.0 = siblings.0.max(depth + 1);
+        siblings.1.push(operator(name, args, below));
+    }
+    let (_, mut roots) = children.remove(&0)?;
+    roots.reverse();
+    let root = match roots.len() {
+        1 => roots.remove(0),
+        // A subquery is a tree of its own.
+        _ => operator(text("Query"), vec![], roots),
+    };
+    Some(("plan".into(), root))
 }
 
 fn error_code(error: &ExecError) -> &'static str {
@@ -3592,7 +3710,7 @@ mod tests {
         engine
             .run(None, "CREATE (c:Customer {entity_id: 'two'})", &empty)
             .unwrap();
-        assert_eq!(engine.commit().unwrap(), None);
+        assert!(engine.commit().unwrap().is_some());
         assert_eq!(db.stats().unwrap().nodes, 1);
 
         engine.begin(None).unwrap();
@@ -4013,6 +4131,181 @@ mod tests {
         assert_eq!(session.state(), brainwire_bolt::session::State::Ready);
     }
 
+    /// The metadata of the result's last SUCCESS.
+    fn summary(session: &mut Session<DbEngine>, query: &str) -> BTreeMap<String, PackValue> {
+        let run = run_query(session, query);
+        assert!(matches!(run[0], Response::Success(_)), "{query}: {run:?}");
+        match pull_n(session, -1).2.pop() {
+            Some(Response::Success(meta)) => meta.into_iter().collect(),
+            last => panic!("{query}: {last:?}"),
+        }
+    }
+
+    #[test]
+    fn the_summary_says_what_a_query_was_and_what_it_changed() {
+        let (_dir, _databases, mut session) = streaming_session(64 << 20);
+        for (query, kind, stats) in [
+            ("RETURN 1", "r", vec![]),
+            (
+                "CREATE (:Customer {entity_id: 'a', name: 'x', gone: null})",
+                "w",
+                vec![
+                    ("nodes-created", 1),
+                    ("properties-set", 2),
+                    ("labels-added", 1),
+                ],
+            ),
+            // The server makes the id of this one up.
+            (
+                "CREATE (c:Customer {name: 'y'}) RETURN c.name",
+                "rw",
+                vec![
+                    ("nodes-created", 1),
+                    ("properties-set", 1),
+                    ("labels-added", 1),
+                ],
+            ),
+            ("MERGE (:Customer {entity_id: 'a'})", "w", vec![]),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) SET c.name = 'z' REMOVE c.gone",
+                "w",
+                vec![("properties-set", 1)],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) REMOVE c.name RETURN 1",
+                "rw",
+                vec![("properties-set", 1)],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}) \
+                 MERGE (t:Segment {entity_id: 't'}) MERGE (c)-[:IN_SEGMENT]->(t)",
+                "w",
+                vec![
+                    ("nodes-created", 1),
+                    ("relationships-created", 1),
+                    ("properties-set", 1),
+                    ("labels-added", 1),
+                ],
+            ),
+            (
+                "MATCH (c:Customer {entity_id: 'a'}), (t:Segment {entity_id: 't'}) \
+                 MERGE (c)-[:IN_SEGMENT]->(t)",
+                "w",
+                vec![],
+            ),
+            (
+                "MATCH (n) DETACH DELETE n",
+                "w",
+                vec![("nodes-deleted", 3), ("relationships-deleted", 1)],
+            ),
+            ("MATCH (n) DETACH DELETE n", "w", vec![]),
+        ] {
+            let summary = summary(&mut session, query);
+            assert_eq!(summary["type"], PackValue::String(kind.into()), "{query}");
+            assert_eq!(summary["db"], PackValue::String("default".into()));
+            let expected = (!stats.is_empty()).then(|| {
+                let counts = stats
+                    .iter()
+                    .map(|(name, n)| (name.to_string(), PackValue::Int(*n)));
+                let updates = ("contains-updates".to_owned(), PackValue::Bool(true));
+                PackValue::Map(counts.chain([updates]).collect())
+            });
+            assert_eq!(summary.get("stats"), expected.as_ref(), "{query}");
+        }
+        let index = "CALL db.createIndex('Customer', 'name')";
+        let made = summary(&mut session, index);
+        assert_eq!(made["type"], PackValue::String("s".into()));
+    }
+
+    #[test]
+    fn a_bookmark_names_the_commit_a_write_made_or_a_read_saw() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let wrote = summary(&mut session, "CREATE (:Customer {entity_id: 'a'})");
+        let sequence = databases.get("default").unwrap().commit_sequence().unwrap();
+        let expected = PackValue::String(format!("brainwire:default:{sequence}"));
+        assert_eq!(wrote["bookmark"], expected);
+        assert_eq!(summary(&mut session, "RETURN 1")["bookmark"], expected);
+
+        session.handle(Request::Begin {
+            extra: PackValue::Map(vec![(
+                "bookmarks".into(),
+                PackValue::List(vec![expected.clone()]),
+            )]),
+        });
+        assert!(
+            !summary(&mut session, "CREATE (:Customer {entity_id: 'b'})").contains_key("bookmark")
+        );
+        let commit = session.handle(Request::Commit);
+        let next = PackValue::String(format!("brainwire:default:{}", sequence + 1));
+        assert!(
+            matches!(&commit[0], Response::Success(meta) if meta.contains(&("bookmark".into(), next))),
+            "{commit:?}"
+        );
+    }
+
+    #[test]
+    fn explain_answers_with_a_plan_beside_its_rows() {
+        let (_dir, databases, mut session) = streaming_session(64 << 20);
+        let field = |plan: &PackValue, name: &str| plan.get(name).cloned().unwrap();
+        let query = "EXPLAIN MATCH (c:Customer) WHERE c.name = 'x' RETURN c.name";
+        let mut plan = summary(&mut session, query)["plan"].clone();
+        let mut operators = 0;
+        loop {
+            operators += 1;
+            assert!(matches!(field(&plan, "operatorType"), PackValue::String(_)));
+            assert!(matches!(field(&plan, "args"), PackValue::Map(args) if !args.is_empty()));
+            assert_eq!(field(&plan, "identifiers"), PackValue::List(vec![]));
+            let PackValue::List(mut children) = field(&plan, "children") else {
+                panic!("{plan:?}")
+            };
+            let Some(child) = children.pop() else { break };
+            plan = child;
+        }
+        run_query(&mut session, query);
+        assert_eq!(pull_n(&mut session, -1).0, operators);
+
+        // Two trees, as with a subquery, come under one operator, in order.
+        let fields = ["id", "parent", "operator"].map(String::from);
+        let row = |id, parent: Option<i64>| {
+            let parent = parent.map_or(PackValue::Null, PackValue::Int);
+            vec![
+                PackValue::Int(id),
+                parent,
+                PackValue::String(format!("o{id}")),
+            ]
+        };
+        let rows = [row(1, None), row(2, Some(1)), row(3, Some(1)), row(4, None)];
+        let (_, root) = super::plan(&fields, &rows).unwrap();
+        fn names(plan: &PackValue) -> String {
+            let (Some(PackValue::String(name)), Some(PackValue::List(children))) =
+                (plan.get("operatorType"), plan.get("children"))
+            else {
+                panic!("{plan:?}")
+            };
+            let children: Vec<_> = children.iter().map(names).collect();
+            format!("{name}({})", children.join(","))
+        }
+        assert_eq!(names(&root), "Query(o1(o2(),o3()),o4())");
+        let long: Vec<_> = (1..=500)
+            .map(|id| row(id, (id > 1).then_some(id - 1)))
+            .collect();
+        assert!(super::plan(&fields, &long).is_none());
+
+        // EXPLAIN of a write writes nothing.
+        let explained = summary(&mut session, "EXPLAIN CREATE (:Customer {entity_id: 'a'})");
+        assert!(explained.contains_key("plan") && !explained.contains_key("stats"));
+        assert_eq!(
+            databases
+                .get("default")
+                .unwrap()
+                .begin()
+                .counts()
+                .unwrap()
+                .map_or(0, |c| c.total_nodes()),
+            0
+        );
+    }
+
     #[test]
     fn a_write_between_does_not_change_an_open_read() {
         let (_dir, databases, mut session) = streaming_session(64 << 20);
@@ -4204,7 +4497,8 @@ mod tests {
             seen,
             ["n12", "n3", "n6", "n9"].map(|s| PackValue::String(s.into()))
         );
-        engine.commit().unwrap();
+        // A commit number would tell this reader when others write.
+        assert_eq!(engine.commit().unwrap(), None);
     }
 
     #[test]

@@ -1649,6 +1649,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![],
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1899,6 +1900,7 @@ mod tests {
                 memory: Some(crate::session::OutputMemory::new(EncodingOutputLease(
                     self.output_released.clone(),
                 ))),
+                summary: vec![],
             })
         }
         fn commit(&mut self) -> Result<Option<String>, crate::session::EngineError> {
@@ -3818,6 +3820,7 @@ mod tests {
         ) -> Result<crate::session::QueryResult, crate::session::EngineError> {
             Ok(crate::session::QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["value".into()],
                 rows: vec![vec![PackValue::String("x".repeat(100))]; 10],
             })
@@ -3909,6 +3912,7 @@ mod tests {
                 memory: Some(crate::session::OutputMemory::new(OutputReservation(
                     self.0.clone(),
                 ))),
+                summary: vec![],
             })
         }
     }

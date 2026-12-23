@@ -558,6 +558,18 @@ impl CommitState {
     }
 }
 
+/// What the graph writes of a transaction did, as Neo4j counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub nodes_created: u64,
+    pub nodes_deleted: u64,
+    pub relationships_created: u64,
+    pub relationships_deleted: u64,
+    /// Every property a write gave a value, the same one included, or removed.
+    pub properties_set: u64,
+    pub labels_added: u64,
+}
+
 pub struct Txn<'db> {
     db: &'db Database,
     snapshot: rocksdb::Snapshot<'db>,
@@ -594,6 +606,7 @@ pub struct Txn<'db> {
     /// Point reads of the node and primary-key families skip the block cache
     /// (see [`Txn::set_cold_reads`]).
     cold_reads: bool,
+    pub(crate) changes: Changes,
 }
 
 impl Database {
@@ -658,11 +671,17 @@ impl Database {
             replication_valid: true,
             fulltext: Default::default(),
             cold_reads: false,
+            changes: Changes::default(),
         }
     }
 }
 
 impl<'db> Txn<'db> {
+    /// What was written since the last call.
+    pub fn take_changes(&mut self) -> Changes {
+        std::mem::take(&mut self.changes)
+    }
+
     /// Opt into staged ID counters before any mutation or standalone allocation.
     /// Replicated writes must be prepared, never committed directly.
     pub fn with_replicated_ids(mut self) -> Self {

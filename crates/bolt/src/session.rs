@@ -81,6 +81,9 @@ pub struct QueryResult {
     pub rows: Vec<Vec<PackValue>>,
     /// Engines without shared accounting leave this unset.
     pub memory: Option<OutputMemory>,
+    /// Entries for the summary, the metadata of the result's last SUCCESS: `type` (`r` when
+    /// absent), `db`, `stats`, `plan`.
+    pub summary: Vec<(String, PackValue)>,
 }
 
 #[derive(Debug)]
@@ -424,6 +427,7 @@ impl QueryEngine for StubEngine {
         let int: i64 = value.parse().map_err(|_| refuse())?;
         Ok(QueryResult {
             memory: None,
+            summary: vec![],
             fields: vec![name.to_string()],
             rows: vec![vec![PackValue::Int(int)]],
         })
@@ -451,6 +455,9 @@ struct OpenResult {
     deferred: usize,
     output_memory: Option<OutputMemory>,
     pull_memory: Option<OutputMemory>,
+    summary: Vec<(String, PackValue)>,
+    /// Time spent in PULL and DISCARD.
+    consuming: std::time::Duration,
 }
 
 pub struct Session<E: QueryEngine> {
@@ -473,6 +480,31 @@ pub struct Session<E: QueryEngine> {
     /// connected to, or else the socket's own.
     address: Option<String>,
     auth: AuthMode,
+}
+
+fn milliseconds(time: std::time::Duration) -> PackValue {
+    PackValue::Int(i64::try_from(time.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The bookmarks a client brings, `brainwire:<name>:<number>` as COMMIT gives them out. One
+/// server's transactions always see every earlier commit, so there is nothing to wait for; a
+/// bookmark this server cannot have given out is refused, as Neo4j refuses it.
+fn check_bookmarks(bookmarks: Option<&PackValue>) -> Result<(), Response> {
+    let valid = |bookmark: &PackValue| {
+        matches!(bookmark, PackValue::String(text)
+            if text.strip_prefix("brainwire:")
+                .and_then(|rest| rest.rsplit_once(':'))
+                .is_some_and(|(name, number)| !name.is_empty() && number.parse::<u64>().is_ok()))
+    };
+    match bookmarks {
+        None | Some(PackValue::Null) => Ok(()),
+        Some(PackValue::List(bookmarks)) if bookmarks.iter().all(valid) => Ok(()),
+        // The text is not repeated: it may be long, or not for this server's logs.
+        Some(_) => Err(Response::Failure {
+            code: "Neo.ClientError.Transaction.InvalidBookmark".into(),
+            message: "a bookmark was not given out by this server".into(),
+        }),
+    }
 }
 
 /// How long a driver keeps a routing table; Neo4j's own default.
@@ -532,8 +564,14 @@ impl<E: QueryEngine> Session<E> {
     }
 
     /// One server is the whole table: it writes, reads and routes.
-    fn route(&mut self, routing: &PackValue, extra: &PackValue) -> Result<Response, Response> {
+    fn route(
+        &mut self,
+        routing: &PackValue,
+        bookmarks: &PackValue,
+        extra: &PackValue,
+    ) -> Result<Response, Response> {
         let db = Self::database(extra)?;
+        check_bookmarks(Some(bookmarks))?;
         let db = self
             .engine
             .route(db.as_deref())
@@ -675,6 +713,7 @@ impl<E: QueryEngine> Session<E> {
 
     fn begin(&mut self, extra: &PackValue, autocommit: bool) -> Result<(), Response> {
         self.db = Self::database(extra)?;
+        check_bookmarks(extra.get("bookmarks"))?;
         if matches!(extra, PackValue::Map(fields) if fields.iter().filter(|(name, _)| name == "mode").count() > 1)
         {
             return Err(invalid("duplicate transaction mode"));
@@ -776,6 +815,7 @@ impl<E: QueryEngine> Session<E> {
                 return self.fail(Self::engine_failure(error));
             }
         }
+        let started = std::time::Instant::now();
         match self.engine.run(self.db.as_deref(), query, params) {
             Ok(result) => {
                 self.open = OpenResult {
@@ -783,7 +823,8 @@ impl<E: QueryEngine> Session<E> {
                     rows: result.rows.into(),
                     deferred: self.engine.deferred_rows(),
                     output_memory: result.memory,
-                    pull_memory: None,
+                    summary: result.summary,
+                    ..OpenResult::default()
                 };
                 self.runs += 1;
                 self.state = if in_tx {
@@ -793,7 +834,10 @@ impl<E: QueryEngine> Session<E> {
                 };
                 let fields =
                     PackValue::List(result.fields.into_iter().map(PackValue::String).collect());
-                let mut pairs = vec![("fields", fields), ("t_first", PackValue::Int(0))];
+                let mut pairs = vec![
+                    ("fields", fields),
+                    ("t_first", milliseconds(started.elapsed())),
+                ];
                 if in_tx {
                     pairs.push(("qid", PackValue::Int(self.open.qid)));
                 }
@@ -810,6 +854,7 @@ impl<E: QueryEngine> Session<E> {
         if !self.select(extra) {
             return self.fail(invalid("qid names no open result of this transaction"));
         }
+        let started = std::time::Instant::now();
         if let Err(error) = self.engine.check_transaction() {
             return self.fail(Self::engine_failure(error));
         }
@@ -894,7 +939,9 @@ impl<E: QueryEngine> Session<E> {
             self.open.pull_memory.take();
         }
         let in_tx = self.state == State::TxStreaming;
+        self.open.consuming += started.elapsed();
         if self.open.rows.is_empty() && self.open.deferred == 0 {
+            let done = std::mem::take(&mut self.open);
             self.open = match self.others.pop() {
                 Some(other) => other,
                 // No qid is negative: until the next RUN no result is open.
@@ -903,13 +950,16 @@ impl<E: QueryEngine> Session<E> {
                     ..OpenResult::default()
                 },
             };
-            let mut pairs = vec![
-                ("type", PackValue::String("r".into())),
-                ("t_last", PackValue::Int(0)),
-            ];
+            let mut summary = done.summary;
+            if !summary.iter().any(|(name, _)| name == "type") {
+                summary.push(("type".into(), PackValue::String("r".into())));
+            }
+            summary.push(("t_last".into(), milliseconds(done.consuming)));
             if !in_tx {
                 match self.commit() {
-                    Ok(Some(bookmark)) => pairs.push(("bookmark", PackValue::String(bookmark))),
+                    Ok(Some(bookmark)) => {
+                        summary.push(("bookmark".into(), PackValue::String(bookmark)))
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         out.extend(self.fail(Self::engine_failure(error)));
@@ -922,7 +972,7 @@ impl<E: QueryEngine> Session<E> {
                 (true, -1) => State::TxReady,
                 (true, _) => State::TxStreaming,
             };
-            out.push(meta(pairs));
+            out.push(Response::Success(summary));
         } else {
             out.push(meta(vec![("has_more", PackValue::Bool(true))]));
         }
@@ -1079,7 +1129,14 @@ impl<E: QueryEngine> Session<E> {
                 }
             },
             (Failed, _) => vec![Response::Ignored],
-            (Ready, Request::Route { routing, extra, .. }) => match self.route(&routing, &extra) {
+            (
+                Ready,
+                Request::Route {
+                    routing,
+                    bookmarks,
+                    extra,
+                },
+            ) => match self.route(&routing, &bookmarks, &extra) {
                 Ok(table) => vec![table],
                 Err(response) => self.fail(response),
             },
@@ -1192,6 +1249,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![],
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1244,6 +1302,7 @@ mod tests {
                     vec![]
                 },
                 memory: None,
+                summary: vec![],
             })
         }
         fn deferred_rows(&self) -> usize {
@@ -1482,6 +1541,7 @@ mod tests {
                 fields: vec!["x".into()],
                 rows: vec![vec![PackValue::Int(1)]; 2],
                 memory: Some(OutputMemory::new(MemoryOwner(self.0.clone()))),
+                summary: vec![],
             })
         }
         fn commit(&mut self) -> Result<Option<String>, EngineError> {
@@ -1666,6 +1726,7 @@ mod tests {
         ) -> Result<QueryResult, EngineError> {
             Ok(QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["i".into()],
                 rows: (0..3).map(|i| vec![PackValue::Int(i)]).collect(),
             })
@@ -1772,6 +1833,43 @@ mod tests {
         assert!(s.others.is_empty() && s.open.rows.is_empty());
         s.handle(Request::Reset);
         assert_eq!(s.state(), State::Ready);
+    }
+
+    #[test]
+    fn only_a_bookmark_this_server_may_have_given_is_taken() {
+        let list = |items: &[&str]| {
+            let items = items.iter().map(|b| PackValue::String((*b).into()));
+            PackValue::List(items.collect())
+        };
+        for (bookmarks, taken) in [
+            (list(&[]), true),
+            (list(&["brainwire:default:12", "brainwire:a:b:0"]), true),
+            (list(&["brainwire:default:12", "garbage"]), false),
+            (list(&["FB:kcwQAAAAAAAAAACQ"]), false),
+            (list(&["brainwire::1"]), false),
+            (list(&["brainwire:default:-1"]), false),
+            (PackValue::String("brainwire:default:12".into()), false),
+        ] {
+            let extra = || PackValue::Map(vec![("bookmarks".into(), bookmarks.clone())]);
+            for request in [
+                Request::Begin { extra: extra() },
+                Request::Run {
+                    query: "RETURN 1".into(),
+                    params: map(&[]),
+                    extra: extra(),
+                },
+                Request::Route {
+                    routing: map(&[]),
+                    bookmarks: bookmarks.clone(),
+                    extra: map(&[]),
+                },
+            ] {
+                let answer = ready(StubEngine).handle(request);
+                let refused = matches!(&answer[0], Response::Failure { code, .. }
+                    if code == "Neo.ClientError.Transaction.InvalidBookmark");
+                assert_eq!(refused, !taken, "{bookmarks:?}: {answer:?}");
+            }
+        }
     }
 
     #[test]
@@ -2106,6 +2204,7 @@ mod protected_tests {
             self.0.lock().unwrap().events.push("run");
             Ok(QueryResult {
                 memory: None,
+                summary: vec![],
                 fields: vec!["x".into()],
                 rows: vec![vec![PackValue::Int(1)]; 3],
             })

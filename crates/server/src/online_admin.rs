@@ -366,5 +366,6 @@ fn run(
             .map(|row| picks.iter().map(|(i, _)| row[*i].clone()).collect())
             .collect(),
         memory: None,
+        summary: vec![],
     })
 }

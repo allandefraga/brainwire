@@ -38,7 +38,7 @@ commit, without publishing that transaction's writes.
 
 Commit returns an optional storage sequence: a write commit returns `Some`,
 while a read-only completion returns `None`. The sequence is now durable within
-one store and continues after reopening; it is not a causal bookmark or a global
+one store and continues after reopening; it is not a global
 replication position. See [durable commit state](commit-state.md). Allocated ID gaps can remain after abort;
 ID allocation intentionally reserves durable blocks independently of graph writes.
 
@@ -102,15 +102,41 @@ transaction ownership. Cleanup failure must not acknowledge success or leave a
 reusable connection. Disconnect/fatal network paths need cleanup even if the
 peer cannot receive the failure response. The session returns to a reusable state only after successful cleanup.
 
-Bookmarks are optional engine-provided output; the session no longer invents
-commit counters. The development stub has no durable graph state and does not
+### Query summary and bookmarks
+
+The last SUCCESS of a result carries the summary drivers show:
+
+| Key | What it holds |
+|---|---|
+| `type` | `r` read, `w` write, `rw` write that returns rows, `s` index and administration procedures |
+| `db` | The graph the query ran on |
+| `stats` | What a write changed: `nodes-created`, `nodes-deleted`, `relationships-created`, `relationships-deleted`, `properties-set`, `labels-added` and `contains-updates`. Only what is not zero. Absent when nothing changed |
+| `t_first`, `t_last` | Milliseconds until RUN answered, and spent reading the result |
+| `plan` | For `EXPLAIN`, the tree of operators. The rows of `EXPLAIN` stay as they were. Absent when operators are nested more than 100 deep |
+| `bookmark` | For a query outside an explicit transaction. Inside one, COMMIT returns it |
+
+`properties-set` counts each value written, also when it was the same before,
+and each property removed. An `entity_id` the server made up is not counted. Permissions
+written with `db.setNodeAcl` are not counted.
+
+A bookmark is `brainwire:<graph>:<number>`: the commit a write made, or the last
+commit a read saw. A reader under node permissions gets none after a read,
+because the number says when others write. In quorum mode the number is the
+position in the shared log, and only writes return one.
+
+A client may send bookmarks back on BEGIN, RUN and ROUTE. A transaction on one
+server always sees every commit made before it, so nothing waits for them and
+the number is not compared. Text that is not a Brainwire bookmark is refused with
+`Neo.ClientError.Transaction.InvalidBookmark`.
+
+The development stub has no durable graph state and does not
 promise causal progress. A test-only adapter verifies session lifecycle with a
 real temporary store. The production adapter in `brainwire serve` adds value
 conversion and named-database selection.
 
 ## Remaining work
 
-- Define a restart-stable causal bookmark, if the replication model needs it.
+- Wait for a bookmark on a replica, if followers come to serve reads.
 - Expand driver concurrency and fault tests beyond the current 10K-record
   write/SIGKILL/restart/read check with Python drivers 5.28.6 and 6.3.0.
 - Allocator-level

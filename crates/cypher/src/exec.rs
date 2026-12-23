@@ -37,7 +37,7 @@ use brainwire_core::{
 use brainwire_store::{
     db::{Database, StoreError},
     graph::GraphError,
-    txn::{Cf, Txn, TxnError},
+    txn::{Cf, Changes, Txn, TxnError},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -552,6 +552,7 @@ pub struct QueryTransaction<'db> {
     fresh: bool,
     /// Names the text of the current RUN among the heavy ones.
     text: u64,
+    kind: &'static str,
 }
 
 impl<'db> QueryTransaction<'db> {
@@ -599,6 +600,7 @@ impl<'db> QueryTransaction<'db> {
             read_only: false,
             fresh: true,
             text: 0,
+            kind: "r",
         })
     }
 
@@ -708,6 +710,13 @@ impl<'db> QueryTransaction<'db> {
         self
     }
 
+    /// What kind of query the last RUN was, as Bolt names it (`r` reads, `w` writes, `rw` writes
+    /// and returns rows, `s` changes the schema), and what it wrote.
+    pub fn take_summary(&mut self) -> (&'static str, Changes) {
+        let changes = self.txn.as_mut().map(Txn::take_changes);
+        (self.kind, changes.unwrap_or_default())
+    }
+
     /// Every result of earlier RUNs is gone (pulled or discarded, and dropped): if nothing was
     /// written, what this transaction kept for them goes back, so a later read can wait for a
     /// heavy slot holding nothing. A caller that still holds a [`QueryOutput`] or a
@@ -748,6 +757,12 @@ impl<'db> QueryTransaction<'db> {
 
     pub fn state(&self) -> QueryTransactionState {
         self.state
+    }
+
+    /// The commit this transaction reads up to; it says when others wrote, so it is not for a
+    /// restricted reader.
+    pub fn snapshot_sequence(&self) -> Option<u64> {
+        self.txn.as_ref().and_then(Txn::snapshot_commit_sequence)
     }
 
     fn require_active(&self) -> Result<(), ExecError> {
@@ -1161,6 +1176,7 @@ impl<'db> QueryTransaction<'db> {
                 "procedures are unavailable in identified transactions; execute transactional Cypher only",
             ));
         }
+        self.kind = kind(query);
         if let Err(error) = self.checkpoint_preconditions(query) {
             self.fail();
             return Err(error);
@@ -1626,6 +1642,36 @@ fn finish_rows(
     ))
 }
 
+fn mutates(clause: &Clause) -> bool {
+    matches!(
+        clause,
+        Clause::Create(_)
+            | Clause::Merge { .. }
+            | Clause::Set(_)
+            | Clause::Remove(_)
+            | Clause::Delete { .. }
+    ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+}
+
+/// The Bolt query type.
+fn kind(query: &Query) -> &'static str {
+    let mut clauses = query
+        .clauses
+        .iter()
+        .chain(query.unions.iter().flat_map(|(_, part)| part));
+    if clauses.clone().any(
+        |clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name) || name == "db.checkpoint"),
+    ) {
+        "s"
+    } else if !clauses.any(mutates) {
+        "r"
+    } else if matches!(query.clauses.last(), Some(Clause::Return(_))) {
+        "rw"
+    } else {
+        "w"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_clauses_with<T: FromOutput>(
     txn: &mut Txn<'_>,
@@ -1648,16 +1694,6 @@ fn execute_clauses_with<T: FromOutput>(
         .clauses
         .iter()
         .chain(query.unions.iter().flat_map(|(_, part)| part));
-    let mutates = |clause: &Clause| {
-        matches!(
-            clause,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
-    };
     if visibility.is_some() && clauses.clone().any(mutates) {
         return Err(ExecError::Forbidden(
             "read visibility transactions cannot mutate the graph or ACL metadata",
@@ -1931,7 +1967,7 @@ pub const RESULT_TOO_LARGE: &str =
     "result too large; add a selective filter, or aggregate with SQL on the source";
 
 /// `EXPLAIN` (any case) and the rest of the statement.
-fn explain_prefix(q: &str) -> Option<&str> {
+pub fn explain_prefix(q: &str) -> Option<&str> {
     let q = q.trim_start();
     let head = q.get(..7)?;
     let rest = &q[7..];

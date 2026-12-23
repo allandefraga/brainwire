@@ -16,13 +16,14 @@ use brainwire_bolt::packstream::PackValue;
 use brainwire_bolt::session::{EngineError, OutputMemory, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_cypher::exec::QueryOutputLease;
-use brainwire_cypher::{ExternalQueryBudget, QueryAccess, QueryOutput};
+use brainwire_cypher::{explain_prefix, ExternalQueryBudget, QueryAccess, QueryOutput};
 use brainwire_virtual::error::VirtualError;
 use brainwire_virtual::graph::{Page, Streaming, VirtualGraph, VirtualTxn};
 
 use super::{
-    error, execution_error, expired_transaction, forbidden, output_to_bolt, params_from_pack,
-    timeout_error, Command, PulledRows, RunAdmission, LAZY_OPEN, LAZY_PAGE,
+    already_active, described, error, execution_error, expired_transaction, forbidden,
+    output_to_bolt, params_from_pack, plan, timeout_error, Command, PulledRows, RunAdmission,
+    LAZY_OPEN, LAZY_PAGE, NONE,
 };
 use crate::databases::Databases;
 
@@ -531,14 +532,14 @@ pub(super) fn serve(
                     } else {
                         (vec![], None, LAZY_OPEN)
                     };
-                    (
-                        QueryResult {
-                            memory,
-                            fields,
-                            rows,
-                        },
-                        left,
-                    )
+                    let plan = explain_prefix(&query).and_then(|_| plan(&fields, &rows));
+                    let result = QueryResult {
+                        memory,
+                        fields,
+                        rows,
+                        summary: plan.into_iter().collect(),
+                    };
+                    (described(result, name, "r", NONE), left)
                 });
                 let _ = reply.send(result.map_err(|e| for_reader(e, restricted)));
                 pending = interrupting;
@@ -891,14 +892,17 @@ mod tests {
         let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
         engine.begin(Some("shop")).unwrap();
         let explain = |engine: &mut DbEngine| {
-            engine
+            let explained = engine
                 .run(
                     Some("shop"),
                     &format!("EXPLAIN {ALL}"),
                     &PackValue::Map(vec![]),
                 )
-                .unwrap()
-                .rows
+                .unwrap();
+            let plan = explained.summary.iter().find(|(name, _)| name == "plan");
+            let sql = plan.and_then(|(_, plan)| plan.get("args")?.get("sql"));
+            assert_eq!(sql, Some(&explained.rows[0][3]));
+            explained.rows
         };
         let before = explain(&mut engine);
         drop(

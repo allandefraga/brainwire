@@ -168,7 +168,7 @@ arbitrary increments and external side effects are not automatically safe.
 The connected TUI currently takes a numeric IP:port, while the Python driver's
 URI can resolve a hostname. Native clients share authentication, not every driver
 feature. Use the documented Python API for connected queries; the TUI does not
-yet execute them. Durable store commit IDs are not restart-stable Bolt bookmarks.
+yet execute them.
 
 ## Policy contract and enforcement
 
