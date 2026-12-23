@@ -282,7 +282,7 @@ flowchart TD
 ### What uses memory under writes
 
 - **Block cache.** Grows to `memory.cache` with reads and with the memtable
-  reservation. The guard's log line prints `cache=` (block cache usage,
+  reservation; a quarter of it holds [hot nodes](memory-defaults.md#hot-nodes-and-relationship-lists). The guard's log line prints `cache=` (block cache usage,
   memtable reservation included) and `memtables=`.
 - **Memtables.** When the total reaches `memory.memtables`, RocksDB flushes
   (the write buffer manager is created with `allow_stall = false`, so one busy

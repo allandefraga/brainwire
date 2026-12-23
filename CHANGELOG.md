@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Reads over several hops are 3 to 17 times cheaper in CPU.** A quarter of `memory.cache` now
+  keeps hot node rows, relationship lists and access lists ready to use, and a query that only
+  counts its last hop no longer builds a row per match. On 200,000 nodes and 2.9 million
+  relationships in cache: three hops with a sum 219 to 63 ms, a count over two hops for a
+  restricted reader 84 to 5 ms. Access is still judged on every read. See
+  [hot nodes](docs/memory-defaults.md#hot-nodes-and-relationship-lists).
 - **A statement too large for `memory.query` is a client error.** It answers
   `Neo.ClientError.Statement.MemoryLimitExceeded` (it was the transient `MemoryPressure`),
   so a driver reports it at once; writing one 128 MiB text took 50 seconds of useless

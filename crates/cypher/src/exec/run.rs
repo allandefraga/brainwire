@@ -3160,6 +3160,10 @@ fn try_edge(
             return Ok(());
         }
         let mut next_row = row.to_vec();
+        if expand.counted {
+            next_row[expand.to.slot] = Val::Int(1);
+            return next(next_row);
+        }
         next_row[expand.rel] = Val::Rel(rel);
         next_row[expand.to.slot] = Val::Node(edge.other);
         next(next_row)
@@ -3290,6 +3294,50 @@ fn expand_from(
         }
         return Ok(());
     }
+    if expand.counted {
+        let mut matches = 0;
+        if let Some((min, max)) = expand.length {
+            var_length(
+                ctx,
+                expand,
+                &row,
+                from,
+                0,
+                min,
+                max,
+                &mut vec![],
+                &mut |_| {
+                    matches += 1;
+                    Ok(())
+                },
+            )?;
+        } else if !expand.no_matching_types {
+            adjacency(
+                ctx,
+                from,
+                expand.direction,
+                &expand.types,
+                &mut |edge, cf| {
+                    ctx.budget.tick()?;
+                    let _scope = ctx.budget.scope();
+                    let rel = relationship(from, &edge, cf);
+                    if !rel_used(&row, &expand.distinct_from, &rel)
+                        && node_ok(ctx, &expand.to, edge.other, &row)?
+                        && rel_props_ok(ctx, &expand.rel_props, &rel, &row)?
+                    {
+                        matches += 1;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if matches == 0 {
+            return Ok(());
+        }
+        let mut row = row;
+        row[expand.to.slot] = Val::Int(matches);
+        return next(row);
+    }
     let Some((min, max)) = expand.length else {
         if expand.no_matching_types {
             return Ok(());
@@ -3403,7 +3451,9 @@ fn var_length(
         } else {
             node_ok(ctx, &expand.to, current, row)?
         };
-        if end_ok {
+        if end_ok && expand.counted {
+            next(vec![])?;
+        } else if end_ok {
             let mut rels: Vec<Val> = path.iter().copied().map(Val::Rel).collect();
             if expand.reversed {
                 rels.reverse();

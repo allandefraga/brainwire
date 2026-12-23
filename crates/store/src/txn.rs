@@ -15,6 +15,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
+use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PAGE};
 
 /// Keys a range scan reads through the block cache before it switches to an
 /// uncached, read-ahead iterator (see `visit_matching`).
@@ -303,6 +304,7 @@ impl Committer {
         self.sync_counts_flag(&st);
         // Raises `pruned_through` to `seq`: a writer that began before fails closed.
         st.discard_history(seq);
+        db.records.clear(seq);
         #[cfg(test)]
         assert_synced(db, &st, seq);
         Ok(seq)
@@ -711,18 +713,7 @@ impl<'db> Txn<'db> {
     }
 
     pub fn get(&self, cf: Cf, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        if let Some(v) = self.writes.get(&(cf, key.to_vec())) {
-            return Ok(v.clone());
-        }
-        if self.cold(cf) {
-            let mut options = rocksdb::ReadOptions::default();
-            options.fill_cache(false);
-            return Ok(self
-                .snapshot
-                .get_pinned_cf_opt(&self.db.cf(cf.name())?, key, options)?
-                .map(|value| value.to_vec()));
-        }
-        Ok(self.snapshot.get_cf(&self.db.cf(cf.name())?, key)?)
+        self.with_get(cf, key, |value| Ok(value.map(<[u8]>::to_vec)))
     }
 
     /// Whether `key` holds a value, like [`Self::get`], but without filling the block
@@ -754,6 +745,14 @@ impl<'db> Txn<'db> {
                 return visit(value.as_deref());
             }
         }
+        let record = matches!(cf, Cf::Node | Cf::Acl)
+            .then(|| self.record(cf, key))
+            .flatten();
+        if let Some((records, seq, key)) = record {
+            if let Some(row) = records.get(key, seq) {
+                return visit(row.as_deref());
+            }
+        }
         let value = if self.cold(cf) {
             let mut options = rocksdb::ReadOptions::default();
             options.fill_cache(false);
@@ -763,7 +762,89 @@ impl<'db> Txn<'db> {
             self.snapshot.get_pinned_cf(&self.db.cf(cf.name())?, key)
         }
         .map_err(StoreError::from)?;
+        if let Some((records, seq, key)) = record {
+            if value
+                .as_ref()
+                .is_none_or(|row| row.len() <= records.longest())
+            {
+                records.put(key, seq, value.as_deref().map(Into::into));
+            }
+        }
         visit(value.as_deref())
+    }
+
+    /// Where this snapshot's committed rows under `key` are kept, with its commit sequence:
+    /// nowhere when the store cannot say which commits the snapshot holds.
+    fn record(&self, cf: Cf, key: &[u8]) -> Option<(&'db Records, u64, RecordKey)> {
+        let seq = self.snapshot_commit_sequence.filter(|_| !self.cold(cf))?;
+        Some((&self.db.records, seq, record_key(cf, key)?))
+    }
+
+    /// What [`Self::keep_acl_page`] kept for the ids from `lo`, when it is what this
+    /// transaction would read.
+    pub(crate) fn acl_page(&self, lo: u64, documents: bool) -> Option<std::sync::Arc<[u8]>> {
+        let (records, seq, _) = self
+            .record(Cf::Acl, &lo.to_be_bytes())
+            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)?;
+        records.get(acl_page_key(lo, documents), seq).flatten()
+    }
+
+    /// Keep what was read of the [`ACL_PAGE`] ids from `lo`, for later snapshots too.
+    pub(crate) fn keep_acl_page(&self, lo: u64, documents: bool, page: Vec<u8>) {
+        if let Some((records, seq, _)) = self
+            .record(Cf::Acl, &lo.to_be_bytes())
+            .filter(|_| self.writes.is_empty() && lo % ACL_PAGE == 0)
+        {
+            records.put(acl_page_key(lo, documents), seq, Some(page.into()));
+        }
+    }
+
+    /// The `cf` (`Out` or `In`) keys under `prefix`, a node id and maybe a relationship type:
+    /// [`Self::visit_prefix`] without the values, from memory when the same list was read to
+    /// its end before.
+    pub(crate) fn visit_adjacency<E: From<StoreError>>(
+        &self,
+        cf: Cf,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let staged = |((family, key), _): (&Key, _)| *family == cf && key.starts_with(prefix);
+        let changed = !self.writes.is_empty()
+            && self
+                .writes
+                .range((cf, prefix.to_vec())..)
+                .next()
+                .is_some_and(staged);
+        let Some((records, seq, record)) = self.record(cf, prefix).filter(|_| !changed) else {
+            return self.visit_prefix(cf, prefix, |key, _| visit(key));
+        };
+        const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
+        if let Some(Some(list)) = records.get(record, seq) {
+            let mut key = [0; KEY];
+            key[..prefix.len()].copy_from_slice(prefix);
+            for rest in list.chunks_exact(KEY - prefix.len()) {
+                key[prefix.len()..].copy_from_slice(rest);
+                visit(&key)?;
+            }
+            return Ok(());
+        }
+        // Copied while the caller visits, so a caller that stops early reads nothing more.
+        let mut list = Some(Vec::new());
+        let longest = records.longest();
+        self.visit_prefix(cf, prefix, |key, _| {
+            list = list
+                .take()
+                .filter(|list| key.len() == KEY && list.len() + KEY <= longest)
+                .map(|mut list| {
+                    list.extend_from_slice(&key[prefix.len()..]);
+                    list
+                });
+            visit(key)
+        })?;
+        if let Some(list) = list {
+            records.put(record, seq, Some(list.into()));
+        }
+        Ok(())
     }
 
     /// A reader of `cf` for keys asked in ascending order (an ACL row per node of a label
@@ -1527,6 +1608,7 @@ impl<'db> Txn<'db> {
             panic!("injected panic while recording the commit's history");
         }
         st.record_history(seq, &self.writes);
+        db.records.forget(seq, written_keys(&self.writes));
         st.assigned = seq;
         st.queue.push((seq, batch));
         st.release(self.registered, self.writer);
@@ -1621,12 +1703,17 @@ impl<'db> Txn<'db> {
             db.fulltext.apply(&self.fulltext);
             // Explicit point/prefix dependencies include the sequence marker.
             st.record_history(seq, &self.writes);
+            db.records.forget(seq, written_keys(&self.writes));
         }
         let seq = st.seq;
         st.release(self.registered, self.writer);
         self.done = true;
         Ok(seq)
     }
+}
+
+fn written_keys(writes: &BTreeMap<Key, Option<Vec<u8>>>) -> impl Iterator<Item = (Cf, &[u8])> + '_ {
+    writes.keys().map(|(cf, key)| (*cf, key.as_slice()))
 }
 
 /// Keep this internal write outside `Txn::writes`: ordinary disjoint writers

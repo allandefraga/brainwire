@@ -253,10 +253,31 @@ flowchart LR
     B --> D[(disk)]
 ```
 
+### Hot nodes and relationship lists
+
+A quarter of `memory.cache` holds what queries read most, ready to use: node rows, the
+relationship list of a node, and the access lists of 1,024 neighbouring nodes at a time. A
+hop then costs a lookup in memory instead of a search inside RocksDB blocks.
+
+```mermaid
+flowchart LR
+    H[a hop of a query] --> M{"kept in memory?"}
+    M -->|yes| J["judge this reader's access"]
+    M -->|no| R[(RocksDB)] -->|keep the bytes| J
+    J --> A[answer]
+    W[a commit] -->|before anyone can see it,<br/>drops what it changed| M
+```
+
+- It keeps stored bytes, never a decision: what a reader may see is judged on every read.
+- A query sees exactly its own snapshot. One that began before a commit neither uses nor
+  keeps what that commit changed.
+- A row or a list longer than 1/2,048 of `memory.cache` (512 KiB for 1 GiB) is not kept.
+- Under memory pressure all of it is given back at once, before the block cache shrinks.
+
 `CALL db.memory()` shows whether the cache works: `blockCacheDataHits` and
 `blockCacheDataMisses` (data blocks of this database since it opened; index and
 filter blocks are not counted), `blockCacheUsageBytes` (the shared cache now,
-memtables included) and `blockCacheCapacityBytes` (the configured size). A load
+memtables and hot nodes included) and `blockCacheCapacityBytes` (the size in force). A load
 that leaves the hit rate of your queries unchanged is not evicting them. The
 counters are RocksDB statistics at the `ExceptDetailedTimers` level: atomic
 increments, no timers on the read path.

@@ -1375,7 +1375,7 @@ impl AclDecisions {
 }
 
 /// Node ids one [`visible_page`] judges.
-pub const VISIBLE_PAGE: u64 = 1024;
+pub const VISIBLE_PAGE: u64 = crate::records::ACL_PAGE;
 /// Bytes of node rows a page may read to learn which ids exist: past about 1 KiB a row (long
 /// texts, embeddings) a point read of the few nodes a query asks about costs less.
 const VISIBLE_PAGE_ROWS: usize = 1 << 20;
@@ -1392,15 +1392,63 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<[u64; VISIBLE_PAGE as usize / 64]>, E> {
     policy.validate().map_err(GraphError::from)?;
+    let documents = policy.knowledge_grants.is_some();
+    let kept = txn.acl_page(lo.0, documents);
+    let page = match &kept {
+        Some(page) => std::borrow::Cow::Borrowed(&page[..]),
+        None => {
+            let catalog = documents.then_some(catalog);
+            let Some(page) = read_acl_page(txn, catalog, lo, &mut control)? else {
+                return Ok(None);
+            };
+            txn.keep_acl_page(lo.0, documents, page.clone());
+            std::borrow::Cow::Owned(page)
+        }
+    };
+    let (kinds, mut rows) = page.split_at(2 * VISIBLE_PAGE as usize);
+    // What this reader may see of each distinct row; the first is an id without a node.
+    let mut verdicts = vec![Verdict {
+        row: false,
+        document: false,
+    }];
+    while let Some((len, rest)) = rows.split_first_chunk() {
+        let (acl, rest) = rest.split_at(u32::from_be_bytes(*len) as usize);
+        control(0)?;
+        let acl = (!acl.is_empty()).then_some(acl);
+        verdicts.push(acl_verdict(acl, policy, &mut control)?);
+        rows = rest;
+    }
+    let mut page = [0u64; VISIBLE_PAGE as usize / 64];
+    for (at, kind) in kinds.chunks_exact(2).enumerate() {
+        let kind = u16::from_be_bytes([kind[0], kind[1]]);
+        let verdict = verdicts[usize::from(kind & !DOCUMENT)];
+        let visible = verdict.settle(|| Ok::<_, E>(kind & DOCUMENT != 0))?;
+        page[at / 64] |= u64::from(visible) << (at % 64);
+    }
+    Ok(Some(page))
+}
+
+/// In the number an ACL page gives a node: the node has a `document_id`.
+const DOCUMENT: u16 = 1 << 15;
+
+/// The ACL rows of the [`VISIBLE_PAGE`] ids from `lo`: a number per id (0 without a node row),
+/// two bytes each, then the rows those numbers name, from 1, each after its length. Row 1 is
+/// empty: a node without an ACL. A page holds few distinct rows, so it stays small. With a
+/// catalog the numbers also say which nodes are documents ([`DOCUMENT`]). `None` when the node
+/// rows are too wide.
+pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    documents: Option<&Catalog>,
+    lo: NodeId,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Vec<u8>>, E> {
     let (from, to) = (lo.0.to_be_bytes(), (lo.0 + VISIBLE_PAGE).to_be_bytes());
     let place = |key: &[u8]| -> Result<usize, E> {
         Ok((node_id_value(key).map_err(GraphError::from)?.0 - lo.0) as usize)
     };
     // A relationship can outlive its node (damage the orphan scan repairs), and so can an ACL
     // row: neither makes the node visible.
-    let mut exists = [0u64; VISIBLE_PAGE as usize / 64];
-    // The nodes with a `document_id`, looked up only under document grants.
-    let mut documents = [0u64; VISIBLE_PAGE as usize / 64];
+    let mut kinds = [0u16; VISIBLE_PAGE as usize];
     let mut bytes = 0;
     let rows = txn.visit_range::<E>(Cf::Node, &from, &to, |key, node| {
         control(0)?;
@@ -1410,11 +1458,11 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
         }
         estimate_node_allocation(node)?;
         let at = place(key)?;
-        exists[at / 64] |= 1 << (at % 64);
-        if policy.knowledge_grants.is_some()
-            && bytes_have_document_id(catalog, NodeId(lo.0 + at as u64), node)?
-        {
-            documents[at / 64] |= 1 << (at % 64);
+        kinds[at] = 1;
+        if let Some(catalog) = documents {
+            if bytes_have_document_id(catalog, NodeId(lo.0 + at as u64), node)? {
+                kinds[at] |= DOCUMENT;
+            }
         }
         Ok(())
     });
@@ -1422,25 +1470,29 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
         return Ok(None);
     }
     rows?;
-    let unstamped = acl_verdict(None, policy, &mut control)?;
-    let mut page = documents.map(|documents| {
-        (if unstamped.row { !documents } else { 0 })
-            | (if unstamped.document { documents } else { 0 })
-    });
+    let mut distinct = std::collections::HashMap::<Box<[u8]>, u16>::new();
+    let mut listed = 0u32.to_be_bytes().to_vec();
     txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
-        let verdict = acl_verdict(Some(acl), policy, &mut control)?;
-        let at = place(key)?;
-        let bit = 1 << (at % 64);
-        if verdict.settle(|| Ok::<_, E>(documents[at / 64] & bit != 0))? {
-            page[at / 64] |= bit;
-        } else {
-            page[at / 64] &= !bit;
+        control(estimate_acl_allocation(acl)?)?;
+        let kind = &mut kinds[place(key)?];
+        if *kind == 0 {
+            return Ok(());
         }
+        let number = match distinct.get(acl) {
+            Some(number) => *number,
+            None => {
+                listed.extend((acl.len() as u32).to_be_bytes());
+                listed.extend(acl);
+                let number = distinct.len() as u16 + 2;
+                distinct.insert(acl.into(), number);
+                number
+            }
+        };
+        *kind = number | (*kind & DOCUMENT);
         Ok(())
     })?;
-    for (page, exists) in page.iter_mut().zip(exists) {
-        *page &= exists;
-    }
+    let mut page: Vec<u8> = kinds.iter().flat_map(|kind| kind.to_be_bytes()).collect();
+    page.append(&mut listed);
     Ok(Some(page))
 }
 
@@ -1643,6 +1695,13 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
 
 /// Split a stored node value into its entity id and encoded row.
 pub(crate) fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
+    let (raw, row) = split_node_bytes(bytes)?;
+    let entity_id = std::str::from_utf8(raw);
+    let entity_id = entity_id.map_err(|_| StoreError::Corrupt("node value".into()))?;
+    Ok((entity_id, row))
+}
+
+fn split_node_bytes(bytes: &[u8]) -> Result<(&[u8], &[u8]), StoreError> {
     let corrupt = || StoreError::Corrupt("node value".into());
     let header: [u8; 4] = bytes
         .get(..4)
@@ -1651,8 +1710,7 @@ pub(crate) fn split_node(bytes: &[u8]) -> Result<(&str, &[u8]), StoreError> {
         .map_err(|_| corrupt())?;
     let len = u32::from_be_bytes(header) as usize;
     let raw = bytes[4..].get(..len).ok_or_else(corrupt)?;
-    let entity_id = std::str::from_utf8(raw).map_err(|_| corrupt())?;
-    Ok((entity_id, &bytes[4 + len..]))
+    Ok((raw, &bytes[4 + len..]))
 }
 
 /// Read one node property without decoding the rest of the row: `None` when
@@ -1690,11 +1748,12 @@ pub fn decode_node_field_with_control<E: From<StoreError>>(
     name: &str,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Value, E> {
-    let (entity_id, row) = split_node(bytes)?;
     if name == "entity_id" {
+        let (entity_id, _) = split_node(bytes)?;
         control(entity_id.len())?;
         return Ok(Value::Str(entity_id.to_string()));
     }
+    let (_, row) = split_node_bytes(bytes)?;
     let located = locate_row_field(row, column, name).map_err(StoreError::from)?;
     if let Some(estimate) = located.estimate {
         control(estimate)?;
@@ -2520,7 +2579,7 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
             StoreError::Corrupt("adjacency requires out or in column family".into()).into(),
         );
     }
-    txn.visit_prefix::<E>(cf, prefix, |key, _| {
+    txn.visit_adjacency::<E>(cf, prefix, |key| {
         let (_, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
         visit(EdgeRef {
             edge_type,
@@ -3116,6 +3175,34 @@ mod tests {
         assert!(node_visible(&txn, &catalog, id, &invalid).is_err());
     }
 
+    #[test]
+    fn a_schema_change_reaches_the_pages_kept_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let resources = Resources::new(StoreConfig::for_tests());
+        let mapping = serde_json::from_str(
+            r#"{"version":"1","nodes":[{"label":"Doc","properties":["document_id"]}]}"#,
+        );
+        let db = Database::open(dir.path(), &resources).unwrap();
+        let catalog = db.apply_ontology(&mapping.unwrap()).unwrap();
+        let mut txn = db.begin();
+        let row = BTreeMap::from([("document_id".into(), Value::Str("d".into()))]);
+        let id = merge_node(&mut txn, &catalog, "Doc", "a", &row).unwrap();
+        txn.commit().unwrap();
+        let policy = ReadVisibility {
+            allow_all: true,
+            knowledge_grants: Some(vec![]),
+            ..Default::default()
+        };
+        every_visibility_check_agrees(&db.begin(), &catalog, id, &policy);
+        assert!(!node_visible(&db.begin(), &catalog, id, &policy).unwrap());
+        let mut txn = db.begin();
+        crate::catalog::drop_property(&mut txn, "Doc", "document_id").unwrap();
+        txn.commit().unwrap();
+        let catalog = db.catalog().unwrap().unwrap();
+        every_visibility_check_agrees(&db.begin(), &catalog, id, &policy);
+        assert!(node_visible(&db.begin(), &catalog, id, &policy).unwrap());
+    }
+
     /// Each way to judge a node, against the policy on its fully decoded record.
     fn every_visibility_check_agrees(
         txn: &Txn,
@@ -3130,7 +3217,11 @@ mod tests {
         let node = txn.get(Cf::Node, &node_key(id)).unwrap().unwrap();
         let acl = txn.get(Cf::Acl, &node_key(id)).unwrap();
         let acl = acl.as_deref();
-        let page = visible_page(txn, catalog, id, policy, free).unwrap();
+        // The second time from memory, when the transaction changed nothing.
+        let first = NodeId(id.0 - id.0 % VISIBLE_PAGE);
+        let at = (id.0 - first.0) as usize;
+        let page = || visible_page(txn, catalog, first, policy, free).unwrap();
+        let page = || page().expect("short rows")[at / 64] >> (at % 64) & 1 == 1;
         let checks = [
             node_visible(txn, catalog, id, policy).unwrap(),
             node_bytes_visible_with_control(txn, catalog, id, &node, policy, free).unwrap(),
@@ -3140,9 +3231,10 @@ mod tests {
                 .unwrap()
                 .visible(id, free)
                 .unwrap(),
-            page.expect("a short row")[0] & 1 == 1,
+            page(),
+            page(),
         ];
-        assert_eq!(checks, [expected; 6], "{policy:?} {acl:?}");
+        assert_eq!(checks, [expected; 7], "{policy:?} {acl:?}");
     }
 
     #[test]
@@ -3209,8 +3301,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut txn = db.begin();
         for document in [Value::Str("doc-1".into()), Value::Null] {
+            let mut txn = db.begin();
             update_node(
                 &mut txn,
                 &catalog,
@@ -3222,7 +3314,9 @@ mod tests {
                 ]),
             )
             .unwrap();
+            txn.commit().unwrap();
             for acl in acls.iter().map(Some).chain([None]) {
+                let mut txn = db.begin();
                 match acl {
                     Some(acl) => set_node_acl(&mut txn, id, acl).unwrap(),
                     None => txn.delete(Cf::Acl, node_key(id)),
@@ -3230,8 +3324,14 @@ mod tests {
                 for policy in &policies {
                     every_visibility_check_agrees(&txn, &catalog, id, policy);
                 }
+                txn.commit().unwrap();
+                let txn = db.begin();
+                for policy in &policies {
+                    every_visibility_check_agrees(&txn, &catalog, id, policy);
+                }
             }
         }
+        let mut txn = db.begin();
         txn.delete(Cf::Acl, node_key(id));
         for policy in &policies {
             let expected = get_node_with_visibility_and_control::<GraphError>(
