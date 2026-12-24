@@ -8,6 +8,13 @@
   cache of fixed size and merge their runs, so size costs disk and time only. `db.bulk.begin`
   returns `boundedMemory: true` for a client to know, and `db.bulk.status` shows `scratchBytes`.
   See [any size in bounded memory](docs/online-bulk-load.md#any-size-in-bounded-memory).
+- **A bulk load never stores two relationships for one merge key.** Up to 0.45 a key sent twice
+  without `repeated: true`, or written by a `MERGE` during the session, did, and every later
+  `MERGE` of it failed. Both now refuse the load. See
+  [which rows need the flag](docs/online-bulk-load.md#keys-that-come-more-than-once) and
+  [how to find and repair such a key](docs/online-bulk-load.md#two-relationships-with-one-merge-key).
+- **Dropping a database ends its bulk session.** A database created with the same name takes none
+  of its rows.
 - **Several connections feed one bulk session side by side:** only adding a batch takes turns.
   Publish keeps the database in service while it merges, so 2 million relationships without a
   merge key take it out of service for some 20 ms, not 1.5 s. The node and relationship counts

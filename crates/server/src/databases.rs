@@ -831,6 +831,13 @@ impl Databases {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
+        // Its rows must not reach what takes the name next.
+        if !self.bulk.end_of(name) {
+            self.restore_after_bulk(name, Arc::new(database), true);
+            return Err(format!(
+                "a bulk publish is running on {name:?}: nothing was dropped, try again"
+            ));
+        }
         drop(database);
         // One rename takes the graph away for good; what a stop leaves of the files goes at
         // the next start.
