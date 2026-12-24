@@ -125,8 +125,7 @@ Relationship properties cannot be dropped.
 - Cluster (replicated) transactions refuse catalog changes with a `Forbidden`
   error. The background backfill writes locally, which replicas would not
   repeat; change the catalog on a standalone server or offline.
-- `SHOW INDEXES` alone is an alias for `CALL db.indexes()`. With a kind
-  (`SHOW FULLTEXT INDEXES`), a `YIELD` or a `WHERE` it lists every index with all
-  its columns; see the [Cypher guide](local-cypher.md) for supported fields.
+- Constraints cannot be declared: `SHOW CONSTRAINTS` answers no rows. `entity_id`
+  is always unique within a label.
 - Labels and relationship types are dropped online only when they have no
   data: see [housekeeping](guides/housekeeping.md) (`dbms.housekeeping.dropLabel`).

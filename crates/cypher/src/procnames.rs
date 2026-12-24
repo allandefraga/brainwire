@@ -22,6 +22,7 @@ pub const ALGO: &[&str] = &[
 /// which takes its arguments from the row like them.
 pub const CATALOG: &[&str] = &[
     "db.constraints",
+    "db.showConstraints",
     "db.meta.stats",
     "dbms.procedures",
     "dbms.functions",
@@ -30,7 +31,7 @@ pub const CATALOG: &[&str] = &[
     "db.index.vector.queryNodes",
 ];
 
-/// The columns of `db.showIndexes`, which `SHOW INDEXES` with a kind, a `YIELD` or a `WHERE` reads.
+/// The columns of `db.showIndexes`, which `SHOW INDEXES` reads.
 pub const SHOW_INDEXES: &[&str] = &[
     "name",
     "state",
@@ -42,6 +43,18 @@ pub const SHOW_INDEXES: &[&str] = &[
     "options",
     "documents",
     "truncatedDocuments",
+];
+
+/// The columns of `SHOW CONSTRAINTS`, as Neo4j names them.
+pub const SHOW_CONSTRAINTS: &[&str] = &[
+    "id",
+    "name",
+    "type",
+    "entityType",
+    "labelsOrTypes",
+    "properties",
+    "ownedIndex",
+    "propertyType",
 ];
 
 /// True for a canonical FalkorDB-compatible procedure name.

@@ -361,7 +361,7 @@ impl<'a> Parser<'a> {
                 Ok(Clause::Return(self.parse_projection(false)?))
             }
             "CALL" => self.parse_call(),
-            "SHOW" => self.parse_show_indexes(),
+            "SHOW" => self.parse_show(),
             "FOREACH" => self.parse_foreach(),
             "LOAD" | "USE" | "EXPLAIN" | "PROFILE" => {
                 Err(self.error_here(format!("not supported yet: {}", kw.to_ascii_uppercase())))
@@ -495,25 +495,32 @@ impl<'a> Parser<'a> {
         Ok((yields, where_))
     }
 
-    /// `SHOW [ALL | RANGE | FULLTEXT | VECTOR] INDEX[ES] [YIELD ..] [WHERE ..] [RETURN ..]`.
-    /// Alone, `SHOW INDEXES` keeps the rows and columns of `db.indexes` for older clients.
-    fn parse_show_indexes(&mut self) -> Result<Clause, ParseError> {
+    /// `SHOW [ALL | RANGE | FULLTEXT | VECTOR] INDEX[ES] [YIELD ..] [WHERE ..] [RETURN ..]`, and
+    /// the same with `[ALL] CONSTRAINT[S]`.
+    fn parse_show(&mut self) -> Result<Clause, ParseError> {
         if self.pos != 0 {
-            return Err(self.error_here("SHOW INDEXES must be a standalone query"));
+            return Err(self.error_here("SHOW must be a standalone query"));
         }
         self.advance(); // SHOW
         let kind = ["ALL", "RANGE", "FULLTEXT", "VECTOR"]
             .into_iter()
             .find(|kind| self.eat_keyword(kind));
-        if !self.eat_keyword("INDEX") {
-            self.expect_keyword("INDEXES")?;
-        }
+        let constraints = kind.is_none_or(|kind| kind == "ALL")
+            && (self.eat_keyword("CONSTRAINT") || self.eat_keyword("CONSTRAINTS"));
+        let (name, columns) = if constraints {
+            ("db.showConstraints", crate::procnames::SHOW_CONSTRAINTS)
+        } else {
+            if !self.eat_keyword("INDEX") {
+                self.expect_keyword("INDEXES")?;
+            }
+            ("db.showIndexes", crate::procnames::SHOW_INDEXES)
+        };
         let every = || -> Vec<YieldItem> {
             let item = |field: &&str| YieldItem {
                 field: field.to_string(),
                 alias: field.to_string(),
             };
-            crate::procnames::SHOW_INDEXES.iter().map(item).collect()
+            columns.iter().map(item).collect()
         };
         let (mut yields, mut where_);
         if self.check_keyword("YIELD") && self.peek_at(1) == Some(&Tok::Star) {
@@ -526,18 +533,13 @@ impl<'a> Parser<'a> {
         if where_.is_none() && self.eat_keyword("WHERE") {
             where_ = Some(self.parse_expr()?);
         }
-        if yields.is_empty() && (kind.is_some() || where_.is_some()) {
+        let more = !yields.is_empty() && self.check_keyword("RETURN");
+        if yields.is_empty() {
             yields = every();
         }
-        let more = !yields.is_empty() && self.check_keyword("RETURN");
         if !self.is_eof() && !self.check(&Tok::Semicolon) && !more {
-            return Err(self.error_here("SHOW INDEXES takes YIELD, WHERE and, after YIELD, RETURN"));
+            return Err(self.error_here("SHOW takes YIELD, WHERE and, after YIELD, RETURN"));
         }
-        let name = if yields.is_empty() {
-            "db.indexes"
-        } else {
-            "db.showIndexes"
-        };
         Ok(Clause::Call {
             name: name.into(),
             args: kind

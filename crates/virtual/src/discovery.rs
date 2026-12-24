@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex};
 /// Property types by table and source column.
 pub type PropertyTypes = BTreeMap<String, BTreeMap<String, ScalarType>>;
 
-/// The procedures a virtual graph answers (`SHOW INDEXES` parses to one of them). `db.memory`
+/// The procedures a virtual graph answers (`SHOW INDEXES` and `SHOW CONSTRAINTS` parse to two of them). `db.memory`
 /// reports the server's query memory pool, which virtual queries draw from too.
-const PROCEDURES: [&str; 8] = [
+const PROCEDURES: [&str; 9] = [
     "dbms.components",
     "db.memory",
     "db.labels",
@@ -29,6 +29,7 @@ const PROCEDURES: [&str; 8] = [
     "db.schema",
     "db.indexes",
     "db.showIndexes",
+    "db.showConstraints",
 ];
 
 /// A query made only of supported procedure calls, `WITH` and `RETURN`, none of whose expressions

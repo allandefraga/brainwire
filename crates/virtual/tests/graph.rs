@@ -994,7 +994,12 @@ fn name_listings_and_empty_index_inventories() {
         "CALL db.propertyKeys() YIELD propertyKey WHERE propertyKey STARTS WITH 'c' RETURN propertyKey",
     ));
     assert_eq!(keys, ["code", "country", "customer_id"]);
-    for q in ["SHOW INDEXES", "CALL db.showIndexes()", "CALL db.indexes()"] {
+    for q in [
+        "SHOW INDEXES",
+        "SHOW CONSTRAINTS",
+        "CALL db.showIndexes()",
+        "CALL db.indexes()",
+    ] {
         assert!(rows(&g, q).is_empty(), "{q}");
     }
 }

@@ -25,11 +25,32 @@ fn setup() -> (tempfile::TempDir, Database) {
 }
 
 #[test]
-fn standalone_show_indexes_is_the_existing_procedure_ast() {
-    let expected = parse("CALL db.indexes()").unwrap();
+fn standalone_show_indexes_lists_every_kind() {
+    let expected = parse("SHOW ALL INDEXES").unwrap();
     for query in ["SHOW INDEXES", "show indexes;", "sHoW InDeXeS // inventory"] {
         assert_eq!(parse(query).unwrap(), expected, "{query}");
     }
+}
+
+#[test]
+fn show_constraints_has_the_neo4j_columns_and_no_row() {
+    let (_dir, db) = setup();
+    let ask = |query| execute(&db, query, &BTreeMap::new()).unwrap();
+    for query in [
+        "SHOW CONSTRAINTS",
+        "SHOW ALL CONSTRAINTS",
+        "SHOW CONSTRAINT",
+    ] {
+        let result = ask(query);
+        assert_eq!(
+            result.fields[..5],
+            ["id", "name", "type", "entityType", "labelsOrTypes"]
+        );
+        assert!(result.rows.is_empty());
+    }
+    let result = ask("SHOW CONSTRAINTS YIELD name, type WHERE type = 'UNIQUENESS' RETURN name");
+    assert_eq!(result.fields, ["name"]);
+    assert!(parse("SHOW VECTOR CONSTRAINTS").is_err());
 }
 
 #[test]
@@ -141,15 +162,13 @@ fn show_indexes_yield_keeps_native_states_and_reader_memory_contracts() {
 }
 
 #[test]
-fn show_indexes_returns_exact_existing_columns_rows_and_population_states() {
+fn db_indexes_keeps_its_columns_rows_and_population_states() {
     let (_dir, db) = setup();
     for ready in [false, true] {
         if ready {
             db.build_pending_indexes().unwrap();
         }
-        let expected = execute(&db, "CALL db.indexes()", &BTreeMap::new()).unwrap();
-        let actual = execute(&db, "SHOW INDEXES", &BTreeMap::new()).unwrap();
-        assert_eq!(actual, expected);
+        let actual = execute(&db, "CALL db.indexes()", &BTreeMap::new()).unwrap();
         // Pinned to the columns before full-text: a client built then
         // accepts exactly these and refuses a sixth.
         assert_eq!(
@@ -198,7 +217,7 @@ fn show_indexes_preserves_reader_access_and_memory_error_contract() {
     };
     let mut transaction = QueryTransaction::begin(&db).unwrap();
     let expected = transaction
-        .run_with_access("CALL db.indexes()", &BTreeMap::new(), read)
+        .run_with_access("CALL db.showIndexes()", &BTreeMap::new(), read)
         .unwrap();
     let actual = transaction
         .run_with_access("SHOW INDEXES", &BTreeMap::new(), read)
@@ -211,7 +230,7 @@ fn show_indexes_preserves_reader_access_and_memory_error_contract() {
         ..Default::default()
     };
     let expected =
-        execute_with_limits(&db, "CALL db.indexes()", &BTreeMap::new(), limits).unwrap_err();
+        execute_with_limits(&db, "CALL db.showIndexes()", &BTreeMap::new(), limits).unwrap_err();
     let actual = execute_with_limits(&db, "SHOW INDEXES", &BTreeMap::new(), limits).unwrap_err();
     match (actual, expected) {
         (

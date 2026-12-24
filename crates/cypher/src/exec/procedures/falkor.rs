@@ -37,6 +37,7 @@ pub(super) fn fields(name: &str) -> Option<&'static [&'static str]> {
     }
     algo::fields(name).or(match name {
         "db.constraints" => Some(&["type", "label", "properties", "entitytype", "status"]),
+        "db.showConstraints" => Some(procnames::SHOW_CONSTRAINTS),
         "db.meta.stats" => Some(&[
             "labels",
             "relTypes",
@@ -224,7 +225,8 @@ pub(super) fn run(
             .collect();
     }
     match name {
-        "db.constraints" => Ok(vec![]),
+        // No constraint can be declared; the key `entity_id` of every label is not one.
+        "db.constraints" | "db.showConstraints" => Ok(vec![]),
         "db.meta.stats" => meta_stats(ctx, &bind),
         "dbms.procedures" => procnames::ALGO
             .iter()

@@ -46,6 +46,11 @@
   bounded, under the reader's permissions, with the server's message when the query is wrong.
 - **A read-mode transaction no longer creates or drops graphs.** `CREATE DATABASE` and
   `DROP DATABASE` ran in one when the user was an administrator; they are now refused like any write.
+- **Search by words and by meaning in one call**: `ContextClient.search` takes a `vector_index` and
+  a `vector`. `docs/vectors.md` has the plain Cypher query behind it.
+- **`SHOW INDEXES` alone lists every index**, as in Neo4j. It hid full-text and vector indexes, and
+  its columns are now those of `SHOW ALL INDEXES`; `CALL db.indexes()` keeps the old ones.
+  `SHOW CONSTRAINTS` is accepted and answers no rows.
 - **`db apply-ontology --dry-run`** checks an ontology and lists what it would change, without
   writing anything.
 - **Housekeeping scans cost less on huge and on idle graphs.** The periodic scan read every graph in

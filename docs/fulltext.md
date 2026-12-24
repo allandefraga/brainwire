@@ -9,8 +9,8 @@ with the owner decisions, is in
 [the design note](design/2026-12-04-fulltext-bm25-design.md).
 
 It ranks words, phrases, prefixes and words with typing errors over node properties. It does
-not support wildcards inside a word, field boosts, stemming, relationship
-indexes or fusion with [vector search](vectors.md).
+not support wildcards inside a word, field boosts, stemming or relationship
+indexes. It combines with [vector search](vectors.md#words-and-meaning-together) in one query.
 
 ## Create an index
 
@@ -249,10 +249,8 @@ SHOW INDEXES YIELD name, type, state, populationPercent, options, documents, tru
 | `options` | `{analyzer, k1, b}` |
 | `documents`, `truncatedDocuments` | Indexed documents and flagged ones; `null` for a reader under node visibility |
 
-`db.indexes()` and a bare `SHOW INDEXES` keep the five columns of the previous
-release (`label, property, state, name, entityType`) and do not list full-text
-indexes; use `SHOW FULLTEXT INDEXES`, `SHOW INDEXES YIELD *` or `CALL db.showIndexes()`
-to see them.
+`CALL db.indexes()` keeps five columns (`label, property, state, name, entityType`)
+for older clients and does not list full-text or vector indexes.
 `db check NAME` audits every full-text index by rebuilding it from the rows and
 comparing keys and statistics, and prints `fulltext_indexes` and
 `fulltext_documents`.
@@ -328,4 +326,3 @@ they were persisted is recounted once on open.
 | Score values | Lucene BM25 | BM25F with unit weights: rank is comparable, values are not |
 | `queryRelationships`, multiple labels | yes | refused |
 | Eventually consistent mode | optional | always consistent at commit |
-| Bare `SHOW INDEXES` | lists every index, full-text included | lists scalar and relationship indexes only (kept for older clients); use `SHOW ALL INDEXES` or `SHOW INDEXES YIELD *` |
