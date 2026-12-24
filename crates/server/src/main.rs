@@ -452,6 +452,12 @@ fn main() {
         std::env::set_var("RUST_MIN_STACK", THREAD_STACK_BYTES);
     }
     let cli = Cli::parse();
+    let names: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .collect();
+    for warning in config::unknown_settings(names.iter().map(String::as_str)) {
+        eprintln!("warning: {warning}");
+    }
 
     let result = match cli.command {
         Commands::Auth {

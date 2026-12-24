@@ -7,6 +7,9 @@
   list of its packages and Rust crates. See [how to check](docs/container.md#check-the-image-before-you-run-it).
 - The build fails on a dependency with a known vulnerability, and its actions are pinned to
   exact commits. The unmaintained `rustls-pemfile` is gone.
+- An environment name that looks like a setting and is not one, such as `BRAINWIRE_DATA_DIR`,
+  now gets a warning with the name probably meant. It was ignored in silence, and the data went
+  to the default directory.
 - With authentication on, the server no longer tells its exact version before the login.
   `CALL dbms.components()` still does after it.
 - **A property can be hidden by the table that wrote it.** On a node merged from a readable and

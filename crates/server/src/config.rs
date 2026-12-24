@@ -393,6 +393,41 @@ fn env_var_name(dotted_key: &str) -> String {
     )
 }
 
+/// Environment names that look like a setting and are not one, each with the name probably
+/// meant. A config file with an unknown key is refused; the environment is shared with other
+/// programs (Kubernetes adds `BRAINWIRE_SERVICE_HOST` by itself), so this only warns.
+pub fn unknown_settings<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let known: Vec<(String, &str)> = KEYS
+        .iter()
+        .filter_map(|key| Some((env_var_name(key), key.split_once('.')?.1)))
+        .collect();
+    let mut warnings: Vec<String> = names
+        .filter_map(|name| {
+            let rest = name.strip_prefix("BRAINWIRE_")?;
+            if known.iter().any(|(var, _)| var == name) {
+                return None;
+            }
+            let (section, field) = rest.split_once('_').unwrap_or(("", rest));
+            let sectioned = matches!(section, "SERVER" | "MEMORY" | "HOUSEKEEPING");
+            let field = if sectioned { field } else { rest };
+            let meant = known
+                .iter()
+                .find(|(_, key)| key.eq_ignore_ascii_case(field));
+            match meant {
+                Some((var, _)) => Some(format!(
+                    "{name} is not a setting and is ignored; did you mean {var}?"
+                )),
+                None if sectioned && !field.contains("SERVICE_") && !field.starts_with("PORT") => {
+                    Some(format!("{name} is not a setting and is ignored"))
+                }
+                None => None,
+            }
+        })
+        .collect();
+    warnings.sort();
+    warnings
+}
+
 /// Mirrors `Config` with every field optional, so a partial TOML file can be
 /// told apart from an unset one. Not part of the public API: `Config` itself
 /// has no `Deserialize` impl, since `load` needs per-field provenance, not
@@ -1837,6 +1872,32 @@ mod tests {
         assert_eq!(
             loaded.sources["memory.cache"],
             Source::Env("BRAINWIRE_MEMORY_CACHE".into())
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_setting_is_named_with_the_one_meant() {
+        let names = [
+            "BRAINWIRE_DATA_DIR",
+            "BRAINWIRE_MEMORY_LISTEN",
+            "BRAINWIRE_SERVER_DATADIR",
+            // Settings, what Kubernetes adds for a service, and what other parts read.
+            "BRAINWIRE_SERVER_DATA_DIR",
+            "BRAINWIRE_MEMORY_CACHE",
+            "BRAINWIRE_SERVICE_HOST",
+            "BRAINWIRE_PORT_7687_TCP",
+            "BRAINWIRE_SERVER_SERVICE_PORT_BOLT",
+            "BRAINWIRE_SERVER_PORT",
+            "BRAINWIRE_BOLT_AUTH_FILE",
+            "PATH",
+        ];
+        assert_eq!(
+            unknown_settings(names.into_iter()),
+            [
+                "BRAINWIRE_DATA_DIR is not a setting and is ignored; did you mean BRAINWIRE_SERVER_DATA_DIR?",
+                "BRAINWIRE_MEMORY_LISTEN is not a setting and is ignored; did you mean BRAINWIRE_SERVER_LISTEN?",
+                "BRAINWIRE_SERVER_DATADIR is not a setting and is ignored",
+            ]
         );
     }
 
