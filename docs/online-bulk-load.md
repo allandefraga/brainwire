@@ -207,7 +207,9 @@ between the same two nodes: when a key came twice without `repeated: true`, or w
 `MERGE` wrote it during the session. A later `MERGE` of that key then fails with
 "relationship merge key matches multiple stored relationships". To repair, here for the
 type `PAID` with the merge key `payment_key`, look at the first query and then run the
-second, which keeps one of each and deletes the others:
+second, which keeps one of each and deletes the others. It keeps any of them: when their
+properties differ, copy over what you need first. A type with several merge key properties
+needs all of them in the `WITH`, or relationships that are not copies are deleted too:
 
 ```cypher
 MATCH (a)-[r:PAID]->(b)
@@ -221,7 +223,10 @@ UNWIND same[1..] AS extra DELETE extra;
 ## Limits
 
 - Rows are held until `publish`, so nothing is visible to queries before it.
-- Sessions live in memory of the server: a restart drops open sessions.
+- Sessions live in memory of the server: a restart drops open sessions. So does `DROP DATABASE`,
+  even when the drop itself then fails.
+- A very large load can keep about 1,000 files open beside the server's own. Raise `ulimit -n`
+  where it is 1024.
 - One failed write to the scratch directory ends the load: its files are removed at
   once and it cannot publish. `abort` it and start again.
 - If more than a million nodes of the labels a relationship type joins are deleted
