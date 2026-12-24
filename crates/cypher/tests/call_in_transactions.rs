@@ -6,6 +6,7 @@ use brainwire_cypher::{
 };
 use brainwire_store::db::{Database, Resources, StoreConfig};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 fn open() -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
@@ -173,17 +174,27 @@ fn a_change_too_large_for_one_transaction_fits_in_batches() {
 #[test]
 fn the_timeout_counts_for_each_batch() {
     let (_dir, db) = open();
-    let load = "UNWIND range(1, 20000) AS i CALL { WITH i MERGE (p:P {entity_id: toString(i)}) SET p.n = i } IN TRANSACTIONS OF 200 ROWS";
-    let started = std::time::Instant::now();
-    execute(&db, load, &BTreeMap::new()).unwrap();
-    let limits = ExecutionLimits {
-        timeout: Some(started.elapsed() / 4),
-        ..ExecutionLimits::default()
+    let run = |rows: u32, of: u32, timeout: Duration| {
+        let query = format!("UNWIND range(1, {rows}) AS i CALL {{ WITH i MERGE (p:P {{entity_id: toString(i)}}) SET p.n = i }} IN TRANSACTIONS OF {of} ROWS");
+        let limits = ExecutionLimits {
+            timeout: Some(timeout),
+            ..ExecutionLimits::default()
+        };
+        execute_with_limits(&db, &query, &BTreeMap::new(), limits)
     };
-    let run = |query: &str| execute_with_limits(&db, query, &BTreeMap::new(), limits);
-    run(load).unwrap();
-    let whole = load.replace("OF 200 ROWS", "OF 20000 ROWS");
-    assert!(matches!(run(&whole), Err(ExecError::TimedOut)));
+    // The whole query runs past a limit that no batch of it reaches, on a fast machine too.
+    let limit = Duration::from_secs(1);
+    let mut rows = 20_000;
+    loop {
+        let started = Instant::now();
+        run(rows, 200, limit).unwrap();
+        if started.elapsed() > limit {
+            break;
+        }
+        rows *= 2;
+    }
+    let one_batch = run(rows, rows, Duration::from_millis(1));
+    assert!(matches!(one_batch, Err(ExecError::TimedOut)));
 }
 
 /// Other writers of the same nodes only make a batch run again: nothing is lost or repeated.
