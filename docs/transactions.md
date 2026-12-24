@@ -69,6 +69,53 @@ database is dropped. Do not create a self-referential owner/borrower struct or
 extend the snapshot lifetime artificially. The production Bolt worker follows
 this ownership path; Bolt request handling runs outside Tokio's IO workers.
 
+## Writers of the same nodes
+
+The first transaction to commit wins, always: one that read or changed something another
+changed meanwhile fails at COMMIT with `Neo.TransientError.Transaction.Outdated`. Drivers then
+sleep about a second and try again, which is slow when many clients write the same few nodes.
+So the server puts them in line before that happens:
+
+```mermaid
+sequenceDiagram
+  participant A as Client A
+  participant S as Server
+  participant B as Client B
+  A->>S: RUN (writes node 7)
+  S-->>A: result; A holds node 7
+  B->>S: RUN (writes node 7)
+  Note over S: B waits
+  A->>S: COMMIT
+  S-->>A: done
+  Note over S: B's statement runs again on a new snapshot
+  S-->>B: result, with what A wrote
+  B->>S: COMMIT
+```
+
+- It covers the **first statement** of a transaction when it writes: a query sent on its own, and
+  BEGIN, RUN, COMMIT with one write (what `execute_write` sends). Nothing of the statement was sent
+  when it runs again, so a client never reads a result that differs from what it commits.
+  Such a transaction then reads the graph as of that statement, not as of BEGIN.
+- A client that is silent for **500 ms** after its result no longer makes others wait. It may still
+  commit, if nobody was faster.
+- A statement waits at most **5 s**, and never past its timeout. RESET and a closed connection end
+  the wait. After 5 s it is answered as before, and COMMIT says if it lost.
+- There is no deadlock: a statement takes its place for all its nodes at once, and a
+  transaction that holds nodes never waits for more.
+
+These behave as before, and may still get `Outdated`, so keep the driver's retry:
+
+- the second and later statements of a transaction, and the first if it only reads (read a balance,
+  then write it). One statement that does both, such as `SET a.balance = a.balance - $x`, waits;
+- statements that call a procedure (other than a schema change), that touch more than 200,000 keys (about 10,000 rows that
+  each merge two nodes and a relationship), or that run on a graph with an attached virtual graph;
+- quorum mode, where one writer at a time is admitted anyway, and bulk sessions;
+- the embedded API, unless the transaction is begun with `taking_turns()`.
+
+A batch of `CALL { } IN TRANSACTIONS` waits in the same line. So do
+[schema changes](online-catalog.md#how-a-change-commits), such as `CREATE INDEX`, and the
+background job that builds the indexes.
+
 ## Several results in one transaction
 
 A transaction may run a query while an earlier result is only partly read. PULL and

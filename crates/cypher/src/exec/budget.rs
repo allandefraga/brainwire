@@ -692,7 +692,7 @@ impl Reservation {
     pub(super) fn patience(&self) -> Duration {
         self.pool.patience().unwrap_or_default()
     }
-    fn is_gone(&self) -> bool {
+    pub(super) fn is_gone(&self) -> bool {
         self.gone
             .get()
             .is_some_and(|gone| gone.load(Ordering::Acquire))

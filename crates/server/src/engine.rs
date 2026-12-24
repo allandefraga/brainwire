@@ -738,9 +738,11 @@ fn worker(
                 if let Some(root) = databases.checkpoint_dir() {
                     transaction = transaction.with_checkpoint_dir(root.to_path_buf());
                 }
-                if replica.is_some() {
-                    transaction = transaction.with_replicated_ids();
-                }
+                transaction = if replica.is_some() {
+                    transaction.with_replicated_ids()
+                } else {
+                    transaction.taking_turns()
+                };
                 #[cfg(feature = "virtual-duckdb-engine")]
                 if let Some(attached) = databases.hybrid(name) {
                     // Each attached graph needs its own read grant; without it, queries reading
@@ -3915,6 +3917,55 @@ mod tests {
         second.abort().unwrap();
         assert_eq!(db.stats().unwrap().nodes, 1);
     }
+    /// Many sessions add to one node, each in an explicit transaction of one statement: the
+    /// server puts them in line, and what each one read is what it committed.
+    #[test]
+    fn sessions_that_write_one_node_take_turns() {
+        let (_directory, databases, mut left) = scoped_engine_fixture();
+        left.set_access(AccessContext::Unrestricted).unwrap();
+        let none = PackValue::Map(vec![]);
+        let add = "MERGE (n:Customer {entity_id:'hot'}) SET n.v = coalesce(n.v, 0) + 1 RETURN n.v";
+        // A client that vanishes in the middle leaves nothing behind.
+        left.begin(None).unwrap();
+        left.run(None, add, &none).unwrap();
+        drop(left);
+        let mut seen: Vec<i64> = thread::scope(|scope| {
+            let client = |_| {
+                scope.spawn(|| {
+                    let mut engine =
+                        DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+                    let mut seen = vec![];
+                    while seen.len() < 10 {
+                        engine.begin(None).unwrap();
+                        let output = engine.run(None, add, &none).unwrap();
+                        let [row] = output.rows.as_slice() else {
+                            panic!("one row");
+                        };
+                        let [PackValue::Int(value)] = row.as_slice() else {
+                            panic!("one number");
+                        };
+                        match engine.commit() {
+                            Ok(_) => seen.push(*value),
+                            // Its turn passed: only when the whole machine stood still.
+                            Err(error) => {
+                                assert_eq!(error.code, "Neo.TransientError.Transaction.Outdated")
+                            }
+                        }
+                    }
+                    seen
+                })
+            };
+            let clients: Vec<_> = (0..8).map(client).collect();
+            clients
+                .into_iter()
+                .flat_map(|client| client.join().unwrap())
+                .collect()
+        });
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=80).collect::<Vec<_>>());
+        assert_eq!(databases.query_pool().usage().reserved_bytes, 0);
+    }
+
     fn timeout_extra(ms: i64) -> PackValue {
         PackValue::Map(vec![("tx_timeout".into(), PackValue::Int(ms))])
     }

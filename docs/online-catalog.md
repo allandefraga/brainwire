@@ -21,11 +21,30 @@ supported. A later query in the same explicit transaction sees the change.
 
 ## How a change commits
 
-A change rewrites the catalog in one transaction. Every Cypher transaction
-reads the catalog for update when it begins, so writers that were already
-running when the change commits fail with a transient conflict and are retried
-against the new catalog. That is cheap for rare changes; do not issue DDL in a
-tight loop.
+A change rewrites the catalog in one transaction, and every write depends on
+the catalog. Schema statements, writes and the background index job
+[wait for each other](transactions.md#writers-of-the-same-nodes) on the server:
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  participant J as Index job
+  C->>S: CREATE INDEX
+  S-->>C: done
+  J->>S: last batch: marks the index ready
+  C->>S: CALL db.createLabel(...)
+  Note over S: waits for the job's commit, then runs on the new catalog
+  S-->>C: done
+```
+
+So a setup script may send one schema statement after the other, each on its
+own: none fails because of the job. A change also waits for the writes that were
+answered and did not commit yet, 500 ms at most for a client that went silent,
+and new writes wait behind it meanwhile. Only a transaction that sent something
+before its write, or that is slower than that, still fails with a transient
+conflict and must be retried. Changes should be rare: do not issue DDL in a
+tight loop while others write.
 
 `db.createLabel` and `db.createRelationshipType` leave existing entries alone
 and add a new signature to an existing relationship type. New labels and types
@@ -57,9 +76,9 @@ index on drop. Without them both are errors.
 The backfill runs in a background thread per database. It handles 1,024 nodes
 per transaction and records its position in a job key outside the catalog, so
 it never makes writers conflict while it runs and it resumes after a restart.
-A batch whose nodes a writer changes first conflicts and is retried. Only the
-last batch rewrites the catalog to mark the index ready, which makes running
-writers retry once more. Offline commands (`brainwire cypher`, `db check`) do
+A batch whose nodes a writer changes first runs again after it. Only the
+last batch rewrites the catalog to mark the index ready, in turn with the
+running writers. Offline commands (`brainwire cypher`, `db check`) do
 not run the backfill; an index created there stays `populating` until a
 server opens the database. Embedded users call `Database::build_pending_indexes`
 or `Database::index_step`.

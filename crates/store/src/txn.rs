@@ -15,6 +15,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
+use crate::intents::{Claim, Wanted};
 use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PAGE};
 
 /// Keys a range scan reads through the block cache before it switches to an
@@ -22,6 +23,13 @@ use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PA
 const LONG_SCAN_KEYS: usize = 4096;
 /// Readahead of a long scan's uncached iterator.
 const LONG_SCAN_READAHEAD: usize = 2 << 20;
+/// A transaction that touches more keys than this claims none: the table's lock is shared.
+/// About 10,000 rows that each merge two nodes and a relationship.
+const MAX_CLAIMED_KEYS: usize = 200_000;
+/// The families whose staged keys a transaction claims (`Txn::wanted`).
+const CLAIMED: [Cf; 4] = [Cf::Meta, Cf::Node, Cf::Pk, Cf::Acl];
+/// The longest a statement should wait for others that write the same nodes.
+pub const TURN: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Cf {
@@ -656,6 +664,8 @@ pub struct Txn<'db> {
     /// A vector index was declared: its column family exists from this commit on.
     pub(crate) vector_format: bool,
     pub(crate) changes: Changes,
+    /// What others wait for until this transaction ends (`crate::intents`).
+    claim: Option<Claim<'db>>,
 }
 
 impl Database {
@@ -722,6 +732,7 @@ impl Database {
             fulltext: Default::default(),
             cold_reads: false,
             changes: Changes::default(),
+            claim: None,
         }
     }
 }
@@ -1386,6 +1397,11 @@ impl<'db> Txn<'db> {
     }
 
     fn has_conflict(&self, st: &CommitState) -> bool {
+        self.conflicts_on(st, |_| true)
+    }
+
+    /// [`Self::has_conflict`], looking only at the staged keys of the families `counts` names.
+    fn conflicts_on(&self, st: &CommitState, counts: impl Fn(Cf) -> bool) -> bool {
         let start = self.start_seq;
         let touched_anything = !self.writes.is_empty()
             || !self.postings.is_empty()
@@ -1401,7 +1417,7 @@ impl<'db> Txn<'db> {
             || self
                 .writes
                 .keys()
-                .filter(|(cf, key)| !is_posting_key(*cf, key))
+                .filter(|(cf, key)| counts(*cf) && !is_posting_key(*cf, key))
                 .chain(self.depends.iter())
                 .any(|k| st.last_write.get(k).is_some_and(|&s| s > start))
             || self.depends_prefix.iter().any(|(cf, prefix)| {
@@ -1410,6 +1426,82 @@ impl<'db> Txn<'db> {
                     .take_while(|((c, k), _)| c == cf && k.starts_with(prefix))
                     .any(|(_, &s)| s > start)
             })
+    }
+
+    /// Claims what this transaction wrote and depends on, so that others which claim too
+    /// wait for it to end. True: it may be answered, and its commit then loses only to a
+    /// writer that claims nothing. False: another transaction holds one of the keys, or
+    /// changed one since this snapshot. Commit all the same, or [`Self::restart`].
+    pub fn claim(&mut self) -> bool {
+        if self.writes.len() + self.depends.len() > MAX_CLAIMED_KEYS {
+            self.claim = None;
+            return true;
+        }
+        let wanted = self.wanted();
+        let held = self
+            .claim
+            .as_mut()
+            .is_some_and(|claim| claim.extend(&wanted));
+        if !held {
+            // Out of every queue before joining again: a holder never waits.
+            self.claim = None;
+            self.claim = Some(self.db.intents.join(wanted));
+        }
+        if !self.claim.as_ref().is_some_and(Claim::holds) {
+            return false;
+        }
+        // The other keys follow these; the commit looks at all of them.
+        let decides = |cf| CLAIMED.contains(&cf);
+        let st = self.db.committer.lock();
+        st.assigned == self.start_seq || !self.conflicts_on(&st, decides)
+    }
+
+    /// After [`Self::claim`] said no: drops what was staged, waits for the turn of this
+    /// transaction until `end` or until `gone`, and begins it again on a fresh snapshot.
+    /// Without its turn it begins with no claim.
+    pub fn restart(mut self, end: std::time::Instant, gone: &dyn Fn() -> bool) -> Txn<'db> {
+        let (db, claim) = (self.db, self.claim.take());
+        drop(self);
+        let claim = claim.and_then(|mut claim| claim.wait(end, gone).then_some(claim));
+        let mut txn = db.begin();
+        txn.claim = claim;
+        txn
+    }
+
+    /// The statement was answered: a client that does not end its transaction soon no
+    /// longer makes others wait, and one that did not get its turn leaves the line.
+    pub fn answered(&mut self) {
+        self.claim = self.claim.take().filter(Claim::holds);
+        if let Some(claim) = &self.claim {
+            claim.idle();
+        }
+    }
+
+    /// The keys that decide a conflict between two transactions. A row's index, label and
+    /// adjacency entries follow its node key. In `Meta` every writer depends on the catalog,
+    /// with the others, and a schema change writes it, alone.
+    fn wanted(&self) -> Wanted {
+        use std::hash::{Hash, Hasher};
+        let hash = |prefix: bool, key: &Key| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (prefix, key).hash(&mut hasher);
+            hasher.finish()
+        };
+        let mut wanted = Wanted::default();
+        for key in &self.depends {
+            wanted.insert(hash(false, key), self.writes.contains_key(key));
+        }
+        for prefix in &self.depends_prefix {
+            let writes = self.staged_under(prefix.0, &prefix.1);
+            wanted.insert(hash(true, prefix), writes);
+        }
+        for family in CLAIMED {
+            let staged = self.writes.range((family, Vec::new())..);
+            for (key, _) in staged.take_while(|((cf, _), _)| *cf == family) {
+                wanted.insert(hash(false, key), true);
+            }
+        }
+        wanted
     }
 
     /// Move trusted overlay mutations into a canonical entry after MVCC validation.

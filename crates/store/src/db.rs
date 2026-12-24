@@ -290,6 +290,7 @@ pub struct Database {
     /// The vector family has options of its own.
     vector_format: std::sync::Mutex<Options>,
     pub(crate) committer: crate::txn::Committer,
+    pub(crate) intents: crate::intents::Intents,
     pub(crate) alloc: crate::alloc::IdAllocator,
     pub(crate) id_block: u64,
     pub(crate) request_ledger: Option<request_ledger::LedgerState>,
@@ -504,6 +505,7 @@ impl Database {
             family_format: std::sync::Mutex::new(family_options(res, TEMPORAL_FAMILY)),
             vector_format: std::sync::Mutex::new(family_options(res, VECTOR_INDEX_FAMILY)),
             committer: crate::txn::Committer::new(res.config.conflict_history_keys, sequence),
+            intents: Default::default(),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: res.config.id_block,
             request_ledger: None,
@@ -998,6 +1000,7 @@ impl Database {
             family_format: std::sync::Mutex::new(Options::default()),
             vector_format: std::sync::Mutex::new(Options::default()),
             committer: crate::txn::Committer::new(conflict_history_keys, sequence),
+            intents: Default::default(),
             alloc: crate::alloc::IdAllocator::default(),
             id_block: StoreConfig::for_tests().id_block,
             request_ledger: None,
