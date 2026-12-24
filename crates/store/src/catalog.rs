@@ -31,6 +31,8 @@ const BUILD_JOB: &[u8] = b"index-build/";
 const DROP_JOB: &[u8] = b"index-drop/";
 /// Nodes (or index keys, when dropping) handled per background transaction.
 pub const INDEX_BATCH: usize = 1024;
+/// How long a batch waits for its turn; then the next call tries again.
+const STEP_TURN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How `drop_index` names its index.
 pub enum IndexTarget<'a> {
@@ -496,47 +498,59 @@ pub(crate) fn clear_jobs(txn: &mut Txn, prefix: &[u8]) {
 impl Database {
     /// Run one bounded batch of a pending online index build or drop in its
     /// own transaction. Requested batch size is clamped to 1..=INDEX_BATCH.
+    /// It gives way to statements the server already answered, for a second at most.
     /// Returns false when no job is left. A batch that conflicts with a concurrent
     /// writer is discarded and retried next call. This bounds items, not RSS.
     pub fn index_step(&self, batch: usize) -> Result<bool, GraphError> {
         let batch = batch.clamp(1, INDEX_BATCH);
+        let end = std::time::Instant::now() + STEP_TURN;
         let mut txn = self.begin();
-        let mut job = None;
-        for tag in [
-            DROP_JOB,
-            crate::relationship_index::DROP_JOB,
-            crate::fulltext::DROP_JOB,
-            crate::vector::DROP_JOB,
-            BUILD_JOB,
-            crate::relationship_index::BUILD_JOB,
-            crate::fulltext::BUILD_JOB,
-            crate::vector::BUILD_JOB,
-        ] {
-            job = take_keys(1, |visit| {
-                txn.visit_prefix(Cf::Meta, tag, |key, _| visit(key))
-            })?
-            .pop();
-            if job.is_some() {
+        loop {
+            let mut job = None;
+            for tag in [
+                DROP_JOB,
+                crate::relationship_index::DROP_JOB,
+                crate::fulltext::DROP_JOB,
+                crate::vector::DROP_JOB,
+                BUILD_JOB,
+                crate::relationship_index::BUILD_JOB,
+                crate::fulltext::BUILD_JOB,
+                crate::vector::BUILD_JOB,
+            ] {
+                job = take_keys(1, |visit| {
+                    txn.visit_prefix(Cf::Meta, tag, |key, _| visit(key))
+                })?
+                .pop();
+                if job.is_some() {
+                    break;
+                }
+            }
+            let Some(job) = job else {
+                return Ok(false);
+            };
+            if job.starts_with(DROP_JOB) {
+                drop_batch(&mut txn, &job, batch)?;
+            } else if job.starts_with(BUILD_JOB) {
+                build_batch(&mut txn, &job, batch)?;
+            } else if job.starts_with(crate::fulltext::DROP_JOB) {
+                crate::fulltext::drop_job(&mut txn, &job)?;
+            } else if job.starts_with(crate::fulltext::BUILD_JOB) {
+                crate::fulltext::build_batch(&mut txn, &job)?;
+            } else if job.starts_with(crate::vector::DROP_JOB) {
+                crate::vector::drop_job(&mut txn, &job)?;
+            } else if job.starts_with(crate::vector::BUILD_JOB) {
+                crate::vector::build_batch(&mut txn, &job, batch)?;
+            } else {
+                crate::relationship_index::step(&mut txn, &job, batch)?;
+            }
+            // In the same line as the server's writers: one of them that was answered commits first.
+            if txn.claim() {
                 break;
             }
-        }
-        let Some(job) = job else {
-            return Ok(false);
-        };
-        if job.starts_with(DROP_JOB) {
-            drop_batch(&mut txn, &job, batch)?;
-        } else if job.starts_with(BUILD_JOB) {
-            build_batch(&mut txn, &job, batch)?;
-        } else if job.starts_with(crate::fulltext::DROP_JOB) {
-            crate::fulltext::drop_job(&mut txn, &job)?;
-        } else if job.starts_with(crate::fulltext::BUILD_JOB) {
-            crate::fulltext::build_batch(&mut txn, &job)?;
-        } else if job.starts_with(crate::vector::DROP_JOB) {
-            crate::vector::drop_job(&mut txn, &job)?;
-        } else if job.starts_with(crate::vector::BUILD_JOB) {
-            crate::vector::build_batch(&mut txn, &job, batch)?;
-        } else {
-            crate::relationship_index::step(&mut txn, &job, batch)?;
+            if std::time::Instant::now() >= end {
+                return Ok(true);
+            }
+            txn = txn.restart(end, &|| false);
         }
         match txn.commit() {
             Ok(_) | Err(TxnError::Conflict) => Ok(true),

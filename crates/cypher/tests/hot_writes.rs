@@ -240,3 +240,27 @@ fn batches_in_transactions_take_turns_too() {
     assert!(matches!(idle.commit(), Err(ExecError::Conflict)));
     assert_eq!(run(&db, "MATCH (c:A {entity_id:'a'}) RETURN c.n"), [10]);
 }
+
+/// The index job marks its index ready between the start of a transaction and its first
+/// statement: neither a schema change nor a write loses to it.
+#[test]
+fn a_schema_change_and_a_write_do_not_lose_to_the_index_job() {
+    let (_dir, db) = setup();
+    for (i, query) in [
+        "CALL db.createLabel('L')",
+        "CREATE (:A {entity_id:'c', n:1})",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut late = begin(&db);
+        run(&db, &format!("CREATE INDEX i{i} FOR (c:A) ON (c.f{i})"));
+        db.build_pending_indexes().unwrap();
+        stage(&mut late, query);
+        late.commit().unwrap();
+    }
+    let ready =
+        "CALL db.indexes() YIELD state WHERE state = 'scalar_equality_ready' RETURN count(*)";
+    assert_eq!(run(&db, ready), [2]);
+    assert_eq!(run(&db, "MATCH (c:A) RETURN count(c)"), [3]);
+}

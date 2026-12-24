@@ -7,6 +7,9 @@
   to fail at COMMIT with `Transaction.Outdated`, and the driver slept a second or more. It covers a
   query on its own and a transaction whose first statement writes. See
   [writers of the same nodes](docs/transactions.md#writers-of-the-same-nodes).
+- **Schema statements sent one after the other no longer fail with `Transaction.Outdated`.** After
+  `CREATE INDEX`, the job that builds the index changes the catalog too, and the next statement
+  could lose to it. They now wait for each other.
 - **Large changes in batches:** `CALL { ... } IN TRANSACTIONS OF n ROWS` commits every *n* rows, so
   deleting or updating millions of nodes takes the memory of one batch. `ON ERROR CONTINUE | BREAK
   | FAIL` and `REPORT STATUS` work as in Neo4j. See

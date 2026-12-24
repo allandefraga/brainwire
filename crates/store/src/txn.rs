@@ -26,6 +26,8 @@ const LONG_SCAN_READAHEAD: usize = 2 << 20;
 /// A transaction that touches more keys than this claims none: the table's lock is shared.
 /// About 10,000 rows that each merge two nodes and a relationship.
 const MAX_CLAIMED_KEYS: usize = 200_000;
+/// The families whose staged keys a transaction claims (`Txn::wanted`).
+const CLAIMED: [Cf; 4] = [Cf::Meta, Cf::Node, Cf::Pk, Cf::Acl];
 /// The longest a statement should wait for others that write the same nodes.
 pub const TURN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1395,6 +1397,11 @@ impl<'db> Txn<'db> {
     }
 
     fn has_conflict(&self, st: &CommitState) -> bool {
+        self.conflicts_on(st, |_| true)
+    }
+
+    /// [`Self::has_conflict`], looking only at the staged keys of the families `counts` names.
+    fn conflicts_on(&self, st: &CommitState, counts: impl Fn(Cf) -> bool) -> bool {
         let start = self.start_seq;
         let touched_anything = !self.writes.is_empty()
             || !self.postings.is_empty()
@@ -1410,7 +1417,7 @@ impl<'db> Txn<'db> {
             || self
                 .writes
                 .keys()
-                .filter(|(cf, key)| !is_posting_key(*cf, key))
+                .filter(|(cf, key)| counts(*cf) && !is_posting_key(*cf, key))
                 .chain(self.depends.iter())
                 .any(|k| st.last_write.get(k).is_some_and(|&s| s > start))
             || self.depends_prefix.iter().any(|(cf, prefix)| {
@@ -1440,8 +1447,13 @@ impl<'db> Txn<'db> {
             self.claim = None;
             self.claim = Some(self.db.intents.join(wanted));
         }
-        self.claim.as_ref().is_some_and(Claim::holds)
-            && !self.has_conflict(&self.db.committer.lock())
+        if !self.claim.as_ref().is_some_and(Claim::holds) {
+            return false;
+        }
+        // The other keys follow these; the commit looks at all of them.
+        let decides = |cf| CLAIMED.contains(&cf);
+        let st = self.db.committer.lock();
+        st.assigned == self.start_seq || !self.conflicts_on(&st, decides)
     }
 
     /// After [`Self::claim`] said no: drops what was staged, waits for the turn of this
@@ -1466,7 +1478,8 @@ impl<'db> Txn<'db> {
     }
 
     /// The keys that decide a conflict between two transactions. A row's index, label and
-    /// adjacency entries follow its node key; `Meta` is shared by all and never claimed.
+    /// adjacency entries follow its node key. In `Meta` every writer depends on the catalog,
+    /// with the others, and a schema change writes it, alone.
     fn wanted(&self) -> Wanted {
         use std::hash::{Hash, Hasher};
         let hash = |prefix: bool, key: &Key| {
@@ -1474,16 +1487,15 @@ impl<'db> Txn<'db> {
             (prefix, key).hash(&mut hasher);
             hasher.finish()
         };
-        let mut wanted = Wanted::new();
-        let depends = self.depends.iter().filter(|(cf, _)| *cf != Cf::Meta);
-        for key in depends {
+        let mut wanted = Wanted::default();
+        for key in &self.depends {
             wanted.insert(hash(false, key), self.writes.contains_key(key));
         }
         for prefix in &self.depends_prefix {
             let writes = self.staged_under(prefix.0, &prefix.1);
             wanted.insert(hash(true, prefix), writes);
         }
-        for family in [Cf::Node, Cf::Pk, Cf::Acl] {
+        for family in CLAIMED {
             let staged = self.writes.range((family, Vec::new())..);
             for (key, _) in staged.take_while(|((cf, _), _)| *cf == family) {
                 wanted.insert(hash(false, key), true);

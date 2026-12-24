@@ -24,7 +24,24 @@ const POLL: Duration = Duration::from_millis(10);
 
 /// Hashes of what a transaction claims, and whether for itself alone (it writes the key)
 /// or with others (it only depends on it). Two keys of one hash cost a needless wait.
-pub(crate) type Wanted = HashMap<u64, bool>;
+pub(crate) type Wanted = Hashed<bool>;
+/// The keys are hashes already.
+type Hashed<T> = HashMap<u64, T, std::hash::BuildHasherDefault<Same>>;
+
+#[derive(Default)]
+pub(crate) struct Same(u64);
+
+impl std::hash::Hasher for Same {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys")
+    }
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Intents(Mutex<Table>);
@@ -33,7 +50,7 @@ pub(crate) struct Intents(Mutex<Table>);
 struct Table {
     tickets: u64,
     /// In order of arrival. Those in front that go together hold the key.
-    queues: HashMap<u64, Vec<Place>>,
+    queues: Hashed<Vec<Place>>,
     claims: HashMap<u64, Entry>,
 }
 
@@ -71,9 +88,7 @@ impl Intents {
         table.tickets += 1;
         let ticket = table.tickets;
         table.claims.insert(ticket, Entry::default());
-        table.enter(ticket, wanted.iter().map(|(key, alone)| (*key, *alone)));
-        let mut blocked: Vec<u64> = wanted.keys().copied().collect();
-        blocked.retain(|key| !table.reached(*key, ticket));
+        let blocked = table.enter(ticket, wanted.iter().map(|(key, alone)| (*key, *alone)));
         drop(table);
         Claim {
             intents: self,
@@ -85,15 +100,22 @@ impl Intents {
 }
 
 impl Table {
-    fn enter(&mut self, ticket: u64, wanted: impl Iterator<Item = (u64, bool)>) {
+    /// Joins the queues of `wanted`. Those where it must wait.
+    fn enter(&mut self, ticket: u64, wanted: impl Iterator<Item = (u64, bool)>) -> Vec<u64> {
+        let mut blocked = vec![];
         let entry = self.claims.get_mut(&ticket).expect("a claim of this table");
         for (key, alone) in wanted {
-            self.queues
-                .entry(key)
-                .or_default()
-                .push(Place { ticket, alone });
+            let queue = self.queues.entry(key).or_default();
+            if queue
+                .iter()
+                .any(|place| place.ticket != ticket && (alone || place.alone))
+            {
+                blocked.push(key);
+            }
+            queue.push(Place { ticket, alone });
             entry.keys.push(key);
         }
+        blocked
     }
 
     /// Whether nobody before `ticket` keeps it from `key`. Once true it stays true.
@@ -117,6 +139,10 @@ impl Table {
             queue.retain(|place| place.ticket != ticket);
             if queue.is_empty() {
                 self.queues.remove(&key);
+                continue;
+            }
+            // Nobody waits: the usual case of the catalog, on which every writer depends.
+            if !queue.iter().any(|place| place.alone) {
                 continue;
             }
             for (at, place) in queue.iter().enumerate() {
@@ -169,6 +195,7 @@ impl Claim<'_> {
             return false;
         }
         let mut table = self.intents.lock();
+        // Looked at before joining: a claim that fails must leave nothing behind.
         let free = more.iter().all(|(key, alone)| {
             let queue = table.queues.get(key).map_or(&[][..], Vec::as_slice);
             queue
@@ -228,7 +255,7 @@ mod tests {
     }
 
     fn keys<const N: usize>(keys: [(u64, bool); N]) -> Wanted {
-        keys.into()
+        keys.into_iter().collect()
     }
 
     /// A wait that may only look once.
@@ -267,7 +294,7 @@ mod tests {
                 scope.spawn(move || {
                     for round in 0..200_u64 {
                         let (a, b) = ((writer + round) % 3, round % 3);
-                        let mut claim = table.join(Wanted::from([(a, true), (b, true)]));
+                        let mut claim = table.join(keys([(a, true), (b, true)]));
                         assert!(claim.wait(soon(), &|| false));
                         // Asking for more while holding never waits.
                         claim.extend(&keys([((a + 1) % 3, true)]));

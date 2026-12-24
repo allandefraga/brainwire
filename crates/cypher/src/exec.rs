@@ -1292,10 +1292,10 @@ impl<'db> QueryTransaction<'db> {
             && self.takes_turns
             && !self.replicated_mode
             && run.is_none()
-            && !query
-                .deep_clauses()
-                .iter()
-                .any(|clause| matches!(clause, Clause::Call { .. }) || batched(clause));
+            && !query.deep_clauses().iter().any(|clause| {
+                matches!(clause, Clause::Call { name, .. } if !plan::is_admin_call(name))
+                    || batched(clause)
+            });
         // Until when it may wait for its turn, and run.
         let mut ends = None;
         let reservation = self.reservation.clone().expect("active transaction");
