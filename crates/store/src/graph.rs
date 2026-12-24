@@ -636,7 +636,7 @@ fn temporal_key(value: &Temporal) -> (Vec<u8>, usize) {
     match *value {
         Temporal::Date(days) => {
             put(b"D");
-            put(&small(days));
+            put(&large(days));
         }
         Temporal::LocalTime(nanos) => {
             put(b"C");
@@ -680,8 +680,8 @@ fn temporal_key(value: &Temporal) -> (Vec<u8>, usize) {
             nanos,
         } => {
             put(b"P");
-            put(&small(months));
-            put(&small(days));
+            put(&large(months));
+            put(&large(days));
             put(&large(seconds));
             put(&nanos.to_be_bytes());
         }

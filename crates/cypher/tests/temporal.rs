@@ -93,6 +93,7 @@ fn constructors_read_text_maps_and_other_values() {
             ("datetime({epochMillis: 1767225600250})", "2026-01-01T00:00:00.25Z"),
             ("datetime.fromEpoch(1767225600, 1)", "2026-01-01T00:00:00.000000001Z"),
             ("datetime.fromEpochMillis(-1)", "1969-12-31T23:59:59.999Z"),
+            ("datetime({epochMillis: -9223372036854775808}).epochMillis", "-9223372036854775808"),
             ("duration({months: 14, days: 3, hours: 5, seconds: 1.5})", "P1Y2M3DT5H1.5S"),
             ("duration('P1W')", "P7D"),
             ("date(null)", "null"),
@@ -114,8 +115,12 @@ fn constructors_read_text_maps_and_other_values() {
             ("RETURN date({year: 2026, hour: 5})", "no hour"),
             ("RETURN date({year: 2026, month: 2, week: 5})", "not by two"),
             ("RETURN date({year: 2026.5})", "does not accept float"),
-            ("RETURN date({year: 10000})", "from 1 to 9999"),
-            ("RETURN date({year: 9223372036854775807})", "from 1 to 9999"),
+            ("RETURN date({year: 1000000000})", "to 999999999"),
+            ("RETURN date({year: 9223372036854775807})", "to 999999999"),
+            (
+                "RETURN datetime('+999999999-01-01T00:00Z').epochMillis",
+                "does not fit an integer",
+            ),
             ("RETURN date(duration('P1D'))", "does not accept duration"),
             ("RETURN date(localtime())", "needs a date"),
             ("RETURN localtime({minute: 5})", "hour"),
@@ -148,7 +153,7 @@ fn constructors_read_text_maps_and_other_values() {
                 "out of range",
             ),
             (
-                "RETURN datetime({epochMillis: -9223372036854775808})",
+                "RETURN datetime({epochSeconds: -9223372036854775808})",
                 "out of range",
             ),
             (
@@ -232,7 +237,7 @@ fn arithmetic_and_truncation() {
             ("date.truncate('quarter', date('2026-06-30'))", "2026-04-01"),
             ("date.truncate('weekYear', date('2026-06-30'))", "2025-12-29"),
             ("date.truncate('century', date('2026-06-30'))", "2000-01-01"),
-            ("date.truncate('millennium', date('0026-06-30'))", "0001-01-01"),
+            ("date.truncate('millennium', date('0026-06-30'))", "0000-01-01"),
             ("datetime.truncate('hour', datetime('2026-01-31T10:20:30-03:00'))", "2026-01-31T10:00:00-03:00"),
             ("datetime.truncate('day', date('2026-01-31'), {hour: 6, timezone: '+01:00'})", "2026-01-31T06:00:00+01:00"),
             ("localdatetime.truncate('millisecond', localdatetime('2026-01-31T10:20:30.123456789'), {nanosecond: 2})", "2026-01-31T10:20:30.123000002"),
@@ -253,7 +258,7 @@ fn arithmetic_and_truncation() {
             ),
             ("RETURN date('2026-01-31') * 2", "cannot apply arithmetic"),
             (
-                "RETURN date('9999-12-31') + duration('P1D')",
+                "RETURN date('+999999999-12-31') + duration('P1D')",
                 "out of range",
             ),
             (
@@ -551,11 +556,15 @@ fn a_property_holds_one_exactly() {
 fn sample() -> Vec<Value> {
     let mut out = vec![Value::Null, Value::Int(5), Value::Str("2026-03-29".into())];
     for day in [
+        "-999999999-01-01",
+        "-0044-03-15",
         "0001-01-01",
         "1969-12-31",
         "1970-01-01",
         "2026-03-29",
         "9999-12-31",
+        "+10000-01-01",
+        "+999999999-12-31",
     ] {
         out.push(Value::Temporal(temporal::parse(Kind::Date, day).unwrap()));
         for time in ["00:00", "02:30", "02:30:00.000000001", "23:59:59.999999999"] {
@@ -596,7 +605,15 @@ fn sample() -> Vec<Value> {
             out.push(Value::Temporal(temporal::parse(Kind::Time, &text).unwrap()));
         }
     }
-    for text in ["P0D", "P1M", "P30D", "PT24H", "P1D", "P-1D"] {
+    for text in [
+        "P0D",
+        "P1M",
+        "P30D",
+        "PT24H",
+        "P1D",
+        "P-1D",
+        "P1999999998Y730484999633D",
+    ] {
         out.push(Value::Temporal(temporal::parse_duration(text).unwrap()));
     }
     out
@@ -693,7 +710,7 @@ fn an_index_on_temporal_values_answers_as_a_scan_does() {
         );
         used.unwrap().then_some(n)
     };
-    assert_eq!(candidates("1970-01-01", None), Some(3));
+    assert_eq!(candidates("1970-01-01", None), Some(5));
     let month = Value::Temporal(temporal::parse_duration("P1M").unwrap());
     assert_eq!(candidates("1970-01-01", Some(month)), None);
 

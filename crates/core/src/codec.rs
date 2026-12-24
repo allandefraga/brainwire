@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::temporal::{Temporal, Zone, DAY};
+use crate::temporal::{Temporal, Zone, DAY, LONGEST};
 use crate::value::Value;
 
 pub const MAX_DEPTH: usize = 64;
@@ -162,7 +162,7 @@ fn put_temporal(out: &mut Vec<u8>, value: &Temporal) {
     match *value {
         Temporal::Date(days) => {
             out.push(T_DATE);
-            put_zigzag(out, days.into());
+            put_zigzag(out, days);
         }
         Temporal::LocalTime(nanos) => {
             out.push(T_LOCAL_TIME);
@@ -199,8 +199,8 @@ fn put_temporal(out: &mut Vec<u8>, value: &Temporal) {
             nanos,
         } => {
             out.push(T_DURATION);
-            put_zigzag(out, months.into());
-            put_zigzag(out, days.into());
+            put_zigzag(out, months);
+            put_zigzag(out, days);
             put_zigzag(out, seconds);
             put_varint(out, nanos.into());
         }
@@ -210,6 +210,11 @@ fn put_temporal(out: &mut Vec<u8>, value: &Temporal) {
 fn get_temporal(tag: u8, input: &mut &[u8]) -> Result<Temporal, CodecError> {
     fn small(input: &mut &[u8]) -> Result<i32, CodecError> {
         i32::try_from(get_zigzag(input)?).map_err(|_| CodecError::BadTemporal)
+    }
+    fn long(input: &mut &[u8]) -> Result<i64, CodecError> {
+        Some(get_zigzag(input)?)
+            .filter(|v| (-LONGEST..=LONGEST).contains(v))
+            .ok_or(CodecError::BadTemporal)
     }
     fn time_of_day(input: &mut &[u8]) -> Result<i64, CodecError> {
         Some(get_zigzag(input)?)
@@ -223,7 +228,7 @@ fn get_temporal(tag: u8, input: &mut &[u8]) -> Result<Temporal, CodecError> {
             .ok_or(CodecError::BadTemporal)
     }
     Ok(match tag {
-        T_DATE => Temporal::Date(small(input)?),
+        T_DATE => Temporal::Date(long(input)?),
         T_LOCAL_TIME => Temporal::LocalTime(time_of_day(input)?),
         T_TIME => Temporal::Time {
             nanos: time_of_day(input)?,
@@ -252,8 +257,8 @@ fn get_temporal(tag: u8, input: &mut &[u8]) -> Result<Temporal, CodecError> {
             }
         }
         T_DURATION => Temporal::Duration {
-            months: small(input)?,
-            days: small(input)?,
+            months: long(input)?,
+            days: long(input)?,
             seconds: get_zigzag(input)?,
             nanos: fraction(input)?,
         },
@@ -860,10 +865,10 @@ mod tests {
     fn arb_temporal() -> impl Strategy<Value = Temporal> {
         let nanos = 0..1_000_000_000u32;
         let offset = -64_800..=64_800i32;
-        // 0001-01-01 to 9999-12-31, with a day to spare for the offset.
-        let seconds = -62_135_510_400..=253_402_214_400i64;
+        // Every year there is, with a day to spare for the offset.
+        let seconds = -31_557_014_135_510_400..=31_556_889_832_608_000i64;
         prop_oneof![
-            (-719_162..=2_932_896i32).prop_map(Temporal::Date),
+            (-365_243_219_162..=365_241_780_471i64).prop_map(Temporal::Date),
             (0..DAY).prop_map(Temporal::LocalTime),
             (0..DAY, offset.clone()).prop_map(|(nanos, offset)| Temporal::Time { nanos, offset }),
             (seconds.clone(), nanos.clone())
@@ -885,7 +890,7 @@ mod tests {
                     zone: Some(zone),
                 }
             }),
-            (any::<i32>(), any::<i32>(), any::<i64>(), nanos).prop_map(
+            (-LONGEST..=LONGEST, -LONGEST..=LONGEST, any::<i64>(), nanos).prop_map(
                 |(months, days, seconds, nanos)| Temporal::Duration {
                     months,
                     days,
@@ -905,6 +910,10 @@ mod tests {
             (read(Kind::Date, "1970-01-01"), vec![8, 0]),
             (read(Kind::Date, "1969-12-31"), vec![8, 1]),
             (read(Kind::Date, "2026-12-23"), vec![8, 0x94, 0xc5, 0x02]),
+            (
+                read(Kind::Date, "-999999999-01-01"),
+                vec![8, 0xb3, 0xf3, 0x89, 0xa3, 0xa1, 0x15],
+            ),
             (read(Kind::LocalTime, "00:00:00.000000001"), vec![9, 2]),
             (
                 read(Kind::Time, "00:00:00.000000001-00:01"),
@@ -978,6 +987,10 @@ mod tests {
         for (value, error) in [
             (vec![T_DATE], CodecError::Truncated),
             (vec![T_LOCAL_TIME, 1], CodecError::BadTemporal),
+            (
+                [&[T_DATE][..], &[0xff; 9], &[1]].concat(),
+                CodecError::BadTemporal,
+            ),
             (
                 [&[T_LOCAL_DATETIME, 0][..], &[0xff, 0xff, 0xff, 0xff, 0x0f]].concat(),
                 CodecError::BadTemporal,

@@ -17,6 +17,9 @@ pub enum Value {
     Temporal(Temporal),
 }
 
+// A duration as wide as two far dates need still fits: a wider value would cost every query.
+const _: () = assert!(std::mem::size_of::<Value>() == 32);
+
 impl Value {
     /// The first temporal value in `self`, at any depth.
     pub fn temporal(&self) -> Option<&Temporal> {

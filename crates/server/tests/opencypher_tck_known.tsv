@@ -137,6 +137,4 @@ lenient	expressions/pattern/Pattern1.feature	[23] Fail on using pattern in WITH 
 driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #2 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='12:34:56+02:05:59']
 driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #3 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '-02:05:07'}); result='12:34:56-02:05:07']
 driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #4 [temporal=datetime({year: 1984, month: 10, day: 11, hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='19]
-unsupported	expressions/temporal/Temporal10.feature	[10] Should handle large durations in seconds
-unsupported	expressions/temporal/Temporal10.feature	[9] Should handle large durations
 driver	expressions/temporal/Temporal2.feature	[6] Should parse date time with named time zone from string #5 [str='1818-07-21T21:40:32.142[Europe/Stockholm]'; result='1818-07-21T21:40:32.142+00:53:28[Europe/Stockholm]']

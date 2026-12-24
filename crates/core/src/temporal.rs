@@ -1,9 +1,9 @@
 //! Temporal values: dates, times, datetimes and durations.
 //!
 //! The row codec stores them (`codec`), a named zone by its name. The calendar is the proleptic
-//! Gregorian one, years 0001 to 9999. A zone is an offset (`+03:00`) or, for a datetime, a name
-//! of the IANA database, which is part of the binary. All arithmetic is checked: a value out of
-//! range is an error message, never a wrap or a panic.
+//! Gregorian one, years -999999999 to 999999999, as Neo4j. A zone is an offset (`+03:00`) or, for
+//! a datetime, a name of the IANA database, which is part of the binary. All arithmetic is
+//! checked: a value out of range is an error message, never a wrap or a panic.
 use crate::value::Value;
 use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
 use jiff::Timestamp;
@@ -15,9 +15,14 @@ use std::sync::{OnceLock, RwLock};
 const SECOND: i64 = 1_000_000_000;
 /// Nanoseconds in a day.
 pub const DAY: i64 = 86_400 * SECOND;
-/// 0001-01-01 and 9999-12-31, in days since 1970-01-01.
-const FIRST_DAY: i64 = -719_162;
-const LAST_DAY: i64 = 2_932_896;
+const FIRST_YEAR: i64 = -999_999_999;
+const LAST_YEAR: i64 = 999_999_999;
+/// The first day of `FIRST_YEAR` and the last of `LAST_YEAR`, in days since 1970-01-01.
+const FIRST_DAY: i64 = -365_243_219_162;
+const LAST_DAY: i64 = 365_241_780_471;
+/// The most months, and the most days, of a duration: more than lie between any two dates, and
+/// small enough that no sum over them leaves an i64.
+pub const LONGEST: i64 = 1 << 40;
 /// The mean Gregorian month, used where a fraction of a month needs a length (as Neo4j).
 const MONTH_SECONDS: i64 = 2_629_746;
 
@@ -26,7 +31,7 @@ pub type Res<T> = Result<T, String>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Temporal {
     /// Days since 1970-01-01.
-    Date(i32),
+    Date(i64),
     /// Nanoseconds since midnight.
     LocalTime(i64),
     /// Nanoseconds since midnight on the local clock, and the offset in seconds.
@@ -44,8 +49,8 @@ pub enum Temporal {
     /// Months, days and seconds are kept apart: a month has no fixed number of days.
     /// `nanos` is always positive, so half a second before is `-1 s + 500_000_000 ns`.
     Duration {
-        months: i32,
-        days: i32,
+        months: i64,
+        days: i64,
         seconds: i64,
         nanos: u32,
     },
@@ -102,7 +107,18 @@ fn zones() -> &'static (TimeZoneDatabase, Vec<String>) {
 /// Names of stored zones that the bundled database lacks: written by another release.
 static UNKNOWN: RwLock<Vec<&'static str>> = RwLock::new(Vec::new());
 
-const OUT_OF_RANGE: &str = "date out of range: years go from 0001 to 9999";
+const OUT_OF_RANGE: &str = "date out of range: years go from -999999999 to 999999999";
+
+/// The moment to ask the rules of a zone about. They cover the years -9999 to 9999: past them
+/// it is the same moment of a 400-year cycle inside, as the calendar repeats, the last rule
+/// holds for ever and the first offset always held.
+fn covered(seconds: i64) -> Timestamp {
+    const CYCLE: i64 = 146_097 * 86_400;
+    Timestamp::from_second(seconds).unwrap_or_else(|_| {
+        Timestamp::from_second(seconds % CYCLE + seconds.signum() * 15 * CYCLE)
+            .expect("a year near 8000 or -4000")
+    })
+}
 
 impl Zone {
     /// The zone of an exact name such as `America/Sao_Paulo`.
@@ -171,8 +187,7 @@ impl Zone {
 
     /// The offset in seconds in force at an instant, in seconds since the epoch.
     pub fn offset_at(self, utc: i64) -> Res<i32> {
-        let at = Timestamp::from_second(utc).map_err(|_| OUT_OF_RANGE)?;
-        Ok(self.rules()?.to_offset(at).seconds())
+        Ok(self.rules()?.to_offset(covered(utc)).seconds())
     }
 
     /// The instant a local clock reading is, and the offset in force then. A reading the clock
@@ -180,8 +195,7 @@ impl Zone {
     /// is one of its two offsets, else the earlier (as Neo4j).
     fn at_local(self, local: i64, prefer: Option<i32>) -> Res<(i64, i32)> {
         let rules = self.rules()?;
-        let clock =
-            TimeZone::UTC.to_datetime(Timestamp::from_second(local).map_err(|_| OUT_OF_RANGE)?);
+        let clock = TimeZone::UTC.to_datetime(covered(local));
         let offset = match rules.to_ambiguous_timestamp(clock).offset() {
             AmbiguousOffset::Unambiguous { offset } => offset,
             AmbiguousOffset::Gap { before, .. } => before,
@@ -276,7 +290,7 @@ impl Parts {
         let nanos = self.nanos.unwrap_or(0);
         let (seconds, rest) = (days * 86_400 + nanos / SECOND, (nanos % SECOND) as u32);
         Ok(match kind {
-            Kind::Date => Temporal::Date(days as i32),
+            Kind::Date => Temporal::Date(days),
             Kind::LocalDateTime => Temporal::LocalDateTime {
                 seconds,
                 nanos: rest,
@@ -306,7 +320,7 @@ fn check_day(days: i64) -> Res<()> {
     if (FIRST_DAY..=LAST_DAY).contains(&days) {
         Ok(())
     } else {
-        Err("date out of range: years go from 0001 to 9999".into())
+        Err(OUT_OF_RANGE.into())
     }
 }
 
@@ -370,7 +384,7 @@ fn within(what: &str, value: i64, from: i64, to: i64) -> Res<i64> {
 }
 
 pub fn date_of_month(year: i64, month: i64, day: i64) -> Res<i64> {
-    within("year", year, 1, 9999)?;
+    within("year", year, FIRST_YEAR, LAST_YEAR)?;
     within("month", month, 1, 12)?;
     within("day", day, 1, 31)?;
     if day > month_length(year, month) {
@@ -380,7 +394,7 @@ pub fn date_of_month(year: i64, month: i64, day: i64) -> Res<i64> {
 }
 
 pub fn date_of_week(year: i64, week: i64, day: i64) -> Res<i64> {
-    within("year", year, 1, 9999)?;
+    within("year", year, FIRST_YEAR, LAST_YEAR)?;
     within("week", week, 1, 53)?;
     within("dayOfWeek", day, 1, 7)?;
     let days = first_week(year) + (week - 1) * 7 + day - 1;
@@ -391,7 +405,7 @@ pub fn date_of_week(year: i64, week: i64, day: i64) -> Res<i64> {
 }
 
 pub fn date_of_quarter(year: i64, quarter: i64, day: i64) -> Res<i64> {
-    within("year", year, 1, 9999)?;
+    within("year", year, FIRST_YEAR, LAST_YEAR)?;
     within("quarter", quarter, 1, 4)?;
     let first = quarter * 3 - 2;
     let length: i64 = (first..first + 3).map(|m| month_length(year, m)).sum();
@@ -400,7 +414,7 @@ pub fn date_of_quarter(year: i64, quarter: i64, day: i64) -> Res<i64> {
 }
 
 pub fn date_of_year(year: i64, day: i64) -> Res<i64> {
-    within("year", year, 1, 9999)?;
+    within("year", year, FIRST_YEAR, LAST_YEAR)?;
     within("ordinalDay", day, 1, 337 + month_length(year, 2))?;
     Ok(days_from_civil(year, 1, 1) + day - 1)
 }
@@ -460,10 +474,25 @@ fn fraction(s: &mut &[u8]) -> Option<i64> {
 /// `Ok(None)`: not a date at all.
 fn read_date(mut s: &[u8]) -> Res<Option<i64>> {
     let s = &mut s;
-    let Some(year) = digits(s, 4) else {
+    // `-0044-03-15`, `+12026-01-01`: with a sign the year may be longer, and a `-` ends it.
+    let sign = match s.first() {
+        Some(b'-') => -1,
+        Some(b'+') => 1,
+        _ => 0,
+    };
+    let mut width = 4;
+    if sign != 0 {
+        *s = &s[1..];
+        width = s.iter().take_while(|b| b.is_ascii_digit()).count();
+    }
+    let Some(year) = digits(s, width).filter(|_| (4..=9).contains(&width)) else {
         return Ok(None);
     };
+    let year = if sign < 0 { -year } else { year };
     let dash = eat(s, b'-');
+    if sign != 0 && !dash {
+        return Ok(None);
+    }
     // The day after a month, week or quarter: `-DD`, or `DD` in the basic form.
     let day = |s: &mut &[u8], n: usize| match (s.is_empty(), dash) {
         (true, _) => Some(1),
@@ -720,7 +749,10 @@ impl DurationSum {
         // float misses (0.7 s is 699,999,999.9999993 ns).
         whole[3] += ((part[3].abs() + 0.1).floor() * part[3].signum()) as i128;
         let second = i128::from(SECOND);
-        let small = |v: i128| i32::try_from(v).map_err(|_| TOO_LONG.to_string());
+        let small = |v: i128| match i64::try_from(v) {
+            Ok(v) if (-LONGEST..=LONGEST).contains(&v) => Ok(v),
+            _ => Err(TOO_LONG.to_string()),
+        };
         Ok(Temporal::Duration {
             months: small(whole[0])?,
             days: small(whole[1])?,
@@ -941,7 +973,7 @@ pub fn truncate(unit: &str, parts: Parts) -> Res<Parts> {
         };
     };
     let (year, month, _) = civil(days);
-    let years = |n: i64| days_from_civil((year - year % n).max(1), 1, 1);
+    let years = |n: i64| days_from_civil(year - year.rem_euclid(n), 1, 1);
     let days = match () {
         _ if day => days,
         _ if unit.eq_ignore_ascii_case("week") => days - weekday(days) + 1,
@@ -989,7 +1021,7 @@ impl Temporal {
         };
         Some(match *self {
             Temporal::Date(days) => Parts {
-                days: Some(i64::from(days)),
+                days: Some(days),
                 ..Parts::default()
             },
             Temporal::LocalTime(nanos) => Parts {
@@ -1078,7 +1110,7 @@ impl Temporal {
             }));
         }
         let nanos = i128::from(parts.nanos.unwrap_or(0)) + by[2] * i128::from(SECOND) + by[3];
-        // Months and days fit: both come from i32 fields.
+        // Months and days fit: neither is over LONGEST.
         let days = parts.days.map(|d| {
             i128::from(add_months(d, by[0] as i64))
                 + by[1]
@@ -1193,7 +1225,7 @@ impl Temporal {
             nanos,
         } = *self
         {
-            let (months, days, nanos) = (i64::from(months), i64::from(days), i64::from(nanos));
+            let nanos = i64::from(nanos);
             let small = |unit: i64| {
                 let total = i128::from(seconds) * i128::from(SECOND) + i128::from(nanos);
                 // ponytail: saturates past 292 years of nanoseconds, as an i64 result must.
@@ -1279,7 +1311,10 @@ impl Temporal {
             _ if is(&["offsetSeconds"]) => int(i64::from(offset)),
             _ if is(&["epochSeconds"]) => instant.and_then(|(seconds, _)| int(seconds)),
             _ if is(&["epochMillis"]) => {
-                instant.and_then(|(s, nanos)| int(s * 1000 + i64::from(nanos / 1_000_000)))
+                // The first and last years have more milliseconds than an integer holds.
+                let (s, nanos) = instant?;
+                let millis = i128::from(s) * 1000 + i128::from(nanos / 1_000_000);
+                int(millis.try_into().ok()?)
             }
             _ => None,
         }
@@ -1358,7 +1393,12 @@ impl fmt::Display for Temporal {
         let parts = self.parts().unwrap_or_default();
         if let Some(days) = parts.days {
             let (year, month, day) = civil(days);
-            write!(f, "{year:04}-{month:02}-{day:02}")?;
+            // ISO 8601: a year of more than four digits, or before 0000, has a sign.
+            match year {
+                0..=9999 => write!(f, "{year:04}")?,
+                _ => write!(f, "{year:+05}")?,
+            }
+            write!(f, "-{month:02}-{day:02}")?;
         }
         if let Some(nanos) = parts.nanos {
             if parts.days.is_some() {
@@ -1394,17 +1434,22 @@ mod tests {
 
     #[test]
     fn every_day_of_the_range_round_trips() {
-        assert_eq!(days_from_civil(1, 1, 1), FIRST_DAY);
-        assert_eq!(days_from_civil(9999, 12, 31), LAST_DAY);
+        assert_eq!(days_from_civil(FIRST_YEAR, 1, 1), FIRST_DAY);
+        assert_eq!(days_from_civil(LAST_YEAR, 12, 31), LAST_DAY);
         assert_eq!(days_from_civil(1970, 1, 1), 0);
-        let mut before = (0, 12, 31);
-        for days in FIRST_DAY..=LAST_DAY {
+        // Every day of -0400 to 9999, and of the first and last 400 years.
+        let mut before = (FIRST_YEAR - 1, 12, 31);
+        let cycle = 146_097;
+        for days in (FIRST_DAY..FIRST_DAY + cycle)
+            .chain(days_from_civil(-400, 1, 1)..days_from_civil(10_000, 1, 1))
+            .chain(LAST_DAY - cycle..=LAST_DAY)
+        {
             let (y, m, d) = civil(days);
             assert!((y, m, d) > before, "{before:?} then {:?}", (y, m, d));
             before = (y, m, d);
             assert_eq!(date_of_month(y, m, d), Ok(days));
             let (wy, w) = iso_week(days);
-            if (1..=9999).contains(&wy) {
+            if (FIRST_YEAR..=LAST_YEAR).contains(&wy) {
                 assert_eq!(date_of_week(wy, w, weekday(days)), Ok(days));
             }
         }
@@ -1461,7 +1506,6 @@ mod tests {
             "2026-13-01",
             "2026-00-01",
             "2026-",
-            "0000-01-01",
             "2026-01-10T",
             "2026-01-10Tx",
             "2026-01-10T25:00",
@@ -1488,8 +1532,8 @@ mod tests {
         assert!(parse(Kind::LocalDateTime, "2026-01-10T10:00[Europe/Paris]").is_err());
         assert!(parse(Kind::Time, "10:00[Europe/Paris]").is_err());
         assert!(parse(Kind::LocalDateTime, "2026-01-10T10:00:00Z").is_err());
-        // In range on the local clock, year 0 in UTC.
-        assert!(parse(Kind::DateTime, "0001-01-01T00:00:00+01:00").is_err());
+        // In range on the local clock, out of it in UTC.
+        assert!(parse(Kind::DateTime, "-999999999-01-01T00:00:00+01:00").is_err());
     }
 
     fn zoned(text: &str) -> String {
@@ -1570,6 +1614,84 @@ mod tests {
             "Europe/Paris"
         );
         assert!(Zone::from_id(u16::MAX).is_none());
+    }
+
+    /// Years outside 0000 to 9999, as Neo4j reads and writes them.
+    #[test]
+    fn far_years_are_exact() {
+        for text in [
+            "-999999999-01-01",
+            "+999999999-12-31",
+            "-0044-03-15",
+            "+10000-01-01",
+        ] {
+            assert_eq!(date(text).to_string(), text);
+        }
+        for (text, want) in [
+            ("+2026-W01-1", "2025-12-29"),
+            ("-0001-02", "-0001-02-01"),
+            ("+12026-060", "+12026-03-01"),
+            ("-0000-01-01", "0000-01-01"),
+        ] {
+            assert_eq!(date(text).to_string(), want, "{text}");
+        }
+        for text in [
+            "+20260101",
+            "+2026",
+            "+1000000000-01-01",
+            "-44-01-01",
+            "10000-01-01",
+            "+",
+            "--2026-01-01",
+        ] {
+            assert!(parse(Kind::Date, text).is_err(), "{text}");
+        }
+        let (first, last) = (date("-999999999-01-01"), date("+999999999-12-31"));
+        assert_eq!(first.compare(&last), Some(Ordering::Less));
+        let span = |how, a: &Temporal, b: &Temporal| between(how, a, b).unwrap();
+        let all = span(Between::All, &first, &last);
+        assert_eq!(all.to_string(), "P1999999998Y11M30D");
+        assert_eq!(first.plus(&all, 1), Some(Ok(last)));
+        let days = span(Between::Days, &last, &first);
+        assert_eq!(days.to_string(), "P-730484999633D");
+        assert_eq!(last.plus(&days, 1), Some(Ok(first)));
+        let local = |text| at(Kind::LocalDateTime, text);
+        let (first, last) = (
+            local("-999999999-01-01"),
+            local("+999999999-12-31T23:59:59"),
+        );
+        let seconds = span(Between::Seconds, &first, &last);
+        assert_eq!(seconds.to_string(), "PT17531639991215H59M59S");
+        assert_eq!(first.plus(&seconds, 1), Some(Ok(last)));
+        // The start of a unit is never after the value.
+        let start = |text: &str, unit| {
+            let parts = truncate(unit, date(text).parts().unwrap()).unwrap();
+            parts.build(Kind::Date).map(|t| t.to_string())
+        };
+        assert_eq!(start("-0044-03-15", "century").unwrap(), "-0100-01-01");
+        assert_eq!(start("0005-03-15", "decade").unwrap(), "0000-01-01");
+        assert!(start("-999999999-03-15", "decade").is_err());
+        // Zone rules go on for ever, and an instant past the data shows the offset of the same
+        // day in a 400-year cycle that has it.
+        for (text, want) in [
+            (
+                "+12026-07-01T12:00[Europe/Paris]",
+                "+12026-07-01T12:00:00+02:00[Europe/Paris]",
+            ),
+            (
+                "+999999999-01-01T12:00[Europe/Paris]",
+                "+999999999-01-01T12:00:00+01:00[Europe/Paris]",
+            ),
+            (
+                "-999999999-02-01T12:00[Europe/Paris]",
+                "-999999999-02-01T12:00:00+00:09:21[Europe/Paris]",
+            ),
+        ] {
+            assert_eq!(zoned(text), want);
+        }
+        let far = at(Kind::DateTime, "+999999999-01-01T00:00Z");
+        assert!(far.component("epochSeconds").is_some());
+        assert_eq!(far.component("epochMillis"), None);
     }
 
     #[test]
@@ -1713,15 +1835,19 @@ mod tests {
         let odd = "P12.5Y5.5M14.5DT16.5H12.5M70.5S";
         assert_eq!(plus("1984-10-11", odd, 1).unwrap(), "1997-10-11");
         assert_eq!(plus("1984-10-11", odd, -1).unwrap(), "1971-10-12");
-        assert!(plus("9999-12-31", "P1D", 1).is_err());
-        assert!(plus("0001-01-01", "P1D", -1).is_err());
-        assert!(plus("9999-12-31", "P178956970Y", 1).is_err());
+        assert_eq!(plus("9999-12-31", "P1D", 1).unwrap(), "+10000-01-01");
+        assert_eq!(plus("0000-01-01", "P1D", -1).unwrap(), "-0001-12-31");
+        assert!(plus("+999999999-12-31", "P1D", 1).is_err());
+        assert!(plus("-999999999-01-01", "P1D", -1).is_err());
+        assert!(plus("9999-12-31", "P999999999Y", 1).is_err());
         let time = at(Kind::LocalTime, "23:00").plus(&long("PT2H"), 1).unwrap();
         assert_eq!(time.unwrap().to_string(), "01:00:00");
         assert!(date("2026-01-01").plus(&date("2026-01-01"), -1).is_none());
         assert!(long("P1D").plus(&date("2026-01-01"), -1).is_none());
         assert!(long("P1D").plus(&date("2026-01-01"), 1).is_some());
-        let max = duration(i64::from(i32::MAX), i64::from(i32::MIN), i64::MIN, 0).unwrap();
+        let max = duration(LONGEST, -LONGEST, i64::MIN, 0).unwrap();
+        assert!(duration(LONGEST + 1, 0, 0, 0).is_err());
+        assert!(duration(0, -LONGEST - 1, 0, 0).is_err());
         for sign in [1, -1] {
             assert!(max.plus(&max, sign).unwrap().is_ok() == (sign == -1));
             assert!(date("2026-01-01").plus(&max, sign).unwrap().is_err());
