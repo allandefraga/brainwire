@@ -617,8 +617,10 @@ pub(super) fn in_transactions(
     let mut began = Instant::now();
     let mut commit = |rows: &[Row]| -> Result<(Vec<Row>, u64), ExecError> {
         let mut again = 0;
+        let turn = Instant::now() + brainwire_store::txn::TURN;
+        let turn = budget.deadline().map_or(turn, |end| turn.min(end));
+        let mut txn = db.begin();
         loop {
-            let mut txn = db.begin();
             if txn.get(Cf::Meta, b"catalog")? != catalog {
                 return Err(ExecError::Conflict);
             }
@@ -632,13 +634,23 @@ pub(super) fn in_transactions(
                 return Ok((done, 0));
             }
             txn.depend(Cf::Meta, b"catalog");
+            // Another writer has these nodes, or changed them: this batch, and only it, runs
+            // again after it.
+            if again < 10 && !txn.claim() {
+                again += 1;
+                txn = txn.restart(turn, &|| budget.check_deadline().is_err());
+                budget.check_deadline()?;
+                continue;
+            }
             match txn.commit().map_err(ExecError::from) {
                 Ok(sequence) => {
                     changes.add(&made);
                     return Ok((done, sequence));
                 }
-                // Another writer was first: this batch, and only it, runs again.
-                Err(ExecError::Conflict) if again < 10 => again += 1,
+                Err(ExecError::Conflict) if again < 10 => {
+                    again += 1;
+                    txn = db.begin();
+                }
                 Err(error) => return Err(error),
             }
         }

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Many clients writing the same nodes wait for each other on the server.** A statement that
+  meets another writer of the same node waits its turn and runs on what that one committed. It used
+  to fail at COMMIT with `Transaction.Outdated`, and the driver slept a second or more. It covers a
+  query on its own and a transaction whose first statement writes. See
+  [writers of the same nodes](docs/transactions.md#writers-of-the-same-nodes).
 - **Large changes in batches:** `CALL { ... } IN TRANSACTIONS OF n ROWS` commits every *n* rows, so
   deleting or updating millions of nodes takes the memory of one batch. `ON ERROR CONTINUE | BREAK
   | FAIL` and `REPORT STATUS` work as in Neo4j. See

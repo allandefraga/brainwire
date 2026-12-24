@@ -554,6 +554,8 @@ pub struct QueryTransaction<'db> {
     read_only: bool,
     /// The transaction of one query sent without BEGIN: it may commit in batches.
     autocommit: bool,
+    /// A first statement that writes waits for others that write the same nodes.
+    takes_turns: bool,
     /// No RUN executed yet.
     fresh: bool,
     /// Names the text of the current RUN among the heavy ones.
@@ -605,6 +607,7 @@ impl<'db> QueryTransaction<'db> {
             cancellation: None,
             read_only: false,
             autocommit: false,
+            takes_turns: false,
             fresh: true,
             text: 0,
             kind: "r",
@@ -714,6 +717,16 @@ impl<'db> QueryTransaction<'db> {
     /// commit parts of it.
     pub fn autocommit(mut self) -> Self {
         self.autocommit = true;
+        self
+    }
+
+    /// Writers of the same nodes take turns. If the first statement of this transaction meets
+    /// one that did not finish, or that committed since this began, it waits (at most
+    /// [`brainwire_store::txn::TURN`]) and runs again on a fresh snapshot before it is answered.
+    /// Whoever begins this way reads the graph as of its first statement, not of its beginning,
+    /// and should end soon after it: others wait.
+    pub fn taking_turns(mut self) -> Self {
+        self.takes_turns = true;
         self
     }
 
@@ -1274,6 +1287,17 @@ impl<'db> QueryTransaction<'db> {
                 .deep_clauses()
                 .iter()
                 .any(|clause| clause.writes() || matches!(clause, Clause::Call { .. }));
+        // Nothing outside the transaction happens in it, so it may run more than once.
+        let takes_turns = first
+            && self.takes_turns
+            && !self.replicated_mode
+            && run.is_none()
+            && !query
+                .deep_clauses()
+                .iter()
+                .any(|clause| matches!(clause, Clause::Call { .. }) || batched(clause));
+        // Until when it may wait for its turn, and run.
+        let mut ends = None;
         let reservation = self.reservation.clone().expect("active transaction");
         reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
         let until = std::time::Instant::now() + reservation.patience();
@@ -1281,6 +1305,7 @@ impl<'db> QueryTransaction<'db> {
             self.cancellation
                 .as_ref()
                 .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire))
+                || reservation.is_gone()
         };
         let result = loop {
             if let Err(error) = reservation.wait_turn(until, &cancelled) {
@@ -1323,10 +1348,45 @@ impl<'db> QueryTransaction<'db> {
                         )
                     }),
             };
-            if !reservation.start_again(until) {
+            if reservation.start_again(until) {
+                continue;
+            }
+            if !takes_turns || !matches!(result, Ok((_, true))) {
                 break result;
             }
+            let txn = self.txn.as_mut().expect("active transaction");
+            txn.depend(Cf::Meta, b"catalog");
+            if txn.claim() {
+                break result;
+            }
+            let now = std::time::Instant::now();
+            let (turn, end) = *ends.get_or_insert_with(|| {
+                let end = limits.timeout.and_then(|timeout| now.checked_add(timeout));
+                let turn = now + brainwire_store::txn::TURN;
+                (end.map_or(turn, |end| turn.min(end)), end)
+            });
+            if now >= turn {
+                // Answered all the same: COMMIT says whether it lost.
+                break result;
+            }
+            // Nobody saw this result, and what it read is old or about to be.
+            drop(result);
+            reservation.release_kept();
+            let txn = self.txn.take().expect("active transaction");
+            let txn = self.txn.insert(txn.restart(turn, &cancelled));
+            if cancelled() || end.is_some_and(|end| std::time::Instant::now() >= end) {
+                break Err(ExecError::TimedOut);
+            }
+            limits.timeout =
+                end.map(|end| end.saturating_duration_since(std::time::Instant::now()));
+            match load_catalog(txn) {
+                Ok(catalog) => self.catalog = catalog,
+                Err(error) => break Err(error),
+            }
         };
+        if let Some(txn) = &mut self.txn {
+            txn.answered();
+        }
         let whole = reservation.end_run(result.is_ok());
         let result = result.and_then(|output| whole.map(|()| output));
         drop(reservation);
