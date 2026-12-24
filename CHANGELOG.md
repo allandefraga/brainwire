@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A bulk load of any size runs in the memory of its budget.** A `db.bulk.*` session and
+  `vgraph materialize` kept every node key, and every end node found in the database, in memory,
+  and refused a load whose keys or sorted runs did not fit. They now look keys up on disk through a
+  cache of fixed size and merge their runs, so size costs disk and time only. `db.bulk.begin`
+  returns `boundedMemory: true` for a client to know, and `db.bulk.status` shows `scratchBytes`.
+  See [any size in bounded memory](docs/online-bulk-load.md#any-size-in-bounded-memory).
+- **Several connections can feed one bulk session at once,** and publish keeps the database in
+  service while it merges. The node and relationship counts stay exact after a publish, so nothing
+  is recounted.
 - **Create and drop graphs while the server runs:** `CREATE DATABASE`, `DROP DATABASE` and
   `SHOW DATABASES`. A grant such as `"customer_*": "write"` covers graphs made later, and a policy
   holds up to 1,024 principals, not 64. `brainwire db create` opens only what it needs, so the

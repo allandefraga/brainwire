@@ -14,12 +14,12 @@ writes.
 
 | Call | Does | Yields |
 | --- | --- | --- |
-| `db.bulk.begin(labels, rels, budgetBytes?)` | opens a session for these labels and relationship types. `budgetBytes` caps the memory of the load (default 1 GiB, at most 16 GiB) | `session` |
+| `db.bulk.begin(labels, rels, budgetBytes?)` | opens a session for these labels and relationship types. `budgetBytes` caps the memory of the load, whatever its size (default 1 GiB, from 1 MiB to 16 GiB) | `session, boundedMemory` |
 | `db.bulk.nodes(session, label, rows)` | adds nodes. Each row is `{key, props, acl?, repeated?}`; `acl` is spelled as in `db.setNodeAcls` (`allow`, `deny`, `connectorIds`, `sources`, `sourceTable`) | `accepted` |
 | `db.bulk.edges(session, rel, srcLabel, dstLabel, rows)` | adds relationships. Each row is `{src, dst, props?, repeated?}`, with the keys of the end nodes. An end node may be in this load or already in the database | `accepted, missing, missingIndex` |
 | `db.bulk.publish(session)` | writes everything to the database and ends the session | `nodes, edges, millis` |
 | `db.bulk.abort(session)` | drops the session and its scratch files; nothing was written | `session` |
-| `db.bulk.status()` | the sessions of this database | `session, database, labels, rels, rows, heldBytes, idleSeconds` |
+| `db.bulk.status()` | the sessions of this database | `session, database, labels, rels, rows, heldBytes, idleSeconds, scratchBytes` |
 
 An edge whose end node does not exist is skipped, as the transactional path
 does. `missing` counts them and `missingIndex` lists their positions in the
@@ -67,8 +67,12 @@ CALL db.bulk.publish('b7f3...');
 // nodes 4, edges 2, millis ...
 ```
 
-Send rows in batches of a few thousand. Calls on one session run one at a
-time.
+Send rows in batches of a few thousand. Several connections can send to one
+session at once: the server checks the rows and looks up their end nodes side by
+side, and only adding a batch takes turns. Send the nodes first, wait for those
+calls to end, then send the relationships: an end node must be there before the
+row that names it. Rows of one repeated key must come from one connection, or
+the last one to arrive wins.
 
 ```mermaid
 sequenceDiagram
@@ -128,10 +132,61 @@ waits for work already running on it to finish, ingests, and puts it back.
 An unexpected error during the write reopens the database from disk before it
 serves again.
 
+## Any size in bounded memory
+
+A session holds no key in memory, so its size has no limit of its own: the number
+of nodes and relationships changes the time and the disk it takes, not
+`budgetBytes`. `begin` says so with `boundedMemory: true`. A server before 0.46
+has no such column, keeps about 40 bytes per node and 96 bytes per end node it
+finds in the database, and refuses the load once they fill the budget.
+
+A client that must work with both versions calls `begin` without `YIELD` and looks
+for `boundedMemory` in the row. With it, any rule of its own about what fits in the
+budget can go. (`YIELD session, boundedMemory` is an error on an older server.)
+
+```mermaid
+flowchart LR
+  R[rows] --> C["check and encode"]
+  C --> L{"end nodes"}
+  L -->|"found lately"| K["cache of ids,<br/>fixed size"]
+  L -->|"in the database"| D[(database)]
+  L -->|"in this load"| X[("key index<br/>on disk")]
+  C --> B["buffers"]
+  B -->|"budget reached"| S[("sorted runs<br/>on disk")]
+  S -->|"publish"| M["merge: finds a key<br/>given twice"]
+  M --> P["ingest, one commit"]
+```
+
+**Memory.** The budget is split between the row buffers, the cache of ids and the
+key index. Beside it, the server uses its usual block cache to read end nodes, and
+the batches being read. A larger budget makes a load faster, not possible: more end
+nodes come from the cache, and there are fewer runs to merge.
+
+**Disk.** Rows wait in `bulk-load.tmp/` inside the database's directory, compressed
+as they will be stored. Have free, beside the final size of the load:
+
+| For | Free space |
+| --- | --- |
+| merging | the largest part of the load once more, usually the outgoing relationships with their properties |
+| a session that loads nodes and relationships between them | about 40 bytes plus the key per node |
+| `repeated: true` rows | those rows once more |
+
+`db.bulk.status()` shows the current use as `scratchBytes`. The load stops with a
+"disk" error before it would take the space the server
+[keeps in reserve](durability.md#disk), and its files are removed. Nothing was
+written to the database.
+
+**Time.** What costs most is finding end nodes that are not in the cache: each is a
+read of the database or of the key index. Send relationships from several
+connections, and with a larger `budgetBytes` if the machine has the memory.
+Publish merges the runs with the database still in service, then takes it out of
+service only to ingest the files, which takes about the same time for any size.
+
 ## Limits
 
-- Memory: the load keeps its keys in memory up to `budgetBytes` (default
-  1 GiB, at most 16 GiB). A call that would exceed it fails. Split the load
-  into several sessions or raise the budget.
 - Rows are held until `publish`, so nothing is visible to queries before it.
 - Sessions live in memory of the server: a restart drops open sessions.
+- One failed write to the scratch directory ends the session: its rows are lost,
+  so it cannot publish.
+- If more than a million nodes of the labels a relationship type joins are deleted
+  during a session that uses stored end nodes, publish refuses.

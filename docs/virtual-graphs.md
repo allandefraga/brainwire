@@ -695,22 +695,21 @@ stdout:
 
 `mode` is `bulk` for a first load through the bulk loader and `transactional`
 otherwise. `--no-bulk` forces transactions. `--bulk-memory` (default `1GiB`) is
-the loader's budget for its sort buffers and its map from source keys to node ids;
-past it, buffers are written to disk as sorted runs. The loader declines, and the
-run starts over through transactions with the reason in `bulk_fallback`, when the
-key maps (about 40 bytes per node, whatever the key's length) leave the buffers less than
-6/32 of the budget, when one family would need more than 32 sorted runs, when a mapped label declares a full-text
-index, when the store keeps relationship indexes, a request ledger or is a quorum
-store, or when a mapped label already holds nodes. Nothing is written before it
+the loader's budget, for a load of any size: past it, rows are written to disk as
+sorted runs, and merged at the end (see
+[memory and disk](online-bulk-load.md#any-size-in-bounded-memory)). The loader
+declines, and the run starts over through transactions with the reason in
+`bulk_fallback`, when a mapped label declares a full-text index, when the store keeps
+a request ledger or is a quorum store, or when a mapped label already holds nodes. Nothing is written before it
 declines.
 
 **Bulk load details.** Node ids are the ones the store's allocator would hand out
 for the same rows in the same order, and the id counters move past them in the
-publishing commit, so later writes never reuse an id. A key that repeats in the
-source merges row by row in memory, as consecutive transactions would (last write
-wins). Sort buffers spill as SST files into `bulk-load.tmp/` inside the store;
-RocksDB ingests every run of a family in one call (the runs' key ranges may
-overlap; no key is written twice) and the commit sequence advances once. The
+publishing commit, so later writes never reuse an id. The rows of a key that repeats in the
+source are merged in order, as consecutive transactions would (last write
+wins). Rows spill as sorted SST files into `bulk-load.tmp/` inside the store and are
+merged there into files that do not overlap;
+RocksDB ingests the files of a family in one call and the commit sequence advances once. The
 publish needs the store to itself, so no reader or writer of the same process is
 open across it. A load that stops before the ingest leaves the store unchanged;
 its scratch files are removed at the next open. During the ingest the store
@@ -838,8 +837,8 @@ are rewritten every run, last write wins. Change detection uses DuckDB's
 million node rows and 145 MB per million edge rows, plus the same again while a
 run writes the next state.
 
-The bulk loader keeps a key map in memory and stages sorted runs on disk. A
-smaller bulk-memory budget may need more runs. Budget for DuckDB, RocksDB and
+The bulk loader stages sorted runs on disk and works in its bulk-memory budget
+whatever the number of rows. Budget for DuckDB, RocksDB and
 the temporary files on the same host when planning a materialization.
 
 **Guarantees.**
