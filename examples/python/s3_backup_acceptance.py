@@ -8,6 +8,7 @@ older and the newer backup and compares `brainwire db check` and row counts.
 Every container and volume is named s3b-* and removed at the end.
 """
 import argparse
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 import boto3
 from botocore.config import Config
@@ -115,7 +117,7 @@ def run(args):
 
         for graph in ("alpha", "beta"):
             load(driver, graph, args.nodes, args.nodes + 3000)
-        # Kill a backup after the lock and some objects exist, before any manifest of it.
+        # Kill a backup that holds the lock and a local checkpoint, before its manifest.
         before = {g: len(backups(g)) for g in ("alpha", "beta")}
         proc = subprocess.Popen([sys.executable, "-m", "examples.python.s3_backup", "--endpoint", endpoint,
                                  "backup", "--uri", bolt, "--checkpoint-root", str(checkpoints),
@@ -123,22 +125,45 @@ def run(args):
         killed = None
         while proc.poll() is None and killed is None:
             for graph in ("alpha", "beta"):
-                if s3.list_objects_v2(Bucket="backups", Prefix=f"prod/{graph}/lock").get("KeyCount") \
+                if os.listdir(checkpoints) \
+                        and s3.list_objects_v2(Bucket="backups", Prefix=f"prod/{graph}/lock").get("KeyCount") \
                         and len(backups(graph)) == before[graph]:
                     proc.kill()
                     killed = graph
                     break
         proc.wait()
         report["killed_mid_backup"] = killed
-        # SIGKILL skips the cleanup: the operator removes the leftover local checkpoint.
+        # SIGKILL skips the cleanup: the next run of the graph removes what it left.
         report["leftover_local_checkpoints"] = len(os.listdir(checkpoints))
-        for leftover in checkpoints.iterdir():
-            shutil.rmtree(leftover)
         if killed:
             assert len(backups(killed)) == before[killed]
-            # a crash leaves the lock for 24 h; the operator removes it to go on sooner
-            s3.delete_object(Bucket="backups", Key=f"prod/{killed}/lock")
+            held = cli("backup", "--uri", bolt, "--checkpoint-root", str(checkpoints), "--graph", killed,
+                       "s3://backups/prod", check=False)
+            assert held.returncode == 1 and "holds the lock" in held.stdout, held
+            # An hour later the lock is stale and the next run takes it over; here the hour is zero.
+            with patch.object(s3_backup, "STALE_LOCK", timedelta(0)):
+                with s3_backup.Lock(s3, "backups", f"prod/{killed}/") as lock:
+                    lock.check()
+                    try:
+                        s3.put_object(Bucket="backups", Key=f"prod/{killed}/lock", Body=b"x", IfMatch='"0"')
+                    except s3.exceptions.ClientError as exc:
+                        assert exc.response["ResponseMetadata"]["HTTPStatusCode"] == 412, exc
+                    else:
+                        raise AssertionError("the store ignores If-Match")
+            report["stale_lock_taken_over"] = True
         second = backup()
+        assert os.listdir(checkpoints) == [], "the dead run's checkpoint must be gone"
+        # A file large enough to go up in parts.
+        large = root / "large"
+        large.mkdir()
+        (large / "CURRENT").write_bytes(b"MANIFEST-000001\n")
+        with (large / "000001.sst").open("wb") as out:
+            for _ in range(200):
+                out.write(os.urandom(1 << 20))
+        cli("upload", str(large), "s3://backups/large/g")
+        cli("restore", "s3://backups/large/g", str(root / "large-back"))
+        assert (root / "large-back" / "000001.sst").read_bytes() == (large / "000001.sst").read_bytes()
+        report["parts_mib"] = 200
         rows_at["second"] = {g: count(driver, g) for g in ("alpha", "beta")}
         report["second"] = {g: [r["files"], r["bytes"], r["uploaded_files"], r["uploaded_bytes"], r["seconds"]]
                             for g, r in second.items() if "files" in r}

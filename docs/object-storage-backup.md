@@ -14,8 +14,8 @@ python -m pip install 'boto3>=1.36,<2' neo4j
 A checkpoint is a set of files, and RocksDB never changes a file once it is written. The helper
 stores each distinct file once, named by its SHA-256, and a backup is a small manifest listing the
 files it needs. A daily backup therefore sends only the files created since the last one, and a
-graph larger than the machine's spare disk or any per-file limit still works: nothing is copied
-to a second local directory, and a file above 5 GB goes up in parts.
+graph of any size fits: nothing is copied to a second local directory when the checkpoint root is
+on the disk of the data (the files are hard links), and a large file goes up in parts.
 
 ```mermaid
 flowchart LR
@@ -46,7 +46,8 @@ It backs up every graph that `SHOW DATABASES` lists, or only those named with `-
 graph it checkpoints, uploads, writes the manifest, removes its local checkpoint and, with
 `--keep N`, prunes. One graph failing does not stop the others. It prints one JSON line per graph
 with the bytes sent and the bytes in the backup, and exits 1 if any graph failed. A virtual graph
-has no store to copy and is skipped, with a line that says so.
+has no store to copy and is skipped, with a line that says so: keep its mapping file yourself. The
+same goes for the server's configuration and access policy.
 
 To upload a checkpoint you already made, use `upload CHECKPOINT_DIR s3://graph-backups/prod/GRAPH`.
 
@@ -85,17 +86,19 @@ remaining manifest cannot be read, it deletes nothing. `--keep` is at least 1.
 
 Backup and prune of a graph take a `lock` object in turn, so a prune never removes a file that a
 running backup counts on. The helper checks that the lock is still its own before writing a
-manifest and before each batch of deletes, and stops otherwise. A lock older than 24 hours, by
-the store's clock, may be replaced. If a run is killed, the lock stays until then: delete the
-`lock` object to go on sooner, and delete any leftover `s3b-*` directory in the checkpoint root.
+manifest and before each batch of deletes, and stops otherwise. A running helper renews the lock
+every five minutes. A run that is killed does not, so the next run takes the lock over once it is
+an hour old, by the store's clock, and removes the local `s3b-*` checkpoint the dead run left. To
+go on sooner, delete the `lock` object.
 
 ## What the bucket needs
 
 - A private bucket with S3 conditional writes (`If-None-Match` and `If-Match` on PUT), SHA-256
   checksums, multipart upload and listing by prefix. MinIO was tested; AWS S3 and TLS to a remote
   endpoint were not. Use an HTTPS endpoint; plain HTTP works only on a numeric loopback address.
-- Read, write and list for `backup`, `status` and `restore`. Only `prune` needs delete: give it
-  separate credentials.
+- `status` and `restore` need read and list. `backup` also writes, and deletes only the `lock`
+  object. `prune` (and `backup --keep`) deletes backups and files: run it with separate
+  credentials, or keep deleted versions for a while on the bucket.
 - Treat bucket access as access to the full graph, including visibility metadata. Turn on
   encryption.
 

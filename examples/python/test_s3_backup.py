@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -71,7 +72,7 @@ class S3:
         data = self.objects[Key]
         if self.after_get:
             self.after_get(Key)
-        return {"Body": io.BytesIO(data), "ContentLength": len(data)}
+        return {"Body": io.BytesIO(data), "ContentLength": len(data), "ETag": hashlib.md5(data).hexdigest()}
 
     def head_object(self, *, Bucket, Key):
         if Key not in self.objects:
@@ -190,6 +191,21 @@ class S3BackupTests(Base):
         self.remote.when[ROOT + "lock"] -= timedelta(hours=25)
         self.assertEqual(self.backup()["files"], 3)
         self.assertEqual(self.remote.keys("lock"), [])
+
+    def test_a_live_run_renews_its_lock_and_never_one_that_was_taken(self):
+        key = ROOT + "lock"
+        with patch.object(s3_backup, "RENEW", 0.01), s3_backup.Lock(self.remote, "b", ROOT) as lock:
+            self.remote.when[key] -= timedelta(minutes=59)
+            deadline = time.monotonic() + 5
+            while self.remote.now() - self.remote.when[key] > timedelta(minutes=1):
+                self.assertLess(time.monotonic(), deadline, "the lock was not renewed")
+                time.sleep(0.01)
+            self.remote.objects[key] = b"someone else"
+            lock.thread.join(5)
+            self.assertFalse(lock.thread.is_alive())
+            with self.assertRaisesRegex(RuntimeError, "lost the lock"):
+                lock.check()
+        self.assertEqual(self.remote.objects[key], b"someone else")
 
     def test_prune_keeps_shared_objects_and_deletes_the_rest(self):
         self.backup()
@@ -366,12 +382,14 @@ class BackupAllTests(Base):
             if client.database == "broken":
                 raise RuntimeError("checkpoint refused")
             if client.database == "lake":
-                raise RuntimeError("a virtual graph has no store")
+                raise RuntimeError("CALL is not supported: only catalog procedures run on a virtual graph (db.schema)")
+            if client.database == "virtual_sales":
+                raise RuntimeError("virtual_sales: disk full")
             made.append(self.root / name)
             checkpoint(self.root, name, self.files)
             return {"graph": client.database, "name": name, "sequence": "7"}
 
-        driver = FakeDriver(["broken", "lake", "good", "also"])
+        driver = FakeDriver(["broken", "lake", "virtual_sales", "good", "also"])
         with patch("neo4j.GraphDatabase.driver", lambda *a, **k: driver), \
                 patch.object(GraphClient, "checkpoint", make), \
                 patch.object(s3_backup, "bolt_auth", lambda: None):
@@ -379,6 +397,7 @@ class BackupAllTests(Base):
         by_graph = {row["graph"]: row for row in rows}
         self.assertIn("checkpoint refused", by_graph["broken"]["error"])
         self.assertIn("virtual", by_graph["lake"]["skipped"])
+        self.assertIn("disk full", by_graph["virtual_sales"]["error"])  # its name is no reason to skip it
         self.assertEqual(by_graph["good"]["files"], 3)
         self.assertEqual(by_graph["also"]["uploaded_files"], 3)  # objects are kept per graph
         self.assertEqual(len(self.remote.keys("p/also/backups/")), 1)
@@ -399,6 +418,32 @@ class BackupAllTests(Base):
             (row,) = s3_backup.backup_all(self.remote, "bolt://127.0.0.1:7687", "s3://example-bucket/p", self.root)
         self.assertIn("injected", row["error"])
         self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_run_removes_the_checkpoint_a_dead_one_left_and_no_other(self):
+        from brainwire.client import GraphClient
+
+        def make(client, name):
+            left.append(name)
+            checkpoint(self.root, name, self.files)
+            return {"name": name}
+
+        def run():
+            return s3_backup.backup_all(self.remote, "bolt://127.0.0.1:7687", "s3://example-bucket/p", self.root)
+
+        left = []
+        with patch("neo4j.GraphDatabase.driver", lambda *a, **k: FakeDriver(["g"])), \
+                patch.object(GraphClient, "checkpoint", make), \
+                patch.object(s3_backup, "bolt_auth", lambda: None):
+            run()
+            checkpoint(self.root, left[0], self.files)  # as after a SIGKILL
+            checkpoint(self.root, "s3b-" + "0" * 16 + "-1234abcd", self.files)  # of another target
+            checkpoint(self.root, "nightly", self.files)
+            self.remote.put_object(Bucket="b", Key="p/g/lock", Body=b"a live run")
+            self.assertIn("holds the lock", run()[0]["error"])
+            self.assertEqual(len(os.listdir(self.root)), 3)  # the lock's owner may be using it
+            self.remote.delete_object(Bucket="b", Key="p/g/lock")
+            self.assertEqual(run()[0]["files"], 3)
+        self.assertEqual(sorted(os.listdir(self.root)), ["nightly", "s3b-" + "0" * 16 + "-1234abcd"])
 
 
 if __name__ == "__main__":
