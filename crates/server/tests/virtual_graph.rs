@@ -1233,3 +1233,106 @@ fn an_invalid_definition_does_not_break_the_valid_ones() {
     let failure = bolt.read("legacy", "MATCH (n) RETURN n").unwrap_err();
     assert_eq!(code(&failure), "Neo.ClientError.Database.DatabaseNotFound");
 }
+
+/// What `property_scope` and `denied_tables` hide is in no message of a stored graph, and a
+/// virtual graph, which cannot apply them, refuses the transaction.
+#[test]
+fn a_delegated_property_scope_hides_over_bolt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    create_graph(root, "shop", false);
+    ok(run(root, &["db", "create", "stored"]));
+    {
+        let (_server, address) = serve(root, &[]);
+        let mut bolt = Bolt::connect(&address, None);
+        for q in [
+            "CREATE (a:P {entity_id:'a', name:'shown', phone:'secret', title:'secret', title_from:'hr'})\
+             -[:KNOWS {since:'shown', note:'secret', acl_sources:['CRM','erp']}]->\
+             (b:P {entity_id:'b', name:'shown', phone:'secret'})\
+             -[:KNOWS {note:'secret', acl_sources:['erp','hr']}]->(:P {entity_id:'c', name:'secret'})",
+            "CALL db.setNodeAcls([\
+             {label:'P', entityId:'a', allow:['user:a'], sources:['crm','erp']},\
+             {label:'P', entityId:'b', allow:['user:a'], sources:['CRM','erp']},\
+             {label:'P', entityId:'c', allow:['user:a'], sources:['erp','hr']}]) \
+             YIELD updated RETURN updated",
+        ] {
+            bolt.read("stored", q).unwrap_or_else(|e| panic!("{q}: {e:?}"));
+        }
+        // The server says it knows the two fields.
+        let known = bolt
+            .read(
+                "stored",
+                "CALL dbms.components() YIELD name, versions RETURN name, versions",
+            )
+            .unwrap();
+        assert_eq!(known[1][0], PackValue::String("Read visibility".into()));
+        assert!(format!("{:?}", known[1][1]).contains("property_scope"));
+    }
+    std::fs::write(
+        root.join("policy.json"),
+        r#"{"principals":[{"id":"delegate","token_sha256":"ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb","graphs":{"shop":"read","stored":"read"},"instance_admin":false,"visibility_delegate":true}]}"#,
+    )
+    .unwrap();
+    let auth = root.join("policy.json").display().to_string();
+    let (_server, address) = serve(root, &[("BRAINWIRE_SERVER_AUTH_FILE", auth)]);
+    let text = |s: &str| PackValue::String(s.into());
+    let list = |s: &str| PackValue::List(vec![PackValue::String(s.into())]);
+    let map = |k: &str, v: PackValue| PackValue::Map(vec![(k.into(), v)]);
+    let policy = PackValue::Map(vec![
+        ("principals".into(), list("user:a")),
+        ("denied_tables".into(), list("hr")),
+        (
+            "property_scope".into(),
+            PackValue::Map(vec![
+                ("phone".into(), map("tables", list("crm"))),
+                ("note".into(), map("tables", list("\"crm\""))),
+                ("title".into(), map("writer", text("title_from"))),
+            ]),
+        ),
+    ]);
+    let mut bolt = Bolt::connect(&address, Some("delegate"));
+    bolt.begin("stored", Some(policy.clone()));
+    for q in [
+        "MATCH (n) RETURN n",
+        "MATCH (n) RETURN properties(n), n{.*}, keys(n), [n], {n: n}, n.phone",
+        "MATCH (a)-[r]->(b) RETURN r, a, b, r.note, properties(r)",
+        "MATCH p = (a)-[*]->(b) RETURN p, nodes(p), relationships(p)",
+        "MATCH (a)-[r]->(b) RETURN collect(a), collect(r), collect(b)",
+        "MATCH p = shortestPath((a:P {entity_id:'a'})-[*..3]->(b:P {entity_id:'b'})) RETURN p",
+    ] {
+        let rows = format!("{:?}", bolt.query(q, vec![]).unwrap());
+        assert!(
+            rows.contains("shown") && !rows.contains("secret"),
+            "{q}: {rows}"
+        );
+    }
+    let count = "MATCH (n) WHERE n.phone = 'secret' OR n.title IS NOT NULL RETURN count(n)";
+    assert_eq!(bolt.query(count, vec![]).unwrap(), [[PackValue::Int(0)]]);
+    bolt.commit();
+    // Refused, not ignored.
+    let begin = |policy: PackValue, db: &str| {
+        let mut bolt = Bolt::connect(&address, Some("delegate"));
+        bolt.send(
+            0x11,
+            vec![PackValue::Map(vec![
+                ("db".into(), PackValue::String(db.into())),
+                (
+                    "tx_metadata".into(),
+                    PackValue::Map(vec![("brainwire_visibility".into(), policy)]),
+                ),
+            ])],
+        );
+        let begun = bolt.receive();
+        match begun {
+            PackValue::Struct { tag: 0x7f, .. } => Err(()),
+            _ => bolt
+                .query("MATCH (n) RETURN count(n)", vec![])
+                .map(drop)
+                .map_err(drop),
+        }
+    };
+    assert_eq!(begin(visible_to("user:a"), "shop"), Ok(()));
+    assert_eq!(begin(policy, "shop"), Err(()));
+    let unknown = PackValue::Map(vec![("property_scopes".into(), PackValue::Map(vec![]))]);
+    assert_eq!(begin(unknown, "stored"), Err(()));
+}

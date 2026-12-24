@@ -443,6 +443,9 @@ pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, Exe
         }
     }
     props.extend(record.row.extra);
+    hide_properties(ctx, &mut props, || {
+        node_tables(ctx.txn, id, &mut |bytes| ctx.budget.charge(bytes))
+    })?;
     props.retain(|name, _| !acl_property(name));
     if let Some(shown) = shown_entity_id(record.entity_id) {
         props.insert("entity_id".into(), Value::Str(shown));
@@ -453,6 +456,49 @@ pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, Exe
         props,
         element_id: None,
     })
+}
+
+/// Take out of an element's property map what the reader's property scope hides.
+fn hide_properties<T: std::borrow::Borrow<brainwire_core::acl::ElementTables>>(
+    ctx: &Context<'_, '_>,
+    props: &mut BTreeMap<String, Value>,
+    tables: impl FnOnce() -> Result<T, ExecError>,
+) -> Result<(), ExecError> {
+    let Some(policy) = ctx.visibility.filter(|p| p.property_rules().is_some()) else {
+        return Ok(());
+    };
+    let _scope = ctx.budget.scope();
+    let tables = tables()?;
+    let mut hidden = Vec::new();
+    for name in props.keys() {
+        let writer = |by: &str| Ok(props.get(by).cloned());
+        if property_hidden(policy, name, || Ok::<_, ExecError>(tables.borrow()), writer)? {
+            hidden.push(name.clone());
+        }
+    }
+    for name in hidden {
+        props.remove(&name);
+    }
+    Ok(())
+}
+
+/// Does the reader's property scope hide `name` of stored node `id`? Whoever reads a stored
+/// value or an index entry of a property on another path than this module's asks first.
+pub(super) fn node_property_hidden(
+    ctx: &Context<'_, '_>,
+    id: NodeId,
+    name: &str,
+) -> Result<bool, ExecError> {
+    let Some(policy) = ctx.visibility.filter(|p| p.property_rules().is_some()) else {
+        return Ok(false);
+    };
+    let _scope = ctx.budget.scope();
+    property_hidden(
+        policy,
+        name,
+        || node_tables(ctx.txn, id, &mut |bytes| ctx.budget.charge(bytes)),
+        |writer| stored_node_property(ctx, id, writer).map(Some),
+    )
 }
 
 /// One property, decoded on its own. Reserved `acl_*` names read as null.
@@ -493,6 +539,9 @@ fn shown_entity_id(key: String) -> Option<String> {
 }
 
 fn node_property_value(ctx: &Context<'_, '_>, id: NodeId, name: &str) -> Result<Value, ExecError> {
+    if node_property_hidden(ctx, id, name)? {
+        return Ok(Value::Null);
+    }
     let value = stored_node_property(ctx, id, name)?;
     Ok(match value {
         Value::Str(key) if name == "entity_id" && !super::hybrid::is_virtual(id) => {
@@ -623,16 +672,33 @@ pub(super) fn edge_property(
     }
     let value = {
         let _scope = ctx.budget.scope();
-        let column = ctx
+        let ty = ctx
             .catalog
             .edge_types
             .iter()
-            .find(|t| t.id == edge.edge_type)
-            .and_then(|ty| ty.columns.iter().find(|column| column.name == name))
-            .map(|column| column.id);
+            .find(|t| t.id == edge.edge_type);
         with_edge_row(ctx, edge, |bytes| {
             let bytes = bytes.ok_or_else(|| deleted("relationship"))?;
-            decode_edge_field_with_control(bytes, column, name, |b| ctx.budget.charge(b))
+            let charge = |b| ctx.budget.charge(b);
+            let read = |name: &str| {
+                let column = ty
+                    .and_then(|ty| ty.columns.iter().find(|column| column.name == name))
+                    .map(|column| column.id);
+                decode_edge_field_with_control(bytes, column, name, charge)
+            };
+            let hidden = match ctx.visibility {
+                None => false,
+                Some(policy) => property_hidden(
+                    policy,
+                    name,
+                    || edge_bytes_tables(ctx.catalog, edge.edge_type, bytes, charge),
+                    |writer| read(writer).map(Some),
+                )?,
+            };
+            if hidden {
+                return Ok(Value::Null);
+            }
+            read(name)
         })?
     };
     ctx.budget
@@ -654,6 +720,10 @@ pub(super) fn edge_props(
         return Ok(BTreeMap::new());
     };
     ctx.budget.charge(row.extra.len().saturating_mul(128))?;
+    let tables = ctx
+        .visibility
+        .filter(|p| p.property_rules().is_some())
+        .map(|_| edge_tables(Some(ctx.catalog), edge.edge_type, &row));
     let mut props = BTreeMap::new();
     if let Some(ty) = ctx
         .catalog
@@ -680,6 +750,9 @@ pub(super) fn edge_props(
         }
     }
     props.extend(row.extra);
+    if let Some(tables) = tables {
+        hide_properties(ctx, &mut props, || Ok(tables))?;
+    }
     props.retain(|name, _| !acl_property(name));
     Ok(props)
 }

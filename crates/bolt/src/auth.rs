@@ -38,6 +38,8 @@ pub struct Principal {
     pub visibility_delegate: bool,
 }
 
+// One per session: boxing the principal would save nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessContext {
     Unrestricted,

@@ -1140,10 +1140,19 @@ mod runtime {
             visibility: Option<ReadVisibility>,
             allowed: &dyn Fn(&str) -> bool,
         ) -> HybridTxn {
+            // An attached graph cannot apply every policy (see `VirtualGraph::begin`): to such a
+            // reader it is one it has no access to, and stored-only queries run.
+            let judged = visibility
+                .as_ref()
+                .is_none_or(|v| !v.needs_recorded_writers());
             HybridTxn {
                 attached: Arc::clone(self),
                 visibility,
-                allowed: self.parts.iter().map(|p| allowed(&p.name)).collect(),
+                allowed: self
+                    .parts
+                    .iter()
+                    .map(|p| judged && allowed(&p.name))
+                    .collect(),
                 txns: self.parts.iter().map(|_| None).collect(),
             }
         }

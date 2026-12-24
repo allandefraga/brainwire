@@ -1139,7 +1139,9 @@ fn probe(ctx: &Context<'_, '_>, b: &Boundary, key: &str) -> Result<Vec<NodeId>, 
     if ctx.visibility.is_some() {
         let mut visible = Vec::with_capacity(ids.len());
         for id in ids {
-            if graph::visible(ctx, id)? {
+            if graph::visible(ctx, id)?
+                && !graph::node_property_hidden(ctx, id, b.key.as_deref().unwrap_or("entity_id"))?
+            {
                 visible.push(id);
             }
         }

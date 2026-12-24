@@ -94,8 +94,8 @@ lowercase hex characters. Larger claims are not supported: oversized claims fail
 
 Filtering precedes MATCH predicates, index/primary-key results, counts, both
 traversal endpoints, CSR topology/degrees/PageRank/WCC/SCC and ranking top-K.
-Edges are visible only when both endpoint nodes are visible; independent edge
-ACLs are not implemented. Hidden traversal sources behave as unknown sources.
+Edges are visible only when both endpoint nodes are visible and the tables they
+declare are readable; they have no grants of their own. Hidden traversal sources behave as unknown sources.
 Physical scan caps still bound hidden records. Restricted readers cannot request
 `graph.project.scannedRelationshipCount`, which would reveal hidden edge volume.
 
@@ -181,6 +181,8 @@ flowchart LR
   relationship that declares its tables (`acl_sources` stored, `sources` on a
   virtual edge table or hybrid link) is judged the same way; one that declares
   none follows its endpoints.
+- **Hidden properties.** A property the reader's `property_scope` hides reads as
+  null everywhere, as if it had never been written ([below](#hiding-a-property-by-the-table-that-wrote-it)).
 - **No evaluation on hidden rows.** On virtual graphs a filter that can fail
   runs only on visible rows (`CASE WHEN <visibility>`), whatever plan DuckDB
   picks; plain comparisons keep their pushdown.
@@ -194,10 +196,56 @@ flowchart LR
 - **Fail-closed configuration.** A policy that delegates visibility refuses a
   read-only principal without `node_visibility` (or `legacy_unrestricted`).
 
-Not covered: per-property hiding by table (a node merged from a readable and
-a blocked table shows all its properties, the blocked table's included),
-corpus size and average length in full-text scores, and timing (a restricted
+Not covered: corpus size and average length in full-text scores, and timing (a restricted
 read can take longer when more rows are hidden). `db.labels()` leaves out a
 label whose every table the reader's scope blocks, and `EXPLAIN` hides the
 snapshot sequence from a restricted reader; relationship type and property
 names are still listed.
+
+## Hiding a property by the table that wrote it
+
+A node merged from a readable and a blocked table is visible, with everything the
+blocked table wrote on it. Two more policy fields judge that, on stored graphs:
+
+```json
+{
+  "principals": ["user:ticket-source:alice"],
+  "table_scope": {"names": ["crm.clients"], "allow": false},
+  "denied_tables": ["hr.salaries"],
+  "property_scope": {
+    "phone": {"tables": ["crm.clients"]},
+    "title": {"writer": "title_from"}
+  }
+}
+```
+
+- `property_scope.<property>.tables`: the property is hidden on every node and
+  relationship that came from one of these tables. The tables of a node are its ACL
+  `sources`, those of a relationship its `acl_sources`.
+- `property_scope.<property>.writer`: the name of another property that holds the
+  table that wrote this one. Hidden unless that table is readable.
+- `denied_tables`: hides every node and relationship one of these tables wrote, even
+  when another of its tables is readable. `table_scope` asks for any readable table;
+  this asks for no denied one.
+
+What is not known is hidden. An element with no tables, or with the marker `*`, loses
+every property with a `tables` rule, and is hidden itself while `denied_tables` is not
+empty; so stamp `acl_sources` on relationships before sending either field. Both bind
+`allow_all` and document grants. `entity_id` and `acl_*` cannot be named.
+
+A hidden property is null in filters, sorts, aggregates, `keys()`, `properties()`, maps
+and returned elements, also inside paths and lists. An index, a full-text search and a
+vector search do not find an element by it, and full-text scores are those of a
+collection without that text. Names stay listed in `db.schema` and `db.propertyKeys`.
+
+The list of a rule takes up to 100,000 table names over all properties.
+
+**Check the server first.** `CALL dbms.components()` answers a row `Read visibility`
+whose versions name the fields the server applies. Without it, or without a field,
+do not send it: every version refuses a policy with a field it does not know.
+
+**Virtual graphs** cannot apply these fields. A virtual graph refuses the transaction. In a
+hybrid graph the attached graphs are closed to such a reader, as without a grant, and
+queries over stored data run.
+
+See the [design](design/2026-12-24-property-acl.md).

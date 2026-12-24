@@ -265,6 +265,7 @@ fn phrase_list(
     let word = |word: &&String| Cursor::word(query.index.id, word, Occur::Must);
     let mut cursors: Vec<Cursor<'_>> = distinct.iter().map(word).collect();
     let mut judge = judge(ctx)?;
+    let ruled = ruled_fields(ctx, query);
     let mut list = Vec::new();
     while let Some(node) = cursors[0].head(ctx)? {
         ctx.budget.tick()?;
@@ -285,6 +286,7 @@ fn phrase_list(
         if fields == 0 || !visible(&mut judge, ctx, node)? {
             continue;
         }
+        fields &= !hidden_fields(ctx, &ruled, node)?;
         let mut hits = Vec::new();
         for (field, name) in query.index.fields.iter().enumerate() {
             if fields & (1 << field) == 0 {
@@ -344,6 +346,41 @@ pub(super) fn visible(
     judge.as_mut().map_or(Ok(true), |judge| {
         judge.visible(node, |bytes| ctx.budget.charge(bytes))
     })
+}
+
+/// The fields of the index the reader's property scope may hide, each with its bit.
+fn ruled_fields<'a>(ctx: &Context<'_, '_>, query: &'a Query<'_>) -> Vec<(u16, &'a str)> {
+    let rules = ctx.visibility.and_then(|policy| policy.property_rules());
+    let ruled = |name: &str| rules.is_some_and(|rules| rules.rule(name).is_some());
+    let fields = query.index.fields.iter().enumerate();
+    fields
+        .filter(|(_, name)| ruled(name))
+        .map(|(field, name)| (1 << field, name.as_str()))
+        .collect()
+}
+
+/// The bits of the fields of `node` the reader may not read: their text is not in the
+/// collection it searches, so a term found only there is no hit, scores nothing and excludes
+/// nothing.
+fn hidden_fields(
+    ctx: &Context<'_, '_>,
+    ruled: &[(u16, &str)],
+    node: NodeId,
+) -> Result<u16, ExecError> {
+    let mut hidden = 0;
+    for &(bit, name) in ruled {
+        if graph::node_property_hidden(ctx, node, name)? {
+            hidden |= bit;
+        }
+    }
+    Ok(hidden)
+}
+
+/// The hits of one posting outside the `hidden` fields.
+fn read_hits(value: &[u8], hidden: u16) -> Result<Vec<FieldHit>, ExecError> {
+    let mut hits = decode_posting(value)?;
+    hits.retain(|hit| 1u16.checked_shl(u32::from(hit.field)).unwrap_or(0) & hidden == 0);
+    Ok(hits)
 }
 
 struct Hit {
@@ -410,6 +447,7 @@ pub(super) fn run(
         .collect();
     let mut df = vec![0u64; query.terms.len()];
     let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+    let ruled = ruled_fields(ctx, &query);
     // Pass 1: df per positive term, also for a single term, so every score is
     // final before it enters the heap and ties are exact at the K boundary.
     // ponytail: one extra key scan per single-term query; skip it (scaling by
@@ -429,6 +467,11 @@ pub(super) fn run(
             let _scope = ctx.budget.scope();
             ctx.budget.tick()?;
             let visible = visible(&mut judge, ctx, node)?;
+            let hidden = match visible {
+                true => hidden_fields(ctx, &ruled, node)?,
+                false => 0,
+            };
+            let mut found = false;
             let mut lengths = [None; MAX_FIELDS];
             for &i in &positive {
                 if cursors[i].head(ctx)? != Some(node) {
@@ -438,16 +481,21 @@ pub(super) fn run(
                 if !visible {
                     continue;
                 }
-                df[i] += 1;
                 ctx.budget.charge(value.len().saturating_mul(4))?;
-                for hit in decode_posting(&value)? {
+                let hits = read_hits(&value, hidden)?;
+                if hits.is_empty() {
+                    continue;
+                }
+                found = true;
+                df[i] += 1;
+                for hit in hits {
                     *lengths
                         .get_mut(usize::from(hit.field))
                         .ok_or_else(|| StoreError::Corrupt("invalid fulltext field".into()))? =
                         Some(hit.len);
                 }
             }
-            if visible {
+            if found {
                 stats.documents += 1;
                 for (field, length) in stats.fields.iter_mut().zip(lengths) {
                     if let Some(length) = length {
@@ -491,10 +539,20 @@ pub(super) fn run(
     while let Some(node) = lowest(&mut cursors, &positive, ctx)? {
         let _scope = ctx.budget.scope();
         ctx.budget.tick()?;
+        // Whether the node itself is hidden is asked last, and drops it whatever this says.
+        let hidden = hidden_fields(ctx, &ruled, node)?;
         let mut matched = true;
+        let mut found = false;
         let mut score = 0.0;
         for (i, cursor) in cursors.iter_mut().enumerate() {
-            let present = cursor.seek(ctx, node)?;
+            let mut present = cursor.seek(ctx, node)?;
+            let mut hits = Vec::new();
+            if present && (hidden != 0 || cursor.occur != Occur::MustNot) {
+                let value = cursor.pop().expect("present posting");
+                ctx.budget.charge(value.len().saturating_mul(4))?;
+                hits = read_hits(&value, hidden)?;
+                present = !hits.is_empty();
+            }
             match cursor.occur {
                 Occur::MustNot => matched &= !present,
                 Occur::Must => matched &= present,
@@ -503,17 +561,16 @@ pub(super) fn run(
             if !present || cursor.occur == Occur::MustNot {
                 continue;
             }
-            let value = cursor.pop().expect("present posting");
-            ctx.budget.charge(value.len().saturating_mul(4))?;
+            found = true;
             let mut saturation = 0.0;
-            for hit in decode_posting(&value)? {
+            for hit in hits {
                 let (tf, len) = (f64::from(hit.tf), f64::from(hit.len));
                 let avgdl = avgdl.get(usize::from(hit.field)).copied().unwrap_or(1.0);
                 saturation += tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len / avgdl));
             }
             score += weights[i] * saturation;
         }
-        if !matched {
+        if !matched || !found {
             continue;
         }
         // Later nodes have higher ids, so an equal score loses the tie.

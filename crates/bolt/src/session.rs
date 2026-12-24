@@ -171,7 +171,7 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         return Err(invalid("brainwire_visibility must be a map"));
     };
     // Validate borrowed input before to_json clones it and collapses duplicate keys.
-    if fields.len() > 8 {
+    if fields.len() > 10 {
         return Err(invalid("brainwire_visibility is not a valid visibility"));
     }
     for (index, (key, value)) in fields.iter().enumerate() {
@@ -180,7 +180,7 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         }
         let valid = match key.as_str() {
             "allow_all" | "deny_all" | "entry_strict" => matches!(value, PackValue::Bool(_)),
-            "allowed_connectors" | "knowledge_grants" | "table_scope"
+            "allowed_connectors" | "knowledge_grants" | "table_scope" | "property_scope"
                 if matches!(value, PackValue::Null) =>
             {
                 true
@@ -195,7 +195,9 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
                     && items.iter().all(|i| matches!(i, PackValue::String(_)))),
                 _ => false,
             })),
-            "principals" | "allowed_connectors" | "open_connectors" | "knowledge_grants" => {
+            "property_scope" => property_scope_shape(value),
+            "principals" | "allowed_connectors" | "open_connectors" | "knowledge_grants"
+            | "denied_tables" => {
                 matches!(value, PackValue::List(items)
                     if items.len() <= brainwire_core::acl::MAX_ACL_ITEMS
                     && items.iter().all(|item| matches!(item, PackValue::String(text)
@@ -216,6 +218,29 @@ fn delegated_visibility(extra: &PackValue) -> Result<Option<ReadVisibility>, Res
         .validate()
         .map_err(|_| invalid("brainwire_visibility is not a valid visibility"))?;
     Ok(Some(visibility))
+}
+
+/// `{property: {tables: [table, ...], writer: property}, ...}`, no name twice (the later of two
+/// would replace the first). Names and sizes are checked when the policy is built.
+fn property_scope_shape(value: &PackValue) -> bool {
+    let PackValue::Map(rules) = value else {
+        return false;
+    };
+    let mut names = std::collections::HashSet::new();
+    rules.len() <= brainwire_core::acl::MAX_ACL_ITEMS
+        && rules.iter().all(|(name, rule)| {
+            names.insert(name)
+                && matches!(rule, PackValue::Map(parts)
+                if !(parts.len() == 2 && parts[0].0 == parts[1].0)
+                && parts.len() <= 2
+                && parts.iter().all(|(key, part)| match key.as_str() {
+                    "tables" => matches!(part, PackValue::List(tables)
+                        if tables.len() <= brainwire_core::acl::MAX_ACL_ITEMS
+                        && tables.iter().all(|t| matches!(t, PackValue::String(_)))),
+                    "writer" => matches!(part, PackValue::String(_)),
+                    _ => false,
+                }))
+        })
 }
 
 fn transaction_timeout(extra: &PackValue) -> Result<Option<Duration>, Response> {
@@ -2625,6 +2650,62 @@ mod delegated_visibility_tests {
             )]),
         ] {
             assert!(delegated_visibility(&extra(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_delegated_property_scope_is_parsed_and_validated() {
+        let text = |s: &str| PackValue::String(s.into());
+        let tables =
+            |t: PackValue| PackValue::Map(vec![("tables".into(), PackValue::List(vec![t]))]);
+        let scoped = |rules| {
+            extra(PackValue::Map(vec![
+                ("allow_all".into(), PackValue::Bool(true)),
+                ("deny_all".into(), PackValue::Bool(false)),
+                ("principals".into(), PackValue::List(vec![])),
+                ("open_connectors".into(), PackValue::List(vec![])),
+                ("entry_strict".into(), PackValue::Bool(false)),
+                ("allowed_connectors".into(), PackValue::Null),
+                ("knowledge_grants".into(), PackValue::Null),
+                ("table_scope".into(), PackValue::Null),
+                (
+                    "denied_tables".into(),
+                    PackValue::List(vec![text("crm.clients")]),
+                ),
+                ("property_scope".into(), rules),
+            ]))
+        };
+        let written = PackValue::Map(vec![("writer".into(), text("title_from"))]);
+        let policy = delegated_visibility(&scoped(PackValue::Map(vec![
+            ("city".into(), tables(text("crm.clients"))),
+            ("title".into(), written.clone()),
+        ])))
+        .unwrap()
+        .unwrap();
+        assert_eq!(policy.denied_tables, ["crm.clients"]);
+        let rules = policy.property_rules().unwrap();
+        assert!(rules.rule("city").is_some() && rules.rule("title").is_some());
+        assert!(delegated_visibility(&scoped(PackValue::Null)).is_ok());
+        for bad in [
+            PackValue::List(vec![]),
+            PackValue::Map(vec![("city".into(), PackValue::Null)]),
+            PackValue::Map(vec![("city".into(), PackValue::Map(vec![]))]),
+            PackValue::Map(vec![("city".into(), tables(PackValue::Int(1)))]),
+            PackValue::Map(vec![("city".into(), tables(text("")))]),
+            PackValue::Map(vec![("entity_id".into(), written.clone())]),
+            PackValue::Map(vec![
+                ("city".into(), tables(text("crm.clients"))),
+                ("city".into(), written.clone()),
+            ]),
+            PackValue::Map(vec![(
+                "city".into(),
+                PackValue::Map(vec![
+                    ("writer".into(), text("a")),
+                    ("writer".into(), text("b")),
+                ]),
+            )]),
+        ] {
+            assert!(delegated_visibility(&scoped(bad)).is_err());
         }
     }
 

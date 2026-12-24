@@ -1,5 +1,9 @@
 //! Private, bounded node ACL metadata and read-visibility policy evaluation.
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Five lists of 5000 entries of 256 bytes each (plus JSON quoting/commas) fit with headroom.
 pub const MAX_ACL_BYTES: usize = 8 * 1024 * 1024;
@@ -29,6 +33,141 @@ pub struct ReadVisibility {
     pub knowledge_grants: Option<Vec<String>>,
     /// The table axis: which source tables the reader may read. `None`: not engaged.
     pub table_scope: Option<TableScope>,
+    /// Tables that hide every node and relationship they wrote, whatever other table wrote it
+    /// too and whatever else grants it. While the list is not empty, an element whose tables
+    /// are not all known is hidden.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub denied_tables: Vec<String>,
+    /// Properties hidden by the table that wrote them; a hidden property reads as null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub property_scope: Option<PropertyScope>,
+}
+
+/// The optional fields of [`ReadVisibility`] a server announces in `dbms.components()`: a
+/// policy that carries one is refused by a server that does not know it.
+pub const POLICY_FEATURES: [&str; 2] = ["denied_tables", "property_scope"];
+
+/// When one property is hidden: the element came from one of `tables` (or its tables are not
+/// all known), or the table its property `writer` names is missing or not readable. Either is
+/// enough.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PropertyRule {
+    pub tables: Vec<String>,
+    pub writer: Option<String>,
+}
+
+/// Property name to [`PropertyRule`], for nodes and relationships of any label or type.
+/// Checked when it is built, and cheap to clone and compare: the read path does both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    try_from = "BTreeMap<String, PropertyRule>",
+    into = "BTreeMap<String, PropertyRule>"
+)]
+pub struct PropertyScope(Arc<Vec<HiddenProperty>>);
+
+/// One rule of a [`PropertyScope`], its tables in [`canonical_table`] form.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HiddenProperty {
+    name: String,
+    tables: BTreeSet<String>,
+    pub writer: Option<String>,
+}
+
+/// Table names of all the rules of one [`PropertyScope`] together.
+pub const MAX_PROPERTY_TABLES: usize = 100_000;
+
+impl TryFrom<BTreeMap<String, PropertyRule>> for PropertyScope {
+    type Error = AclError;
+
+    fn try_from(rules: BTreeMap<String, PropertyRule>) -> Result<Self, AclError> {
+        let mut tables = 0;
+        let mut scope = Vec::with_capacity(rules.len());
+        for (name, rule) in rules {
+            list(&rule.tables)?;
+            tables += rule.tables.len();
+            // `entity_id` is the identity, and `acl_*` reads as null for everyone.
+            let reserved = |name: &str| {
+                name == "entity_id"
+                    || name
+                        .get(..4)
+                        .is_some_and(|start| start.eq_ignore_ascii_case("acl_"))
+            };
+            if !text(&name)
+                || reserved(&name)
+                || rule.writer.as_deref().is_some_and(|w| !text(w))
+                || (rule.tables.is_empty() && rule.writer.is_none())
+                || tables > MAX_PROPERTY_TABLES
+            {
+                return Err(AclError::InvalidPropertyScope);
+            }
+            scope.push(HiddenProperty {
+                name,
+                tables: rule.tables.iter().map(|t| canonical_table(t)).collect(),
+                writer: rule.writer,
+            });
+        }
+        if scope.len() > MAX_ACL_ITEMS {
+            return Err(AclError::InvalidPropertyScope);
+        }
+        Ok(Self(Arc::new(scope)))
+    }
+}
+
+impl From<PropertyScope> for BTreeMap<String, PropertyRule> {
+    fn from(scope: PropertyScope) -> Self {
+        let rule = |rule: &HiddenProperty| PropertyRule {
+            tables: rule.tables.iter().cloned().collect(),
+            writer: rule.writer.clone(),
+        };
+        scope.0.iter().map(|r| (r.name.clone(), rule(r))).collect()
+    }
+}
+
+impl PropertyScope {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The rule of property `name`.
+    pub fn rule(&self, name: &str) -> Option<&HiddenProperty> {
+        // Kept in name order (it was built from a `BTreeMap`).
+        let at = self
+            .0
+            .binary_search_by(|r| r.name.as_str().cmp(name))
+            .ok()?;
+        Some(&self.0[at])
+    }
+}
+
+impl HiddenProperty {
+    /// Whether the tables that wrote an element hide this property of it.
+    pub fn hidden_by(&self, tables: &ElementTables) -> bool {
+        !self.tables.is_empty()
+            && tables
+                .0
+                .as_ref()
+                .is_none_or(|tables| tables.iter().any(|t| self.tables.contains(t)))
+    }
+}
+
+/// The tables that wrote an element, in [`canonical_table`] form; none when not all are known.
+#[derive(Debug)]
+pub struct ElementTables(Option<Vec<String>>);
+
+impl ElementTables {
+    pub fn new(sources: &[String]) -> Self {
+        Self(tables_known(sources).then(|| sources.iter().map(|t| canonical_table(t)).collect()))
+    }
+}
+
+/// Every table that wrote the element is named: it has some, and none is the marker `*`.
+fn tables_known(sources: &[String]) -> bool {
+    !sources.is_empty()
+        && sources.iter().all(|t| {
+            let mut name = canonical_chars(t).peekable();
+            name.peek().is_some() && !name.eq(UNTRACKED_TABLE.chars())
+        })
 }
 
 /// Tables a reader may read, judged on a node's `sources` (its table names, as stored).
@@ -92,6 +231,8 @@ pub enum AclError {
     TooLarge,
     #[error("knowledge grants require knowledge-doc: followed by 64 lowercase hex characters")]
     InvalidGrant,
+    #[error("property_scope maps up to 5000 property names, never entity_id or acl_*, to tables or a writer property")]
+    InvalidPropertyScope,
     #[error("ACL encoding failed: {0}")]
     Encoding(String),
 }
@@ -156,7 +297,7 @@ impl NodeAcl {
 
 impl ReadVisibility {
     pub fn validate(&self) -> Result<(), AclError> {
-        for values in [&self.principals, &self.open_connectors] {
+        for values in [&self.principals, &self.open_connectors, &self.denied_tables] {
             list(values)?;
         }
         if let Some(values) = &self.allowed_connectors {
@@ -174,18 +315,48 @@ impl ReadVisibility {
         Ok(())
     }
 
-    /// The table axis restricts this reader (see [`TableScope`]).
+    /// The table axis restricts this reader (see [`TableScope`] and `denied_tables`).
     pub fn tables_engaged(&self) -> bool {
-        self.table_scope.as_ref().is_some_and(TableScope::engaged)
+        self.table_scope.as_ref().is_some_and(TableScope::engaged) || !self.denied_tables.is_empty()
     }
 
     /// May the node with table names `sources` be read on the table axis? Always, when the
     /// axis is not engaged.
     pub fn reads_tables(&self, sources: &[String]) -> bool {
+        if !self.denied_tables.is_empty() {
+            let denied = |t: &String| {
+                self.denied_tables
+                    .iter()
+                    .any(|d| canonical_chars(d).eq(canonical_chars(t)))
+            };
+            if !tables_known(sources) || sources.iter().any(denied) {
+                return false;
+            }
+        }
         match &self.table_scope {
             Some(scope) if scope.engaged() => scope.reads_any(sources),
             _ => true,
         }
+    }
+
+    /// The property rules, when there are any.
+    pub fn property_rules(&self) -> Option<&PropertyScope> {
+        self.property_scope.as_ref().filter(|s| !s.is_empty())
+    }
+
+    /// The policy judges single properties, or denies tables: only stored elements, whose
+    /// writers are recorded, can be read under it.
+    pub fn needs_recorded_writers(&self) -> bool {
+        self.property_rules().is_some() || !self.denied_tables.is_empty()
+    }
+
+    /// May the reader see what the table an element names as a property's writer wrote? Never
+    /// when it names none.
+    pub fn reads_writer(&self, table: Option<&str>) -> bool {
+        table.is_some_and(|t| {
+            let table = [t.to_owned()];
+            tables_known(&table) && self.reads_tables(&table)
+        })
     }
 
     /// True when [`Self::is_visible`] holds for every node whatever its ACL:
@@ -196,6 +367,7 @@ impl ReadVisibility {
             && !self.deny_all
             && self.knowledge_grants.is_none()
             && !self.tables_engaged()
+            && self.property_rules().is_none()
     }
 
     /// A matching deny takes precedence over every positive grant.
@@ -275,6 +447,93 @@ mod tests {
         policy.deny_all = true;
         assert!(!policy.sees_everything());
         assert!(!ReadVisibility::default().sees_everything());
+    }
+
+    #[test]
+    fn a_denied_table_hides_what_it_touched_and_what_is_not_known() {
+        let acl = |sources: &[&str]| NodeAcl {
+            sources: values(sources),
+            ..NodeAcl::default()
+        };
+        let policy = ReadVisibility {
+            allow_all: true,
+            denied_tables: values(&["crm.clients"]),
+            ..Default::default()
+        };
+        assert!(policy.validate().is_ok());
+        assert!(policy.tables_engaged() && !policy.sees_everything());
+        assert!(policy.is_visible(Some(&acl(&["erp.orders"])), false));
+        for hidden in [
+            &["crm.clients"][..],
+            &["erp.orders", "\"CRM\"/Clients"],
+            &["erp.orders", "*"],
+            &["erp.orders", " "],
+            &[],
+        ] {
+            assert!(!policy.is_visible(Some(&acl(hidden)), false), "{hidden:?}");
+        }
+        assert!(!policy.is_visible(None, false));
+        // Beside a table scope, a readable table does not lift the deny.
+        let both = ReadVisibility {
+            table_scope: Some(TableScope {
+                names: values(&["erp.orders", "crm.clients"]),
+                allow: true,
+            }),
+            ..policy
+        };
+        assert!(both.is_visible(Some(&acl(&["erp.orders"])), false));
+        assert!(!both.is_visible(Some(&acl(&["erp.orders", "crm.clients"])), false));
+    }
+
+    #[test]
+    fn a_property_rule_hides_by_table_and_by_writer() {
+        let policy: ReadVisibility = serde_json::from_str(
+            r#"{"allow_all":true,
+                "table_scope":{"names":["crm.clients"],"allow":false},
+                "property_scope":{
+                    "city":{"tables":["\"CRM\".Clients"]},
+                    "title":{"writer":"title_from"}}}"#,
+        )
+        .unwrap();
+        assert!(!ReadVisibility {
+            table_scope: None,
+            ..policy.clone()
+        }
+        .sees_everything());
+        let scope = policy.property_rules().unwrap();
+        assert!(scope.rule("name").is_none());
+        let (city, title) = (scope.rule("city").unwrap(), scope.rule("title").unwrap());
+        assert_eq!(title.writer.as_deref(), Some("title_from"));
+        let hides = |sources: &[&str], rule: &HiddenProperty| {
+            rule.hidden_by(&ElementTables::new(&values(sources)))
+        };
+        assert!(hides(&["erp.orders", "crm.clients"], city));
+        assert!(!hides(&["erp.orders"], city));
+        // What wrote the element is not all known.
+        assert!(hides(&["erp.orders", "*"], city) && hides(&[], city));
+        assert!(!hides(&["crm.clients"], title) && !hides(&[], title));
+        assert!(policy.reads_writer(Some("erp.orders")));
+        for writer in [None, Some(""), Some("*"), Some("crm/clients")] {
+            assert!(!policy.reads_writer(writer), "{writer:?}");
+        }
+        let text = serde_json::to_string(&policy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReadVisibility>(&text).unwrap(),
+            policy
+        );
+        for refused in [
+            r#"{"entity_id":{"tables":["a"]}}"#,
+            r#"{"ACL_x":{"tables":["a"]}}"#,
+            r#"{"p":{}}"#,
+            r#"{"p":{"tables":[""]}}"#,
+            r#"{"p":{"writer":""}}"#,
+            r#"{"p":{"tables":["a"],"more":1}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PropertyScope>(refused).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

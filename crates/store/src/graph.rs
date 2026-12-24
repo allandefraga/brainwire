@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use brainwire_core::acl::{AclError, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
+use brainwire_core::acl::{AclError, ElementTables, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
 use brainwire_core::codec::{
     decode_row, decode_row_field, encode_row, estimate_row_allocation,
     estimate_row_field_allocation, locate_row_field, Row,
@@ -307,12 +307,25 @@ pub fn sparse_projection_with_visibility_and_control(
                 .ok_or_else(|| StoreError::Corrupt("edge allocation estimate overflow".into()))?;
             reserve(estimate, &mut control)?;
             let record = decode_row(value).map_err(StoreError::from)?;
-            let property = edge_schema
-                .columns
-                .iter()
-                .find(|c| &c.name == name)
-                .and_then(|c| record.columns.get(&c.id))
-                .or_else(|| record.extra.get(name));
+            let stored = |name: &str| {
+                edge_schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == name)
+                    .and_then(|c| record.columns.get(&c.id))
+                    .or_else(|| record.extra.get(name))
+            };
+            // A hidden weight is a missing one.
+            let hidden = match visibility {
+                None => false,
+                Some(policy) => property_hidden::<_, ProjectionError>(
+                    policy,
+                    name,
+                    || Ok(edge_tables(catalog.as_ref(), edge_type, &record)),
+                    |writer| Ok(stored(writer).cloned()),
+                )?,
+            };
+            let property = stored(name).filter(|_| !hidden);
             let number = match property {
                 None => 1.0,
                 Some(Value::Int(v)) => *v as f64,
@@ -1442,6 +1455,64 @@ impl AclDecisions {
         }
         Ok(verdict)
     }
+}
+
+/// Does `policy` hide property `name` of an element? `tables` are the ones that wrote it, and
+/// `writer` reads its property that names the table a value came from.
+pub fn property_hidden<T: std::borrow::Borrow<ElementTables>, E>(
+    policy: &ReadVisibility,
+    name: &str,
+    tables: impl FnOnce() -> Result<T, E>,
+    writer: impl FnOnce(&str) -> Result<Option<Value>, E>,
+) -> Result<bool, E> {
+    let Some(rule) = policy.property_rules().and_then(|rules| rules.rule(name)) else {
+        return Ok(false);
+    };
+    if rule.hidden_by(tables()?.borrow()) {
+        return Ok(true);
+    }
+    let Some(by) = &rule.writer else {
+        return Ok(false);
+    };
+    Ok(!policy.reads_writer(match &writer(by)? {
+        Some(Value::Str(table)) => Some(table),
+        _ => None,
+    }))
+}
+
+/// The tables that wrote node `id`, from its ACL row, for its property rules. Kept per distinct
+/// row and thread, as the verdicts are.
+pub fn node_tables<E: From<StoreError>>(
+    txn: &Txn,
+    id: NodeId,
+    control: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<std::rc::Rc<ElementTables>, E> {
+    txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
+        let key = acl_bytes.unwrap_or_default();
+        if let Some(tables) = NODE_TABLES.with(|kept| kept.borrow().get(key).cloned()) {
+            return Ok(tables);
+        }
+        if let Some(bytes) = acl_bytes {
+            control(estimate_acl_allocation(bytes)?)?;
+        }
+        let acl = acl_bytes.map(decode_node_acl).transpose()?;
+        let sources = acl.map(|acl| acl.sources).unwrap_or_default();
+        let tables = std::rc::Rc::new(ElementTables::new(&sources));
+        NODE_TABLES.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            if kept.len() >= ACL_DECISIONS_MAX {
+                kept.clear();
+            }
+            kept.insert(key.into(), tables.clone());
+        });
+        Ok(tables)
+    })
+}
+
+type KeptTables = std::collections::HashMap<Box<[u8]>, std::rc::Rc<ElementTables>>;
+
+thread_local! {
+    static NODE_TABLES: std::cell::RefCell<KeptTables> = Default::default();
 }
 
 /// Node ids one [`visible_page`] judges.
@@ -2607,8 +2678,8 @@ pub fn decode_edge_field_with_control<E: From<StoreError>>(
 pub const EDGE_SOURCES: &str = "acl_sources";
 
 /// H2: may a reader see relationship `row` of `edge_type` on the table axis? A relationship
-/// that declares `acl_sources` is judged like a node on its `sources` (any table readable);
-/// one that declares none follows its endpoints alone.
+/// that declares `acl_sources` is judged like a node on its `sources` (any table readable, none
+/// denied); one that declares none follows its endpoints alone, unless a table is denied.
 pub fn edge_row_readable(
     catalog: Option<&Catalog>,
     edge_type: EdgeTypeId,
@@ -2618,26 +2689,43 @@ pub fn edge_row_readable(
     if !policy.tables_engaged() {
         return true;
     }
+    match edge_sources(catalog, edge_type, row) {
+        // Nothing says that no denied table wrote it.
+        None => policy.denied_tables.is_empty(),
+        Some(tables) => policy.reads_tables(&tables),
+    }
+}
+
+/// The tables relationship `row` declares in [`EDGE_SOURCES`], or `None` when it declares
+/// none. Anything but a string or a list of them names no table, which no reader may read.
+fn edge_sources(
+    catalog: Option<&Catalog>,
+    edge_type: EdgeTypeId,
+    row: &Row,
+) -> Option<Vec<String>> {
     let declared = catalog
         .and_then(|c| c.edge_types.iter().find(|t| t.id == edge_type))
         .and_then(|t| t.columns.iter().find(|c| c.name == EDGE_SOURCES))
         .and_then(|c| row.columns.get(&c.id))
         .or_else(|| row.extra.get(EDGE_SOURCES));
+    declared_sources(declared)
+}
+
+fn declared_sources(declared: Option<&Value>) -> Option<Vec<String>> {
+    let name = |v: &Value| match v {
+        Value::Str(s) => Some(s.clone()),
+        _ => None,
+    };
     match declared {
-        None | Some(Value::Null) => true,
-        Some(Value::List(items)) => {
-            let tables: Vec<String> = items
+        None | Some(Value::Null) => None,
+        Some(Value::List(items)) => Some(
+            items
                 .iter()
-                .filter_map(|v| match v {
-                    Value::Str(s) => Some(s.clone()),
-                    _ => None,
-                })
-                .collect();
-            // A non-string entry is no table name: fail closed.
-            tables.len() == items.len() && policy.reads_tables(&tables)
-        }
-        Some(Value::Str(s)) => policy.reads_tables(std::slice::from_ref(s)),
-        Some(_) => false,
+                .map(name)
+                .collect::<Option<_>>()
+                .unwrap_or_default(),
+        ),
+        Some(v) => Some(name(v).into_iter().collect()),
     }
 }
 
@@ -2658,10 +2746,34 @@ pub fn edge_bytes_readable<E: From<StoreError>>(
         .map(|c| c.id);
     let located = locate_row_field(bytes, column, EDGE_SOURCES).map_err(StoreError::from)?;
     if located.estimate.is_none() {
-        return Ok(true);
+        return Ok(policy.denied_tables.is_empty());
     }
     let row = decode_edge_row_with_control(bytes, control)?;
     Ok(edge_row_readable(Some(catalog), edge_type, &row, policy))
+}
+
+/// The tables that wrote relationship `row`, for its property rules.
+pub fn edge_tables(catalog: Option<&Catalog>, edge_type: EdgeTypeId, row: &Row) -> ElementTables {
+    ElementTables::new(&edge_sources(catalog, edge_type, row).unwrap_or_default())
+}
+
+/// [`edge_tables`] of an encoded row.
+pub fn edge_bytes_tables<E: From<StoreError>>(
+    catalog: &Catalog,
+    edge_type: EdgeTypeId,
+    bytes: &[u8],
+    control: impl FnMut(usize) -> Result<(), E>,
+) -> Result<ElementTables, E> {
+    let column = catalog
+        .edge_types
+        .iter()
+        .find(|t| t.id == edge_type)
+        .and_then(|t| t.columns.iter().find(|c| c.name == EDGE_SOURCES))
+        .map(|c| c.id);
+    let declared = decode_edge_field_with_control(bytes, column, EDGE_SOURCES, control)?;
+    Ok(ElementTables::new(
+        &declared_sources(Some(&declared)).unwrap_or_default(),
+    ))
 }
 
 /// Stream directional adjacency without copying stored edge property values.
