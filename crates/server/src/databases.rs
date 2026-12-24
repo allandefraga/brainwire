@@ -375,8 +375,7 @@ impl Databases {
                 .collect();
             openers
                 .into_iter()
-                .map(|opener| opener.join().expect("opening a database panicked"))
-                .collect::<Result<(), String>>()
+                .try_for_each(|opener| opener.join().expect("opening a database panicked"))
         })?;
         registry.create(&config.server.default_database)?;
         #[cfg(feature = "virtual-duckdb-engine")]

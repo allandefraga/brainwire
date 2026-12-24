@@ -34,6 +34,7 @@ def run(binary):
             port = listener.getsockname()[1]
         address = f"127.0.0.1:{port}"
         env.update(BRAINWIRE_SERVER_LISTEN=address, BRAINWIRE_SERVER_DATA_DIR=str(root / "store"))
+        env["BRAINWIRE_SERVER_MAX_CONNECTIONS"] = "64"  # few enough to fill below
         (root / "policy.json").write_text(json.dumps(policy))
         (root / "auth.json").write_text(json.dumps(health))
         (root / "auth.json").chmod(0o600)
