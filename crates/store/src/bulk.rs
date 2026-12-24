@@ -55,6 +55,8 @@ const UNDO_BATCH: usize = if cfg!(test) { 64 } else { 4 << 20 };
 const MAX_DELETED: usize = if cfg!(test) { 64 } else { 1 << 20 };
 /// Source-table sets worth keeping per label: with more, the counts drop them all.
 const MAX_SOURCE_SETS: usize = 65;
+/// Least memory a load works with: with less, runs shrink towards one row each.
+const MIN_BUDGET: usize = if cfg!(test) { 4096 } else { 1 << 20 };
 /// Default memory budget of one load.
 pub const DEFAULT_BUDGET: usize = 1 << 30;
 
@@ -546,7 +548,7 @@ impl Database {
     /// relationship type whose source label is outside the load, that walks
     /// the source label's relationships). `publish_bulk` checks again, catalog
     /// included. `budget` bounds the loader's own memory, in
-    /// bytes, whatever the number of rows; what does not fit waits in the scratch directory.
+    /// bytes (at least 1 MiB), whatever the number of rows; what does not fit waits in the scratch directory.
     /// Rows must carry every property (NULL to remove), as a repeated
     /// key merges like consecutive transactional writes.
     pub fn bulk_loader(
@@ -556,7 +558,7 @@ impl Database {
         rels: &[&str],
         budget: usize,
     ) -> Result<BulkLoader, BulkError> {
-        let load = self.begin_bulk(catalog, labels, rels, budget);
+        let load = self.begin_bulk(catalog, labels, rels, budget.max(MIN_BUDGET));
         if load.is_err() {
             self.bulk_watch.disarm();
         }

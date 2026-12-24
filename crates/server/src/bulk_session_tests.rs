@@ -796,7 +796,7 @@ fn a_keyless_pair_sent_twice_without_the_flag_is_refused() {
     assert!(ok(&mut admin, "default", VISITS, &[]).is_empty());
 }
 
-/// Several connections feed one session with a budget far under its rows. A client that calls
+/// Several connections feed one session with the least budget there is, far under its rows. A client that calls
 /// `db.bulk.begin` without YIELD learns that no size is too big for it.
 #[test]
 fn several_connections_feed_one_session_of_any_size() {
@@ -807,7 +807,7 @@ fn several_connections_feed_one_session_of_any_size() {
     let begun = admin
         .run(
             Some("default"),
-            "CALL db.bulk.begin(['Person', 'City'], ['LIVES_IN', 'VISITED'], 65536)",
+            "CALL db.bulk.begin(['Person', 'City'], ['LIVES_IN', 'VISITED'], 1)",
             &map(&[]),
         )
         .unwrap();
@@ -868,7 +868,7 @@ fn several_connections_feed_one_session_of_any_size() {
     };
     let edges = 2 * (PEOPLE - PEOPLE / 100);
     assert_eq!(rows, PEOPLE + PEOPLE / 100 + edges);
-    assert!(held <= 65536 && scratch > 0, "{held} {scratch}");
+    assert!(held <= 1 << 20 && scratch > 0, "{held} {scratch}");
     publish(&mut admin, "default", session).unwrap();
     let found = ok(
         &mut admin,
