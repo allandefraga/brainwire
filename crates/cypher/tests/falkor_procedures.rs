@@ -422,7 +422,7 @@ fn catalog_procedures() {
     // Arity is checked before anything runs.
     assert!(query(&db, "CALL algo.pageRank('P') YIELD node RETURN node")
         .unwrap_err()
-        .contains("2 to 2 arguments"));
+        .contains("takes 2 arguments, got 1"));
     assert!(query(&db, "CALL db.constraints(1) YIELD type RETURN type")
         .unwrap_err()
         .contains("takes no arguments"));

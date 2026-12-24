@@ -131,6 +131,8 @@ pub struct NodePat {
     /// Every label must hold; a node has exactly one label.
     pub labels: Vec<String>,
     pub props: Vec<(String, Expr)>,
+    /// A property map was written, even an empty one: `(n {})`.
+    pub map: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -338,6 +340,11 @@ pub const AGGREGATES: [&str; 10] = [
 ];
 
 impl Expr {
+    /// Whether `test` holds for this expression or one inside it.
+    pub fn any(&self, test: &dyn Fn(&Expr) -> bool) -> bool {
+        test(self) || self.children().into_iter().any(|e| e.any(test))
+    }
+
     /// Whether this expression contains an aggregate (outside nested list scopes).
     pub fn has_aggregate(&self) -> bool {
         match self {

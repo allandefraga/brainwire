@@ -539,7 +539,7 @@ fn wrong_input_is_refused_with_a_reason() {
         ),
         (
             "CALL db.index.vector.queryNodes(1, 1, [1.0]) YIELD node RETURN node".into(),
-            "takes an index name",
+            "indexName must be a string",
         ),
         (
             "CALL db.index.vector.createNodeIndex('v','Doc','embedding',2,'cosine')".into(),
@@ -572,7 +572,7 @@ fn wrong_input_is_refused_with_a_reason() {
         (call("0", "[1.0, 2.0]"), "from 1 to 10000"),
         (call("-1", "[1.0, 2.0]"), "from 1 to 10000"),
         (call("10001", "[1.0, 2.0]"), "from 1 to 10000"),
-        (call("1.5", "[1.0, 2.0]"), "from 1 to 10000"),
+        (call("1.5", "[1.0, 2.0]"), "must be an integer"),
         (call("null", "[1.0, 2.0]"), "from 1 to 10000"),
         (
             call("1", "[1.0]"),

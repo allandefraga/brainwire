@@ -310,7 +310,7 @@ pub(super) fn validate(
         ));
     }
     if crate::procnames::is_falkor(name) {
-        falkor::validate(name, args)?;
+        falkor::validate(name, args, ctx)?;
     } else if name == "db.setNodeAcl" {
         acl_options(args, ctx)?;
     } else if name == "db.setNodeAcls" {

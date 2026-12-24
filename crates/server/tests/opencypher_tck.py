@@ -420,19 +420,27 @@ def label_bare_nodes(query, all_bare):
 # ---------------------------------------------------------------- scenario execution
 def table_rows(step): return step.get("table", [])
 
+PROCEDURE = re.compile(r"there exists a procedure ([\w.]+)\((.*?)\) :: \((.*?)\)")
+
+def procedure(step):
+    """The table of a procedure a scenario declares, as crates/cypher/src/tck.rs reads it."""
+    name, takes, gives = PROCEDURE.match(step["text"]).groups()
+    names = lambda text: [[w.strip().rstrip("?") for w in part.split("::")] for part in text.split(",") if part.strip()]
+    rows = [[to_py(parse_value(c)) for c in row] for row in table_rows(step)[1:]]
+    return {"name": name, "in": names(takes), "out": [n for n, _ in names(gives)], "rows": rows}
+
 def run_scenario(eng, feature, name, steps):
     rec = {"feature": feature, "scenario": name, "status": "fail", "group": "", "query": "", "expected": "", "got": "", "kind": ""}
     text = " ".join(st.get("doc") or st["text"] for st in steps)
     if not re.search(r"\blabels\s*\(|\bREMOVE\s+\w+:|\bSET\s+\w+:", text, re.I):
         all_bare = not scan_types(text)[0]
         steps = [dict(st, doc=label_bare_nodes(st["doc"], all_bare)) if "doc" in st else st for st in steps]
-    setups, main_q, params, procs = [], None, {}, False
+    params = {}
     texts = []
     for st in steps:
         t = st["text"]
         if t.startswith("having executed") or t.startswith("after having executed"): texts.append(st.get("doc", ""))
         if t.startswith("executing query") or t.startswith("executing control query"): texts.append(st.get("doc", "") or t.split(":", 1)[1])
-        if t.startswith("there exists a procedure"): procs = True; rec["needs_proc"] = True
         for r in table_rows(st): texts.extend(r)
     big = "\n".join(texts)
     for st in steps:
@@ -441,6 +449,7 @@ def run_scenario(eng, feature, name, steps):
     labels, rels = scan_types(big)
     writes = bool(re.search(r"\b(CREATE|MERGE)\b", big, re.I)) and bool(labels or rels)
     rec["adapted"] = writes
+    eng.procedures.write_text(json.dumps([procedure(st) for st in steps if "there exists a procedure" in st["text"]]))
     declare_errs = eng.declare(sorted(labels), sorted(rels))
     if declare_errs: rec["declare_errors"] = declare_errs
     eng.reset()
@@ -479,7 +488,7 @@ def run_scenario(eng, feature, name, steps):
                     except Exception: pass
             if setup_fail:
                 rec["setup_error"] = f"{setup_fail[0]!r}: {err_class(setup_fail[1])}: {emsg(setup_fail[1])[:200]}"
-                return finish_setup_fail(rec, setup_fail[1], procs)
+                return finish_setup_fail(rec, setup_fail[1])
             try:
                 before = eng.snapshot() if not control else None
             except Exception as e:
@@ -496,7 +505,7 @@ def run_scenario(eng, feature, name, steps):
             continue
         if t.startswith("the result should be empty"):
             exp = []; ordered = False; mode = "any"; cols = None
-            r = check_rows(rec, cur, None, [], "any", procs)
+            r = check_rows(rec, cur, None, [], "any")
             if r: return r
             continue
         m = re.match(r"the result should be(?:, in (any order|order)| \(ignoring element order for lists\)):?", t)
@@ -505,14 +514,14 @@ def run_scenario(eng, feature, name, steps):
             if "ignoring" in t: mode = "ignore"
             elif m.group(1) == "order": mode = "order"
             else: mode = "any"
-            r = check_rows(rec, cur, rows, None, mode, procs)
+            r = check_rows(rec, cur, rows, None, mode)
             if r: return r
             continue
         m = re.match(r"an? (\w+) should be raised at (compile time|runtime|any time): (\S+)", t)
         if m:
             rec["expected"] = f"{m.group(1)} at {m.group(2)}: {m.group(3)}"
             if setup_fail:
-                return finish_setup_fail(rec, setup_fail[1], procs)
+                return finish_setup_fail(rec, setup_fail[1])
             if cur[0] == "ok":
                 rec.update(group="l", kind="accepted-should-error", got=f"returned {len(cur[2])} row(s): " + show_rows(cur[1], cur[2]))
                 return rec
@@ -542,14 +551,14 @@ def run_scenario(eng, feature, name, steps):
 def show_rows(keys, rows):
     return json.dumps([[show(canon(v)) for v in r] for r in rows][:20])
 
-def finish_setup_fail(rec, e, procs):
+def finish_setup_fail(rec, e):
     msg = emsg(e)[:300]; rec["got"] = f"SETUP {err_class(e)}: {msg}"
     if MODEL_ERR.search(msg): rec.update(group="c", kind="model(setup): " + msg[:80])
     elif UNSUP_ERR.search(msg): rec.update(group="a", kind="unsupported(setup): " + msg[:100])
     else: rec.update(group="b", kind=f"setup rejected valid query ({err_class(e)}): " + msg[:80])
     return rec
 
-def check_rows(rec, cur, table, _, mode, procs):
+def check_rows(rec, cur, table, _, mode):
     """returns rec (failed) or None (ok)"""
     hdr = table[0] if table else []
     exp_rows = []
@@ -561,7 +570,6 @@ def check_rows(rec, cur, table, _, mode, procs):
     if cur[0] == "err":
         e = cur[1]; cls = err_class(e); msg = emsg(e)[:300]
         rec["got"] = f"{cls}: {msg}"
-        if procs and re.search(r"procedure|call", msg, re.I): rec.update(group="a", kind="no way to register test procedure"); return rec
         if MODEL_ERR.search(msg): rec.update(group="c", kind="model: " + msg[:80])
         elif cls in ("SyntaxError",) or UNSUP_ERR.search(msg) and (cls not in ("SemanticError", "TypeError", "ArgumentError", "ArithmeticError") or re.search(r"unsupported|not supported|use a fixed offset|use (its )?ISO|is not a (date|duration|time zone|time|datetime|localtime|localdatetime)", msg, re.I)):
             rec.update(group="a", kind="unsupported: " + msg[:100])
@@ -599,6 +607,8 @@ class Server:
             BRAINWIRE_MEMORY_CACHE="64MiB",
             BRAINWIRE_MEMORY_MEMTABLES="16MiB",
             BRAINWIRE_MEMORY_QUERY="256MiB",
+            # Only a debug build reads it: a release binary fails the scenarios that need one.
+            OPENCYPHER_TCK_PROCEDURES=str(self.root / "procedures.json"),
         )
         schema = self.root / "schema.json"
         schema.write_text(json.dumps({"version": "1", "nodes": [{"label": "TckSeed", "properties": []}], "edges": []}))
@@ -613,6 +623,7 @@ class Server:
         for _ in range(300):
             try:
                 eng = Engine(self.port)
+                eng.procedures = self.root / "procedures.json"
                 eng.run("RETURN 1")
                 return eng
             except Exception:
@@ -651,8 +662,6 @@ def judge(server, eng, rel, name, steps):
         rec["edge_collapse"] = True
     if rec.get("edge_collapse") and rec["group"] == "b" and not rec["kind"].startswith("wrong-error-class"):
         rec.update(group="c", kind="model: one relationship per type between two nodes; was: " + rec["kind"])
-    if rec.get("needs_proc") and rec["group"] != "a":
-        rec.update(status="fail", group="a", kind="needs a user-defined test procedure")
     return rec, eng
 
 

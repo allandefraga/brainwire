@@ -120,6 +120,16 @@
   at start. After `docker update --memory` the server kept refusing by the old one and the
   log did not say why; it now gives the process's memory, the ceiling and the memory
   detected now, and asks for a restart.
+- **Dates have the years -999999999 to 999999999,** as in Neo4j, with a sign before 0000 and
+  after 9999: `date('+12026-01-01')`. It was 0001 to 9999. Durations are as long as the time
+  between any two dates. `date.truncate('millennium', date('0026-06-30'))` is now `0000-01-01`;
+  it was `0001-01-01`.
+- **`CALL` without parentheses takes its arguments from the parameters** of the same names, for
+  `db.createLabel` and the vector and `db.idx.fulltext` searches. An argument of the wrong type
+  for these searches is now a `SyntaxError` naming the argument, before any row is read.
+- **Behaviour change: three mistakes are refused,** as in openCypher and Neo4j:
+  `rand()` inside an aggregate, `MERGE (a)-[:T {x: null}]->(b)` for a type without merge keys
+  (use `SET r.x = null` to clear a property) and `CREATE (n {})-[:T]->(...)` when `n` is bound.
 - **The openCypher TCK runs on every change,** and a scenario that stops passing fails the
   build. What does not pass is listed by name; see [conformance](docs/opencypher.md).
 - **Behaviour change: `IS NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~`

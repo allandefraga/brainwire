@@ -25,10 +25,10 @@ flowchart LR
 
 | Result | Scenarios |
 | --- | --- |
-| passes | 3,755 of 3,897 (96.4%) |
-| `unsupported` | 52 |
+| passes | 3,810 of 3,897 (97.8%) |
+| `unsupported` | 0 |
 | `wrong` | 0 |
-| `lenient` | 29 |
+| `lenient` | 26 |
 | `model` | 57 |
 | `driver` | 4 |
 
@@ -42,6 +42,13 @@ scenario creates without one, which it takes out of the answers again. `MERGE (n
 node, gets that label only where no node of the scenario has another. A scenario that reads
 or changes labels runs as written.
 
+50 scenarios call a procedure that they define themselves, as a table of arguments and answers.
+A **debug** build of the server reads such tables from a file the runner writes, and calls them
+through the same code as every procedure: the arguments and their types, `YIELD`, the names in
+scope. A release build has no such file and no user-defined procedures: a
+[test](../crates/cypher/tests/call.rs) covers both builds. The two scenarios that name a
+procedure nobody has are answered by the server alone.
+
 ## What the model leaves out
 
 - A node has exactly one label, fixed when it is created: `CREATE ()`, `CREATE (:A:B)`,
@@ -54,12 +61,6 @@ or changes labels runs as written.
 
 ## What else does not pass
 
-Refused (`unsupported`):
-
-- 50 scenarios call a procedure that the test defines, and Brainwire has no user-defined
-  procedures. `CALL`, `YIELD`, `AS` and `YIELD *` work with the built-in ones.
-- 2 use the years -999999999 and 999999999. Dates go from year 0001 to 9999.
-
 Accepted (`lenient`). Each has one possible answer, and that is the answer given:
 
 | Query | Scenarios | What it does here |
@@ -69,10 +70,7 @@ Accepted (`lenient`). Each has one possible answer, and that is the answer given
 | `range(0, 3.0)` | 4 | A float with no fraction counts as the integer: JavaScript has no other number |
 | `RETURN a.x + 1, a.x + 1 + count(*)` | 3 | `a.x + 1` is a column, so it groups the rows |
 | `WITH a.x AS x, min(a.y) AS y ORDER BY sum(a.y)` | 2 | Sorts the groups by an aggregate that is not returned |
-| `count(rand())` | 1 | Counts the rows |
 | `SET n.list = [{a: 1}]` | 1 | Properties hold maps and lists of maps |
-| `MERGE (a)-[:T {x: null}]->(b)` | 1 | A property is not part of what finds a relationship, so null only clears it |
-| `CREATE (n {})-[:T]->(:B)`, with `n` bound | 1 | `{}` adds nothing to `n` |
 
 Shown otherwise by the driver (`driver`): an offset with seconds, `+02:05:59`. The server sends
 all of it; the Python driver 5.28 cuts it to minutes as it reads.

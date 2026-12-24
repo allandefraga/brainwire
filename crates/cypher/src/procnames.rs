@@ -32,7 +32,48 @@ pub const CATALOG: &[&str] = &[
 
 /// True for a canonical FalkorDB-compatible procedure name.
 pub fn is_falkor(name: &str) -> bool {
+    #[cfg(debug_assertions)]
+    if crate::tck::table(name).is_some() {
+        return true;
+    }
     ALGO.contains(&name) || CATALOG.contains(&name)
+}
+
+/// What an argument has to be; null always is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgType {
+    String,
+    Integer,
+    /// An integer or a float.
+    Number,
+    Any,
+}
+pub type Argument = (&'static str, ArgType);
+
+/// The arguments of a procedure that always takes the same ones, by their Neo4j or FalkorDB
+/// names: `CALL name` on its own, without parentheses, reads them from the parameters.
+pub fn arguments(name: &str) -> Option<&'static [Argument]> {
+    use ArgType::*;
+    #[cfg(debug_assertions)]
+    if let Some(table) = crate::tck::table(name) {
+        return Some(table.arguments);
+    }
+    Some(match name {
+        "db.createLabel" => &[("newLabel", String)],
+        "db.idx.fulltext.queryNodes" => &[("label", String), ("query", String)],
+        "db.idx.vector.queryNodes" => &[
+            ("label", String),
+            ("attribute", String),
+            ("k", Integer),
+            ("query", Any),
+        ],
+        "db.index.vector.queryNodes" => &[
+            ("indexName", String),
+            ("numberOfNearestNeighbours", Integer),
+            ("query", Any),
+        ],
+        _ => return None,
+    })
 }
 
 /// The canonical spelling of `name` when it matches one of ours ignoring case.
