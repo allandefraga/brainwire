@@ -176,9 +176,11 @@ as they will be stored. Have free, beside the final size of the load:
 [keeps in reserve](durability.md#disk), and its files are removed. Nothing was
 written to the database.
 
-**Time.** What costs most is finding end nodes that are not in the cache: each is a
-read of the database or of the key index. Send relationships from several
-connections, and with a larger `budgetBytes` if the machine has the memory.
+**Time.** The client is usually the slowest part: one Python process sends some 60,000
+relationships per second, and eight processes on eight connections about four times that. On
+the server, what costs most is finding end nodes that are not in the cache, each a read of
+the database or of the key index. Half of `budgetBytes` is that cache when the session loads
+relationships only (a quarter otherwise), at 16 bytes per end node: 1 GiB holds 33 million.
 Publish merges the runs with the database still in service, then takes it out of
 service only to ingest the files, which takes about the same time for any size.
 
