@@ -16,4 +16,15 @@ details.
 | [Access](../SECURITY.md) | A matching explicit deny overrides every reader grant. The demo has no authentication. Shared deployments require service credentials and verified transport. Both endpoints must be visible to read a relationship. |
 | [Recovery](checkpoints.md) | Test a restore before relying on a deployment. Standard templates run one instance. Three-voter replication is experimental. |
 
+## Short and long queries
+
+A read that has run for 50 ms counts as long. While short statements and writes keep arriving, all
+long reads together get the CPUs those leave free, and never less than half of the machine. With no
+short statement around, a long read uses every CPU.
+
+A long read therefore takes longer on a busy server. The time it steps aside does not count in
+`server.query_timeout_ms`, but it does count in a timeout the client sends with the transaction. A
+read inside a transaction that already wrote never steps aside, because others may be waiting for
+the nodes it holds.
+
 Read the [operator checklist](beta-operator-checklist.md) before a deployment that matters.

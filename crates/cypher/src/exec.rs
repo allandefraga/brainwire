@@ -9,6 +9,7 @@
 //! Conservative guards and an optional shared pool are not process RSS caps.
 mod budget;
 mod eval;
+mod fair;
 use budget::Budget;
 pub use budget::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool, QueryMemoryUsage};
 pub use eval::float_text;
@@ -1299,7 +1300,10 @@ impl<'db> QueryTransaction<'db> {
         // Until when it may wait for its turn, and run.
         let mut ends = None;
         let reservation = self.reservation.clone().expect("active transaction");
+        // What wrote holds its keys until COMMIT, so it never pauses for others.
+        let reads = !self.wrote && !query.deep_clauses().iter().any(|clause| clause.writes());
         reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
+        reservation.may_pause(reads);
         let until = std::time::Instant::now() + reservation.patience();
         let cancelled = || {
             self.cancellation

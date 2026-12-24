@@ -14,6 +14,11 @@
   to fail at COMMIT with `Transaction.Outdated`, and the driver slept a second or more. It covers a
   query on its own and a transaction whose first statement writes. See
   [writers of the same nodes](docs/transactions.md#writers-of-the-same-nodes).
+- **Short queries stay fast beside long ones.** A read over a whole label uses every CPU, so a few
+  of them made each point read wait. A read that has run for 50 ms now leaves short statements the
+  CPUs they need, up to half of them. With no short statement around it runs at full speed. The
+  time it steps aside does not count in `server.query_timeout_ms`. See
+  [short and long queries](docs/limits.md#short-and-long-queries).
 - **Schema statements sent one after the other no longer fail with `Transaction.Outdated`.** After
   `CREATE INDEX`, the job that builds the index changes the catalog too, and the next statement
   could lose to it. They now wait for each other.
