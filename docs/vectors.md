@@ -83,6 +83,44 @@ To compare two vectors without an index, use `vector.similarity.cosine(a, b)` an
 `vector.similarity.euclidean(a, b)` (Neo4j's scores), or `vec.cosineDistance(a, b)` and
 `vec.euclideanDistance(a, b)`.
 
+## Words and meaning together
+
+Words find names, codes and exact terms; vectors find the same idea in other words. One query
+asks both and ranks a node by its place in each list, so their scores need not be comparable:
+
+```mermaid
+flowchart LR
+    Q["question"] --> W["full-text index"] --> R["add 1 / (60 + place)<br/>from each list"]
+    Q --> V["vector index"] --> R
+    R --> T["best nodes"]
+```
+
+```cypher
+CALL {
+  CALL db.index.fulltext.queryNodes('message_text', $words, {limit: 50}) YIELD node, score
+  WITH node, score ORDER BY score DESC, node.entity_id
+  WITH collect(node) AS found
+  UNWIND range(0, size(found) - 1) AS place
+  RETURN found[place] AS node, 1.0 / (61 + place) AS part
+  UNION ALL
+  CALL db.index.vector.queryNodes('messages', 50, $embedding) YIELD node, score
+  WITH node, score ORDER BY score DESC, node.entity_id
+  WITH collect(node) AS found
+  UNWIND range(0, size(found) - 1) AS place
+  RETURN found[place] AS node, 1.0 / (61 + place) AS part
+}
+WITH node, sum(part) AS score ORDER BY score DESC, node.entity_id LIMIT 10
+RETURN node.text, score
+```
+
+This is reciprocal rank fusion. Both lists hold only what the reader may see. From Python, the
+[context client](context-api.md) builds the same query:
+
+```python
+ContextClient(graph).search('message_text', question,
+                            vector_index='messages', vector=embed(question))
+```
+
 ## What you can count on
 
 - **The ACL comes first.** A reader gets the `k` nearest nodes *they may see*. Hidden nodes

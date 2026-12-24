@@ -155,6 +155,21 @@ def _plain(value):
     return iso_text(value)
 
 
+_PLACES = '''YIELD node, score
+  WITH node, score ORDER BY score DESC, node.entity_id
+  WITH collect(node) AS found
+  UNWIND range(0, size(found) - 1) AS place
+  RETURN found[place] AS node, 1.0 / (61 + place) AS part'''
+_HYBRID = f'''CALL {{
+  CALL db.index.fulltext.queryNodes($index, $text, {{limit: $depth}}) {_PLACES}
+  UNION ALL
+  CALL db.index.vector.queryNodes($vectorIndex, $depth, $vector) {_PLACES}
+}}
+WITH node, sum(part) AS score ORDER BY score DESC, node.entity_id LIMIT $limit
+RETURN labels(node)[0] AS label, node.entity_id AS entity_id, score,
+       properties(node) AS properties'''
+
+
 class ContextClient:
     """Retrieve explicit records and one-hop evidence from one named graph.
 
@@ -360,13 +375,23 @@ class ContextClient:
             _check_json_size(result, max_bytes, 'schema exceeds max_bytes')
         return result
 
-    def search(self, index, text, *, limit=20, max_bytes=65536):
-        """Ranked full-text search: label, entity_id, score and properties of the best matches."""
+    def search(self, index, text, *, vector_index=None, vector=None, limit=20, max_bytes=65536):
+        """Ranked full-text search: label, entity_id, score and properties of the best matches.
+
+        With ``vector_index`` and the ``vector`` of the same question, matches by words and by
+        meaning are ranked together, each place counting ``1 / (60 + place)``.
+        """
         _options((), limit, max_bytes)
         if not isinstance(index, str) or not index or len(index) > 256:
             raise ValueError('index must be the name of a full-text index')
         if not isinstance(text, str) or not text.strip() or len(text.encode('utf-8')) > 4096:
             raise ValueError('text must be a nonblank string of at most 4096 UTF-8 bytes')
+        if (vector_index is None) != (vector is None):
+            raise ValueError('vector_index and vector go together')
+        if vector is not None:
+            return self.query(_HYBRID, {
+                'index': index, 'text': text, 'vectorIndex': vector_index, 'vector': vector,
+                'depth': max(50, limit), 'limit': limit}, limit=limit, max_bytes=max_bytes)
         return self.query(
             'CALL db.index.fulltext.queryNodes($index, $text, {limit: $limit}) YIELD node, score '
             'RETURN labels(node)[0] AS label, node.entity_id AS entity_id, score, '
