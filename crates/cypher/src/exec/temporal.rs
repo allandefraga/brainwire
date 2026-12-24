@@ -25,10 +25,16 @@ pub(super) fn wall_clock() -> (i64, u32) {
 
 /// `value.name`, such as `date().year`.
 pub(super) fn component(value: &Temporal, name: &str) -> Result<Val, ExecError> {
-    value
-        .component(name)
-        .map(Val::from)
-        .ok_or_else(|| semantic(format!("unknown {} component {name}", value.type_name())))
+    value.component(name).map(Val::from).ok_or_else(|| {
+        // The one component a far date can be too large for.
+        semantic(
+            if name.eq_ignore_ascii_case("epochMillis") && value.kind() == Some(Kind::DateTime) {
+                format!("the {name} of {value} does not fit an integer")
+            } else {
+                format!("unknown {} component {name}", value.type_name())
+            },
+        )
+    })
 }
 
 pub(super) fn value_type(value: &Temporal) -> &'static str {
@@ -490,7 +496,7 @@ pub(super) const ENCODED: usize = 33;
 
 pub(super) fn encode(value: &Temporal, out: &mut Vec<u8>) {
     let (tag, fields): (u8, [i64; 4]) = match *value {
-        Temporal::Date(days) => (0, [days.into(), 0, 0, 0]),
+        Temporal::Date(days) => (0, [days, 0, 0, 0]),
         Temporal::LocalTime(nanos) => (1, [nanos, 0, 0, 0]),
         Temporal::Time { nanos, offset } => (5, [nanos, 0, offset.into(), 0]),
         Temporal::LocalDateTime { seconds, nanos } => (2, [seconds, nanos.into(), 0, 0]),
@@ -513,7 +519,7 @@ pub(super) fn encode(value: &Temporal, out: &mut Vec<u8>) {
             days,
             seconds,
             nanos,
-        } => (4, [seconds, nanos.into(), months.into(), days.into()]),
+        } => (4, [seconds, nanos.into(), months, days]),
     };
     out.push(tag);
     for field in fields {
@@ -529,9 +535,9 @@ pub(super) fn decode(raw: &[u8]) -> Option<Temporal> {
         ))
     };
     let (a, nanos) = (field(0)?, u32::try_from(field(1)?).ok());
-    let (c, d) = (field(2)?.try_into().ok()?, field(3)?.try_into().ok()?);
+    let (c, d) = (field(2)?, field(3)?);
     Some(match tag {
-        0 => Temporal::Date(a.try_into().ok()?),
+        0 => Temporal::Date(a),
         1 => Temporal::LocalTime(a),
         2 => Temporal::LocalDateTime {
             seconds: a,
@@ -540,7 +546,7 @@ pub(super) fn decode(raw: &[u8]) -> Option<Temporal> {
         3 => Temporal::DateTime {
             seconds: a,
             nanos: nanos?,
-            offset: c,
+            offset: c.try_into().ok()?,
             zone: match d {
                 0 => None,
                 id => Some(Zone::from_id(id.try_into().ok()?)?),
@@ -548,7 +554,7 @@ pub(super) fn decode(raw: &[u8]) -> Option<Temporal> {
         },
         5 => Temporal::Time {
             nanos: a,
-            offset: c,
+            offset: c.try_into().ok()?,
         },
         4 => Temporal::Duration {
             months: c,

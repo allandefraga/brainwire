@@ -883,12 +883,14 @@ impl Planner<'_, '_, '_> {
                     }
                     let mut yields = yields.clone();
                     if yields.is_empty() && !is_admin_call(name) {
-                        if !call_only {
+                        let fields = procedures::fields(name)?;
+                        // A procedure without output has nothing to name.
+                        if !call_only && !fields.is_empty() {
                             return Err(semantic(format!(
                                 "CALL {name} needs YIELD inside a larger query"
                             )));
                         }
-                        yields = procedures::fields(name)?
+                        yields = fields
                             .iter()
                             .map(|f| YieldItem {
                                 field: f.to_string(),
@@ -933,9 +935,13 @@ impl Planner<'_, '_, '_> {
                     ops.push(Op::Call {
                         name: name.clone(),
                         args: args.clone(),
+                        // One without output passes each row on; on its own it answers no rows.
+                        where_: match call_only && yields.is_empty() {
+                            true => Some(Expr::Literal(Value::Bool(false))),
+                            false => where_.clone(),
+                        },
                         yields,
                         slots,
-                        where_: where_.clone(),
                     });
                 }
                 Clause::With(projection) => {
@@ -1319,7 +1325,7 @@ impl Planner<'_, '_, '_> {
          -> Result<WriteNode, ExecError> {
             let bound = pat.var.as_ref().is_some_and(|v| scope.contains_key(v));
             if bound {
-                if !pat.labels.is_empty() || !pat.props.is_empty() {
+                if !pat.labels.is_empty() || pat.map {
                     if pattern.hops.is_empty() {
                         return Err(unsupported(
                             "node writes cannot rebind an existing variable",
@@ -1691,6 +1697,11 @@ impl Planner<'_, '_, '_> {
                 let arg = args.remove(0);
                 if arg.has_aggregate() {
                     return Err(semantic("aggregates cannot be nested"));
+                }
+                if arg.any(&|e| matches!(e, Expr::Call { name, .. } if name == "rand")) {
+                    return Err(semantic(format!(
+                        "rand() cannot be used inside {name}(): compute it in a WITH first"
+                    )));
                 }
                 self.expr(&arg, scope, false)?;
                 let slot = self.hidden("agg");

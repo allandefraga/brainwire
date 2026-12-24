@@ -374,7 +374,7 @@ mod tests {
             Val::Node(NodeId(9)),
             Val::Bytes(vec![]),
             Val::Bytes(vec![0, 255, 1]),
-            Val::Temporal(Temporal::Date(-719_162)),
+            Val::Temporal(Temporal::Date(365_241_780_471)),
             Val::Temporal(Temporal::LocalTime(86_399_999_999_999)),
             Val::Temporal(Temporal::LocalDateTime {
                 seconds: -5,
@@ -391,8 +391,8 @@ mod tests {
                 offset: 3600,
             }),
             Val::Temporal(Temporal::Duration {
-                months: i32::MIN,
-                days: i32::MAX,
+                months: -brainwire_core::temporal::LONGEST,
+                days: brainwire_core::temporal::LONGEST,
                 seconds: -1,
                 nanos: 7,
             }),

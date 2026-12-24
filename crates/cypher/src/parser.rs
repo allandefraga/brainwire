@@ -415,6 +415,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call(&mut self) -> Result<Clause, ParseError> {
+        let first = self.pos == 0;
         self.advance();
         if matches!(self.peek(), Tok::LBrace | Tok::LParen) {
             return self.parse_call_subquery();
@@ -424,8 +425,10 @@ impl<'a> Parser<'a> {
             self.advance();
             parts.push(self.expect_ident("a procedure name segment")?);
         }
+        let name = crate::procnames::canonical(parts.join("."));
         let mut args = vec![];
-        if self.check(&Tok::LParen) {
+        let written = self.check(&Tok::LParen);
+        if written {
             self.advance();
             if !self.check(&Tok::RParen) {
                 loop {
@@ -450,8 +453,17 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_yield()?
         };
+        let implicit = crate::procnames::arguments(&name).filter(|a| !written && !a.is_empty());
+        if let Some(implicit) = implicit {
+            if !first || !(self.is_eof() || self.check(&Tok::Semicolon)) {
+                return Err(self.error_here(format!(
+                    "CALL {name} takes arguments: only a call on its own reads them from the parameters"
+                )));
+            }
+            args.extend(implicit.iter().map(|(arg, _)| Expr::Param(arg.to_string())));
+        }
         Ok(Clause::Call {
-            name: crate::procnames::canonical(parts.join(".")),
+            name,
             args,
             yields,
             where_,
@@ -1071,9 +1083,15 @@ impl<'a> Parser<'a> {
                 let name = var.get_or_insert_with(|| format!(" alt{at}")).clone();
                 alts.push((name, alternatives));
             }
+            let map = p.check(&Tok::LBrace);
             let props = p.parse_optional_map()?;
             p.expect(Tok::RParen, "')'")?;
-            Ok(NodePat { var, labels, props })
+            Ok(NodePat {
+                var,
+                labels,
+                props,
+                map,
+            })
         })
     }
 
@@ -2016,7 +2034,8 @@ mod tests {
                 start: NodePat {
                     var: Some("c".into()),
                     labels: vec!["Customer".into()],
-                    props: vec![("entity_id".into(), s("c1")), ("name".into(), s("Ana"))]
+                    props: vec![("entity_id".into(), s("c1")), ("name".into(), s("Ana"))],
+                    map: true,
                 },
                 hops: vec![],
             }])]
@@ -2660,7 +2679,8 @@ mod tests {
                 start: NodePat {
                     var: None,
                     labels: vec![],
-                    props: vec![]
+                    props: vec![],
+                    map: false,
                 },
                 hops: vec![],
             }])]

@@ -1,54 +1,3 @@
-unsupported	clauses/call/Call1.feature	[10] In-query call to procedure should fail if too many explicit argument are given
-unsupported	clauses/call/Call1.feature	[11] Standalone call to procedure should fail if implicit argument is missing
-unsupported	clauses/call/Call1.feature	[12] In-query call to procedure that has outputs fails if no outputs are yielded
-unsupported	clauses/call/Call1.feature	[15] In-query procedure call should fail if shadowing an already bound variable
-unsupported	clauses/call/Call1.feature	[16] In-query procedure call should fail if one of the argument expressions uses an aggregation function
-unsupported	clauses/call/Call1.feature	[1] Standalone call to procedure that takes no arguments and yields no results
-unsupported	clauses/call/Call1.feature	[2] Standalone call to procedure that takes no arguments and yields no results, called with implicit arguments
-unsupported	clauses/call/Call1.feature	[3] In-query call to procedure that takes no arguments and yields no results
-unsupported	clauses/call/Call1.feature	[4] In-query call to procedure that takes no arguments and yields no results and consumes no rows
-unsupported	clauses/call/Call1.feature	[5] Standalone call to STRING procedure that takes no arguments
-unsupported	clauses/call/Call1.feature	[6] In-query call to STRING procedure that takes no arguments
-unsupported	clauses/call/Call1.feature	[7] Standalone call to procedure should fail if explicit argument is missing
-unsupported	clauses/call/Call1.feature	[8] In-query call to procedure should fail if explicit argument is missing
-unsupported	clauses/call/Call1.feature	[9] Standalone call to procedure should fail if too many explicit argument are given
-unsupported	clauses/call/Call2.feature	[1] In-query call to procedure with explicit arguments
-unsupported	clauses/call/Call2.feature	[2] Standalone call to procedure with explicit arguments
-unsupported	clauses/call/Call2.feature	[3] Standalone call to procedure with implicit arguments
-unsupported	clauses/call/Call2.feature	[4] In-query call to procedure that takes arguments fails when trying to pass them implicitly
-unsupported	clauses/call/Call2.feature	[5] Standalone call to procedure should fail if input type is wrong
-unsupported	clauses/call/Call2.feature	[6] In-query call to procedure should fail if input type is wrong
-unsupported	clauses/call/Call3.feature	[1] Standalone call to procedure with argument of type NUMBER accepts value of type INTEGER
-unsupported	clauses/call/Call3.feature	[2] In-query call to procedure with argument of type NUMBER accepts value of type INTEGER
-unsupported	clauses/call/Call3.feature	[3] Standalone call to procedure with argument of type NUMBER accepts value of type FLOAT
-unsupported	clauses/call/Call3.feature	[4] In-query call to procedure with argument of type NUMBER accepts value of type FLOAT
-unsupported	clauses/call/Call3.feature	[5] Standalone call to procedure with argument of type FLOAT accepts value of type INTEGER
-unsupported	clauses/call/Call3.feature	[6] In-query call to procedure with argument of type FLOAT accepts value of type INTEGER
-unsupported	clauses/call/Call4.feature	[1] Standalone call to procedure with null argument
-unsupported	clauses/call/Call4.feature	[2] In-query call to procedure with null argument
-unsupported	clauses/call/Call5.feature	[1] Explicit procedure result projection
-unsupported	clauses/call/Call5.feature	[2] Explicit procedure result projection with RETURN *
-unsupported	clauses/call/Call5.feature	[3] The order of yield items is irrelevant #1 [yield=a, b]
-unsupported	clauses/call/Call5.feature	[3] The order of yield items is irrelevant #2 [yield=b, a]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #1 [rename=a AS c, b AS d; a=c; b=d]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #10 [rename=a AS a, b; a=a; b=b]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #11 [rename=a, b AS b; a=a; b=b]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #2 [rename=a AS b, b AS d; a=b; b=d]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #3 [rename=a AS c, b AS a; a=c; b=a]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #4 [rename=a AS b, b AS a; a=b; b=a]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #5 [rename=a AS c, b AS b; a=c; b=b]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #6 [rename=a AS c, b; a=c; b=b]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #7 [rename=a AS a, b AS d; a=a; b=d]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #8 [rename=a, b AS d; a=a; b=d]
-unsupported	clauses/call/Call5.feature	[4] Rename outputs to unbound variable names #9 [rename=a AS a, b AS b; a=a; b=b]
-unsupported	clauses/call/Call5.feature	[5] Fail on renaming to an already bound variable name
-unsupported	clauses/call/Call5.feature	[6] Fail on renaming all outputs to the same variable name
-unsupported	clauses/call/Call5.feature	[7] Fail on in-query call to procedure with YIELD *
-unsupported	clauses/call/Call5.feature	[8] Allow standalone call to procedure with YIELD *
-unsupported	clauses/call/Call6.feature	[1] Calling the same STRING procedure twice using the same outputs in each call
-unsupported	clauses/call/Call6.feature	[2] Project procedure results between query scopes with WITH clause
-unsupported	clauses/call/Call6.feature	[3] Project procedure results between query scopes with WITH clause and rename the projection
-lenient	clauses/create/Create1.feature	[19] Fail when adding new label predicate on a node that is already bound 5
 model	clauses/create/Create1.feature	[5] Create a single node with multiple labels
 model	clauses/create/Create1.feature	[6] Create three nodes with multiple labels
 model	clauses/create/Create3.feature	[7] WITH-CREATE: Nodes are not created when aliases are applied to variable names multiple times
@@ -66,7 +15,6 @@ model	clauses/merge/Merge3.feature	[1] Merge should be able to set labels on mat
 model	clauses/merge/Merge3.feature	[2] Merge node with label add label on match when it exists
 model	clauses/merge/Merge4.feature	[1] Merge should be able to set labels on match and on create
 model	clauses/merge/Merge5.feature	[21] Do not match on deleted relationships
-lenient	clauses/merge/Merge5.feature	[29] Fail on merging relationship with null property
 model	clauses/merge/Merge5.feature	[3] Matching two relationships
 model	clauses/merge/Merge5.feature	[6] Creating relationship when all matches filtered out
 model	clauses/remove/Remove2.feature	[1] Remove a single label from a node with a single label
@@ -80,7 +28,6 @@ model	clauses/remove/Remove3.feature	[14] Aggregating in `WITH` after removing a
 model	clauses/remove/Remove3.feature	[8] Limiting to zero results after removing a label from nodes affects the result set but not the side effects
 model	clauses/remove/Remove3.feature	[9] Skipping all results after removing a label from nodes affects the result set but not the side effects
 lenient	clauses/return-orderby/ReturnOrderBy6.feature	[5] Fail if more complex expressions, even if returned, are used inside an order by item which contains an aggregation expression
-lenient	clauses/return/Return6.feature	[15] Using `rand()` in aggregations
 lenient	clauses/return/Return6.feature	[21] Fail if more complex expressions, even if returned, are used inside expression which contains an aggregation expression
 lenient	clauses/set/Set1.feature	[10] Failing when setting a list of maps as a property
 model	clauses/set/Set3.feature	[1] Add a single label to a node with no label
@@ -137,6 +84,4 @@ lenient	expressions/pattern/Pattern1.feature	[23] Fail on using pattern in WITH 
 driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #2 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='12:34:56+02:05:59']
 driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #3 [temporal=time({hour: 12, minute: 34, second: 56, timezone: '-02:05:07'}); result='12:34:56-02:05:07']
 driver	expressions/temporal/Temporal1.feature	[13] Should construct temporal with time offset with second precision #4 [temporal=datetime({year: 1984, month: 10, day: 11, hour: 12, minute: 34, second: 56, timezone: '+02:05:59'}); result='19]
-unsupported	expressions/temporal/Temporal10.feature	[10] Should handle large durations in seconds
-unsupported	expressions/temporal/Temporal10.feature	[9] Should handle large durations
 driver	expressions/temporal/Temporal2.feature	[6] Should parse date time with named time zone from string #5 [str='1818-07-21T21:40:32.142[Europe/Stockholm]'; result='1818-07-21T21:40:32.142+00:53:28[Europe/Stockholm]']

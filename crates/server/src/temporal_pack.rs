@@ -13,7 +13,7 @@ const DURATION: u8 = 0x45;
 
 pub(crate) fn to_pack(value: &Temporal) -> PackValue {
     let (tag, fields) = match *value {
-        Temporal::Date(days) => (DATE, vec![days.into()]),
+        Temporal::Date(days) => (DATE, vec![days]),
         Temporal::LocalTime(nanos) => (LOCAL_TIME, vec![nanos]),
         Temporal::Time { nanos, offset } => (TIME, vec![nanos, offset.into()]),
         Temporal::LocalDateTime { seconds, nanos } => (LOCAL_DATETIME, vec![seconds, nanos.into()]),
@@ -43,10 +43,7 @@ pub(crate) fn to_pack(value: &Temporal) -> PackValue {
             days,
             seconds,
             nanos,
-        } => (
-            DURATION,
-            vec![months.into(), days.into(), seconds, nanos.into()],
-        ),
+        } => (DURATION, vec![months, days, seconds, nanos.into()]),
     };
     PackValue::Struct {
         tag,
@@ -105,7 +102,9 @@ mod tests {
     fn every_type_round_trips() {
         for value in [
             parse(Kind::Date, "0001-01-01"),
-            parse(Kind::Date, "9999-12-31"),
+            parse(Kind::Date, "-999999999-01-01"),
+            parse(Kind::Date, "+999999999-12-31"),
+            parse(Kind::DateTime, "+999999999-12-31T23:59:59.999999999Z"),
             parse(Kind::LocalTime, "23:59:59.999999999"),
             parse(Kind::LocalDateTime, "1969-12-31T23:59:59.5"),
             parse(Kind::DateTime, "2026-01-10T10:00:00.25-03:30"),
@@ -117,6 +116,7 @@ mod tests {
             parse(Kind::Time, "23:59:59.999999999-03:30"),
             parse(Kind::Time, "00:00+18:00"),
             parse_duration("P-1Y2M-3DT4H5M-6.5S"),
+            parse_duration("P1999999998Y11M730484999633D"),
         ] {
             let value = value.unwrap();
             let PackValue::Struct { tag, fields } = to_pack(&value) else {
@@ -137,7 +137,7 @@ mod tests {
         };
         for (tag, values) in [
             (DATE, &[i64::MAX][..]),
-            (DATE, &[3_000_000]),
+            (DATE, &[365_241_780_472]),
             (DATE, &[]),
             (LOCAL_TIME, &[DAY]),
             (LOCAL_TIME, &[-1]),

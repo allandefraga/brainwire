@@ -348,7 +348,9 @@ An [index](indexes.md) on it serves `=`, `IN` and, except for durations, `<`, `<
 - An older server cannot read them and refuses to open the store, see
   [durability](durability.md#rocksdb-in-one-picture).
 
-Years go from 0001 to 9999. The zone data (IANA 2026f) is inside the server; for years
+Years go from -999999999 to 999999999, as in Neo4j. Text of a year before 0000 or after 9999
+has a sign, and a `-` after the year: `date('-0044-03-15')`, `date('+12026-01-01')`. The Python
+driver has no such dates and fails to read one: return `toString(d)`. The zone data (IANA 2026f) is inside the server; for years
 before the zones were set, a zone follows the clock of the zone it is linked to in that
 release (`Europe/Stockholm` before 1900 reads as Berlin). Not supported: `sum` and `avg`
 of durations.
@@ -377,6 +379,12 @@ and [housekeeping](guides/housekeeping.md)), `graph.project`, `graph.degree`, `g
 [FalkorDB-named calls](#falkordb-procedure-names). See
 [sparse analytics](sparse-analytics.md) and
 [explainable knowledge ranking](knowledge-ranking.md).
+
+A call on its own may leave out the parentheses: `db.createLabel`,
+`db.index.vector.queryNodes`, `db.idx.vector.queryNodes` and `db.idx.fulltext.queryNodes` then
+take their arguments from the parameters of the same names (`$newLabel`; `$indexName`,
+`$numberOfNearestNeighbours`, `$query`; `$label`, `$attribute`, `$k`, `$query`). Inside a larger
+query the arguments are written.
 
 `CALL db.assertNodeState($label, $entity_id, $expected)` checks a node's
 bounded scalar properties and adds a transaction dependency. Use it in the

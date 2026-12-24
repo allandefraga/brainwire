@@ -980,3 +980,39 @@ fn removing_a_label_the_node_does_not_have() {
         assert!(execute(&db, q, &BTreeMap::new()).is_err(), "{q}");
     }
 }
+
+/// openCypher TCK: Return6 [15], Merge5 [29], Create1 [19]. Neo4j refuses them too.
+#[test]
+fn what_opencypher_refuses_is_refused() {
+    let (_dir, db) = setup();
+    let pair = "MATCH (a:Person {entity_id: 'ana'}), (b:Person {entity_id: 'caio'})";
+    for (q, says) in [
+        (
+            "MATCH (p:Person) RETURN count(rand())".to_string(),
+            "rand() cannot be used inside count()",
+        ),
+        (
+            "UNWIND [1] AS x RETURN sum(x + rand())".into(),
+            "rand() cannot be used inside sum()",
+        ),
+        (
+            format!("{pair} MERGE (a)-[:KNOWS {{since: null}}]->(b)"),
+            "cannot merge a relationship by since",
+        ),
+        (
+            "MATCH (p:Person) CREATE (p {})-[:WORKS_AT]->(:Company {entity_id: 'x'})".into(),
+            "cannot repeat labels or properties",
+        ),
+    ] {
+        let error = execute(&db, &q, &BTreeMap::new()).unwrap_err().to_string();
+        assert!(error.contains(says), "{q}: {error}");
+    }
+    for q in [
+        "MATCH (p:Person) WITH rand() AS r RETURN count(r)".to_string(),
+        format!("{pair} MERGE (a)-[k:KNOWS]->(b) SET k.since = null"),
+        format!("{pair} CREATE (a)-[:KNOWS {{since: null}}]->(b)"),
+        "CREATE (p:Person {})-[:WORKS_AT]->(:Company {})".into(),
+    ] {
+        run(&db, &q);
+    }
+}

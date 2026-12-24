@@ -12,6 +12,8 @@ pub mod functions;
 pub mod lexer;
 pub mod parser;
 pub mod procnames;
+#[cfg(debug_assertions)]
+mod tck;
 
 pub use brainwire_core::acl::ReadVisibility;
 pub use parser::{parse, ParseError};
