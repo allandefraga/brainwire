@@ -86,6 +86,12 @@ and its scratch files after that many seconds without a call (checked every
 few hundred milliseconds and at each `db.bulk.begin`); the second bounds how long
 a publish waits for running work before it gives the database back untouched.
 
+A scan reads the whole graph: 50 million nodes and relationships took 5 minutes on a busy laptop.
+So it skips a graph nobody wrote to since a scan found it in order, and scans never take more than
+one part in 20 of the time: after one that took an hour, the next comes 20 hours later, whatever
+`scan_interval_secs` says. `dbms.housekeeping.run()` always reads everything. While a scan runs, the
+server still drops abandoned bulk sessions and frees space on a full disk.
+
 The grace period protects the window between an ontology apply and the first
 load: a label is not dropped the moment it is declared. It counts from when
 this server first saw the declaration empty, so a restart starts it again.

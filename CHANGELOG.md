@@ -46,6 +46,9 @@
   bounded, under the reader's permissions, with the server's message when the query is wrong.
 - **A read-mode transaction no longer creates or drops graphs.** `CREATE DATABASE` and
   `DROP DATABASE` ran in one when the user was an administrator; they are now refused like any write.
+- **Housekeeping scans cost less on huge and on idle graphs.** The periodic scan read every graph in
+  full every six hours. It now skips a graph nobody wrote to, spaces the scans of a huge one by the
+  time they take, and no longer delays freeing a full disk.
 - **Many graphs on a host with the usual limit of 1,024 open files.** The server stopped at the 58th
   graph there, though the system allowed more. It now raises its own limit to the most the system
   allows, and warns at the start when that is low. A `CREATE DATABASE` that failed half way no longer
