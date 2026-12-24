@@ -966,6 +966,9 @@ pub(crate) fn check_props(props: &BTreeMap<String, Value>) -> Result<(), GraphEr
 /// `check_props` for a relationship: its one writable reserved name is [`EDGE_SOURCES`], a
 /// bounded list of table names (H2).
 pub(crate) fn check_edge_props(props: &BTreeMap<String, Value>) -> Result<(), GraphError> {
+    if !props.contains_key(EDGE_SOURCES) {
+        return check_props(props);
+    }
     let mut rest = props.clone();
     if let Some(sources) = rest.remove(EDGE_SOURCES) {
         let names = match &sources {
@@ -2671,7 +2674,6 @@ fn write_edge<E: From<GraphError> + From<StoreError>>(
     if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
         return Err(GraphError::BadSignature(et.name.clone()).into());
     }
-    txn.database().bulk_watch.note(et.id);
     let out = edge_key(src, et.id, dst, id);
     txn.depend(Cf::Out, &out);
     let previous = txn.with_get(Cf::Out, &out, |bytes| {

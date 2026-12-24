@@ -3,8 +3,10 @@
 //! and publishes them with the store's SST bulk loader instead of transactional writes.
 //!
 //! The loader owns its catalog and scratch files and borrows nothing, so a session is just a
-//! `BulkLoader` behind a `Mutex` (calls serialize, a batch never interleaves with another).
-//! Edge calls take the database from the registry for the length of the call only: a session
+//! `BulkLoader` behind a `Mutex`. Calls check, resolve and encode their rows outside of it, so
+//! several connections can feed one session; adding a batch is what takes turns, and a batch
+//! never interleaves with another.
+//! Edge calls take the database from the registry while they resolve end nodes only: a session
 //! never keeps the database open, which is what lets a publish take it exclusively.
 //!
 //! Publish drains the database: it leaves the registry (new work on it fails with a transient
@@ -16,7 +18,7 @@
 //! Publish refuses (and the load is lost) if anything else wrote a relationship to the
 //! database, of any type, or a node of a loaded label, while the session was open: the store
 //! checks its id counters at publish. Stream into a database nothing else writes to.
-//! The session mutex is never held while draining: a session being published answers
+//! The session mutex is held neither while merging nor while draining: a session being published answers
 //! `nodes`, `edges` and `abort` with an immediate error.
 
 use std::collections::BTreeMap;
@@ -27,7 +29,9 @@ use std::time::{Duration, Instant};
 use brainwire_bolt::packstream::PackValue;
 use brainwire_core::acl::NodeAcl;
 use brainwire_core::value::Value;
-use brainwire_store::bulk::{BulkError, BulkLoader, PreparedLoad, DEFAULT_BUDGET};
+use brainwire_store::bulk::{
+    BulkError, BulkLoader, BulkReader, EdgeRow, NodeRow, PreparedLoad, DEFAULT_BUDGET,
+};
 
 use crate::databases::Databases;
 
@@ -35,7 +39,8 @@ use crate::databases::Databases;
 const MAX_BUDGET: i64 = 16 << 30;
 
 pub(crate) const PROCEDURES: [(&str, &[&str]); 6] = [
-    ("db.bulk.begin", &["session"]),
+    // `boundedMemory` tells a client that a session holds nothing per key: any size fits.
+    ("db.bulk.begin", &["session", "boundedMemory"]),
     ("db.bulk.nodes", &["accepted"]),
     ("db.bulk.edges", &["accepted", "missing", "missingIndex"]),
     ("db.bulk.publish", &["nodes", "edges", "millis"]),
@@ -50,6 +55,7 @@ pub(crate) const PROCEDURES: [(&str, &[&str]); 6] = [
             "rows",
             "heldBytes",
             "idleSeconds",
+            "scratchBytes",
         ],
     ),
 ];
@@ -88,6 +94,7 @@ struct Session {
     nodes: AtomicU64,
     edges: AtomicU64,
     held: AtomicU64,
+    scratch: AtomicU64,
     /// Milliseconds after `opened` of the last call.
     last_used: AtomicU64,
 }
@@ -107,6 +114,39 @@ impl Session {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    fn reader(&self) -> Result<BulkReader, Refusal> {
+        match &*self.lock() {
+            State::Open(loader) => Ok(loader.reader()),
+            _ => Err(not_open()),
+        }
+    }
+
+    /// Hands a prepared batch to the loader: `rows` counts what `add` says it took.
+    fn add(
+        &self,
+        rows: &AtomicU64,
+        add: impl FnOnce(&mut BulkLoader) -> (u64, Result<(), BulkError>),
+    ) -> Result<(u64, Result<(), BulkError>), Refusal> {
+        let mut state = self.lock();
+        let State::Open(loader) = &mut *state else {
+            return Err(not_open());
+        };
+        let (added, result) = add(loader);
+        rows.fetch_add(added, Ordering::Relaxed);
+        self.held
+            .store(loader.held_bytes() as u64, Ordering::Relaxed);
+        self.scratch
+            .store(loader.scratch_bytes(), Ordering::Relaxed);
+        self.touch();
+        Ok((added, result))
+    }
+}
+
+fn not_open() -> Refusal {
+    Failed(
+        "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
+    )
 }
 
 /// The server's bulk sessions: at most one open per database.
@@ -238,10 +278,34 @@ fn row<'a>(
     Ok(m)
 }
 
-fn props(m: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, Refusal> {
+/// A key of one row.
+fn key<'a>(m: &'a BTreeMap<String, Value>, what: &str) -> Result<&'a str, Refusal> {
+    match m.get(what) {
+        Some(Value::Str(s)) if !s.is_empty() => Ok(s),
+        _ => Err(Argument(format!("{what} must be a non-empty string"))),
+    }
+}
+
+/// The rows of a call up to the first that does not read, and why that one does not.
+fn parsed<'a, T>(
+    rows: &'a [Value],
+    parse: impl Fn(&'a Value) -> Result<T, Refusal>,
+) -> (Vec<T>, Option<Refusal>) {
+    let mut ready = Vec::with_capacity(rows.len());
+    for row in rows {
+        match parse(row) {
+            Ok(row) => ready.push(row),
+            Err(e) => return (ready, Some(e)),
+        }
+    }
+    (ready, None)
+}
+
+fn props(m: &BTreeMap<String, Value>) -> Result<&BTreeMap<String, Value>, Refusal> {
+    static NONE: BTreeMap<String, Value> = BTreeMap::new();
     match m.get("props") {
-        None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Map(p)) => Ok(p.clone()),
+        None | Some(Value::Null) => Ok(&NONE),
+        Some(Value::Map(p)) => Ok(p),
         Some(_) => Err(Argument("props must be a map".into())),
     }
 }
@@ -347,10 +411,11 @@ pub(crate) fn procedure(
                     nodes: AtomicU64::new(0),
                     edges: AtomicU64::new(0),
                     held: AtomicU64::new(0),
+                    scratch: AtomicU64::new(0),
                     last_used: AtomicU64::new(0),
                 }),
             );
-            Ok(vec![vec![PackValue::String(id)]])
+            Ok(vec![vec![PackValue::String(id), PackValue::Bool(true)]])
         }
         "db.bulk.nodes" => {
             arity(name, args, 3..=3)?;
@@ -359,34 +424,27 @@ pub(crate) fn procedure(
             let Value::List(rows) = &args[2] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
-            let mut state = session.lock();
-            let State::Open(loader) = &mut *state else {
-                return Err(Failed(
-                    "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
-                ));
-            };
-            let mut accepted = 0u64;
-            let result = rows.iter().try_for_each(|r| {
+            let reader = session.reader()?;
+            let (rows, unread) = parsed(rows, |r| {
                 let m = row(r, "node", &["key", "props", "acl", "repeated"])?;
-                let key = text(m.get("key").unwrap_or(&Value::Null), "key")?;
-                loader
-                    .node(&label, &key, &props(m)?, acl(m)?.as_ref(), repeated(m)?)
-                    .map_err(bulk_failed)?;
-                accepted += 1;
-                Ok::<_, Refusal>(())
+                Ok(NodeRow {
+                    key: key(m, "key")?,
+                    props: props(m)?,
+                    acl: acl(m)?,
+                    repeated: repeated(m)?,
+                })
             });
-            session.nodes.fetch_add(accepted, Ordering::Relaxed);
-            session
-                .held
-                .store(loader.held_bytes() as u64, Ordering::Relaxed);
-            session.touch();
-            result.map_err(|e| match e {
-                Refusal::Failed(m) => Failed(format!(
-                    "{m} (at row {accepted} of this call, counting from 0; the rows before it are kept)"
-                )),
-                other => other,
+            let batch = reader.nodes(&label, rows);
+            let (accepted, result) = session.add(&session.nodes, |l| l.add_nodes(batch))?;
+            result.map_err(|e| {
+                Failed(format!(
+                    "{e} (at row {accepted} of this call, counting from 0; the rows before it are kept)"
+                ))
             })?;
-            Ok(vec![vec![int(accepted)]])
+            match unread {
+                Some(e) => Err(e),
+                None => Ok(vec![vec![int(accepted)]]),
+            }
         }
         "db.bulk.edges" => {
             arity(name, args, 5..=5)?;
@@ -397,53 +455,40 @@ pub(crate) fn procedure(
             let Value::List(rows) = &args[4] else {
                 return Err(Argument("rows must be a list of maps".into()));
             };
-            let mut state = session.lock();
-            let State::Open(loader) = &mut *state else {
-                return Err(Failed(
-                    "the session is not open for rows (it is publishing, or finished and waiting for a publish retry)".into(),
-                ));
-            };
-            // Held for this call only, and taken after the state check: an idle or refused
-            // session must not keep the database open.
-            let db = databases
-                .get(graph)
-                .ok_or_else(|| Failed(format!("database {graph:?} is unavailable")))?;
-            let (mut accepted, mut missing) = (0u64, vec![]);
-            let result = rows.iter().enumerate().try_for_each(|(i, r)| {
+            let reader = session.reader()?;
+            let (rows, unread) = parsed(rows, |r| {
                 let m = row(r, "edge", &["src", "dst", "props", "repeated"])?;
-                let src = text(m.get("src").unwrap_or(&Value::Null), "src")?;
-                let dst = text(m.get("dst").unwrap_or(&Value::Null), "dst")?;
-                match loader.edge(
-                    &db,
-                    &rel,
-                    (&src_label, &src),
-                    (&dst_label, &dst),
-                    &props(m)?,
-                    repeated(m)?,
-                ) {
-                    Ok(()) => accepted += 1,
-                    // Skipped, as the transactional path skips an edge whose end is absent.
-                    Err(BulkError::MissingEndpoint { .. }) => missing.push(i as u64),
-                    Err(e) => return Err(bulk_failed(e)),
-                }
-                Ok(())
+                Ok(EdgeRow {
+                    src: key(m, "src")?,
+                    dst: key(m, "dst")?,
+                    props: props(m)?,
+                    repeated: repeated(m)?,
+                })
             });
-            session.edges.fetch_add(accepted, Ordering::Relaxed);
-            session
-                .held
-                .store(loader.held_bytes() as u64, Ordering::Relaxed);
-            session.touch();
-            result.map_err(|e| match e {
-                Refusal::Failed(m) => Failed(format!(
-                    "{m} ({accepted} edges of this call before it are kept)"
-                )),
-                other => other,
+            let mut batch = {
+                // Held to resolve the end nodes only, and taken after the state check: an idle
+                // or refused session must not keep the database open.
+                let db = databases
+                    .get(graph)
+                    .ok_or_else(|| Failed(format!("database {graph:?} is unavailable")))?;
+                reader.edges(&db, &rel, (&src_label, &dst_label), &rows)
+            };
+            // Skipped, as the transactional path skips an edge whose end is absent.
+            let missing = std::mem::take(&mut batch.missing);
+            let (accepted, result) = session.add(&session.edges, |l| l.add_edges(batch))?;
+            result.map_err(|e| {
+                Failed(format!(
+                    "{e} ({accepted} edges of this call before it are kept)"
+                ))
             })?;
-            Ok(vec![vec![
-                int(accepted),
-                int(missing.len() as u64),
-                PackValue::List(missing.into_iter().map(int).collect()),
-            ]])
+            match unread {
+                Some(e) => Err(e),
+                None => Ok(vec![vec![
+                    int(accepted),
+                    int(missing.len() as u64),
+                    PackValue::List(missing.into_iter().map(|i| int(i as u64)).collect()),
+                ]]),
+            }
         }
         "db.bulk.publish" => {
             arity(name, args, 1..=1)?;
@@ -485,6 +530,7 @@ pub(crate) fn procedure(
                         int(s.nodes.load(Ordering::Relaxed) + s.edges.load(Ordering::Relaxed)),
                         int(s.held.load(Ordering::Relaxed)),
                         int(s.idle().as_secs()),
+                        int(s.scratch.load(Ordering::Relaxed)),
                     ]
                 })
                 .collect())
@@ -495,34 +541,31 @@ pub(crate) fn procedure(
 fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue>>, Refusal> {
     let sessions = databases.bulk();
     let name = session.database.as_str();
-    let load = {
+    // The mutex is held to change the state only: neither the merge nor the drain below may
+    // block other calls on it.
+    let taken = {
         let mut state = session.lock();
-        if matches!(*state, State::Open(_)) {
-            let State::Open(loader) = std::mem::replace(&mut *state, State::Done) else {
-                unreachable!("checked above")
-            };
-            match (*loader).finish() {
-                Ok(prepared) => *state = State::Prepared(Box::new(prepared)),
-                Err(e) => {
-                    sessions.map().remove(&session.id);
-                    return Err(bulk_failed(e));
-                }
-            }
-        }
         match std::mem::replace(&mut *state, State::Publishing) {
-            State::Prepared(load) => load,
-            other @ (State::Publishing | State::Done) => {
-                let why = if matches!(other, State::Publishing) {
-                    "the session is already publishing"
-                } else {
-                    "the session has ended"
-                };
-                *state = other;
-                return Err(Failed(why.into()));
+            State::Publishing => return Err(Failed("the session is already publishing".into())),
+            State::Done => {
+                *state = State::Done;
+                return Err(Failed("the session has ended".into()));
             }
-            State::Open(_) => unreachable!("finished above"),
+            taken => taken,
         }
-        // The mutex is released here: the drain below must not block other calls on it.
+    };
+    let load = match taken {
+        // The database stays in service while the loader merges its files.
+        State::Open(loader) => match (*loader).finish() {
+            Ok(prepared) => Box::new(prepared),
+            Err(e) => {
+                *session.lock() = State::Done;
+                sessions.map().remove(&session.id);
+                return Err(bulk_failed(e));
+            }
+        },
+        State::Prepared(load) => load,
+        State::Publishing | State::Done => unreachable!("returned above"),
     };
     let started = Instant::now();
     // Out of service: new work on the database fails, retryably, until it is put back.

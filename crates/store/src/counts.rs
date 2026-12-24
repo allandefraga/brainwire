@@ -88,6 +88,20 @@ pub(crate) struct Delta {
 }
 
 impl Delta {
+    /// Adds nodes per label and relationships per type.
+    pub(crate) fn count(
+        &mut self,
+        nodes: impl Iterator<Item = (u16, u64)>,
+        edges: impl Iterator<Item = (u16, u64)>,
+    ) {
+        let nodes = nodes.map(|(ty, n)| (Counted::Node(ty), n));
+        for (counted, n) in nodes.chain(edges.map(|(ty, n)| (Counted::Edge(ty), n))) {
+            if n > 0 {
+                *self.counts.entry(counted).or_default() += n as i64;
+            }
+        }
+    }
+
     fn merge(&mut self, other: &Delta) {
         for (counted, change) in &other.counts {
             *self.counts.entry(*counted).or_default() += change;
