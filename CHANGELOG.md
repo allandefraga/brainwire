@@ -46,6 +46,8 @@
   bounded, under the reader's permissions, with the server's message when the query is wrong.
 - **A read-mode transaction no longer creates or drops graphs.** `CREATE DATABASE` and
   `DROP DATABASE` ran in one when the user was an administrator; they are now refused like any write.
+- **The image is based on Debian 13**, and CI and releases refuse an image with a high or critical
+  vulnerability that has a fix. It also carries the S3 backup helper, in `/opt/brainwire/backup`.
 - **Search by words and by meaning in one call**: `ContextClient.search` takes a `vector_index` and
   a `vector`. `docs/vectors.md` has the plain Cypher query behind it.
 - **`SHOW INDEXES` alone lists every index**, as in Neo4j. It hid full-text and vector indexes, and

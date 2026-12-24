@@ -137,6 +137,12 @@ jobs:
       - name: Install the acceptance drivers
         run: python -m pip install neo4j==5.28.4 duckdb==2.0.1
 
+      - name: Refuse an image with a known vulnerability that has a fix
+        run: >-
+          docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
+          anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
+          "docker:$CANDIDATE" --only-fixed --fail-on high
+
       - name: Verify private credential setup as the image user
         run: |
           docker run --rm --network none "$CANDIDATE" auth init --directory /tmp/brainwire-auth --graph default

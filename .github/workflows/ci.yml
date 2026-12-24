@@ -525,5 +525,12 @@ jobs:
       - name: Build the image
         run: docker build --build-arg CARGO_BUILD_JOBS=4 --tag brainwire:local .
 
+      # Fails only on what an update can fix.
+      - name: Scan the image for known vulnerabilities
+        run: >-
+          docker run --rm --volume /var/run/docker.sock:/var/run/docker.sock
+          anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76535db878503dfacf8e9a77
+          docker:brainwire:local --only-fixed --fail-on high
+
       - name: Restart the StatefulSet on its retained volume
         run: python crates/server/tests/kubernetes_restart.py --image brainwire:local
