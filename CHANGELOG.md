@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A relationship between two known nodes is looked up, not searched for.** When a pattern names
+  both ends (`(a {entity_id: $a})-[r:T]->(b {entity_id: $b})`, or two nodes matched before), the
+  hop goes to that pair in storage order instead of reading every relationship of the first node.
+  On a node with 80,000 relationships, 2,000 such lookups went from 29 s to 0.03 s. `MERGE` of a
+  relationship already worked this way; reads, `DELETE r` and `WHERE (a)-[:T]->(b)` now do too.
 - A relationship index can be created again right after it is dropped. The statement used to be
   refused, as a mistake of the caller, until the background cleanup of the old one ended.
 - **Release images are signed and list their components.** `cosign verify` proves that this

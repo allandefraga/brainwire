@@ -2112,6 +2112,11 @@ impl Planner<'_, '_, '_> {
             };
             let node = chain[target];
             let to_bound = is_bound(node, bound);
+            // An end the row already names by its id is looked for among the relationships.
+            let to_access = match self.access(node, bound, before, conjunct_list) {
+                named @ Access::EntityEq(_) if !to_bound => named,
+                _ => Access::Bound,
+            };
             let rel_bound = rel.var.as_ref().is_some_and(|v| before.contains_key(v));
             steps.push(Step {
                 kind: StepKind::Expand(Expand {
@@ -2126,7 +2131,7 @@ impl Planner<'_, '_, '_> {
                         bound: to_bound,
                         labels: node.labels.clone(),
                         props: node.props.clone(),
-                        access: Access::Bound,
+                        access: to_access,
                         prefetch: RowHint::default(),
                     },
                     rel_props: rel.props.clone(),

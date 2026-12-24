@@ -2943,6 +2943,76 @@ fn visit_edge_prefix<E: From<GraphError> + From<StoreError>>(
         })
     })
 }
+
+/// The longest list read whole, and kept in memory, to find the relationships that end on a
+/// given node: in a longer one they are looked for.
+const SHORT_LIST: usize = 64;
+
+/// Stream the relationships of `node` whose other end is `other`, in the order of
+/// [`visit_edges`], without reading the rest of a long list: a relationship's key goes on
+/// with its other end. `types` limits the relationship types; empty, every type of `catalog`.
+pub fn visit_edges_to<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn,
+    catalog: &Catalog,
+    cf: Cf,
+    (node, other): (NodeId, NodeId),
+    types: &[EdgeTypeId],
+    mut visit: impl FnMut(EdgeRef) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut each = |key: &[u8]| {
+        let (_, edge_type, other, id) = decode_edge_key(key).map_err(GraphError::from)?;
+        visit(EdgeRef {
+            edge_type,
+            other,
+            id,
+        })
+    };
+    let end = other.0.to_be_bytes();
+    let mut key = [0; 26];
+    key[..8].copy_from_slice(&node.0.to_be_bytes());
+    let every: Vec<EdgeTypeId>;
+    let mut types = types;
+    if types.is_empty() {
+        if let Some(list) = txn.short_adjacency(cf, &key[..8], SHORT_LIST)? {
+            for rest in list.as_chunks::<18>().0.iter().filter(|r| r[2..10] == end) {
+                key[8..].copy_from_slice(rest);
+                each(&key)?;
+            }
+            return Ok(());
+        }
+        let ids: std::collections::BTreeSet<_> =
+            catalog.edge_types.iter().map(|ty| ty.id.0).collect();
+        every = ids.into_iter().map(EdgeTypeId).collect();
+        types = &every;
+    }
+    for ty in types {
+        key[8..10].copy_from_slice(&ty.0.to_be_bytes());
+        if let Some(list) = txn.short_adjacency(cf, &key[..10], SHORT_LIST)? {
+            // Sorted by the other end.
+            let (mut lo, mut hi) = (0, list.len() / 16);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if list[mid * 16..mid * 16 + 8] < end[..] {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for rest in list[lo * 16..].as_chunks::<16>().0 {
+                if rest[..8] != end {
+                    break;
+                }
+                key[10..].copy_from_slice(rest);
+                each(&key)?;
+            }
+            continue;
+        }
+        key[10..18].copy_from_slice(&end);
+        txn.visit_prefix::<E>(cf, &key[..18], |key, _| each(key))?;
+    }
+    Ok(())
+}
+
 fn edges(txn: &Txn, cf: Cf, node: NodeId) -> Result<Vec<EdgeRef>, GraphError> {
     let mut found = Vec::new();
     visit_edges::<GraphError>(txn, cf, node, |edge| {
@@ -3933,6 +4003,56 @@ mod tests {
             })
             .unwrap();
             assert_eq!(all, [selected, adjacent]);
+        }
+    }
+
+    #[test]
+    fn a_named_end_is_found_in_short_long_and_just_emptied_lists() {
+        let (_dir, _res, db, cat) = setup();
+        let (node, ty) = (NodeId(5), cat.edge_types[0].id);
+        let to = |txn: &Txn<'_>, other, types: &[EdgeTypeId]| {
+            let mut found = Vec::new();
+            visit_edges_to::<GraphError>(txn, &cat, Cf::Out, (node, other), types, |edge| {
+                assert_eq!((edge.edge_type, edge.other), (ty, other));
+                found.push(edge.id.0);
+                Ok(())
+            })
+            .unwrap();
+            found
+        };
+        // Every size around the limit, then deleted from the front down to nothing: each
+        // commit has to be seen by the next read, whatever the one before kept.
+        for size in [1, SHORT_LIST as u64, SHORT_LIST as u64 + 1, 2000] {
+            let mut seed = db.begin();
+            for other in 0..size {
+                for id in [3, 4] {
+                    let key = edge_key(node, ty, NodeId(other * 2), EdgeId(id));
+                    seed.put(Cf::Out, key, Vec::new());
+                }
+            }
+            seed.commit().unwrap();
+            let mut left = 0;
+            while left < size {
+                let txn = db.begin();
+                for types in [&[ty][..], &[]] {
+                    assert_eq!(to(&txn, NodeId(left * 2), types), [3, 4]);
+                    assert_eq!(to(&txn, NodeId(size * 2 - 2), types), [3, 4]);
+                    assert!(to(&txn, NodeId(left * 2 + 1), types).is_empty());
+                    assert!(to(&txn, NodeId(size * 2), types).is_empty());
+                }
+                let next = (left + size.div_ceil(3)).min(size);
+                let mut gone = db.begin();
+                for other in left..next {
+                    for id in [3, 4] {
+                        gone.delete(Cf::Out, edge_key(node, ty, NodeId(other * 2), EdgeId(id)));
+                    }
+                }
+                assert!(to(&gone, NodeId(left * 2), &[ty]).is_empty());
+                gone.commit().unwrap();
+                assert!(to(&db.begin(), NodeId(left * 2), &[ty]).is_empty());
+                assert_eq!(to(&txn, NodeId(left * 2), &[ty]), [3, 4]);
+                left = next;
+            }
         }
     }
 

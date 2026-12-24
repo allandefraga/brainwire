@@ -3323,9 +3323,38 @@ fn bind_node(
     result
 }
 
+/// The node a hop has to end on, when the row says which before the hop is taken: bound
+/// already, or named by its id. `Some(None)`: there is no such node.
+fn known_end(
+    ctx: &Context<'_, '_>,
+    to: &NodeStep,
+    row: &[Val],
+) -> Result<Option<Option<NodeId>>, ExecError> {
+    if to.bound {
+        return Ok(Some(match row[to.slot] {
+            Val::Node(id) => Some(id),
+            _ => None,
+        }));
+    }
+    let Access::EntityEq(expr) = &to.access else {
+        return Ok(None);
+    };
+    let Some(ty) = to.labels.first().and_then(|l| ctx.catalog.node_type(l)) else {
+        return Ok(None);
+    };
+    match eval(expr, row, ctx) {
+        Ok(Val::Str(id)) => Ok(Some(store::find_typed_entity_id(ctx.txn, &id, ty.id)?)),
+        Ok(_) => Ok(Some(None)),
+        // Raised where the end is checked, if there is a relationship to check it on.
+        Err(_) => Ok(None),
+    }
+}
+
+/// The relationships of `node`, or only those with `end` when there is one.
 pub(super) fn adjacency(
     ctx: &Context<'_, '_>,
     node: NodeId,
+    end: Option<NodeId>,
     direction: Direction,
     types: &[brainwire_core::ids::EdgeTypeId],
     visit: &mut dyn FnMut(EdgeRef, Cf) -> Result<(), Flow>,
@@ -3343,7 +3372,10 @@ pub(super) fn adjacency(
             }
             visit(edge, cf)
         };
-        if types.is_empty() {
+        if let Some(end) = end {
+            let pair = (node, end);
+            store::visit_edges_to::<Flow>(ctx.txn, ctx.catalog, cf, pair, types, &mut each)?;
+        } else if types.is_empty() {
             store::visit_edges::<Flow>(ctx.txn, cf, node, &mut each)?;
         } else {
             for ty in types {
@@ -3410,6 +3442,14 @@ fn expand_from(
         }
         return Ok(());
     }
+    let end = match expand.length {
+        None => known_end(ctx, &expand.to, &row)?,
+        Some(_) => None,
+    };
+    if end == Some(None) {
+        return Ok(());
+    }
+    let end = end.flatten();
     if expand.counted {
         let mut matches = 0;
         if let Some((min, max)) = expand.length {
@@ -3431,6 +3471,7 @@ fn expand_from(
             adjacency(
                 ctx,
                 from,
+                end,
                 expand.direction,
                 &expand.types,
                 &mut |edge, cf| {
@@ -3461,6 +3502,7 @@ fn expand_from(
         return adjacency(
             ctx,
             from,
+            end,
             expand.direction,
             &expand.types,
             &mut |edge, cf| {
@@ -3587,6 +3629,7 @@ fn var_length(
     adjacency(
         ctx,
         current,
+        None,
         expand.direction,
         &expand.types,
         &mut |edge, cf| {

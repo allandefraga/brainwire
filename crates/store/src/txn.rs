@@ -872,14 +872,8 @@ impl<'db> Txn<'db> {
         prefix: &[u8],
         mut visit: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let staged = |((family, key), _): (&Key, _)| *family == cf && key.starts_with(prefix);
-        let changed = !self.writes.is_empty()
-            && self
-                .writes
-                .range((cf, prefix.to_vec())..)
-                .next()
-                .is_some_and(staged);
-        let Some((records, seq, record)) = self.record(cf, prefix).filter(|_| !changed) else {
+        let known = self.record(cf, prefix);
+        let Some((records, seq, record)) = known.filter(|_| !self.staged_under(cf, prefix)) else {
             return self.visit_prefix(cf, prefix, |key, _| visit(key));
         };
         const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
@@ -918,6 +912,63 @@ impl<'db> Txn<'db> {
             records.put(record, seq, Some(list.into()));
         }
         Ok(())
+    }
+
+    fn staged_under(&self, cf: Cf, prefix: &[u8]) -> bool {
+        let staged = |((family, key), _): (&Key, _)| *family == cf && key.starts_with(prefix);
+        !self.writes.is_empty()
+            && self
+                .writes
+                .range((cf, prefix.to_vec())..)
+                .next()
+                .is_some_and(staged)
+    }
+
+    /// The keys [`Self::visit_adjacency`] visits, in order and without their `prefix`, when
+    /// they are in memory or few enough to be read and kept there. `None`: look for the one
+    /// wanted instead (a long list, one this transaction changed, one just emptied).
+    pub(crate) fn short_adjacency(
+        &self,
+        cf: Cf,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Option<std::sync::Arc<[u8]>>, StoreError> {
+        const KEY: usize = crate::relationship_index::EDGE_KEY_BYTES;
+        let known = self.record(cf, prefix);
+        let Some((records, seq, record)) = known.filter(|_| !self.staged_under(cf, prefix)) else {
+            return Ok(None);
+        };
+        if let Some(Some(list)) = records.get(record, seq) {
+            return Ok(Some(list));
+        }
+        let mut options = rocksdb::ReadOptions::default();
+        if let Some(upper) = prefix_end(prefix) {
+            options.set_iterate_upper_bound(upper);
+        }
+        // Relationships deleted a moment ago are still passed one by one.
+        options.set_max_skippable_internal_keys(8 * limit as u64);
+        let mut disk = self
+            .snapshot
+            .raw_iterator_cf_opt(&self.db.cf(cf.name())?, options);
+        disk.seek(prefix);
+        let mut list = Vec::new();
+        while let Some(key) = disk.key().filter(|key| key.starts_with(prefix)) {
+            if key.len() != KEY || list.len() == limit * (KEY - prefix.len()) {
+                return Ok(None);
+            }
+            list.extend_from_slice(&key[prefix.len()..]);
+            disk.next();
+        }
+        match disk.status() {
+            Ok(()) => {}
+            Err(error) if error.kind() == rocksdb::ErrorKind::Incomplete => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let list: std::sync::Arc<[u8]> = list.into();
+        if list.len() <= records.longest() {
+            records.put(record, seq, Some(list.clone()));
+        }
+        Ok(Some(list))
     }
 
     /// A reader of `cf` for keys asked in ascending order (an ACL row per node of a label

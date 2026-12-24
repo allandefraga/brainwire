@@ -190,31 +190,38 @@ fn search(
     {
         let mut layer: HashMap<NodeId, Parents> = HashMap::new();
         for node in std::mem::take(&mut frontier) {
-            let walked = adjacency(ctx, node, step.direction, &step.types, &mut |edge, cf| {
-                ctx.budget.tick()?;
-                let other = edge.other;
-                let known = layer.contains_key(&other);
-                if reached.contains_key(&other) || known && !step.all {
-                    return Ok(());
-                }
-                let rel = relationship(node, &edge, cf);
-                if ctx.visibility.is_some() && !graph::visible(ctx, other)?
-                    || !rel_props_ok(ctx, &step.rel_props, &rel, row)?
-                {
-                    return Ok(());
-                }
-                let bytes = PARENT_BYTES + if known { 0 } else { NODE_BYTES };
-                ctx.budget.retain(bytes)?;
-                *held += bytes;
-                layer.entry(other).or_default().push((node, rel));
-                if !known {
-                    frontier.push(other);
-                }
-                if other == to && !step.all {
-                    return Err(Flow::Stop);
-                }
-                Ok(())
-            });
+            let walked = adjacency(
+                ctx,
+                node,
+                None,
+                step.direction,
+                &step.types,
+                &mut |edge, cf| {
+                    ctx.budget.tick()?;
+                    let other = edge.other;
+                    let known = layer.contains_key(&other);
+                    if reached.contains_key(&other) || known && !step.all {
+                        return Ok(());
+                    }
+                    let rel = relationship(node, &edge, cf);
+                    if ctx.visibility.is_some() && !graph::visible(ctx, other)?
+                        || !rel_props_ok(ctx, &step.rel_props, &rel, row)?
+                    {
+                        return Ok(());
+                    }
+                    let bytes = PARENT_BYTES + if known { 0 } else { NODE_BYTES };
+                    ctx.budget.retain(bytes)?;
+                    *held += bytes;
+                    layer.entry(other).or_default().push((node, rel));
+                    if !known {
+                        frontier.push(other);
+                    }
+                    if other == to && !step.all {
+                        return Err(Flow::Stop);
+                    }
+                    Ok(())
+                },
+            );
             match walked {
                 Err(Flow::Stop) => break,
                 walked => walked?,
