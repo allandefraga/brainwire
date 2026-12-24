@@ -61,8 +61,7 @@ pub(super) fn validate(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Resu
     };
     if (min..=max).contains(&args.len()) {
         for (arg, (label, kind)) in args.iter().zip(declared) {
-            // One that needs a row has its value, and its type, only then.
-            if *kind == ArgType::Any || arg.any(&|e| matches!(e, Expr::Var(_))) {
+            if *kind == ArgType::Any || reads_row(arg) {
                 continue;
             }
             typed(name, label, *kind, &eval::eval(arg, &[], ctx)?)

@@ -777,6 +777,7 @@ fn a_reader_may_call_each_new_name_and_nothing_else_became_reachable() {
         "CALL algo.pageRank.stream(null, null) YIELD node RETURN node",
         "CALL algo.write() YIELD x RETURN x",
         "CALL db.nodeAcls([]) YIELD label RETURN label",
+        "CALL algo.WCC() YIELD node, componentId SET node.title = 'x'",
     ] {
         let mut tx = QueryTransaction::begin(&db).unwrap();
         let error = tx
@@ -790,14 +791,4 @@ fn a_reader_may_call_each_new_name_and_nothing_else_became_reachable() {
             "{q}: {error}"
         );
     }
-    // A write cannot share a query with the new calls.
-    let error = query(
-        &db,
-        "CREATE (:P {entity_id:'zz'}) WITH 1 AS x CALL algo.WCC() YIELD node RETURN node",
-    )
-    .unwrap_err();
-    assert!(
-        error.contains("cannot share a query with writes") || error.contains("first clause"),
-        "{error}"
-    );
 }

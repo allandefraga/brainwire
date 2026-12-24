@@ -293,6 +293,11 @@ fn index_kind(args: &[Expr]) -> Result<Option<&str>, ExecError> {
     }
 }
 
+/// Whether `arg` has a variable: it has its value, and its type, only for a row.
+fn reads_row(arg: &Expr) -> bool {
+    arg.any(&|e| matches!(e, Expr::Var(_)))
+}
+
 pub(super) fn validate(
     name: &str,
     args: &[Expr],
@@ -348,7 +353,10 @@ pub(super) fn validate(
     } else if name == "knowledge.rank" {
         knowledge::options(args, ctx)?;
     } else if name == fulltext::NAME {
-        fulltext::prepare(args, ctx)?;
+        // One that needs a row is checked when it runs.
+        if !(2..=3).contains(&args.len()) || !args.iter().any(reads_row) {
+            fulltext::prepare(args, ctx)?;
+        }
     } else {
         options(name, args, ctx)?;
     }
@@ -691,6 +699,17 @@ pub(super) fn run_in_row(
 ) -> Result<Vec<Bindings>, ExecError> {
     if crate::procnames::is_falkor(name) {
         falkor::run(name, args, yields, ctx, row)
+    } else if name == fulltext::NAME {
+        let values = args.iter().map(|arg| {
+            let value = super::eval::eval(arg, row, ctx)?.into_value()?;
+            Ok(Expr::Literal(value))
+        });
+        run(
+            name,
+            &values.collect::<Result<Vec<_>, ExecError>>()?,
+            yields,
+            ctx,
+        )
     } else {
         run(name, args, yields, ctx)
     }

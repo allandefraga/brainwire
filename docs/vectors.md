@@ -48,6 +48,17 @@ CALL db.index.vector.queryNodes('messages', 6, m.embedding) YIELD node, score
 RETURN node.entity_id, score
 ```
 
+The rows it finds can be written. This links each message to its nearest ones:
+
+```cypher
+MATCH (m:Message)
+CALL db.index.vector.queryNodes('messages', 6, m.embedding) YIELD node, score
+WITH m, node, score WHERE node <> m
+MERGE (m)-[r:SIMILAR]->(node) SET r.score = score
+```
+
+On many nodes, run it in [batches](local-cypher.md#supported-cypher).
+
 ### FalkorDB's syntax
 
 ```cypher

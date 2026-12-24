@@ -527,7 +527,8 @@ reader can call them; they follow the [reader's visibility](#supported-cypher): 
 relationship the reader cannot see is not loaded, counted or hinted at, and a path
 or component never crosses one. They may follow a `MATCH` and take its variables
 (`MATCH (a:Person {entity_id: 'x'}) CALL algo.BFS(a, 2, null) YIELD nodes, edges ...`),
-and run once per row.
+and run once per row. Later clauses may write what they return
+(`CALL algo.WCC() YIELD node, componentId SET node.component = componentId`).
 
 ```cypher
 CALL algo.pageRank('Page', 'LINK') YIELD node, score RETURN node.title, score ORDER BY score DESC LIMIT 5

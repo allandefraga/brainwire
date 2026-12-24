@@ -167,11 +167,11 @@ LIMIT 10
 Calls accept zero arguments or one options map (including a `$parameter`);
 `graph.reachable` requires a map specifying `source` and `sourceLabel`;
 `graph.shortestPath` additionally requires `target` and `targetLabel`.
-Explicit `YIELD` fields and final `RETURN` are required. Keywords ignore case;
-procedure names and option/field names use the casing shown here. Only one call
-followed by one `RETURN` is supported per query. Standalone calls, `YIELD *`,
-`WITH`, `ORDER BY`, multiple calls and calls mixed with writes in the same query
-are not implemented. Earlier runs within a `QueryTransaction` may write data;
+Explicit `YIELD` fields are required. Keywords ignore case;
+procedure names and option/field names use the casing shown here. A call is
+the first clause of its query, or of a `CALL { }`; `MATCH`, `WITH`, `ORDER BY` and
+writes may follow it, so `CALL graph.pagerank() YIELD node, score SET node.rank = score`
+stores a result. `YIELD *` is not supported. Earlier runs within a `QueryTransaction` may write data;
 analytics sees those staged changes and rollback still discards them.
 
 | Procedure | Available YIELD fields | Behavior |

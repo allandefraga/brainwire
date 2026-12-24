@@ -846,8 +846,8 @@ impl Planner<'_, '_, '_> {
                     yields,
                     where_,
                 } => {
-                    // FalkorDB-style procedures take bound variables and may follow a MATCH.
-                    let falkor = crate::procnames::is_falkor(name);
+                    // These take bound variables and may follow a MATCH.
+                    let falkor = crate::procnames::takes_rows(name);
                     for argument in args {
                         if argument.reads_graph() {
                             return Err(unsupported(
@@ -872,17 +872,11 @@ impl Planner<'_, '_, '_> {
                             "{name} must be the first clause of its query"
                         )));
                     }
+                    // What a search or an algorithm finds may be written, unless it may be virtual.
+                    let finds = falkor || name.starts_with("graph.") || name == "knowledge.rank";
                     if !introspection
-                        && clauses.iter().any(|c| {
-                            !matches!(
-                                c,
-                                Clause::Call { .. }
-                                    | Clause::Return(_)
-                                    | Clause::With(_)
-                                    | Clause::Match { .. }
-                                    | Clause::Unwind { .. }
-                            )
-                        })
+                        && (!finds || self.ctx.hybrid.is_some())
+                        && deep(clauses.iter()).iter().any(|c| c.writes())
                     {
                         return Err(unsupported(format!(
                             "{name} cannot share a query with writes"

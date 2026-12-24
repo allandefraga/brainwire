@@ -232,12 +232,12 @@ impl From<GraphError> for ExecError {
     fn from(e: GraphError) -> Self {
         match e {
             GraphError::Txn(TxnError::Conflict) => Self::Conflict,
-            GraphError::UnknownLabel(s)
-            | GraphError::UnknownEdgeType(s)
-            | GraphError::Catalog(s) => Self::Semantic(s),
+            GraphError::Catalog(s) => Self::Semantic(s),
             e @ GraphError::PropertyType { .. } => Self::ConstraintViolation(e.to_string()),
             // Caller mistakes, not storage failures: surface as client errors.
-            e @ (GraphError::BadSignature(_)
+            e @ (GraphError::UnknownLabel(_)
+            | GraphError::UnknownEdgeType(_)
+            | GraphError::BadSignature(_)
             | GraphError::ReservedProperty(_)
             | GraphError::UnstorableProperty(..)
             | GraphError::Acl(_)

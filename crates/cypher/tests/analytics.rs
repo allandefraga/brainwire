@@ -273,7 +273,6 @@ fn filters_and_selected_fields_cannot_hide_bad_arguments_or_bad_return() {
         "CALL graph.degree({}) YIELD node WHERE 123 RETURN node",
         "UNWIND [] AS x CALL graph.project({}) YIELD nodeCount RETURN nodeCount",
         "CREATE (a:Page {entity_id:'a'}) CALL graph.project() YIELD nodeCount RETURN nodeCount",
-        "CALL graph.degree() YIELD node SET node.x = 1 RETURN node",
     ] {
         assert!(execute(&db, query, &BTreeMap::new()).is_err(), "{query}");
         assert_eq!(db.stats().unwrap().nodes, 0);

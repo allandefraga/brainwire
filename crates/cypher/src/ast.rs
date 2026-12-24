@@ -21,15 +21,20 @@ impl Query {
 
     /// Every clause, those inside `CALL { }` too: what a check of the whole query must see.
     pub fn deep_clauses(&self) -> Vec<&Clause> {
-        let mut out = vec![];
-        for clause in self.all_clauses() {
-            out.push(clause);
-            if let Clause::Subquery { query, .. } = clause {
-                out.extend(query.deep_clauses());
-            }
-        }
-        out
+        deep(self.all_clauses())
     }
+}
+
+/// `clauses` and those of the `CALL { }` among them.
+pub fn deep<'a>(clauses: impl Iterator<Item = &'a Clause>) -> Vec<&'a Clause> {
+    let mut out = vec![];
+    for clause in clauses {
+        out.push(clause);
+        if let Clause::Subquery { query, .. } = clause {
+            out.extend(query.deep_clauses());
+        }
+    }
+    out
 }
 
 impl Clause {

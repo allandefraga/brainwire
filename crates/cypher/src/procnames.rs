@@ -53,6 +53,12 @@ pub fn is_falkor(name: &str) -> bool {
     ALGO.contains(&name) || CATALOG.contains(&name)
 }
 
+/// True for the read-only procedures whose arguments may come from the row, so they can stand
+/// anywhere in a query.
+pub fn takes_rows(name: &str) -> bool {
+    is_falkor(name) || name == "db.index.fulltext.queryNodes"
+}
+
 /// What an argument has to be; null always is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgType {

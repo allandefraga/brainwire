@@ -88,6 +88,15 @@ CALL db.index.fulltext.queryNodes('ticket_text', 'deploy', {skip: 10, limit: 10}
 YIELD node, score RETURN node, score
 ```
 
+The words can come from the row, and later clauses can read or write what was found.
+The search runs once per row:
+
+```cypher
+MATCH (t:Topic)
+CALL db.index.fulltext.queryNodes('ticket_text', t.words, {limit: 5}) YIELD node
+MERGE (t)-[:ABOUT]->(node)
+```
+
 `limit` defaults to **1,000**. The maximum is 10,000, and `skip + limit` must not
 exceed 10,000. Neo4j returns every hit by default, which cannot be done within a
 bounded top-K budget.
