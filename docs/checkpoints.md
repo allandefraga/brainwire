@@ -41,6 +41,10 @@ checkpoint or download it for offline restoration. Schedule backups and manage
 retention outside the server. Tests reopen a checkpoint, audit it,
 read its indexes and write new nodes without reusing an existing identity.
 
+A checkpoint is built in `<destination>.tmp` and renamed when complete, so a directory with the
+final name is always whole. If the process dies in between, the next open of the source database
+removes that partial directory.
+
 ## Online checkpoints over Bolt
 
 A running server can create the same native checkpoint without stopping,

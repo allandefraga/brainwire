@@ -188,7 +188,7 @@ time, whether the last stop was clean or a SIGKILL:
 ```mermaid
 flowchart TD
   O["DB::open_cf_descriptors"] --> R["RocksDB replays every live WAL file<br/>into memtables, flushes them to L0<br/>and starts a new empty WAL"]
-  R --> B["bulk::recover: delete bulk-load.tmp/,<br/>finish or drop a half-published bulk load"]
+  R --> B["bulk::recover: delete bulk-load.tmp/,<br/>finish or drop a half-published bulk load;<br/>remove an interrupted checkpoint"]
   B --> S["load commit/sequence marker<br/>(the last durable commit)"]
   S --> T["typed-format check"]
   T --> F["fulltext::rebuild: load persisted<br/>full-text statistics (recount if missing)"]
@@ -313,6 +313,7 @@ flowchart TD
     OPTIONS-000790                 last two RocksDB option files
     LOG  LOG.old.<micros>          RocksDB diagnostic log, one old file per open
     bulk-load.tmp/                 bulk-loader scratch, removed at open
+    checkpoint.pending             names the checkpoint being made, removed when it ends
   other/                           another graph
   .vgraphs/  .hybrid/              virtual and hybrid graph definitions
   .brainwire-cluster.json          quorum metadata, only in a cluster

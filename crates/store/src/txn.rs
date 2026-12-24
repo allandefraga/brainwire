@@ -88,6 +88,30 @@ pub(crate) struct Committer {
     changed: Condvar,
 }
 
+/// Names, inside the database, the checkpoint being made. RocksDB builds it in
+/// `<destination>.tmp`, whose hard links would hold deleted data's space for good if the
+/// process died there and nobody asked for the same name again.
+const PENDING_CHECKPOINT: &str = "checkpoint.pending";
+
+/// Remove what an interrupted checkpoint of the database in `path` left behind.
+pub(crate) fn clear_partial_checkpoint(path: &std::path::Path) -> std::io::Result<()> {
+    let absent = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    };
+    let marker = path.join(PENDING_CHECKPOINT);
+    let destination = match std::fs::read_to_string(&marker) {
+        Ok(destination) => destination,
+        Err(e) => return absent(e),
+    };
+    // Cut short by the same crash, the name is empty: nothing was started yet.
+    if !destination.is_empty() {
+        // Refuses a symlink, and never follows one inside.
+        std::fs::remove_dir_all(format!("{destination}.tmp")).or_else(absent)?;
+    }
+    std::fs::remove_file(&marker).or_else(absent)
+}
+
 impl Committer {
     pub(crate) fn new(conflict_history_keys: usize, sequence: Option<u64>) -> Committer {
         Committer {
@@ -189,7 +213,15 @@ impl Committer {
                 "uncertain storage write requires reopen".into(),
             ));
         }
-        rocksdb::checkpoint::Checkpoint::new(db)?.create_checkpoint(destination)?;
+        let error = |e: std::io::Error| StoreError::Checkpoint(e.to_string());
+        std::fs::write(
+            db.path().join(PENDING_CHECKPOINT),
+            destination.as_os_str().as_encoded_bytes(),
+        )
+        .map_err(error)?;
+        let made = rocksdb::checkpoint::Checkpoint::new(db)?.create_checkpoint(destination);
+        clear_partial_checkpoint(db.path()).map_err(error)?;
+        made?;
         Ok(st.tracked.then_some(st.seq))
     }
 

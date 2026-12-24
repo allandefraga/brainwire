@@ -11,6 +11,8 @@
   log, and answers `Neo.DatabaseError.Database.UnableToStartDatabase` for it alone. Damage to
   the default database, a lock or a full disk still refuse the start. See
   [starting after a crash](docs/durability.md#starting-after-a-crash).
+- A checkpoint interrupted by a crash is removed at the next start. Its `.tmp` directory used to
+  stay and keep the space of deleted data.
 - The background check for orphaned entries reads each node once instead of once per entry.
 - An environment name that looks like a setting and is not one, such as `BRAINWIRE_DATA_DIR`,
   now gets a warning with the name probably meant. It was ignored in silence, and the data went

@@ -494,6 +494,10 @@ impl Database {
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res, name)));
         let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(open_error)?;
         crate::bulk::recover(&mut db, path)?;
+        if let Err(e) = crate::txn::clear_partial_checkpoint(path) {
+            // It only holds space: not a reason to refuse the data.
+            eprintln!("an interrupted checkpoint could not be removed: {e}");
+        }
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
             db,
@@ -1276,6 +1280,39 @@ mod tests {
         drop(Database::open_config(&partial, &resources, false, true, true).unwrap());
         let error = Database::open(&partial, &resources).err().unwrap();
         assert!(matches!(error, StoreError::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn an_interrupted_checkpoint_is_removed_at_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, copies) = (dir.path().join("data"), dir.path().join("copies"));
+        std::fs::create_dir(&copies).unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let db = Database::open(&data, &res).unwrap();
+        db.checkpoint(&copies.join("good")).unwrap();
+        let marker = data.join("checkpoint.pending");
+        assert!(!marker.exists());
+        drop(db);
+        // The process died while it built `half`; `other.tmp` is somebody else's.
+        for name in ["half.tmp", "other.tmp"] {
+            std::fs::create_dir(copies.join(name)).unwrap();
+            std::fs::write(copies.join(name).join("000001.sst"), "x").unwrap();
+        }
+        std::fs::write(&marker, copies.join("half").to_str().unwrap()).unwrap();
+        drop(Database::open(&data, &res).unwrap());
+        let mut left: Vec<_> = std::fs::read_dir(&copies)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["good", "other.tmp"]);
+        assert!(!marker.exists());
+        // Died before the name was on disk, or before the directory existed.
+        for name in ["", "/nowhere/at/all"] {
+            std::fs::write(&marker, name).unwrap();
+            drop(Database::open(&data, &res).unwrap());
+            assert!(!marker.exists());
+        }
     }
 
     #[test]
