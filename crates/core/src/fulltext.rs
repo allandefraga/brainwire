@@ -160,6 +160,8 @@ pub enum Term {
     Word(String),
     /// `depl*`: every word that starts with it.
     Prefix(String),
+    /// `deplyo~`: every word at most this many edits (1 or 2) away from it.
+    Fuzzy(String, u8),
     /// `"falha no deploy"`: two words or more, side by side in one field.
     Phrase(Vec<String>),
 }
@@ -167,6 +169,55 @@ pub enum Term {
 impl From<&str> for Term {
     fn from(word: &str) -> Self {
         Term::Word(word.into())
+    }
+}
+
+/// The edits that turn `a` into the words it is compared with, one after the other: a letter
+/// added, removed or changed, or two neighbours swapped. In a sorted dictionary most words
+/// need no comparison: see [`Edits::compare`].
+pub struct Edits {
+    word: Vec<char>,
+    most: usize,
+}
+
+impl Edits {
+    pub fn new(word: &str, most: u8) -> Self {
+        let word = word.chars().collect();
+        Edits {
+            word,
+            most: usize::from(most),
+        }
+    }
+
+    /// `Ok` when `other` is close enough; else the bytes of its start no close word begins
+    /// with, or all of them when only the whole word is too far.
+    pub fn compare(&self, other: &str) -> Result<(), usize> {
+        let mut before: Vec<usize> = Vec::new();
+        let mut row: Vec<usize> = (0..=self.word.len()).collect();
+        let mut last = None;
+        for (i, (at, c)) in other.char_indices().enumerate() {
+            let mut next = vec![i + 1];
+            for (j, &w) in self.word.iter().enumerate() {
+                let mut edits = (row[j] + usize::from(w != c)).min(row[j + 1] + 1);
+                edits = edits.min(next[j] + 1);
+                if j > 0 && last == Some(w) && self.word[j - 1] == c {
+                    edits = edits.min(before[j - 1] + 1);
+                }
+                next.push(edits);
+            }
+            last = Some(c);
+            before = std::mem::replace(&mut row, next);
+            let least = |row: &[usize]| row.iter().copied().min().unwrap_or(0);
+            // A swap reaches over one row, so the one before must be spent too.
+            if least(&row) > self.most && least(&before) >= self.most {
+                return Err(at + c.len_utf8());
+            }
+        }
+        if row[self.word.len()] <= self.most {
+            Ok(())
+        } else {
+            Err(other.len())
+        }
     }
 }
 
@@ -194,7 +245,7 @@ pub struct FulltextQuery {
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum QueryError {
     #[error(
-        "fulltext query syntax not supported: {construct} at offset {offset}; supported: words, \"a phrase\", prefix*, +required, -excluded"
+        "fulltext query syntax not supported: {construct} at offset {offset}; supported: words, \"a phrase\", prefix*, fuzzy~, +required, -excluded"
     )]
     Syntax {
         construct: &'static str,
@@ -238,6 +289,7 @@ pub fn parse_query(analyzer: Analyzer, text: &str) -> Result<FulltextQuery, Quer
         let mut quote = None;
         let mut phrase = false;
         let mut prefix = false;
+        let mut fuzzy = None;
         while let Some(&(i, c)) = chars.peek() {
             if !escaped && quote.is_none() && c.is_whitespace() {
                 break;
@@ -281,7 +333,17 @@ pub fn parse_query(analyzer: Analyzer, text: &str) -> Result<FulltextQuery, Quer
                         prefix = true;
                     }
                     '*' | '?' => return Err(syntax("wildcard", i)),
-                    '~' => return Err(syntax("fuzzy", i)),
+                    '~' if buf.ends_with(ends_a_word) => {
+                        let edits = rest[1..].split(char::is_whitespace).next();
+                        fuzzy = Some(match edits.unwrap_or_default() {
+                            "" | "2" => 2,
+                            "1" => 1,
+                            "0" => 0,
+                            _ => return Err(syntax("fuzzy other than ~0, ~1 or ~2", i)),
+                        });
+                        chars.next_if(|(_, c)| c.is_ascii_digit());
+                    }
+                    '~' => return Err(syntax("fuzzy without a word", i)),
                     '^' => return Err(syntax("boost", i)),
                     ':' => return Err(syntax("field", i)),
                     '(' | ')' => return Err(syntax("group", i)),
@@ -305,9 +367,12 @@ pub fn parse_query(analyzer: Analyzer, text: &str) -> Result<FulltextQuery, Quer
         let clause = if phrase && words.len() > 1 {
             vec![Term::Phrase(words)]
         } else {
-            let last = if prefix { words.pop() } else { None };
-            let words = words.into_iter().map(Term::Word);
-            words.chain(last.map(Term::Prefix)).collect()
+            let last = match fuzzy {
+                _ if prefix => words.pop().map(Term::Prefix),
+                Some(edits @ 1..) => words.pop().map(|word| Term::Fuzzy(word, edits)),
+                _ => None,
+            };
+            words.into_iter().map(Term::Word).chain(last).collect()
         };
         for term in clause {
             let e = terms.entry(term).or_insert(occur);

@@ -138,7 +138,7 @@ limit = "2GiB"
                         assert syntax.code == SYNTAX, syntax.code
                         assert syntax.message.endswith(
                             "fulltext query syntax not supported: wildcard at offset 1; "
-                            'supported: words, "a phrase", prefix*, +required, -excluded'), syntax.message
+                            'supported: words, "a phrase", prefix*, fuzzy~, +required, -excluded'), syntax.message
                         missing = fails(session, QUERY.format(opts=""), index="nope", q="deploy")
                         assert (hint.code, missing.code) == (SYNTAX, "Neo.ClientError.Statement.SemanticError")
                         assert missing.message.endswith("no full-text index named nope"), missing.message

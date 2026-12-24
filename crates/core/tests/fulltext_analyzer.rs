@@ -1,5 +1,5 @@
 use brainwire_core::fulltext::{
-    count_phrase, parse_query, tokens, Analyzer, Occur, QueryError, Term,
+    count_phrase, parse_query, tokens, Analyzer, Edits, Occur, QueryError, Term,
 };
 use Analyzer::{StandardEmoji as E, StandardFolding as F, StandardNoStopWords as N};
 
@@ -108,7 +108,10 @@ fn query_refusals_name_the_construct_and_offset() {
     assert_eq!(syn("*"), ("wildcard", 0));
     assert_eq!(syn("e-*"), ("wildcard", 2));
     assert_eq!(syn("a?"), ("wildcard", 1));
-    assert_eq!(syn("a~"), ("fuzzy", 1));
+    assert_eq!(syn("a ~1"), ("fuzzy without a word", 2));
+    for t in ["a~3", "a~12", "a~0.5", "a~b", "a~1*"] {
+        assert_eq!(syn(t), ("fuzzy other than ~0, ~1 or ~2", 1), "{t}");
+    }
     assert_eq!(syn("a^2"), ("boost", 1));
     assert_eq!(syn("title:a"), ("field", 5));
     assert_eq!(syn("(a)"), ("group", 0));
@@ -132,7 +135,7 @@ fn query_refusals_name_the_construct_and_offset() {
 
     assert_eq!(
         parse_query(F, "ab?").unwrap_err().to_string(),
-        "fulltext query syntax not supported: wildcard at offset 2; supported: words, \"a phrase\", prefix*, +required, -excluded"
+        "fulltext query syntax not supported: wildcard at offset 2; supported: words, \"a phrase\", prefix*, fuzzy~, +required, -excluded"
     );
     assert_eq!(
         QueryError::NoPositiveTerm.to_string(),
@@ -234,4 +237,63 @@ fn phrases_and_prefixes() {
     );
     assert_eq!(count("falha deploy no", "falha no"), (0, 3));
     assert_eq!(count("a", "a b"), (0, 1));
+}
+
+#[test]
+fn fuzzy_words() {
+    use Occur::*;
+    let fuzzy = |word: &str, edits| Term::Fuzzy(word.into(), edits);
+    assert_eq!(q("Deplyo~"), [(fuzzy("deplyo", 2), Should)]);
+    assert_eq!(
+        q("+São~1 a~0"),
+        [("a".into(), Should), (fuzzy("sao", 1), Must)]
+    );
+    assert_eq!(
+        q("-e-mial~2 x"),
+        [
+            ("e".into(), MustNot),
+            ("x".into(), Should),
+            (fuzzy("mial", 2), MustNot)
+        ]
+    );
+
+    // Every pair of short words over three letters, against the textbook recursion; and what
+    // a word is refused at begins no close word.
+    fn edits(a: &[u8], b: &[u8]) -> usize {
+        let (Some((x, more_a)), Some((y, more_b))) = (a.split_last(), b.split_last()) else {
+            return a.len() + b.len();
+        };
+        let mut least = (edits(more_a, more_b) + usize::from(x != y))
+            .min(edits(more_a, b) + 1)
+            .min(edits(a, more_b) + 1);
+        if a.len() > 1 && b.len() > 1 && a[a.len() - 2] == *y && b[b.len() - 2] == *x {
+            least = least.min(edits(&a[..a.len() - 2], &b[..b.len() - 2]) + 1);
+        }
+        least
+    }
+    let mut words = vec![String::new()];
+    for from in 0.. {
+        if words[from].len() == 5 {
+            break;
+        }
+        for c in ["a", "b", "c"] {
+            words.push(words[from].clone() + c);
+        }
+    }
+    for word in ["abca", "b", "ccabb"] {
+        for most in [1, 2] {
+            let close = Edits::new(word, most);
+            let near = |w: &String| edits(word.as_bytes(), w.as_bytes()) <= usize::from(most);
+            for other in &words {
+                let got = close.compare(other);
+                assert_eq!(got.is_ok(), near(other), "{word}~{most} {other}");
+                if let Err(start) = got {
+                    let shares =
+                        |w: &&String| start < other.len() && w.starts_with(&other[..start]);
+                    let missed = words.iter().filter(shares).find(|w| near(w));
+                    assert_eq!(missed, None, "{word}~{most} skipped at {other}");
+                }
+            }
+        }
+    }
 }

@@ -313,11 +313,11 @@ fn refusals_are_stable_and_read_nothing() {
     };
     syntax(
         "alpha \"beta",
-        "fulltext query syntax not supported: phrase without its closing quote at offset 6; supported: words, \"a phrase\", prefix*, +required, -excluded",
+        "fulltext query syntax not supported: phrase without its closing quote at offset 6; supported: words, \"a phrase\", prefix*, fuzzy~, +required, -excluded",
     );
     syntax(
         "al*a",
-        "fulltext query syntax not supported: wildcard at offset 2; supported: words, \"a phrase\", prefix*, +required, -excluded",
+        "fulltext query syntax not supported: wildcard at offset 2; supported: words, \"a phrase\", prefix*, fuzzy~, +required, -excluded",
     );
     let semantic =
         |index: &str, q: &str, options: &str, message: &str| match refuse(index, q, options) {

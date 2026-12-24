@@ -16,9 +16,10 @@
 - **A request may decode to 256 MiB** (it was 64 MiB), the size it may already have on the
   wire, so a text over 64 MiB needs no server setting other than memory. The shared
   `memory.ingress` pool bounds all requests together, as before.
-- **Phrases and prefixes in full-text search:** `"falha no deploy"` finds the words side by
-  side and `depl*` every word that starts so, alone or after `+` and `-`. Existing indexes
-  answer them as they are.
+- **Phrases, prefixes and typing errors in full-text search:** `"falha no deploy"` finds the
+  words side by side, `depl*` every word that starts so, and `deplyo~` (or `deplyo~1`) every
+  word at most two edits (or one) away, alone or after `+` and `-`. Existing indexes answer
+  them as they are.
 - **Emoji can be searched:** the full-text analyzer `standard-emoji` keeps each emoji as a
   term. The default analyzer still drops them, so existing indexes do not change.
 - **Document grants no longer slow every read.** A reader whose policy carries document

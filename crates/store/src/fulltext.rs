@@ -319,6 +319,15 @@ pub fn term_prefix(index: u32, term: &str) -> Vec<u8> {
     key
 }
 
+/// The term of a posting key.
+pub fn key_term(key: &[u8]) -> Result<String, StoreError> {
+    let bytes = key.get(NAMESPACE.len() + 5..).unwrap_or_default();
+    brainwire_core::keys::get_bytes(&mut &bytes[..])
+        .ok()
+        .and_then(|term| String::from_utf8(term).ok())
+        .ok_or_else(|| StoreError::Corrupt("full-text key".into()))
+}
+
 /// What the postings of every term that starts with `start` begin with.
 pub fn terms_from(index: u32, start: &str) -> Vec<u8> {
     let mut key = term_prefix(index, start);

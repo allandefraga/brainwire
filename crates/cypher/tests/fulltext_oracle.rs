@@ -139,7 +139,7 @@ enum Op {
 }
 
 /// A word of the pool, how it occurs (0 = plain, 1 = `+`, 2 = `-`) and what it is: itself, a
-/// phrase with a second word, or its first characters as a prefix.
+/// phrase with a second word, or its first characters as a prefix or with a number of edits.
 #[derive(Clone, Copy, Debug)]
 struct Clause {
     word: usize,
@@ -152,6 +152,7 @@ enum Kind {
     Word,
     Phrase(usize),
     Prefix(usize),
+    Fuzzy(usize, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +234,7 @@ fn clause() -> impl Strategy<Value = Clause> {
         5 => Just(Kind::Word),
         3 => (0..8usize).prop_map(Kind::Phrase),
         2 => (1..5usize).prop_map(Kind::Prefix),
+        2 => (1..9usize, 0..3u8).prop_map(|(n, edits)| Kind::Fuzzy(n, edits)),
     ];
     let occur = prop_oneof![6 => Just(0u8), 2 => Just(1u8), 2 => Just(2u8)];
     (0..words, 0..8usize, occur, kind).prop_map(|(any, early, occur, kind)| Clause {
@@ -311,47 +313,85 @@ fn query_text(clauses: &[Clause]) -> String {
                 Kind::Word => format!("{sign}{word}"),
                 Kind::Phrase(next) => format!("{sign}\"{word} {}\"", query_word(next)),
                 Kind::Prefix(n) => format!("{sign}{}*", start_of(word, n)),
+                Kind::Fuzzy(n, edits) => format!("{sign}{}~{edits}", start_of(word, n)),
             }
         })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-/// What a clause looks for: `n` words side by side, the last one maybe only started.
+/// The letters to add, remove, change or swap with a neighbour to turn `a` into `b`.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let mut least = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                least = least.min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    least = least.min(d[i - 2][j - 2] + 1);
+                }
+                least
+            };
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// How the last word of a clause is compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum As {
+    Written,
+    Started,
+    Near(u8),
+}
+
+/// What a clause looks for: `n` words side by side.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Sought {
     words: Vec<String>,
-    started: bool,
+    last: As,
 }
 
 impl Sought {
     fn of(analyzer: Analyzer, clause: &Clause) -> Vec<Sought> {
         let word = query_word(clause.word);
-        let single = |started| {
+        let single = |last| {
             move |word: String| Sought {
                 words: vec![word],
-                started,
+                last,
             }
         };
+        let last_as = |n, last| {
+            let mut words: Vec<String> = tokens(analyzer, &start_of(word, n)).collect();
+            let end = words.pop().map(single(last));
+            let words = words.into_iter().map(single(As::Written));
+            words.chain(end).collect()
+        };
         match clause.kind {
-            Kind::Word => tokens(analyzer, word).map(single(false)).collect(),
+            Kind::Word => tokens(analyzer, word).map(single(As::Written)).collect(),
             Kind::Phrase(next) => vec![Sought {
                 words: tokens(analyzer, &format!("{word} {}", query_word(next))).collect(),
-                started: false,
+                last: As::Written,
             }],
-            Kind::Prefix(n) => {
-                let mut words: Vec<String> = tokens(analyzer, &start_of(word, n)).collect();
-                let last = words.pop().map(single(true));
-                words.into_iter().map(single(false)).chain(last).collect()
-            }
+            Kind::Prefix(n) => last_as(n, As::Started),
+            Kind::Fuzzy(n, 0) => last_as(n, As::Written),
+            Kind::Fuzzy(n, edits) => last_as(n, As::Near(edits)),
         }
     }
 
     fn count(&self, field: &[String]) -> u32 {
         let here = |at: &[String]| {
-            at.iter().zip(&self.words).all(|(token, word)| {
-                token == word || (self.started && token.starts_with(word.as_str()))
-            })
+            at.iter()
+                .zip(&self.words)
+                .all(|(token, word)| match self.last {
+                    As::Written => token == word,
+                    As::Started => token.starts_with(word.as_str()),
+                    As::Near(most) => edits(token, word) <= usize::from(most),
+                })
         };
         field
             .windows(self.words.len())

@@ -2,13 +2,13 @@
 //! document at a time, with the ACL checked as candidates enter the heap.
 use super::*;
 use brainwire_core::fulltext::{
-    count_phrase, parse_query, Occur, QueryError, Term, B, DEFAULT_LIMIT, K1, MAX_FIELDS,
+    count_phrase, parse_query, Edits, Occur, QueryError, Term, B, DEFAULT_LIMIT, K1, MAX_FIELDS,
     MAX_WINDOW,
 };
 use brainwire_core::schema::{FulltextIndex, FulltextState, NodeType};
 use brainwire_store::fulltext::{
-    decode_posting, encode_posting, key_node, population_percent, term_prefix, terms_from,
-    FieldHit, FieldStats, IndexStats,
+    decode_posting, encode_posting, key_node, key_term, population_percent, term_prefix,
+    terms_from, FieldHit, FieldStats, IndexStats,
 };
 use brainwire_store::graph::{node_field_with_control, NodeJudge};
 use brainwire_store::txn::Cf;
@@ -22,7 +22,7 @@ const REFILL: usize = 256;
 const REFILL_BYTES: usize = MAX_FIELDS * (1 + 5 + 5) + std::mem::size_of::<(NodeId, Vec<u8>)>();
 const HIT_BYTES: usize = 64;
 
-/// One entry of a list a prefix or a phrase puts together: a posting and its allocation.
+/// One entry of a list a prefix, a fuzzy word or a phrase puts together: a posting and its allocation.
 const LISTED_BYTES: usize = std::mem::size_of::<(NodeId, Vec<u8>)>() + 32;
 
 pub(super) struct Query<'a> {
@@ -123,7 +123,7 @@ impl From<StoreError> for Halt {
 }
 
 /// One term's postings in node id order: a word's are read `REFILL` entries at a time, those
-/// of a prefix or a phrase were put together in `list`.
+/// of a prefix, a fuzzy word or a phrase were put together in `list`.
 struct Cursor<'q> {
     list: &'q [(NodeId, Vec<u8>)],
     prefix: Vec<u8>,
@@ -212,15 +212,14 @@ impl<'q> Cursor<'q> {
     }
 }
 
-/// The postings of every word that starts with `start`, as those of one word.
-fn prefix_list(
+/// Adds the postings of every key that starts with `prefix` to `found`.
+fn gather(
     ctx: &Context<'_, '_>,
-    index: u32,
-    start: &str,
-) -> Result<Vec<(NodeId, Vec<u8>)>, ExecError> {
-    let mut found: Vec<(NodeId, FieldHit)> = Vec::new();
+    prefix: &[u8],
+    found: &mut Vec<(NodeId, FieldHit)>,
+) -> Result<(), ExecError> {
     ctx.txn
-        .visit_prefix::<ExecError>(Cf::Idx, &terms_from(index, start), |key, value| {
+        .visit_prefix::<ExecError>(Cf::Idx, prefix, |key, value| {
             ctx.budget.tick()?;
             let hits = decode_posting(value)?;
             // Twice, for the room a growing vector keeps.
@@ -229,7 +228,54 @@ fn prefix_list(
             let node = key_node(key)?;
             found.extend(hits.into_iter().map(|hit| (node, hit)));
             Ok(())
-        })?;
+        })
+}
+
+/// The postings of every word at most `edits` away from `word`. The words are sorted, so a
+/// start that is already too far skips every word that shares it.
+fn fuzzy_list(
+    ctx: &Context<'_, '_>,
+    index: u32,
+    word: &str,
+    edits: u8,
+) -> Result<Vec<(NodeId, Vec<u8>)>, ExecError> {
+    let close = Edits::new(word, edits);
+    let mut found = Vec::new();
+    // No UTF-8 byte is 0xFF, so it sorts after whatever follows.
+    let after = |start: &str| [&terms_from(index, start)[..], &[0xFF]].concat();
+    let (mut lo, hi) = (terms_from(index, ""), after(""));
+    loop {
+        ctx.budget.check_deadline()?;
+        let mut first = None;
+        let halt = |key: &[u8], _: &[u8]| {
+            first = Some(key.to_vec());
+            Err(Halt::Full)
+        };
+        match ctx.txn.visit_range::<Halt>(Cf::Idx, &lo, &hi, halt) {
+            Ok(()) => break,
+            Err(Halt::Full) => {}
+            Err(Halt::Error(error)) => return Err(error),
+        }
+        let term = key_term(&first.expect("the key that halted"))?;
+        lo = match close.compare(&term) {
+            Err(start) if start < term.len() => after(&term[..start]),
+            near => {
+                let postings = term_prefix(index, &term);
+                if near.is_ok() {
+                    gather(ctx, &postings, &mut found)?;
+                }
+                [&postings[..], &[0xFF; 9]].concat()
+            }
+        };
+    }
+    listed(ctx, found)
+}
+
+/// `found` as the postings of one word.
+fn listed(
+    ctx: &Context<'_, '_>,
+    mut found: Vec<(NodeId, FieldHit)>,
+) -> Result<Vec<(NodeId, Vec<u8>)>, ExecError> {
     found.sort_unstable_by_key(|(node, hit)| (*node, hit.field));
     let mut list = Vec::new();
     for hits in found.chunk_by(|a, b| a.0 == b.0) {
@@ -392,7 +438,12 @@ pub(super) fn run(
         .iter()
         .map(|(term, _)| match term {
             Term::Word(_) => Ok(Vec::new()),
-            Term::Prefix(start) => prefix_list(ctx, id, start),
+            Term::Prefix(start) => {
+                let mut found = Vec::new();
+                gather(ctx, &terms_from(id, start), &mut found)?;
+                listed(ctx, found)
+            }
+            Term::Fuzzy(word, edits) => fuzzy_list(ctx, id, word, *edits),
             Term::Phrase(words) => phrase_list(ctx, &query, words),
         })
         .collect::<Result<Vec<_>, _>>()?;
