@@ -29,6 +29,8 @@
   CPUs they need, up to half of them. With no short statement around it runs at full speed. The
   time it steps aside does not count in `server.query_timeout_ms`. See
   [short and long queries](docs/limits.md#short-and-long-queries).
+- **`brainwire db check` reads the record families side by side** and no longer keeps every node id in
+  memory, so auditing a large graph takes a fraction of the time and no memory for its size.
 - **Schema statements sent one after the other no longer fail with `Transaction.Outdated`.** After
   `CREATE INDEX`, the job that builds the index changes the catalog too, and the next statement
   could lose to it. They now wait for each other.

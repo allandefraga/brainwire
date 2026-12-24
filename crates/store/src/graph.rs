@@ -3308,121 +3308,124 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
         crate::relationship_index::check(&txn, catalog).map_err(|e| err(&e))?;
     }
     let ready = scalar_indexes_ready(&txn).map_err(|e| err(&e))?;
-    let mut seen = HashSet::new();
-    check_each(&txn, Cf::Pk, |key, value| {
-        let mut input = key;
-        let entity_id =
-            String::from_utf8(get_bytes(&mut input).map_err(|e| err(&e))?).map_err(|e| err(&e))?;
-        let ty = TypeId(get_u16(&mut input).map_err(|e| err(&e))?);
-        let id = node_id_value(value).map_err(|e| err(&e))?;
-        if !seen.insert(id) {
-            return Err(format!("node id {id:?} is used by two pk entries"));
-        }
-        let (stored, _) = read_node(&txn, id)
-            .map_err(|e| err(&e))?
-            .ok_or(format!("pk {entity_id} points to missing node"))?;
-        if stored != entity_id || id.type_id() != ty {
-            return Err(format!("pk {entity_id} and node {id:?} disagree"));
-        }
-        Ok(())
-    })?;
-    check_each(&txn, Cf::Node, |key, value| {
-        let id = node_id_value(key).map_err(|e| err(&e))?;
-        let (entity_id, row) = decode_node(value).map_err(|e| err(&e))?;
-        let ty = catalog
-            .as_ref()
-            .and_then(|c| c.node_types.iter().find(|ty| ty.id == id.type_id()));
-        if typed && ty.is_none() {
-            return Err(format!(
-                "node {id:?} has no catalog type {:?}",
-                id.type_id()
-            ));
-        }
-        if let Some(ty) = ty {
-            if typed {
-                check_property_types(&row, &ty.columns, &ty.label).map_err(|e| err(&e))?;
+    // One thread per family: each reads all of it and looks its records up in the others.
+    let catalog = catalog.as_ref();
+    let keys = |txn: &Txn| {
+        check_each(txn, Cf::Pk, |key, value| {
+            let mut input = key;
+            let entity_id = String::from_utf8(get_bytes(&mut input).map_err(|e| err(&e))?)
+                .map_err(|e| err(&e))?;
+            let ty = TypeId(get_u16(&mut input).map_err(|e| err(&e))?);
+            let id = node_id_value(value).map_err(|e| err(&e))?;
+            // Two keys of one node fail here too: a node holds one entity id.
+            let (stored, _) = read_node(txn, id)
+                .map_err(|e| err(&e))?
+                .ok_or(format!("pk {entity_id} points to missing node"))?;
+            if stored != entity_id || id.type_id() != ty {
+                return Err(format!("pk {entity_id} and node {id:?} disagree"));
             }
-            if ready {
-                for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
-                    let prefix = index_field_prefix(ty.id, field);
-                    let extended = ty.index_extended(field);
-                    for key in index_keys(&prefix, &row, ty, field, id, extended) {
-                        if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
-                            return Err(format!(
-                                "missing index entry for {}.{field} node {id:?}",
-                                ty.label
-                            ));
+            Ok(())
+        })
+    };
+    let nodes = |txn: &Txn| {
+        check_each(txn, Cf::Node, |key, value| {
+            let id = node_id_value(key).map_err(|e| err(&e))?;
+            let (entity_id, row) = decode_node(value).map_err(|e| err(&e))?;
+            let ty = catalog.and_then(|c| c.node_types.iter().find(|ty| ty.id == id.type_id()));
+            if typed && ty.is_none() {
+                return Err(format!(
+                    "node {id:?} has no catalog type {:?}",
+                    id.type_id()
+                ));
+            }
+            if let Some(ty) = ty {
+                if typed {
+                    check_property_types(&row, &ty.columns, &ty.label).map_err(|e| err(&e))?;
+                }
+                if ready {
+                    for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
+                        let prefix = index_field_prefix(ty.id, field);
+                        let extended = ty.index_extended(field);
+                        for key in index_keys(&prefix, &row, ty, field, id, extended) {
+                            if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
+                                return Err(format!(
+                                    "missing index entry for {}.{field} node {id:?}",
+                                    ty.label
+                                ));
+                            }
                         }
                     }
                 }
             }
-        }
-        let pk = txn
-            .get(Cf::Pk, &pk_key(&entity_id, id.type_id()))
-            .map_err(|e| err(&e))?;
-        if pk.as_deref() != Some(&id.0.to_be_bytes()[..]) {
-            return Err(format!("node {id:?} has no matching pk"));
-        }
-        let counter = txn
-            .get(Cf::Meta, &crate::alloc::node_counter_key(id.type_id()))
-            .map_err(|e| err(&e))?
-            .ok_or(format!("no id counter for type {:?}", id.type_id()))?;
-        let end = u64::from_be_bytes(
-            counter
-                .as_slice()
-                .try_into()
-                .map_err(|_| "bad counter".to_string())?,
-        );
-        if id.seq() >= end {
-            return Err(format!("node {id:?} is above its counter {end}"));
-        }
-        Ok(())
-    })?;
-    if ready {
-        if let Some(catalog) = &catalog {
-            for ty in &catalog.node_types {
-                for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
-                    let prefix = index_field_prefix(ty.id, field);
-                    txn.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
-                        let bad = || {
-                            StoreError::Corrupt(format!(
-                                "stale index entry for {}.{field}",
-                                ty.label
-                            ))
-                        };
-                        let tail = key.get(key.len().saturating_sub(8)..).ok_or_else(bad)?;
-                        let id = node_id_value(tail)?;
-                        let bytes = txn.get(Cf::Node, &node_key(id))?.ok_or_else(bad)?;
-                        let (_, row) = decode_node(&bytes)?;
-                        let extended = ty.index_extended(field);
-                        let expected = index_keys(&prefix, &row, ty, field, id, extended);
-                        if id.type_id() != ty.id || !expected.iter().any(|entry| entry == key) {
-                            return Err(bad());
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| err(&e))?;
+            let pk = txn
+                .get(Cf::Pk, &pk_key(&entity_id, id.type_id()))
+                .map_err(|e| err(&e))?;
+            if pk.as_deref() != Some(&id.0.to_be_bytes()[..]) {
+                return Err(format!("node {id:?} has no matching pk"));
+            }
+            let counter = txn
+                .get(Cf::Meta, &crate::alloc::node_counter_key(id.type_id()))
+                .map_err(|e| err(&e))?
+                .ok_or(format!("no id counter for type {:?}", id.type_id()))?;
+            let end = u64::from_be_bytes(
+                counter
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "bad counter".to_string())?,
+            );
+            if id.seq() >= end {
+                return Err(format!("node {id:?} is above its counter {end}"));
+            }
+            Ok(())
+        })
+    };
+    let entries = |txn: &Txn| {
+        if ready {
+            if let Some(catalog) = catalog {
+                for ty in &catalog.node_types {
+                    for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
+                        let prefix = index_field_prefix(ty.id, field);
+                        txn.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
+                            let bad = || {
+                                StoreError::Corrupt(format!(
+                                    "stale index entry for {}.{field}",
+                                    ty.label
+                                ))
+                            };
+                            let tail = key.get(key.len().saturating_sub(8)..).ok_or_else(bad)?;
+                            let id = node_id_value(tail)?;
+                            let bytes = txn.get(Cf::Node, &node_key(id))?.ok_or_else(bad)?;
+                            let (_, row) = decode_node(&bytes)?;
+                            let extended = ty.index_extended(field);
+                            let expected = index_keys(&prefix, &row, ty, field, id, extended);
+                            if id.type_id() != ty.id || !expected.iter().any(|entry| entry == key) {
+                                return Err(bad());
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| err(&e))?;
+                    }
                 }
             }
         }
-    }
-    txn.visit_prefix::<StoreError>(Cf::Acl, &[], |key, value| {
-        let id = node_id_value(key)?;
-        if txn.get(Cf::Node, &node_key(id))?.is_none() {
-            return Err(StoreError::Corrupt(
-                "private ACL references a missing node".into(),
-            ));
-        }
-        decode_node_acl(value)?;
-        Ok(())
-    })
-    .map_err(|e| err(&e))?;
-    for (cf, mirror) in [(Cf::Out, Cf::In), (Cf::In, Cf::Out)] {
-        check_each(&txn, cf, |key, value| {
+        txn.visit_prefix::<StoreError>(Cf::Acl, &[], |key, value| {
+            let id = node_id_value(key)?;
+            if txn.get(Cf::Node, &node_key(id))?.is_none() {
+                return Err(StoreError::Corrupt(
+                    "private ACL references a missing node".into(),
+                ));
+            }
+            decode_node_acl(value)?;
+            Ok(())
+        })
+        .map_err(|e| err(&e))
+    };
+    let edges = |txn: &Txn, cf: Cf, mirror: Cf| {
+        let mut checked = None;
+        check_each(txn, cf, |key, value| {
             let (a, ty, b, id) = decode_edge_key(key).map_err(|e| err(&e))?;
             if cf == Cf::Out && typed {
                 let definition = catalog
-                    .as_ref()
                     .and_then(|c| c.edge_types.iter().find(|edge| edge.id == ty))
                     .ok_or_else(|| format!("edge {id:?} has no catalog type {ty:?}"))?;
                 let row = decode_row(value).map_err(|e| err(&e))?;
@@ -3434,15 +3437,18 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             // endpoints each get checked here once (fix round 1, reviewer
             // Important 2b — previously a dangling edge, endpoint deleted
             // out from under it, passed this check silently).
-            if txn
-                .get(Cf::Node, &node_key(a))
-                .map_err(|e| err(&e))?
-                .is_none()
+            // Rows of one node follow each other.
+            if checked != Some(a)
+                && txn
+                    .get(Cf::Node, &node_key(a))
+                    .map_err(|e| err(&e))?
+                    .is_none()
             {
                 return Err(format!(
                     "edge {a:?} {ty:?} {b:?} has a missing endpoint {a:?}"
                 ));
             }
+            checked = Some(a);
             if txn
                 .get(mirror, &edge_key(b, ty, a, id))
                 .map_err(|e| err(&e))?
@@ -3454,9 +3460,20 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                 ));
             }
             Ok(())
-        })?;
-    }
-    Ok(())
+        })
+    };
+    std::thread::scope(|scope| {
+        let passes = [
+            scope.spawn(|| keys(&db.begin())),
+            scope.spawn(|| nodes(&db.begin())),
+            scope.spawn(|| entries(&db.begin())),
+            scope.spawn(|| edges(&db.begin(), Cf::Out, Cf::In)),
+            scope.spawn(|| edges(&db.begin(), Cf::In, Cf::Out)),
+        ];
+        passes
+            .into_iter()
+            .try_for_each(|pass| pass.join().map_err(|_| "a check pass crashed".to_owned())?)
+    })
 }
 
 /// Streams a family, so a check needs no memory for the graph it reads.
