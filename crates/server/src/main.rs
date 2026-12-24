@@ -446,11 +446,33 @@ enum DbCommands {
 /// Address space only; a thread occupies what it touches.
 const THREAD_STACK_BYTES: &str = "67108864";
 
+/// Asks for every open file the system lets this process have. Each graph keeps about 17 open and
+/// a large one many more, and services often start with 1,024 allowed.
+fn raise_open_files() -> u64 {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.unwrap_or(1 << 20);
+    // macOS says "unlimited" and then refuses more than its own maximum.
+    for current in [wanted, 65_536, 10_240] {
+        let raised = Rlimit {
+            current: Some(current),
+            maximum: limit.maximum,
+        };
+        if limit.current.is_none_or(|now| now >= current)
+            || setrlimit(Resource::Nofile, raised).is_ok()
+        {
+            break;
+        }
+    }
+    getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX)
+}
+
 fn main() {
     // Before the first thread starts: the standard library reads it once.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
         std::env::set_var("RUST_MIN_STACK", THREAD_STACK_BYTES);
     }
+    let open_files = raise_open_files();
     let cli = Cli::parse();
     let names: Vec<String> = std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
@@ -472,11 +494,16 @@ fn main() {
             config,
             cluster_config,
             allow_unauthenticated_remote,
-        } => serve::run(
-            config.as_deref(),
-            cluster_config.as_deref(),
-            allow_unauthenticated_remote,
-        ),
+        } => {
+            if open_files < 65_536 {
+                eprintln!("warning: this process may keep {open_files} files open, enough for about {} graphs; raise the limit (ulimit -n, LimitNOFILE, --ulimit nofile)", open_files / 20);
+            }
+            serve::run(
+                config.as_deref(),
+                cluster_config.as_deref(),
+                allow_unauthenticated_remote,
+            )
+        }
         Commands::Cluster {
             cluster_config,
             command,

@@ -30,8 +30,9 @@ A change takes effect at once and is not part of the transaction it was sent in.
 - `SHOW DATABASES` lists the graphs the caller has a grant on.
 - A replicated server creates graphs with `brainwire cluster` instead.
 
-An idle graph costs about 4 MB of memory, 6 open files and one thread: 300 empty graphs took
-1.1 GB. The caches are shared by all of them.
+An idle graph costs about 4 MB of memory, 17 open files and one thread: 300 empty graphs took
+1.1 GB. The caches are shared by all of them. The server raises its limit of open files to the
+most the system allows (`ulimit -Hn`) and warns at the start when that is low.
 
 ## Run and inspect
 

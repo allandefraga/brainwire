@@ -792,7 +792,12 @@ impl Databases {
         if brainwire_virtual::catalog::exists(&self.data_dir, name) {
             return Err(format!("{name:?} is already the name of a virtual graph"));
         }
-        self.create(name).map(|_| true)
+        let created = self.create(name).map(|_| true);
+        if created.is_err() {
+            // Nothing was here before, and only one creation runs at a time: free the name.
+            let _ = fs::remove_dir_all(self.data_dir.join(name));
+        }
+        created
     }
 
     /// Drops the stored graph `name` and its files while the server runs, once the work on it

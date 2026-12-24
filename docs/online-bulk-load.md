@@ -225,8 +225,8 @@ UNWIND same[1..] AS extra DELETE extra;
 - Rows are held until `publish`, so nothing is visible to queries before it.
 - Sessions live in memory of the server: a restart drops open sessions. So does `DROP DATABASE`,
   even when the drop itself then fails.
-- A very large load can keep about 1,000 files open beside the server's own. Raise `ulimit -n`
-  where it is 1024.
+- A very large load can keep about 1,000 files open beside the server's own. Raise the hard
+  limit (`ulimit -Hn`) where it is that low.
 - One failed write to the scratch directory ends the load: its files are removed at
   once and it cannot publish. `abort` it and start again.
 - If more than a million nodes of the labels a relationship type joins are deleted

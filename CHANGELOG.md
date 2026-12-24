@@ -41,6 +41,10 @@
   CPUs they need, up to half of them. With no short statement around it runs at full speed. The
   time it steps aside does not count in `server.query_timeout_ms`. See
   [short and long queries](docs/limits.md#short-and-long-queries).
+- **Many graphs on a host with the usual limit of 1,024 open files.** The server stopped at the 58th
+  graph there, though the system allowed more. It now raises its own limit to the most the system
+  allows, and warns at the start when that is low. A `CREATE DATABASE` that failed half way no longer
+  keeps the name taken.
 - **`brainwire db check` audits a large graph in minutes, not hours.** It looked each record up in
   the other families; it now reads every family in order, side by side, and compares sums. Only a
   difference makes it look the records up, to name the wrong one. It also no longer keeps every
