@@ -196,4 +196,27 @@ fn an_ontology_leaves_an_index_too_large_for_one_transaction_to_the_background_j
     assert!(state().1);
     found();
     check_invariants(&db).unwrap();
+    // Taken out, its entries go in the background too; put back meanwhile, it is built again.
+    let mut without = changed.clone();
+    without.nodes[0].indexed_fields.clear();
+    db.apply_ontology(&without).unwrap();
+    assert!(db.index_step(1000).unwrap());
+    execute(
+        &db,
+        "MATCH (i:Item) WHERE i.value='old' WITH i LIMIT 1 SET i.value='new'",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    db.apply_ontology(&changed).unwrap();
+    db.build_pending_indexes().unwrap();
+    assert!(state().1);
+    for (value, count) in [("old", 50_000), ("new", 1)] {
+        let q = format!("MATCH (i:Item) WHERE i.value='{value}' RETURN count(*)");
+        let rows = execute(&db, &q, &BTreeMap::new()).unwrap().rows;
+        assert_eq!(rows, vec![vec![Out::Value(Value::Int(count))]]);
+    }
+    check_invariants(&db).unwrap();
+    db.apply_ontology(&without).unwrap();
+    db.build_pending_indexes().unwrap();
+    assert!(db.begin().scan_prefix(Cf::Idx, &[]).unwrap().is_empty());
 }

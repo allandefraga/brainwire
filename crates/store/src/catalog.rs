@@ -21,7 +21,7 @@ use brainwire_core::schema::{
 use crate::db::{Database, StoreError};
 use crate::graph::{
     catalog_error, decode_node, index_field_prefix, index_keys, node_id_value, GraphError,
-    CATALOG_KEY, INDEX_READY_KEY, MAX_ATOMIC_BACKFILL_KEYS,
+    CATALOG_KEY, INDEX_READY_KEY,
 };
 use crate::txn::{Cf, Txn, TxnError};
 
@@ -197,21 +197,6 @@ pub fn create_index(
         };
     }
     let prefix = index_field_prefix(ty.id, property);
-    if txn.get(Cf::Meta, &job_key(DROP_JOB, &prefix))?.is_some() {
-        return Err(rejected(format!(
-            "a dropped index on {label}.{property} is still being removed; retry shortly"
-        )));
-    }
-    // Keys left by an index an older ontology removed offline.
-    let stale = take_keys(MAX_ATOMIC_BACKFILL_KEYS + 1, |visit| {
-        txn.visit_prefix_for_update(Cf::Idx, &prefix, |key, _| visit(key))
-    })?;
-    if stale.len() > MAX_ATOMIC_BACKFILL_KEYS {
-        return Err(GraphError::IndexBackfillTooLarge);
-    }
-    for key in stale {
-        txn.delete(Cf::Idx, key);
-    }
     let ty = catalog
         .node_types
         .iter_mut()
@@ -222,8 +207,7 @@ pub fn create_index(
     ty.extended_indexes.push(property.into());
     ty.index_names.insert(property.into(), name);
     store_next(txn, &mut catalog)?;
-    queue_build(txn, &prefix);
-    Ok(())
+    queue_build(txn, &prefix)
 }
 
 /// Remove an index from the catalog at once; its keys go in background batches.
@@ -270,9 +254,7 @@ pub fn drop_index(txn: &mut Txn, target: IndexTarget, if_exists: bool) -> Result
     ty.extended_indexes.retain(|f| *f != field);
     ty.index_names.remove(&field);
     store_next(txn, &mut catalog)?;
-    let prefix = index_field_prefix(type_id, &field);
-    txn.delete(Cf::Meta, job_key(BUILD_JOB, &prefix));
-    txn.put(Cf::Meta, job_key(DROP_JOB, &prefix), Vec::new());
+    queue_drop(txn, &index_field_prefix(type_id, &field));
     Ok(())
 }
 
@@ -485,9 +467,24 @@ fn build_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError
     Ok(())
 }
 
-/// Leave the index at `prefix`, declared populating, to the background job.
-pub(crate) fn queue_build(txn: &mut Txn, prefix: &[u8]) {
+/// Leave the index at `prefix`, declared populating, to the background job. The entries of an
+/// older index of the property go first: every drop runs before any build, and the build
+/// writes again whatever a writer added in between.
+pub(crate) fn queue_build(txn: &mut Txn, prefix: &[u8]) -> Result<(), GraphError> {
+    let old = take_keys(1, |visit| {
+        txn.visit_prefix(Cf::Idx, prefix, |key, _| visit(key))
+    })?;
+    if !old.is_empty() {
+        queue_drop(txn, prefix);
+    }
     txn.put(Cf::Meta, job_key(BUILD_JOB, prefix), Vec::new());
+    Ok(())
+}
+
+/// Leave the entries at `prefix` to the background job, which removes them.
+pub(crate) fn queue_drop(txn: &mut Txn, prefix: &[u8]) {
+    txn.delete(Cf::Meta, job_key(BUILD_JOB, prefix));
+    txn.put(Cf::Meta, job_key(DROP_JOB, prefix), Vec::new());
 }
 
 /// Forget pending jobs for an index the offline ontology path rebuilt itself.
@@ -723,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_index_keys_are_removed_in_batches_and_recreation_waits() {
+    fn dropped_index_keys_are_removed_in_batches_and_before_a_new_build() {
         let dir = tempfile::tempdir().unwrap();
         let res = Resources::new(StoreConfig::for_tests());
         let db = open(dir.path(), &res);
@@ -742,20 +739,23 @@ mod tests {
             drop_index(txn, IndexTarget::Name("index_Customer_name"), false)
         });
         assert_eq!(by_name(&db, "n1"), None);
-        let mut txn = db.begin();
-        assert!(create_index(&mut txn, "Customer", "name", None, false).is_err());
-        drop(txn);
         assert!(db.index_step(2).unwrap());
         assert_eq!(count(&db), 3);
-        db.build_pending_indexes().unwrap();
-        assert_eq!(count(&db), 0);
-        check_invariants(&db).unwrap();
+        // Declared again meanwhile: the rest of the old entries go, then all are written.
         ddl(&db, |txn| {
             create_index(txn, "Customer", "name", None, false)
         });
+        assert!(db.index_step(2).unwrap());
+        assert_eq!(count(&db), 1);
         db.build_pending_indexes().unwrap();
         assert_eq!(by_name(&db, "n1"), Some(1));
+        assert_eq!(count(&db), 5);
         check_invariants(&db).unwrap();
+        ddl(&db, |txn| {
+            drop_index(txn, IndexTarget::Name("index_Customer_name"), false)
+        });
+        db.build_pending_indexes().unwrap();
+        assert_eq!(count(&db), 0);
     }
 
     #[test]

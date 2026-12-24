@@ -137,8 +137,11 @@ same appropriate ontology, not the sample schema.
 `db apply-ontology` fills a newly declared index in the same transaction as the catalog when
 that changes at most 100,000 entries. A larger one is left to the background job that builds
 the index of `CREATE INDEX`: queries scan until it is online, and the command waits for it.
-Removing more than 100,000 entries of an older index in that transaction is still refused, and
-so is a larger build on a replica: neither changes the catalog. Do not downgrade a v2 store to an old binary; that binary cannot
+The entries of an index that is dropped, or no longer
+declared, are removed in the background too, and before an index of the same property is built
+again. On a replica the larger build is refused, and the catalog does not change.
+
+Do not downgrade a v2 store to an old binary; that binary cannot
 maintain numeric entries correctly.
 
 A malformed v2 marker cannot enable a partial index.

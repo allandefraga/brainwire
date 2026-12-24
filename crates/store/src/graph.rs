@@ -514,52 +514,26 @@ impl Database {
                     continue;
                 }
                 let prefix = index_field_prefix(ty.id, field);
-                // A declaration may have been removed and later reintroduced.
-                // Clear that field's old keys before rebuilding; otherwise a
-                // deleted/changed node could reappear as a stale candidate.
-                let mut obsolete = Vec::new();
-                txn.visit_prefix_for_update::<GraphError>(Cf::Idx, &prefix, |key, _| {
-                    if backfilled + obsolete.len() == MAX_ATOMIC_BACKFILL_KEYS {
-                        return Err(GraphError::IndexBackfillTooLarge);
-                    }
-                    obsolete.push(key.to_vec());
-                    Ok(())
-                })?;
-                backfilled += obsolete.len();
-                for key in obsolete {
-                    txn.delete(Cf::Idx, key);
-                }
-                let mut keys = Vec::new();
-                let read =
-                    txn.visit_prefix_for_update::<GraphError>(Cf::Node, &[], |key, bytes| {
-                        let id = node_id_value(key)?;
-                        if id.type_id() == ty.id {
-                            let (_, row) = decode_node(bytes)?;
-                            for index_key in index_keys(&prefix, &row, ty, field, id, extended) {
-                                if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
-                                    return Err(GraphError::IndexBackfillTooLarge);
-                                }
-                                keys.push(index_key);
-                            }
-                        }
-                        Ok(())
-                    });
-                crate::catalog::clear_jobs(txn, &prefix);
-                match read {
+                rebuilt.push((ty.id, field.clone()));
+                match stage_index(txn, ty, field, &prefix, extended, &mut backfilled) {
                     // Too many for one transaction: built online, as `CREATE INDEX` is.
                     Err(GraphError::IndexBackfillTooLarge) if extended => {
-                        crate::catalog::queue_build(txn, &prefix);
+                        crate::catalog::queue_build(txn, &prefix)?;
                         deferred.push((ty.id, field.clone()));
                     }
-                    read => {
-                        read?;
-                        backfilled += keys.len();
-                        for key in keys {
-                            txn.put(Cf::Idx, key, Vec::new());
-                        }
-                    }
+                    staged => staged?,
                 }
-                rebuilt.push((ty.id, field.clone()));
+            }
+        }
+        // An index the new ontology no longer declares. A replica only repeats what its source
+        // does to the entries.
+        for old in previous.iter().flat_map(|old| &old.node_types) {
+            let kept = |field| {
+                let ty = next.node_types.iter().find(|ty| ty.id == old.id);
+                ty.is_some_and(|ty| ty.indexed.contains(field))
+            };
+            for field in old.indexed.iter().filter(|field| extended && !kept(field)) {
+                crate::catalog::queue_drop(txn, &index_field_prefix(old.id, field));
             }
         }
         for (id, field) in rebuilt {
@@ -583,6 +557,56 @@ impl Database {
         txn.delete(Cf::Meta, b"scalar-index-v1-ready".to_vec());
         Ok(next)
     }
+}
+
+/// Write the whole index of `ty.field` in `txn`; nothing is staged when it takes more changes
+/// than one transaction may hold.
+fn stage_index(
+    txn: &mut Txn,
+    ty: &NodeType,
+    field: &str,
+    prefix: &[u8],
+    extended: bool,
+    backfilled: &mut usize,
+) -> Result<(), GraphError> {
+    let mut changes = *backfilled;
+    let mut count = || {
+        if changes == MAX_ATOMIC_BACKFILL_KEYS {
+            return Err(GraphError::IndexBackfillTooLarge);
+        }
+        changes += 1;
+        Ok(())
+    };
+    // A declaration may have been removed and later reintroduced.
+    // Clear that field's old keys before rebuilding; otherwise a
+    // deleted/changed node could reappear as a stale candidate.
+    let mut obsolete = Vec::new();
+    txn.visit_prefix_for_update::<GraphError>(Cf::Idx, prefix, |key, _| {
+        count()?;
+        obsolete.push(key.to_vec());
+        Ok(())
+    })?;
+    let mut keys = Vec::new();
+    txn.visit_prefix_for_update::<GraphError>(Cf::Node, &[], |key, bytes| {
+        let id = node_id_value(key)?;
+        if id.type_id() == ty.id {
+            let (_, row) = decode_node(bytes)?;
+            for index_key in index_keys(prefix, &row, ty, field, id, extended) {
+                count()?;
+                keys.push(index_key);
+            }
+        }
+        Ok(())
+    })?;
+    *backfilled = changes;
+    crate::catalog::clear_jobs(txn, prefix);
+    for key in obsolete {
+        txn.delete(Cf::Idx, key);
+    }
+    for key in keys {
+        txn.put(Cf::Idx, key, Vec::new());
+    }
+    Ok(())
 }
 
 /// The catalog as `txn` sees it, if any.

@@ -735,7 +735,8 @@ fn a_list_lookup_gives_way_to_a_better_access() {
         ),
         // The label in order fills the page long before the index has named every node.
         (format!("'a' IN n.x {page}"), "EntityRange"),
-        (format!("n.y > 10 {page}"), "EntityRange"),
+        // The newest rows are the last ids: the index names them at once.
+        (format!("n.y > 3000 {page}"), "IndexRange(y)"),
         (format!("'k7' IN n.x {page}"), "IndexHas(x)"),
         (format!("n.y = 7 {page}"), "IndexEq(y)"),
     ] {

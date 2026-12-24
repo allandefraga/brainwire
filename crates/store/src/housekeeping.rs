@@ -16,7 +16,6 @@ use brainwire_core::schema::Catalog;
 use crate::db::{Database, StoreError};
 use crate::graph::{
     decode_edge_key, edge_key, index_field_prefix, node_id_value, node_key, GraphError,
-    MAX_ATOMIC_BACKFILL_KEYS,
 };
 use crate::txn::{Cf, Txn};
 
@@ -560,22 +559,10 @@ pub(crate) fn stage_prune(
             }
             "label" => {
                 let ty = catalog.node_type(&item.name).expect("reported").clone();
-                // Scalar entries of a label with no node are stale; remove them now so a
-                // later index never sees them. Too many: keep the label for a repair.
-                let mut stale = Vec::new();
+                // Its scalar entries are stale; whoever declares the same id and property
+                // again clears them first, or has them cleared before it builds.
                 for field in &ty.indexed {
-                    let prefix = index_field_prefix(ty.id, field);
-                    stale.extend(crate::catalog::take_keys(
-                        MAX_ATOMIC_BACKFILL_KEYS + 1,
-                        |visit| txn.visit_prefix(Cf::Idx, &prefix, |key, _| visit(key)),
-                    )?);
-                    crate::catalog::clear_jobs(txn, &prefix);
-                }
-                if stale.len() > MAX_ATOMIC_BACKFILL_KEYS {
-                    return Err(GraphError::IndexBackfillTooLarge);
-                }
-                for key in stale {
-                    txn.delete(Cf::Idx, key);
+                    crate::catalog::queue_drop(txn, &index_field_prefix(ty.id, field));
                 }
                 for index in &ty.fulltext {
                     crate::fulltext::drop_by_name(txn, &mut catalog, &index.name)?;
@@ -604,10 +591,10 @@ fn report(
     used_edges: &HashSet<EdgeTypeId>,
 ) -> Result<Vec<SchemaItem>, StoreError> {
     // A dropped type's id may go to the next new type (`Catalog::apply` allocates after the
-    // highest): safe, because nothing stays keyed by it — no node or edge (checked), its
-    // scalar index keys are deleted here, a pending drop job of a relationship or full-text
-    // index makes a new index on the same key wait for it, and a new scalar index is built
-    // from nodes, not from keys.
+    // highest): safe, because nothing stays keyed by it — no node or edge (checked), the drop
+    // job of its scalar indexes runs before any build, a pending drop job of a relationship or
+    // full-text index makes a new index on the same key wait for it, and a new scalar index is
+    // built from nodes, not from keys.
     let common = |name: &str| {
         if name.starts_with('_') {
             "internal name".to_string()
