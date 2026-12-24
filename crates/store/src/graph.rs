@@ -442,10 +442,10 @@ impl Database {
     fn apply_ontology_with(
         &self,
         mapping: &GraphMapping,
-        infinities: bool,
+        extended: bool,
     ) -> Result<Catalog, GraphError> {
         let mut txn = self.begin();
-        let next = self.stage_ontology(&mut txn, mapping, infinities)?;
+        let next = self.stage_ontology(&mut txn, mapping, extended)?;
         txn.commit()?;
         Ok(next)
     }
@@ -454,7 +454,7 @@ impl Database {
         &self,
         txn: &mut Txn<'_>,
         mapping: &GraphMapping,
-        infinities: bool,
+        extended: bool,
     ) -> Result<Catalog, GraphError> {
         let previous: Option<Catalog> = match txn.get_for_update(Cf::Meta, CATALOG_KEY)? {
             Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(catalog_error)?),
@@ -533,9 +533,7 @@ impl Database {
                     let id = node_id_value(key)?;
                     if id.type_id() == ty.id {
                         let (_, row) = decode_node(bytes)?;
-                        if let Some(index_key) = property_value(&row, ty, field)
-                            .and_then(|value| index_key(&prefix, value, id, infinities))
-                        {
+                        for index_key in index_keys(&prefix, &row, ty, field, id, extended) {
                             if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
                                 return Err(GraphError::IndexBackfillTooLarge);
                             }
@@ -556,9 +554,9 @@ impl Database {
         for (id, field) in rebuilt {
             if let Some(ty) = next.node_types.iter_mut().find(|ty| ty.id == id) {
                 ty.populating.retain(|f| *f != field);
-                ty.open_ranges.retain(|f| *f != field);
-                if infinities {
-                    ty.open_ranges.push(field);
+                ty.extended_indexes.retain(|f| *f != field);
+                if extended {
+                    ty.extended_indexes.push(field);
                 }
             }
         }
@@ -700,27 +698,67 @@ pub(crate) fn temporal_bound(value: &Temporal) -> Option<Vec<u8>> {
 }
 
 /// [`index_value`], and the infinities when the index holds them
-/// ([`NodeType::index_holds_infinities`]). Their bits sort after those of every finite float of
+/// ([`NodeType::index_extended`]). Their bits sort after those of every finite float of
 /// their sign.
-fn scalar_index_value(value: &Value, infinities: bool) -> Option<Vec<u8>> {
+fn scalar_index_value(value: &Value, extended: bool) -> Option<Vec<u8>> {
     match value {
-        Value::Float(value) if infinities && value.is_infinite() => {
+        Value::Float(value) if extended && value.is_infinite() => {
             Some([b"f".as_slice(), &value.to_bits().to_be_bytes()].concat())
         }
         value => index_value(value),
     }
 }
 
-pub(crate) fn index_key(
+/// Distinct elements of a list with an index entry each. A longer one (an embedding, say) has
+/// a single entry instead, which makes its node a candidate for every element.
+const MAX_LIST_ENTRIES: usize = 256;
+/// What the entry of a list element, and that of a list too long for them, begins with. No
+/// scalar begins with either, so a lookup or range over scalars never meets a list.
+const ELEMENT: u8 = b'e';
+const LONG_LIST: u8 = b'l';
+
+/// The entries the index of `field` holds for node `id` with `row`, in order: none, one for a
+/// scalar, or those of a list's elements when the index has them ([`NodeType::index_extended`]).
+pub(crate) fn index_keys(
     field_prefix: &[u8],
-    value: &Value,
+    row: &Row,
+    ty: &NodeType,
+    field: &str,
     id: NodeId,
-    infinities: bool,
-) -> Option<Vec<u8>> {
-    let mut key = field_prefix.to_vec();
-    key.extend(scalar_index_value(value, infinities)?);
-    put_u64(&mut key, id.0);
-    Some(key)
+    extended: bool,
+) -> Vec<Vec<u8>> {
+    let key = |parts: &[&[u8]]| {
+        [&[field_prefix], parts, &[&id.0.to_be_bytes()]]
+            .concat()
+            .concat()
+    };
+    match property_value(row, ty, field) {
+        Some(Value::List(items)) if extended => {
+            // An element without an encoding (null, a list) equals no value a lookup takes.
+            let mut elements: Vec<Vec<u8>> = Vec::new();
+            for item in items {
+                elements.extend(scalar_index_value(item, extended));
+                if elements.len() > 2 * MAX_LIST_ENTRIES {
+                    elements.sort_unstable();
+                    elements.dedup();
+                    if elements.len() > MAX_LIST_ENTRIES {
+                        return vec![key(&[&[LONG_LIST]])];
+                    }
+                }
+            }
+            elements.sort_unstable();
+            elements.dedup();
+            if elements.len() > MAX_LIST_ENTRIES {
+                return vec![key(&[&[LONG_LIST]])];
+            }
+            elements.iter().map(|e| key(&[&[ELEMENT], e])).collect()
+        }
+        Some(value) => scalar_index_value(value, extended)
+            .map(|encoded| key(&[&encoded]))
+            .into_iter()
+            .collect(),
+        None => vec![],
+    }
 }
 
 pub(crate) fn property_value<'a>(row: &'a Row, ty: &NodeType, field: &str) -> Option<&'a Value> {
@@ -740,17 +778,21 @@ fn update_node_indexes(
 ) -> Result<(), GraphError> {
     for field in &ty.indexed {
         let prefix = index_field_prefix(ty.id, field);
-        let open = ty.index_holds_infinities(field);
-        let old_key = property_value(old, ty, field).and_then(|v| index_key(&prefix, v, id, open));
-        let new_key = property_value(new, ty, field).and_then(|v| index_key(&prefix, v, id, open));
-        if old_key == new_key {
+        let open = ty.index_extended(field);
+        if property_value(old, ty, field) == property_value(new, ty, field) {
             continue;
         }
-        if let Some(key) = old_key {
-            txn.delete(Cf::Idx, key);
+        let old_keys = index_keys(&prefix, old, ty, field, id, open);
+        let new_keys = index_keys(&prefix, new, ty, field, id, open);
+        for key in &old_keys {
+            if new_keys.binary_search(key).is_err() {
+                txn.delete(Cf::Idx, key.clone());
+            }
         }
-        if let Some(key) = new_key {
-            txn.put(Cf::Idx, key, Vec::new());
+        for key in new_keys {
+            if old_keys.binary_search(&key).is_err() {
+                txn.put(Cf::Idx, key, Vec::new());
+            }
         }
     }
     crate::fulltext::maintain(txn, ty, id, old, new)?;
@@ -1767,7 +1809,7 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
     if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
         return Ok(false);
     }
-    let Some(encoded) = scalar_index_value(value, ty.index_holds_infinities(field)) else {
+    let Some(encoded) = scalar_index_value(value, ty.index_extended(field)) else {
         return Ok(false);
     };
     let mut prefix = index_field_prefix(ty.id, field);
@@ -1778,6 +1820,46 @@ pub fn visit_by_indexed_property<E: From<GraphError> + From<StoreError>>(
         }
         visit(node_id_value(&key[prefix.len()..]).map_err(GraphError::from)?)
     })?;
+    Ok(true)
+}
+
+/// Streams the nodes whose list `field` may hold `value`; the query's predicate decides. Returns
+/// `false`, visiting nothing, when no ready index holds the elements of lists.
+pub fn visit_by_list_element<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn<'_>,
+    ty: &NodeType,
+    field: &str,
+    value: &Value,
+    mut visit: impl FnMut(NodeId) -> Result<(), E>,
+) -> Result<bool, E> {
+    if !ty.index_extended(field) || !ty.index_online(field) || !scalar_indexes_ready(txn)? {
+        return Ok(false);
+    }
+    let Some(encoded) = scalar_index_value(value, true) else {
+        return Ok(false);
+    };
+    let field_prefix = index_field_prefix(ty.id, field);
+    // `x IN 5` is an error. Whether a query raises it must not depend on the index, so the
+    // label is scanned while any node has a scalar here.
+    let key = |tag: u8| [&field_prefix[..], &[tag]].concat();
+    for (from, to) in [
+        (0, ELEMENT),
+        (ELEMENT + 1, LONG_LIST),
+        (LONG_LIST + 1, 0xFF),
+    ] {
+        let any = txn.visit_range::<Halt<E>>(Cf::Idx, &key(from), &key(to), |_, _| Err(Halt::Done));
+        match any {
+            Ok(()) => {}
+            Err(Halt::Done) => return Ok(false),
+            Err(Halt::Error(error)) => return Err(error),
+        }
+    }
+    for entry in [[&[ELEMENT][..], &encoded].concat(), vec![LONG_LIST]] {
+        let prefix = [&field_prefix[..], &entry].concat();
+        txn.visit_prefix::<E>(Cf::Idx, &prefix, |key, _| {
+            visit(node_id_value(&key[prefix.len()..]).map_err(GraphError::from)?)
+        })?;
+    }
     Ok(true)
 }
 
@@ -2042,10 +2124,10 @@ pub fn visit_entities_from<E: From<StoreError>>(
 type NumberBound = (Option<i64>, f64);
 
 /// A number as a bound; an infinity only when the index holds them.
-fn number_bound(value: &Value, infinities: bool) -> Option<NumberBound> {
+fn number_bound(value: &Value, extended: bool) -> Option<NumberBound> {
     match value {
         Value::Int(value) => Some((Some(*value), *value as f64)),
-        Value::Float(value) if value.is_finite() || infinities && value.is_infinite() => {
+        Value::Float(value) if value.is_finite() || extended && value.is_infinite() => {
             Some((None, *value))
         }
         _ => None,
@@ -2055,13 +2137,13 @@ fn number_bound(value: &Value, infinities: bool) -> Option<NumberBound> {
 /// Both ends of a number range, a missing one as the infinity on its side; `None` when the
 /// index does not hold every number of the range, or it is not one of numbers.
 fn number_bounds(
-    infinities: bool,
+    extended: bool,
     lower: Option<&Value>,
     upper: Option<&Value>,
 ) -> Option<(NumberBound, NumberBound)> {
     let bound = |value: Option<&Value>, open: f64| match value {
-        Some(value) => number_bound(value, infinities),
-        None => infinities.then_some((None, open)),
+        Some(value) => number_bound(value, extended),
+        None => extended.then_some((None, open)),
     };
     if lower.is_none() && upper.is_none() {
         return None;
@@ -2112,7 +2194,7 @@ fn number_ranges(
 /// Scan a ready scalar index between two bounds (inclusive; callers re-check
 /// strict bounds) or by string prefix. Returns `false`, visiting nothing,
 /// when no ready index can answer: strings, dates and times, and numbers. An index that
-/// leaves out the infinities ([`NodeType::index_holds_infinities`]) needs two finite bounds
+/// leaves out the infinities ([`NodeType::index_extended`]) needs two finite bounds
 /// for numbers, because an infinity matches a range open at one end.
 pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
     txn: &Txn<'_>,
@@ -2147,9 +2229,7 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
         hi.push(0xFF);
         hi.extend_from_slice(&[0xFF; 9]);
         ranges.push((lo, hi));
-    } else if let Some((lower, upper)) =
-        number_bounds(ty.index_holds_infinities(field), lower, upper)
-    {
+    } else if let Some((lower, upper)) = number_bounds(ty.index_extended(field), lower, upper) {
         // Every number between the two is indexed. The query's predicate performs the exact
         // comparisons.
         for (tag, from, to) in number_ranges(lower, upper) {
@@ -3038,14 +3118,9 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             }
             if ready {
                 for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
-                    if let Some(key) = property_value(&row, ty, field).and_then(|v| {
-                        index_key(
-                            &index_field_prefix(ty.id, field),
-                            v,
-                            id,
-                            ty.index_holds_infinities(field),
-                        )
-                    }) {
+                    let prefix = index_field_prefix(ty.id, field);
+                    let extended = ty.index_extended(field);
+                    for key in index_keys(&prefix, &row, ty, field, id, extended) {
                         if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
                             return Err(format!(
                                 "missing index entry for {}.{field} node {id:?}",
@@ -3093,10 +3168,9 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                         let id = node_id_value(tail)?;
                         let bytes = txn.get(Cf::Node, &node_key(id))?.ok_or_else(bad)?;
                         let (_, row) = decode_node(&bytes)?;
-                        let expected = property_value(&row, ty, field).and_then(|v| {
-                            index_key(&prefix, v, id, ty.index_holds_infinities(field))
-                        });
-                        if id.type_id() != ty.id || expected.as_deref() != Some(key) {
+                        let extended = ty.index_extended(field);
+                        let expected = index_keys(&prefix, &row, ty, field, id, extended);
+                        if id.type_id() != ty.id || !expected.iter().any(|entry| entry == key) {
                             return Err(bad());
                         }
                         Ok(())

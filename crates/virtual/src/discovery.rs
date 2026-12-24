@@ -166,7 +166,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
                 display_color: None,
                 index_names: BTreeMap::new(),
                 populating: vec![],
-                open_ranges: vec![],
+                extended_indexes: vec![],
                 retired_columns: vec![],
                 fulltext: vec![],
                 vector: vec![],

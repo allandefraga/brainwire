@@ -16,6 +16,11 @@
 - **A request may decode to 256 MiB** (it was 64 MiB), the size it may already have on the
   wire, so a text over 64 MiB needs no server setting other than memory. The shared
   `memory.ingress` pool bounds all requests together, as before.
+- **An index on a list property finds its elements:** `'deploy' IN n.tags` reads the index
+  instead of the label. An index made before v0.46 holds no lists: drop it and create it
+  again to serve them.
+- **An index no longer slows a query down when a value is common:** an equality, range or list
+  lookup that names more than one node in 16 of a large label is read by the parallel scan.
 - **Phrases, prefixes and typing errors in full-text search:** `"falha no deploy"` finds the
   words side by side, `depl*` every word that starts so, and `deplyo~` (or `deplyo~1`) every
   word at most two edits (or one) away, alone or after `+` and `-`. Existing indexes answer

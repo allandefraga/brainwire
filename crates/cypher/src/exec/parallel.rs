@@ -222,8 +222,8 @@ pub(super) fn streaming_scan(
     };
     if matched.optional
         || anchor.bound
-        || !matches!(anchor.access, Access::Scan)
         || anchor.labels.len() > 1
+        || matches!(anchor.access, Access::Bound | Access::Empty)
     {
         return Ok(None);
     }
@@ -244,6 +244,9 @@ pub(super) fn streaming_scan(
         .map_or(1, |n| n.get())
         .min(MAX_WORKERS);
     if bound < MIN_NODES || workers < 2 {
+        return Ok(None);
+    }
+    if !matches!(anchor.access, Access::Scan) && !super::run::wide_lookup(ctx, anchor)? {
         return Ok(None);
     }
     let chunk = bound.div_ceil(workers as u64);

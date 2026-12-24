@@ -15,8 +15,8 @@ use brainwire_store::{
 fn setup(indexed: bool, values: &[Value]) -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
-    let fields = if indexed { "[\"x\"]" } else { "[]" };
-    let schema: GraphMapping = serde_json::from_str(&format!(r#"{{"version":"1","nodes":[{{"label":"Item","properties":["x"],"indexed_fields":{fields}}}],"edges":[]}}"#)).unwrap();
+    let fields = if indexed { "[\"x\",\"y\"]" } else { "[]" };
+    let schema: GraphMapping = serde_json::from_str(&format!(r#"{{"version":"1","nodes":[{{"label":"Item","properties":["x","y"],"indexed_fields":{fields}}}],"edges":[]}}"#)).unwrap();
     let catalog = db.apply_ontology(&schema).unwrap();
     let mut tx = db.begin();
     for (i, value) in values.iter().enumerate() {
@@ -412,7 +412,7 @@ fn an_older_index_scans_for_a_range_open_at_one_end() {
     assert_eq!(served(&db), Some(2));
 
     let mut catalog = db.catalog().unwrap().unwrap();
-    catalog.node_types[0].open_ranges.clear();
+    catalog.node_types[0].extended_indexes.clear();
     let mut tx = db.begin();
     let key = tx.scan_prefix(Cf::Meta, b"catalog").unwrap().remove(0).0;
     tx.put(Cf::Meta, key, serde_json::to_vec(&catalog).unwrap());
@@ -506,4 +506,149 @@ fn a_large_number_range_streams_or_scans() {
     .unwrap();
     let q = "MATCH (n:Item) WHERE n.x >= -20000 AND n.x <= 10 RETURN count(n)";
     assert_eq!(tx.run(q, &BTreeMap::new()).unwrap().rows, int(20_000));
+}
+
+#[test]
+fn a_list_is_found_by_its_elements() {
+    let words =
+        |words: &[&str]| Value::List(words.iter().map(|w| Value::Str((*w).into())).collect());
+    let long = |start: i64| Value::List((start..start + 300).map(Value::Int).collect());
+    let values = [
+        words(&["deploy", "api", "deploy"]),
+        words(&["api"]),
+        words(&[]),
+        Value::Null,
+        Value::List(vec![
+            Value::Null,
+            Value::Int(1),
+            words(&["deploy"]),
+            Value::Bool(true),
+        ]),
+        Value::List(vec![
+            Value::Float(1.0),
+            Value::Float(1.5),
+            Value::Float(f64::INFINITY),
+        ]),
+        words(&["api", "deployed"]),
+        long(0),
+        long(1000),
+    ];
+    let probes = [
+        Value::Str("deploy".into()),
+        Value::Str("dep".into()),
+        Value::Int(1),
+        Value::Float(1.0),
+        Value::Float(1.5),
+        Value::Float(f64::INFINITY),
+        Value::Float(f64::NAN),
+        Value::Int(1299),
+        Value::Bool(true),
+        Value::Null,
+        words(&["deploy"]),
+    ];
+    let ((_a, indexed), (_b, plain)) = (setup(true, &values), setup(false, &values));
+    let found = |db: &Database, q: &str, probe: &Value| {
+        execute(db, q, &BTreeMap::from([("v".into(), probe.clone())]))
+            .unwrap()
+            .rows
+    };
+    let same = |why: &str| {
+        for probe in &probes {
+            for q in [
+                "MATCH (n:Item) WHERE $v IN n.x RETURN n.entity_id ORDER BY n.entity_id",
+                "MATCH (n:Item) WHERE $v IN n.x AND n.entity_id > 'item-0001' RETURN count(n)",
+                "UNWIND [$v, 'api'] AS v MATCH (n:Item) WHERE v IN n.x RETURN v, n.entity_id ORDER BY v, n.entity_id",
+                "MATCH (n:Item) WHERE n.x = $v RETURN n.entity_id ORDER BY n.entity_id",
+            ] {
+                assert_eq!(found(&indexed, q, probe), found(&plain, q, probe), "{why} {q} {probe:?}");
+            }
+        }
+        brainwire_store::graph::check_invariants(&indexed).unwrap();
+    };
+    same("written");
+    for db in [&indexed, &plain] {
+        for q in [
+            "MATCH (n:Item {entity_id:'item-0000'}) SET n.x = ['api', 'new']",
+            "MATCH (n:Item {entity_id:'item-0001'}) SET n.x = 'deploy'",
+            "MATCH (n:Item {entity_id:'item-0001'}) SET n.x = ['deploy']",
+            "MATCH (n:Item {entity_id:'item-0006'}) SET n.x = n.x + ['deploy']",
+            "MATCH (n:Item {entity_id:'item-0005'}) REMOVE n.x",
+            "MATCH (n:Item {entity_id:'item-0007'}) SET n.x = [1]",
+            "MATCH (n:Item {entity_id:'item-0008'}) DETACH DELETE n",
+        ] {
+            execute(db, q, &BTreeMap::new()).unwrap();
+            brainwire_store::graph::check_invariants(db).unwrap();
+        }
+    }
+    same("changed");
+    // An index from before v0.46 holds no list: the label is scanned.
+    let mut catalog = indexed.catalog().unwrap().unwrap();
+    let ty = &catalog.node_types[0];
+    let count = |ty: &_| {
+        let value = Value::Str("deploy".into());
+        let mut n = 0;
+        let read = brainwire_store::graph::visit_by_list_element(
+            &indexed.begin(),
+            ty,
+            "x",
+            &value,
+            |_| {
+                n += 1;
+                Ok::<_, brainwire_store::graph::GraphError>(())
+            },
+        );
+        read.unwrap().then_some(n)
+    };
+    assert_eq!(count(ty), Some(2));
+    catalog.node_types[0].extended_indexes.clear();
+    assert_eq!(count(&catalog.node_types[0]), None);
+}
+
+#[test]
+fn a_common_value_reads_the_label_and_a_rare_one_the_index() {
+    let write = "UNWIND range(1, 80000) AS i CREATE (:Item {entity_id: toString(i), x: CASE WHEN i <= 40000 THEN [i % 2, 'k' + toString(i % 1000)] ELSE null END, y: i % 3})";
+    let ((_a, indexed), (_b, plain)) = (setup(true, &[]), setup(false, &[]));
+    for db in [&indexed, &plain] {
+        execute(db, write, &BTreeMap::new()).unwrap();
+    }
+    let any = |f: &str| format!("MATCH (n:Item) WHERE {f}");
+    let id = "toInteger(n.entity_id)";
+    for (index, scan) in [
+        ("1 IN n.x", format!("{id} <= 40000 AND {id} % 2 = 1")),
+        ("'k7' IN n.x", format!("{id} <= 40000 AND {id} % 1000 = 7")),
+        ("'none' IN n.x", "false".to_string()),
+        ("n.y = 2", format!("{id} % 3 = 2")),
+        ("n.y >= 1", format!("{id} % 3 >= 1")),
+    ] {
+        for end in [
+            "RETURN count(n), min(n.entity_id), sum(toInteger(n.entity_id))",
+            "RETURN n.entity_id ORDER BY toInteger(n.entity_id) DESC LIMIT 5",
+            "WITH n LIMIT 3 RETURN count(n)",
+            "WITH n.entity_id AS id ORDER BY id RETURN collect(id)",
+        ] {
+            let (a, b) = (
+                format!("{} {end}", any(index)),
+                format!("{} {end}", any(&scan)),
+            );
+            assert_eq!(
+                rows(&indexed, &a, BTreeMap::new()),
+                rows(&plain, &b, BTreeMap::new()),
+                "{a}"
+            );
+        }
+    } // A scalar where the query wants a list is the same error however common the value is.
+    execute(
+        &indexed,
+        "MATCH (n:Item {entity_id: '9'}) SET n.x = 5",
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for value in ["1", "'k7'"] {
+        let q = format!("MATCH (n:Item) WHERE {value} IN n.x RETURN count(n)");
+        let error = execute(&indexed, &q, &BTreeMap::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("IN does not accept integer"),
+            "{error}"
+        );
+    }
 }

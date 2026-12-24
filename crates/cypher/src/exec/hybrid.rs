@@ -4819,6 +4819,7 @@ fn access_detail(a: &Access) -> String {
         Access::EntityRange { .. } => "EntityRange".into(),
         Access::IndexEq(field, _) => format!("IndexEq({field})"),
         Access::IndexIn(field, _) => format!("IndexIn({field})"),
+        Access::IndexHas(field, _) => format!("IndexHas({field})"),
         Access::IndexRange { field, .. } => format!("IndexRange({field})"),
         Access::IndexPrefix(field, _) => format!("IndexPrefix({field})"),
         Access::NodeId(_) => "NodeId".into(),

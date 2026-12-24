@@ -195,6 +195,8 @@ pub(super) enum Access {
     },
     IndexEq(String, Expr),
     IndexIn(String, Expr),
+    /// `value IN n.field`: the nodes whose list holds the value.
+    IndexHas(String, Expr),
     IndexRange {
         field: String,
         lower: Option<(Expr, bool)>,
@@ -215,7 +217,7 @@ impl Access {
             Access::IndexEq(..) => 3,
             Access::IndexIn(..) => 4,
             Access::EntityRange { .. } => 5,
-            Access::IndexPrefix(..) | Access::IndexRange { .. } => 6,
+            Access::IndexPrefix(..) | Access::IndexHas(..) | Access::IndexRange { .. } => 6,
             Access::IdRange(_) | Access::Scan => 10,
         }
     }
@@ -2244,6 +2246,11 @@ impl Planner<'_, '_, '_> {
                             } else if indexed(&field) {
                                 consider(Access::IndexIn(field, (**list).clone()), &mut best);
                             }
+                        }
+                    }
+                    Expr::In(value, list) if usable(value) => {
+                        if let Some(field) = is_prop(list).filter(|field| indexed(field)) {
+                            consider(Access::IndexHas(field, (**value).clone()), &mut best);
                         }
                     }
                     Expr::Text(a, TextOp::StartsWith, prefix) if usable(prefix) => {

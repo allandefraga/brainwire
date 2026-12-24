@@ -2131,6 +2131,97 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
     }
 }
 
+/// What a property index is asked for one row.
+enum Lookup<'p> {
+    Eq(&'p str, Value),
+    Has(&'p str, Value),
+    Range(&'p str, Option<Value>, Option<Value>),
+}
+
+impl<'p> Lookup<'p> {
+    /// `None` when `access` compares with null, which no node passes.
+    fn new(
+        ctx: &Context<'_, '_>,
+        access: &'p Access,
+        row: &[Val],
+    ) -> Result<Option<Self>, ExecError> {
+        let value = |e: &Expr| eval(e, row, ctx)?.into_value();
+        let lookup = match access {
+            Access::IndexEq(field, e) => Lookup::Eq(field, value(e)?),
+            Access::IndexHas(field, e) => Lookup::Has(field, value(e)?),
+            Access::IndexRange {
+                field,
+                lower,
+                upper,
+            } => {
+                let bound = |b: &Option<(Expr, bool)>| b.as_ref().map(|(e, _)| value(e));
+                Lookup::Range(field, bound(lower).transpose()?, bound(upper).transpose()?)
+            }
+            _ => unreachable!("not an index lookup"),
+        };
+        Ok(match &lookup {
+            Lookup::Eq(_, Value::Null) | Lookup::Has(_, Value::Null) => None,
+            Lookup::Range(_, Some(Value::Null), _) | Lookup::Range(_, _, Some(Value::Null)) => None,
+            _ => Some(lookup),
+        })
+    }
+
+    /// `false`, without a visit, when no ready index can answer.
+    fn visit(
+        &self,
+        ctx: &Context<'_, '_>,
+        ty: &brainwire_core::schema::NodeType,
+        visit: &mut dyn FnMut(NodeId) -> Result<(), Flow>,
+    ) -> Result<bool, Flow> {
+        match self {
+            Lookup::Eq(field, value) => {
+                store::visit_by_indexed_property(ctx.txn, ty, field, value, visit)
+            }
+            Lookup::Has(field, value) => {
+                store::visit_by_list_element(ctx.txn, ty, field, value, visit)
+            }
+            Lookup::Range(field, lower, upper) => {
+                let (lower, upper) = (lower.as_ref(), upper.as_ref());
+                store::visit_index_range(ctx.txn, ty, field, lower, upper, None, visit)
+            }
+        }
+    }
+}
+
+/// Whether several threads read the label of `node` sooner than its index answers, which one
+/// thread reads: it names more than one node in [`PARALLEL_SHARE`], or cannot answer. Counts
+/// no further than that.
+pub(super) fn wide_lookup(ctx: &Context<'_, '_>, node: &NodeStep) -> Result<bool, ExecError> {
+    const PARALLEL_SHARE: u64 = 16;
+    let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
+    let bound = |b: &Option<(Expr, bool)>| b.as_ref().is_none_or(|(e, _)| constant(e));
+    match &node.access {
+        Access::IndexEq(_, e) | Access::IndexHas(_, e) if constant(e) => {}
+        Access::IndexRange { lower, upper, .. } if bound(lower) && bound(upper) => {}
+        _ => return Ok(false),
+    }
+    let [label] = node.labels.as_slice() else {
+        return Ok(false);
+    };
+    let (Some(ty), Some(counts)) = (ctx.catalog.node_type(label), ctx.txn.counts()?) else {
+        return Ok(false);
+    };
+    let Some(lookup) = Lookup::new(ctx, &node.access, &[])? else {
+        return Ok(false);
+    };
+    let mut left = counts.nodes.get(&ty.id).copied().unwrap_or(0) / PARALLEL_SHARE;
+    let counted = lookup.visit(ctx, ty, &mut |_| {
+        ctx.budget.tick()?;
+        left = left.checked_sub(1).ok_or(Flow::Stop)?;
+        Ok(())
+    });
+    match counted {
+        Ok(answered) => Ok(!answered),
+        Err(Flow::Stop) => Ok(true),
+        Err(Flow::Error(error)) => Err(error),
+    }
+}
+
 /// Probe only when an index supplies a conservative set of physical edges.
 fn scan_relationship_index(
     ctx: &Context<'_, '_>,
@@ -2764,6 +2855,8 @@ fn anchor(
             .into()),
         },
         Access::Scan | Access::IdRange(_) => scan(&mut candidate),
+        // A worker was given a part of the label: the index names too much of it.
+        _ if ctx.partition.is_some_and(|(slot, _, _)| slot == node.slot) => scan(&mut candidate),
         Access::EntityEq(expr) => {
             let ty = ty.expect("entity access has a label");
             let Val::Str(entity_id) = eval(expr, &row, ctx)? else {
@@ -2975,39 +3068,20 @@ fn anchor(
             }
             Ok(())
         }
-        Access::IndexRange {
-            field,
-            lower,
-            upper,
-        } => {
+        Access::IndexHas(..) | Access::IndexRange { .. } => {
             let ty = ty.expect("index access has a label");
-            let bound = |b: &Option<(Expr, bool)>| -> Result<Option<Value>, ExecError> {
-                b.as_ref()
-                    .map(|(e, _)| eval(e, &row, ctx)?.into_value())
-                    .transpose()
-            };
-            let (lower, upper) = (bound(lower)?, bound(upper)?);
-            if matches!(lower, Some(Value::Null)) || matches!(upper, Some(Value::Null)) {
+            let Some(lookup) = Lookup::new(ctx, &node.access, &row)? else {
                 return Ok(());
-            }
-            let visit = |f: &mut dyn FnMut(NodeId) -> Result<(), Flow>| {
-                store::visit_index_range::<Flow>(
-                    ctx.txn,
-                    ty,
-                    field,
-                    lower.as_ref(),
-                    upper.as_ref(),
-                    None,
-                    f,
-                )
             };
-            if matches!(lower.as_ref().or(upper.as_ref()), Some(Value::Str(_))) {
+            let visit = |f: &mut dyn FnMut(NodeId) -> Result<(), Flow>| lookup.visit(ctx, ty, f);
+            if matches!(&lookup, Lookup::Range(_, lower, upper) if matches!(lower.as_ref().or(upper.as_ref()), Some(Value::Str(_))))
+            {
                 if !visit(&mut |id| candidate(id, None))? {
                     return scan(&mut candidate);
                 }
                 return Ok(());
             }
-            // Numbers, dates and times: read the rows in id order, a batch at a time. A range that holds a
+            // Numbers, dates, times and list elements: read the rows in id order, a batch at a time. A range that holds a
             // large part of the label costs more by index than by a scan.
             const BATCH: usize = 16 * 1024;
             const ROW_BATCH: usize = 128;

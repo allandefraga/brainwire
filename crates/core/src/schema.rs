@@ -141,11 +141,12 @@ pub struct NodeType {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub populating: Vec<String>,
     /// Indexed properties whose index also holds the infinities, so that it answers a range
-    /// with one bound. Indexes built before v0.46 do not: they are complete between two bounds.
-    // ponytail: v0.45 ignores this and would index no infinity written while it runs; recreate
-    // the index after a downgrade and a new upgrade if a graph stores infinities.
+    /// with one bound, and the elements of lists, for `x IN n.list`. Indexes built before v0.46
+    /// hold neither.
+    // ponytail: v0.45 ignores this and would index no infinity or list written while it runs;
+    // recreate the index after a downgrade and a new upgrade if a graph stores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub open_ranges: Vec<String>,
+    pub extended_indexes: Vec<String>,
     /// Column ids of dropped properties. They are never reused, so values
     /// still stored under them can never resurface under a new property.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -201,9 +202,9 @@ impl NodeType {
             .unwrap_or_else(|| format!("index_{}_{field}", self.label))
     }
 
-    /// The index of `field` holds every number, the infinities included.
-    pub fn index_holds_infinities(&self, field: &str) -> bool {
-        self.open_ranges.iter().any(|f| f == field)
+    /// The index of `field` holds the infinities and the elements of lists.
+    pub fn index_extended(&self, field: &str) -> bool {
+        self.extended_indexes.iter().any(|f| f == field)
     }
 
     /// Declared and fully built: a query may answer from this index.
@@ -510,7 +511,7 @@ impl Catalog {
                         }
                     }
                     t.populating.retain(|field| indexed.contains(field));
-                    t.open_ranges.retain(|field| indexed.contains(field));
+                    t.extended_indexes.retain(|field| indexed.contains(field));
                     t.indexed = indexed;
                     t.identifiers = identifiers;
                     t.display_color = display_color;
@@ -543,7 +544,7 @@ impl Catalog {
                         display_color,
                         index_names: BTreeMap::new(),
                         populating: vec![],
-                        open_ranges: vec![],
+                        extended_indexes: vec![],
                         retired_columns: vec![],
                         fulltext: vec![],
                         vector: vec![],
@@ -819,7 +820,7 @@ mod tests {
                 display_color: None,
                 index_names: BTreeMap::new(),
                 populating: vec![],
-                open_ranges: vec![],
+                extended_indexes: vec![],
                 retired_columns: vec![],
                 fulltext: vec![],
                 vector: vec![],
@@ -865,7 +866,7 @@ mod tests {
                     display_color: None,
                     index_names: BTreeMap::new(),
                     populating: vec![],
-                    open_ranges: vec![],
+                    extended_indexes: vec![],
                     retired_columns: vec![],
                     fulltext: vec![],
                     vector: vec![],
@@ -880,7 +881,7 @@ mod tests {
                     display_color: None,
                     index_names: BTreeMap::new(),
                     populating: vec![],
-                    open_ranges: vec![],
+                    extended_indexes: vec![],
                     retired_columns: vec![],
                     fulltext: vec![],
                     vector: vec![],

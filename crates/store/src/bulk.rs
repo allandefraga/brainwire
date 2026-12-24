@@ -26,8 +26,7 @@ use sha2::{Digest, Sha256};
 use crate::db::{Database, StoreError};
 use crate::graph::{
     apply_props, check_edge_props, check_property_types, check_props, edge_key, encode_node,
-    encode_node_acl, index_field_prefix, index_key, key_error, node_key, pk_key, property_value,
-    GraphError,
+    encode_node_acl, index_field_prefix, index_keys, key_error, node_key, pk_key, GraphError,
 };
 use crate::txn::Cf;
 
@@ -1155,10 +1154,8 @@ fn emit_node(
     }
     for field in &ty.indexed {
         let prefix = index_field_prefix(ty.id, field);
-        let open = ty.index_holds_infinities(field);
-        if let Some(k) =
-            property_value(row, ty, field).and_then(|v| index_key(&prefix, v, id, open))
-        {
+        let open = ty.index_extended(field);
+        for k in index_keys(&prefix, row, ty, field, id, open) {
             sorters[IDX].put(&k, &[]);
         }
     }

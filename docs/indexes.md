@@ -63,6 +63,18 @@ before v0.46 leaves out the infinities, so a range open at one end still scans: 
 the index and create it again. In quorum mode it always scans. A range over dates or times reads the values of the
 type of its bounds; datetimes and times are kept by instant, whatever their offset
 or zone. A duration has no order, so only `=` and `IN` use the index.
+
+The index of a property that holds lists has an entry for each distinct element, so
+`'deploy' IN n.tags` finds the nodes whose list holds the value. A list with more than 256
+distinct elements (an embedding, say) has one entry in all, and its row is read for every
+such query. An index made before v0.46 holds no lists: drop it and create it again. While any
+node of the label has a plain value there instead of a list, the query scans, because `IN`
+on a plain value is an error with or without an index.
+
+An index that names a large part of a label costs more than reading the label. On a label
+of 50,000 nodes or more, where a query can read it with several threads, an equality, range
+or list lookup that names more than one node in 16 scans it instead.
+
 Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
 lookup keys and candidate IDs are conservatively charged to the query budget.
@@ -83,7 +95,7 @@ RETURN label, property, state
 also available. Indexes can be created and dropped on a running server; see
 [online catalog changes](online-catalog.md). This reads metadata rather
 than scanning entries. Readiness does not imply support for every property
-type: list/vector/map and nonfinite numeric values still scan. The built-in primary lookup
+type: a list compared as a whole, maps, vectors and NaN still scan. The built-in primary lookup
 is not listed. `db check NAME` separately audits full graph/index invariants.
 
 Use the [connected TUI Indexes pane](connected-status.md) to inspect a running

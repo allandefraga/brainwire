@@ -63,7 +63,7 @@ fn node(label: &str, id: u16) -> NodeType {
         display_color: None,
         index_names: Default::default(),
         populating: vec![],
-        open_ranges: vec![],
+        extended_indexes: vec![],
         retired_columns: vec![],
         fulltext: vec![],
         vector: vec![],
