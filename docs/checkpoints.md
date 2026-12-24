@@ -29,8 +29,11 @@ The CLI receipt includes `commit_sequence` as a decimal string and
 `commit_sequence_tracked`. They describe the captured store, not a later live
 position. The store library exposes `Database::checkpoint` for an already-open
 instance and `Database::checkpoint_with_sequence` when the receipt is needed.
-Checkpoint creation holds the commit lock, so new transactions and commits wait
-until capture completes. A reopened checkpoint starts from the captured counter;
+The data is captured inside the database directory with hard links, and new
+transactions and commits wait only for that, a moment whatever the size of the
+graph. When the destination is on another disk, the files are copied after the
+capture while the graph keeps reading and writing; until the copy ends, files that
+compaction replaces keep their space. Checkpoints of one graph run one at a time. A reopened checkpoint starts from the captured counter;
 source and copy can subsequently produce the same numbers independently.
 See [durable commit state](commit-state.md) for scope and upgrade constraints.
 
@@ -43,7 +46,7 @@ read its indexes and write new nodes without reusing an existing identity.
 
 A checkpoint is built in `<destination>.tmp` and renamed when complete, so a directory with the
 final name is always whole. If the process dies in between, the next open of the source database
-removes that partial directory.
+removes that partial directory and the capture.
 
 ## Online checkpoints over Bolt
 

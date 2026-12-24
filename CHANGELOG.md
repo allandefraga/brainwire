@@ -47,6 +47,9 @@
   log, and answers `Neo.DatabaseError.Database.UnableToStartDatabase` for it alone. Damage to
   the default database, a lock or a full disk still refuse the start. See
   [starting after a crash](docs/durability.md#starting-after-a-crash).
+- **A checkpoint to another disk no longer stops the graph.** It held the commit lock while it
+  copied every file: 26 s without a read or a write for 3 GB. It now holds it only to capture the
+  data with hard links. See [checkpoints](docs/checkpoints.md).
 - `checkpoint_backup prune --keep N` deletes old backup copies and never the newest N that verify.
 - With the disk almost full, deleting still works: it may use half the space kept in reserve.
   Housekeeping then gives the space of the write-ahead log and of the deleted rows back even while

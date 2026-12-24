@@ -94,12 +94,17 @@ pub(crate) struct Committer {
     counts_tracked: std::sync::atomic::AtomicBool,
     /// Notified when a group is published or failed and when a drain ends.
     changed: Condvar,
+    /// Held by the one checkpoint being made.
+    checkpointing: Mutex<()>,
 }
 
 /// Names, inside the database, the checkpoint being made. RocksDB builds it in
 /// `<destination>.tmp`, whose hard links would hold deleted data's space for good if the
 /// process died there and nobody asked for the same name again.
 const PENDING_CHECKPOINT: &str = "checkpoint.pending";
+/// Where a checkpoint is captured, inside the database: hard links on its own file system,
+/// so commits wait for an instant and not for a copy to another disk.
+const CHECKPOINT_STAGE: &str = "checkpoint.stage";
 
 /// Remove what an interrupted checkpoint of the database in `path` left behind.
 pub(crate) fn clear_partial_checkpoint(path: &std::path::Path) -> std::io::Result<()> {
@@ -107,6 +112,9 @@ pub(crate) fn clear_partial_checkpoint(path: &std::path::Path) -> std::io::Resul
         std::io::ErrorKind::NotFound => Ok(()),
         _ => Err(e),
     };
+    for stage in [CHECKPOINT_STAGE, "checkpoint.stage.tmp"] {
+        std::fs::remove_dir_all(path.join(stage)).or_else(absent)?;
+    }
     let marker = path.join(PENDING_CHECKPOINT);
     let destination = match std::fs::read_to_string(&marker) {
         Ok(destination) => destination,
@@ -120,9 +128,53 @@ pub(crate) fn clear_partial_checkpoint(path: &std::path::Path) -> std::io::Resul
     std::fs::remove_file(&marker).or_else(absent)
 }
 
+#[cfg(test)]
+type DuringCopy = Box<dyn Fn()>;
+#[cfg(test)]
+thread_local! {
+    /// Treats the destination as another file system, and runs while the copy is made.
+    pub(crate) static OTHER_DISK: std::cell::RefCell<Option<DuringCopy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Give a captured checkpoint its final name: renamed on one file system, else copied to
+/// `<destination>.tmp`, made durable and renamed there.
+fn place_checkpoint(stage: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    let one_disk = OTHER_DISK.with_borrow(|during| {
+        during.iter().for_each(|run| run());
+        during.is_none()
+    });
+    #[cfg(not(test))]
+    let one_disk = true;
+    let sync = |path: &std::path::Path| std::fs::File::open(path)?.sync_all();
+    let parent = destination.parent().expect("checked by the caller");
+    if one_disk {
+        match std::fs::rename(stage, destination) {
+            Ok(()) => return sync(parent),
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut partial = destination.as_os_str().to_owned();
+    partial.push(".tmp");
+    let partial = std::path::PathBuf::from(partial);
+    std::fs::create_dir(&partial)?;
+    for file in std::fs::read_dir(stage)? {
+        let file = file?;
+        let copy = partial.join(file.file_name());
+        std::fs::copy(file.path(), &copy)?;
+        sync(&copy)?;
+    }
+    sync(&partial)?;
+    std::fs::rename(&partial, destination)?;
+    sync(parent)
+}
+
 impl Committer {
     pub(crate) fn new(conflict_history_keys: usize, sequence: Option<u64>) -> Committer {
         Committer {
+            checkpointing: Mutex::new(()),
             state: Mutex::new(CommitState {
                 cap: conflict_history_keys,
                 byte_cap: MAX_CONFLICT_HISTORY_BYTES,
@@ -215,22 +267,31 @@ impl Committer {
         db: &rocksdb::DB,
         destination: &std::path::Path,
     ) -> Result<Option<u64>, StoreError> {
-        let st = self.lock_quiet();
-        if st.unknown_write {
-            return Err(StoreError::Corrupt(
-                "uncertain storage write requires reopen".into(),
-            ));
-        }
+        // One at a time: they share the stage and the marker. Commits do not wait here.
+        let _one = self.checkpointing.lock().unwrap_or_else(|p| p.into_inner());
         let error = |e: std::io::Error| StoreError::Checkpoint(e.to_string());
         std::fs::write(
             db.path().join(PENDING_CHECKPOINT),
             destination.as_os_str().as_encoded_bytes(),
         )
         .map_err(error)?;
-        let made = rocksdb::checkpoint::Checkpoint::new(db)?.create_checkpoint(destination);
+        let stage = db.path().join(CHECKPOINT_STAGE);
+        let capture = || -> Result<Option<u64>, StoreError> {
+            let st = self.lock_quiet();
+            if st.unknown_write {
+                return Err(StoreError::Corrupt(
+                    "uncertain storage write requires reopen".into(),
+                ));
+            }
+            rocksdb::checkpoint::Checkpoint::new(db)?.create_checkpoint(&stage)?;
+            Ok(st.tracked.then_some(st.seq))
+        };
+        let made = capture().and_then(|sequence| {
+            place_checkpoint(&stage, destination).map_err(error)?;
+            Ok(sequence)
+        });
         clear_partial_checkpoint(db.path()).map_err(error)?;
-        made?;
-        Ok(st.tracked.then_some(st.seq))
+        made
     }
 
     pub(crate) fn known_request_read<T>(

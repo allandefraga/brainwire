@@ -717,8 +717,9 @@ impl Database {
     }
 
     /// Creates a checkpoint and returns the durable sequence captured with its
-    /// data. Commits are blocked during native checkpoint creation so the
-    /// receipt cannot describe a newer or older store state.
+    /// data. Commits wait only while the data is captured with hard links inside the
+    /// database, so the receipt cannot describe a newer or older store state. A copy to
+    /// another file system is made after that, beside the commits.
     pub fn checkpoint_with_sequence(&self, destination: &Path) -> Result<Option<u64>, StoreError> {
         if self.request_ledger.is_some() {
             return Err(StoreError::Checkpoint(
@@ -750,6 +751,8 @@ impl Database {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
+        // Before the commit lock, so that the capture flushes only what arrives in between.
+        self.flush_all()?;
         self.committer.checkpoint(&self.db, &destination)
     }
 
@@ -1295,6 +1298,47 @@ mod tests {
         drop(Database::open_config(&partial, &resources, false, true, true).unwrap());
         let error = Database::open(&partial, &resources).err().unwrap();
         assert!(matches!(error, StoreError::Corrupt(_)), "{error}");
+    }
+
+    #[test]
+    fn a_checkpoint_to_another_disk_does_not_hold_the_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let data = dir.path().join("data");
+        let db = std::sync::Arc::new(Database::open(&data, &res).unwrap());
+        let put = |db: &Database, key: &[u8]| {
+            let mut txn = db.begin();
+            txn.put(crate::txn::Cf::Pk, key.to_vec(), b"v".to_vec());
+            txn.commit().unwrap();
+        };
+        put(&db, b"before");
+        let live = std::sync::Arc::clone(&db);
+        crate::txn::OTHER_DISK.set(Some(Box::new(move || put(&live, b"during"))));
+        let destination = dir.path().join("copy");
+        let sequence = db.checkpoint_with_sequence(&destination).unwrap();
+        // A second copy to the same name is refused and leaves the first.
+        assert!(db.checkpoint(&destination).is_err());
+        crate::txn::OTHER_DISK.set(None);
+        let copy = Database::open(&destination, &res).unwrap();
+        let has =
+            |db: &Database, key: &[u8]| db.begin().get(crate::txn::Cf::Pk, key).unwrap().is_some();
+        assert!(has(&copy, b"before") && !has(&copy, b"during") && has(&db, b"during"));
+        assert_eq!(sequence, Some(1));
+        // Nothing of the capture stays, nor of one that a crash left.
+        let left = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| n.starts_with("checkpoint") || n.ends_with(".tmp"))
+                .collect::<Vec<_>>()
+        };
+        assert!(left(&data).is_empty() && left(dir.path()).is_empty());
+        drop(copy);
+        drop(db);
+        std::fs::create_dir(data.join("checkpoint.stage")).unwrap();
+        std::fs::write(data.join("checkpoint.stage/000001.sst"), "x").unwrap();
+        drop(Database::open(&data, &res).unwrap());
+        assert!(left(&data).is_empty());
     }
 
     #[test]
