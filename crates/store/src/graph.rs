@@ -5672,6 +5672,8 @@ mod tests {
         GraphMapping {
             version: "1".into(),
             nodes: vec![NodeSpec {
+                synonyms: None,
+                property_descriptions: BTreeMap::new(),
                 description: None,
                 label: "Customer".into(),
                 properties: properties.iter().map(|s| s.to_string()).collect(),

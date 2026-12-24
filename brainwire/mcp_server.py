@@ -83,8 +83,8 @@ def create_server(graph, cypher=False):
 
     @server.tool(annotations=annotations)
     def brainwire_schema(label: str | None = None, max_bytes: int = 65536) -> dict:
-        """Start here: the labels, properties, descriptions, relationships and search indexes you
-        can read. Pass a label for that type alone and the properties found in its records."""
+        """Start here: the labels, properties, descriptions, synonyms, relationships and search
+        indexes you can read. Pass a label for that type alone and the properties found in its records."""
         return _read(context.schema, label=label, max_bytes=max_bytes)
 
     @server.tool(annotations=annotations)

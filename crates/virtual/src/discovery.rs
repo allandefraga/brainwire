@@ -137,6 +137,7 @@ fn columns(
         .into_iter()
         .zip(1u16..)
         .map(|((name, column), id)| Column {
+            description: None,
             id,
             property_type: types.get(table).and_then(|t| t.get(&column)).copied(),
             name,
@@ -158,6 +159,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
             .nodes
             .iter()
             .map(|n| NodeType {
+                synonyms: vec![],
                 description: None,
                 id: label_ids[n.label.as_str()],
                 label: n.label.clone(),
@@ -178,6 +180,7 @@ pub fn catalog(mapping: &VirtualMapping, types: &PropertyTypes) -> Catalog {
             .iter()
             .zip(1u16..)
             .map(|(e, id)| EdgeType {
+                synonyms: vec![],
                 description: None,
                 id: EdgeTypeId(id),
                 name: e.rel_type.clone(),

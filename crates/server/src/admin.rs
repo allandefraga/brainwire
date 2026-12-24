@@ -555,7 +555,12 @@ fn catalog_changes(old: Option<&Catalog>, new: &Catalog) -> Vec<String> {
     };
     let names = |columns: &[Column]| -> Vec<String> {
         let name = |c: &Column| format!("property {}", c.name);
-        columns.iter().map(name).collect()
+        let text = |c: &Column| {
+            let text = c.description.as_ref()?;
+            Some(format!("description of {} {text:?}", c.name))
+        };
+        let texts = columns.iter().filter_map(text);
+        columns.iter().map(name).chain(texts).collect()
     };
     let label = |id| {
         let ty = new.node_types.iter().find(|ty| ty.id == id);
@@ -580,6 +585,7 @@ fn catalog_changes(old: Option<&Catalog>, new: &Catalog) -> Vec<String> {
                 )
             }));
             all.extend(described(&ty.description));
+            all.extend(ty.synonyms.iter().map(|name| format!("synonym {name:?}")));
             all
         };
         let before = before.map(entries).unwrap_or_default();
@@ -596,6 +602,7 @@ fn catalog_changes(old: Option<&Catalog>, new: &Catalog) -> Vec<String> {
             let mut all: Vec<String> = ty.signatures.iter().map(ends).collect();
             all.extend(names(&ty.columns));
             all.extend(described(&ty.description));
+            all.extend(ty.synonyms.iter().map(|name| format!("synonym {name:?}")));
             all
         };
         let before = before.map(entries).unwrap_or_default();

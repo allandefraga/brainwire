@@ -270,6 +270,8 @@ pub fn create_label(txn: &mut Txn, label: &str) -> Result<(), GraphError> {
         return Ok(());
     }
     let spec = NodeSpec {
+        synonyms: None,
+        property_descriptions: BTreeMap::new(),
         description: None,
         label: label.into(),
         properties: vec![],
@@ -334,6 +336,8 @@ pub fn create_relationship_type_with_keys(
         label: label.into(),
     };
     let spec = EdgeSpec {
+        synonyms: None,
+        property_descriptions: BTreeMap::new(),
         properties: merge_key_fields.clone().unwrap_or_default(),
         property_types: BTreeMap::new(),
         merge_key_fields,

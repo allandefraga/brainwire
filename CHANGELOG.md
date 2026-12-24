@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The schema explains itself in business words.** An ontology may give each type `synonyms` and
+  each property a description, and `db.schema()` and the agent tools return them. See
+  [descriptions](docs/ontology-descriptions.md).
 - **Incremental backups to object storage.** `examples/python/s3_backup.py` checkpoints every graph of a
   running server and uploads only the files the bucket lacks, so a daily backup sends what changed and
   a graph of any size fits (no second local copy; files above 5 GB go in parts). It also has `status`

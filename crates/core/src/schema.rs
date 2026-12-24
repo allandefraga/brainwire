@@ -36,6 +36,12 @@ impl GraphMapping {
 pub struct NodeSpec {
     #[serde(default)]
     pub description: Option<String>,
+    /// Other names people use for the type. Left out, the stored ones stay; `[]` clears them.
+    #[serde(default)]
+    pub synonyms: Option<Vec<String>>,
+    /// What a property means, by property name.
+    #[serde(default)]
+    pub property_descriptions: BTreeMap<String, String>,
     pub label: String,
     #[serde(default)]
     pub properties: Vec<String>,
@@ -58,6 +64,12 @@ pub struct NodeSpec {
 pub struct EdgeSpec {
     #[serde(default)]
     pub description: Option<String>,
+    /// Other names people use for the type. Left out, the stored ones stay; `[]` clears them.
+    #[serde(default)]
+    pub synonyms: Option<Vec<String>>,
+    /// What a property means, by property name.
+    #[serde(default)]
+    pub property_descriptions: BTreeMap<String, String>,
     #[serde(rename = "type")]
     pub name: String,
     pub from: EndpointSpec,
@@ -90,6 +102,8 @@ pub struct Column {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property_type: Option<ScalarType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +140,8 @@ impl ScalarType {
 pub struct NodeType {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synonyms: Vec<String>,
     pub id: TypeId,
     pub label: String,
     pub columns: Vec<Column>,
@@ -217,6 +233,8 @@ impl NodeType {
 pub struct EdgeType {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub synonyms: Vec<String>,
     pub id: EdgeTypeId,
     pub name: String,
     pub signatures: Vec<(TypeId, TypeId)>,
@@ -271,6 +289,10 @@ pub enum SchemaError {
     BadMergeKey(String),
     #[error("invalid description for {0}: maximum 4096 UTF-8 bytes, no NUL, and one consistent value per type")]
     BadDescription(String),
+    #[error("invalid description for property {0}: maximum 1024 UTF-8 bytes, no NUL, one consistent value, and a declared property")]
+    BadPropertyDescription(String),
+    #[error("invalid synonyms for {0}: at most 32, each of 1 to 128 UTF-8 bytes without NUL")]
+    BadSynonyms(String),
     #[error("unknown label {0}")]
     UnknownLabel(String),
     #[error("more than 4095 node types")]
@@ -293,6 +315,46 @@ fn description<'a>(
         resolved = Some(text);
     }
     Ok(resolved.cloned())
+}
+
+/// Stores the synonyms and the property descriptions that `specs` declare for one type.
+fn describe(
+    owner: &str,
+    columns: &mut [Column],
+    synonyms: &mut Vec<String>,
+    specs: &[(&Option<Vec<String>>, &BTreeMap<String, String>)],
+) -> Result<(), SchemaError> {
+    let declared: Vec<&Vec<String>> = specs.iter().filter_map(|spec| spec.0.as_ref()).collect();
+    if !declared.is_empty() {
+        synonyms.clear();
+        for name in declared.into_iter().flatten() {
+            if name.is_empty() || name.len() > 128 || name.contains('\0') {
+                return Err(SchemaError::BadSynonyms(owner.into()));
+            }
+            if !synonyms.contains(name) {
+                synonyms.push(name.clone());
+            }
+            if synonyms.len() > 32 {
+                return Err(SchemaError::BadSynonyms(owner.into()));
+            }
+        }
+    }
+    let mut seen = BTreeMap::new();
+    for (field, text) in specs.iter().flat_map(|spec| spec.1) {
+        let column = columns.iter_mut().find(|column| &column.name == field);
+        let conflict = seen.insert(field, text).is_some_and(|prior| prior != text);
+        match column {
+            Some(column) if !conflict && text.len() <= 1024 && !text.contains('\0') => {
+                column.description = Some(text.clone());
+            }
+            _ => {
+                return Err(SchemaError::BadPropertyDescription(format!(
+                    "{owner}.{field}"
+                )))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -367,6 +429,7 @@ fn merge_columns(
                 None => 0,
             };
             cols.push(Column {
+                description: None,
                 id,
                 name: name.clone(),
                 property_type: None,
@@ -535,6 +598,7 @@ impl Catalog {
                         )?;
                     }
                     node_types.push(NodeType {
+                        synonyms: vec![],
                         description,
                         id: TypeId(next),
                         label: label.clone(),
@@ -606,6 +670,7 @@ impl Catalog {
                         &merge_key_fields,
                     )?;
                     edge_types.push(EdgeType {
+                        synonyms: vec![],
                         description,
                         id: EdgeTypeId(next),
                         name: spec.name.clone(),
@@ -650,6 +715,25 @@ impl Catalog {
             .version
             .checked_add(1)
             .ok_or_else(|| SchemaError::IdSpaceExhausted("catalog version".into()))?;
+        for ty in &mut node_types {
+            let specs: Vec<_> = mapping
+                .nodes
+                .iter()
+                .filter(|spec| spec.label == ty.label)
+                .map(|spec| (&spec.synonyms, &spec.property_descriptions))
+                .collect();
+            describe(&ty.label, &mut ty.columns, &mut ty.synonyms, &specs)?;
+        }
+        for ty in &mut edge_types {
+            let specs: Vec<_> = mapping
+                .edges
+                .iter()
+                .filter(|spec| spec.name == ty.name)
+                .map(|spec| (&spec.synonyms, &spec.property_descriptions))
+                .collect();
+            describe(&ty.name, &mut ty.columns, &mut ty.synonyms, &specs)?;
+        }
+
         Ok(Catalog {
             version,
             node_types,
@@ -759,6 +843,8 @@ mod tests {
         let limit = u32::from(TypeId::MAX) + 1;
         let nodes = (0..limit)
             .map(|i| NodeSpec {
+                synonyms: None,
+                property_descriptions: BTreeMap::new(),
                 description: None,
                 label: format!("Type{i}"),
                 properties: vec![],
@@ -807,10 +893,12 @@ mod tests {
         let previous = Catalog {
             version: 1,
             node_types: vec![NodeType {
+                synonyms: vec![],
                 description: None,
                 id: TypeId(1),
                 label: "Customer".into(),
                 columns: vec![Column {
+                    description: None,
                     id: u16::MAX,
                     name: "old".into(),
                     property_type: None,
@@ -832,6 +920,8 @@ mod tests {
         let mapping = GraphMapping {
             version: "2".into(),
             nodes: vec![NodeSpec {
+                synonyms: None,
+                property_descriptions: BTreeMap::new(),
                 description: None,
                 label: "Customer".into(),
                 properties: vec!["old".into(), "new_prop".into()],
@@ -857,6 +947,7 @@ mod tests {
             version: 1,
             node_types: vec![
                 NodeType {
+                    synonyms: vec![],
                     description: None,
                     id: TypeId(1),
                     label: "Customer".into(),
@@ -872,6 +963,7 @@ mod tests {
                     vector: vec![],
                 },
                 NodeType {
+                    synonyms: vec![],
                     description: None,
                     id: TypeId(2),
                     label: "Company".into(),
@@ -888,6 +980,7 @@ mod tests {
                 },
             ],
             edge_types: vec![EdgeType {
+                synonyms: vec![],
                 description: None,
                 id: EdgeTypeId(u16::MAX),
                 name: "OLD_EDGE".into(),
@@ -903,6 +996,8 @@ mod tests {
             version: "2".into(),
             nodes: vec![
                 NodeSpec {
+                    synonyms: None,
+                    property_descriptions: BTreeMap::new(),
                     description: None,
                     label: "Customer".into(),
                     properties: vec![],
@@ -914,6 +1009,8 @@ mod tests {
                     fulltext_fields: vec![],
                 },
                 NodeSpec {
+                    synonyms: None,
+                    property_descriptions: BTreeMap::new(),
                     description: None,
                     label: "Company".into(),
                     properties: vec![],
@@ -926,6 +1023,8 @@ mod tests {
                 },
             ],
             edges: vec![EdgeSpec {
+                synonyms: None,
+                property_descriptions: BTreeMap::new(),
                 description: None,
                 name: "NEW_EDGE".into(),
                 merge_key_fields: None,
@@ -953,6 +1052,8 @@ mod tests {
 
     fn node(label: &str, properties: &[&str], display_color: Option<&str>) -> NodeSpec {
         NodeSpec {
+            synonyms: None,
+            property_descriptions: BTreeMap::new(),
             description: None,
             label: label.into(),
             properties: properties.iter().map(|s| s.to_string()).collect(),
@@ -1047,6 +1148,8 @@ mod tests {
                 node("Company", &["name"], None),
             ],
             edges: vec![EdgeSpec {
+                synonyms: None,
+                property_descriptions: BTreeMap::new(),
                 description: None,
                 name: "WORKS_AT".into(),
                 merge_key_fields: None,
@@ -1155,6 +1258,69 @@ mod tests {
             reapplied.edge_types[0].description,
             cat.edge_types[0].description
         );
+    }
+
+    #[test]
+    fn synonyms_and_property_descriptions_merge_persist_and_stay_on_a_plain_reapply() {
+        let apply = |value: serde_json::Value, previous: Option<&Catalog>| {
+            Catalog::apply(&serde_json::from_value(value).unwrap(), previous)
+        };
+        let edge = |field: &str, text: &str| {
+            serde_json::json!({"type":"PLACED", "from":{"label":"Customer"},
+                "to":{"label":"Customer"}, "properties":[field],
+                "property_descriptions":{field:text}})
+        };
+        let cat = apply(
+            serde_json::json!({"version":"1", "nodes":[
+                {"label":"Customer", "properties":["seg"], "synonyms":["client", "account"],
+                 "property_descriptions":{"seg":"Commercial segment"}},
+                {"label":"Customer", "properties":["seg", "cpf"], "synonyms":["client", "buyer"],
+                 "property_descriptions":{"seg":"Commercial segment", "cpf":"Tax number"}}],
+                "edges":[edge("at", "When"), edge("via", "Channel")]}),
+            None,
+        )
+        .unwrap();
+        let customer = cat.node_type("Customer").unwrap();
+        assert_eq!(customer.synonyms, ["client", "account", "buyer"]);
+        let texts = |columns: &[Column]| -> Vec<Option<String>> {
+            columns.iter().map(|c| c.description.clone()).collect()
+        };
+        assert_eq!(
+            texts(&customer.columns),
+            [Some("Commercial segment".into()), Some("Tax number".into())]
+        );
+        let placed = &cat.edge_type("PLACED").unwrap().columns;
+        assert_eq!(texts(placed), [Some("When".into()), Some("Channel".into())]);
+        let restored: Catalog =
+            serde_json::from_value(serde_json::to_value(&cat).unwrap()).unwrap();
+        assert_eq!(restored, cat);
+
+        let plain = serde_json::json!({"version":"2", "nodes":[{"label":"Customer"}]});
+        let kept = apply(plain, Some(&cat)).unwrap();
+        assert_eq!(kept.node_type("Customer").unwrap(), customer);
+        let cleared = serde_json::json!({"version":"3",
+            "nodes":[{"label":"Customer", "synonyms":[]}]});
+        let cleared = apply(cleared, Some(&cat)).unwrap();
+        assert!(cleared.node_type("Customer").unwrap().synonyms.is_empty());
+
+        let many: Vec<String> = (0..33).map(|i| format!("s{i}")).collect();
+        for bad in [
+            serde_json::json!({"synonyms":[""]}),
+            serde_json::json!({"synonyms":["x".repeat(129)]}),
+            serde_json::json!({"synonyms":many}),
+            serde_json::json!({"property_descriptions":{"missing":"No such property"}}),
+            serde_json::json!({"property_descriptions":{"seg":"x".repeat(1025)}}),
+            serde_json::json!({"property_descriptions":{"seg":"nul\0"}}),
+        ] {
+            let mut node = bad;
+            node["label"] = "Customer".into();
+            let mapping = serde_json::json!({"version":"4", "nodes":[node]});
+            assert!(apply(mapping, Some(&cat)).is_err());
+        }
+        let conflict = serde_json::json!({"version":"4", "nodes":[
+            {"label":"Customer", "property_descriptions":{"seg":"One"}},
+            {"label":"Customer", "property_descriptions":{"seg":"Other"}}]});
+        assert!(apply(conflict, Some(&cat)).is_err());
     }
 
     fn keyed_mapping(keys: serde_json::Value) -> GraphMapping {

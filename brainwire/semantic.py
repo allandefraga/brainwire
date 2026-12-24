@@ -74,6 +74,21 @@ def _catalog(value):
             result[field] = text(kind)
         return dict(sorted(result.items()))
 
+    def meaning(item, result):
+        """Copy the description, synonyms and property descriptions that the type declares."""
+        if "description" in item:
+            result["description"] = text(item["description"], description=True)
+        if item.get("synonyms"):
+            result["synonyms"] = names(item["synonyms"])
+        texts = item.get("propertyDescriptions")
+        if texts:
+            if not isinstance(texts, dict) or not set(texts).issubset(result["properties"]):
+                raise ValueError("schema propertyDescriptions must name declared properties")
+            charge_entries(1 + len(texts))
+            result["propertyDescriptions"] = {
+                field: text(texts[field], description=True) for field in sorted(texts)}
+        return {key: result.get(key) for key in ("description", "synonyms", "propertyDescriptions")}
+
     by_label = {}
     for item in nodes:
         if not isinstance(item, dict):
@@ -85,8 +100,7 @@ def _catalog(value):
         types = property_types(item, result["properties"])
         if types:
             result["propertyTypes"] = types
-        if "description" in item:
-            result["description"] = text(item["description"], description=True)
+        meaning(item, result)
         by_label[label] = result
     adjacency = {label: [] for label in by_label}
     signatures = set()
@@ -111,12 +125,9 @@ def _catalog(value):
         types = property_types(item, result["properties"], keys)
         if types:
             result["propertyTypes"] = types
-        if "description" in item:
-            result["description"] = text(item["description"], description=True)
-        meaning = result["properties"], keys, types, result.get("description")
-        if name in meanings and meanings[name] != meaning:
+        declared = result["properties"], keys, types, meaning(item, result)
+        if meanings.setdefault(name, declared) != declared:
             raise ValueError("schema relationship type metadata must be consistent")
-        meanings[name] = meaning
         adjacency[source].append(result)
     for outgoing in adjacency.values():
         outgoing.sort(key=lambda relationship: (relationship["name"], relationship["target"]))
