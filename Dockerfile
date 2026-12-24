@@ -11,6 +11,8 @@ ARG FEATURES=""
 RUN apt-get update && apt-get install -y --no-install-recommends \
     clang libclang-dev cmake pkg-config && \
     rm -rf /var/lib/apt/lists/*
+# Keeps the list of crates inside the binary, so a scanner finds them in the image.
+RUN cargo install --locked --version 0.7.8 cargo-auditable
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
@@ -20,7 +22,7 @@ COPY crates ./crates
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,sharing=locked \
     cargo clean --release --workspace && \
-    cargo build --release --locked -p brainwire-server ${FEATURES:+--features "$FEATURES"} && \
+    cargo auditable build --release --locked -p brainwire-server ${FEATURES:+--features "$FEATURES"} && \
     cp target/release/brainwire /src/brainwire
 
 # The DuckDB extensions a virtual-graph source loads (files: delta, httpfs, aws, azure;

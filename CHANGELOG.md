@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Release images are signed and list their components.** `cosign verify` proves that this
+  repository's release workflow built the image, and each architecture carries a signed SPDX
+  list of its packages and Rust crates. See [how to check](docs/container.md#check-the-image-before-you-run-it).
+- The build fails on a dependency with a known vulnerability, and its actions are pinned to
+  exact commits. The unmaintained `rustls-pemfile` is gone.
 - **Reads over several hops cost about 2 to 16 times less CPU.** A quarter of `memory.cache` now
   keeps hot node rows, relationship lists and access lists ready to use, and a query that only
   counts its last hop no longer builds a row per match. On 200,000 nodes and 3 million

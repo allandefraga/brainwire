@@ -28,6 +28,13 @@ no guaranteed response or patch timeline.
   [production readiness gates](docs/production-readiness-roadmap.md) for your
   workload. Experimental quorum does not establish production multi-host HA.
 
+## What the build checks
+
+- Every change is checked against the [RustSec advisories](https://rustsec.org): a dependency
+  with a known vulnerability fails the build. Exceptions need a reason in `.cargo/audit.toml`.
+- The actions of the build are pinned to exact commits, and dependencies to `Cargo.lock`.
+- Release images are [signed and list their components](docs/container.md#check-the-image-before-you-run-it).
+
 ## Scope and known limits
 
 Use the [release notes](CHANGELOG.md) to identify the build you run.

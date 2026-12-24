@@ -16,7 +16,8 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -147,17 +148,20 @@ fn tls_configs(
             .map(BufReader::new)
             .map_err(|_| TransportError::Configuration("TLS file unavailable"))
     };
-    let certificates = rustls_pemfile::certs(&mut load(&files.cert)?)
+    let certificates = CertificateDer::pem_reader_iter(&mut load(&files.cert)?)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| TransportError::Configuration("invalid certificate PEM"))?;
     if certificates.is_empty() {
         return Err(TransportError::Configuration("empty certificate chain"));
     }
-    let key = rustls_pemfile::private_key(&mut load(&files.key)?)
-        .map_err(|_| TransportError::Configuration("invalid private key PEM"))?
-        .ok_or(TransportError::Configuration("missing private key"))?;
+    let key = PrivateKeyDer::from_pem_reader(&mut load(&files.key)?).map_err(|e| {
+        TransportError::Configuration(match e {
+            pem::Error::NoItemsFound => "missing private key",
+            _ => "invalid private key PEM",
+        })
+    })?;
     let mut roots = rustls::RootCertStore::empty();
-    for certificate in rustls_pemfile::certs(&mut load(&files.ca)?) {
+    for certificate in CertificateDer::pem_reader_iter(&mut load(&files.ca)?) {
         roots
             .add(certificate.map_err(|_| TransportError::Configuration("invalid CA PEM"))?)
             .map_err(|_| TransportError::Configuration("invalid CA certificate"))?;
@@ -195,7 +199,7 @@ fn peer_verifier(
         std::fs::File::open(&files.ca)
             .map_err(|_| TransportError::Configuration("CA file unavailable"))?,
     );
-    for cert in rustls_pemfile::certs(&mut file) {
+    for cert in CertificateDer::pem_reader_iter(&mut file) {
         roots
             .add(cert.map_err(|_| TransportError::Configuration("invalid CA PEM"))?)
             .map_err(|_| TransportError::Configuration("invalid CA certificate"))?;

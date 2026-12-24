@@ -19,7 +19,6 @@ thiserror.workspace = true
 subtle.workspace = true
 tokio-rustls.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -15,6 +15,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A dependency with a known vulnerability fails the build. One that does not reach this code
+  # is listed, with the reason, in .cargo/audit.toml.
+  advisories:
+    name: Dependency advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-audit@0.23.0
+      - run: cargo audit
+
   verify:
     name: Tests, lint and Bolt acceptance
     runs-on: ubuntu-24.04
@@ -26,7 +39,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
       CXXFLAGS: -g0
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
 
@@ -42,7 +55,7 @@ jobs:
 
       - name: Restore Rust build artifacts
         id: rust-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -81,7 +94,7 @@ jobs:
         if: always()
         run: df -h "$GITHUB_WORKSPACE"
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -255,7 +268,7 @@ jobs:
 
       - name: Upload volume upgrade receipt
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: brainwire-volume-upgrade-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/brainwire-volume-upgrade.json
@@ -264,7 +277,7 @@ jobs:
 
       - name: Save Rust build artifacts
         if: ${{ always() && !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -289,8 +302,7 @@ jobs:
       VIRTUAL_FEATURES: duckdb-engine
       SERVER_FEATURES: virtual-duckdb-engine
     steps:
-      - uses: actions/checkout@v6
-
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install RocksDB build prerequisites
         run: |
           sudo apt-get update
@@ -304,7 +316,7 @@ jobs:
       # One cache for both virtual jobs, saved by `virtual`, which compiles everything both run.
       - name: Restore Rust build artifacts
         id: rust-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -316,7 +328,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-virtual-linked-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -384,7 +396,7 @@ jobs:
       # the long steps below still leaves a warm cache for the rerun.
       - name: Save Rust build artifacts
         if: ${{ !cancelled() && steps.rust-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -431,8 +443,7 @@ jobs:
       VIRTUAL_FEATURES: duckdb-engine
       SERVER_FEATURES: virtual-duckdb-engine
     steps:
-      - uses: actions/checkout@v6
-
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install RocksDB build prerequisites
         run: |
           sudo apt-get update
@@ -446,7 +457,7 @@ jobs:
       # One cache for both virtual jobs, saved by `virtual`, which compiles everything both run.
       - name: Restore Rust build artifacts
         id: rust-cache
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -458,7 +469,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-rust-virtual-linked-${{ hashFiles('rust-toolchain.toml') }}-
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
@@ -475,7 +486,7 @@ jobs:
           done
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest
 
@@ -488,7 +499,7 @@ jobs:
 
       - name: Upload the JUnit report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: virtual-warehouse-junit
           path: target/nextest/ci/junit.xml
@@ -501,9 +512,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 

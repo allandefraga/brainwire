@@ -268,6 +268,8 @@ fn warm_up(databases: &Databases) {
 }
 
 fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, String> {
+    use rustls::pki_types::pem::{self, PemObject};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let Some(cert_path) = &server.tls_cert_file else {
         return Ok(None);
     };
@@ -277,7 +279,7 @@ fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, S
         .ok_or("missing Bolt TLS private key file")?;
     let mut cert_pem =
         config::read_tls_pem(cert_path).map_err(|e| format!("Bolt TLS certificate file: {e}"))?;
-    let certs = rustls_pemfile::certs(&mut cert_pem)
+    let certs = CertificateDer::pem_reader_iter(&mut cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "invalid Bolt TLS certificate PEM")?;
     if certs.is_empty()
@@ -289,9 +291,10 @@ fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, S
     }
     let mut key_pem =
         config::read_tls_pem(key_path).map_err(|e| format!("Bolt TLS private key file: {e}"))?;
-    let key = rustls_pemfile::private_key(&mut key_pem)
-        .map_err(|_| "invalid Bolt TLS private key PEM")?
-        .ok_or("missing Bolt TLS private key in PEM")?;
+    let key = PrivateKeyDer::from_pem_reader(&mut key_pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => "missing Bolt TLS private key in PEM",
+        _ => "invalid Bolt TLS private key PEM",
+    })?;
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
