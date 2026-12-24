@@ -16,6 +16,22 @@ details.
 | [Access](../SECURITY.md) | A matching explicit deny overrides every reader grant. The demo has no authentication. Shared deployments require service credentials and verified transport. Both endpoints must be visible to read a relationship. |
 | [Recovery](checkpoints.md) | Test a restore before relying on a deployment. Standard templates run one instance. Three-voter replication is experimental. |
 
+## Little memory, a large graph
+
+A graph can be much larger than the memory of its server. Measured on a laptop in one container
+with 1 GiB and 4 CPUs, on a graph of 21 million nodes and 29 million relationships (3.3 GB on disk):
+
+| What | Result |
+| --- | --- |
+| Start | About 1 s |
+| Count every node | Instant |
+| 16 readers by id and 4 writers in batches of 500, together for 20 s | 22,675 nodes written and 544 reads each second, no errors, p99 of a read 143 ms |
+| `ORDER BY ... LIMIT 3` over 18 million nodes | 12 to 16 s |
+| Count a relationship type by its target, top 5 | 17 to 18 s |
+| `count(DISTINCT ...)` or `collect()` over 18 million nodes | Stopped at the 30 s limit with a clear error |
+
+More memory makes repeated reads and wide queries faster. It is not needed to hold the graph.
+
 ## Short and long queries
 
 A read that has run for 50 ms counts as long. While short statements and writes keep arriving, all

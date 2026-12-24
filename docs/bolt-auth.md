@@ -182,9 +182,10 @@ on any non-loopback address now requires a valid policy file unless the explicit
 `--allow-unauthenticated-remote` development override is set.
 
 Policies are bounded to 1MiB and 1–64 unique principals. Names use 1–128 ASCII
-letters/digits/underscores/hyphens. Graph grants are a nonempty exact-name map
-with `read` or `write`; no wildcard. Unknown/duplicate fields and malformed
-verifiers are rejected. Client files are bounded to 64KiB. Credential-bearing
+letters/digits/underscores/hyphens. Graph grants are a nonempty map from a name to
+`read` or `write`. A name that ends in `*` covers every graph whose name begins so, also
+those made later: `sales_*`, or `*` for all. An exact name wins over a prefix, and a longer
+prefix over a shorter one. Unknown/duplicate fields and malformed verifiers are rejected. Client files are bounded to 64KiB. Credential-bearing
 request diagnostics are redacted; policy/verifier/client types do not expose
 secrets through Debug. Files remain sensitive even when they contain verifiers.
 
