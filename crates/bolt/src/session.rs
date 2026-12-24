@@ -1103,16 +1103,19 @@ impl<E: QueryEngine> Session<E> {
                 if let Some(address) = extra.get("routing").and_then(client_address) {
                     self.address = Some(address);
                 }
+                // The exact release is for who logged in (`dbms.components()`): before that it
+                // only tells a stranger which advisories apply.
+                let hints = match self.auth {
+                    AuthMode::AllowAll => vec![(
+                        "brainwire.version".into(),
+                        PackValue::String(env!("CARGO_PKG_VERSION").into()),
+                    )],
+                    AuthMode::Required(_) => vec![],
+                };
                 vec![meta(vec![
                     ("server", PackValue::String(SERVER_AGENT.into())),
                     ("connection_id", PackValue::String("bw-1".into())),
-                    (
-                        "hints",
-                        PackValue::Map(vec![(
-                            "brainwire.version".into(),
-                            PackValue::String(env!("CARGO_PKG_VERSION").into()),
-                        )]),
-                    ),
+                    ("hints", PackValue::Map(hints)),
                 ])]
             }
             // HELLO is only ever valid right after the handshake (research/
@@ -2462,9 +2465,11 @@ mod protected_tests {
     #[test]
     fn hello_credentials_do_not_authenticate_and_unsupported_engines_fail_closed() {
         let mut s = Session::new(StubEngine, required());
-        s.handle(Request::Hello {
+        let hello = s.handle(Request::Hello {
             extra: credentials(),
         });
+        // Nor does it tell a stranger the exact release.
+        assert!(!format!("{hello:?}").contains(env!("CARGO_PKG_VERSION")));
         assert_eq!(s.state(), State::Authentication);
         assert!(matches!(s.handle(run())[0], Response::Failure { .. }));
         let mut s = Session::new(StubEngine, required());

@@ -7,6 +7,8 @@
   list of its packages and Rust crates. See [how to check](docs/container.md#check-the-image-before-you-run-it).
 - The build fails on a dependency with a known vulnerability, and its actions are pinned to
   exact commits. The unmaintained `rustls-pemfile` is gone.
+- With authentication on, the server no longer tells its exact version before the login.
+  `CALL dbms.components()` still does after it.
 - **A property can be hidden by the table that wrote it.** On a node merged from a readable and
   a blocked table, `property_scope` in the read policy makes the blocked table's properties read
   as null everywhere: filters, sorts, aggregates, maps, returned elements, and index, full-text
