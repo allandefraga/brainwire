@@ -333,6 +333,7 @@ impl Databases {
         if !discover {
             return Ok(registry);
         }
+        let mut found = Vec::new();
         for entry in fs::read_dir(&registry.data_dir)
             .map_err(|e| format!("cannot list {}: {e}", registry.data_dir.display()))?
         {
@@ -348,17 +349,35 @@ impl Databases {
                 && entry.file_type().map_err(|e| e.to_string())?.is_dir()
                 && entry.path().join("CURRENT").is_file()
             {
-                // One damaged database does not take the others down. Any other failure (a
-                // lock, a full disk, a newer format) still refuses the start, as does damage
-                // to the default database: a server without it would look healthy and is not.
-                if let Err(error) = registry.create(&name) {
-                    if name == config.server.default_database || !registry.is_damaged(&name) {
+                found.push(name);
+            }
+        }
+        // Several at once: reading a graph's files is mostly waiting for the disk.
+        // One damaged database does not take the others down. Any other failure (a
+        // lock, a full disk, a newer format) still refuses the start, as does damage
+        // to the default database: a server without it would look healthy and is not.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let open = || loop {
+                let Some(name) = found.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return Ok(());
+                };
+                if let Err(error) = registry.create(name) {
+                    if *name == config.server.default_database || !registry.is_damaged(name) {
+                        next.store(found.len(), Ordering::Relaxed);
                         return Err(error);
                     }
                     eprintln!("database {name}: DAMAGED, not served; the others are. {error}");
                 }
-            }
-        }
+            };
+            let openers: Vec<_> = (0..found.len().min(16))
+                .map(|_| scope.spawn(open))
+                .collect();
+            openers
+                .into_iter()
+                .map(|opener| opener.join().expect("opening a database panicked"))
+                .collect::<Result<(), String>>()
+        })?;
         registry.create(&config.server.default_database)?;
         #[cfg(feature = "virtual-duckdb-engine")]
         {
@@ -860,16 +879,13 @@ impl Databases {
         if !valid_name(name) {
             return Err(format!("invalid database name {name:?}"));
         }
-        let mut databases = self
-            .databases
-            .lock()
-            .map_err(|_| "database registry lock poisoned")?;
-        if self.bulk_publishing(name) {
-            return Err(format!("bulk publish in progress on database {name:?}"));
+        match self.lookup(name) {
+            Ok(db) => return Ok(db),
+            Err(true) => return Err(format!("bulk publish in progress on database {name:?}")),
+            Err(false) => {}
         }
-        if let Some(db) = databases.get(name) {
-            return Ok(Arc::clone(db));
-        }
+        // Opened without the registry lock, so the other graphs answer meanwhile. Two calls for
+        // one name do not both open it: the store's own lock file refuses the second.
         let path = self.data_dir.join(name);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.is_dir() || !path.join("CURRENT").is_file() => {
@@ -916,7 +932,10 @@ impl Databases {
         if self.index_workers.load(Ordering::SeqCst) {
             spawn_index_worker(name, &db);
         }
-        databases.insert(name.to_owned(), Arc::clone(&db));
+        self.databases
+            .lock()
+            .map_err(|_| "database registry lock poisoned")?
+            .insert(name.to_owned(), Arc::clone(&db));
         Ok(db)
     }
 }

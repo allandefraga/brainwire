@@ -5,7 +5,7 @@
 - **Create and drop graphs while the server runs:** `CREATE DATABASE`, `DROP DATABASE` and
   `SHOW DATABASES`. A grant such as `"customer_*": "write"` covers graphs made later, and a policy
   holds up to 1,024 principals, not 64. `brainwire db create` opens only what it needs, so the
-  300th graph takes as long as the first. See
+  300th graph takes as long as the first. A start opens up to 16 graphs at once. See
   [multiple graphs](docs/multi-graph-backoffice.md#create-and-drop-graphs-while-the-server-runs).
 - **More clients at once:** `server.max_connections` sets the limit, 256 by default and up to
   10,000. It was fixed at 64.
