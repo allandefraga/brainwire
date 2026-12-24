@@ -35,15 +35,13 @@ fn standalone_show_indexes_is_the_existing_procedure_ast() {
 #[test]
 fn unsupported_show_variants_fail_instead_of_silently_changing_semantics() {
     for query in [
-        "SHOW INDEX",
-        "SHOW RANGE INDEXES",
         "SHOW NODE INDEXES",
-        "SHOW INDEXES YIELD *",
-        "SHOW INDEXES YIELD name",
+        "SHOW RANGE FULLTEXT INDEXES",
+        "SHOW INDEXES YIELD",
+        "SHOW INDEXES YIELD * WHERE name = 'a' WHERE name = 'b'",
         "SHOW INDEXES YIELD name RETURN name UNION RETURN 'other'",
         "SHOW INDEXES YIELD name RETURN name MATCH (n) RETURN n",
         "SHOW INDEXES YIELD name CREATE (:Item) RETURN name",
-        "SHOW INDEXES WHERE entityType = 'node'",
         "SHOW INDEXES RETURN name",
         "SHOW INDEXES()",
         "SHOW INDEXES UNION CALL db.indexes()",
@@ -428,4 +426,53 @@ fn list_available_analyzers() {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn show_indexes_takes_a_kind_every_column_and_a_filter_without_return() {
+    let (_dir, db) = full_text_db();
+    let run = |q: &str| execute(&db, q, &BTreeMap::new()).unwrap();
+    let every = run("CALL db.showIndexes()");
+    assert_eq!(every.fields.len(), 10);
+    let kind = |k: &str| -> Vec<Vec<Out>> {
+        let kind = Out::Value(Value::Str(k.into()));
+        every
+            .rows
+            .iter()
+            .filter(|r| r[5] == kind)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(kind("FULLTEXT").len(), 1);
+    assert!(!kind("RANGE").is_empty() && kind("VECTOR").is_empty());
+    for (query, rows) in [
+        ("SHOW ALL INDEXES", every.rows.clone()),
+        ("SHOW INDEXES YIELD *", every.rows.clone()),
+        ("show fulltext index", kind("FULLTEXT")),
+        ("SHOW RANGE INDEXES YIELD *", kind("RANGE")),
+        ("SHOW VECTOR INDEXES", vec![]),
+        ("SHOW INDEXES WHERE type = 'FULLTEXT'", kind("FULLTEXT")),
+        (
+            "SHOW INDEXES YIELD * WHERE name = 'item_text' RETURN *",
+            kind("FULLTEXT"),
+        ),
+    ] {
+        let shown = run(query);
+        assert_eq!(shown.rows.len(), rows.len(), "{query}");
+        if !query.ends_with("RETURN *") {
+            assert_eq!(shown.fields, every.fields, "{query}");
+            assert_eq!(shown.rows, rows, "{query}");
+        }
+    }
+    let names = run("SHOW FULLTEXT INDEXES YIELD name, state");
+    assert_eq!(names.fields, ["name", "state"]);
+    assert_eq!(names.rows[0][0], Out::Value(Value::Str("item_text".into())));
+    let counted =
+        run("SHOW ALL INDEXES YIELD type RETURN type, count(*) AS n ORDER BY type LIMIT 1");
+    assert_eq!(counted.rows.len(), 1);
+    // The parser's argument is not an interface.
+    for args in ["'HASH'", "1", "'RANGE', 'VECTOR'", "$kind"] {
+        let q = format!("CALL db.showIndexes({args})");
+        assert!(execute(&db, &q, &BTreeMap::new()).is_err(), "{q}");
+    }
 }

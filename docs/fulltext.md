@@ -242,7 +242,8 @@ SHOW INDEXES YIELD name, type, state, populationPercent, options, documents, tru
 
 `db.indexes()` and a bare `SHOW INDEXES` keep the five columns of the previous
 release (`label, property, state, name, entityType`) and do not list full-text
-indexes; use `SHOW INDEXES YIELD ...` or `CALL db.showIndexes()` to see them.
+indexes; use `SHOW FULLTEXT INDEXES`, `SHOW INDEXES YIELD *` or `CALL db.showIndexes()`
+to see them.
 `db check NAME` audits every full-text index by rebuilding it from the rows and
 comparing keys and statistics, and prints `fulltext_indexes` and
 `fulltext_documents`.
@@ -318,4 +319,4 @@ they were persisted is recounted once on open.
 | Score values | Lucene BM25 | BM25F with unit weights: rank is comparable, values are not |
 | `queryRelationships`, multiple labels | yes | refused |
 | Eventually consistent mode | optional | always consistent at commit |
-| Bare `SHOW INDEXES` | lists every index, full-text included | lists scalar and relationship indexes only (kept for older clients); use `SHOW INDEXES YIELD ...` or `db.showIndexes()` |
+| Bare `SHOW INDEXES` | lists every index, full-text included | lists scalar and relationship indexes only (kept for older clients); use `SHOW ALL INDEXES` or `SHOW INDEXES YIELD *` |

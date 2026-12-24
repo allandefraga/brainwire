@@ -1601,14 +1601,9 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
         "pi" => Val::Float(std::f64::consts::PI),
         "e" => Val::Float(std::f64::consts::E),
         "rand" => {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let mut x = u64::from(nanos) ^ 0x9E37_79B9_7F4A_7C15;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            Val::Float((x >> 11) as f64 / (1u64 << 53) as f64)
+            // The low half of a random UUID holds 62 random bits under its two variant bits.
+            let random = uuid::Uuid::new_v4().as_u128() as u64 & (u64::MAX >> 11);
+            Val::Float(random as f64 / (1u64 << 53) as f64)
         }
         "timestamp" => {
             arity(name, &args, 0, 0)?;

@@ -39,18 +39,7 @@ pub(super) fn fields(name: &str) -> Result<&'static [&'static str], ExecError> {
         // Byte-compatible with clients built before full-text: new columns and
         // full-text rows go to `db.showIndexes` only.
         "db.indexes" => Ok(&["label", "property", "state", "name", "entityType"]),
-        "db.showIndexes" => Ok(&[
-            "name",
-            "state",
-            "entityType",
-            "labelsOrTypes",
-            "properties",
-            "type",
-            "populationPercent",
-            "options",
-            "documents",
-            "truncatedDocuments",
-        ]),
+        "db.showIndexes" => Ok(crate::procnames::SHOW_INDEXES),
         "db.index.fulltext.listAvailableAnalyzers" => Ok(&["analyzer", "description", "stopwords"]),
         "db.labels" => Ok(&["label"]),
         "db.relationshipTypes" => Ok(&["relationshipType"]),
@@ -292,6 +281,18 @@ fn options(name: &str, args: &[Expr], ctx: &Context<'_, '_>) -> Result<Options, 
     })
 }
 
+/// The kind of index `SHOW FULLTEXT INDEXES` and the like ask for, which the parser passes as
+/// the only argument.
+fn index_kind(args: &[Expr]) -> Result<Option<&str>, ExecError> {
+    match args {
+        [] => Ok(None),
+        [Expr::Literal(Value::Str(kind))] if ["RANGE", "FULLTEXT", "VECTOR"].contains(&&**kind) => {
+            Ok(Some(kind))
+        }
+        _ => Err(semantic("db.showIndexes takes no arguments").at_compile_time()),
+    }
+}
+
 pub(super) fn validate(
     name: &str,
     args: &[Expr],
@@ -325,10 +326,11 @@ pub(super) fn validate(
                 "db.assertNodeState requires a label, entity ID and expected map",
             ));
         }
+    } else if name == "db.showIndexes" {
+        index_kind(args)?;
     } else if matches!(
         name,
         "db.indexes"
-            | "db.showIndexes"
             | "db.index.fulltext.listAvailableAnalyzers"
             | "db.memory"
             | "db.storage"
@@ -889,6 +891,7 @@ pub(super) fn run(
                 Option<(u64, u64)>,
             )>,
         }
+        let only = index_kind(args)?;
         let bind_index = |i: Index| {
             if name == "db.showIndexes" {
                 let (properties, options, documents, truncated) = match i.fulltext {
@@ -948,10 +951,16 @@ pub(super) fn run(
         };
         let percent = |state: &str| (state != "populating").then_some(100.0);
         let mut rows = Vec::new();
+        let mut add = |i: Index| {
+            if only.is_none_or(|kind| kind == i.kind) {
+                rows.push(bind_index(i)?);
+            }
+            Ok::<_, ExecError>(())
+        };
         for ty in &ctx.catalog.node_types {
             for field in &ty.indexed {
                 let st = state(ty, field);
-                rows.push(bind_index(Index {
+                add(Index {
                     label: &ty.label,
                     property: field,
                     state: st,
@@ -961,7 +970,7 @@ pub(super) fn run(
                     percent: percent(st),
                     options: BTreeMap::new(),
                     fulltext: None,
-                })?);
+                })?;
             }
         }
         for ty in &ctx.catalog.edge_types {
@@ -973,7 +982,7 @@ pub(super) fn run(
                         "failed_value_too_large"
                     }
                 };
-                rows.push(bind_index(Index {
+                add(Index {
                     label: &ty.name,
                     property: &index.property,
                     state: st,
@@ -983,7 +992,7 @@ pub(super) fn run(
                     percent: percent(st).filter(|_| st != "failed_value_too_large"),
                     options: BTreeMap::new(),
                     fulltext: None,
-                })?);
+                })?;
             }
         }
         // `db.indexes` keeps main's rows: a client built before full-text
@@ -996,7 +1005,7 @@ pub(super) fn run(
         for ty in typed {
             for index in &ty.vector {
                 let percent = brainwire_store::vector::population_percent(ctx.txn, ty.id, index)?;
-                rows.push(bind_index(Index {
+                add(Index {
                     label: &ty.label,
                     property: &index.property,
                     state: if index.populating {
@@ -1010,7 +1019,7 @@ pub(super) fn run(
                     percent: Some(f64::from(percent)),
                     options: vector::shown_options(index),
                     fulltext: None,
-                })?);
+                })?;
             }
             for ft in &ty.fulltext {
                 let st = match ft.state {
@@ -1025,7 +1034,7 @@ pub(super) fn run(
                 let percent = f64::from(brainwire_store::fulltext::population_percent(
                     ctx.txn, ty, ft,
                 )?);
-                rows.push(bind_index(Index {
+                add(Index {
                     label: &ty.label,
                     property: "",
                     state: st,
@@ -1035,7 +1044,7 @@ pub(super) fn run(
                     percent: Some(percent),
                     options: BTreeMap::new(),
                     fulltext: Some((ft, counters)),
-                })?);
+                })?;
             }
         }
         return Ok(rows);

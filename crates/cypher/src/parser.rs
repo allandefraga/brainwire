@@ -16,7 +16,7 @@
 //!            | CALL name ('.' name)* '(' [expr (',' expr)*] ')' [YIELD name [AS name] (',' ...)* [WHERE expr]]
 //!            | CREATE INDEX [name] [IF NOT EXISTS] FOR (v:Label) ON (v.key)
 //!            | DROP INDEX name [IF EXISTS] | DROP INDEX ON :Label(key)
-//!            | SHOW INDEXES             (standalone inventory alias)
+//!            | SHOW [ALL | RANGE | FULLTEXT | VECTOR] INDEX[ES] [YIELD ..] [WHERE ..]
 //! projection:= [DISTINCT] ('*' | item) (',' item)* [ORDER BY expr [ASC|DESC] (',' ...)*] [SKIP expr] [LIMIT expr]
 //! pattern   := [var '='] node (rel node)*
 //! node      := '(' [var] (':' label)* [map] ')'
@@ -494,33 +494,56 @@ impl<'a> Parser<'a> {
         Ok((yields, where_))
     }
 
+    /// `SHOW [ALL | RANGE | FULLTEXT | VECTOR] INDEX[ES] [YIELD ..] [WHERE ..] [RETURN ..]`.
+    /// Alone, `SHOW INDEXES` keeps the rows and columns of `db.indexes` for older clients.
     fn parse_show_indexes(&mut self) -> Result<Clause, ParseError> {
         if self.pos != 0 {
             return Err(self.error_here("SHOW INDEXES must be a standalone query"));
         }
         self.advance(); // SHOW
-        self.expect_keyword("INDEXES")?;
-        let projected = self.check_keyword("YIELD");
-        let (yields, where_) = self.parse_yield()?;
-        if projected && !self.check_keyword("RETURN") {
-            return Err(self.error_here("SHOW INDEXES YIELD requires RETURN"));
+        let kind = ["ALL", "RANGE", "FULLTEXT", "VECTOR"]
+            .into_iter()
+            .find(|kind| self.eat_keyword(kind));
+        if !self.eat_keyword("INDEX") {
+            self.expect_keyword("INDEXES")?;
         }
-        if !self.is_eof()
-            && !self.check(&Tok::Semicolon)
-            && !(projected && self.check_keyword("RETURN"))
-        {
-            return Err(
-                self.error_here("SHOW INDEXES supports YIELD with an optional WHERE and RETURN")
-            );
+        let every = || -> Vec<YieldItem> {
+            let item = |field: &&str| YieldItem {
+                field: field.to_string(),
+                alias: field.to_string(),
+            };
+            crate::procnames::SHOW_INDEXES.iter().map(item).collect()
+        };
+        let (mut yields, mut where_);
+        if self.check_keyword("YIELD") && self.peek_at(1) == Some(&Tok::Star) {
+            self.advance();
+            self.advance();
+            (yields, where_) = (every(), None);
+        } else {
+            (yields, where_) = self.parse_yield()?;
         }
+        if where_.is_none() && self.eat_keyword("WHERE") {
+            where_ = Some(self.parse_expr()?);
+        }
+        if yields.is_empty() && (kind.is_some() || where_.is_some()) {
+            yields = every();
+        }
+        let more = !yields.is_empty() && self.check_keyword("RETURN");
+        if !self.is_eof() && !self.check(&Tok::Semicolon) && !more {
+            return Err(self.error_here("SHOW INDEXES takes YIELD, WHERE and, after YIELD, RETURN"));
+        }
+        let name = if yields.is_empty() {
+            "db.indexes"
+        } else {
+            "db.showIndexes"
+        };
         Ok(Clause::Call {
-            name: if projected {
-                "db.showIndexes"
-            } else {
-                "db.indexes"
-            }
-            .into(),
-            args: Vec::new(),
+            name: name.into(),
+            args: kind
+                .filter(|kind| *kind != "ALL")
+                .map(|kind| Expr::Literal(Value::Str(kind.into())))
+                .into_iter()
+                .collect(),
             yields,
             where_,
         })

@@ -878,7 +878,7 @@ impl Planner<'_, '_, '_> {
                             "{name} cannot share a query with writes"
                         )));
                     }
-                    if call_only && !yields.is_empty() {
+                    if call_only && !yields.is_empty() && name != "db.showIndexes" {
                         return Err(semantic(format!("CALL {name} YIELD needs a RETURN")));
                     }
                     let mut yields = yields.clone();

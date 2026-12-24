@@ -16,6 +16,10 @@
 - **A request may decode to 256 MiB** (it was 64 MiB), the size it may already have on the
   wire, so a text over 64 MiB needs no server setting other than memory. The shared
   `memory.ingress` pool bounds all requests together, as before.
+- **`SHOW INDEXES` as in Neo4j:** `SHOW ALL | RANGE | FULLTEXT | VECTOR INDEXES`, `YIELD *`,
+  `WHERE` without `YIELD`, and `YIELD` without `RETURN`. On its own it keeps its columns.
+- `rand()` comes from a random generator. It came from the clock, so two calls in the same
+  tick gave the same number.
 - **An index on a list property finds its elements:** `'deploy' IN n.tags` reads the index
   instead of the label. An index made before v0.46 holds no lists: drop it and create it
   again to serve them.
@@ -133,9 +137,8 @@
 - **`CALL` without parentheses takes its arguments from the parameters** of the same names, for
   `db.createLabel` and the vector and `db.idx.fulltext` searches. An argument of the wrong type
   for these searches is now a `SyntaxError` naming the argument, before any row is read.
-- **Behaviour change: three mistakes are refused,** as in openCypher and Neo4j:
-  `rand()` inside an aggregate, `MERGE (a)-[:T {x: null}]->(b)` for a type without merge keys
-  (use `SET r.x = null` to clear a property) and `CREATE (n {})-[:T]->(...)` when `n` is bound.
+- **Behaviour change: two mistakes are refused,** as in openCypher and Neo4j: `rand()` inside
+  an aggregate, and `CREATE (n {})-[:T]->(...)` when `n` is bound.
 - **The openCypher TCK runs on every change,** and a scenario that stops passing fails the
   build. What does not pass is listed by name; see [conformance](docs/opencypher.md).
 - **Behaviour change: `IS NULL`, `IN`, `STARTS WITH`, `ENDS WITH`, `CONTAINS` and `=~`

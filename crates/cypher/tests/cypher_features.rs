@@ -981,7 +981,8 @@ fn removing_a_label_the_node_does_not_have() {
     }
 }
 
-/// openCypher TCK: Return6 [15], Merge5 [29], Create1 [19]. Neo4j refuses them too.
+/// openCypher TCK: Return6 [15], Create1 [19]. Neo4j refuses them too. Merge5 [29] it does not:
+/// loads write a row's missing values as `MERGE ..-[:T {p: null}]->..`, which clears them.
 #[test]
 fn what_opencypher_refuses_is_refused() {
     let (_dir, db) = setup();
@@ -996,10 +997,6 @@ fn what_opencypher_refuses_is_refused() {
             "rand() cannot be used inside sum()",
         ),
         (
-            format!("{pair} MERGE (a)-[:KNOWS {{since: null}}]->(b)"),
-            "cannot merge a relationship by since",
-        ),
-        (
             "MATCH (p:Person) CREATE (p {})-[:WORKS_AT]->(:Company {entity_id: 'x'})".into(),
             "cannot repeat labels or properties",
         ),
@@ -1010,6 +1007,7 @@ fn what_opencypher_refuses_is_refused() {
     for q in [
         "MATCH (p:Person) WITH rand() AS r RETURN count(r)".to_string(),
         format!("{pair} MERGE (a)-[k:KNOWS]->(b) SET k.since = null"),
+        format!("{pair} MERGE (a)-[:KNOWS {{since: null}}]->(b)"),
         format!("{pair} CREATE (a)-[:KNOWS {{since: null}}]->(b)"),
         "CREATE (p:Person {})-[:WORKS_AT]->(:Company {})".into(),
     ] {

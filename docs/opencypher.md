@@ -25,10 +25,10 @@ flowchart LR
 
 | Result | Scenarios |
 | --- | --- |
-| passes | 3,810 of 3,897 (97.8%) |
+| passes | 3,809 of 3,897 (97.7%) |
 | `unsupported` | 0 |
 | `wrong` | 0 |
-| `lenient` | 26 |
+| `lenient` | 27 |
 | `model` | 57 |
 | `driver` | 4 |
 
@@ -70,6 +70,7 @@ Accepted (`lenient`). Each has one possible answer, and that is the answer given
 | `range(0, 3.0)` | 4 | A float with no fraction counts as the integer: JavaScript has no other number |
 | `RETURN a.x + 1, a.x + 1 + count(*)` | 3 | `a.x + 1` is a column, so it groups the rows |
 | `WITH a.x AS x, min(a.y) AS y ORDER BY sum(a.y)` | 2 | Sorts the groups by an aggregate that is not returned |
+| `MERGE (a)-[:T {x: null}]->(b)` | 1 | Writes the `T` without `x`, or takes `x` away: a load can send every column of a row |
 | `SET n.list = [{a: 1}]` | 1 | Properties hold maps and lists of maps |
 
 Shown otherwise by the driver (`driver`): an offset with seconds, `+02:05:59`. The server sends

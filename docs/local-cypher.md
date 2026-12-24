@@ -155,18 +155,22 @@ query), `CREATE`, `MERGE ... ON CREATE SET / ON MATCH SET`, `SET`
 `CREATE INDEX` / `DROP INDEX` (mapped to catalog procedures).
 
 `SHOW INDEXES` alone is an alias for `CALL db.indexes()` and keeps its existing
-columns. To filter projected metadata, use `SHOW INDEXES YIELD` followed by
-`RETURN`. The available fields are `name`, `state`, `entityType`, `labelsOrTypes`
-and `properties`; the last two are lists. States use Brainwire's own readiness
-values. For example:
+columns, so it does not list full-text or vector indexes. Every other form lists all of
+them with the columns `name`, `state`, `entityType`, `labelsOrTypes`, `properties`, `type`,
+`populationPercent`, `options`, `documents` and `truncatedDocuments`. States use
+Brainwire's own readiness values.
 
 ```cypher
+SHOW ALL INDEXES
+SHOW FULLTEXT INDEXES                       // or RANGE, VECTOR; INDEX works too
+SHOW INDEXES WHERE type = 'VECTOR'
+SHOW INDEXES YIELD *
 SHOW INDEXES YIELD labelsOrTypes, properties
 WHERE $label IN labelsOrTypes RETURN properties
 ```
 
-`CALL db.showIndexes()` exposes the same projected fields. `YIELD *`, other
-`SHOW` variants and combining `SHOW` with other clauses are not supported.
+`CALL db.showIndexes()` answers the same columns. `RETURN` needs a `YIELD` before it, and
+nothing else can follow. Other `SHOW` commands are not supported.
 
 **Patterns.** Several hops in one pattern, comma-separated patterns, variable
 length `*`, `*n`, `*n..m` (bound 64), untyped relationships `-[r]->`,

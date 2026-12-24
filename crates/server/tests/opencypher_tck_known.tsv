@@ -15,6 +15,7 @@ model	clauses/merge/Merge3.feature	[1] Merge should be able to set labels on mat
 model	clauses/merge/Merge3.feature	[2] Merge node with label add label on match when it exists
 model	clauses/merge/Merge4.feature	[1] Merge should be able to set labels on match and on create
 model	clauses/merge/Merge5.feature	[21] Do not match on deleted relationships
+lenient	clauses/merge/Merge5.feature	[29] Fail on merging relationship with null property
 model	clauses/merge/Merge5.feature	[3] Matching two relationships
 model	clauses/merge/Merge5.feature	[6] Creating relationship when all matches filtered out
 model	clauses/remove/Remove2.feature	[1] Remove a single label from a node with a single label

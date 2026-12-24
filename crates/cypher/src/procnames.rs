@@ -30,6 +30,20 @@ pub const CATALOG: &[&str] = &[
     "db.index.vector.queryNodes",
 ];
 
+/// The columns of `db.showIndexes`, which `SHOW INDEXES` with a kind, a `YIELD` or a `WHERE` reads.
+pub const SHOW_INDEXES: &[&str] = &[
+    "name",
+    "state",
+    "entityType",
+    "labelsOrTypes",
+    "properties",
+    "type",
+    "populationPercent",
+    "options",
+    "documents",
+    "truncatedDocuments",
+];
+
 /// True for a canonical FalkorDB-compatible procedure name.
 pub fn is_falkor(name: &str) -> bool {
     #[cfg(debug_assertions)]

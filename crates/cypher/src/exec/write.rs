@@ -425,15 +425,6 @@ fn write_pattern(
             });
             continue;
         }
-        if let Some((name, _)) = values
-            .iter()
-            .find(|(_, value)| !create && **value == Value::Null)
-        {
-            return Err(ExecError::statement(
-                super::SEMANTIC,
-                format!("cannot merge a relationship by {name}: its value is null"),
-            ));
-        }
         let id = brainwire_core::ids::EdgeId::MERGED;
         let (source, target) = if rel.direction == Direction::Both
             && source != target
