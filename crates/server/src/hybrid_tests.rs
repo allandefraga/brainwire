@@ -730,6 +730,7 @@ fn readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
         entry_strict: false,
         knowledge_grants: None,
         table_scope: None,
+        ..Default::default()
     };
     let deny = ReadVisibility {
         deny_all: true,
@@ -5639,6 +5640,7 @@ fn int_readers() -> Vec<(&'static str, Option<ReadVisibility>)> {
         entry_strict: false,
         knowledge_grants: None,
         table_scope: None,
+        ..Default::default()
     };
     vec![
         ("unrestricted", None),

@@ -1246,6 +1246,8 @@ fn a_delegated_property_scope_hides_over_bolt() {
         let (_server, address) = serve(root, &[]);
         let mut bolt = Bolt::connect(&address, None);
         for q in [
+            "CALL db.createLabel('P')",
+            "CALL db.createRelationshipType('KNOWS', 'P', 'P')",
             "CREATE (a:P {entity_id:'a', name:'shown', phone:'secret', title:'secret', title_from:'hr'})\
              -[:KNOWS {since:'shown', note:'secret', acl_sources:['CRM','erp']}]->\
              (b:P {entity_id:'b', name:'shown', phone:'secret'})\
