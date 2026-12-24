@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A relationship index can be created again right after it is dropped. The statement used to be
+  refused, as a mistake of the caller, until the background cleanup of the old one ended.
 - **Release images are signed and list their components.** `cosign verify` proves that this
   repository's release workflow built the image, and each architecture carries a signed SPDX
   list of its packages and Rust crates. See [how to check](docs/container.md#check-the-image-before-you-run-it).

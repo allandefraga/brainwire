@@ -4290,6 +4290,81 @@ mod tests {
     }
 
     #[test]
+    fn a_relationship_index_recreated_while_its_drop_is_running_ends_exact() {
+        let (_dir, resources, mut db, cat) = setup();
+        let role = |value: String| props(&[("role", Value::Str(value))]);
+        let mut seed = db.begin();
+        let company = merge_node(&mut seed, &cat, "Company", "k", &BTreeMap::new()).unwrap();
+        let people: Vec<_> = (0..40)
+            .map(|i| {
+                merge_node(
+                    &mut seed,
+                    &cat,
+                    "Customer",
+                    &format!("c{i}"),
+                    &BTreeMap::new(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let set = |txn: &mut Txn, cat: &Catalog, i: usize, value: String| {
+            merge_edge(txn, cat, people[i], "WORKS_AT", company, &role(value)).unwrap();
+        };
+        for i in 0..40 {
+            set(&mut seed, &cat, i, format!("old{i}"));
+        }
+        seed.commit().unwrap();
+        db.enable_relationship_index_format(&resources).unwrap();
+        let change = |create: bool| {
+            let mut ddl = db.begin();
+            if create {
+                crate::catalog::create_relationship_index(&mut ddl, "WORKS_AT", "role", None, false)
+            } else {
+                let name = "index_rel_WORKS_AT_role";
+                crate::catalog::drop_index(&mut ddl, crate::catalog::IndexTarget::Name(name), false)
+            }
+            .unwrap();
+            ddl.commit().unwrap();
+        };
+        let write = |i: usize, value: String| {
+            let mut txn = db.begin();
+            set(&mut txn, &db.catalog().unwrap().unwrap(), i, value);
+            txn.commit().unwrap();
+        };
+        let entries = || {
+            let mut keys = Vec::new();
+            let txn = db.begin();
+            txn.visit_prefix::<StoreError>(Cf::RelationshipIdx, b"", |key, value| {
+                keys.push((key.to_vec(), value.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            keys
+        };
+        change(true);
+        db.build_pending_indexes().unwrap();
+        change(false);
+        // With no index declared, nobody maintains the entries still on disk.
+        (0..5).for_each(|i| write(i, "undeclared".into()));
+        db.index_step(7).unwrap();
+        change(true);
+        for i in 5..40 {
+            write(i, format!("during{i}"));
+            assert!(db.index_step(1).unwrap(), "the rebuild was still running");
+        }
+        db.build_pending_indexes().unwrap();
+        let rebuilt = entries();
+        assert_eq!(rebuilt.len(), 80);
+        // The same index built with nothing left of an older one and no writer beside it.
+        change(false);
+        db.build_pending_indexes().unwrap();
+        assert!(entries().is_empty());
+        change(true);
+        db.build_pending_indexes().unwrap();
+        assert_eq!(rebuilt, entries());
+    }
+
+    #[test]
     fn keyed_index_and_fallback_writers_conflict_in_either_commit_order() {
         for indexed_first in [false, true] {
             let (_dir, _resources, db, cat, source, target) = indexed_keyed_fixture();

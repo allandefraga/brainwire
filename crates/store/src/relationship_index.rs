@@ -150,11 +150,8 @@ pub fn create(
     }
     let ty_id = ty.id;
     let prefix = prefix(ty_id, property);
-    if txn.get(Cf::Meta, &job_key(DROP_JOB, &prefix))?.is_some() {
-        return Err(GraphError::Catalog(
-            "dropped relationship index is still being removed".into(),
-        ));
-    }
+    // A drop of an older index of the property may still be removing its entries: every drop
+    // job runs before any build, and the build writes again what a writer added in between.
     txn.database().ensure_relationship_format()?;
     let ty = catalog
         .edge_types
@@ -194,11 +191,12 @@ pub(crate) fn step(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphE
     let cursor = txn.get_for_update(Cf::Meta, job)?.unwrap_or_default();
     if job.starts_with(DROP_JOB) {
         let prefix = &job[DROP_JOB.len()..];
-        let keys = take_keys(
-            batch.min(MAX_BATCH_BYTES / (2 * MAX_VALUE_BYTES + 1024)),
-            |visit| txn.visit_prefix(Cf::RelationshipIdx, prefix, |key, _| visit(key)),
-        )?;
-        if keys.is_empty() {
+        let batch = batch.min(MAX_BATCH_BYTES / (2 * MAX_VALUE_BYTES + 1024));
+        let keys = take_keys(batch, |visit| {
+            txn.visit_prefix(Cf::RelationshipIdx, prefix, |key, _| visit(key))
+        })?;
+        // Not "none left": a writer of a recreated index may keep adding some.
+        if keys.len() < batch {
             txn.delete(Cf::Meta, job.to_vec());
         }
         for key in keys {

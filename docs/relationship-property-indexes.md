@@ -57,8 +57,8 @@ DROP INDEX event_at IF EXISTS
 ```
 
 Drop removes the declaration on commit and cleans up index entries in
-background batches. Wait for cleanup before recreating an index on the same
-property.
+background batches. An index on the same property can be created right away: it
+starts building when the cleanup of the old one ends.
 
 ## Query a timeline
 
