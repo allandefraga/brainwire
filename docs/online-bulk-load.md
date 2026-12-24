@@ -168,7 +168,7 @@ as they will be stored. Have free, beside the final size of the load:
 | For | Free space |
 | --- | --- |
 | merging | the largest part of the load once more, usually the outgoing relationships with their properties |
-| a session that loads nodes and relationships between them | about 40 bytes plus the key per node |
+| a session that loads nodes and relationships between them | about 50 bytes plus the key per node |
 | `repeated: true` rows | those rows once more |
 
 `db.bulk.status()` shows the current use as `scratchBytes`. The load stops with a

@@ -620,7 +620,7 @@ impl KeyIndex {
             .transpose()
     }
 
-    /// `keys` ascend.
+    /// `keys` ascend: `pk_key` keeps the order of the keys it encodes.
     pub(crate) fn get_many(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Found>>, BulkError> {
         let cf = self
             .0
@@ -713,5 +713,63 @@ impl IdCache {
                 bucket[..2].copy_from_slice(&[name, id.0]);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As many runs as a merge ever reads, all over each other.
+    #[test]
+    fn a_merge_reads_256_overlapping_runs() {
+        let refused = |what: String| BulkError::Refused(what);
+        for twice in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let scratch = Scratch::new(dir.path().into(), 0);
+            let mut sorter = Sorter::new(PK, 64);
+            for run in 0..256u32 {
+                for i in 0..4 {
+                    sorter.put(&(i * 256 + run).to_be_bytes(), &run.to_be_bytes());
+                }
+                if twice && run == 200 {
+                    sorter.put(&7u32.to_be_bytes(), b"again");
+                }
+                sorter
+                    .spill(&scratch, &|_| refused("in a run".into()))
+                    .unwrap();
+            }
+            let run = sorter.settle(&scratch, 1 << 20, &|ty| refused(format!("type {ty}")));
+            if twice {
+                assert!(matches!(run, Err(BulkError::Refused(why)) if why == "type 7"));
+                continue;
+            }
+            let run = run.unwrap();
+            assert_eq!(run.entries(), 1024);
+            assert!(run.files.windows(2).all(|w| w[0].last < w[1].first));
+            let db = open_runs(&dir.path().join("read"), vec![run]).unwrap();
+            for key in 0..1024u32 {
+                let value = db.get(key.to_be_bytes()).unwrap().unwrap();
+                assert_eq!(value, (key % 256).to_be_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn the_id_cache_keeps_the_ids_of_the_label_asked_for() {
+        let cache = IdCache::new(64 << 10);
+        for i in 0..10_000u64 {
+            cache.put(1, &i.to_string(), NodeId(i));
+        }
+        let hits = (0..10_000u64).filter(|i| {
+            let hit = cache.get(1, &i.to_string());
+            assert!(hit.is_none_or(|id| id == NodeId(*i)));
+            hit.is_some()
+        });
+        assert!((2_000..=4_096).contains(&hits.count()));
+        assert!(cache.get(2, "9999").is_none());
+        let none = IdCache::new(0);
+        none.put(1, "a", NodeId(1));
+        assert!(none.get(1, "a").is_none());
     }
 }

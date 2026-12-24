@@ -49,6 +49,9 @@ pub const SCRATCH_DIR: &str = "bulk-load.tmp";
 pub(crate) const PENDING_FAMILY: &str = "bulk_load_pending_v1";
 const PENDING_KEY: &[u8] = b"load";
 const EDGE_COUNTER_KEY: &[u8] = b"seq/edge";
+/// Keys read from disk at once: a read holds the block of each of its keys, 16 KiB, until it
+/// ends, so a whole call of 10,000 rows would hold 160 MiB.
+const LOOKUP: usize = 256;
 /// Deletions one write of `recover` holds.
 const UNDO_BATCH: usize = if cfg!(test) { 64 } else { 4 << 20 };
 /// Deleted nodes remembered while a load is open; past it, any of them may be an end node.
@@ -365,38 +368,40 @@ impl BulkReader {
             .id;
         let cache = &self.0.ids;
         let mut ids: Vec<_> = keys.iter().map(|key| cache.get(ty.0, key)).collect();
-        let (at, keys): (Vec<usize>, Vec<&str>) = keys
+        let mut wanted: Vec<(&str, usize)> = keys
             .iter()
             .enumerate()
             .filter(|(i, _)| ids[*i].is_none())
-            .unzip();
-        let mut found = |i: usize, id: Option<NodeId>| {
+            .map(|(i, key)| (*key, i))
+            .collect();
+        // Keys side by side share a block.
+        wanted.sort_unstable();
+        let mut found = |(key, i): (&str, usize), id: Option<NodeId>| {
             if let Some(id) = id {
-                cache.put(ty.0, keys[i], id);
-                ids[at[i]] = Some(id);
+                cache.put(ty.0, key, id);
+                ids[i] = Some(id);
             }
         };
         let stored = !self.0.labels.contains_key(label);
-        if stored {
-            crate::graph::find_typed_entity_ids_keyed::<GraphError>(
-                &db.begin(),
-                &keys,
-                ty,
-                |i, id| {
-                    found(i, id);
-                    Ok(())
-                },
-            )?;
-        } else if let Some(index) = self.0.index() {
-            let mut sorted: Vec<(Vec<u8>, usize)> = keys
-                .iter()
-                .enumerate()
-                .map(|(i, key)| (index_node(&pk_key(key, ty)), i))
-                .collect();
-            sorted.sort_unstable();
-            let (keys, at): (Vec<_>, Vec<_>) = sorted.into_iter().unzip();
-            for (hit, i) in index.get_many(&keys)?.into_iter().zip(at) {
-                found(i, hit.map(|(id, _)| NodeId(id)));
+        let (txn, index) = (db.begin(), self.0.index());
+        for part in wanted.chunks(LOOKUP) {
+            if stored {
+                let keys: Vec<&str> = part.iter().map(|(key, _)| *key).collect();
+                crate::graph::find_typed_entity_ids_keyed::<GraphError>(
+                    &txn,
+                    &keys,
+                    ty,
+                    |i, id| {
+                        found(part[i], id);
+                        Ok(())
+                    },
+                )?;
+            } else if let Some(index) = &index {
+                let key = |(key, _): &(&str, usize)| index_node(&pk_key(key, ty));
+                let keys: Vec<_> = part.iter().map(key).collect();
+                for (hit, at) in index.get_many(&keys)?.into_iter().zip(part) {
+                    found(*at, hit.map(|(id, _)| NodeId(id)));
+                }
             }
         }
         Ok((ids, stored))
@@ -1400,7 +1405,7 @@ impl BulkLoader {
 
     /// Runs a merge reads at once: each needs buffers.
     fn fan(&self) -> usize {
-        (self.budget >> 21).clamp(16, 512)
+        (self.budget >> 21).clamp(16, 256)
     }
 
     /// Budget not taken now, for the buffers of a merge.
