@@ -710,7 +710,7 @@ fn a_node_is_in_no_indexed_property() {
 #[test]
 fn a_list_lookup_gives_way_to_a_better_access() {
     let (_dir, db) = setup(true, &[]);
-    let write = "UNWIND range(1, 4000) AS i CREATE (:Item {entity_id: 'i' + toString(10000 + i), x: ['a', 'k' + toString(i)], y: i})";
+    let write = "UNWIND range(1, 4000) AS i CREATE (:Item {entity_id: 'i' + toString(10000 + i), x: ['a', 'k' + toString(i), CASE WHEN i > 3000 THEN 'new' ELSE 'old' END], y: i})";
     execute(&db, write, &BTreeMap::new()).unwrap();
     let access = |q: &str| {
         let mut tx = QueryTransaction::begin(&db).unwrap();
@@ -735,6 +735,8 @@ fn a_list_lookup_gives_way_to_a_better_access() {
         ),
         // The label in order fills the page long before the index has named every node.
         (format!("'a' IN n.x {page}"), "EntityRange"),
+        (format!("'new' IN n.x {page}"), "IndexHas(x)"),
+        (format!("'old' IN n.x {page}"), "EntityRange"),
         // The newest rows are the last ids: the index names them at once.
         (format!("n.y > 3000 {page}"), "IndexRange(y)"),
         (format!("'k7' IN n.x {page}"), "IndexHas(x)"),

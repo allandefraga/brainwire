@@ -2200,10 +2200,13 @@ impl<'p> Lookup<'p> {
 }
 
 /// Whether the index of `node`, asked for a constant, cannot answer or names more nodes than
-/// `most` says of how many the label has. Counts no further than that.
+/// `most` says of how many the label has. Counts no further than that. For a page of `page`
+/// rows (0: not a page) the last of them must also be among the label's first nodes: a value
+/// is named in id order, and one that only the newest nodes hold ends a walk in order last.
 pub(super) fn wide_lookup(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
+    page: u64,
     most: impl FnOnce(u64) -> u64,
 ) -> Result<bool, ExecError> {
     let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
@@ -2222,15 +2225,22 @@ pub(super) fn wide_lookup(
     let Some(lookup) = Lookup::new(ctx, &node.access, &[])? else {
         return Ok(false);
     };
-    let mut left = most(counts.nodes.get(&ty.id).copied().unwrap_or(0));
-    let counted = lookup.visit(ctx, ty, &mut |_| {
+    let most = most(counts.nodes.get(&ty.id).copied().unwrap_or(0));
+    let (mut seen, mut early) = (0, true);
+    let counted = lookup.visit(ctx, ty, &mut |id| {
         ctx.budget.tick()?;
-        left = left.checked_sub(1).ok_or(Flow::Stop)?;
+        seen += 1;
+        if seen == page {
+            early = id.seq() <= most.saturating_mul(2);
+        }
+        if seen > most || !early {
+            return Err(Flow::Stop);
+        }
         Ok(())
     });
     match counted {
         Ok(answered) => Ok(!answered),
-        Err(Flow::Stop) => Ok(true),
+        Err(Flow::Stop) => Ok(early),
         Err(Flow::Error(error)) => Err(error),
     }
 }

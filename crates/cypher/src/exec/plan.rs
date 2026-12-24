@@ -1170,8 +1170,8 @@ impl Planner<'_, '_, '_> {
     /// Whether the label read in order fills the page of `projection` before the index of
     /// `anchor` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads
     /// about `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
-    /// Only for a list, whose values repeat over the whole label: a value or a range is often
-    /// a run of ids (the newest rows), where the walk in order would end last.
+    /// Only for a list, which had no index before: a value or a range is often a run of ids
+    /// (the newest rows), and the walk passes the nodes of every other label too.
     fn page_before_index(&self, anchor: &NodeStep, projection: &ProjectPlan) -> bool {
         let rows = |e: &Option<Expr>| match e.as_ref().map(|e| eval::eval(e, &[], self.ctx)) {
             None => Some(0),
@@ -1184,7 +1184,7 @@ impl Planner<'_, '_, '_> {
         let page = skip.saturating_add(limit);
         let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
         matches!(anchor.access, Access::IndexHas(..))
-            && run::wide_lookup(self.ctx, anchor, most).unwrap_or(false)
+            && run::wide_lookup(self.ctx, anchor, page, most).unwrap_or(false)
     }
 
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
