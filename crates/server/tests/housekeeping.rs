@@ -31,10 +31,7 @@ impl Drop for Server {
 }
 
 fn command(dir: &Path) -> Command {
-    configured(Command::new(env!("CARGO_BIN_EXE_brainwire")), dir)
-}
-
-fn configured(mut c: Command, dir: &Path) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_brainwire"));
     c.current_dir(dir);
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("BRAINWIRE_")) {
         c.env_remove(key);
@@ -56,13 +53,33 @@ fn start(dir: &Path, log: &str) -> (Server, String) {
     launch(command(dir), dir, log)
 }
 
-/// As `start`, from a shell that first runs `ulimit`.
+/// As `start`, with at most `soft` open files, and `hard` for what the server may raise it to.
+/// Not through a shell: macOS drops the path of the DuckDB library on the way.
 #[cfg(unix)]
-fn start_limited(dir: &Path, log: &str, ulimit: &str) -> (Server, String) {
-    let mut shell = Command::new("sh");
-    shell.args(["-c", &format!("ulimit {ulimit}; exec \"$0\" \"$@\"")]);
-    shell.arg(env!("CARGO_BIN_EXE_brainwire"));
-    launch(configured(shell, dir), dir, log)
+fn start_limited(dir: &Path, log: &str, soft: u64, hard: Option<u64>) -> (Server, String) {
+    use std::os::unix::process::CommandExt;
+    let mut limited = command(dir);
+    let limit = move || {
+        let mut now = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: plain system calls on a local value, allowed between fork and exec.
+        let set = unsafe {
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut now);
+            now.rlim_cur = soft;
+            now.rlim_max = hard.unwrap_or(now.rlim_max);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &now)
+        };
+        if set == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // SAFETY: `limit` allocates nothing and takes no lock.
+    unsafe { limited.pre_exec(limit) };
+    launch(limited, dir, log)
 }
 
 fn launch(mut command: Command, dir: &Path, log: &str) -> (Server, String) {
@@ -459,7 +476,7 @@ fn a_server_killed_during_housekeeping_restarts_consistent() {
 #[test]
 fn many_graphs_open_whatever_the_soft_limit_of_open_files() {
     let temp = tempfile::tempdir().unwrap();
-    let (server, address) = start_limited(temp.path(), "soft.log", "-Sn 128");
+    let (server, address) = start_limited(temp.path(), "soft.log", 128, None);
     let mut bolt = Bolt::connect(&address);
     for i in 0..20 {
         bolt.query(&format!("CREATE DATABASE g{i}"));
@@ -467,7 +484,7 @@ fn many_graphs_open_whatever_the_soft_limit_of_open_files() {
     drop(server);
 
     let temp = tempfile::tempdir().unwrap();
-    let (_server, address) = start_limited(temp.path(), "hard.log", "-n 128");
+    let (_server, address) = start_limited(temp.path(), "hard.log", 128, Some(128));
     let log = std::fs::read_to_string(temp.path().join("hard.log")).unwrap();
     assert!(log.contains("may keep 128 files open"), "{log}");
     let mut bolt = Bolt::connect(&address);
