@@ -3536,10 +3536,11 @@ mod group_commit_tests {
             let zero = scope.spawn(move || zero.commit());
             until(db, |st| st.writing);
             let publish = scope.spawn(move || {
-                db.committer.publish_external(db, &Default::default(), |batch| {
-                    batch.put_cf(&db.cf("note")?, b"external", [9]);
-                    Ok(())
-                })
+                db.committer
+                    .publish_external(db, &Default::default(), |batch| {
+                        batch.put_cf(&db.cf("note")?, b"external", [9]);
+                        Ok(())
+                    })
             });
             until(db, |st| st.draining == 1);
             release.send(()).unwrap();

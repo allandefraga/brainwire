@@ -1195,6 +1195,10 @@ impl BulkLoader {
         let result = work(self);
         if let Err(e) = &result {
             self.broken = Some(e.to_string());
+            // The disk may be what failed: give the space back now, not when the load is dropped.
+            *lock(&self.shared.index) = None;
+            self.sorters = std::array::from_fn(|family| Sorter::new(family, CHUNK));
+            let _ = remove_scratch(&self.shared.scratch.dir);
         }
         result
     }
@@ -3030,7 +3034,7 @@ mod tests {
             failed,
             BulkError::Store(StoreError::DiskFull { .. })
         ));
-        assert_eq!(load.scratch_bytes(), 0);
+        assert!(!dir.path().join(SCRATCH_DIR).exists());
         assert!(load.finish().is_err());
         assert!(raw(&db) == before && !dir.path().join(SCRATCH_DIR).exists());
     }

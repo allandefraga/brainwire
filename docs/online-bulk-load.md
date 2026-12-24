@@ -136,7 +136,7 @@ serves again.
 
 A session holds no key in memory, so its size has no limit of its own: the number
 of nodes and relationships changes the time and the disk it takes, not
-`budgetBytes`. `begin` says so with `boundedMemory: true`. A server before 0.46
+`budgetBytes`. `begin` says so with `boundedMemory: true`. An older server
 has no such column, keeps about 40 bytes per node and 96 bytes per end node it
 finds in the database, and refuses the load once they fill the budget.
 
@@ -188,7 +188,7 @@ service only to ingest the files, which takes about the same time for any size.
 
 - Rows are held until `publish`, so nothing is visible to queries before it.
 - Sessions live in memory of the server: a restart drops open sessions.
-- One failed write to the scratch directory ends the session: its rows are lost,
-  so it cannot publish.
+- One failed write to the scratch directory ends the load: its files are removed at
+  once and it cannot publish. `abort` it and start again.
 - If more than a million nodes of the labels a relationship type joins are deleted
   during a session that uses stored end nodes, publish refuses.

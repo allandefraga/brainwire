@@ -10,8 +10,8 @@
   See [any size in bounded memory](docs/online-bulk-load.md#any-size-in-bounded-memory).
 - **Several connections feed one bulk session side by side:** only adding a batch takes turns.
   Publish keeps the database in service while it merges, so 2 million relationships without a
-  merge key take it out of service for some 20 ms, not 1.5 s. The node and relationship counts stay exact after a publish, so nothing
-  is recounted.
+  merge key take it out of service for some 20 ms, not 1.5 s. The node and relationship counts
+  stay exact after a publish, so nothing is recounted.
 - **Create and drop graphs while the server runs:** `CREATE DATABASE`, `DROP DATABASE` and
   `SHOW DATABASES`. A grant such as `"customer_*": "write"` covers graphs made later, and a policy
   holds up to 1,024 principals, not 64. `brainwire db create` opens only what it needs, so the
