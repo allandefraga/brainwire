@@ -3,6 +3,7 @@
 //! anchored (bound variable, entity id, index, label scan) and push WHERE
 //! conjuncts down to the earliest step that binds their variables.
 use super::subquery::{clause_vars, Place, SubPlan};
+use super::val::Val;
 use super::*;
 use crate::ast::{Shortest, SubqueryKind};
 use std::collections::HashMap;
@@ -217,7 +218,8 @@ impl Access {
             Access::IndexEq(..) => 3,
             Access::IndexIn(..) => 4,
             Access::EntityRange { .. } => 5,
-            Access::IndexPrefix(..) | Access::IndexHas(..) | Access::IndexRange { .. } => 6,
+            Access::IndexPrefix(..) | Access::IndexRange { .. } => 6,
+            Access::IndexHas(..) => 7,
             Access::IdRange(_) | Access::Scan => 10,
         }
     }
@@ -1165,6 +1167,26 @@ impl Planner<'_, '_, '_> {
         }
     }
 
+    /// Whether the label read in order fills the page of `projection` before the index of
+    /// `anchor` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads
+    /// about `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
+    fn page_before_index(&self, anchor: &NodeStep, projection: &ProjectPlan) -> bool {
+        let rows = |e: &Option<Expr>| match e.as_ref().map(|e| eval::eval(e, &[], self.ctx)) {
+            None => Some(0),
+            Some(Ok(Val::Int(rows))) => u64::try_from(rows).ok(),
+            Some(_) => None, // raised where the page is cut
+        };
+        let (Some(skip), Some(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
+            return false;
+        };
+        let page = skip.saturating_add(limit);
+        let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
+        matches!(
+            anchor.access,
+            Access::IndexEq(..) | Access::IndexHas(..) | Access::IndexRange { .. }
+        ) && run::wide_lookup(self.ctx, anchor, most).unwrap_or(false)
+    }
+
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
     /// the primary key in entity id order and stop after `k` rows, so cursor
     /// pagination costs one page instead of one label scan. `ORDER BY id(n)` does the same in
@@ -1187,10 +1209,7 @@ impl Planner<'_, '_, '_> {
         let StepKind::Anchor(anchor) = kind else {
             return;
         };
-        if anchor.bound
-            || anchor.labels.len() != 1
-            || !matches!(anchor.access, Access::Scan | Access::EntityRange { .. })
-        {
+        if anchor.bound || anchor.labels.len() != 1 {
             return;
         }
         let is_entity = |e: &Expr| {
@@ -1206,7 +1225,11 @@ impl Planner<'_, '_, '_> {
             is_key(order)
                 || matches!(order, Expr::Var(name) if projection.items.iter().any(|(e, slot)| Some(*slot) == self.vars.slot(name) && is_key(e)))
         };
-        if sorted_by(&is_id) && matches!(anchor.access, Access::Scan) {
+        let (by_id, by_entity) = (sorted_by(&is_id), sorted_by(&is_entity));
+        if (by_id || by_entity) && self.page_before_index(anchor, projection) {
+            anchor.access = Access::Scan;
+        }
+        if by_id && matches!(anchor.access, Access::Scan) {
             // The filter stays, so the bound only says where to start.
             let lower = filters.iter().find_map(|filter| {
                 let Expr::Cmp(a, op, b) = filter else {
@@ -1225,7 +1248,7 @@ impl Planner<'_, '_, '_> {
             projection.presorted = true;
             return;
         }
-        if !sorted_by(&is_entity) {
+        if !by_entity || !matches!(anchor.access, Access::Scan | Access::EntityRange { .. }) {
             return;
         }
         if matches!(anchor.access, Access::Scan) {
@@ -2260,7 +2283,9 @@ impl Planner<'_, '_, '_> {
                         }
                     }
                     Expr::In(value, list) if usable(value) => {
-                        if let Some(field) = is_prop(list).filter(|field| indexed(field)) {
+                        if let Some(field) = is_prop(list).filter(|field| {
+                            indexed(field) && ty.is_some_and(|ty| ty.index_extended(field))
+                        }) {
                             consider(Access::IndexHas(field, (**value).clone()), &mut best);
                         }
                     }

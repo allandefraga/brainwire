@@ -145,7 +145,7 @@ fn v1_ready_marker_cannot_enable_numeric_index_before_atomic_rebuild() {
 }
 
 #[test]
-fn oversized_v1_migration_keeps_catalog_marker_and_existing_entries_unchanged() {
+fn an_ontology_leaves_an_index_too_large_for_one_transaction_to_the_background_job() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     let original = mapping(true);
@@ -170,32 +170,30 @@ fn oversized_v1_migration_keeps_catalog_marker_and_existing_entries_unchanged() 
     tx.delete(Cf::Meta, b"scalar-index-v2-ready".to_vec());
     tx.put(Cf::Meta, b"scalar-index-v1-ready".to_vec(), vec![1]);
     tx.commit().unwrap();
-    let original_entries = db.begin().scan_prefix(Cf::Idx, &[]).unwrap();
     let mut changed = original.clone();
     changed.version = "2".into();
     changed.nodes[0].properties.push("new_column".into());
-    assert!(matches!(
-        db.apply_ontology(&changed),
-        Err(brainwire_store::graph::GraphError::IndexBackfillTooLarge)
-    ));
-    assert_eq!(db.catalog().unwrap().unwrap().version, catalog.version);
-    assert_eq!(
-        db.begin().get(Cf::Meta, b"scalar-index-v1-ready").unwrap(),
-        Some(vec![1])
-    );
-    assert!(!db.scalar_indexes_ready().unwrap());
-    assert_eq!(
-        db.begin().scan_prefix(Cf::Idx, &[]).unwrap(),
-        original_entries
-    );
-    assert_eq!(
-        execute(
-            &db,
-            "MATCH (i:Item) WHERE i.value='old' RETURN count(*)",
-            &BTreeMap::new()
-        )
-        .unwrap()
-        .rows,
-        vec![vec![Out::Value(Value::Int(50_001))]]
-    );
+    let state = || {
+        let catalog = db.catalog().unwrap().unwrap();
+        let ty = catalog.node_types[0].clone();
+        (catalog.version, ty.index_online("value"))
+    };
+    let found = || {
+        let q = "MATCH (i:Item) WHERE i.value='old' RETURN count(*)";
+        let rows = execute(&db, q, &BTreeMap::new()).unwrap().rows;
+        assert_eq!(rows, vec![vec![Out::Value(Value::Int(50_001))]]);
+    };
+    db.apply_ontology(&changed).unwrap();
+    // Left to the background job: until it ends, the label is scanned.
+    assert_eq!(state(), (catalog.version + 1, false));
+    assert!(db.scalar_indexes_ready().unwrap());
+    found();
+    // Applied again meanwhile, it goes on.
+    assert!(db.index_step(1000).unwrap());
+    db.apply_ontology(&changed).unwrap();
+    assert!(!state().1);
+    db.build_pending_indexes().unwrap();
+    assert!(state().1);
+    found();
+    check_invariants(&db).unwrap();
 }

@@ -69,11 +69,14 @@ The index of a property that holds lists has an entry for each distinct element,
 distinct elements (an embedding, say) has one entry in all, and its row is read for every
 such query. An index made before v0.46 holds no lists: drop it and create it again. While any
 node of the label has a plain value there instead of a list, the query scans, because `IN`
-on a plain value is an error with or without an index.
+on a plain value is an error with or without an index. Another index that the query can use,
+over a range say, is preferred.
 
 An index that names a large part of a label costs more than reading the label. On a label
 of 50,000 nodes or more, where a query can read it with several threads, an equality, range
-or list lookup that names more than one node in 16 scans it instead.
+or list lookup that names more than one node in 16 (with eight threads; one in 4 with two) scans
+it instead. A page in id order (`ORDER BY n.entity_id LIMIT 50`) is read from the label in that
+order when the index names so many nodes that the page fills first.
 
 Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
@@ -129,14 +132,13 @@ of every integer to float is used. These are equality indexes, not range indexes
 Older string/Boolean-only stores have a v1 marker. The new engine ignores that
 marker and scans all declared fields until `db apply-ontology NAME SCHEMA.json`
 rebuilds the active indexes atomically and publishes the v2 marker. Reapply the
-same appropriate ontology, not the sample schema. The existing 100,000-key-change
-cap counts both deletions and insertions: a large migration can exceed it and
-fail without changing the catalog or publishing readiness. This legacy
-offline migration is not resumable; it is separate from the resumable online
-index-build jobs described above. Do not downgrade a v2 store to an old binary; that binary cannot
+same appropriate ontology, not the sample schema.
+
+`db apply-ontology` fills a newly declared index in the same transaction as the catalog when
+that changes at most 100,000 entries. A larger one is left to the background job that builds
+the index of `CREATE INDEX`: queries scan until it is online, and the command waits for it.
+Removing more than 100,000 entries of an older index in that transaction is still refused, and
+so is a larger build on a replica: neither changes the catalog. Do not downgrade a v2 store to an old binary; that binary cannot
 maintain numeric entries correctly.
 
-The migration regression uses 50,001 existing v1 string entries: deleting and
-reinserting them exceeds the 100,000-change cap. The failed application must
-leave the old catalog, readiness marker and every index entry unchanged; scans
-still return all nodes. A malformed v2 marker also cannot enable a partial index.
+A malformed v2 marker cannot enable a partial index.

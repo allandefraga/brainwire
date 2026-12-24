@@ -222,7 +222,7 @@ pub fn create_index(
     ty.extended_indexes.push(property.into());
     ty.index_names.insert(property.into(), name);
     store_next(txn, &mut catalog)?;
-    txn.put(Cf::Meta, job_key(BUILD_JOB, &prefix), Vec::new());
+    queue_build(txn, &prefix);
     Ok(())
 }
 
@@ -483,6 +483,11 @@ fn build_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError
         }
     }
     Ok(())
+}
+
+/// Leave the index at `prefix`, declared populating, to the background job.
+pub(crate) fn queue_build(txn: &mut Txn, prefix: &[u8]) {
+    txn.put(Cf::Meta, job_key(BUILD_JOB, prefix), Vec::new());
 }
 
 /// Forget pending jobs for an index the offline ontology path rebuilt itself.

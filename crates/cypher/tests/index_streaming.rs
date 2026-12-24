@@ -652,3 +652,110 @@ fn a_common_value_reads_the_label_and_a_rare_one_the_index() {
         );
     }
 }
+
+#[test]
+fn a_value_with_no_index_entry_still_sends_a_list_lookup_to_the_scan() {
+    let list = Value::List(vec![Value::Str("a".into()), Value::Int(1)]);
+    for other in [
+        Value::Float(f64::NAN),
+        Value::Map(BTreeMap::from([("a".into(), Value::Int(1))])),
+    ] {
+        let values = [list.clone(), other.clone()];
+        let ((_a, indexed), (_b, plain)) = (setup(true, &values), setup(false, &values));
+        let q = "MATCH (n:Item) WHERE 'a' IN n.x RETURN n.entity_id";
+        let error = |db: &Database| {
+            let error = execute(db, q, &BTreeMap::new()).unwrap_err();
+            error.to_string()
+        };
+        assert_eq!(error(&indexed), error(&plain), "{other:?}");
+        brainwire_store::graph::check_invariants(&indexed).unwrap();
+        // Its entry goes with it.
+        for db in [&indexed, &plain] {
+            let gone = "MATCH (n:Item {entity_id: 'item-0001'}) SET n.x = []";
+            execute(db, gone, &BTreeMap::new()).unwrap();
+            assert_eq!(rows(db, q, BTreeMap::new()).len(), 1);
+            brainwire_store::graph::check_invariants(db).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_node_is_in_no_indexed_property() {
+    let values = [
+        Value::List(vec![Value::Int(1)]),
+        Value::Int(1),
+        Value::Str("a".into()),
+    ];
+    let ((_a, indexed), (_b, plain)) = (setup(true, &values), setup(false, &values));
+    let ((_c, lists), (_d, plain_lists)) = (setup(true, &values[..1]), setup(false, &values[..1]));
+    for f in [
+        "n.x = m",
+        "n.x = [m]",
+        "n.x IN [m, 1]",
+        "n.x > m",
+        "m IN n.x",
+        "[m] IN n.x",
+    ] {
+        let q = format!("MATCH (m:Item) WITH m LIMIT 1 MATCH (n:Item) WHERE {f} RETURN count(n)");
+        for (a, b) in [(&indexed, &plain), (&lists, &plain_lists)] {
+            let run = |db| {
+                let ran = execute(db, &q, &BTreeMap::new());
+                ran.map(|r| r.rows).map_err(|e| e.to_string())
+            };
+            assert_eq!(run(a), run(b), "{q}");
+        }
+    }
+}
+
+#[test]
+fn a_list_lookup_gives_way_to_a_better_access() {
+    let (_dir, db) = setup(true, &[]);
+    let write = "UNWIND range(1, 4000) AS i CREATE (:Item {entity_id: 'i' + toString(10000 + i), x: ['a', 'k' + toString(i)], y: i})";
+    execute(&db, write, &BTreeMap::new()).unwrap();
+    let access = |q: &str| {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        let plan = tx.run(&format!("EXPLAIN {q}"), &BTreeMap::new()).unwrap();
+        let plan = format!("{:?}", plan.rows);
+        let names = [
+            "IndexHas(x)",
+            "IndexRange(y)",
+            "IndexEq(y)",
+            "EntityRange",
+            "Scan",
+        ];
+        let found = names.into_iter().find(|name| plan.contains(name));
+        found.unwrap_or_else(|| panic!("{plan}"))
+    };
+    let page = "RETURN n.entity_id ORDER BY n.entity_id LIMIT 5";
+    for (q, expected) in [
+        ("'a' IN n.x RETURN count(n)".to_string(), "IndexHas(x)"),
+        (
+            "n.y > 3990 AND 'a' IN n.x RETURN count(n)".into(),
+            "IndexRange(y)",
+        ),
+        // The label in order fills the page long before the index has named every node.
+        (format!("'a' IN n.x {page}"), "EntityRange"),
+        (format!("n.y > 10 {page}"), "EntityRange"),
+        (format!("'k7' IN n.x {page}"), "IndexHas(x)"),
+        (format!("n.y = 7 {page}"), "IndexEq(y)"),
+    ] {
+        let q = format!("MATCH (n:Item) WHERE {q}");
+        assert_eq!(access(&q), expected, "{q}");
+    }
+    let q = format!("MATCH (n:Item) WHERE 'a' IN n.x AND n.y > 100 {page}");
+    let ids: Vec<_> = (101..106)
+        .map(|i| vec![Out::Value(Value::Str(format!("i{}", 10000 + i)))])
+        .collect();
+    assert_eq!(rows(&db, &q, BTreeMap::new()), ids);
+    // An index from before v0.46 holds no list.
+    let mut catalog = db.catalog().unwrap().unwrap();
+    catalog.node_types[0].extended_indexes.clear();
+    let mut tx = db.begin();
+    let bytes = serde_json::to_vec(&catalog).unwrap();
+    tx.put(Cf::Meta, b"catalog".to_vec(), bytes);
+    tx.commit().unwrap();
+    assert_eq!(
+        access("MATCH (n:Item) WHERE 'a' IN n.x RETURN count(n)"),
+        "Scan"
+    );
+}

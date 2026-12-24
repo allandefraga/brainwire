@@ -246,7 +246,9 @@ pub(super) fn streaming_scan(
     if bound < MIN_NODES || workers < 2 {
         return Ok(None);
     }
-    if !matches!(anchor.access, Access::Scan) && !super::run::wide_lookup(ctx, anchor)? {
+    // One thread reads what an index names; the workers read the whole label.
+    let share = |nodes| nodes / (2 * workers as u64);
+    if !matches!(anchor.access, Access::Scan) && !super::run::wide_lookup(ctx, anchor, share)? {
         return Ok(None);
     }
     let chunk = bound.div_ceil(workers as u64);

@@ -2136,6 +2136,8 @@ enum Lookup<'p> {
     Eq(&'p str, Value),
     Has(&'p str, Value),
     Range(&'p str, Option<Value>, Option<Value>),
+    /// Asked for a node, relationship or path, which no index holds.
+    Entity,
 }
 
 impl<'p> Lookup<'p> {
@@ -2145,7 +2147,14 @@ impl<'p> Lookup<'p> {
         access: &'p Access,
         row: &[Val],
     ) -> Result<Option<Self>, ExecError> {
-        let value = |e: &Expr| eval(e, row, ctx)?.into_value();
+        let mut entity = false;
+        let mut value = |e: &Expr| match eval(e, row, ctx)? {
+            found if found.has_entity() => {
+                entity = true;
+                Ok(Value::Bool(false))
+            }
+            found => found.into_value(),
+        };
         let lookup = match access {
             Access::IndexEq(field, e) => Lookup::Eq(field, value(e)?),
             Access::IndexHas(field, e) => Lookup::Has(field, value(e)?),
@@ -2154,12 +2163,13 @@ impl<'p> Lookup<'p> {
                 lower,
                 upper,
             } => {
-                let bound = |b: &Option<(Expr, bool)>| b.as_ref().map(|(e, _)| value(e));
+                let mut bound = |b: &Option<(Expr, bool)>| b.as_ref().map(|(e, _)| value(e));
                 Lookup::Range(field, bound(lower).transpose()?, bound(upper).transpose()?)
             }
             _ => unreachable!("not an index lookup"),
         };
         Ok(match &lookup {
+            _ if entity => Some(Lookup::Entity),
             Lookup::Eq(_, Value::Null) | Lookup::Has(_, Value::Null) => None,
             Lookup::Range(_, Some(Value::Null), _) | Lookup::Range(_, _, Some(Value::Null)) => None,
             _ => Some(lookup),
@@ -2174,6 +2184,7 @@ impl<'p> Lookup<'p> {
         visit: &mut dyn FnMut(NodeId) -> Result<(), Flow>,
     ) -> Result<bool, Flow> {
         match self {
+            Lookup::Entity => Ok(false),
             Lookup::Eq(field, value) => {
                 store::visit_by_indexed_property(ctx.txn, ty, field, value, visit)
             }
@@ -2188,11 +2199,13 @@ impl<'p> Lookup<'p> {
     }
 }
 
-/// Whether several threads read the label of `node` sooner than its index answers, which one
-/// thread reads: it names more than one node in [`PARALLEL_SHARE`], or cannot answer. Counts
-/// no further than that.
-pub(super) fn wide_lookup(ctx: &Context<'_, '_>, node: &NodeStep) -> Result<bool, ExecError> {
-    const PARALLEL_SHARE: u64 = 16;
+/// Whether the index of `node`, asked for a constant, cannot answer or names more nodes than
+/// `most` says of how many the label has. Counts no further than that.
+pub(super) fn wide_lookup(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    most: impl FnOnce(u64) -> u64,
+) -> Result<bool, ExecError> {
     let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
     let bound = |b: &Option<(Expr, bool)>| b.as_ref().is_none_or(|(e, _)| constant(e));
     match &node.access {
@@ -2209,7 +2222,7 @@ pub(super) fn wide_lookup(ctx: &Context<'_, '_>, node: &NodeStep) -> Result<bool
     let Some(lookup) = Lookup::new(ctx, &node.access, &[])? else {
         return Ok(false);
     };
-    let mut left = counts.nodes.get(&ty.id).copied().unwrap_or(0) / PARALLEL_SHARE;
+    let mut left = most(counts.nodes.get(&ty.id).copied().unwrap_or(0));
     let counted = lookup.visit(ctx, ty, &mut |_| {
         ctx.budget.tick()?;
         left = left.checked_sub(1).ok_or(Flow::Stop)?;
@@ -2983,6 +2996,9 @@ fn anchor(
             if value.is_null() {
                 return Ok(());
             }
+            if value.has_entity() {
+                return scan(&mut candidate);
+            }
             let value = value.into_value()?;
             // The ids of one value ascend: past a handful, their rows are read by one iterator
             // moving forward instead of a point read each.
@@ -3019,7 +3035,8 @@ fn anchor(
             let mut items = items.into_iter();
             while let Some(item) = items.next() {
                 ctx.budget.tick()?;
-                if item.is_null() {
+                // No property equals a node, a relationship or a path.
+                if item.is_null() || item.has_entity() {
                     continue;
                 }
                 let key_bytes = item

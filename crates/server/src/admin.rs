@@ -544,6 +544,9 @@ pub fn apply_ontology(name: &str, file: &Path, config: Option<&Path>) -> Result<
         .ok_or_else(|| format!("database {name:?} does not exist"))?;
     db.apply_ontology(&mapping)
         .map_err(|e| format!("cannot apply ontology: {e}"))?;
+    // An index too large for that transaction; stopped here, the next server goes on with it.
+    db.build_pending_indexes()
+        .map_err(|e| format!("cannot build an index: {e}"))?;
     println!("ontology applied to {name}");
     Ok(())
 }

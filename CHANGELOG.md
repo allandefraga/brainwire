@@ -25,6 +25,8 @@
   again to serve them.
 - **An index no longer slows a query down when a value is common:** an equality, range or list
   lookup that names more than one node in 16 of a large label is read by the parallel scan.
+- **`db apply-ontology` no longer refuses a new index with more than 100,000 entries.** The
+  background job of `CREATE INDEX` builds it, and queries scan until it is online.
 - **Phrases, prefixes and typing errors in full-text search:** `"falha no deploy"` finds the
   words side by side, `depl*` every word that starts so, and `deplyo~` (or `deplyo~1`) every
   word at most two edits (or one) away, alone or after `+` and `-`. Existing indexes answer

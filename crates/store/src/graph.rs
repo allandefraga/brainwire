@@ -497,6 +497,7 @@ impl Database {
             }
         }
         let mut rebuilt = Vec::new();
+        let mut deferred = Vec::new();
         let was_ready = scalar_indexes_ready(txn)?;
         let mut backfilled = 0;
         // A new declaration is backfilled in the same atomic batch as the
@@ -529,32 +530,45 @@ impl Database {
                     txn.delete(Cf::Idx, key);
                 }
                 let mut keys = Vec::new();
-                txn.visit_prefix_for_update::<GraphError>(Cf::Node, &[], |key, bytes| {
-                    let id = node_id_value(key)?;
-                    if id.type_id() == ty.id {
-                        let (_, row) = decode_node(bytes)?;
-                        for index_key in index_keys(&prefix, &row, ty, field, id, extended) {
-                            if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
-                                return Err(GraphError::IndexBackfillTooLarge);
+                let read =
+                    txn.visit_prefix_for_update::<GraphError>(Cf::Node, &[], |key, bytes| {
+                        let id = node_id_value(key)?;
+                        if id.type_id() == ty.id {
+                            let (_, row) = decode_node(bytes)?;
+                            for index_key in index_keys(&prefix, &row, ty, field, id, extended) {
+                                if backfilled + keys.len() == MAX_ATOMIC_BACKFILL_KEYS {
+                                    return Err(GraphError::IndexBackfillTooLarge);
+                                }
+                                keys.push(index_key);
                             }
-                            keys.push(index_key);
+                        }
+                        Ok(())
+                    });
+                crate::catalog::clear_jobs(txn, &prefix);
+                match read {
+                    // Too many for one transaction: built online, as `CREATE INDEX` is.
+                    Err(GraphError::IndexBackfillTooLarge) if extended => {
+                        crate::catalog::queue_build(txn, &prefix);
+                        deferred.push((ty.id, field.clone()));
+                    }
+                    read => {
+                        read?;
+                        backfilled += keys.len();
+                        for key in keys {
+                            txn.put(Cf::Idx, key, Vec::new());
                         }
                     }
-                    Ok(())
-                })?;
-                backfilled += keys.len();
-                for key in keys {
-                    txn.put(Cf::Idx, key, Vec::new());
                 }
-                crate::catalog::clear_jobs(txn, &prefix);
                 rebuilt.push((ty.id, field.clone()));
             }
         }
-        // Built here in full, so any online build or drop job is obsolete.
         for (id, field) in rebuilt {
             if let Some(ty) = next.node_types.iter_mut().find(|ty| ty.id == id) {
                 ty.populating.retain(|f| *f != field);
                 ty.extended_indexes.retain(|f| *f != field);
+                if deferred.contains(&(id, field.clone())) {
+                    ty.populating.push(field.clone());
+                }
                 if extended {
                     ty.extended_indexes.push(field);
                 }
@@ -716,9 +730,12 @@ const MAX_LIST_ENTRIES: usize = 256;
 /// scalar begins with either, so a lookup or range over scalars never meets a list.
 const ELEMENT: u8 = b'e';
 const LONG_LIST: u8 = b'l';
+/// The whole entry of a value that is no list and has no encoding (NaN, a map, bytes): only
+/// [`visit_by_list_element`] asks whether there is one.
+const OTHER: u8 = b'x';
 
 /// The entries the index of `field` holds for node `id` with `row`, in order: none, one for a
-/// scalar, or those of a list's elements when the index has them ([`NodeType::index_extended`]).
+/// value that is no list, or those of a list's elements when the index has them ([`NodeType::index_extended`]).
 pub(crate) fn index_keys(
     field_prefix: &[u8],
     row: &Row,
@@ -753,11 +770,12 @@ pub(crate) fn index_keys(
             }
             elements.iter().map(|e| key(&[&[ELEMENT], e])).collect()
         }
+        None | Some(Value::Null) => vec![],
         Some(value) => scalar_index_value(value, extended)
+            .or(extended.then(|| vec![OTHER]))
             .map(|encoded| key(&[&encoded]))
             .into_iter()
             .collect(),
-        None => vec![],
     }
 }
 
