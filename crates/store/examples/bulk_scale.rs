@@ -3,11 +3,11 @@
 //! between them, in random order.
 //!
 //! cargo run --release --locked --offline -p brainwire-store --example bulk_scale -- \
-//!     <new-dir> <nodes> <rels> <budget-MiB> [two|one] [threads]
+//!     <new-dir> <nodes> <rels> <budget-MiB> [two|one] [threads] [LINKS|ORDERS]
 //!
 //! `two` (the default) publishes the nodes first and loads the relationships in a second
 //! session; `one` loads both in one session. `threads` threads (default 1) prepare the
-//! relationships.
+//! relationships. `ORDERS` loads a type with a merge key instead of `LINKS`, without one.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::{collections::BTreeMap, error::Error, path::Path, time::Instant};
@@ -19,7 +19,9 @@ use brainwire_store::db::{Database, Resources, StoreConfig};
 const MAPPING: &str = r#"{"version":"1",
   "nodes":[{"label":"Item","properties":["name","group"],"indexed_fields":["group"]}],
   "edges":[{"type":"LINKS","from":{"label":"Item"},"to":{"label":"Item"},
-            "properties":["weight","note"]}]}"#;
+            "properties":["weight","note"]},
+           {"type":"ORDERS","from":{"label":"Item"},"to":{"label":"Item"},
+            "properties":["edge_key","weight","note"],"merge_key_fields":["edge_key"]}]}"#;
 
 fn mix(i: u64) -> u64 {
     // splitmix64: a fixed, well-spread hash.
@@ -70,6 +72,7 @@ fn load_nodes(load: &mut BulkLoader, nodes: u64) -> Result<(), Box<dyn Error>> {
 fn load_rels(
     db: &Database,
     load: &mut BulkLoader,
+    rel: &str,
     (nodes, rels): (u64, u64),
     threads: u64,
 ) -> Result<(), Box<dyn Error>> {
@@ -84,10 +87,13 @@ fn load_rels(
                     let rows: Vec<_> = (from..rels.min(from + BATCH))
                         .map(|i| {
                             let (src, dst) = pair(i, nodes);
-                            let props = BTreeMap::from([
+                            let mut props = BTreeMap::from([
                                 ("weight".to_string(), Value::Int((mix(i) % 100_000) as i64)),
                                 ("note".to_string(), Value::Str(format!("n{}", i % 1000))),
                             ]);
+                            if rel == "ORDERS" {
+                                props.insert("edge_key".to_string(), Value::Str(key(i)));
+                            }
                             (key(src), key(dst), props)
                         })
                         .collect();
@@ -100,7 +106,7 @@ fn load_rels(
                             repeated: false,
                         })
                         .collect();
-                    let batch = reader.edges(db, "LINKS", ("Item", "Item"), &rows);
+                    let batch = reader.edges(db, rel, ("Item", "Item"), &rows);
                     let missing = batch.missing.len();
                     let added = load.lock().expect("no panic").add_edges(batch);
                     if missing > 0 || added.1.is_err() {
@@ -148,13 +154,16 @@ fn size(dir: &Path) -> u64 {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [dir, nodes, rels, budget, rest @ ..] = args.as_slice() else {
-        eprintln!("bulk_scale <new-dir> <nodes> <rels> <budget-MiB> [two|one] [threads]");
+        eprintln!(
+            "bulk_scale <new-dir> <nodes> <rels> <budget-MiB> [two|one] [threads] [LINKS|ORDERS]"
+        );
         std::process::exit(2);
     };
     let (nodes, rels): (u64, u64) = (nodes.parse()?, rels.parse()?);
     let budget = budget.parse::<usize>()? << 20;
     let one = rest.first().is_some_and(|m| m == "one");
     let threads = rest.get(1).map_or(Ok(1), |n| n.parse())?;
+    let rel = rest.get(2).map_or("LINKS", String::as_str);
     let resources = Resources::new(StoreConfig {
         cache_bytes: 128 << 20,
         memtable_bytes: 64 << 20,
@@ -175,17 +184,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
     let whole = Instant::now();
-    let rel_names: &[&str] = if one { &["LINKS"] } else { &[] };
+    let rel_names: &[&str] = if one { &[rel] } else { &[] };
     let mut load = db.bulk_loader(&catalog, &["Item"], rel_names, budget)?;
     let started = Instant::now();
     load_nodes(&mut load, nodes)?;
     println!("nodes: sent in {:.1} s", started.elapsed().as_secs_f64());
     if !one {
         publish(&mut db, load, "nodes")?;
-        load = db.bulk_loader(&catalog, &[], &["LINKS"], budget)?;
+        load = db.bulk_loader(&catalog, &[], &[rel], budget)?;
     }
     let started = Instant::now();
-    load_rels(&db, &mut load, (nodes, rels), threads)?;
+    load_rels(&db, &mut load, rel, (nodes, rels), threads)?;
     println!("rels: sent in {:.1} s", started.elapsed().as_secs_f64());
     publish(&mut db, load, "rels")?;
     println!(
@@ -196,7 +205,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let txn = db.begin();
     let mut links = 0u64;
     let ty = catalog.node_type("Item").expect("declared").id;
-    let rel = catalog.edge_type("LINKS").expect("declared").id;
+    let rel = catalog.edge_type(rel).expect("declared").id;
     let sample = brainwire_store::graph::find_typed_entity_id(&txn, &key(0), ty)?;
     brainwire_store::graph::visit_edges_of_type::<brainwire_store::graph::GraphError>(
         &txn,

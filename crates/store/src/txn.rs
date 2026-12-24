@@ -339,6 +339,10 @@ impl Committer {
         st
     }
 
+    pub(crate) fn needs_reopen(&self) -> bool {
+        self.lock().unknown_write
+    }
+
     /// Stop every later commit until reopen, as after an ambiguous write.
     /// Commits still queued are never written and fail as rolled back; a
     /// group already being written publishes normally.

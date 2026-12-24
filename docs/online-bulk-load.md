@@ -24,21 +24,34 @@ writes.
 An edge whose end node does not exist is skipped, as the transactional path
 does. `missing` counts them and `missingIndex` lists their positions in the
 `rows` of that call (from 0). A row must carry every property it will have
-(`null` removes one), because a repeated key merges like consecutive writes;
-set `repeated: true` on a row whose key may already appear in the session.
+(`null` removes one), because a repeated key merges like consecutive writes.
 
 Relationship types with and without a merge key both load. A type without one
 holds a single relationship per pair of end nodes, as `MERGE (a)-[r:T]->(b)
 SET r += $props` writes it: rows for the same pair merge their properties
-(last write wins), so set `repeated: true` on every row of a pair that may
-come more than once. A pair sent twice without the flag makes the load refuse
-(`bulk load not possible: ... twice without repeated=true`) when the session
-finishes; nothing is published and the session can be aborted.
+(last write wins).
 
 Properties take what [Cypher](local-cypher.md) stores, dates, times and durations included.
 
 `publish` answers with its `nodes, edges, millis` row and ends the session;
 the client's request completes normally, with no error after the swap.
+
+## Keys that come more than once
+
+**Set `repeated: true` on every row of a key that may come more than once in the
+session, the first row included.** It is not enough to flag the row that finds its
+key already there: the first row was stored by then as one that nothing follows.
+
+| Rows | What must not come twice | Rows that need the flag |
+| --- | --- | --- |
+| nodes | the key, within a label | the first; a later row merges with or without it |
+| relationships with a merge key | the merge key, between the same two nodes | all of them |
+| relationships without a merge key | the pair of end nodes | all of them |
+
+A flag that is missing never loses or doubles data: the load is refused
+(`bulk load not possible: ... twice without repeated=true`, or `... repeats
+undeclared`), at the row or at `publish`, and nothing is written. A flag that was not
+needed only costs time and disk. If you cannot tell which keys repeat, flag every row.
 
 ## Example
 
@@ -101,9 +114,10 @@ sequenceDiagram
 - One session per database at a time. A second `begin` names the first.
 - Stream into a database nothing else writes to. The server watches online
   writes while the session is open (it does not scan the store at publish). If
-  any relationship, of any type, or a node of a loaded label is written by
-  other means, `publish` refuses ("changed during the load"), the online row
-  stays and the load is lost.
+  a node of a loaded label or a relationship of a loaded type is written by other
+  means, `publish` refuses ("changed during the load", "written during the
+  load"), the online row stays and the load is lost. A relationship of another type
+  may have the same effect.
 
 ## What publish does to the database
 
@@ -126,6 +140,7 @@ waits for work already running on it to finish, ingests, and puts it back.
 | Work still running when the wait ends | The database is put back untouched and the session stays ready. Retry `publish`, or `abort`. |
 | Publish refused (a label or type got data, a full-text index appeared, an end node changed, other relationships were written) | Nothing was written, the database is back, and the session is over. Start again. |
 | A batch fails on one row | The rows of that call before it stay in the session; the message says how many. `abort` and start again. |
+| The database is dropped during a session | The session ends with it. A new database of the same name takes none of its rows. |
 | The server stops mid-publish | Recovery on the next start finishes or drops the half-published load; the data is never half visible. |
 | The client disappears | The session is dropped after `housekeeping.bulk_session_idle_secs` (default 900) without calls, and its scratch files are removed. |
 
@@ -170,6 +185,7 @@ as they will be stored. Have free, beside the final size of the load:
 | merging | the largest part of the load once more, usually the outgoing relationships with their properties |
 | a session that loads nodes and relationships between them | about 50 bytes plus the key per node |
 | `repeated: true` rows | those rows once more |
+| relationships with a merge key | up to about 20 bytes plus the merge key per relationship, until `publish` checked that no key came twice |
 
 `db.bulk.status()` shows the current use as `scratchBytes`. The load stops with a
 "disk" error before it would take the space the server
@@ -183,6 +199,24 @@ the database or of the key index. Half of `budgetBytes` is that cache when the s
 relationships only (a quarter otherwise), at 16 bytes per end node: 1 GiB holds 33 million.
 Publish merges the runs with the database still in service, then takes it out of
 service only to ingest the files, which takes about the same time for any size.
+
+## Two relationships with one merge key
+
+Up to version 0.45 a load could store two relationships with the same merge key
+between the same two nodes: when a key came twice without `repeated: true`, or when a
+`MERGE` wrote it during the session. A later `MERGE` of that key then fails with
+"relationship merge key matches multiple stored relationships". To repair, here for the
+type `PAID` with the merge key `payment_key`, look at the first query and then run the
+second, which keeps one of each and deletes the others:
+
+```cypher
+MATCH (a)-[r:PAID]->(b)
+WITH a, b, r.payment_key AS k, collect(r) AS same WHERE size(same) > 1
+RETURN a.entity_id, b.entity_id, k, size(same);
+MATCH (a)-[r:PAID]->(b)
+WITH a, b, r.payment_key AS k, collect(r) AS same WHERE size(same) > 1
+UNWIND same[1..] AS extra DELETE extra;
+```
 
 ## Limits
 

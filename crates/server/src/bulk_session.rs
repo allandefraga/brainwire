@@ -15,9 +15,9 @@
 //! puts it back. The engine ends the calling transaction first (see `engine.rs`), because the
 //! call's own transaction is one of those owners.
 //!
-//! Publish refuses (and the load is lost) if anything else wrote a relationship to the
-//! database, of any type, or a node of a loaded label, while the session was open: the store
-//! checks its id counters at publish. Stream into a database nothing else writes to.
+//! Publish refuses (and the load is lost) if anything else wrote a relationship of a loaded
+//! type or a node of a loaded label while the session was open: the store watches the commits
+//! and checks its id counters at publish. Stream into a database nothing else writes to.
 //! The session mutex is held neither while merging nor while draining: a session being published answers
 //! `nodes`, `edges` and `abort` with an immediate error.
 
@@ -115,6 +115,13 @@ impl Session {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Keeps a load whose publish could not run, for a retry: what it waited for was use.
+    fn keep(&self, load: Box<PreparedLoad>) {
+        let mut state = self.lock();
+        self.touch();
+        *state = State::Prepared(load);
+    }
+
     fn reader(&self) -> Result<BulkReader, Refusal> {
         match &*self.lock() {
             State::Open(loader) => Ok(loader.reader()),
@@ -154,6 +161,10 @@ pub(crate) struct Sessions {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     idle_timeout: Duration,
     drain_timeout: Duration,
+    /// Test hook of the next publish: 1 panics while the load finishes, 2 is a store that asks
+    /// to be opened again after it.
+    #[cfg(test)]
+    fail: std::sync::atomic::AtomicU8,
 }
 
 impl Sessions {
@@ -162,7 +173,20 @@ impl Sessions {
             sessions: Mutex::default(),
             idle_timeout,
             drain_timeout,
+            #[cfg(test)]
+            fail: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    fn told(&self, point: u8) -> bool {
+        let (seq, fail) = (Ordering::SeqCst, &self.fail);
+        fail.compare_exchange(point, 0, seq, seq).is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn told(&self, _point: u8) -> bool {
+        false
     }
 
     fn map(&self) -> MutexGuard<'_, BTreeMap<String, Arc<Session>>> {
@@ -201,7 +225,8 @@ impl Sessions {
                 Err(TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(TryLockError::WouldBlock) => continue,
             };
-            if matches!(*state, State::Publishing) {
+            // It may have been used since it was found idle.
+            if matches!(*state, State::Publishing) || session.idle() < timeout {
                 continue;
             }
             *state = State::Done;
@@ -209,6 +234,27 @@ impl Sessions {
             ended += 1;
         }
         ended
+    }
+
+    /// Aborts the session of a database that is being dropped, once a call at work on it ends.
+    /// False, and nothing is ended, while its publish is running.
+    pub(crate) fn end_of(&self, database: &str) -> bool {
+        let open = self
+            .map()
+            .values()
+            .find(|s| s.database == database)
+            .cloned();
+        let Some(session) = open else {
+            return true;
+        };
+        let mut state = session.lock();
+        if matches!(*state, State::Publishing) {
+            return false;
+        }
+        *state = State::Done;
+        drop(state);
+        self.map().remove(&session.id);
+        true
     }
 
     /// The housekeeping tick: abandoned sessions free their memory and scratch files.
@@ -556,14 +602,24 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
     };
     let load = match taken {
         // The database stays in service while the loader merges its files.
-        State::Open(loader) => match (*loader).finish() {
-            Ok(prepared) => Box::new(prepared),
-            Err(e) => {
-                *session.lock() = State::Done;
-                sessions.map().remove(&session.id);
-                return Err(bulk_failed(e));
+        State::Open(loader) => {
+            // A panic must not leave the session publishing for ever.
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(!sessions.told(1), "injected panic");
+                (*loader).finish()
+            }));
+            match finished {
+                Ok(Ok(prepared)) => Box::new(prepared),
+                failed => {
+                    *session.lock() = State::Done;
+                    sessions.map().remove(&session.id);
+                    return Err(match failed {
+                        Ok(Err(e)) => bulk_failed(e),
+                        _ => Failed("the publish panicked; nothing was written".into()),
+                    });
+                }
             }
-        },
+        }
         State::Prepared(load) => load,
         State::Publishing | State::Done => unreachable!("returned above"),
     };
@@ -572,7 +628,7 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
     let mut arc = match databases.take_for_bulk(name) {
         Ok(arc) => arc,
         Err(e) => {
-            *session.lock() = State::Prepared(load);
+            session.keep(load);
             return Err(if e.contains("already running") {
                 Refusal::Transient(e)
             } else {
@@ -589,7 +645,7 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
                 if Instant::now() >= deadline {
                     // The same handle, its index worker still running: no new one.
                     databases.restore_after_bulk(name, arc, false);
-                    *session.lock() = State::Prepared(load);
+                    session.keep(load);
                     return Err(Failed(format!(
                         "bulk publish waited {} s for running queries and transactions on {name:?} \
                          to end; nothing was written and the session is kept: retry \
@@ -605,6 +661,15 @@ fn publish(databases: &Databases, session: &Session) -> Result<Vec<Vec<PackValue
     let published =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.publish_bulk(*load)));
     let result = match published {
+        // The rows are there, but the store would refuse every write until it is opened again.
+        Ok(Ok(_)) if db.needs_reopen() || sessions.told(2) => {
+            drop(db);
+            databases.reopen_after_bulk(name).map_err(|why| {
+                Failed(format!(
+                    "the rows were published, but {why}; restart the server to use the database"
+                ))
+            })
+        }
         Ok(Ok(_)) => {
             databases.restore_after_bulk(name, Arc::new(db), true);
             Ok(())
