@@ -32,6 +32,7 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Default quota for PackStream owned payloads and container backing storage.
 pub const DEFAULT_MAX_DECODED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_INGRESS_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+/// Connections open at the same time when [`ConnectionLimits`] does not say.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Clients over the limit that are being told so, and how long that may take.
 const MAX_REFUSALS: usize = 16;
@@ -53,6 +54,8 @@ pub struct ConnectionLimits {
     pub io_timeout: std::time::Duration,
     /// Shared assembled-input capacity and decoded-storage quota for this listener.
     pub ingress_memory_bytes: usize,
+    /// Connections open at the same time; at least 1.
+    pub max_connections: usize,
 }
 
 impl Default for ConnectionLimits {
@@ -62,6 +65,7 @@ impl Default for ConnectionLimits {
             max_decoded_message_bytes: DEFAULT_MAX_DECODED_MESSAGE_BYTES,
             io_timeout: std::time::Duration::from_secs(300),
             ingress_memory_bytes: DEFAULT_INGRESS_MEMORY_BYTES,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
@@ -324,6 +328,12 @@ where
             "ingress memory budget must be positive",
         ));
     }
+    if limits.max_connections == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the number of connections must be positive",
+        ));
+    }
     let ingress_pool = if let Some(ledger) = ledger {
         IngressPool::with_ledger(limits.ingress_memory_bytes, ledger)
     } else {
@@ -334,9 +344,9 @@ where
             None => IngressPool::new(limits.ingress_memory_bytes),
         }
     }
-    .exempting(DEFAULT_MAX_CONNECTIONS);
+    .exempting(limits.max_connections);
     let make_engine = Arc::new(make_engine);
-    let permits = Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS));
+    let permits = Arc::new(Semaphore::new(limits.max_connections));
     let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let unproven = Unproven::default();
     let mut accepted_count = 0u64;
@@ -392,8 +402,10 @@ where
                     let _refusal = refusal;
                     let _ = tokio::time::timeout(REFUSAL_TIMEOUT, async {
                         match tls {
-                            Some(tls) => turn_away(tls.accept(stream).await?).await,
-                            None => turn_away(stream).await,
+                            Some(tls) => {
+                                turn_away(tls.accept(stream).await?, limits.max_connections).await
+                            }
+                            None => turn_away(stream, limits.max_connections).await,
                         }
                     })
                     .await;
@@ -467,9 +479,9 @@ where
     }
     drop(listener);
     let _ = drain.send(true);
-    let all = u32::try_from(DEFAULT_MAX_CONNECTIONS).expect("connection limit fits u32");
+    let all = u32::try_from(limits.max_connections).expect("connection limit fits u32");
     let _ = tokio::time::timeout(grace, permits.acquire_many(all)).await;
-    Ok(DEFAULT_MAX_CONNECTIONS - permits.available_permits())
+    Ok(limits.max_connections - permits.available_permits())
 }
 
 /// Sessions that can close without losing acknowledged or in-flight work.
@@ -826,10 +838,13 @@ async fn shake_hands<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::
 
 /// Tells a client over the connection limit why it is turned away. Its messages are thrown
 /// away unread, until it closes: closing first could lose the answer on its way.
-async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) -> std::io::Result<()> {
+async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    connections: usize,
+) -> std::io::Result<()> {
     if shake_hands(&mut stream).await? {
         let message = format!(
-            "all {DEFAULT_MAX_CONNECTIONS} connections of this server are in use; \
+            "all {connections} connections of this server are in use; \
              close idle ones or try again"
         );
         // As Neo4j answers when it has no thread for a connection; drivers try again.

@@ -532,7 +532,7 @@ pub fn create(name: &str, ontology: Option<&Path>, config: Option<&Path>) -> Res
         println!("database {name} ready");
         return Ok(());
     }
-    let registry = open_registry(config)?;
+    let registry = Databases::open_default(&load_config(config)?)?;
     let db = registry.create(name)?;
     if let Some(mapping) = mapping {
         db.apply_ontology(&mapping)

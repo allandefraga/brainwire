@@ -69,6 +69,9 @@ pub fn run(
         .map_err(|_| "server.max_decoded_message exceeds platform address size")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        // A statement holds a thread while it runs or waits for memory; the COMMIT that
+        // frees the memory must still find one.
+        .max_blocking_threads(loaded.config.server.max_connections.max(448) + 64)
         .build()
         .map_err(|e| format!("cannot start server runtime: {e}"))?;
     let grace = std::time::Duration::from_millis(loaded.config.server.shutdown_grace_ms);
@@ -208,6 +211,7 @@ pub fn run(
                 max_decoded_message_bytes: max_decoded_message,
                 ingress_memory_bytes: usize::try_from(loaded.config.memory.ingress.0).map_err(|_| "memory.ingress exceeds platform address size")?,
                 io_timeout: std::time::Duration::from_millis(loaded.config.server.io_timeout_ms),
+                max_connections: loaded.config.server.max_connections,
             },
             auth,
             stop,

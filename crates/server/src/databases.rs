@@ -30,6 +30,9 @@ pub struct Databases {
     /// Online bulk load sessions (`db.bulk.*`) and the databases being published.
     bulk: crate::bulk_session::Sessions,
     publishing: Mutex<std::collections::BTreeSet<String>>,
+    default_name: String,
+    /// Held by `CREATE DATABASE` and `DROP DATABASE`: one at a time.
+    ddl: Mutex<()>,
     /// Replaced online (`dbms.vgraph.*`): a transaction keeps the `Arc` it began with.
     #[cfg(feature = "virtual-duckdb-engine")]
     virtuals: RwLock<BTreeMap<String, Arc<brainwire_virtual::graph::VirtualGraph>>>,
@@ -45,6 +48,11 @@ mod online;
 
 /// Runs online index builds and drops of one database in bounded batches.
 /// The thread holds only a weak reference, so it ends when the store closes.
+/// Begins the directory name of a graph dropped while the server ran.
+const DROPPED: &str = ".dropped-";
+/// How long DROP DATABASE waits for the work on the graph to end.
+const DROP_WAIT: Duration = Duration::from_secs(30);
+
 fn spawn_index_worker(name: &str, db: &Arc<Database>) {
     let weak = Arc::downgrade(db);
     let owned = name.to_owned();
@@ -174,7 +182,16 @@ impl Databases {
 
     pub fn open_all(config: &Config) -> Result<Self, String> {
         Self::check_standalone_config(config)?;
-        Self::open(config, true)
+        Self::open(config, true, true)
+    }
+
+    /// The default graph and no other: enough to create one offline without opening the rest.
+    /// A server that runs holds the default graph, so this still refuses beside one.
+    pub fn open_default(config: &Config) -> Result<Self, String> {
+        Self::check_standalone_config(config)?;
+        let registry = Self::open(config, true, false)?;
+        registry.create(&config.server.default_database)?;
+        Ok(registry)
     }
 
     /// Exclusive offline access to one initialized graph, without discovery or format activation.
@@ -221,7 +238,7 @@ impl Databases {
                 }
             }
         }
-        Self::open(config, false)
+        Self::open(config, false, false)
     }
 
     pub(crate) fn create_typed(
@@ -273,7 +290,7 @@ impl Databases {
         Ok(())
     }
 
-    fn open(config: &Config, discover: bool) -> Result<Self, String> {
+    fn open(config: &Config, standalone: bool, discover: bool) -> Result<Self, String> {
         let data_dir = config.server.data_dir.clone();
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
@@ -297,13 +314,15 @@ impl Databases {
             checkpoint_dir: config.server.checkpoint_dir.clone(),
             index_workers: AtomicBool::new(false),
             request_ledger: config.server.request_ledger,
-            standalone: discover,
+            standalone,
             housekeeping: crate::housekeeping::Housekeeping::new(config.housekeeping.clone()),
             bulk: crate::bulk_session::Sessions::new(
                 Duration::from_secs(config.housekeeping.bulk_session_idle_secs),
                 Duration::from_secs(config.housekeeping.bulk_publish_drain_timeout_secs),
             ),
             publishing: Mutex::default(),
+            default_name: config.server.default_database.clone(),
+            ddl: Mutex::default(),
             #[cfg(feature = "virtual-duckdb-engine")]
             virtuals: RwLock::default(),
             #[cfg(feature = "virtual-duckdb-engine")]
@@ -319,6 +338,12 @@ impl Databases {
         {
             let entry = entry.map_err(|e| format!("cannot list database entry: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(DROPPED) {
+                // A stop between a DROP DATABASE and the end of its cleaning up.
+                fs::remove_dir_all(entry.path())
+                    .map_err(|e| format!("cannot remove dropped database {name}: {e}"))?;
+                continue;
+            }
             if valid_name(&name)
                 && entry.file_type().map_err(|e| e.to_string())?.is_dir()
                 && entry.path().join("CURRENT").is_file()
@@ -713,6 +738,104 @@ impl Databases {
 
     pub fn get(&self, name: &str) -> Option<Arc<Database>> {
         self.databases.lock().ok()?.get(name).cloned()
+    }
+
+    pub(crate) fn default_name(&self) -> &str {
+        &self.default_name
+    }
+
+    /// Every graph, stored or virtual, by name, and whether it can be used.
+    pub(crate) fn statuses(&self) -> BTreeMap<String, &'static str> {
+        let mut all: BTreeMap<String, &'static str> = BTreeMap::new();
+        #[cfg(feature = "virtual-duckdb-engine")]
+        all.extend(
+            self.virtuals
+                .read()
+                .expect("registry")
+                .keys()
+                .map(|name| (name.clone(), "online")),
+        );
+        all.extend(self.names().into_iter().map(|name| (name, "online")));
+        all.extend(self.damaged().iter().map(|name| (name.clone(), "damaged")));
+        let publishing = self.publishing.lock().unwrap_or_else(|p| p.into_inner());
+        all.extend(publishing.iter().map(|name| (name.clone(), "busy")));
+        all
+    }
+
+    /// Creates `name` while the server runs; false when there is one already.
+    pub(crate) fn create_online(&self, name: &str) -> Result<bool, String> {
+        if !self.standalone || self.request_ledger {
+            return Err("this server cannot create a database while it runs".into());
+        }
+        let _one = self.ddl.lock().unwrap_or_else(|p| p.into_inner());
+        if self.statuses().contains_key(name) || self.data_dir.join(name).exists() {
+            return Ok(false);
+        }
+        if brainwire_virtual::catalog::exists(&self.data_dir, name) {
+            return Err(format!("{name:?} is already the name of a virtual graph"));
+        }
+        self.create(name).map(|_| true)
+    }
+
+    /// Drops the stored graph `name` and its files while the server runs, once the work on it
+    /// ended; false when there is none.
+    pub(crate) fn drop_online(&self, name: &str) -> Result<bool, String> {
+        if !self.standalone || self.request_ledger {
+            return Err("this server cannot drop a database while it runs".into());
+        }
+        if name == self.default_name {
+            return Err(format!("{name:?} is the default database"));
+        }
+        let _one = self.ddl.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(feature = "virtual-duckdb-engine")]
+        if self.hybrid(name).is_some() {
+            return Err(format!(
+                "virtual graphs are attached to {name:?}: detach them first (db.hybrid.detach)"
+            ));
+        }
+        if self.get(name).is_none() && !self.bulk_publishing(name) {
+            return Ok(false);
+        }
+        let mut handle = self.take_for_bulk(name)?;
+        let deadline = std::time::Instant::now() + DROP_WAIT;
+        let database = loop {
+            match Arc::try_unwrap(handle) {
+                Ok(database) => break database,
+                Err(back) if std::time::Instant::now() >= deadline => {
+                    self.restore_after_bulk(name, back, false);
+                    return Err(format!(
+                        "queries or transactions still use {name:?} after {} s: nothing was \
+                         dropped, try again",
+                        DROP_WAIT.as_secs()
+                    ));
+                }
+                Err(back) => handle = back,
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(database);
+        // One rename takes the graph away for good; what a stop leaves of the files goes at
+        // the next start.
+        let gone = self.data_dir.join(format!("{DROPPED}{name}"));
+        let moved = fs::remove_dir_all(&gone)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e),
+            })
+            .and_then(|()| fs::rename(self.data_dir.join(name), &gone))
+            .and_then(|()| fs::File::open(&self.data_dir)?.sync_all());
+        if let Err(error) = moved {
+            self.reopen_after_bulk(name)?;
+            return Err(format!("cannot drop database {name}: {error}"));
+        }
+        self.publishing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(name);
+        if let Err(error) = fs::remove_dir_all(&gone) {
+            eprintln!("database {name}: dropped; its files go at the next start: {error}");
+        }
+        Ok(true)
     }
 
     pub(crate) fn damaged(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {

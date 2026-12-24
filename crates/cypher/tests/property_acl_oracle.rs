@@ -794,8 +794,17 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
             continue;
         }
         let how = *rng.pick(&[How::Rows, How::Pages, How::Lazy]);
+        let t0 = std::time::Instant::now();
         let got = answer(&full, &policy, &query, how);
+        let t1 = t0.elapsed();
         let want = answer(&left, &everyone, &query, how);
+        if nodes > 1000 && t0.elapsed().as_millis() > 1500 {
+            eprintln!(
+                "SLOW {:.1} {:.1} {query}",
+                t1.as_secs_f32(),
+                t0.elapsed().as_secs_f32()
+            );
+        }
         assert_eq!(
             got,
             want,

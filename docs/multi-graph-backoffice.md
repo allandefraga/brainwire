@@ -7,6 +7,32 @@ graph. The Bolt server opens existing names and clients choose a database in
 their session. Cache and memtable budgets are shared by the process, so the
 number of graphs and their active working sets still matter.
 
+## Create and drop graphs while the server runs
+
+```cypher
+CREATE DATABASE name [IF NOT EXISTS]
+DROP DATABASE name [IF EXISTS]
+SHOW DATABASES
+```
+
+Send them from a session on any existing graph, each as a query of its own. The new graph is
+ready when the statement returns; declare its labels with [`db.createLabel`](online-catalog.md).
+A change takes effect at once and is not part of the transaction it was sent in.
+
+- Creating and dropping take an instance admin with a write grant on that name. A grant in the
+  authentication policy may end in `*`, so one line covers graphs made later:
+  `"graphs": {"default": "read", "customer_*": "write"}`. An exact name wins over a prefix, and
+  a longer prefix over a shorter one.
+- `DROP DATABASE` removes the files for good: make a [checkpoint](checkpoints.md) first if you
+  may need them. It waits up to 30 seconds for the queries on the graph to end, and otherwise
+  drops nothing. It refuses the default graph, the graph of the session itself, and one with
+  virtual graphs attached.
+- `SHOW DATABASES` lists the graphs the caller has a grant on.
+- A replicated server creates graphs with `brainwire cluster` instead.
+
+An idle graph costs about 4 MB of memory, 6 open files and one thread: 300 empty graphs took
+1.1 GB. The caches are shared by all of them.
+
 ## Run and inspect
 
 From the repository root, build the binary and run the offline commands. Replace `demo` below with an existing graph name. Stop the server before opening its RocksDB directory offline:

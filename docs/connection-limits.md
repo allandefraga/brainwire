@@ -31,10 +31,10 @@ A property can hold a text of 100 MB or more. Three settings bound it:
 
 For texts of 100 MB, 1 GiB of `memory.query` and 512 MiB of `memory.ingress` are enough.
 
-Before a client logs on, each of its messages is limited to 64 KiB. When all 64
-places are taken, the oldest connection that has not logged on is closed to make
-room for a new one; a session that logged on is never closed for that. When all 64
-are logged on, a new client gets the retryable failure
+Before a client logs on, each of its messages is limited to 64 KiB. When all
+`server.max_connections` places (256 by default, up to 10,000) are taken, the oldest connection that has not logged on is closed to make
+room for a new one; a session that logged on is never closed for that. When all
+of them are logged on, a new client gets the retryable failure
 `Neo.TransientError.Request.NoThreadsAvailable` after the handshake, then the
 connection closes. At most 16 clients at a time are told so, for up to 5 seconds
 each; the others are closed at once. Many new

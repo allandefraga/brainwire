@@ -183,6 +183,7 @@ pub struct ServerSection {
     pub max_message: ByteSize,
     pub max_decoded_message: ByteSize,
     pub io_timeout_ms: u64,
+    pub max_connections: usize,
     pub query_timeout_ms: u64,
     pub admission_wait_ms: u64,
     pub shutdown_grace_ms: u64,
@@ -232,6 +233,7 @@ impl Default for ServerSection {
             max_message: ByteSize(256 << 20),
             max_decoded_message: ByteSize(256 << 20),
             io_timeout_ms: 300_000,
+            max_connections: 256,
             query_timeout_ms: 30_000,
             admission_wait_ms: 900_000,
             // Below Docker's default 10 s stop timeout, so the drain ends first.
@@ -336,13 +338,14 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 43] = [
+pub(crate) const KEYS: [&str; 44] = [
     "server.listen",
     "server.data_dir",
     "server.default_database",
     "server.max_message",
     "server.max_decoded_message",
     "server.io_timeout_ms",
+    "server.max_connections",
     "server.query_timeout_ms",
     "server.admission_wait_ms",
     "server.shutdown_grace_ms",
@@ -463,6 +466,8 @@ struct FileServerSection {
     max_decoded_message: Option<ByteSize>,
     #[serde(default)]
     io_timeout_ms: Option<u64>,
+    #[serde(default)]
+    max_connections: Option<usize>,
     #[serde(default)]
     query_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -865,6 +870,10 @@ fn apply_file(
             Source::File(path.to_path_buf()),
         );
     }
+    if let Some(v) = file.server.max_connections {
+        config.server.max_connections = v;
+        sources.insert("server.max_connections", Source::File(path.to_path_buf()));
+    }
     if let Some(v) = file.server.admission_wait_ms {
         config.server.admission_wait_ms = v;
         sources.insert("server.admission_wait_ms", Source::File(path.to_path_buf()));
@@ -1094,6 +1103,17 @@ fn apply_env(
                     message: error.to_string(),
                 })?;
         sources.insert("server.virtual_duckdb_spill_mib", Source::Env(var));
+    }
+    let var = env_var_name("server.max_connections");
+    if let Some(value) = env.get(&var) {
+        config.server.max_connections =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.max_connections".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.max_connections", Source::Env(var));
     }
     let var = env_var_name("server.admission_wait_ms");
     if let Some(value) = env.get(&var) {
@@ -1355,6 +1375,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "server.query_timeout_ms must be between 1 and 3600000".into(),
         ));
     }
+    if !(1..=10_000).contains(&config.server.max_connections) {
+        return Err(ConfigError::Invalid(
+            "server.max_connections must be between 1 and 10000".into(),
+        ));
+    }
     if config.server.admission_wait_ms > 3_600_000 {
         return Err(ConfigError::Invalid(
             "server.admission_wait_ms must be at most 3600000".into(),
@@ -1452,6 +1477,9 @@ pub fn default_file() -> String {
          \n\
          # Cooperative per-RUN deadline; storage calls and commit can overrun.\n\
          query_timeout_ms = {query_timeout_ms}\n\
+         # Connections open at the same time; one more is told to try again.\n\
+         max_connections = {max_connections}\n\
+         \n\
          # Longest a RUN waits for memory other queries hold before it is refused, within\n\
          # its deadline (0 refuses at once).\n\
          admission_wait_ms = {admission_wait_ms}\n\
@@ -1546,6 +1574,7 @@ pub fn default_file() -> String {
         max_decoded_message = d.server.max_decoded_message,
         io_timeout_ms = d.server.io_timeout_ms,
         query_timeout_ms = d.server.query_timeout_ms,
+        max_connections = d.server.max_connections,
         admission_wait_ms = d.server.admission_wait_ms,
         shutdown_grace_ms = d.server.shutdown_grace_ms,
         cache = d.memory.cache,
@@ -1705,6 +1734,7 @@ fn value_text(config: &Config, key: &str) -> String {
         "server.max_decoded_message" => config.server.max_decoded_message.to_string(),
         "server.io_timeout_ms" => config.server.io_timeout_ms.to_string(),
         "server.query_timeout_ms" => config.server.query_timeout_ms.to_string(),
+        "server.max_connections" => config.server.max_connections.to_string(),
         "server.admission_wait_ms" => config.server.admission_wait_ms.to_string(),
         "server.shutdown_grace_ms" => config.server.shutdown_grace_ms.to_string(),
         "server.request_ledger" => config.server.request_ledger.to_string(),
@@ -2591,6 +2621,25 @@ mod tests {
             assert!(load(None, &env).is_err(), "{bad}");
         }
         assert_eq!(Config::default().server.shutdown_grace_ms, 8_000);
+    }
+
+    #[test]
+    fn the_number_of_connections_can_be_set() {
+        assert_eq!(Config::default().server.max_connections, 256);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brainwire.toml");
+        std::fs::write(&path, "[server]\nmax_connections=2000\n").unwrap();
+        let loaded = load(Some(&path), &BTreeMap::new()).unwrap();
+        assert_eq!(loaded.config.server.max_connections, 2000);
+        let env = |v: &str| BTreeMap::from([(env_var_name("server.max_connections"), v.into())]);
+        let loaded = load(Some(&path), &env("500")).unwrap();
+        assert_eq!(loaded.config.server.max_connections, 500);
+        assert!(describe(&loaded)
+            .iter()
+            .any(|(key, value, _)| *key == "server.max_connections" && value == "500"));
+        for bad in ["0", "10001", "many"] {
+            assert!(load(None, &env(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

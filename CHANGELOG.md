@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Create and drop graphs while the server runs:** `CREATE DATABASE`, `DROP DATABASE` and
+  `SHOW DATABASES`. A grant such as `"customer_*": "write"` covers graphs made later, and a policy
+  holds up to 1,024 principals, not 64. `brainwire db create` opens only what it needs, so the
+  300th graph takes as long as the first. See
+  [multiple graphs](docs/multi-graph-backoffice.md#create-and-drop-graphs-while-the-server-runs).
+- **More clients at once:** `server.max_connections` sets the limit, 256 by default and up to
+  10,000. It was fixed at 64.
 - **Large changes in batches:** `CALL { ... } IN TRANSACTIONS OF n ROWS` commits every *n* rows, so
   deleting or updating millions of nodes takes the memory of one batch. `ON ERROR CONTINUE | BREAK
   | FAIL` and `REPORT STATUS` work as in Neo4j. See

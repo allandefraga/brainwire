@@ -126,7 +126,7 @@ To reduce contention:
   concurrent newer values even when it does not create duplicate nodes. For
   retained quorum identities, use `write_transaction(..., request_id=...)` and
   follow the [request lookup contract](quorum-replication.md).
-- **Stay under the connection limit.** The server admits 64 connections by
+- **Stay under the connection limit.** The server admits 256 connections by
   default ([connection limits](connection-limits.md)); one driver per process
   with one session in use needs one connection.
 

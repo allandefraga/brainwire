@@ -38,6 +38,21 @@ pub struct Principal {
     pub visibility_delegate: bool,
 }
 
+impl Principal {
+    /// The grant on `graph`: its own name's, else that of the longest `prefix*` it begins with.
+    pub fn access(&self, graph: &str) -> Option<GraphAccess> {
+        let prefixes = || {
+            self.graphs
+                .iter()
+                .filter_map(|(name, access)| Some((name.strip_suffix('*')?, *access)))
+                .filter(|(prefix, _)| graph.starts_with(prefix))
+                .max_by_key(|(prefix, _)| prefix.len())
+                .map(|(_, access)| access)
+        };
+        self.graphs.get(graph).copied().or_else(prefixes)
+    }
+}
+
 // One per session: boxing the principal would save nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +137,10 @@ fn valid_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+/// A graph's name, or `prefix*` for every graph whose name begins so, also those made later.
+fn valid_grant(graph: &str) -> bool {
+    graph == "*" || valid_name(graph.strip_suffix('*').unwrap_or(graph))
+}
 fn decode_hash(value: &str) -> Option<[u8; 32]> {
     if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -147,7 +166,7 @@ impl AuthPolicy {
         }
         let file: PolicyFile =
             serde_json::from_slice(bytes).map_err(|_| AuthError::InvalidPolicy)?;
-        if file.principals.is_empty() || file.principals.len() > 64 {
+        if file.principals.is_empty() || file.principals.len() > 1024 {
             return Err(AuthError::InvalidPolicy);
         }
         // Delegation in use means per-caller visibility matters: a read-only principal that
@@ -169,7 +188,7 @@ impl AuthPolicy {
             }
             if !valid_name(&entry.id)
                 || entry.graphs.is_empty()
-                || entry.graphs.keys().any(|g| !valid_name(g))
+                || entry.graphs.keys().any(|g| !valid_grant(g))
                 || principals.iter().any(|v| v.principal.id == entry.id)
                 || entry
                     .node_visibility
@@ -256,6 +275,35 @@ mod tests {
             ("principal".into(), PackValue::String("reader".into())),
             ("credentials".into(), PackValue::String(token.into())),
         ])
+    }
+
+    #[test]
+    fn a_grant_can_name_every_graph_of_a_prefix() {
+        let policy = |graphs: &str| {
+            AuthPolicy::from_json(
+                format!(
+                    r#"{{"principals":[{{"id":"app","token_sha256":"{HASH}","graphs":{graphs},"instance_admin":false}}]}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        let policy_ok = policy(r#"{"bank_*":"read","bank_1*":"write","bank_13":"read"}"#).unwrap();
+        let principal = &policy_ok.principals[0].principal;
+        for (graph, access) in [
+            ("bank_2", Some(GraphAccess::Read)),
+            ("bank_1", Some(GraphAccess::Write)),
+            ("bank_12", Some(GraphAccess::Write)),
+            ("bank_13", Some(GraphAccess::Read)),
+            ("bank", None),
+            ("xbank_1", None),
+            ("", None),
+        ] {
+            assert_eq!(principal.access(graph), access, "{graph}");
+        }
+        assert!(policy(r#"{"*":"read"}"#).is_ok());
+        for bad in ["*x", "a*b", "a**", "../*", ""] {
+            assert!(policy(&format!(r#"{{"{bad}":"read"}}"#)).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -434,12 +482,12 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&policy_json()).unwrap()["principals"][0]
                 .clone();
         let mut principals = Vec::new();
-        for i in 0..65 {
+        for i in 0..1025 {
             let mut entry = principal.clone();
             entry["id"] = format!("reader{i}").into();
             principals.push(entry);
         }
-        let policy = serde_json::json!({"principals":&principals[..64]});
+        let policy = serde_json::json!({"principals":&principals[..1024]});
         assert!(AuthPolicy::from_json(&serde_json::to_vec(&policy).unwrap()).is_ok());
         let policy = serde_json::json!({"principals":principals});
         assert!(AuthPolicy::from_json(&serde_json::to_vec(&policy).unwrap()).is_err());

@@ -22,6 +22,8 @@ use brainwire_store::txn::Changes;
 use crate::cluster::Replica;
 use crate::databases::Databases;
 use crate::memory_pressure::PressureGuard;
+#[path = "graph_ddl.rs"]
+mod graph_ddl;
 #[cfg(all(test, feature = "virtual-duckdb-engine"))]
 #[path = "hybrid_tests.rs"]
 mod hybrid_tests;
@@ -444,9 +446,9 @@ fn graph_access(access: &AccessContext, graph: &str) -> Result<QueryAccess, Engi
         AccessContext::Unrestricted => Ok(QueryAccess::UNRESTRICTED),
         AccessContext::Unauthenticated => Err(forbidden()),
         AccessContext::Authenticated(principal) => {
-            let grant = principal.graphs.get(graph).ok_or_else(forbidden)?;
+            let grant = principal.access(graph).ok_or_else(forbidden)?;
             Ok(QueryAccess {
-                write: matches!(grant, GraphAccess::Write),
+                write: grant == GraphAccess::Write,
                 instance_admin: principal.instance_admin,
             })
         }
@@ -933,15 +935,20 @@ fn worker(
                                         bulk_ended = true;
                                         break;
                                     }
-                                    if let Some(result) = online_admin::call(
-                                        &query,
-                                        &params,
-                                        &access,
-                                        restricted,
-                                        query_access.write,
-                                        &databases,
-                                        name,
-                                    ) {
+                                    if let Some(result) = graph_ddl::call(
+                                        &query, &access, restricted, &databases, name,
+                                    )
+                                    .or_else(|| {
+                                        online_admin::call(
+                                            &query,
+                                            &params,
+                                            &access,
+                                            restricted,
+                                            query_access.write,
+                                            &databases,
+                                            name,
+                                        )
+                                    }) {
                                         ran_query = true;
                                         if result.is_err() {
                                             transaction.rollback();
