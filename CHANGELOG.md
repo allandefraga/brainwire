@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Large changes in batches:** `CALL { ... } IN TRANSACTIONS OF n ROWS` commits every *n* rows, so
+  deleting or updating millions of nodes takes the memory of one batch. `ON ERROR CONTINUE | BREAK
+  | FAIL` and `REPORT STATUS` work as in Neo4j. See
+  [large changes](docs/local-cypher.md#supported-cypher).
+- **Writes inside `CALL { }`, and `FOREACH`.** Both were refused. A subquery can also call the
+  procedures that only read, such as a vector search for each row.
 - **A relationship between two known nodes is looked up, not searched for.** When a pattern names
   both ends (`(a {entity_id: $a})-[r:T]->(b {entity_id: $b})`, or two nodes matched before), the
   hop goes to that pair in storage order instead of reading every relationship of the first node.

@@ -218,14 +218,63 @@ MATCH (a:Page) CALL (a) { MATCH (a)-[:LINK]->(b) RETURN b LIMIT 3 } RETURN a, b
   arguments. `EXISTS` stops at the first row. All outer variables are visible.
 - `CALL { }` sees only what its first `WITH` names, which can only name
   variables; `CALL (a, b) { }` and `CALL (*) { }` import without a `WITH`. It
-  must end with `RETURN`, under names the outer query does not use. An outer
-  row for which it returns no row is dropped.
-- Inside: `MATCH`, `OPTIONAL MATCH`, `UNWIND`, `WITH`, `RETURN` and `CALL { }`.
-  No writes and no procedures. Subqueries nest 8 deep.
+  ends with `RETURN`, under names the outer query does not use, and an outer
+  row for which it returns no row is dropped. It may also end with a write:
+  then it returns nothing and every outer row goes on, once.
+- `CALL { }` also takes writes and the procedures that only read, such as a vector
+  search for each row. `EXISTS`, `COUNT` and `COLLECT` take neither. Subqueries nest
+  8 deep.
 - A subquery or pattern beside an aggregate in the same expression can only read
   variables that are grouping keys: compute it in a `WITH` first. Inside an
   aggregate it can read any.
 - The memory limit, the deadline and the reader's permissions apply inside.
+
+**Writes for each row.** A `CALL { }` that writes runs row by row, and each run reads what
+the ones before it wrote. `FOREACH` does the same for each element of a list, and also
+serves to write on a condition:
+
+```cypher
+MATCH (a:Page) CALL { WITH a MERGE (s:Site {entity_id: a.site}) MERGE (a)-[:ON]->(s) }
+MATCH p = (:Page {entity_id: 'p1'})-[:LINK*1..3]->(:Page {entity_id: 'p9'})
+FOREACH (n IN nodes(p) | SET n.seen = true)
+MATCH (a:Page) FOREACH (_ IN CASE WHEN a.score > 9 THEN [1] ELSE [] END | SET a.top = true)
+```
+
+`FOREACH` takes `CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE` and `FOREACH`. What it binds
+stays inside, and its variable needs a name of its own. An empty list or null writes nothing.
+
+**Large changes in batches.** One transaction holds everything it changes in memory until
+its commit, so a change to millions of nodes does not fit in one. `IN TRANSACTIONS` commits
+it in parts:
+
+```cypher
+MATCH (a:Page) WHERE a.score < 1
+CALL { WITH a DETACH DELETE a } IN TRANSACTIONS OF 5000 ROWS
+```
+
+```mermaid
+flowchart LR
+  A["rows of the query<br/>read from one snapshot"] --> B["batch 1<br/>5000 rows"] --> C[(commit)]
+  A --> D["batch 2<br/>5000 rows"] --> E[(commit)]
+  A --> F["..."]
+  C -.->|then| D
+```
+
+- Without `OF n ROWS` a batch has 1,000 rows. The number is a literal or a parameter.
+- **What was committed stays**, also when a later batch fails or the query times out. Write
+  the query so that it can run again: `MERGE`, or a `WHERE` that skips what is done.
+- `ON ERROR FAIL`, the default, stops the query with the error. `ON ERROR CONTINUE` undoes that
+  batch and goes on; `ON ERROR BREAK` starts no other. The rows of a batch that failed or never
+  began have null for what the subquery returns.
+- `REPORT STATUS AS s`, with `CONTINUE` or `BREAK`, gives each row a map: `started`, `committed`,
+  `transactionId` and `errorMessage`.
+- The server's query timeout (30 s) counts for each batch. A timeout the client asks for counts
+  for the whole query.
+- A batch that meets another writer runs again by itself, up to ten times.
+- The clauses after it read every batch.
+- Send it as a query of its own (`session.run` in the drivers). It is refused in an explicit
+  transaction, including `execute_query` and `execute_write`, inside another subquery or a
+  `UNION`, after a write in the same query, on cluster graphs and for restricted readers.
 
 **Shortest paths.** `shortestPath((a)-[:LINK*..5]->(b))` is the path with the
 fewest relationships, or null; `allShortestPaths(...)` is every path of that
@@ -416,8 +465,9 @@ returned as Bolt Node, Relationship and Path structures (JSON envelopes with
   is found on its own. A property that is null is refused: nothing equals null.
   `CREATE` without `entity_id` generates one.
 
-**Not supported.** Writes and procedures inside a subquery, `CALL { } IN
-TRANSACTIONS`, `FOREACH`, `LOAD CSV` and spatial types. On a hybrid graph, a subquery,
+**Not supported.** `LOAD CSV`, spatial types other than latitude and longitude points,
+`CALL { } IN n CONCURRENT TRANSACTIONS`, and in a subquery the procedures that change
+the graph, its schema or its access. On a hybrid graph, a subquery,
 a pattern comprehension or a shortest path that can read a virtual label is refused,
 and so is one inside a `MATCH` that reads a virtual label.
 For indexed ranges, see [node indexes](indexes.md) and
@@ -583,6 +633,8 @@ is fused into one node write per row when no value reads `n`.
 - Batch writes with `UNWIND $rows AS row MERGE (n:Label {entity_id: row.id})
   SET n.a = row.a`. Start with small batches, measure their memory/latency and
   increase only within the configured query budget.
+- Change or delete many nodes with [`CALL { } IN TRANSACTIONS`](#supported-cypher): one
+  transaction must hold its whole change in memory.
 - Filter early and anchor on the most selective node; a bound or
   `entity_id`-keyed node makes every later hop a seek.
 

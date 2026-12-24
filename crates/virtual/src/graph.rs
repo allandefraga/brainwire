@@ -509,17 +509,6 @@ pub(crate) fn exec(e: ExecError) -> VirtualError {
     }
 }
 
-fn is_write(c: &Clause) -> bool {
-    matches!(
-        c,
-        Clause::Merge { .. }
-            | Clause::Create(_)
-            | Clause::Set(_)
-            | Clause::Remove(_)
-            | Clause::Delete { .. }
-    )
-}
-
 /// Full-text indexes exist only on stored graphs (design §10).
 fn is_fulltext(c: &Clause) -> bool {
     matches!(c, Clause::Call { name, .. }
@@ -833,19 +822,14 @@ impl VirtualTxn {
         };
         let parsed =
             brainwire_cypher::parse(text).map_err(|e| VirtualError::Syntax(e.to_string()))?;
-        let clauses = || {
-            parsed
-                .clauses
-                .iter()
-                .chain(parsed.unions.iter().flat_map(|(_, c)| c))
-        };
+        let clauses = || parsed.deep_clauses().into_iter();
         if clauses().any(is_fulltext) {
             return Err(VirtualError::FulltextUnavailable);
         }
         if clauses().any(is_vector) {
             return Err(VirtualError::VectorUnavailable);
         }
-        let writes = clauses().any(is_write);
+        let writes = clauses().any(Clause::writes);
         if writes {
             return Err(VirtualError::ReadOnly);
         }

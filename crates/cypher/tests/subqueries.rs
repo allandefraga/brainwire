@@ -384,12 +384,28 @@ fn subquery_mistakes_are_client_errors() {
             "unknown variable zz",
         ),
         (
-            "MATCH (a:P) CALL { WITH a CREATE (b:P {entity_id:'x'}) RETURN b } RETURN b",
+            "MATCH (a:P) CALL { CALL db.createLabel('X') RETURN 1 AS x } RETURN a",
+            "must be the only clause",
+        ),
+        (
+            "CALL { CALL db.checkpoint('x') YIELD path RETURN path } RETURN path",
+            "checkpoint",
+        ),
+        (
+            "MATCH (a:P) RETURN COUNT { CALL { WITH a SET a.n = 0 } RETURN a } AS e",
             "no writes",
         ),
         (
-            "MATCH (a:P) CALL { CALL db.labels() YIELD label RETURN label } RETURN label",
-            "no procedures",
+            "MATCH (a:P) FOREACH (x IN [1] | RETURN x)",
+            "FOREACH only takes",
+        ),
+        (
+            "MATCH (a:P) FOREACH (x IN [1] | ) RETURN a",
+            "expected a write",
+        ),
+        (
+            "MATCH (a:P) CALL { WITH a SET a.n = 1 UNION WITH a RETURN 1 AS x } RETURN a",
+            "same column names",
         ),
         (
             "MATCH (a:P) RETURN EXISTS { CREATE (b:P {entity_id:'x'}) } AS e",
@@ -417,6 +433,131 @@ fn subquery_mistakes_are_client_errors() {
         assert!(error.contains(message), "{query}: {error}");
     }
     check(&db, "MATCH (a:P) RETURN count(*) AS n", &["6"]);
+}
+
+/// Each run reads what the ones before it wrote, a run without RETURN keeps its row, and what a
+/// run bound stays inside.
+#[test]
+fn call_subqueries_write_once_per_row() {
+    let (_dir, db) = setup();
+    for (query, rows) in [
+        (
+            "MATCH (a:P) WHERE a.n < 3 CALL { WITH a CREATE (b:Q {entity_id: 'q' + toString(a.n), n: a.n * 10}), (a)-[:U {w: 9}]->(a) RETURN b } RETURN a.n, b.n ORDER BY a.n",
+            &["1 10", "2 20"][..],
+        ),
+        // Runs in turn: the third row finds what the first created.
+        (
+            "UNWIND [7, 8, 7] AS i CALL { WITH i MERGE (c:Q {entity_id: 'm' + toString(i)}) ON CREATE SET c.n = 1 ON MATCH SET c.n = c.n + 1 RETURN c.n AS n } RETURN i, n",
+            &["7 1", "8 1", "7 2"],
+        ),
+        (
+            "UNWIND [1, 2, 3] AS i CALL { MATCH (c:Q) WITH count(c) AS n CREATE (:Q {entity_id: 'c' + toString(n)}) RETURN n } RETURN i, n",
+            &["1 4", "2 5", "3 6"],
+        ),
+        // No RETURN: the row goes on, once, whatever happened inside.
+        (
+            "MATCH (a:P) CALL { WITH a UNWIND [1, 2] AS x SET a.n = a.n + x } RETURN sum(a.n) AS s",
+            &["39"],
+        ),
+        (
+            "MATCH (a:P {entity_id:'p6'}) CALL (a) { MATCH (a)-[:U]->(b) SET b.n = 0 } RETURN count(*) AS n",
+            &["1"],
+        ),
+        // The imports come back after grouping.
+        (
+            "MATCH (a:P {entity_id:'p1'}) CALL (a) { MATCH (a)-[:T]->(b:P) WITH count(b) AS c SET a.n = c RETURN c } RETURN a.n, c",
+            &["2 2"],
+        ),
+        (
+            "MATCH (a:P) WHERE a.entity_id < 'p3' CALL { WITH a WITH a WHERE a.entity_id = 'p1' SET a.n = 50 RETURN 'one' AS k UNION WITH a WITH a WHERE a.entity_id <> 'p1' SET a.n = 60 RETURN 'other' AS k } RETURN a.n, k ORDER BY k",
+            &["50 one", "60 other"],
+        ),
+        (
+            "UNWIND [1, 2] AS i CALL { WITH i UNWIND [1, 1] AS j CREATE (:Q {entity_id: 'u' + toString(COUNT { (:Q) })}) RETURN i AS x UNION WITH i RETURN i AS x } RETURN x",
+            &["1", "2"],
+        ),
+        // Nested, and a delete.
+        (
+            "CALL { MATCH (a:P {entity_id:'p4'}) CALL { WITH a MATCH (a)-[r:U]->() DELETE r } RETURN a } RETURN COUNT { (a)-->() } AS n",
+            &["0"],
+        ),
+        ("CALL { CREATE (:Q {entity_id: 'alone'}) } RETURN 1 AS x", &["1"]),
+        ("CALL { CALL db.labels() YIELD label RETURN count(label) AS n } RETURN n", &["2"]),
+    ] {
+        check(&db, query, rows);
+    }
+    run(&db, "MATCH (q:Q) CALL { WITH q DETACH DELETE q }");
+    check(&db, "MATCH (q:Q) RETURN count(q) AS n", &["0"]);
+}
+
+#[test]
+fn foreach_writes_for_each_element() {
+    let (_dir, db) = setup();
+    for (query, rows) in [
+        (
+            "UNWIND [1, 2] AS x FOREACH (y IN [1, 2] | CREATE (:Q {entity_id: toString(x) + toString(y), n: x * y})) RETURN x",
+            &["1", "2"][..],
+        ),
+        ("MATCH (q:Q) RETURN sum(q.n) AS s", &["9"]),
+        // The usual way to write only on a condition.
+        (
+            "MATCH (a:P) FOREACH (_ IN CASE WHEN a.n > 4 THEN [1] ELSE [] END | SET a.n = 0) RETURN count(*) AS rows, sum(a.n) AS s",
+            &["6 10"],
+        ),
+        (
+            "MATCH p = (:P {entity_id:'p1'})-[:T]->(:P {entity_id:'p2'})-[:T]->(:P) FOREACH (n IN nodes(p) | SET n.n = 100) RETURN count(*) AS n",
+            &["1"],
+        ),
+        ("MATCH (a:P {n: 100}) RETURN count(a) AS n", &["3"]),
+        (
+            "MATCH (a:P {entity_id:'p1'}) FOREACH (x IN [1, 2] | FOREACH (y IN [10] | SET a.n = a.n + x * y) SET a.n = a.n + 1) RETURN a.n",
+            &["132"],
+        ),
+        (
+            "MATCH (a:P {entity_id:'p1'}) FOREACH (x IN null | SET a.n = 0) RETURN a.n",
+            &["132"],
+        ),
+    ] {
+        check(&db, query, rows);
+    }
+}
+
+/// A write is refused wherever it stands, before anything runs.
+#[test]
+fn nested_writes_need_the_right_to_write() {
+    let (_dir, db) = setup();
+    for query in [
+        "MATCH (a:P) CALL { WITH a SET a.n = 0 } RETURN a",
+        "MATCH (a:P) CALL { WITH a CALL { WITH a DETACH DELETE a } } RETURN a",
+        "MATCH (a:P) FOREACH (x IN [1] | SET a.n = 0)",
+        "RETURN 1 AS x UNION CALL { CREATE (:Q {entity_id: 'x'}) RETURN 1 AS x } RETURN x",
+    ] {
+        let mut reader = QueryTransaction::begin(&db).unwrap();
+        let access = QueryAccess {
+            write: false,
+            ..QueryAccess::UNRESTRICTED
+        };
+        let error = reader
+            .run_with_access(query, &BTreeMap::new(), access)
+            .unwrap_err();
+        assert!(matches!(error, ExecError::Forbidden(_)), "{query}: {error}");
+        // A row policy, even an open one, only reads.
+        for policy in [
+            ReadVisibility {
+                allow_all: true,
+                ..Default::default()
+            },
+            ReadVisibility::default(),
+        ] {
+            let mut governed = QueryTransaction::begin(&db)
+                .unwrap()
+                .with_read_visibility(policy)
+                .unwrap();
+            let error = governed.run(query, &BTreeMap::new()).unwrap_err();
+            assert!(matches!(error, ExecError::Forbidden(_)), "{query}: {error}");
+        }
+    }
+    check(&db, "MATCH (a:P) RETURN sum(a.n) AS s", &["21"]);
 }
 
 #[test]

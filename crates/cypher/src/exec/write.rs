@@ -130,6 +130,7 @@ fn apply_rows(
             }
             Ok(rows)
         }
+        Op::Subquery(plan) => super::subquery::write(txn, env, plan, rows, wrote),
         Op::Delete { detach, targets } => {
             delete(txn, env, *detach, targets, &rows, wrote, &mut overlay)?;
             Ok(rows)

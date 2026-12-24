@@ -18,6 +18,32 @@ impl Query {
             .iter()
             .chain(self.unions.iter().flat_map(|(_, clauses)| clauses))
     }
+
+    /// Every clause, those inside `CALL { }` too: what a check of the whole query must see.
+    pub fn deep_clauses(&self) -> Vec<&Clause> {
+        let mut out = vec![];
+        for clause in self.all_clauses() {
+            out.push(clause);
+            if let Clause::Subquery { query, .. } = clause {
+                out.extend(query.deep_clauses());
+            }
+        }
+        out
+    }
+}
+
+impl Clause {
+    /// Whether the clause itself changes nodes or relationships.
+    pub fn writes(&self) -> bool {
+        matches!(
+            self,
+            Clause::Create(_)
+                | Clause::Merge { .. }
+                | Clause::Set(_)
+                | Clause::Remove(_)
+                | Clause::Delete { .. }
+        )
+    }
 }
 
 /// The outer variables a `CALL` subquery sees.
@@ -67,7 +93,26 @@ pub enum Clause {
     Subquery {
         imports: Imports,
         query: Query,
+        batches: Option<Batches>,
     },
+}
+
+/// `IN TRANSACTIONS`: the subquery's rows in groups, each committed on its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Batches {
+    /// `OF n ROWS`; 1000 without it.
+    pub rows: Option<Expr>,
+    pub on_error: OnError,
+    /// `REPORT STATUS AS s`.
+    pub status: Option<String>,
+}
+
+/// What a batch that fails does to the ones after it. Those before it stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnError {
+    Fail,
+    Continue,
+    Break,
 }
 
 #[derive(Debug, Clone, PartialEq)]

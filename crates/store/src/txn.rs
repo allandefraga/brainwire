@@ -606,6 +606,17 @@ pub struct Changes {
     pub labels_added: u64,
 }
 
+impl Changes {
+    pub fn add(&mut self, other: &Changes) {
+        self.nodes_created += other.nodes_created;
+        self.nodes_deleted += other.nodes_deleted;
+        self.relationships_created += other.relationships_created;
+        self.relationships_deleted += other.relationships_deleted;
+        self.properties_set += other.properties_set;
+        self.labels_added += other.labels_added;
+    }
+}
+
 pub struct Txn<'db> {
     db: &'db Database,
     snapshot: rocksdb::Snapshot<'db>,
@@ -719,6 +730,11 @@ impl<'db> Txn<'db> {
     /// What was written since the last call.
     pub fn take_changes(&mut self) -> Changes {
         std::mem::take(&mut self.changes)
+    }
+
+    /// Counts what other transactions of the same query wrote as this one's.
+    pub fn add_changes(&mut self, other: &Changes) {
+        self.changes.add(other);
     }
 
     /// Opt into staged ID counters before any mutation or standalone allocation.

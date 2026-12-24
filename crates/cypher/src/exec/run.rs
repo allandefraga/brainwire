@@ -331,7 +331,7 @@ pub(super) fn project_output(mut row: Row, outputs: &[(usize, bool)]) -> Row {
 }
 
 // Writes between segments may change any cached node.
-fn clear_caches(env: &Env<'_>) {
+pub(super) fn clear_caches(env: &Env<'_>) {
     *env.cache.0.borrow_mut() = None;
     env.cache.1.borrow_mut().clear();
     env.cache.2.borrow_mut().clear();
@@ -376,6 +376,9 @@ pub(super) fn run_blocking(
             // The rows it replaces, and their spill files, go first.
             drop(input);
             input = acc.finish(&ctx)?;
+        } else if let Some(plan) = ops[end].batched() {
+            let keep = end + 1 < ops.len();
+            input = super::subquery::in_transactions(txn, env, segment, plan, input, keep)?;
         } else {
             let mut rows = vec![];
             {

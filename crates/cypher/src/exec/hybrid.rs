@@ -1868,12 +1868,15 @@ fn predicates<'a>(e: &'a Expr, out: &mut Vec<&'a Pattern>) {
     }
 }
 
-/// The patterns that the subqueries among `query`'s clauses match, and with `own` its `MATCH`es
-/// too: like a pattern predicate, a subquery reads the stored graph only.
+/// The patterns that the subqueries among `query`'s clauses read or write, and with `own` its
+/// own too: like a pattern predicate, a subquery reads the stored graph only.
 fn subquery_patterns<'a>(query: &'a Query, own: bool, out: &mut Vec<&'a Pattern>) {
     for c in query.all_clauses() {
         match c {
-            Clause::Match { patterns, .. } if own => out.extend(patterns),
+            Clause::Match { patterns, .. } | Clause::Create(patterns) if own => {
+                out.extend(patterns)
+            }
+            Clause::Merge { pattern, .. } if own => out.push(pattern),
             Clause::Subquery { query, .. } => subquery_patterns(query, true, out),
             _ => {}
         }
@@ -2051,16 +2054,7 @@ pub(super) fn expand_shared(run: &Run, query: &Query) -> Option<Query> {
             .iter()
             .chain(query.unions.iter().flat_map(|(_, c)| c))
     };
-    let writes = parts().any(|c| {
-        matches!(
-            c,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        )
-    });
+    let writes = query.deep_clauses().iter().any(|c| c.writes());
     let names = |p: &Pattern| {
         p.hops
             .iter()
@@ -4416,15 +4410,8 @@ pub(super) fn check_writes(run: &Run, catalog: &Catalog, query: &Query) -> Resul
         .iter()
         .chain(query.unions.iter().flat_map(|(_, c)| c))
         .collect();
-    let writes = clauses.iter().any(|c| {
-        matches!(
-            c,
-            Clause::Create(_)
-                | Clause::Merge { .. }
-                | Clause::Set(_)
-                | Clause::Remove(_)
-                | Clause::Delete { .. }
-        ) || matches!(c, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls")
+    let writes = query.deep_clauses().iter().any(|c| {
+        c.writes() || matches!(c, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls")
     });
     if !writes || !touches(run, catalog, query) {
         return Ok(());

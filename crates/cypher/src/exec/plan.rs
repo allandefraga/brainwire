@@ -111,7 +111,15 @@ impl Op {
         matches!(
             self,
             Op::Create(_) | Op::Merge { .. } | Op::Set(_) | Op::Delete { .. }
-        ) || matches!(self, Op::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == ASSERT_NODE_STATE)
+        ) || matches!(self, Op::Subquery(plan) if plan.writes() || plan.batches.is_some())
+            || matches!(self, Op::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == ASSERT_NODE_STATE)
+    }
+    /// `CALL { ... } IN TRANSACTIONS`.
+    pub fn batched(&self) -> Option<&SubPlan> {
+        match self {
+            Op::Subquery(plan) if plan.batches.is_some() => Some(plan),
+            _ => None,
+        }
     }
     /// Operators that need all of their input rows before producing output.
     pub fn blocking(&self) -> bool {
@@ -1001,9 +1009,26 @@ impl Planner<'_, '_, '_> {
                         })));
                     }
                 }
-                Clause::Subquery { imports, query } => {
-                    let op = self.call_subquery(imports, query, &mut scope)?;
-                    ops.push(op);
+                Clause::Subquery {
+                    imports,
+                    query,
+                    batches,
+                } => {
+                    let mut plan = self.call_subquery(imports, query, &mut scope)?;
+                    if let Some(batches) = batches {
+                        if !matches!(place, Place::Single) {
+                            return Err(semantic(
+                                "CALL { } IN TRANSACTIONS cannot be in a UNION or another subquery",
+                            ));
+                        }
+                        if ops.iter().any(|op| op.is_write() && op.batched().is_none()) {
+                            return Err(semantic(
+                                "CALL { } IN TRANSACTIONS cannot follow a write in the same query",
+                            ));
+                        }
+                        plan.batches = Some(self.batches(batches, &mut scope)?);
+                    }
+                    ops.push(Op::Subquery(Box::new(plan)));
                 }
                 Clause::Return(projection) => {
                     if !last {
@@ -1081,8 +1106,8 @@ impl Planner<'_, '_, '_> {
         let returns = matches!(clauses.last(), Some(Clause::Return(_)));
         let writes = ops.iter().any(Op::is_write);
         match place {
-            Place::Subquery { returns: true, .. } if !returns => {
-                return Err(semantic("this subquery must end with RETURN"));
+            Place::Subquery { returns: true, .. } if !returns && !writes => {
+                return Err(semantic("this subquery must end with RETURN or a write"));
             }
             Place::Subquery { .. } => {
                 return Ok(Part {

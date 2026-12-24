@@ -48,7 +48,7 @@ impl Parser<'_> {
                     unions: vec![],
                 }
             } else {
-                p.parse_subquery_body()?
+                p.parse_reading_body()?
             };
             p.expect(Tok::RBrace, "'}'")?;
             Ok(query)
@@ -78,11 +78,104 @@ impl Parser<'_> {
         }
         let query = self.deeper(|p| {
             p.expect(Tok::LBrace, "'{'")?;
-            let query = p.parse_subquery_body()?;
+            let query = p.parse_union()?;
             p.expect(Tok::RBrace, "'}'")?;
             Ok(query)
         })?;
-        Ok(Clause::Subquery { imports, query })
+        let batches = if self.check_keyword("IN") {
+            Some(self.parse_batches()?)
+        } else {
+            None
+        };
+        Ok(Clause::Subquery {
+            imports,
+            query,
+            batches,
+        })
+    }
+
+    /// `IN TRANSACTIONS [OF n ROWS] [ON ERROR FAIL|CONTINUE|BREAK] [REPORT STATUS AS s]`.
+    fn parse_batches(&mut self) -> Result<Batches, ParseError> {
+        self.expect_keyword("IN")?;
+        self.expect_keyword("TRANSACTIONS")?;
+        let (mut rows, mut on_error, mut status) = (None, None, None);
+        loop {
+            let at = self.current_span().0;
+            if rows.is_none() && self.eat_keyword("OF") {
+                rows = Some(self.parse_expr()?);
+                if !self.eat_keyword("ROW") {
+                    self.expect_keyword("ROWS")?;
+                }
+            } else if on_error.is_none() && self.check_keyword("ON") {
+                self.advance();
+                self.expect_keyword("ERROR")?;
+                on_error = Some(if self.eat_keyword("CONTINUE") {
+                    OnError::Continue
+                } else if self.eat_keyword("BREAK") {
+                    OnError::Break
+                } else {
+                    self.expect_keyword("FAIL")?;
+                    OnError::Fail
+                });
+            } else if status.is_none() && self.eat_keyword("REPORT") {
+                self.expect_keyword("STATUS")?;
+                self.expect_keyword("AS")?;
+                status = Some((at, self.expect_ident("a variable")?));
+            } else {
+                break;
+            }
+        }
+        let on_error = on_error.unwrap_or(OnError::Fail);
+        if let (OnError::Fail, Some((at, _))) = (on_error, &status) {
+            return Err(self.error_at(
+                *at,
+                "REPORT STATUS needs ON ERROR CONTINUE or ON ERROR BREAK",
+            ));
+        }
+        Ok(Batches {
+            rows,
+            on_error,
+            status: status.map(|(_, name)| name),
+        })
+    }
+
+    /// `FOREACH (x IN list | writes)`: `CALL (*) { UNWIND list AS x writes }`, which returns
+    /// nothing and so keeps the row.
+    pub(super) fn parse_foreach(&mut self) -> Result<Clause, ParseError> {
+        self.advance();
+        let query = self.deeper(|p| {
+            p.expect(Tok::LParen, "'('")?;
+            let var = p.expect_ident("a variable")?;
+            p.expect_keyword("IN")?;
+            let expr = p.parse_expr()?;
+            p.expect(Tok::Pipe, "'|'")?;
+            let mut clauses = vec![Clause::Unwind { expr, var }];
+            while !p.check(&Tok::RParen) {
+                let at = p.current_span().0;
+                let nested = p.check_keyword("FOREACH");
+                let clause = p.parse_clause()?;
+                if !nested && !clause.writes() {
+                    return Err(p.error_at(
+                        at,
+                        "FOREACH only takes CREATE, MERGE, SET, REMOVE, DELETE and FOREACH",
+                    ));
+                }
+                clauses.push(clause);
+            }
+            if clauses.len() == 1 {
+                return Err(p.error_here("expected a write in FOREACH"));
+            }
+            p.expect(Tok::RParen, "')'")?;
+            Ok(Query {
+                clauses,
+                unions: vec![],
+            })
+        })?;
+        Ok(Clause::Subquery {
+            imports: Imports::All,
+            query,
+            batches: None,
+        })
     }
 
     /// Whether the list at the cursor is `[pattern [WHERE expr] | expr]`: it starts as a pattern
@@ -180,23 +273,14 @@ impl Parser<'_> {
     }
 
     /// The clauses of a subquery up to its `}`: read clauses only.
-    fn parse_subquery_body(&mut self) -> Result<Query, ParseError> {
+    fn parse_reading_body(&mut self) -> Result<Query, ParseError> {
         let at = self.current_span().0;
         let query = self.parse_union()?;
-        let reads = query.all_clauses().all(|clause| {
-            matches!(
-                clause,
-                Clause::Match { .. }
-                    | Clause::Unwind { .. }
-                    | Clause::With(_)
-                    | Clause::Return(_)
-                    | Clause::Subquery { .. }
-            )
-        });
-        if !reads {
+        let other = |clause: &&Clause| clause.writes() || matches!(clause, Clause::Call { .. });
+        if query.deep_clauses().iter().any(other) {
             return Err(self.error_at(
                 at,
-                "a subquery only takes MATCH, UNWIND, WITH, RETURN and CALL { }: no writes and no procedures",
+                "EXISTS, COUNT and COLLECT only take MATCH, UNWIND, WITH, RETURN and CALL { }: no writes and no procedures",
             ));
         }
         Ok(query)

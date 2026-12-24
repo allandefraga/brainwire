@@ -723,6 +723,9 @@ fn worker(
                 if read_only {
                     transaction = transaction.read_only();
                 }
+                if autocommit {
+                    transaction = transaction.autocommit();
+                }
                 if let Some(deadline) = deadline {
                     transaction = transaction.with_deadline(deadline);
                     if let Err(err) = transaction.check_transaction_deadline() {

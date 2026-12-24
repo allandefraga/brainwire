@@ -362,7 +362,8 @@ impl<'a> Parser<'a> {
             }
             "CALL" => self.parse_call(),
             "SHOW" => self.parse_show_indexes(),
-            "FOREACH" | "LOAD" | "USE" | "EXPLAIN" | "PROFILE" => {
+            "FOREACH" => self.parse_foreach(),
+            "LOAD" | "USE" | "EXPLAIN" | "PROFILE" => {
                 Err(self.error_here(format!("not supported yet: {}", kw.to_ascii_uppercase())))
             }
             _ => Err(self.error_here(EXPECTED_CLAUSE)),

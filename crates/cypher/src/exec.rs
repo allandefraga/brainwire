@@ -552,6 +552,8 @@ pub struct QueryTransaction<'db> {
     cancellation: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Opened for reading only.
     read_only: bool,
+    /// The transaction of one query sent without BEGIN: it may commit in batches.
+    autocommit: bool,
     /// No RUN executed yet.
     fresh: bool,
     /// Names the text of the current RUN among the heavy ones.
@@ -602,6 +604,7 @@ impl<'db> QueryTransaction<'db> {
             attachments: None,
             cancellation: None,
             read_only: false,
+            autocommit: false,
             fresh: true,
             text: 0,
             kind: "r",
@@ -705,6 +708,13 @@ impl<'db> QueryTransaction<'db> {
         if let Some(reservation) = &self.reservation {
             reservation.watch_client(gone);
         }
+    }
+
+    /// This is the implicit transaction of a single query, so `CALL { } IN TRANSACTIONS` may
+    /// commit parts of it.
+    pub fn autocommit(mut self) -> Self {
+        self.autocommit = true;
+        self
     }
 
     /// This transaction only reads. Any RUN of it that must give its memory to others starts
@@ -1124,16 +1134,9 @@ impl<'db> QueryTransaction<'db> {
             ));
         }
         if self.wrote
-            || query.clauses.iter().any(|clause| {
-                matches!(
-                    clause,
-                    Clause::Create(_)
-                        | Clause::Merge { .. }
-                        | Clause::Set(_)
-                        | Clause::Remove(_)
-                        | Clause::Delete { .. }
-                        | Clause::Call { .. }
-                ) && !matches!(clause, Clause::Call { name, .. } if name == "db.checkpoint")
+            || query.deep_clauses().iter().any(|clause| {
+                clause.writes()
+                    || matches!(clause, Clause::Call { name, .. } if name != "db.checkpoint")
             })
         {
             return Err(ExecError::Semantic(
@@ -1170,15 +1173,28 @@ impl<'db> QueryTransaction<'db> {
         self.ran = true;
         if self.identified_write
             && query
-                .clauses
+                .deep_clauses()
                 .iter()
-                .chain(query.unions.iter().flat_map(|(_, part)| part))
                 .any(|clause| matches!(clause, Clause::Call { .. }))
         {
             self.fail();
             return Err(ExecError::Forbidden(
                 "procedures are unavailable in identified transactions; execute transactional Cypher only",
             ));
+        }
+        let batched = |clause: &&Clause| matches!(clause, Clause::Subquery { batches, .. } if batches.is_some());
+        if !explain && query.deep_clauses().iter().any(batched) {
+            let refusal = if !self.autocommit {
+                Some("CALL { } IN TRANSACTIONS commits as it goes: send it alone, outside an explicit or managed transaction")
+            } else if self.replicated_mode || self.identified_write || self.visibility.is_some() {
+                Some("CALL { } IN TRANSACTIONS needs an unrestricted transaction of a standalone server")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                self.fail();
+                return Err(ExecError::Forbidden(refusal));
+            }
         }
         self.kind = kind(query);
         if let Err(error) = self.checkpoint_preconditions(query) {
@@ -1254,20 +1270,10 @@ impl<'db> QueryTransaction<'db> {
             && !self.wrote
             && run.is_none()
             && !explain
-            && query
-                .clauses
+            && !query
+                .deep_clauses()
                 .iter()
-                .chain(query.unions.iter().flat_map(|(_, part)| part))
-                .all(|clause| {
-                    matches!(
-                        clause,
-                        Clause::Match { .. }
-                            | Clause::Unwind { .. }
-                            | Clause::With(_)
-                            | Clause::Return(_)
-                            | Clause::Subquery { .. }
-                    )
-                });
+                .any(|clause| clause.writes() || matches!(clause, Clause::Call { .. }));
         let reservation = self.reservation.clone().expect("active transaction");
         reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
         let until = std::time::Instant::now() + reservation.patience();
@@ -1608,7 +1614,7 @@ pub fn execute_with_limits(
     // Preserve syntax-error precedence over catalog loading for this API.
     let source_bytes = query.len();
     let query = parse(query)?;
-    let mut transaction = QueryTransaction::begin_with_limits(db, limits)?;
+    let mut transaction = QueryTransaction::begin_with_limits(db, limits)?.autocommit();
     let output = transaction.run_parsed(&query, params, source_bytes)?;
     transaction.commit()?;
     Ok(output)
@@ -1652,27 +1658,18 @@ fn finish_rows(
 }
 
 fn mutates(clause: &Clause) -> bool {
-    matches!(
-        clause,
-        Clause::Create(_)
-            | Clause::Merge { .. }
-            | Clause::Set(_)
-            | Clause::Remove(_)
-            | Clause::Delete { .. }
-    ) || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+    clause.writes()
+        || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
 }
 
 /// The Bolt query type.
 fn kind(query: &Query) -> &'static str {
-    let mut clauses = query
-        .clauses
-        .iter()
-        .chain(query.unions.iter().flat_map(|(_, part)| part));
-    if clauses.clone().any(
+    let clauses = query.deep_clauses();
+    if clauses.iter().any(
         |clause| matches!(clause, Clause::Call { name, .. } if plan::is_admin_call(name) || name == "db.checkpoint"),
     ) {
         "s"
-    } else if !clauses.any(mutates) {
+    } else if !clauses.into_iter().any(mutates) {
         "r"
     } else if matches!(query.clauses.last(), Some(Clause::Return(_))) {
         "rw"
@@ -1699,22 +1696,19 @@ fn execute_clauses_with<T: FromOutput>(
     ),
     finish: impl FnOnce(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
 ) -> Result<(T, bool), ExecError> {
-    let clauses = query
-        .clauses
-        .iter()
-        .chain(query.unions.iter().flat_map(|(_, part)| part));
-    if visibility.is_some() && clauses.clone().any(mutates) {
+    let clauses = query.deep_clauses();
+    if visibility.is_some() && clauses.iter().copied().any(mutates) {
         return Err(ExecError::Forbidden(
             "read visibility transactions cannot mutate the graph or ACL metadata",
         ));
     }
     // Keep procedure-level metadata restrictions even when row visibility is open.
     let calls_procedure = clauses
-        .clone()
+        .iter()
         .any(|clause| matches!(clause, Clause::Call { .. }));
     // `db.labels()` / `db.relationshipTypes()` / `db.schema()` also list the readable attached
     // graphs' names.
-    let lists_names = clauses.clone().any(|clause| {
+    let lists_names = clauses.iter().any(|clause| {
         matches!(clause, Clause::Call { name, .. }
             if name == "db.labels" || name == "db.relationshipTypes" || name == "db.schema")
     });
