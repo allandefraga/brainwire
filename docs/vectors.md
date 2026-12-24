@@ -118,7 +118,8 @@ are not changed.
 
 ## Numbers
 
-**The scan is exact, so its latency grows in proportion to the vectors of the label.**
+**A search visits every vector of the label, so its latency grows in proportion to them.** It ranks
+one-byte codes first and scores the best candidates exactly, which is why the recall is about 1.
 
 These numbers are provisional: the machine (Apple M5, 10 cores) was busy with other work and
 short of memory, so the latencies are too high and vary a lot. Recall is not affected.
@@ -131,9 +132,19 @@ and 4 GB.
 | 250,000 | 1.000 | 50 ms | 147 ms | 15 ms | 135 |
 | 500,000 | 1.000 | 72 ms | 229 ms | 44 ms | 114 |
 | 750,000 | 1.000 | 89 ms | 207 ms | 56 ms | 77 |
+| 1,000,000 | 0.999 | 120 ms | 415 ms | 70 ms | 10 to 31 |
 
-On that busy machine the p50 passed 100 ms at about 850,000 vectors. Where it does on a quiet
-one, and **one million vectors, are not measured yet**.
+The p50 passes 100 ms at about 850,000 vectors here. A quiet machine is not measured yet.
+
+One million vectors, one system at a time, on the same kind of data:
+
+| 1,000,000 vectors | recall@10 | p50 | p95 | best | process memory | on disk |
+|---|---|---|---|---|---|---|
+| Brainwire | 0.999 | 120 ms | 415 ms | 70 ms | 447 MiB | 4.2 GiB |
+| Qdrant 1.19.1, int8, `ef = 200` | 0.960 | 44 ms | 161 ms | 10 ms | 1,048 MiB | 3.7 GiB |
+
+The load average was 10 to 31 for Brainwire and about 53 for Qdrant, so Qdrant's latency on a
+quiet machine is better than this one. Past a million vectors, use an approximate index.
 
 Beside approximate indexes, at 100,000 vectors and a load average of 100 to 120:
 

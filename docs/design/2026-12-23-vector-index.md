@@ -120,7 +120,7 @@ this one follows the relationship index because a stale vector index would be si
 The cost is linear in the vectors of the label: it is a read of `788 bytes × vectors`. See the
 numbers in [docs/vectors.md](../vectors.md#numbers). It stops being enough when:
 
-1. the label has about a million vectors or more (the exact size is still to be measured), or the codes do not fit in the memory of the
+1. the label has about a million vectors or more (p50 120 ms there), or the codes do not fit in the memory of the
    machine (then every query reads them from disk);
 2. many searches run at the same time: each one uses up to 8 cores.
 
