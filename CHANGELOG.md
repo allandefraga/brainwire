@@ -41,6 +41,11 @@
   CPUs they need, up to half of them. With no short statement around it runs at full speed. The
   time it steps aside does not count in `server.query_timeout_ms`. See
   [short and long queries](docs/limits.md#short-and-long-queries).
+- **An agent can explore a graph it does not know.** The [MCP server](docs/agent-mcp.md) gains
+  `brainwire_schema`, `brainwire_search` and, with `--allow-cypher`, `brainwire_cypher`: read-only,
+  bounded, under the reader's permissions, with the server's message when the query is wrong.
+- **A read-mode transaction no longer creates or drops graphs.** `CREATE DATABASE` and
+  `DROP DATABASE` ran in one when the user was an administrator; they are now refused like any write.
 - **Many graphs on a host with the usual limit of 1,024 open files.** The server stopped at the 58th
   graph there, though the system allowed more. It now raises its own limit to the most the system
   allows, and warns at the start when that is low. A `CREATE DATABASE` that failed half way no longer

@@ -938,7 +938,7 @@ fn worker(
                                         break;
                                     }
                                     if let Some(result) = graph_ddl::call(
-                                        &query, &access, restricted, &databases, name,
+                                        &query, &access, restricted, !read_only, &databases, name,
                                     )
                                     .or_else(|| {
                                         online_admin::call(
@@ -3392,6 +3392,8 @@ mod tests {
         for query in [
             "MERGE (n:Customer {entity_id:'read-write'})",
             "CALL db.setNodeAcl({label:'Customer',entityId:'read-write',allow:['user']}) YIELD updated RETURN updated",
+            "CREATE DATABASE another",
+            "DROP DATABASE another IF EXISTS",
         ] {
             engine.begin_read_only(None).unwrap();
             assert_eq!(

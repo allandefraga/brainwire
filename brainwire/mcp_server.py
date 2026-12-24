@@ -39,7 +39,32 @@ def _read(operation, *args, **kwargs):
         return _error("read_failed")
 
 
-def create_server(graph):
+# The caller wrote the query, and needs to know what is wrong with it.
+_QUERY_ERRORS = {"SyntaxError", "SemanticError", "NotSupported", "ParameterMissing",
+                 "ArgumentError", "TypeError", "ProcedureNotFound", "IndexNotFound"}
+
+
+def _query(operation, *args, **kwargs):
+    """As `_read`, with the server's words when the query itself is wrong."""
+    seen = []
+
+    def watched():
+        try:
+            return operation(*args, **kwargs)
+        except Exception as error:
+            seen.append(error)
+            raise
+
+    result = _read(watched)
+    code = getattr(seen[0], "code", None) if seen else None
+    if isinstance(code, str) and code.startswith("Neo.ClientError.") \
+            and code.rsplit(".", 1)[-1] in _QUERY_ERRORS:
+        result = _error("invalid_query")
+        result["error"]["message"] = str(getattr(seen[0], "message", ""))[:1000]
+    return result
+
+
+def create_server(graph, cypher=False):
     """Build tools; the caller owns the connected graph and its credentials."""
     try:
         from mcp.server import MCPServer
@@ -55,6 +80,26 @@ def create_server(graph):
     annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                   idempotent_hint=True, open_world_hint=True)
     context = ContextClient(graph)
+
+    @server.tool(annotations=annotations)
+    def brainwire_schema(label: str | None = None, max_bytes: int = 65536) -> dict:
+        """Start here: the labels, properties, descriptions, relationships and search indexes you
+        can read. Pass a label for that type alone and the properties found in its records."""
+        return _read(context.schema, label=label, max_bytes=max_bytes)
+
+    @server.tool(annotations=annotations)
+    def brainwire_search(index: str, text: str, limit: int = 20, max_bytes: int = 65536) -> dict:
+        """Find records by words, best match first, in a full-text index named by brainwire_schema."""
+        return _query(context.search, index, text, limit=limit, max_bytes=max_bytes)
+
+    if cypher:
+        @server.tool(annotations=annotations)
+        def brainwire_cypher(query: str, parameters: dict | None = None, limit: int = 20,
+                             max_bytes: int = 65536) -> dict:
+            """Run one read-only Cypher query over the types in brainwire_schema. Each node has one
+            label and the key entity_id. Return properties, not whole paths, and pass values as
+            $parameters. An invalid_query error says what to correct."""
+            return _query(context.query, query, parameters, limit=limit, max_bytes=max_bytes)
 
     @server.tool(annotations=annotations)
     def brainwire_nodes(label: str, entity_ids: list[str], properties: list[str] = (),
@@ -150,6 +195,8 @@ def main(argv=None):
     parser.add_argument("--uri", default="bolt://127.0.0.1:7687")
     parser.add_argument("--database", required=True)
     parser.add_argument("--auth-file", default=os.environ.get("BRAINWIRE_BOLT_AUTH_FILE"))
+    parser.add_argument("--allow-cypher", action="store_true",
+                        help="add a tool that runs read-only Cypher written by the agent")
     parser.add_argument("--tls-ca", help="PEM CA file for a verified bolt:// connection")
     args = parser.parse_args(argv)
     try:
@@ -164,7 +211,7 @@ def main(argv=None):
         with connect(uri, args.database, auth=auth, connection_timeout=5,
                      connection_acquisition_timeout=5, max_connection_pool_size=4,
                      max_transaction_retry_time=0, **options) as graph:
-            create_server(graph).run(transport="stdio")
+            create_server(graph, args.allow_cypher).run(transport="stdio")
     except KeyboardInterrupt:
         return 0
     except Exception:

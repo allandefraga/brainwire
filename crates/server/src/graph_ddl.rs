@@ -63,11 +63,13 @@ fn parse(query: &str) -> Option<Result<Ddl, String>> {
 }
 
 /// `None` when `query` is none of these statements; otherwise its result. `graph` is the
-/// session's database, `restricted` a transaction that reads for a caller.
+/// session's database, `restricted` a transaction that reads for a caller, `write` false in a
+/// read-mode transaction, which changes nothing whoever asks.
 pub(super) fn call(
     query: &str,
     access: &AccessContext,
     restricted: bool,
+    write: bool,
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
@@ -78,6 +80,7 @@ pub(super) fn call(
     // Creating or dropping takes an instance admin who may also write to that name.
     let may = |name: &str| {
         !restricted
+            && write
             && graph_access(access, name).is_ok_and(|granted| granted.write)
             && super::online_admin::is_admin(access)
     };

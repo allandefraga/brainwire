@@ -48,10 +48,19 @@ confiável.
 
 | Ferramenta | O que faz |
 | --- | --- |
+| `brainwire_schema` | Comece aqui. Labels, propriedades, descrições, relações e índices de texto que o leitor pode ver. Com um `label`, só aquele tipo e as propriedades que os 100 primeiros registros visíveis têm. Um esquema grande demais volta como lista de labels. |
+| `brainwire_search` | Busca por palavras em um índice full-text, melhor resultado primeiro. |
+| `brainwire_cypher` | Roda uma consulta Cypher só de leitura. Existe apenas com `--allow-cypher`. |
 | `brainwire_nodes` | Lê nós visíveis por label e IDs explícitos. |
 | `brainwire_search_text` | Filtra até 100 IDs explícitos por um trecho de texto em um campo, sem diferenciar maiúsculas. |
 | `brainwire_neighbors` | Lê vizinhos visíveis por um tipo de relação explícito. |
 | `brainwire_evidence` | Lê registros visíveis e campos de fonte indicados na consulta. |
+
+Com `--allow-cypher` em `args`, o agente pode escrever a própria consulta. Ela roda em uma
+transação de leitura: o servidor recusa escrita, mudança de índice e `CREATE DATABASE`, mesmo que
+a credencial permita, e o leitor só vê o que já podia ver. A resposta traz até `limit` linhas (no
+máximo 100) e avisa em `truncated` quando sobrou resultado. Um erro na consulta volta como
+`invalid_query`, com a mensagem do servidor, para o agente corrigir.
 
 Por exemplo, chame `brainwire_search_text` com estes argumentos para encontrar
 uma decisão conhecida cujo título contenha "retry":
@@ -60,13 +69,13 @@ uma decisão conhecida cujo título contenha "retry":
 {"label":"Decision","text":"retry","field":"title","entity_ids":["decision-retry"],"properties":["title"]}
 ```
 
-A busca usa as mesmas permissões do leitor e limites de contexto das outras
+Essa ferramenta usa as mesmas permissões do leitor e limites de contexto das outras
 ferramentas. Ela só retorna correspondências dos IDs informados, mas o plano da
 consulta pode percorrer mais registros. Não ordena por relevância e não usa
 índice full-text.
 
-O adaptador não oferece Cypher arbitrário, escrita, administração, busca vetorial
-nativa ou chamadas automáticas a modelos. Por padrão, retorna até 20 registros e
+O adaptador não oferece escrita, administração ou chamadas automáticas a modelos, e não
+transforma texto em vetor. Por padrão, retorna até 20 registros e
 64 KiB de contexto serializado; o máximo é 100 registros e 1 MiB. O protocolo MCP
 pode acrescentar bytes ao resultado. Esses limites não garantem teto de memória
 do servidor ou do cliente, nem prazo de resposta. Configure separadamente os
