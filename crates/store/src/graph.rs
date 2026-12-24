@@ -3308,10 +3308,17 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
         crate::relationship_index::check(&txn, catalog).map_err(|e| err(&e))?;
     }
     let ready = scalar_indexes_ready(&txn).map_err(|e| err(&e))?;
-    // One thread per family: each reads all of it and looks its records up in the others.
+    // One thread per family, each reading it in storage order. A record and its mirror in another
+    // family are compared by sum, because a lookup for each takes hours on a large graph. Sums
+    // that differ send the check through again, with the lookups, to name the record.
     let catalog = catalog.as_ref();
-    let keys = |txn: &Txn| {
+    let keys = |txn: &Txn, find: bool| {
+        let mut sum = Sum::default();
         check_each(txn, Cf::Pk, |key, value| {
+            if !find {
+                sum.add(&[key, value]);
+                return Ok(());
+            }
             let mut input = key;
             let entity_id = String::from_utf8(get_bytes(&mut input).map_err(|e| err(&e))?)
                 .map_err(|e| err(&e))?;
@@ -3326,8 +3333,11 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             }
             Ok(())
         })
+        .map(|()| sum)
     };
-    let nodes = |txn: &Txn| {
+    let nodes = |txn: &Txn, find: bool| {
+        let (mut sum, mut indexed) = (Sum::default(), Sum::default());
+        let mut counter = None;
         check_each(txn, Cf::Node, |key, value| {
             let id = node_id_value(key).map_err(|e| err(&e))?;
             let (entity_id, row) = decode_node(value).map_err(|e| err(&e))?;
@@ -3347,7 +3357,9 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                         let prefix = index_field_prefix(ty.id, field);
                         let extended = ty.index_extended(field);
                         for key in index_keys(&prefix, &row, ty, field, id, extended) {
-                            if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
+                            if !find {
+                                indexed.add(&[&key]);
+                            } else if txn.get(Cf::Idx, &key).map_err(|e| err(&e))?.is_none() {
                                 return Err(format!(
                                     "missing index entry for {}.{field} node {id:?}",
                                     ty.label
@@ -3357,18 +3369,25 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                     }
                 }
             }
-            let pk = txn
-                .get(Cf::Pk, &pk_key(&entity_id, id.type_id()))
-                .map_err(|e| err(&e))?;
-            if pk.as_deref() != Some(&id.0.to_be_bytes()[..]) {
+            let pk = pk_key(&entity_id, id.type_id());
+            if !find {
+                sum.add(&[&pk, &id.0.to_be_bytes()]);
+            } else if txn.get(Cf::Pk, &pk).map_err(|e| err(&e))?.as_deref()
+                != Some(&id.0.to_be_bytes()[..])
+            {
                 return Err(format!("node {id:?} has no matching pk"));
             }
-            let counter = txn
+            if let Some((ty, end)) = counter {
+                if ty == id.type_id() && id.seq() < end {
+                    return Ok(());
+                }
+            }
+            let bytes = txn
                 .get(Cf::Meta, &crate::alloc::node_counter_key(id.type_id()))
                 .map_err(|e| err(&e))?
                 .ok_or(format!("no id counter for type {:?}", id.type_id()))?;
             let end = u64::from_be_bytes(
-                counter
+                bytes
                     .as_slice()
                     .try_into()
                     .map_err(|_| "bad counter".to_string())?,
@@ -3376,16 +3395,23 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             if id.seq() >= end {
                 return Err(format!("node {id:?} is above its counter {end}"));
             }
+            counter = Some((id.type_id(), end));
             Ok(())
         })
+        .map(|()| (sum, indexed))
     };
-    let entries = |txn: &Txn| {
+    let entries = |txn: &Txn, find: bool| {
+        let mut sum = Sum::default();
         if ready {
             if let Some(catalog) = catalog {
                 for ty in &catalog.node_types {
                     for field in ty.indexed.iter().filter(|f| ty.index_online(f)) {
                         let prefix = index_field_prefix(ty.id, field);
                         txn.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
+                            if !find {
+                                sum.add(&[key]);
+                                return Ok(());
+                            }
                             let bad = || {
                                 StoreError::Corrupt(format!(
                                     "stale index entry for {}.{field}",
@@ -3419,8 +3445,10 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             Ok(())
         })
         .map_err(|e| err(&e))
+        .map(|()| sum)
     };
-    let edges = |txn: &Txn, cf: Cf, mirror: Cf| {
+    let edges = |txn: &Txn, cf: Cf, mirror: Cf, find: bool| {
+        let mut sum = Sum::default();
         let mut checked = None;
         check_each(txn, cf, |key, value| {
             let (a, ty, b, id) = decode_edge_key(key).map_err(|e| err(&e))?;
@@ -3449,7 +3477,12 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
                 ));
             }
             checked = Some(a);
-            if txn
+            if !find {
+                match cf {
+                    Cf::Out => sum.add(&[key]),
+                    _ => sum.add(&[&edge_key(b, ty, a, id)]),
+                }
+            } else if txn
                 .get(mirror, &edge_key(b, ty, a, id))
                 .map_err(|e| err(&e))?
                 .is_none()
@@ -3461,19 +3494,44 @@ pub fn check_invariants(db: &Database) -> Result<(), String> {
             }
             Ok(())
         })
+        .map(|()| sum)
     };
-    std::thread::scope(|scope| {
-        let passes = [
-            scope.spawn(|| keys(&db.begin())),
-            scope.spawn(|| nodes(&db.begin())),
-            scope.spawn(|| entries(&db.begin())),
-            scope.spawn(|| edges(&db.begin(), Cf::Out, Cf::In)),
-            scope.spawn(|| edges(&db.begin(), Cf::In, Cf::Out)),
-        ];
-        passes
-            .into_iter()
-            .try_for_each(|pass| pass.join().map_err(|_| "a check pass crashed".to_owned())?)
-    })
+    let agree = |find: bool| -> Result<bool, String> {
+        std::thread::scope(|scope| {
+            let keys = scope.spawn(move || keys(&db.begin(), find));
+            let nodes = scope.spawn(move || nodes(&db.begin(), find));
+            let entries = scope.spawn(move || entries(&db.begin(), find));
+            let out = scope.spawn(move || edges(&db.begin(), Cf::Out, Cf::In, find));
+            let into = scope.spawn(move || edges(&db.begin(), Cf::In, Cf::Out, find));
+            let crashed = |_| "a check pass crashed".to_owned();
+            let keys = keys.join().map_err(crashed)??;
+            let (nodes, indexed) = nodes.join().map_err(crashed)??;
+            let entries = entries.join().map_err(crashed)??;
+            let (out, into) = (out.join(), into.join());
+            let (out, into) = (out.map_err(crashed)??, into.map_err(crashed)??);
+            Ok(keys == nodes && indexed == entries && out == into)
+        })
+    };
+    if !agree(false)? {
+        agree(true)?;
+    }
+    Ok(())
+}
+
+/// The same for the same records in any order.
+#[derive(Default, PartialEq)]
+struct Sum(u128);
+impl Sum {
+    fn add(&mut self, record: &[&[u8]]) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let half = |seed: u8| {
+            let mut hasher = DefaultHasher::new();
+            seed.hash(&mut hasher);
+            record.hash(&mut hasher);
+            u128::from(hasher.finish())
+        };
+        self.0 = self.0.wrapping_add(half(0) << 64 | half(1));
+    }
 }
 
 /// Streams a family, so a check needs no memory for the graph it reads.
@@ -5789,6 +5847,65 @@ mod tests {
         t.commit().unwrap();
         let err = check_invariants(&db).unwrap_err();
         assert!(err.contains("missing node"), "unexpected message: {err}");
+    }
+
+    /// One record gone from any family is found, and named.
+    #[test]
+    fn check_invariants_finds_the_record_missing_from_each_family() {
+        for (cf, message) in [
+            (Cf::Pk, "has no matching pk"),
+            (Cf::Node, "missing"),
+            (Cf::Idx, "missing index entry"),
+            (Cf::Out, "has no mirror in out"),
+            (Cf::In, "has no mirror in in"),
+        ] {
+            let (_d, _r, db, cat) = setup();
+            let props = BTreeMap::from([("segment".into(), Value::Str("doc-1".into()))]);
+            let mut t = db.begin();
+            let c = merge_node(&mut t, &cat, "Customer", "c:1", &props).unwrap();
+            let k = merge_node(&mut t, &cat, "Company", "k:1", &BTreeMap::new()).unwrap();
+            merge_edge(&mut t, &cat, c, "WORKS_AT", k, &BTreeMap::new()).unwrap();
+            t.commit().unwrap();
+            check_invariants(&db).unwrap();
+            let mut t = db.begin();
+            let mut key = None;
+            t.visit_prefix::<StoreError>(cf, &[], |found, _| {
+                key.get_or_insert(found.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            t.delete(cf, key.unwrap());
+            t.commit().unwrap();
+            let err = check_invariants(&db).unwrap_err();
+            assert!(err.contains(message), "{}: {err}", cf.name());
+        }
+    }
+
+    #[test]
+    fn check_invariants_catches_a_stale_index_entry() {
+        let (_d, _r, db, cat) = setup();
+        let props = BTreeMap::from([("segment".into(), Value::Str("doc-1".into()))]);
+        let mut t = db.begin();
+        let c = merge_node(&mut t, &cat, "Customer", "c:1", &props).unwrap();
+        t.commit().unwrap();
+        let ty = cat.node_type("Customer").unwrap();
+        let prefix = index_field_prefix(ty.id, "segment");
+        let mut entry = None;
+        let mut t = db.begin();
+        t.visit_prefix::<StoreError>(Cf::Idx, &prefix, |key, _| {
+            entry = Some(key.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        // The same value for a node that does not exist.
+        let mut stale = entry.unwrap();
+        let ghost = NodeId::new(0, ty.id, c.seq() + 7).unwrap();
+        let at = stale.len() - 8;
+        stale[at..].copy_from_slice(&ghost.0.to_be_bytes());
+        t.put(Cf::Idx, stale, Vec::new());
+        t.commit().unwrap();
+        let err = check_invariants(&db).unwrap_err();
+        assert!(err.contains("stale index entry"), "{err}");
     }
 
     #[test]
