@@ -19,9 +19,9 @@ use rocksdb::{BlockBasedOptions, Cache, DBCompressionType, IngestExternalFileOpt
 use crate::bulk::{injected, BulkError};
 use crate::db::StoreError;
 
-/// Families the loader writes, in ingest order, then the two logs of repeated rows,
-/// which stay in the scratch directory.
-pub(crate) const RUN_FAMILIES: [&str; 10] = [
+/// Families the loader writes, in ingest order, then what stays in the scratch
+/// directory: the two logs of repeated rows, and the identity of each keyed relationship.
+pub(crate) const RUN_FAMILIES: [&str; 11] = [
     "node",
     "pk",
     "acl",
@@ -32,6 +32,7 @@ pub(crate) const RUN_FAMILIES: [&str; 10] = [
     crate::db::VECTOR_INDEX_FAMILY,
     "repeated-nodes",
     "repeated-edges",
+    "merge-keys",
 ];
 pub(crate) const NODE: usize = 0;
 pub(crate) const PK: usize = 1;
@@ -43,6 +44,7 @@ pub(crate) const RELATIONSHIP_IDX: usize = 6;
 pub(crate) const VECTOR_IDX: usize = 7;
 pub(crate) const REPEATED_NODES: usize = 8;
 pub(crate) const REPEATED_EDGES: usize = 9;
+pub(crate) const MERGE_KEYS: usize = 10;
 /// Families of the store itself: the first of `RUN_FAMILIES`.
 pub(crate) const INGESTED: usize = 8;
 
@@ -52,7 +54,9 @@ pub(crate) const CHUNK: usize = 16 << 20;
 /// holds land in L0, where 40 files slow writers down.
 const MAX_FILES: usize = 32;
 /// Smallest size a merge gives its files.
-const MIN_FILE: u64 = if cfg!(test) { 1 << 10 } else { 128 << 20 };
+const MIN_FILE: u64 = if cfg!(test) { 16 << 10 } else { 128 << 20 };
+/// Files a scratch store keeps open, and a merge reads at once.
+const OPEN_FILES: usize = if cfg!(test) { 64 } else { 512 };
 /// One key in this many is kept in memory, to cut a merge into parts of similar size.
 const SAMPLE: u64 = if cfg!(test) { 32 } else { 1 << 16 };
 /// Entries that make one more merge thread worth it.
@@ -100,7 +104,7 @@ fn type_of(family: usize, key: &[u8]) -> u16 {
             .map_or(0, |b| u16::from_be_bytes(b.try_into().expect("two bytes")))
     };
     match family {
-        OUT | IN => at(8..10),
+        OUT | IN | MERGE_KEYS => at(8..10),
         PK => at(key.len().saturating_sub(2)..key.len()),
         _ => 0,
     }
@@ -175,6 +179,8 @@ struct Sink<'a> {
     family: usize,
     opts: &'a Options,
     limit: u64,
+    /// Count the entries, write nothing.
+    count_only: bool,
     open: Option<(rocksdb::SstFileWriter<'a>, SstFile)>,
     run: Run,
 }
@@ -186,12 +192,17 @@ impl<'a> Sink<'a> {
             family,
             opts,
             limit,
+            count_only: false,
             open: None,
             run: Run::default(),
         }
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), BulkError> {
+        *self.run.types.entry(type_of(self.family, key)).or_default() += 1;
+        if self.count_only {
+            return Ok(());
+        }
         let full = self.open.as_ref().is_some_and(|(writer, file)| {
             (file.entries.is_multiple_of(1024) && writer.file_size() >= self.limit)
                 // Rows of a label arrive in id order: files of one label each keep the
@@ -226,7 +237,6 @@ impl<'a> Sink<'a> {
         if file.entries.is_multiple_of(SAMPLE) {
             file.samples.push(key.to_vec());
         }
-        *self.run.types.entry(type_of(self.family, key)).or_default() += 1;
         Ok(())
     }
 
@@ -351,14 +361,7 @@ impl Sorter {
         Ok(())
     }
 
-    /// Whether files of different runs share a part of the key space.
-    fn overlaps(&self) -> bool {
-        let mut files: Vec<_> = self.runs.iter().flat_map(|r| &r.files).collect();
-        files.sort_unstable_by(|a, b| a.first.cmp(&b.first));
-        files.windows(2).any(|w| w[0].last >= w[1].first)
-    }
-
-    /// Merges the runs of one tier once there are `fan` of them, so the number of runs a
+    /// Makes one run of the runs of a tier once there are `fan` of them, so the number of runs a
     /// merge reads at once, and with it its memory, stays bounded.
     pub(crate) fn compact(
         &mut self,
@@ -368,13 +371,16 @@ impl Sorter {
     ) -> Result<(), BulkError> {
         let mut tier = 0;
         while self.runs.iter().any(|r| r.tier >= tier) {
-            if self.runs.iter().filter(|r| r.tier == tier).count() >= fan && self.overlaps() {
+            if self.runs.iter().filter(|r| r.tier == tier).count() >= fan {
                 let (due, kept) = std::mem::take(&mut self.runs)
                     .into_iter()
                     .partition(|r| r.tier == tier);
                 self.runs = kept;
-                self.runs
-                    .push(merge(scratch, self.family, due, room, duplicate)?);
+                let run = match overlap(&due) {
+                    true => merge(scratch, self.family, due, room, true, duplicate)?,
+                    false => join(due),
+                };
+                self.runs.push(run);
             }
             tier += 1;
         }
@@ -388,22 +394,36 @@ impl Sorter {
         room: usize,
         duplicate: &dyn Fn(u16) -> BulkError,
     ) -> Result<Run, BulkError> {
-        let files: usize = self.runs.iter().map(|r| r.files.len()).sum();
-        // A label that held nothing has a part of `node` and `acl` to itself: any number
-        // of files goes straight to the last level.
-        let few = files <= MAX_FILES || matches!(self.family, NODE | ACL);
-        let settled = self.runs.len() < 2 || (few && !self.overlaps());
         let runs = std::mem::take(&mut self.runs);
-        if !settled {
-            return merge(scratch, self.family, runs, room, duplicate);
+        let files = runs.iter().map(|r| r.files.len()).sum::<usize>();
+        let bytes = runs.iter().map(Run::bytes).sum::<u64>();
+        // A label that held nothing has a part of `node` and `acl` to itself: its files go
+        // straight to the last level, as many as it takes, but not small ones: the store
+        // keeps every file open.
+        let few = files <= MAX_FILES
+            || (matches!(self.family, NODE | ACL) && bytes / files as u64 >= MIN_FILE / 2);
+        if few && !overlap(&runs) {
+            return Ok(join(runs));
         }
-        let mut whole = Run::default();
-        for run in runs {
-            add_types(&mut whole.types, &run.types);
-            whole.files.extend(run.files);
+        merge(scratch, self.family, runs, room, true, duplicate)
+    }
+
+    /// Only looks for a key in two runs, and removes them.
+    pub(crate) fn check(
+        &mut self,
+        scratch: &Scratch,
+        room: usize,
+        duplicate: &dyn Fn(u16) -> BulkError,
+    ) -> Result<(), BulkError> {
+        let runs = std::mem::take(&mut self.runs);
+        if overlap(&runs) {
+            merge(scratch, self.family, runs, room, false, duplicate)?;
+            return Ok(());
         }
-        whole.files.sort_unstable_by(|a, b| a.first.cmp(&b.first));
-        Ok(whole)
+        for file in runs.iter().flat_map(|r| &r.files) {
+            let _ = std::fs::remove_file(&file.path);
+        }
+        Ok(())
     }
 
     /// Hands every entry to `each` in key order, holding at most about `room` bytes.
@@ -433,6 +453,45 @@ impl Sorter {
         close(db, &dir);
         Ok(())
     }
+}
+
+/// Whether files of different runs share a part of the key space.
+fn overlap(runs: &[Run]) -> bool {
+    let mut files: Vec<_> = runs.iter().flat_map(|r| &r.files).collect();
+    files.sort_unstable_by(|a, b| a.first.cmp(&b.first));
+    files.windows(2).any(|w| w[0].last >= w[1].first)
+}
+
+/// Runs that do not overlap are one run as they are.
+fn join(runs: Vec<Run>) -> Run {
+    let mut whole = Run::default();
+    for run in runs {
+        whole.tier = whole.tier.max(run.tier + 1);
+        add_types(&mut whole.types, &run.types);
+        whole.files.extend(run.files);
+    }
+    whole.files.sort_unstable_by(|a, b| a.first.cmp(&b.first));
+    whole
+}
+
+/// Runs `jobs` on a thread each and waits for them all. A thread that cannot start, or that
+/// panics, is an error: the caller took the rows its jobs work on.
+pub(crate) fn side_by_side<T: Send>(
+    jobs: impl Iterator<Item = impl FnOnce() -> Result<T, BulkError> + Send>,
+) -> Result<Vec<T>, BulkError> {
+    std::thread::scope(|s| {
+        let start = |job| std::thread::Builder::new().spawn_scoped(s, job);
+        let threads: Vec<_> = jobs.map(start).collect();
+        let ended: Vec<_> = threads.into_iter().map(|t| t.map(|t| t.join())).collect();
+        ended
+            .into_iter()
+            .map(|thread| match thread {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(corrupt("a thread of the bulk load panicked")),
+                Err(e) => Err(corrupt(&format!("cannot start a thread: {e}"))),
+            })
+            .collect()
+    })
 }
 
 fn corrupt(what: &str) -> BulkError {
@@ -465,6 +524,7 @@ pub(crate) fn open_runs(dir: &Path, mut runs: Vec<Run>) -> Result<rocksdb::DB, B
     opts.set_level_compaction_dynamic_level_bytes(false);
     opts.set_num_levels(runs.len() as i32 + 2);
     opts.set_keep_log_file_num(1);
+    opts.set_max_open_files(OPEN_FILES as i32);
     let db = rocksdb::DB::open(&opts, dir)?;
     let mut ingest = IngestExternalFileOptions::default();
     ingest.set_move_files(true);
@@ -483,12 +543,14 @@ fn close(db: rocksdb::DB, dir: &Path) {
 }
 
 /// Merges `runs` into files that do not overlap, on several threads, and removes them. A
-/// type with fewer entries after than before had a key twice: `duplicate` is its error.
+/// type with fewer entries after than before had a key twice: `duplicate` is its error. Without
+/// `keep` it only counts, and the run it returns has no files.
 fn merge(
     scratch: &Scratch,
     family: usize,
     runs: Vec<Run>,
     room: usize,
+    keep: bool,
     duplicate: &dyn Fn(u16) -> BulkError,
 ) -> Result<Run, BulkError> {
     let (sources, tier) = (runs.len(), runs.iter().map(|r| r.tier).max().unwrap_or(0));
@@ -512,13 +574,15 @@ fn merge(
         .min(8)
         .min(room / (sources * (128 << 10) + writing).max(1))
         .min((entries / PART) as usize)
+        .min(OPEN_FILES / sources)
         .clamp(1, samples.len() + 1);
     let mut cuts: Vec<Option<&[u8]>> = vec![None];
     cuts.extend((1..threads).map(|i| Some(samples[i * samples.len() / threads].as_slice())));
     cuts.push(None);
-    scratch.check_disk(bytes)?;
+    scratch.check_disk(if keep { bytes } else { 0 })?;
     let dir = scratch.path("merge");
     let db = open_runs(&dir, runs)?;
+    injected(5)?;
     let limit = MIN_FILE.max(bytes / (MAX_FILES - 8) as u64);
     let part = |from: Option<&[u8]>, to: Option<&[u8]>| -> Result<Run, BulkError> {
         let mut options = scan_options(readahead(room, sources * threads));
@@ -530,6 +594,7 @@ fn merge(
         }
         let opts = sst_options(family);
         let mut sink = Sink::new(scratch, family, &opts, limit);
+        sink.count_only = !keep;
         let mut it = db.raw_iterator_opt(options);
         it.seek_to_first();
         while let (Some(key), Some(value)) = (it.key(), it.value()) {
@@ -543,22 +608,11 @@ fn merge(
         tier: tier + 1,
         ..Run::default()
     };
-    std::thread::scope(|s| {
-        let part = &part;
-        let jobs: Vec<_> = cuts
-            .windows(2)
-            .map(|w| {
-                let (from, to) = (w[0], w[1]);
-                s.spawn(move || part(from, to))
-            })
-            .collect();
-        jobs.into_iter().try_for_each(|job| {
-            let run = job.join().expect("merge thread")?;
-            add_types(&mut merged.types, &run.types);
-            merged.files.extend(run.files);
-            Ok::<_, BulkError>(())
-        })
-    })?;
+    let part = &part;
+    for run in side_by_side(cuts.windows(2).map(|w| move || part(w[0], w[1])))? {
+        add_types(&mut merged.types, &run.types);
+        merged.files.extend(run.files);
+    }
     injected(4)?;
     close(db, &dir);
     for (ty, n) in expected {
@@ -597,6 +651,7 @@ impl KeyIndex {
         opts.set_max_write_buffer_number(3);
         opts.set_max_background_jobs(4);
         opts.set_keep_log_file_num(1);
+        opts.set_max_open_files(OPEN_FILES as i32);
         // Named, so that a batched read finds the family's handle.
         let family = rocksdb::ColumnFamilyDescriptor::new("default", opts.clone());
         Ok(Self(rocksdb::DB::open_cf_descriptors(
@@ -696,7 +751,14 @@ impl IdCache {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         // Zero names an empty entry.
-        Some(work(&mut shard[at], name | 1))
+        Some(work(shard.get_mut(at)?, name | 1))
+    }
+
+    /// Gives the memory back: nothing is found or kept from now on.
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            *shard.lock().unwrap_or_else(|p| p.into_inner()) = Vec::new();
+        }
     }
 
     pub(crate) fn get(&self, ty: u16, key: &str) -> Option<NodeId> {
@@ -768,6 +830,13 @@ mod tests {
         });
         assert!((2_000..=4_096).contains(&hits.count()));
         assert!(cache.get(2, "9999").is_none());
+        cache.clear();
+        cache.put(1, "9999", NodeId(1));
+        assert!(cache.get(1, "9999").is_none());
+        assert!(cache
+            .shards
+            .iter()
+            .all(|s| s.lock().unwrap().capacity() == 0));
         let none = IdCache::new(0);
         none.put(1, "a", NodeId(1));
         assert!(none.get(1, "a").is_none());
