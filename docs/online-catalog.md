@@ -2,7 +2,19 @@
 
 A standalone server accepts catalog changes through Cypher while it keeps
 serving queries. `brainwire db apply-ontology NAME FILE` still works offline
-and remains the way to load a whole ontology file.
+and remains the way to load a whole ontology file. Add `--dry-run` to check the
+file and list what it would change, without writing anything:
+
+```text
+$ brainwire db apply-ontology research ontology.json --dry-run
++ Customer: property email
++ Customer: index on email
+- Customer: index on name
+3 change(s) to research; nothing was written
+```
+
+A label, property or relationship type missing from the file stays in the graph;
+only an index can go.
 
 ```cypher
 CREATE INDEX [name] [IF NOT EXISTS] FOR (n:Label) ON (n.property)

@@ -434,6 +434,9 @@ enum DbCommands {
     ApplyOntology {
         name: String,
         file: PathBuf,
+        /// Check the ontology and list what it would change, without writing anything.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -714,9 +717,12 @@ fn main() {
                 ontology,
                 config,
             } => admin::create(&name, ontology.as_deref(), config.as_deref()),
-            DbCommands::ApplyOntology { name, file, config } => {
-                admin::apply_ontology(&name, &file, config.as_deref())
-            }
+            DbCommands::ApplyOntology {
+                name,
+                file,
+                dry_run,
+                config,
+            } => admin::apply_ontology(&name, &file, dry_run, config.as_deref()),
         },
         Commands::Config { command } => match command {
             ConfigCommands::Init { path, force } => run_config_init(&path, force),

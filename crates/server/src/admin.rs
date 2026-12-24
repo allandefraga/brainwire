@@ -542,12 +542,105 @@ pub fn create(name: &str, ontology: Option<&Path>, config: Option<&Path>) -> Res
     Ok(())
 }
 
-pub fn apply_ontology(name: &str, file: &Path, config: Option<&Path>) -> Result<(), String> {
+/// What applying an ontology changes, one line each; empty when nothing does.
+fn catalog_changes(old: Option<&Catalog>, new: &Catalog) -> Vec<String> {
+    let mut out = Vec::new();
+    // The entries of `new` missing from `old`, then those of `old` missing from `new`.
+    let mut compare = |of: String, old: Vec<String>, new: Vec<String>| {
+        for (sign, from, other) in [("+", &new, &old), ("-", &old, &new)] {
+            for item in from.iter().filter(|item| !other.contains(item)) {
+                out.push(format!("{sign} {of}{item}"));
+            }
+        }
+    };
+    let names = |columns: &[Column]| -> Vec<String> {
+        let name = |c: &Column| format!("property {}", c.name);
+        columns.iter().map(name).collect()
+    };
+    let label = |id| {
+        let ty = new.node_types.iter().find(|ty| ty.id == id);
+        ty.map_or("?", |ty| ty.label.as_str())
+    };
+    let described = |text: &Option<String>| -> Vec<String> {
+        text.iter().map(|t| format!("description {t:?}")).collect()
+    };
+    for ty in &new.node_types {
+        let before = old.and_then(|old| old.node_type(&ty.label));
+        if before.is_none() {
+            compare(String::new(), vec![], vec![format!("label {}", ty.label)]);
+        }
+        let entries = |ty: &brainwire_core::schema::NodeType| {
+            let mut all = names(&ty.columns);
+            all.extend(ty.indexed.iter().map(|field| format!("index on {field}")));
+            all.extend(ty.fulltext.iter().map(|index| {
+                format!(
+                    "full-text index {} on {}",
+                    index.name,
+                    index.fields.join(", ")
+                )
+            }));
+            all.extend(described(&ty.description));
+            all
+        };
+        let before = before.map(entries).unwrap_or_default();
+        compare(format!("{}: ", ty.label), before, entries(ty));
+    }
+    for ty in &new.edge_types {
+        let before = old.and_then(|old| old.edge_type(&ty.name));
+        if before.is_none() {
+            let line = format!("relationship type {}", ty.name);
+            compare(String::new(), vec![], vec![line]);
+        }
+        let entries = |ty: &brainwire_core::schema::EdgeType| {
+            let ends = |(from, to): &(_, _)| format!("({})-->({})", label(*from), label(*to));
+            let mut all: Vec<String> = ty.signatures.iter().map(ends).collect();
+            all.extend(names(&ty.columns));
+            all.extend(described(&ty.description));
+            all
+        };
+        let before = before.map(entries).unwrap_or_default();
+        compare(format!("{}: ", ty.name), before, entries(ty));
+    }
+    for stream in &new.streams {
+        let old = old.and_then(|old| {
+            let same = |s: &&brainwire_core::schema::Stream| {
+                s.owner == stream.owner && s.event_type == stream.event_type
+            };
+            old.streams.iter().find(same)
+        });
+        let of = format!("events {} of {}", stream.event_type, label(stream.owner));
+        if old.is_none() {
+            compare(String::new(), vec![], vec![of.clone()]);
+        }
+        let before = old.map(|s| names(&s.columns)).unwrap_or_default();
+        compare(format!("{of}: "), before, names(&stream.columns));
+    }
+    out
+}
+
+pub fn apply_ontology(
+    name: &str,
+    file: &Path,
+    dry_run: bool,
+    config: Option<&Path>,
+) -> Result<(), String> {
     let mapping = read_ontology(file)?;
     let registry = open_registry(config)?;
     let db = registry
         .get(name)
         .ok_or_else(|| format!("database {name:?} does not exist"))?;
+    if dry_run {
+        let old = db.catalog().map_err(|e| e.to_string())?;
+        let new = db
+            .plan_ontology(&mapping)
+            .map_err(|e| format!("cannot apply ontology: {e}"))?;
+        let changes = catalog_changes(old.as_ref(), &new);
+        for change in &changes {
+            println!("{change}");
+        }
+        println!("{} change(s) to {name}; nothing was written", changes.len());
+        return Ok(());
+    }
     db.apply_ontology(&mapping)
         .map_err(|e| format!("cannot apply ontology: {e}"))?;
     // An index too large for that transaction; stopped here, the next server goes on with it.

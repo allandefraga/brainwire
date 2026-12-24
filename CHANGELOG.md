@@ -46,6 +46,8 @@
   bounded, under the reader's permissions, with the server's message when the query is wrong.
 - **A read-mode transaction no longer creates or drops graphs.** `CREATE DATABASE` and
   `DROP DATABASE` ran in one when the user was an administrator; they are now refused like any write.
+- **`db apply-ontology --dry-run`** checks an ontology and lists what it would change, without
+  writing anything.
 - **Housekeeping scans cost less on huge and on idle graphs.** The periodic scan read every graph in
   full every six hours. It now skips a graph nobody wrote to, spaces the scans of a huge one by the
   time they take, and no longer delays freeing a full disk.

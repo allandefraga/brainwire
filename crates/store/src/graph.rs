@@ -445,6 +445,11 @@ impl Database {
         self.apply_ontology_with(mapping, true)
     }
 
+    /// The catalog [`Self::apply_ontology`] would leave, with the same checks and nothing written.
+    pub fn plan_ontology(&self, mapping: &GraphMapping) -> Result<Catalog, GraphError> {
+        self.stage_ontology(&mut self.begin(), mapping, true)
+    }
+
     /// [`Self::apply_ontology`] for a replica: its indexes leave the infinities out, as those of
     /// every replica did before v0.46. The leader decides which index keys all of them get, so
     /// they must agree, also while a cluster is upgraded one server at a time.

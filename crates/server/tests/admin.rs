@@ -302,6 +302,73 @@ fn applying_an_ontology_without_a_previous_label_preserves_existing_graph_data()
 }
 
 #[test]
+fn a_dry_run_lists_what_an_ontology_changes_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ontology = |file: &str, text: &str| std::fs::write(dir.path().join(file), text).unwrap();
+    ontology(
+        "one.json",
+        r#"{"version":"1","nodes":[{"label":"Customer","properties":["name","city"],
+            "indexed_fields":["name"]}]}"#,
+    );
+    ontology(
+        "two.json",
+        r#"{"version":"2","nodes":[
+            {"label":"Customer","properties":["name","city","email"],"indexed_fields":["email"],
+             "description":"Someone who buys"},
+            {"label":"Order","properties":["total"]}],
+            "edges":[{"type":"PLACED","from":{"label":"Customer"},"to":{"label":"Order"}}]}"#,
+    );
+    ontology(
+        "wrong.json",
+        r#"{"version":"3","nodes":[],"edges":[{"type":"X","from":{"label":"A"},"to":{"label":"B"}}]}"#,
+    );
+    let run = |args: &[&str]| {
+        let out = command(&dir).args(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (out.status.success(), text)
+    };
+    let schema = || run(&["db", "schema", "research", "--json"]).1;
+    let plan = |file| run(&["db", "apply-ontology", "research", file, "--dry-run"]);
+    assert!(run(&["db", "create", "research", "--ontology", "one.json"]).0);
+    let before = schema();
+    assert_eq!(
+        plan("one.json"),
+        (
+            true,
+            "0 change(s) to research; nothing was written\n".into()
+        )
+    );
+    assert_eq!(
+        plan("two.json"),
+        (
+            true,
+            "\
++ Customer: property email
++ Customer: index on email
++ Customer: description \"Someone who buys\"
+- Customer: index on name
++ label Order
++ Order: property total
++ relationship type PLACED
++ PLACED: (Customer)-->(Order)
+8 change(s) to research; nothing was written
+"
+            .into()
+        )
+    );
+    assert!(!plan("wrong.json").0);
+    assert_eq!(schema(), before);
+    assert!(run(&["db", "apply-ontology", "research", "two.json"]).0);
+    assert_eq!(
+        plan("two.json"),
+        (
+            true,
+            "0 change(s) to research; nothing was written\n".into()
+        )
+    );
+}
+
+#[test]
 fn overview_reports_multiple_independent_graphs() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
