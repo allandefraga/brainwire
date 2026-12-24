@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Incremental backups to object storage.** `examples/python/s3_backup.py` checkpoints every graph of a
+  running server and uploads only the files the bucket lacks, so a daily backup sends what changed and
+  a graph of any size fits (no second local copy; files above 5 GB go in parts). It also has `status`
+  for an alert, `restore` and `prune`. See [object storage backup](docs/object-storage-backup.md).
+  Copies made with `s3_checkpoint.py` still restore.
 - **A bulk load of any size runs in the memory of its budget.** A `db.bulk.*` session and
   `vgraph materialize` kept every node key, and every end node found in the database, in memory,
   and refused a load whose keys or sorted runs did not fit. They now look keys up on disk through a

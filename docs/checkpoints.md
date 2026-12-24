@@ -39,8 +39,8 @@ See [durable commit state](commit-state.md) for scope and upgrade constraints.
 
 The native checkpoint captures one graph at a time. For machine or disk loss,
 protect and validate a copy on independent storage. Use the
-[S3-compatible backup helper](object-storage-backup.md) to upload a verified
-checkpoint or download it for offline restoration. Schedule backups and manage
+[S3-compatible backup helper](object-storage-backup.md) to back up every graph
+incrementally and restore it for offline use. Schedule backups and manage
 retention outside the server. Tests reopen a checkpoint, audit it,
 read its indexes and write new nodes without reusing an existing identity.
 
@@ -79,8 +79,9 @@ Rules and limits:
 - It must be the first clause, with no writes or other procedures in the same
   transaction. It is a side effect, not transactional: rolling back afterwards
   does not delete the directory.
-- It captures committed data only. Commits on that graph wait while the
-  checkpoint is created; reads continue.
+- It captures committed data only. Commits on that graph wait only for the
+  moment the files are captured with hard links; reads continue. When the
+  checkpoint root is on another disk, the copy that follows does not block them.
 - It is refused in replicated serving and for principals with node visibility
   restrictions. One replica's copy is not a cluster backup.
 - The startup check compares paths lexically and rejects either directory
