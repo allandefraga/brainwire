@@ -146,7 +146,11 @@ impl Housekeeping {
             // Idle: nothing written since the previous run.
             let sequence = db.latest_sequence();
             let idle = memory.sequences.insert(name.clone(), sequence) == Some(sequence);
-            if idle && db.wal_bytes() > 0 {
+            // Commits are refused for lack of space, and the WAL and deleted rows hold some:
+            // give it back without waiting for the writers that keep trying.
+            let low = db.low_disk();
+            let settle = idle || low.is_some();
+            if settle && db.wal_bytes() > 0 {
                 let before = db.wal_bytes();
                 match db.flush_all() {
                     Ok(()) => {
@@ -158,7 +162,7 @@ impl Housekeeping {
             } else {
                 note("flush", 0, 0, String::new());
             }
-            if idle && !self.stopping() {
+            if settle && !self.stopping() {
                 let needs = db.compaction_needs(
                     self.config.compact_l0_files,
                     self.config.compact_tombstone_percent,
@@ -171,6 +175,14 @@ impl Housekeeping {
                                 break;
                             }
                             let before = db.family_sst_bytes(&need.family).unwrap_or(0);
+                            // A compaction writes the family anew before it deletes the old.
+                            if db.low_disk().is_some_and(|free| before > free) {
+                                errors.push(format!(
+                                    "{name}: compaction: {} is larger than the free space",
+                                    need.family
+                                ));
+                                continue;
+                            }
                             match db.compact_family(&need.family) {
                                 Ok(()) => {
                                     let after = db.family_sst_bytes(&need.family).unwrap_or(0);

@@ -906,11 +906,23 @@ impl Database {
     /// rollback, and writes resume once space is back.
     /// ponytail: a check, not a reservation; a compaction or another process can still take
     /// the space meanwhile, and then the write fails as it always did.
-    pub(crate) fn check_free_disk(&self, bytes: usize) -> Result<(), StoreError> {
-        let needed = self.disk_reserve.saturating_add(bytes as u64);
+    ///
+    /// What `removes` more than it adds may use half the reserve: deleting is the way out of a
+    /// full volume that cannot grow.
+    pub(crate) fn check_free_disk(&self, bytes: usize, removes: bool) -> Result<(), StoreError> {
+        let reserve = self.disk_reserve / if removes { 2 } else { 1 };
+        let needed = reserve.saturating_add(bytes as u64);
         match volume_bytes(self.directory()) {
             Some((free, _)) if free < needed => Err(StoreError::DiskFull { free, needed }),
             _ => Ok(()),
+        }
+    }
+
+    /// Free bytes of the volume when they are too few for a commit to be accepted.
+    pub fn low_disk(&self) -> Option<u64> {
+        match self.check_free_disk(0, false) {
+            Err(StoreError::DiskFull { free, .. }) => Some(free),
+            _ => None,
         }
     }
 

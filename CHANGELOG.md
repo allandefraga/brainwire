@@ -11,6 +11,10 @@
   log, and answers `Neo.DatabaseError.Database.UnableToStartDatabase` for it alone. Damage to
   the default database, a lock or a full disk still refuse the start. See
   [starting after a crash](docs/durability.md#starting-after-a-crash).
+- `checkpoint_backup prune --keep N` deletes old backup copies and never the newest N that verify.
+- With the disk almost full, deleting still works: it may use half the space kept in reserve.
+  Housekeeping then gives the space of the write-ahead log and of the deleted rows back even while
+  writers keep trying, so writes resume without a restart.
 - A checkpoint interrupted by a crash is removed at the next start. Its `.tmp` directory used to
   stay and keep the space of deleted data.
 - The background check for orphaned entries reads each node once instead of once per entry.

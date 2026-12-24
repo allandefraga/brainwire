@@ -715,7 +715,7 @@ impl Databases {
         self.databases.lock().ok()?.get(name).cloned()
     }
 
-    fn damaged(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+    pub(crate) fn damaged(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
         self.damaged.lock().unwrap_or_else(|p| p.into_inner())
     }
 

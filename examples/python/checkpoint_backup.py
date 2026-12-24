@@ -2,11 +2,13 @@
 
     python -m examples.python.checkpoint_backup copy SOURCE DEST --receipt receipt.json
     python -m examples.python.checkpoint_backup verify DEST
+    python -m examples.python.checkpoint_backup prune ROOT --keep 7
 
 SOURCE is a checkpoint directory created by ``CALL db.checkpoint(name)`` or
 ``brainwire db checkpoint``; it is immutable once created, so the server may
 keep running. The copy is written to ``DEST.partial``, flushed, then renamed;
 an interrupted copy never appears complete. ``verify`` rehashes every file.
+``prune`` deletes copies older than the newest KEEP that verify, for each graph.
 """
 import argparse
 import hashlib
@@ -163,6 +165,44 @@ def verify_copy(destination):
     return problems
 
 
+def prune_copies(root, keep, delete=True):
+    """Delete the copies in ROOT older than the newest KEEP good ones of the same graph.
+
+    A copy counts only after every file of it verifies, so with fewer than KEEP good
+    copies nothing is deleted. Newer damaged copies stay, for someone to look at;
+    anything without a manifest is not touched.
+    """
+    if keep < 1:
+        raise ValueError("keep must be at least 1")
+    copies = {}
+    for path in sorted(Path(root).iterdir()):
+        if path.is_symlink() or not (path / MANIFEST).is_file():
+            continue
+        try:
+            manifest = json.loads((path / MANIFEST).read_text())
+            graph = str(manifest["receipt"].get("graph"))
+            copied_at = datetime.fromisoformat(manifest["copied_at"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        copies.setdefault(graph, []).append((copied_at, path))
+    report = {"kept": [], "damaged": [], "deleted": []}
+    for found in copies.values():
+        good = 0
+        for _, path in sorted(found, reverse=True):
+            if good >= keep:
+                if delete:
+                    shutil.rmtree(path)
+                report["deleted"].append(path.name)
+                continue
+            try:
+                problems = verify_copy(path)
+            except (OSError, ValueError) as error:
+                problems = [str(error)]
+            good += not problems
+            report["damaged" if problems else "kept"].append(path.name)
+    return report
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -172,7 +212,15 @@ def main(argv=None):
     copy.add_argument("--receipt", required=True, help="JSON receipt from GraphClient.checkpoint")
     verify = commands.add_parser("verify", help="rehash a copy against its manifest")
     verify.add_argument("destination")
+    prune = commands.add_parser("prune", help="delete copies older than the newest good ones")
+    prune.add_argument("root")
+    prune.add_argument("--keep", type=int, required=True, help="good copies kept for each graph")
+    prune.add_argument("--dry-run", action="store_true", help="only report")
     args = parser.parse_args(argv)
+    if args.command == "prune":
+        report = prune_copies(args.root, args.keep, delete=not args.dry_run)
+        print(json.dumps(report))
+        return 1 if report["damaged"] else 0
     if args.command == "copy":
         receipt = json.loads(Path(args.receipt).read_text())
         manifest = copy_checkpoint(args.source, args.destination, receipt)

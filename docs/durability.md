@@ -104,7 +104,10 @@ sequenceDiagram
 - Before any of this, a commit checks the volume's free space. With less than
   the WAL cap below plus its own batch free, it is refused with
   `Neo.TransientError.General.DiskSpaceExhausted` and rolled back; nothing was
-  written, reads go on, and writes resume once space is back. The check is not a
+  written, reads go on, and writes resume once space is back. A transaction that
+  removes more than it adds may go down to half of that, so deleting data is a way
+  out of a full volume that cannot grow (`CALL dbms.housekeeping.run()` then gives
+  the space back sooner). The check is not a
   reservation: if a compaction, a query spill or another process takes the rest,
   the write fails and the store is quarantined as above.
 

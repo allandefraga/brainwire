@@ -109,6 +109,16 @@ python -m examples.python.checkpoint_backup copy \
 python -m examples.python.checkpoint_backup verify /mnt/offsite/nightly-2026-10-23
 ```
 
+Keep the space bounded with `prune`, for example after each nightly copy:
+
+```sh
+python -m examples.python.checkpoint_backup prune /mnt/offsite --keep 7
+```
+
+It rehashes the copies from the newest and, for each graph, deletes those older than the seventh
+good one. A damaged copy does not count, so the last good one is never deleted to keep a bad one;
+the command names the damaged copies and exits 1. `--dry-run` only reports.
+
 The copy runs on a host that can read the checkpoint root; the server keeps
 serving because a created checkpoint is never modified. It writes to
 `DEST.partial`, flushes every file and directory, then renames, so an
@@ -146,8 +156,7 @@ semantics.
 The ontology version is read in the same session just before the checkpoint.
 An online catalog change that commits between the two reads can leave the
 recorded version one behind the checkpoint's catalog. The
-manifest is a local file inventory, not an object-storage upload, encryption
-or retention policy.
+manifest is a local file inventory, not an object-storage upload or encryption.
 
 Synthetic measurement (2026-10-23, debug build in the `rust:1.98.1-bookworm`
 container, local disk, one run): 100,000 `Customer` nodes loaded in 3.9 s;

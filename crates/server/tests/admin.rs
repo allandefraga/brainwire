@@ -34,12 +34,11 @@ fn check_audits_only_the_named_existing_graph() {
     assert!(!Database::open(&target, &resources)
         .unwrap()
         .has_relationship_index_format());
-    let startup = command(&dir).args(["db", "list"]).output().unwrap();
-    assert!(
-        !startup.status.success(),
-        "opening all graphs must still reject corruption"
-    );
-    assert!(String::from_utf8_lossy(&startup.stderr).contains("broken"));
+    // Listed without the damaged one, and never as if nothing were wrong.
+    let listed = command(&dir).args(["db", "list"]).output().unwrap();
+    assert!(!listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("healthy"));
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("damaged, not listed: broken"));
 }
 
 #[test]

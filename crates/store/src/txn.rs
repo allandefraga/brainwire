@@ -292,7 +292,7 @@ impl Committer {
         db: &Database,
         publish: impl FnOnce(&mut rocksdb::WriteBatch) -> Result<(), StoreError>,
     ) -> Result<u64, StoreError> {
-        db.check_free_disk(0)?;
+        db.check_free_disk(0, false)?;
         let mut st = self.lock_quiet();
         if st.unknown_write {
             return Err(StoreError::Corrupt(
@@ -1618,11 +1618,15 @@ impl<'db> Txn<'db> {
         for (cf, from, to) in &self.range_deletes {
             batch.delete_range_cf(&db.cf(cf.name())?, from, to);
         }
+        let mut removed = 0;
         for ((cf, key), value) in &self.writes {
             let handle = db.cf(cf.name())?;
             match value {
                 Some(v) => batch.put_cf(&handle, key, v),
-                None => batch.delete_cf(&handle, key),
+                None => {
+                    removed += 1;
+                    batch.delete_cf(&handle, key);
+                }
             }
         }
         // In key order: the memtable inserts a sorted run much faster.
@@ -1633,7 +1637,9 @@ impl<'db> Txn<'db> {
         }
         let writes = !self.writes.is_empty() || fulltext_job;
         if writes || request.is_some() {
-            db.check_free_disk(batch.size_in_bytes())?;
+            let added = self.writes.len() - removed + self.postings.len();
+            let removes = !self.range_deletes.is_empty() || removed > added;
+            db.check_free_disk(batch.size_in_bytes(), removes)?;
         }
         // Outside the lock: one batched read of every staged node and adjacency key.
         let delta = if db.committer.counts_tracked() {
@@ -3095,11 +3101,32 @@ mod group_commit_tests {
             tx.commit(),
             Err(TxnError::Store(StoreError::DiskFull { .. }))
         ));
+        assert!(db.low_disk().is_some());
         // Reads and empty commits need no space.
         let tx = db.begin();
         assert_eq!(tx.get(Cf::Meta, b"full").unwrap(), None);
         tx.commit().unwrap();
 
+        db.disk_reserve = reserve;
+        assert!(db.low_disk().is_none());
+        for key in [b"a", b"b"] {
+            let mut tx = db.begin();
+            tx.put(Cf::Meta, key.to_vec(), vec![2]);
+            tx.commit().unwrap();
+        }
+        // Between half the reserve and all of it only what removes more than it adds goes in.
+        let (free, _) = crate::db::volume_bytes(db.directory()).unwrap();
+        db.disk_reserve = free / 2 * 3;
+        let mut tx = db.begin();
+        tx.put(Cf::Meta, b"full".to_vec(), vec![1]);
+        tx.delete(Cf::Meta, b"a".to_vec());
+        assert!(matches!(
+            tx.commit(),
+            Err(TxnError::Store(StoreError::DiskFull { .. }))
+        ));
+        let mut tx = db.begin();
+        tx.delete(Cf::Meta, b"a".to_vec());
+        tx.commit().unwrap();
         db.disk_reserve = reserve;
         let mut tx = db.begin();
         tx.put(Cf::Meta, b"full".to_vec(), vec![2]);

@@ -36,10 +36,16 @@ fn read_ontology(path: &Path) -> Result<GraphMapping, String> {
 }
 
 pub fn list(config: Option<&Path>) -> Result<(), String> {
-    for name in open_registry(config)?.names() {
+    let registry = open_registry(config)?;
+    for name in registry.names() {
         println!("{name}");
     }
-    Ok(())
+    let damaged: Vec<_> = registry.damaged().iter().cloned().collect();
+    if damaged.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("damaged, not listed: {}", damaged.join(", ")))
+    }
 }
 
 fn file_kind(name: &str) -> &'static str {
