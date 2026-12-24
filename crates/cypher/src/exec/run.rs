@@ -517,7 +517,7 @@ pub(super) fn stream(
             stream(ctx, rest, row, emit)
         }),
         Op::Alternatives(alt) => super::hybrid::alternatives(ctx, alt, rest, row, emit),
-        Op::Unwind { expr, slot } => {
+        Op::Unwind { expr, slot, spent } => {
             let _scope = ctx.budget.scope();
             // The numbers of a range() are made as they are read: a long one takes no memory.
             if let Expr::Call { name, args, .. } = expr {
@@ -526,7 +526,10 @@ pub(super) fn stream(
                     return unwind(ctx, rest, row, *slot, &mut values, emit);
                 }
             }
-            match eval(expr, &row, ctx)? {
+            let list = eval(expr, &row, ctx)?;
+            let mut row = row;
+            spent.iter().for_each(|slot| row[*slot] = Val::Null);
+            match list {
                 Val::Null => Ok(()),
                 Val::List(items) => unwind(ctx, rest, row, *slot, &mut items.into_iter(), emit),
                 other => {
@@ -1428,7 +1431,16 @@ impl<'p> Accumulator<'p> {
         for (slot, value) in values {
             row[slot] = value;
         }
-        self.order_of(ctx, row)
+        let mut found = self.order_of(ctx, row)?;
+        // Read by now: a collected list would be in the row twice, and copied with it.
+        if let Some((_, row)) = &mut found {
+            for spec in &agg.aggs {
+                if self.plan.items.iter().all(|(_, slot)| *slot != spec.slot) {
+                    row[spec.slot] = Val::Null;
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn order_of(

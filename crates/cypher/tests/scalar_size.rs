@@ -193,3 +193,57 @@ fn size_in_set_persists_and_an_invalid_argument_rolls_back_create() {
     .unwrap();
     assert_eq!(output.rows, vec![vec![Out::Value(Value::Int(0))]]);
 }
+
+/// `collect` then `UNWIND`: the list is not copied into each row it makes, unless a later clause
+/// reads it. Copied, 40,000 items are 1.6 billion copies: minutes.
+#[test]
+fn a_list_unwound_and_no_longer_read_costs_its_length() {
+    let (_dir, db) = db();
+    let run = |query: &str| {
+        let output =
+            execute(&db, query, &BTreeMap::new()).unwrap_or_else(|e| panic!("{query}: {e}"));
+        output.rows
+    };
+    let began = std::time::Instant::now();
+    for query in [
+        "UNWIND range(1, 40000) AS i WITH collect(i) AS all UNWIND all AS one RETURN sum(one)",
+        "UNWIND range(1, 40000) AS i WITH collect(i) AS all
+         CALL { WITH all UNWIND all AS one RETURN sum(one) AS s } RETURN s",
+    ] {
+        assert_eq!(
+            run(query),
+            [[Out::Value(Value::Int(800_020_000))]],
+            "{query}"
+        );
+    }
+    assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+    // Still read later, by name or by `*`: it is there.
+    let list = "WITH [1, 2, 3] AS all UNWIND all AS one ";
+    for (rest, expected) in [
+        ("RETURN sum(one + size(all))", 15),
+        ("WITH * RETURN sum(size(all))", 9),
+        (
+            "WITH one WHERE one > 1 UNWIND [one] AS all RETURN sum(all)",
+            5,
+        ),
+        (
+            "CALL { WITH all UNWIND all AS x RETURN sum(x) AS s } RETURN sum(s)",
+            18,
+        ),
+        ("CALL (*) { RETURN size(all) AS s } RETURN sum(s)", 9),
+        ("CALL { WITH * RETURN size(all) AS s } RETURN sum(s)", 9),
+        (
+            "CALL (all) { UNWIND all AS x RETURN sum(x) AS s } RETURN sum(s + size(all))",
+            27,
+        ),
+        ("WITH one, all ORDER BY size(all), one RETURN sum(one)", 6),
+        ("RETURN sum(COUNT { UNWIND all AS x RETURN x })", 9),
+        ("RETURN sum(reduce(s = 0, x IN all | s + x))", 18),
+    ] {
+        let query = format!("{list}{rest}");
+        assert_eq!(run(&query), [[Out::Value(Value::Int(expected))]], "{query}");
+    }
+    let Out::Value(Value::List(_)) = &run(&format!("{list}RETURN * LIMIT 1"))[0][0] else {
+        panic!("RETURN * keeps the list");
+    };
+}

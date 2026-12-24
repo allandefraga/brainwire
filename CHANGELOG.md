@@ -23,6 +23,9 @@
   hop goes to that pair in storage order instead of reading every relationship of the first node.
   On a node with 80,000 relationships, 2,000 such lookups went from 29 s to 0.03 s. `MERGE` of a
   relationship already worked this way; reads, `DELETE r` and `WHERE (a)-[:T]->(b)` now do too.
+- **`collect` followed by `UNWIND` costs the length of the list.** The list was copied into every
+  row it made: 20,000 items took 6 to 18 s, and now take well under a second. A collected list
+  also takes half the memory in its row.
 - An index on a label or relationship type that does not exist says so. The message was only
   its name.
 - A relationship index can be created again right after it is dropped. The statement used to be

@@ -77,6 +77,8 @@ pub(super) enum Op {
     Unwind {
         expr: Expr,
         slot: usize,
+        /// Slots that only `expr` still reads: emptied, so its list is not copied into every row.
+        spent: Vec<usize>,
     },
     Call {
         name: String,
@@ -835,9 +837,26 @@ impl Planner<'_, '_, '_> {
                     }
                     let slot = self.vars.add(var);
                     scope.insert(var.clone(), Kind::Any);
+                    let after = &clauses[index + 1..];
+                    let mut spent = BTreeSet::new();
+                    // `*` reads what it does not name.
+                    let unnamed =
+                        crate::ast::deep(after.iter())
+                            .iter()
+                            .any(|clause| match clause {
+                                Clause::With(p) | Clause::Return(p) => p.star,
+                                _ => false,
+                            });
+                    if !unnamed {
+                        free_vars(expr, &mut spent);
+                        let mut read = BTreeSet::new();
+                        clause_vars(after, &mut read);
+                        spent.retain(|name| scope.contains_key(name) && !read.contains(name));
+                    }
                     ops.push(Op::Unwind {
                         expr: expr.clone(),
                         slot,
+                        spent: spent.iter().map(|name| self.vars.add(name)).collect(),
                     });
                 }
                 Clause::Call {
