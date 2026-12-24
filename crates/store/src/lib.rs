@@ -2,6 +2,7 @@
 
 pub mod alloc;
 pub mod bulk;
+mod bulk_runs;
 pub mod catalog;
 pub mod counts;
 pub mod db;

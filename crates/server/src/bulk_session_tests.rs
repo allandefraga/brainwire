@@ -795,3 +795,86 @@ fn a_keyless_pair_sent_twice_without_the_flag_is_refused() {
     );
     assert!(ok(&mut admin, "default", VISITS, &[]).is_empty());
 }
+
+/// Several connections feed one session with the least budget there is, far under its rows. A client that calls
+/// `db.bulk.begin` without YIELD learns that no size is too big for it.
+#[test]
+fn several_connections_feed_one_session_of_any_size() {
+    const PEOPLE: i64 = 4000;
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    admin.begin(Some("default")).unwrap();
+    let begun = admin
+        .run(
+            Some("default"),
+            "CALL db.bulk.begin(['Person', 'City'], ['LIVES_IN', 'VISITED'], 1)",
+            &map(&[]),
+        )
+        .unwrap();
+    admin.commit().unwrap();
+    assert_eq!(begun.fields, ["session", "boundedMemory"]);
+    let (PackValue::String(session), PackValue::Bool(true)) =
+        (&begun.rows[0][0], &begun.rows[0][1])
+    else {
+        panic!("{:?}", begun.rows)
+    };
+    let each = |work: &(dyn Fn(&mut DbEngine, i64) + Sync)| {
+        std::thread::scope(|threads| {
+            for thread in 0..4 {
+                let fx = &fx;
+                threads.spawn(move || {
+                    let mut e = engine(fx);
+                    (thread * 100..PEOPLE)
+                        .step_by(400)
+                        .for_each(|from| work(&mut e, from));
+                });
+            }
+        });
+    };
+    each(&|e, from| {
+        let rows = (from..from + 100).map(|i| person(&format!("p{i}"), "x", i, None));
+        nodes(e, "default", session, "Person", rows.collect());
+        let city = map(&[("key", s(&format!("c{from}")))]);
+        nodes(e, "default", session, "City", vec![city]);
+    });
+    each(&|e, from| {
+        for rel in ["LIVES_IN", "VISITED"] {
+            let rows = (from..from + 100)
+                // The last one of each call has no city.
+                .map(|i| {
+                    let city = if i % 100 == 99 { -1 } else { i / 100 * 100 };
+                    edge(&format!("e{i}"), &format!("p{i}"), &format!("c{city}"), i)
+                })
+                .collect();
+            let told = ok(
+                e,
+                "default",
+                "CALL db.bulk.edges($session, $rel, 'Person', 'City', $rows) YIELD accepted, missing, missingIndex",
+                &[("session", s(session)), ("rel", s(rel)), ("rows", list(rows))],
+            );
+            let missing = list(vec![PackValue::Int(99)]);
+            assert_eq!(told[0], [PackValue::Int(99), PackValue::Int(1), missing]);
+        }
+    });
+    let status = ok(
+        &mut admin,
+        "default",
+        "CALL db.bulk.status() YIELD rows, heldBytes, scratchBytes",
+        &[],
+    );
+    let [PackValue::Int(rows), PackValue::Int(held), PackValue::Int(scratch)] = status[0][..]
+    else {
+        panic!("{status:?}")
+    };
+    let edges = 2 * (PEOPLE - PEOPLE / 100);
+    assert_eq!(rows, PEOPLE + PEOPLE / 100 + edges);
+    assert!(held <= 1 << 20 && scratch > 0, "{held} {scratch}");
+    publish(&mut admin, "default", session).unwrap();
+    let found = ok(
+        &mut admin,
+        "default",
+        "MATCH (p:Person)-[e]->(c:City) WHERE e.since = p.age RETURN count(e)",
+        &[],
+    );
+    assert_eq!(found, [[PackValue::Int(edges)]]);
+}

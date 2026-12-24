@@ -354,11 +354,13 @@ impl Committer {
     /// once no group is queued or being written, so no transaction begins or
     /// commits meanwhile, and fills a batch that is written synchronously
     /// with the next sequence marker. Writers that began before fail closed:
-    /// their conflicts with the published keys cannot be checked. A failure
-    /// leaves the store uncertain until reopen.
+    /// their conflicts with the published keys cannot be checked. `delta` is what
+    /// the data adds to the counts, so exact ones stay exact. A failure leaves the
+    /// store uncertain until reopen.
     pub(crate) fn publish_external(
         &self,
         db: &Database,
+        delta: &crate::counts::Delta,
         publish: impl FnOnce(&mut rocksdb::WriteBatch) -> Result<(), StoreError>,
     ) -> Result<u64, StoreError> {
         db.check_free_disk(0, false)?;
@@ -378,8 +380,14 @@ impl Committer {
         #[cfg(test)]
         let mut syncs = None;
         let mut batch = rocksdb::WriteBatch::default();
+        let mut counts = std::mem::take(&mut st.counts);
         let written = publish(&mut batch).and_then(|()| {
             put_marker(db, &mut batch, seq)?;
+            // A recount under way ended with the handles that ran it: only exact counts go on.
+            if !matches!(counts, crate::counts::State::Valid(_)) {
+                counts = crate::counts::State::Invalid;
+            }
+            counts.apply(delta, &mut batch, &db.cf("meta")?, seq);
             let mut opts = rocksdb::WriteOptions::default();
             opts.set_sync(true);
             #[cfg(test)]
@@ -400,8 +408,7 @@ impl Committer {
         st.seq = seq;
         st.assigned = seq;
         st.tracked = true;
-        // Data written outside the overlay: the counts are no longer exact.
-        st.counts = crate::counts::State::Invalid;
+        st.counts = counts;
         self.sync_counts_flag(&st);
         // Raises `pruned_through` to `seq`: a writer that began before fails closed.
         st.discard_history(seq);
@@ -1919,6 +1926,8 @@ impl<'db> Txn<'db> {
             if st.seq >= seq {
                 #[cfg(test)]
                 assert_synced(db, &st, seq);
+                drop(st);
+                db.bulk_watch.note(&self.writes);
                 return Ok(seq);
             }
             if st.unknown_write {
@@ -2006,6 +2015,7 @@ impl<'db> Txn<'db> {
             // Explicit point/prefix dependencies include the sequence marker.
             st.record_history(seq, &self.writes);
             db.records.forget(seq, written_keys(&self.writes));
+            db.bulk_watch.note(&self.writes);
         }
         let seq = st.seq;
         st.release(self.registered, self.writer);
@@ -3587,10 +3597,11 @@ mod group_commit_tests {
             let zero = scope.spawn(move || zero.commit());
             until(db, |st| st.writing);
             let publish = scope.spawn(move || {
-                db.committer.publish_external(db, |batch| {
-                    batch.put_cf(&db.cf("note")?, b"external", [9]);
-                    Ok(())
-                })
+                db.committer
+                    .publish_external(db, &Default::default(), |batch| {
+                        batch.put_cf(&db.cf("note")?, b"external", [9]);
+                        Ok(())
+                    })
             });
             until(db, |st| st.draining == 1);
             release.send(()).unwrap();
@@ -3616,7 +3627,7 @@ mod group_commit_tests {
         // The publish closure itself syncs the WAL, as a blocking flush might.
         let seq = db
             .committer
-            .publish_external(&db, |batch| {
+            .publish_external(&db, &Default::default(), |batch| {
                 let mut sync = rocksdb::WriteOptions::default();
                 sync.set_sync(true);
                 db.db.put_cf_opt(&note, b"early", [1], &sync)?;

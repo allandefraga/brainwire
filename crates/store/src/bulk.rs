@@ -1,8 +1,15 @@
-//! Bulk first load (docs/virtual-graphs.md §11). Rows of labels and keyed
-//! relationship types that hold nothing yet are encoded into the exact keys
-//! and values the transactional writers (`merge_node`, `set_node_acl`,
-//! `merge_keyed_edge`) would commit, sorted in bounded memory into SST files
-//! in a private scratch directory, ingested, and published as one commit.
+//! Bulk first load (docs/online-bulk-load.md). Rows of labels and relationship types that
+//! hold nothing yet are encoded into the exact keys and values the transactional writers
+//! (`merge_node`, `set_node_acl`, `merge_keyed_edge`, `merge_edge`) would commit, sorted in
+//! bounded memory into SST files in a private scratch directory, ingested, and published as
+//! one commit.
+//!
+//! Memory: the budget holds the row buffers and the key index; nothing is kept per node or
+//! relationship (a cache of ids found lately has a fixed size). Buffers go to disk as sorted runs, merged at the end (`crate::bulk_runs`),
+//! which is also what finds a key given twice. The index maps the keys of loaded nodes to
+//! their ids on disk, and only for labels that a loaded relationship type can point to. Nodes
+//! that were already stored are read from the store, and [`BulkWatch`] tells publish which
+//! nodes were deleted meanwhile.
 //!
 //! Atomicity: RocksDB ingests one column family per call, so before the
 //! first ingest the publish creates the column family `bulk_load_pending_v1`
@@ -12,17 +19,23 @@
 //! mid-ingest) deletes exactly the keys of those id ranges, which the
 //! precondition guarantees held nothing before.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use brainwire_core::acl::NodeAcl;
-use brainwire_core::codec::{encode_row, Row};
+use brainwire_core::codec::{decode_row, encode_row, Row};
 use brainwire_core::ids::{EdgeId, EdgeTypeId, NodeId, TypeId};
 use brainwire_core::schema::{Catalog, EdgeType, NodeType};
 use brainwire_core::value::Value;
-use rocksdb::{DBCompressionType, IngestExternalFileOptions, Options};
-use sha2::{Digest, Sha256};
+use rocksdb::{IngestExternalFileOptions, Options};
 
+use crate::bulk_runs::{
+    open_runs, IdCache, KeyIndex, Run, Scratch, Sorter, ACL, CHUNK, IDX, IN, INGESTED, NODE, OUT,
+    PK, RELATIONSHIP_IDX, REPEATED_EDGES, REPEATED_NODES, RUN_FAMILIES, VECTOR_IDX,
+};
+use crate::counts::Delta;
 use crate::db::{Database, StoreError};
 use crate::graph::{
     apply_props, check_edge_props, check_property_types, check_props, edge_key, encode_node,
@@ -36,14 +49,17 @@ pub const SCRATCH_DIR: &str = "bulk-load.tmp";
 pub(crate) const PENDING_FAMILY: &str = "bulk_load_pending_v1";
 const PENDING_KEY: &[u8] = b"load";
 const EDGE_COUNTER_KEY: &[u8] = b"seq/edge";
+/// Keys read from disk at once: a read holds the block of each of its keys, 16 KiB, until it
+/// ends, so a whole call of 10,000 rows would hold 160 MiB.
+const LOOKUP: usize = 256;
 /// Deletions one write of `recover` holds.
 const UNDO_BATCH: usize = if cfg!(test) { 64 } else { 4 << 20 };
-/// Largest arena chunk of a sorter: growth never copies what is already
-/// buffered. A load uses `budget / 32`, at most this.
-const CHUNK: usize = 16 << 20;
-/// Sorted runs one family may hold; more would pile up in L0 (its slowdown
-/// trigger is 40 files), so the load is refused instead.
-const MAX_RUNS: usize = 32;
+/// Deleted nodes remembered while a load is open; past it, any of them may be an end node.
+const MAX_DELETED: usize = if cfg!(test) { 64 } else { 1 << 20 };
+/// Source-table sets worth keeping per label: with more, the counts drop them all.
+const MAX_SOURCE_SETS: usize = 65;
+/// Least memory a load works with: with less, runs shrink towards one row each.
+const MIN_BUDGET: usize = if cfg!(test) { 4096 } else { 1 << 20 };
 /// Default memory budget of one load.
 pub const DEFAULT_BUDGET: usize = 1 << 30;
 
@@ -70,204 +86,432 @@ fn refused(message: impl Into<String>) -> BulkError {
     BulkError::Refused(message.into())
 }
 
-/// Relationship types written (through any transaction, committed or not) while a bulk load is
-/// open on the database. A keyless MERGE moves no id counter, so this is how publish learns
-/// that a loaded type got online writes without scanning the store.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What commits changed while a bulk load is open: the relationship types they wrote (a keyless
+/// MERGE moves no id counter) and the nodes they deleted among those the load may point to. It
+/// is how publish learns of them without scanning the store or remembering every end node.
 #[derive(Default)]
 pub struct BulkWatch {
-    armed: std::sync::atomic::AtomicBool,
-    types: std::sync::Mutex<HashSet<u16>>,
+    armed: AtomicBool,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    rels: HashSet<u16>,
+    /// Labels whose deleted nodes matter.
+    labels: HashSet<u16>,
+    deleted: Vec<u64>,
+    /// More nodes were deleted than `deleted` keeps.
+    overflow: bool,
 }
 
 impl BulkWatch {
-    pub(crate) fn note(&self, ty: EdgeTypeId) {
-        if self.armed.load(std::sync::atomic::Ordering::Relaxed) {
-            self.types
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(ty.0);
+    /// Called with a commit's writes once they are visible: a load that read the state before
+    /// them was armed by then.
+    pub(crate) fn note(&self, writes: &BTreeMap<(Cf, Vec<u8>), Option<Vec<u8>>>) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        let family = |cf: Cf| {
+            writes
+                .range((cf, Vec::new())..)
+                .take_while(move |((family, _), _)| *family == cf)
+        };
+        let mut seen = lock(&self.seen);
+        for ((_, key), value) in family(Cf::Node) {
+            let Ok(id) = key.as_slice().try_into().map(u64::from_be_bytes) else {
+                continue;
+            };
+            if value.is_none() && seen.labels.contains(&NodeId(id).type_id().0) {
+                if seen.deleted.len() < MAX_DELETED {
+                    seen.deleted.push(id);
+                } else {
+                    seen.overflow = true;
+                }
+            }
+        }
+        for ((_, key), _) in family(Cf::Out) {
+            if let Ok((_, ty, _, _)) = crate::graph::decode_edge_key(key) {
+                seen.rels.insert(ty.0);
+            }
         }
     }
 
-    fn arm(&self) {
-        self.types.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn arm(&self, labels: HashSet<u16>) {
+        *lock(&self.seen) = Seen {
+            labels,
+            ..Seen::default()
+        };
+        self.armed.store(true, Ordering::SeqCst);
     }
 
     fn disarm(&self) {
-        self.armed
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.armed.store(false, Ordering::SeqCst);
+        *lock(&self.seen) = Seen::default();
     }
 
     fn written(&self, ty: EdgeTypeId) -> bool {
-        self.types
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&ty.0)
+        lock(&self.seen).rels.contains(&ty.0)
     }
 }
 
-/// Families the loader writes, in ingest order.
-const FAMILIES: [&str; 8] = [
-    "node",
-    "pk",
-    "acl",
-    "idx",
-    "out",
-    "in",
-    crate::db::RELATIONSHIP_INDEX_FAMILY,
-    crate::db::VECTOR_INDEX_FAMILY,
-];
-const NODE: usize = 0;
-const PK: usize = 1;
-const ACL: usize = 2;
-const IDX: usize = 3;
-const OUT: usize = 4;
-const IN: usize = 5;
-const RELATIONSHIP_IDX: usize = 6;
-const VECTOR_IDX: usize = 7;
-
-/// Builds the refusal for an equal key found while sorting a run.
-type DuplicateError<'a> = dyn Fn(&[u8]) -> BulkError + 'a;
-
-/// Unsorted key/value pairs of one family, buffered in chunks and written
-/// as one sorted SST file (a run) when the load's budget is reached.
-#[derive(Default)]
-struct Sorter {
-    chunk: usize,
-    chunks: Vec<Vec<u8>>,
-    /// (chunk, offset, key length, value length).
-    entries: Vec<(u32, u32, u32, u32)>,
-    runs: Vec<PathBuf>,
+/// A loaded label.
+struct Label {
+    ty: TypeId,
+    first: u64,
+    /// A loaded relationship type can point to it: its keys go to the index.
+    resolves: bool,
 }
 
-impl Sorter {
-    fn put(&mut self, key: &[u8], value: &[u8]) {
-        let len = key.len() + value.len();
-        if self
-            .chunks
-            .last()
-            .is_none_or(|c| c.capacity() - c.len() < len)
-        {
-            self.chunks.push(Vec::with_capacity(self.chunk.max(len)));
-        }
-        let chunk = self.chunks.last_mut().expect("pushed");
-        let at = chunk.len();
-        chunk.extend_from_slice(key);
-        chunk.extend_from_slice(value);
-        self.entries.push((
-            (self.chunks.len() - 1) as u32,
-            at as u32,
-            key.len() as u32,
-            value.len() as u32,
-        ));
-    }
+/// What the loader and its readers share, on any thread.
+struct Shared {
+    catalog: Catalog,
+    typed: bool,
+    labels: HashMap<String, Label>,
+    rels: HashSet<String>,
+    scratch: Scratch,
+    /// Opened when the first key needs it.
+    index: Mutex<Option<Arc<KeyIndex>>>,
+    /// End nodes looked up lately.
+    ids: IdCache,
+}
 
-    fn bytes(&self) -> usize {
-        self.chunks.iter().map(Vec::capacity).sum::<usize>() + self.entries.capacity() * 16
+impl Shared {
+    fn index(&self) -> Option<Arc<KeyIndex>> {
+        lock(&self.index).clone()
     }
+}
 
-    /// Sort the buffer and write it as one run; frees the buffer.
-    // ponytail: no merge phase. Runs of one family may overlap and then land in
-    // L0, which RocksDB compacts after the load; past ~64 overlapping runs per
-    // family (data far above the budget) later writes stall until it catches
-    // up. A k-way merge of the runs is the upgrade if that matters.
-    fn spill(
-        &mut self,
-        family: &str,
-        path: PathBuf,
-        duplicate: Option<&DuplicateError>,
-    ) -> Result<(), BulkError> {
-        if self.entries.is_empty() {
-            return Ok(());
+/// One node row: `merge_node`, then (`acl`) `set_node_acl`.
+pub struct NodeRow<'a> {
+    pub key: &'a str,
+    pub props: &'a BTreeMap<String, Value>,
+    pub acl: Option<NodeAcl>,
+    /// The key may come again: see [`BulkLoader::node`].
+    pub repeated: bool,
+}
+
+/// One relationship row, by the keys of its end nodes.
+pub struct EdgeRow<'a> {
+    pub src: &'a str,
+    pub dst: &'a str,
+    pub props: &'a BTreeMap<String, Value>,
+    /// The merge key, or the pair of a keyless type, may come again.
+    pub repeated: bool,
+}
+
+struct ReadyNode<'a> {
+    key: &'a str,
+    props: &'a BTreeMap<String, Value>,
+    row: Row,
+    value: Vec<u8>,
+    acl: Option<Vec<u8>>,
+    repeated: bool,
+}
+
+/// Checked and encoded node rows, for [`BulkLoader::add_nodes`].
+pub struct NodeBatch<'a> {
+    label: &'a str,
+    rows: Vec<ReadyNode<'a>>,
+    sources: BTreeSet<Vec<String>>,
+    temporal: bool,
+    /// Why the batch stops before the row after `rows`.
+    failed: Option<BulkError>,
+}
+
+struct ReadyEdge<'a> {
+    src: NodeId,
+    dst: NodeId,
+    props: &'a BTreeMap<String, Value>,
+    row: Row,
+    value: Vec<u8>,
+    repeated: bool,
+}
+
+/// Checked, resolved and encoded relationship rows, for [`BulkLoader::add_edges`].
+pub struct EdgeBatch<'a> {
+    rel: &'a str,
+    rows: Vec<ReadyEdge<'a>>,
+    /// Positions of the rows whose end nodes do not exist, in the rows given.
+    pub missing: Vec<usize>,
+    /// An end node came from the store.
+    stored_ends: bool,
+    temporal: bool,
+    failed: Option<BulkError>,
+}
+
+/// Prepares rows for a load without holding the loader, so several threads can feed one load.
+#[derive(Clone)]
+pub struct BulkReader(Arc<Shared>);
+
+fn index_node(key: &[u8]) -> Vec<u8> {
+    [b"n", key].concat()
+}
+
+/// The identity of a keyed relationship: its ends, its type and the values of its merge key.
+fn index_edge(
+    (src, ty, dst): (NodeId, EdgeTypeId, NodeId),
+    fields: &[String],
+    props: &BTreeMap<String, Value>,
+) -> Vec<u8> {
+    let mut key = b"e".to_vec();
+    key.extend_from_slice(&src.0.to_be_bytes());
+    key.extend_from_slice(&ty.0.to_be_bytes());
+    key.extend_from_slice(&dst.0.to_be_bytes());
+    for field in fields {
+        if let Some(Value::Str(value)) = props.get(field) {
+            brainwire_core::keys::put_bytes(&mut key, value.as_bytes());
         }
-        let chunks = std::mem::take(&mut self.chunks);
-        let mut entries = std::mem::take(&mut self.entries);
-        let key = |&(c, at, k, _): &(u32, u32, u32, u32)| {
-            &chunks[c as usize][at as usize..(at + k) as usize]
+    }
+    key
+}
+
+/// The properties of a repeated row as given, NULLs included, for the log it waits in.
+fn encode_delta(props: &BTreeMap<String, Value>) -> Vec<u8> {
+    encode_row(&Row {
+        extra: props.clone(),
+        ..Row::default()
+    })
+}
+
+fn has_temporal(props: &BTreeMap<String, Value>) -> bool {
+    props.values().any(|v| v.temporal().is_some())
+}
+
+impl BulkReader {
+    /// Rows for `label`, checked and encoded.
+    pub fn nodes<'a>(
+        &self,
+        label: &'a str,
+        rows: impl IntoIterator<Item = NodeRow<'a>>,
+    ) -> NodeBatch<'a> {
+        let mut batch = NodeBatch {
+            label,
+            rows: Vec::new(),
+            sources: BTreeSet::new(),
+            temporal: false,
+            failed: None,
         };
-        entries.sort_unstable_by(|a, b| key(a).cmp(key(b)));
-        if let Some(duplicate) = duplicate {
-            if let Some(pair) = entries.windows(2).find(|w| key(&w[0]) == key(&w[1])) {
-                return Err(duplicate(key(&pair[0])));
+        batch.failed = rows
+            .into_iter()
+            .try_for_each(|row| self.ready_node(&mut batch, row))
+            .err();
+        batch
+    }
+
+    fn ready_node<'a>(
+        &self,
+        batch: &mut NodeBatch<'a>,
+        NodeRow {
+            key,
+            props,
+            acl,
+            repeated,
+        }: NodeRow<'a>,
+    ) -> Result<(), BulkError> {
+        check_props(props)?;
+        let ty = match (
+            self.0.catalog.node_type(batch.label),
+            self.0.labels.contains_key(batch.label),
+        ) {
+            (Some(ty), true) => ty,
+            (Some(_), false) => {
+                return Err(refused(format!("{} is not part of the load", batch.label)))
+            }
+            (None, _) => return Err(GraphError::UnknownLabel(batch.label.into()).into()),
+        };
+        let mut row = Row {
+            schema_version: self.0.catalog.version,
+            ..Row::default()
+        };
+        apply_props(&mut row, &ty.columns, props);
+        if self.0.typed {
+            check_property_types(&row, &ty.columns, batch.label)?;
+        }
+        let encoded = acl.as_ref().map(encode_node_acl).transpose()?;
+        if let Some(acl) = acl {
+            let mut sources = acl.sources;
+            sources.sort();
+            sources.dedup();
+            if batch.sources.len() < MAX_SOURCE_SETS {
+                batch.sources.insert(sources);
             }
         }
-        let opts = sst_options(family);
-        let mut writer = rocksdb::SstFileWriter::create(&opts);
-        writer.open(&path)?;
-        for e in &entries {
-            let (c, at, k, v) = *e;
-            let chunk = &chunks[c as usize];
-            let start = (at + k) as usize;
-            writer.put(key(e), &chunk[start..start + v as usize])?;
+        batch.temporal |= has_temporal(props);
+        batch.rows.push(ReadyNode {
+            key,
+            props,
+            value: encode_node(key, &row),
+            row,
+            acl: encoded,
+            repeated,
+        });
+        Ok(())
+    }
+
+    /// The ids of `keys` in `label`, and whether they came from the store.
+    fn resolve(
+        &self,
+        db: &Database,
+        label: &str,
+        keys: &[&str],
+    ) -> Result<(Vec<Option<NodeId>>, bool), BulkError> {
+        let ty = self
+            .0
+            .catalog
+            .node_type(label)
+            .ok_or_else(|| GraphError::UnknownLabel(label.into()))?
+            .id;
+        let cache = &self.0.ids;
+        let mut ids: Vec<_> = keys.iter().map(|key| cache.get(ty.0, key)).collect();
+        let mut wanted: Vec<(&str, usize)> = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ids[*i].is_none())
+            .map(|(i, key)| (*key, i))
+            .collect();
+        // Keys side by side share a block.
+        wanted.sort_unstable();
+        let mut found = |(key, i): (&str, usize), id: Option<NodeId>| {
+            if let Some(id) = id {
+                cache.put(ty.0, key, id);
+                ids[i] = Some(id);
+            }
+        };
+        let stored = !self.0.labels.contains_key(label);
+        let (txn, index) = (db.begin(), self.0.index());
+        for part in wanted.chunks(LOOKUP) {
+            if stored {
+                let keys: Vec<&str> = part.iter().map(|(key, _)| *key).collect();
+                crate::graph::find_typed_entity_ids_keyed::<GraphError>(
+                    &txn,
+                    &keys,
+                    ty,
+                    |i, id| {
+                        found(part[i], id);
+                        Ok(())
+                    },
+                )?;
+            } else if let Some(index) = &index {
+                let key = |(key, _): &(&str, usize)| index_node(&pk_key(key, ty));
+                let keys: Vec<_> = part.iter().map(key).collect();
+                for (hit, at) in index.get_many(&keys)?.into_iter().zip(part) {
+                    found(*at, hit.map(|(id, _)| NodeId(id)));
+                }
+            }
         }
-        writer.finish()?;
-        self.runs.push(path);
+        Ok((ids, stored))
+    }
+
+    /// Relationship rows of one type and pair of labels, with their end nodes resolved in one
+    /// read per side: nodes of this load that were added before, or nodes of the store (`db`,
+    /// the one the loader was created on) for a label outside the load.
+    pub fn edges<'a>(
+        &self,
+        db: &Database,
+        rel: &'a str,
+        (src_label, dst_label): (&str, &str),
+        rows: &[EdgeRow<'a>],
+    ) -> EdgeBatch<'a> {
+        let mut batch = EdgeBatch {
+            rel,
+            rows: Vec::with_capacity(rows.len()),
+            missing: Vec::new(),
+            stored_ends: false,
+            temporal: false,
+            failed: None,
+        };
+        batch.failed = self
+            .ready_edges(&mut batch, db, (src_label, dst_label), rows)
+            .err();
+        batch
+    }
+
+    fn ready_edges<'a>(
+        &self,
+        batch: &mut EdgeBatch<'a>,
+        db: &Database,
+        (src_label, dst_label): (&str, &str),
+        rows: &[EdgeRow<'a>],
+    ) -> Result<(), BulkError> {
+        let Shared { catalog, rels, .. } = &*self.0;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let et = catalog
+            .edge_type(batch.rel)
+            .ok_or_else(|| GraphError::UnknownEdgeType(batch.rel.into()))?;
+        if !rels.contains(batch.rel) {
+            return Err(refused(format!("{} is not part of the load", batch.rel)));
+        }
+        let keys = |end: fn(&EdgeRow<'a>) -> &'a str| rows.iter().map(end).collect::<Vec<_>>();
+        let (srcs, stored) = self.resolve(db, src_label, &keys(|r| r.src))?;
+        batch.stored_ends |= stored;
+        let (dsts, stored) = self.resolve(db, dst_label, &keys(|r| r.dst))?;
+        batch.stored_ends |= stored;
+        for (i, r) in rows.iter().enumerate() {
+            check_edge_props(r.props)?;
+            for field in &et.merge_key_fields {
+                if !matches!(r.props.get(field), Some(Value::Str(v)) if !v.is_empty()) {
+                    return Err(key_error(field).into());
+                }
+            }
+            let (Some(src), Some(dst)) = (srcs[i], dsts[i]) else {
+                batch.missing.push(i);
+                continue;
+            };
+            if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
+                return Err(GraphError::BadSignature(et.name.clone()).into());
+            }
+            let mut row = Row {
+                schema_version: catalog.version,
+                ..Row::default()
+            };
+            apply_props(&mut row, &et.columns, r.props);
+            if self.0.typed {
+                check_property_types(&row, &et.columns, &et.name)?;
+            }
+            batch.temporal |= has_temporal(r.props);
+            batch.rows.push(ReadyEdge {
+                src,
+                dst,
+                props: r.props,
+                value: encode_row(&row),
+                row,
+                repeated: r.repeated,
+            });
+        }
         Ok(())
     }
 }
 
-/// Same table options as the column families. Runs ingested into the last
-/// level are never compacted, so they get the bottommost compression (Zstd)
-/// here: `SstFileWriter` writes one compression for the whole file.
-fn sst_options(family: &str) -> Options {
-    let mut opts = crate::db::table_options(None, family);
-    if family != crate::db::VECTOR_INDEX_FAMILY {
-        opts.set_compression_type(DBCompressionType::Zstd);
-    }
-    opts
-}
-
-struct Label {
-    ty: TypeId,
-    first: u64,
-    next: u64,
-    /// Source keys by digest, so a node costs the same whatever its key's length.
-    keys: HashMap<KeyDigest, NodeId>,
-}
-
-/// The first 128 bits of a source key's SHA-256: collision resistant, so two keys of a
-/// load never share one, even keys chosen to.
-type KeyDigest = [u8; 16];
-
-/// Bytes charged to the budget per loaded node for its key map entry (digest, id and
-/// the hash table's spare capacity).
-const KEY_COST: usize = 40;
-
-fn digest(key: &str) -> KeyDigest {
-    Sha256::digest(key.as_bytes())[..16]
-        .try_into()
-        .expect("16 bytes")
-}
-
-/// A node or relationship whose key the caller declared repeated: kept here,
-/// merged row by row as the transactional writer would, and written at finish.
-type RepeatedNode = (Box<str>, Row, Option<Vec<u8>>);
-type EdgeIdentity = (NodeId, EdgeTypeId, NodeId, Vec<String>);
-
 pub struct BulkLoader {
-    catalog: Catalog,
-    typed: bool,
-    scratch: PathBuf,
+    shared: Arc<Shared>,
     budget: usize,
-    /// Room the buffers need above the key maps: one chunk per active family.
-    floor: usize,
-    labels: HashMap<String, Label>,
-    rels: HashSet<String>,
-    /// Endpoints resolved from the store (primary-key entry -> id), re-checked at publish.
-    external: HashMap<Vec<u8>, NodeId>,
+    /// Bytes set aside for looking up keys: the cache of ids, and the key index once open.
+    lookup_bytes: usize,
+    /// Next node id sequence per label.
+    next: HashMap<String, u64>,
+    /// Labels that got a row declared repeated: every later row asks the index.
+    repeats: HashSet<String>,
+    /// Source-table sets of the node ACLs per label, for the counts.
+    sources: BTreeMap<u16, BTreeSet<Vec<String>>>,
     first_edge: u64,
     next_edge: u64,
-    held: usize,
-    sorters: [Sorter; FAMILIES.len()],
-    repeated_nodes: BTreeMap<NodeId, RepeatedNode>,
-    repeated_edges: HashMap<EdgeIdentity, (EdgeId, Row)>,
-    /// Edge rows emitted per keyless type, to check for duplicate pairs across runs.
-    keyless_rows: HashMap<u16, u64>,
+    /// Rows logged as repeated, in order of arrival.
+    logged: u64,
+    sorters: [Sorter; RUN_FAMILIES.len()],
+    /// An end node came from the store.
+    stored_ends: bool,
     /// A row holds a date, a time or a duration.
     temporal: bool,
-    watch: std::sync::Arc<BulkWatch>,
-    files: usize,
+    watch: Arc<BulkWatch>,
+    /// Rows were lost to this error: the load cannot be published.
+    broken: Option<String>,
     finished: bool,
 }
 
@@ -305,13 +549,28 @@ impl Database {
     /// Start a bulk load of `labels` and relationship types `rels`.
     /// Refuses (`BulkError::Refused`, nothing written) unless the store is a
     /// standalone store without a request ledger, no loaded label declares a full-text index, and no node of a
-    /// loaded label and no relationship of a loaded type exists (for a
+    /// loaded label and no relationship of a loaded type exists (without exact counts, and for a
     /// relationship type whose source label is outside the load, that walks
-    /// the source label's nodes). `publish_bulk` checks again, catalog
-    /// included. `budget` bounds the loader's own buffers and key maps, in
-    /// bytes. Rows must carry every property (NULL to remove), as a repeated
+    /// the source label's relationships). `publish_bulk` checks again, catalog
+    /// included. `budget` bounds the loader's own memory, in
+    /// bytes (at least 1 MiB), whatever the number of rows; what does not fit waits in the scratch directory.
+    /// Rows must carry every property (NULL to remove), as a repeated
     /// key merges like consecutive transactional writes.
     pub fn bulk_loader(
+        &self,
+        catalog: &Catalog,
+        labels: &[&str],
+        rels: &[&str],
+        budget: usize,
+    ) -> Result<BulkLoader, BulkError> {
+        let load = self.begin_bulk(catalog, labels, rels, budget.max(MIN_BUDGET));
+        if load.is_err() {
+            self.bulk_watch.disarm();
+        }
+        load
+    }
+
+    fn begin_bulk(
         &self,
         catalog: &Catalog,
         labels: &[&str],
@@ -327,10 +586,22 @@ impl Database {
         {
             return Err(refused("the store is a replicated (quorum) store"));
         }
+        let rel_types: Vec<&EdgeType> = rels
+            .iter()
+            .map(|&rel| {
+                catalog
+                    .edge_type(rel)
+                    .ok_or_else(|| GraphError::UnknownEdgeType(rel.into()))
+            })
+            .collect::<Result<_, _>>()?;
+        let ends: HashSet<TypeId> = rel_types
+            .iter()
+            .flat_map(|et| et.signatures.iter().flat_map(|(src, dst)| [*src, *dst]))
+            .collect();
         // Armed before the checks below, so a write between them and the publish is seen.
-        let watch = std::sync::Arc::clone(&self.bulk_watch);
-        watch.arm();
-        let mut loaded = HashMap::new();
+        let watch = Arc::clone(&self.bulk_watch);
+        watch.arm(ends.iter().map(|ty| ty.0).collect());
+        let (mut loaded, mut next) = (HashMap::new(), HashMap::new());
         for &label in labels {
             let ty = catalog
                 .node_type(label)
@@ -344,21 +615,18 @@ impl Database {
                 return Err(refused(format!("{label} already holds nodes")));
             }
             let first = counter(self, &crate::alloc::node_counter_key(ty.id), 0)?;
+            next.insert(label.to_string(), first);
             loaded.insert(
                 label.to_string(),
                 Label {
                     ty: ty.id,
                     first,
-                    next: first,
-                    keys: HashMap::new(),
+                    resolves: ends.contains(&ty.id),
                 },
             );
         }
         let types: HashSet<TypeId> = loaded.values().map(|l| l.ty).collect();
-        for &rel in rels {
-            let et = catalog
-                .edge_type(rel)
-                .ok_or_else(|| GraphError::UnknownEdgeType(rel.into()))?;
+        for et in rel_types {
             check_rel_is_empty(self, et, &types)?;
         }
         let scratch = self.directory().join(SCRATCH_DIR);
@@ -371,33 +639,42 @@ impl Database {
             .map_err(|e| StoreError::Corrupt(format!("bulk scratch: {e}")))?;
         let first_edge = counter(self, EDGE_COUNTER_KEY, 1)?;
         let chunk = (budget / 32).clamp(1, CHUNK);
-        Ok(BulkLoader {
-            catalog: catalog.clone(),
-            typed: self.has_typed_property_format(),
-            scratch,
+        // A load of nodes alone looks nothing up; one of relationships alone, little else.
+        let cache = match (rels.is_empty(), loaded.is_empty()) {
+            (true, _) => 0,
+            (false, true) => budget / 2,
+            (false, false) => budget / 4,
+        };
+        let resolves = loaded.values().any(|l| l.resolves);
+        let mut load = BulkLoader {
+            shared: Arc::new(Shared {
+                catalog: catalog.clone(),
+                typed: self.has_typed_property_format(),
+                labels: loaded,
+                rels: rels.iter().map(|r| r.to_string()).collect(),
+                scratch: Scratch::new(scratch, self.disk_reserve),
+                index: Mutex::new(None),
+                ids: IdCache::new(cache),
+            }),
             budget,
-            floor: (6
-                + usize::from(self.has_relationship_index_format())
-                + usize::from(self.has_vector_index_format()))
-                * chunk,
-            labels: loaded,
-            rels: rels.iter().map(|r| r.to_string()).collect(),
-            external: HashMap::new(),
+            lookup_bytes: cache,
+            next,
+            repeats: HashSet::new(),
+            sources: BTreeMap::new(),
             first_edge,
             next_edge: first_edge,
-            held: 0,
-            sorters: std::array::from_fn(|_| Sorter {
-                chunk,
-                ..Sorter::default()
-            }),
-            repeated_nodes: BTreeMap::new(),
-            repeated_edges: HashMap::new(),
-            keyless_rows: HashMap::new(),
+            logged: 0,
+            sorters: std::array::from_fn(|family| Sorter::new(family, chunk)),
+            stored_ends: false,
             temporal: false,
             watch,
-            files: 0,
+            broken: None,
             finished: false,
-        })
+        };
+        if resolves {
+            load.open_index()?;
+        }
+        Ok(load)
     }
 }
 
@@ -408,27 +685,36 @@ fn check_rel_is_empty(
     et: &EdgeType,
     loaded: &HashSet<TypeId>,
 ) -> Result<(), BulkError> {
+    let holds = || refused(format!("{} already holds relationships", et.name));
+    if let Some(counts) = db.begin().counts()? {
+        return match counts.edges.get(&et.id) {
+            Some(_) => Err(holds()),
+            None => Ok(()),
+        };
+    }
+    let mut it = db.db.raw_iterator_cf(&db.cf("out")?);
     for (src, _) in &et.signatures {
         if loaded.contains(src) {
             continue;
         }
-        let txn = db.begin();
-        let mut found = false;
-        crate::graph::visit_nodes_of_type::<GraphError>(&txn, *src, |id| {
-            crate::graph::visit_edges_of_type::<GraphError>(
-                &txn,
-                crate::txn::Cf::Out,
-                id,
-                et.id,
-                |_| {
-                    found = true;
-                    Ok(())
-                },
-            )
-        })?;
-        if found {
-            return Err(refused(format!("{} already holds relationships", et.name)));
+        let (mut from, hi) = type_range(*src)?;
+        // From node to node, straight to where this type would start.
+        loop {
+            it.seek(&from);
+            let Some(key) = it.key().filter(|k| *k < hi.as_slice()) else {
+                break;
+            };
+            let (node, ty, _, _) = crate::graph::decode_edge_key(key)?;
+            if ty == et.id {
+                return Err(holds());
+            }
+            from = if ty < et.id {
+                [&node.0.to_be_bytes()[..], &et.id.0.to_be_bytes()].concat()
+            } else {
+                (node.0 + 1).to_be_bytes().to_vec()
+            };
         }
+        it.status()?;
     }
     Ok(())
 }
@@ -444,29 +730,60 @@ fn edge_id(next: &mut u64, keyless: bool) -> Result<EdgeId, BulkError> {
     Ok(id)
 }
 
-fn edge_family(family: usize) -> bool {
-    matches!(family, OUT | IN | 6)
+fn rel_name(catalog: &Catalog, ty: u16) -> &str {
+    let found = catalog.edge_types.iter().find(|et| et.id.0 == ty);
+    found.map_or("?", |et| et.name.as_str())
 }
 
-/// The refusal for an equal key in an edge family: one pair written twice.
-fn duplicate_pair(catalog: &Catalog, family: usize, key: &[u8]) -> BulkError {
-    let decoded = (family != 6)
-        .then(|| crate::graph::decode_edge_key(key).ok())
-        .flatten();
-    match decoded {
-        Some((a, ty, b, _)) => {
-            let (src, dst) = if family == IN { (b, a) } else { (a, b) };
-            let name = catalog
-                .edge_types
-                .iter()
-                .find(|et| et.id == ty)
-                .map_or("?", |et| et.name.as_str());
+fn label_name(catalog: &Catalog, ty: u16) -> &str {
+    let found = catalog.node_types.iter().find(|t| t.id.0 == ty);
+    found.map_or("?", |t| t.label.as_str())
+}
+
+/// The error for a key found twice in one run, where the key itself is at hand.
+fn duplicate_key(catalog: &Catalog, family: usize, key: &[u8]) -> BulkError {
+    let ty = |at: usize| {
+        key.get(at..at + 2)
+            .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    match family {
+        PK => {
+            let name = brainwire_core::keys::get_bytes(&mut &key[..]).unwrap_or_default();
             refused(format!(
-                "{name} got the pair (node {}, node {}) twice without repeated=true",
-                src.0, dst.0
+                "{} key {:?} repeats undeclared",
+                label_name(catalog, ty(key.len().saturating_sub(2))),
+                String::from_utf8_lossy(&name)
             ))
         }
-        None => refused("a relationship pair was given twice without repeated=true"),
+        OUT | IN => match crate::graph::decode_edge_key(key) {
+            Ok((a, _, b, _)) => {
+                let (src, dst) = if family == IN { (b, a) } else { (a, b) };
+                refused(format!(
+                    "{} got the pair (node {}, node {}) twice without repeated=true",
+                    rel_name(catalog, ty(8)),
+                    src.0,
+                    dst.0
+                ))
+            }
+            Err(e) => e.into(),
+        },
+        _ => duplicate_type(catalog, family, 0),
+    }
+}
+
+/// The error for a key found twice across runs, where only its type is known.
+fn duplicate_type(catalog: &Catalog, family: usize, ty: u16) -> BulkError {
+    match family {
+        PK => refused(format!(
+            "{} got the same key twice without repeated=true",
+            label_name(catalog, ty)
+        )),
+        OUT | IN => refused(format!(
+            "{} got the same pair twice without repeated=true",
+            rel_name(catalog, ty)
+        )),
+        RELATIONSHIP_IDX => refused("a relationship pair was given twice without repeated=true"),
+        _ => StoreError::Corrupt(format!("{} holds a key twice", RUN_FAMILIES[family])).into(),
     }
 }
 
@@ -612,23 +929,20 @@ fn parse_pending(bytes: &[u8]) -> Result<(NodeRanges, Vec<u16>), StoreError> {
     Ok((nodes, rels))
 }
 
-/// A load whose rows are all in sorted runs, ready for `Database::publish_bulk`.
+/// A load whose rows are all in sorted files, ready for `Database::publish_bulk`.
 /// Dropping it removes its scratch files.
 pub struct PreparedLoad {
-    catalog: Catalog,
+    shared: Arc<Shared>,
     /// (type, first seq, next seq) per loaded label.
     labels: Vec<(TypeId, u64, u64)>,
     first_edge: u64,
     next_edge: u64,
-    /// Keyless relationship types of the load: their online writes move no counter.
-    keyless: Vec<String>,
-    /// Ids of every relationship type of the load.
-    rels: Vec<u16>,
     temporal: bool,
-    watch: std::sync::Arc<BulkWatch>,
-    external: HashMap<Vec<u8>, NodeId>,
-    runs: [Vec<PathBuf>; FAMILIES.len()],
-    scratch: PathBuf,
+    watch: Arc<BulkWatch>,
+    stored_ends: bool,
+    /// What the load adds to the counts.
+    delta: Delta,
+    runs: Vec<Run>,
     published: bool,
 }
 
@@ -636,8 +950,50 @@ impl Drop for PreparedLoad {
     fn drop(&mut self) {
         self.watch.disarm();
         if !self.published {
-            let _ = remove_scratch(&self.scratch);
+            let _ = remove_scratch(&self.shared.scratch.dir);
         }
+    }
+}
+
+impl PreparedLoad {
+    /// Whether a loaded relationship starts or ends at a node deleted since the load began.
+    /// Outgoing keys start with the source, incoming ones with the target.
+    fn lost_an_end(&self) -> Result<bool, BulkError> {
+        let (mut deleted, overflow) = {
+            let seen = lock(&self.watch.seen);
+            (seen.deleted.clone(), seen.overflow)
+        };
+        if !self.stored_ends || deleted.is_empty() {
+            return Ok(false);
+        }
+        if overflow {
+            return Ok(true);
+        }
+        deleted.sort_unstable();
+        for family in [OUT, IN] {
+            let scratch = &self.shared.scratch;
+            // The scratch store takes the files it opens: give it links to them.
+            let linked = self.runs[family]
+                .linked(scratch)
+                .map_err(|e| StoreError::Corrupt(format!("bulk scratch: {e}")))?;
+            let dir = scratch.path("check");
+            let db = open_runs(&dir, vec![linked])?;
+            let mut it = db.raw_iterator();
+            for id in &deleted {
+                it.seek(id.to_be_bytes());
+                if it
+                    .key()
+                    .is_some_and(|key| key.starts_with(&id.to_be_bytes()))
+                {
+                    return Ok(true);
+                }
+                it.status()?;
+            }
+            drop(it);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(false)
     }
 }
 
@@ -645,13 +1001,27 @@ impl Drop for PreparedLoad {
 thread_local! {
     /// Test hook: fail the publish after this many families were ingested.
     static STOP_AFTER_INGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Test hook: fail at this point of `publish_bulk` (1 the record, 2 the drop).
+    /// Test hook: fail at this point: of `publish_bulk` (1 the record, 2 the drop) or of the
+    /// loader (3 before a run is written, 4 after a merge wrote its files).
     static FAIL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Test hook: wait there to be killed instead of failing.
+    static HANG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn injected(_point: u8) -> Result<(), StoreError> {
+#[cfg(test)]
+fn hang_if_told() {
+    if HANG.with(|h| h.get()) {
+        println!("ready to die");
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+pub(crate) fn injected(_point: u8) -> Result<(), StoreError> {
     #[cfg(test)]
     if FAIL_AT.with(|f| f.get()) == _point {
+        hang_if_told();
         FAIL_AT.with(|f| f.set(0));
         return Err(StoreError::Corrupt("injected by the test hook".into()));
     }
@@ -667,7 +1037,7 @@ impl Database {
     /// next open undoes the partial ingest.
     pub fn publish_bulk(&mut self, mut load: PreparedLoad) -> Result<u64, BulkError> {
         // An index declared meanwhile would miss the loaded nodes.
-        if self.catalog()?.as_ref() != Some(&load.catalog) {
+        if self.catalog()?.as_ref() != Some(&load.shared.catalog) {
             return Err(refused("the catalog changed during the load"));
         }
         for &(ty, first, _) in &load.labels {
@@ -677,33 +1047,26 @@ impl Database {
                 return Err(refused("a loaded label changed during the load"));
             }
         }
-        // Counters do not move when a node is deleted, so each endpoint taken from the
-        // store is re-read: one point lookup per distinct endpoint, cheaper than holding
-        // a snapshot (which would pin the store's compaction for the whole load). The
-        // publish is exclusive, so nothing can change the entries after this check.
-        {
-            let txn = self.begin();
-            for (pk, id) in &load.external {
-                let current = txn.with_get(Cf::Pk, pk, |v| {
-                    v.map(crate::graph::node_id_value).transpose()
-                })?;
-                if current != Some(*id) {
-                    return Err(refused("a node an edge points to changed during the load"));
-                }
-            }
+        // Counters do not move when a node is deleted: the watch saw it. The publish is
+        // exclusive, so nothing can change after this check.
+        if load.lost_an_end()? {
+            return Err(refused("a node an edge points to changed during the load"));
         }
         if counter(self, EDGE_COUNTER_KEY, 1)? != load.first_edge {
             return Err(refused("relationships were written during the load"));
         }
-        // A keyless MERGE moves no counter: the watch armed at `bulk_loader` saw it instead.
-        for rel in &load.keyless {
-            if load
-                .catalog
-                .edge_type(rel)
-                .is_some_and(|et| load.watch.written(et.id))
-            {
-                return Err(refused("relationships were written during the load"));
-            }
+        let rels: Vec<&EdgeType> = load
+            .shared
+            .rels
+            .iter()
+            .filter_map(|rel| load.shared.catalog.edge_type(rel))
+            .collect();
+        // A keyless MERGE moves no counter either.
+        if rels
+            .iter()
+            .any(|et| et.merge_key_fields.is_empty() && load.watch.written(et.id))
+        {
+            return Err(refused("relationships were written during the load"));
         }
         let nodes: Vec<_> = load
             .labels
@@ -711,8 +1074,8 @@ impl Database {
             .map(|&(ty, first, next)| serde_json::json!([ty.0, first, next]))
             .collect();
         let mut record = serde_json::json!({ "nodes": nodes });
-        if !load.external.is_empty() {
-            record["rels"] = serde_json::json!(load.rels);
+        if load.stored_ends {
+            record["rels"] = rels.iter().map(|et| et.id.0).collect();
         }
         let record = record.to_string();
         if load.temporal {
@@ -737,19 +1100,21 @@ impl Database {
             return Err(error.into());
         }
         let db = &*self;
-        let seq = db.committer.publish_external(db, |batch| {
+        let seq = db.committer.publish_external(db, &load.delta, |batch| {
             let mut ingest = IngestExternalFileOptions::default();
             ingest.set_move_files(true);
             #[cfg(test)]
             let mut ingested = 0;
-            for (family, runs) in FAMILIES.iter().zip(&load.runs) {
-                if !runs.is_empty() {
+            for (family, run) in RUN_FAMILIES.iter().zip(&load.runs) {
+                if !run.files.is_empty() {
+                    let files: Vec<&Path> = run.files.iter().map(|f| f.path.as_path()).collect();
                     db.db
-                        .ingest_external_file_cf_opts(&db.cf(family)?, &ingest, runs.clone())?;
+                        .ingest_external_file_cf_opts(&db.cf(family)?, &ingest, files)?;
                     #[cfg(test)]
                     {
                         ingested += 1;
                         if STOP_AFTER_INGESTS.with(|s| s.get()) == ingested {
+                            hang_if_told();
                             STOP_AFTER_INGESTS.with(|s| s.set(0));
                             return Err(StoreError::Corrupt("stopped by the test hook".into()));
                         }
@@ -783,20 +1148,65 @@ impl Database {
         }
         self.clear_id_cache_after_apply();
         load.published = true;
-        let _ = remove_scratch(&load.scratch);
+        let _ = remove_scratch(&load.shared.scratch.dir);
         Ok(seq)
     }
 }
 
 impl BulkLoader {
-    /// Bytes the loader holds now (key maps and buffered rows), against its budget.
+    /// Prepares rows for this load on any thread; see [`BulkReader`].
+    pub fn reader(&self) -> BulkReader {
+        BulkReader(Arc::clone(&self.shared))
+    }
+
+    /// Bytes the loader holds now (buffered rows, and what looks up keys), against its budget.
     pub fn held_bytes(&self) -> usize {
-        self.held + self.sorters.iter().map(Sorter::bytes).sum::<usize>()
+        self.lookup_bytes + self.sorters.iter().map(Sorter::bytes).sum::<usize>()
+    }
+
+    /// Bytes of the load's files on disk.
+    pub fn scratch_bytes(&self) -> u64 {
+        let runs = self.sorters.iter().flat_map(|s| &s.runs).map(Run::bytes);
+        runs.sum::<u64>() + self.shared.index().map_or(0, |i| i.disk_bytes())
+    }
+
+    /// The key index takes its share of the budget from the row buffers.
+    fn open_index(&mut self) -> Result<Arc<KeyIndex>, BulkError> {
+        let mut index = lock(&self.shared.index);
+        if let Some(open) = &*index {
+            return Ok(Arc::clone(open));
+        }
+        let memory = self.budget / 4;
+        self.lookup_bytes += memory;
+        let open = KeyIndex::open(&self.shared.scratch.path("keys"), memory)?;
+        let open = Arc::new(open);
+        *index = Some(Arc::clone(&open));
+        Ok(open)
+    }
+
+    /// An error that lost rows: the load must not be published without them.
+    fn guard<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T, BulkError>,
+    ) -> Result<T, BulkError> {
+        if let Some(why) = &self.broken {
+            return Err(refused(format!("the load failed before: {why}")));
+        }
+        let result = work(self);
+        if let Err(e) = &result {
+            self.broken = Some(e.to_string());
+            // The disk may be what failed: give the space back now, not when the load is dropped.
+            *lock(&self.shared.index) = None;
+            self.sorters = std::array::from_fn(|family| Sorter::new(family, CHUNK));
+            let _ = remove_scratch(&self.shared.scratch.dir);
+        }
+        result
     }
 
     /// Add one node row, as `merge_node` then (`acl`) `set_node_acl` would.
-    /// A key seen before must have been declared `repeated` at its first row:
-    /// such rows merge in memory (last write wins) and are written at finish.
+    /// A key that comes more than once must be declared `repeated` at its first row:
+    /// its rows merge at finish, the last write winning. Without it the load is refused, here
+    /// or at finish.
     pub fn node(
         &mut self,
         label: &str,
@@ -805,54 +1215,103 @@ impl BulkLoader {
         acl: Option<&NodeAcl>,
         repeated: bool,
     ) -> Result<(), BulkError> {
-        check_props(props)?;
-        self.temporal |= props.values().any(|v| v.temporal().is_some());
-        let acl = acl.map(encode_node_acl).transpose()?;
-        let Some(l) = self.labels.get_mut(label) else {
-            return Err(match self.catalog.node_type(label) {
-                Some(_) => refused(format!("{label} is not part of the load")),
-                None => GraphError::UnknownLabel(label.into()).into(),
-            });
+        let row = NodeRow {
+            key,
+            props,
+            acl: acl.cloned(),
+            repeated,
         };
-        let k = digest(key);
-        if let Some(&id) = l.keys.get(&k) {
-            let ty = self.catalog.node_type(label).expect("loaded label");
-            let Some((_, row, stored_acl)) = self.repeated_nodes.get_mut(&id) else {
-                return Err(refused(format!("{label} key {key:?} repeats undeclared")));
-            };
-            row.schema_version = self.catalog.version;
-            row.columns.retain(|c, _| !ty.retired_columns.contains(c));
-            apply_props(row, &ty.columns, props);
-            if self.typed {
-                check_property_types(row, &ty.columns, label)?;
+        let batch = self.reader().nodes(label, [row]);
+        self.add_nodes(batch).1
+    }
+
+    /// Adds the rows of a batch in order and tells how many were added before an error. An
+    /// error of the store ends the load; after one about a row, the rows before it stay.
+    pub fn add_nodes(&mut self, batch: NodeBatch) -> (u64, Result<(), BulkError>) {
+        let mut added = 0;
+        if let (Some(label), false) = (self.shared.labels.get(batch.label), batch.rows.is_empty()) {
+            let sets = self.sources.entry(label.ty.0).or_default();
+            sets.extend(batch.sources);
+            while sets.len() > MAX_SOURCE_SETS {
+                sets.pop_last();
             }
-            *stored_acl = acl;
-            return Ok(());
         }
-        let id = NodeId::new(0, l.ty, l.next).map_err(GraphError::from)?;
-        l.next += 1;
-        l.keys.insert(k, id);
-        self.held += KEY_COST;
-        let ty = self.catalog.node_type(label).expect("loaded label");
-        let mut row = Row {
-            schema_version: self.catalog.version,
-            ..Row::default()
+        self.temporal |= batch.temporal;
+        let shared = Arc::clone(&self.shared);
+        for row in batch.rows {
+            match self.add_node(&shared, batch.label, row) {
+                Ok(()) => added += 1,
+                Err(e) => return (added, Err(e)),
+            }
+        }
+        (added, batch.failed.map_or(Ok(()), Err))
+    }
+
+    fn add_node(&mut self, shared: &Shared, label: &str, n: ReadyNode) -> Result<(), BulkError> {
+        let (l, ty) = (
+            &shared.labels[label],
+            shared.catalog.node_type(label).expect("loaded label"),
+        );
+        let pk = pk_key(n.key, l.ty);
+        let mut known = None;
+        if n.repeated || self.repeats.contains(label) {
+            let index = self.open_index()?;
+            known = index.get(&index_node(&pk))?;
+            if matches!(known, Some((_, false))) {
+                return Err(refused(format!(
+                    "{label} key {:?} repeats undeclared",
+                    n.key
+                )));
+            }
+        }
+        let repeated = n.repeated || known.is_some();
+        let id = match known {
+            Some((id, _)) => NodeId(id),
+            None => {
+                let next = self.next.get_mut(label).expect("loaded label");
+                let id = NodeId::new(0, l.ty, *next).map_err(GraphError::from)?;
+                *next += 1;
+                id
+            }
         };
-        apply_props(&mut row, &ty.columns, props);
-        if self.typed {
-            check_property_types(&row, &ty.columns, label)?;
-        }
-        if repeated {
-            self.held += key.len() + 512;
-            self.repeated_nodes.insert(id, (key.into(), row, acl));
-        } else {
-            emit_node(&mut self.sorters, ty, id, key, &row, acl.as_deref());
-        }
-        self.within_budget()
+        self.guard(|load| {
+            if known.is_none() && (repeated || l.resolves) {
+                load.open_index()?.put(&index_node(&pk), id.0, repeated)?;
+            }
+            if repeated {
+                if !load.repeats.contains(label) {
+                    load.repeats.insert(label.into());
+                }
+                let mut value = Vec::with_capacity(n.key.len() + 64);
+                brainwire_core::keys::put_bytes(&mut value, n.key.as_bytes());
+                let acl = n.acl.as_deref();
+                value.extend_from_slice(&acl.map_or(0, |a| a.len() as u32 + 1).to_be_bytes());
+                value.extend_from_slice(acl.unwrap_or_default());
+                value.extend_from_slice(&encode_delta(n.props));
+                load.log(REPEATED_NODES, &node_key(id), &value);
+            } else {
+                emit_node(
+                    &mut load.sorters,
+                    ty,
+                    (id, &pk),
+                    (&n.row, &n.value),
+                    n.acl.as_deref(),
+                );
+            }
+            load.within_budget()
+        })
+    }
+
+    /// Keeps a repeated row for the finish, under what identifies it and its turn.
+    fn log(&mut self, family: usize, identity: &[u8], value: &[u8]) {
+        self.logged += 1;
+        let key = [identity, &self.logged.to_be_bytes()].concat();
+        self.sorters[family].put(&key, value);
     }
 
     /// Add one relationship row, as `merge_keyed_edge` (keyed type) or `merge_edge`
-    /// (keyless type: one relationship per source and target, props merged) would, one direction. Endpoints are nodes of this load or nodes already in the store
+    /// (keyless type: one relationship per source and target, props merged) would, one
+    /// direction. Endpoints are nodes of this load or nodes already in the store
     /// (`db` is the store the loader was created on). A merge key (for a keyless type,
     /// a source and target pair) that may repeat must be declared `repeated` on every one of
     /// its rows.
@@ -865,290 +1324,299 @@ impl BulkLoader {
         props: &BTreeMap<String, Value>,
         repeated: bool,
     ) -> Result<(), BulkError> {
-        check_edge_props(props)?;
-        self.temporal |= props.values().any(|v| v.temporal().is_some());
-        let et = self
-            .catalog
-            .edge_type(rel)
-            .ok_or_else(|| GraphError::UnknownEdgeType(rel.into()))?;
-        if !self.rels.contains(rel) {
-            return Err(refused(format!("{rel} is not part of the load")));
-        }
-        for field in &et.merge_key_fields {
-            if !matches!(props.get(field), Some(Value::Str(v)) if !v.is_empty()) {
-                return Err(key_error(field).into());
-            }
-        }
-        let [src, dst] = [(src_label, src_key), (dst_label, dst_key)].map(|(label, key)| {
-            resolve(
-                (&self.catalog, &self.labels),
-                (&mut self.external, &mut self.held),
-                db,
-                label,
-                key,
-            )
-        });
-        let (src, dst) = (src?, dst?);
-        if !et.signatures.contains(&(src.type_id(), dst.type_id())) {
-            return Err(GraphError::BadSignature(et.name.clone()).into());
-        }
-        let keyless = et.merge_key_fields.is_empty();
-        let new_row = || -> Result<Row, BulkError> {
-            let mut row = Row {
-                schema_version: self.catalog.version,
-                ..Row::default()
-            };
-            apply_props(&mut row, &et.columns, props);
-            if self.typed {
-                check_property_types(&row, &et.columns, &et.name)?;
-            }
-            Ok(row)
+        let row = EdgeRow {
+            src: src_key,
+            dst: dst_key,
+            props,
+            repeated,
         };
-        if repeated {
-            let identity = (
-                src,
-                et.id,
-                dst,
-                et.merge_key_fields
-                    .iter()
-                    .map(|f| match &props[f] {
-                        Value::Str(s) => s.clone(),
-                        _ => unreachable!("checked above"),
-                    })
-                    .collect(),
-            );
-            if let Some((_, row)) = self.repeated_edges.get_mut(&identity) {
-                row.schema_version = self.catalog.version;
-                apply_props(row, &et.columns, props);
-                if self.typed {
-                    check_property_types(row, &et.columns, &et.name)?;
-                }
-                return Ok(());
-            }
-            let row = new_row()?;
-            let id = edge_id(&mut self.next_edge, keyless)?;
-            self.held += 1024;
-            self.repeated_edges.insert(identity, (id, row));
-        } else {
-            let row = new_row()?;
-            let id = edge_id(&mut self.next_edge, keyless)?;
-            if keyless {
-                *self.keyless_rows.entry(et.id.0).or_default() += 1;
-            }
-            emit_edge(&mut self.sorters, et, (src, dst, id), &row);
+        self.edges(db, rel, (src_label, dst_label), &[row])
+    }
+
+    /// [`Self::edge`] for many rows of one type and pair of labels. The first row, if any,
+    /// whose end node does not exist is an error, and no row is added.
+    pub fn edges(
+        &mut self,
+        db: &Database,
+        rel: &str,
+        (src_label, dst_label): (&str, &str),
+        rows: &[EdgeRow],
+    ) -> Result<(), BulkError> {
+        let reader = self.reader();
+        let batch = reader.edges(db, rel, (src_label, dst_label), rows);
+        if let Some(row) = batch.missing.first().map(|&i| &rows[i]) {
+            let (ids, _) = reader.resolve(db, src_label, &[row.src])?;
+            let (label, key) = match ids[0] {
+                None => (src_label, row.src),
+                Some(_) => (dst_label, row.dst),
+            };
+            return Err(BulkError::MissingEndpoint {
+                label: label.into(),
+                key: key.into(),
+            });
         }
+        self.add_edges(batch).1
+    }
+
+    /// Adds the rows of a batch in order, like [`Self::add_nodes`]. Its `missing` rows are not
+    /// among them.
+    pub fn add_edges(&mut self, batch: EdgeBatch) -> (u64, Result<(), BulkError>) {
+        let mut added = 0;
+        self.temporal |= batch.temporal;
+        self.stored_ends |= batch.stored_ends;
+        let shared = Arc::clone(&self.shared);
+        if let Some(et) = shared.catalog.edge_type(batch.rel) {
+            for row in batch.rows {
+                match self.guard(|load| load.add_edge(et, row)) {
+                    Ok(()) => added += 1,
+                    Err(e) => return (added, Err(e)),
+                }
+            }
+        }
+        (added, batch.failed.map_or(Ok(()), Err))
+    }
+
+    fn add_edge(&mut self, et: &EdgeType, e: ReadyEdge) -> Result<(), BulkError> {
+        let keyless = et.merge_key_fields.is_empty();
+        if !e.repeated {
+            let id = edge_id(&mut self.next_edge, keyless)?;
+            emit_edge(
+                &mut self.sorters,
+                et,
+                (e.src, e.dst, id),
+                (&e.row, &e.value),
+            );
+            return self.within_budget();
+        }
+        let id = if keyless {
+            EdgeId::MERGED
+        } else {
+            let identity = index_edge((e.src, et.id, e.dst), &et.merge_key_fields, e.props);
+            let index = self.open_index()?;
+            match index.get(&identity)? {
+                Some((id, _)) => EdgeId(id),
+                None => {
+                    let id = edge_id(&mut self.next_edge, false)?;
+                    index.put(&identity, id.0, true)?;
+                    id
+                }
+            }
+        };
+        let identity = edge_key(e.src, et.id, e.dst, id);
+        self.log(REPEATED_EDGES, &identity, &encode_delta(e.props));
         self.within_budget()
     }
 
-    /// Runs of the outgoing family may overlap, and an overlapping run silently shadows
-    /// the keys of an older one. A keyless pair given twice produces one key twice: within a
-    /// run the spill refuses it; across runs only a count can tell, so the runs are read
-    /// back through a scratch database (shadowed keys vanish) and each keyless type's
-    /// distinct keys compared with the rows emitted for it. No per-pair memory is kept.
-    fn check_keyless_pairs(&self) -> Result<(), BulkError> {
-        let runs = &self.sorters[OUT].runs;
-        if runs.len() < 2 || self.keyless_rows.is_empty() {
-            return Ok(());
-        }
-        let dir = self.scratch.join("duplicate-check");
-        let mut opts = Options::default();
-        opts.create_if_missing(true);
-        let db = rocksdb::DB::open(&opts, &dir).map_err(StoreError::from)?;
-        let mut ingest = IngestExternalFileOptions::default();
-        ingest.set_move_files(false);
-        db.ingest_external_file_opts(&ingest, runs.clone())
-            .map_err(StoreError::from)?;
-        let mut seen: HashMap<u16, u64> = HashMap::new();
-        for item in db.iterator(rocksdb::IteratorMode::Start) {
-            let (key, _) = item.map_err(StoreError::from)?;
-            let (_, ty, _, _) = crate::graph::decode_edge_key(&key)?;
-            if self.keyless_rows.contains_key(&ty.0) {
-                *seen.entry(ty.0).or_default() += 1;
+    /// Runs a merge reads at once: each needs buffers.
+    fn fan(&self) -> usize {
+        (self.budget >> 21).clamp(16, 256)
+    }
+
+    /// Budget not taken now, for the buffers of a merge.
+    fn room(&self) -> usize {
+        self.budget.saturating_sub(self.held_bytes())
+    }
+
+    /// Writes the largest buffers to disk once the load is over its budget.
+    fn within_budget(&mut self) -> Result<(), BulkError> {
+        while self.held_bytes() > self.budget {
+            let largest = self.sorters.iter().map(Sorter::bytes).max().unwrap_or(0);
+            if largest == 0 {
+                return Ok(());
             }
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-        for (ty, rows) in &self.keyless_rows {
-            if seen.get(ty).copied().unwrap_or(0) != *rows {
-                let name = self
-                    .catalog
-                    .edge_types
-                    .iter()
-                    .find(|et| et.id.0 == *ty)
-                    .map_or("?", |et| et.name.as_str());
-                return Err(refused(format!(
-                    "{name} got the same pair twice without repeated=true"
-                )));
+            self.spill(largest.div_ceil(2))?;
+            let (fan, shared) = (self.fan(), Arc::clone(&self.shared));
+            for family in 0..RUN_FAMILIES.len() {
+                let room = self.room();
+                let duplicate = |ty| duplicate_type(&shared.catalog, family, ty);
+                self.sorters[family].compact(&shared.scratch, (fan, room), &duplicate)?;
             }
         }
         Ok(())
     }
 
-    fn run_path(&mut self, family: usize) -> PathBuf {
-        self.files += 1;
-        self.scratch
-            .join(format!("{}-{:06}.sst", FAMILIES[family], self.files))
-    }
-
-    /// Spill the largest buffers until the load fits its budget again.
-    /// Refuses once the key maps leave the buffers less than six chunks (runs
-    /// would shrink towards one row each) or a family reaches `MAX_RUNS`.
-    fn within_budget(&mut self) -> Result<(), BulkError> {
-        if self.held + self.floor > self.budget {
-            return Err(refused(format!(
-                "the key maps leave less than {} of the {}-byte bulk memory budget",
-                self.floor, self.budget
-            )));
-        }
-        loop {
-            let buffered: usize = self.sorters.iter().map(Sorter::bytes).sum();
-            if self.held + buffered <= self.budget {
-                return Ok(());
-            }
-            let (largest, bytes) = self
-                .sorters
-                .iter()
-                .map(Sorter::bytes)
-                .enumerate()
-                .max_by_key(|(_, b)| *b)
-                .expect("six sorters");
-            // One run is left for `finish`.
-            if self.sorters[largest].runs.len() + 1 >= MAX_RUNS || bytes == 0 {
-                return Err(refused(format!(
-                    "{} would need more than {MAX_RUNS} sorted runs in a {}-byte budget",
-                    FAMILIES[largest], self.budget
-                )));
-            }
-            let path = self.run_path(largest);
-            let catalog = &self.catalog;
-            let duplicate = |key: &[u8]| duplicate_pair(catalog, largest, key);
-            self.sorters[largest].spill(
-                FAMILIES[largest],
-                path,
-                edge_family(largest).then_some(&duplicate),
-            )?;
-        }
-    }
-
-    /// Write the remaining rows as sorted runs. Publish the result with
-    /// `Database::publish_bulk`.
-    pub fn finish(mut self) -> Result<PreparedLoad, BulkError> {
-        for (id, (key, row, acl)) in std::mem::take(&mut self.repeated_nodes) {
-            let ty = self
-                .catalog
-                .node_types
-                .iter()
-                .find(|t| t.id == id.type_id());
-            let ty = ty.expect("loaded type");
-            emit_node(&mut self.sorters, ty, id, &key, &row, acl.as_deref());
-        }
-        for ((src, ty, dst, _), (id, row)) in std::mem::take(&mut self.repeated_edges) {
-            let et = self.catalog.edge_types.iter().find(|t| t.id == ty);
-            let et = et.expect("loaded type");
-            if et.merge_key_fields.is_empty() {
-                *self.keyless_rows.entry(et.id.0).or_default() += 1;
-            }
-            emit_edge(&mut self.sorters, et, (src, dst, id), &row);
-        }
-        let paths: Vec<PathBuf> = (0..FAMILIES.len()).map(|f| self.run_path(f)).collect();
-        let catalog = &self.catalog;
+    /// Writes every buffer of at least `least` bytes as a sorted run, side by side.
+    fn spill(&mut self, least: usize) -> Result<(), BulkError> {
+        let Shared {
+            catalog, scratch, ..
+        } = &*self.shared;
+        injected(3)?;
         std::thread::scope(|s| {
             let jobs: Vec<_> = self
                 .sorters
                 .iter_mut()
-                .zip(paths)
-                .enumerate()
-                .map(|(family, (sorter, path))| {
+                .filter(|sorter| sorter.bytes() >= least)
+                .map(|sorter| {
                     s.spawn(move || {
-                        let duplicate = |key: &[u8]| duplicate_pair(catalog, family, key);
-                        sorter.spill(
-                            FAMILIES[family],
-                            path,
-                            edge_family(family).then_some(&duplicate),
-                        )
+                        let family = sorter.family;
+                        sorter.spill(scratch, &|key| duplicate_key(catalog, family, key))
                     })
                 })
                 .collect();
             jobs.into_iter()
                 .try_for_each(|j| j.join().expect("spill thread"))
-        })?;
-        self.check_keyless_pairs()?;
+        })
+    }
+
+    /// Write the remaining rows and merge the sorted runs. Publish the result with
+    /// `Database::publish_bulk`.
+    pub fn finish(mut self) -> Result<PreparedLoad, BulkError> {
+        self.guard(Self::finish_runs)
+    }
+
+    fn finish_runs(&mut self) -> Result<PreparedLoad, BulkError> {
+        // No key is looked up any more.
+        *lock(&self.shared.index) = None;
+        // Its share goes to replaying the logs.
+        self.lookup_bytes = self.budget / 4;
+        self.merge_repeated_nodes()?;
+        self.merge_repeated_edges()?;
+        self.lookup_bytes = 0;
+        self.spill(1)?;
+        let shared = Arc::clone(&self.shared);
+        let mut runs = Vec::with_capacity(INGESTED);
+        for family in 0..INGESTED {
+            let duplicate = |ty| duplicate_type(&shared.catalog, family, ty);
+            runs.push(self.sorters[family].settle(&shared.scratch, self.budget, &duplicate)?);
+        }
+        let labels: Vec<_> = shared
+            .labels
+            .iter()
+            .map(|(name, l)| (l.ty, l.first, self.next[name]))
+            .collect();
+        let mut delta = Delta {
+            sources: std::mem::take(&mut self.sources),
+            ..Delta::default()
+        };
+        delta.count(
+            labels.iter().map(|&(ty, first, next)| (ty.0, next - first)),
+            runs[OUT].types.iter().map(|(ty, n)| (*ty, *n)),
+        );
         self.finished = true;
         Ok(PreparedLoad {
-            catalog: self.catalog.clone(),
-            labels: self
-                .labels
-                .values()
-                .map(|l| (l.ty, l.first, l.next))
-                .collect(),
+            labels,
             first_edge: self.first_edge,
             next_edge: self.next_edge,
-            keyless: self
-                .rels
-                .iter()
-                .filter(|r| {
-                    self.catalog
-                        .edge_type(r)
-                        .is_some_and(|et| et.merge_key_fields.is_empty())
-                })
-                .cloned()
-                .collect(),
-            rels: self
-                .rels
-                .iter()
-                .filter_map(|r| Some(self.catalog.edge_type(r)?.id.0))
-                .collect(),
             temporal: self.temporal,
-            watch: std::sync::Arc::clone(&self.watch),
-            external: std::mem::take(&mut self.external),
-            runs: std::array::from_fn(|f| std::mem::take(&mut self.sorters[f].runs)),
-            scratch: self.scratch.clone(),
+            watch: Arc::clone(&self.watch),
+            stored_ends: self.stored_ends,
+            delta,
+            runs,
+            shared,
             published: false,
         })
     }
-}
 
-/// A label of the load resolves through the load's own keys. A label declared in the
-/// catalog but outside the load resolves through the store's primary-key entry, read
-/// now and remembered (`external`, charged to `held`) for the publish check.
-fn resolve(
-    (catalog, labels): (&Catalog, &HashMap<String, Label>),
-    (external, held): (&mut HashMap<Vec<u8>, NodeId>, &mut usize),
-    db: &Database,
-    label: &str,
-    key: &str,
-) -> Result<NodeId, BulkError> {
-    let missing = || BulkError::MissingEndpoint {
-        label: label.into(),
-        key: key.into(),
-    };
-    if let Some(l) = labels.get(label) {
-        return l.keys.get(&digest(key)).copied().ok_or_else(missing);
+    /// Replays a log of repeated rows: `apply` folds a row into the state of its identity, and
+    /// `emit` takes the state once its rows end.
+    fn merge_log<S: Default>(
+        &mut self,
+        family: usize,
+        mut apply: impl FnMut(&mut S, &[u8], &[u8]) -> Result<(), BulkError>,
+        mut emit: impl FnMut(&mut Self, &[u8], S) -> Result<(), BulkError>,
+    ) -> Result<(), BulkError> {
+        let mut log = std::mem::take(&mut self.sorters[family]);
+        log.family = family;
+        let shared = Arc::clone(&self.shared);
+        let mut open: Option<(Vec<u8>, S)> = None;
+        log.replay(&shared.scratch, self.budget / 4, |key, value| {
+            let identity = &key[..key.len() - 8];
+            if open.as_ref().is_none_or(|(of, _)| of != identity) {
+                if let Some((of, state)) = open.take() {
+                    emit(self, &of, state)?;
+                    self.within_budget()?;
+                }
+                open = Some((identity.to_vec(), S::default()));
+            }
+            let (_, state) = open.as_mut().expect("set above");
+            apply(state, identity, value)
+        })?;
+        match open {
+            Some((of, state)) => emit(self, &of, state),
+            None => Ok(()),
+        }
     }
-    let ty = catalog
-        .node_type(label)
-        .ok_or_else(|| GraphError::UnknownLabel(label.into()))?
-        .id;
-    let pk = pk_key(key, ty);
-    if let Some(id) = external.get(&pk) {
-        return Ok(*id);
+
+    fn merge_repeated_nodes(&mut self) -> Result<(), BulkError> {
+        #[derive(Default)]
+        struct Node {
+            key: String,
+            row: Row,
+            acl: Option<Vec<u8>>,
+        }
+        let shared = Arc::clone(&self.shared);
+        let bad = || StoreError::Corrupt("a repeated node's log entry".into());
+        let of = |identity: &[u8]| -> Result<(NodeId, &NodeType), BulkError> {
+            let id = crate::graph::node_id_value(identity)?;
+            let ty = shared.catalog.node_types.iter();
+            Ok((
+                id,
+                ty.into_iter()
+                    .find(|t| t.id == id.type_id())
+                    .ok_or_else(bad)?,
+            ))
+        };
+        self.merge_log(
+            REPEATED_NODES,
+            |node: &mut Node, identity, mut value| {
+                let key = brainwire_core::keys::get_bytes(&mut value).map_err(|_| bad())?;
+                node.key = String::from_utf8(key).map_err(|_| bad())?;
+                let (len, rest) = value.split_first_chunk::<4>().ok_or_else(bad)?;
+                let len = u32::from_be_bytes(*len) as usize;
+                let (acl, delta) = rest
+                    .split_at_checked(len.saturating_sub(1))
+                    .ok_or_else(bad)?;
+                node.acl = (len > 0).then(|| acl.to_vec());
+                node.row.schema_version = shared.catalog.version;
+                let delta = decode_row(delta).map_err(StoreError::from)?.extra;
+                apply_props(&mut node.row, &of(identity)?.1.columns, &delta);
+                Ok(())
+            },
+            |load, identity, node| {
+                let (id, ty) = of(identity)?;
+                let row = (&node.row, &*encode_node(&node.key, &node.row));
+                let pk = pk_key(&node.key, ty.id);
+                emit_node(&mut load.sorters, ty, (id, &pk), row, node.acl.as_deref());
+                Ok(())
+            },
+        )
     }
-    let id = crate::graph::find_typed_entity_id(&db.begin(), key, ty)?.ok_or_else(missing)?;
-    *held += pk.len() + KEY_COST;
-    external.insert(pk, id);
-    Ok(id)
+
+    fn merge_repeated_edges(&mut self) -> Result<(), BulkError> {
+        let shared = Arc::clone(&self.shared);
+        let of = |identity: &[u8]| -> Result<_, BulkError> {
+            let (src, ty, dst, id) = crate::graph::decode_edge_key(identity)?;
+            let et = shared.catalog.edge_types.iter().find(|et| et.id == ty);
+            let et =
+                et.ok_or_else(|| StoreError::Corrupt("a repeated row's relationship type".into()))?;
+            Ok((et, (src, dst, id)))
+        };
+        self.merge_log(
+            REPEATED_EDGES,
+            |row: &mut Row, identity, delta| {
+                row.schema_version = shared.catalog.version;
+                let delta = decode_row(delta).map_err(StoreError::from)?.extra;
+                apply_props(row, &of(identity)?.0.columns, &delta);
+                Ok(())
+            },
+            |load, identity, row| {
+                let (et, edge) = of(identity)?;
+                emit_edge(&mut load.sorters, et, edge, (&row, &encode_row(&row)));
+                Ok(())
+            },
+        )
+    }
 }
 
 fn emit_node(
-    sorters: &mut [Sorter; FAMILIES.len()],
+    sorters: &mut [Sorter; RUN_FAMILIES.len()],
     ty: &NodeType,
-    id: NodeId,
-    key: &str,
-    row: &Row,
+    (id, pk): (NodeId, &[u8]),
+    (row, value): (&Row, &[u8]),
     acl: Option<&[u8]>,
 ) {
-    sorters[NODE].put(&node_key(id), &encode_node(key, row));
-    sorters[PK].put(&pk_key(key, ty.id), &id.0.to_be_bytes());
+    sorters[NODE].put(&node_key(id), value);
+    sorters[PK].put(pk, &id.0.to_be_bytes());
     if let Some(acl) = acl {
         sorters[ACL].put(&node_key(id), acl);
     }
@@ -1165,13 +1633,13 @@ fn emit_node(
 }
 
 fn emit_edge(
-    sorters: &mut [Sorter; FAMILIES.len()],
+    sorters: &mut [Sorter; RUN_FAMILIES.len()],
     et: &EdgeType,
     (src, dst, id): (NodeId, NodeId, EdgeId),
-    row: &Row,
+    (row, value): (&Row, &[u8]),
 ) {
     let edge = edge_key(src, et.id, dst, id);
-    sorters[OUT].put(&edge, &encode_row(row));
+    sorters[OUT].put(&edge, value);
     crate::relationship_index::bulk_entries(et, &edge, row, |key, value| {
         sorters[RELATIONSHIP_IDX].put(key, value)
     });
@@ -1182,7 +1650,8 @@ impl Drop for BulkLoader {
     fn drop(&mut self) {
         if !self.finished {
             self.watch.disarm();
-            let _ = remove_scratch(&self.scratch);
+            *lock(&self.shared.index) = None;
+            let _ = remove_scratch(&self.shared.scratch.dir);
         }
     }
 }
@@ -1472,7 +1941,7 @@ mod tests {
         let catalog = db.catalog().unwrap().unwrap();
         let mut load = bulk_loader(&db, &catalog, DEFAULT_BUDGET);
         feed(&db, &mut load);
-        STOP_AFTER_INGESTS.with(|s| s.set(FAMILIES.len()));
+        STOP_AFTER_INGESTS.with(|s| s.set(INGESTED));
         assert!(db.publish_bulk(load.finish().unwrap()).is_err());
         drop(db);
         let db = Database::open(dir.path(), &res).unwrap();
@@ -1557,7 +2026,9 @@ mod tests {
         feed(&bulk_db, &mut load);
         let prepared = load.finish().unwrap();
         bulk_db.publish_bulk(prepared).unwrap();
-        let (expected, actual) = (sst_properties(a.path()), sst_properties(b.path()));
+        let (expected, mut actual) = (sst_properties(a.path()), sst_properties(b.path()));
+        // A label with one ACL has a file of its own, too small for a block to shrink.
+        actual.retain(|(_, compression)| !compression.starts_with("BuiltinV2;;"));
         let zstd = vec![(true, "BuiltinV2;07;".to_string())];
         assert_eq!(expected, zstd, "the transactional store");
         assert_eq!(actual, expected, "the bulk-loaded store");
@@ -1623,66 +2094,29 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    /// 20,000 City rows with 36-byte keys: about 0.8 MB of key maps.
-    fn many_cities(load: &mut BulkLoader) -> Result<(), BulkError> {
+    /// 20,000 City rows with 36-byte keys: 2.5 MB of rows.
+    fn many_cities(load: &mut BulkLoader) {
         for i in 0..20_000 {
             let key = format!("{i:036}");
-            load.node("City", &key, &props(&[("title", s("x"))]), None, false)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_budget_the_key_maps_nearly_fill_refuses_early_and_a_moderate_one_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_res, mut db, catalog) = open(dir.path());
-        let started = std::time::Instant::now();
-        let mut load = db.bulk_loader(&catalog, &["City"], &[], 900_000).unwrap();
-        let refusal = many_cities(&mut load).unwrap_err();
-        assert!(matches!(refusal, BulkError::Refused(_)), "{refusal:?}");
-        assert!(load.files <= 2 * MAX_RUNS, "{} scratch files", load.files);
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        drop(load);
-        assert!(!dir.path().join(SCRATCH_DIR).exists());
-        assert!(db.begin().scan_prefix(Cf::Node, &[]).unwrap().is_empty());
-        let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
-        many_cities(&mut load).unwrap();
-        assert!(load.sorters.iter().all(|s| s.runs.len() < MAX_RUNS));
-        let prepared = load.finish().unwrap();
-        db.publish_bulk(prepared).unwrap();
-        assert_eq!(db.stats().unwrap().nodes, 20_000);
-        check_invariants(&db).unwrap();
-    }
-
-    #[test]
-    fn a_node_costs_the_same_budget_whatever_its_key_length_and_keys_stay_distinct() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_res, mut db, catalog) = open(dir.path());
-        let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
-        let long = |i: usize| format!("{i:0128}");
-        for i in 0..1_000 {
-            let key = if i % 2 == 0 { long(i) } else { i.to_string() };
             load.node("City", &key, &props(&[("title", s("x"))]), None, false)
                 .unwrap();
         }
-        assert_eq!(load.held, 1_000 * KEY_COST);
-        // A key seen before is still recognised by its digest.
-        let again = load.node("City", &long(0), &props(&[]), None, false);
-        assert!(matches!(again, Err(BulkError::Refused(_))), "{again:?}");
-        drop(load);
-        let mut load = db.bulk_loader(&catalog, &["City"], &[], 8 << 20).unwrap();
-        for i in 0..1_000 {
-            let key = if i % 2 == 0 { long(i) } else { i.to_string() };
-            load.node("City", &key, &props(&[("title", s("x"))]), None, false)
-                .unwrap();
+    }
+
+    /// Runs in memory never pass the budget, whatever the rows; and no budget is too small.
+    #[test]
+    fn a_load_many_times_its_budget_stays_inside_it() {
+        for (budget, rels) in [(100_000, &["LIVES_IN"][..]), (100_000, &[]), (8 << 20, &[])] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_res, mut db, catalog) = open(dir.path());
+            let mut load = db.bulk_loader(&catalog, &["City"], rels, budget).unwrap();
+            many_cities(&mut load);
+            assert!(load.held_bytes() <= budget, "{} bytes", load.held_bytes());
+            assert_eq!(load.scratch_bytes() > 0, budget < 1 << 20);
+            db.publish_bulk(load.finish().unwrap()).unwrap();
+            assert_eq!(db.stats().unwrap().nodes, 20_000);
+            check_invariants(&db).unwrap();
         }
-        db.publish_bulk(load.finish().unwrap()).unwrap();
-        assert_eq!(db.stats().unwrap().nodes, 1_000);
-        let txn = db.begin();
-        let city = catalog.node_type("City").unwrap().id;
-        let found = crate::graph::find_by_entity_id(&txn, &long(998), Some(city)).unwrap();
-        assert_eq!(found.len(), 1);
-        check_invariants(&db).unwrap();
     }
 
     #[test]
@@ -2323,6 +2757,384 @@ mod tests {
                 message.contains("VISITED got the same pair twice without repeated=true"),
                 "{message}"
             );
+        }
+    }
+
+    /// A budget that makes every few dozen rows a run.
+    const TINY: usize = 16 << 10;
+    const PEOPLE: i64 = 1200;
+
+    /// Person `i`, its second row (for one in seven) and its three relationships.
+    fn person(i: i64) -> (String, Props) {
+        let row = props(&[
+            ("name", s(&format!("n{}", i % 50))),
+            ("age", Value::Int(i)),
+            ("score", Value::Null),
+            ("active", Value::Bool(i % 2 == 0)),
+            ("tags", Value::Null),
+        ]);
+        (format!("p{:04}", i * 7919 % PEOPLE), row)
+    }
+
+    /// Rows with only some of the properties: what they leave out must survive the merge.
+    fn change(i: i64) -> Props {
+        props(&[("age", Value::Null), ("nick", s(&format!("k{i}")))])
+    }
+
+    fn city(i: i64) -> String {
+        format!("c{:03}", i * 31 % 200)
+    }
+
+    fn many_by_transactions(db: &Database, catalog: &Catalog) {
+        let mut txn = db.begin();
+        for i in 0..200 {
+            merge_node(&mut txn, catalog, "City", &city(i), &Props::new()).unwrap();
+        }
+        let mut ids = HashMap::new();
+        for i in 0..PEOPLE {
+            let (key, row) = person(i);
+            let id = merge_node(&mut txn, catalog, "Person", &key, &row).unwrap();
+            if i % 3 == 0 {
+                set_node_acl(&mut txn, id, &acl("a")).unwrap();
+            }
+            ids.insert(key, id);
+        }
+        for i in (0..PEOPLE).step_by(7) {
+            let id = merge_node(&mut txn, catalog, "Person", &person(i).0, &change(i)).unwrap();
+            clear_node_acl(&mut txn, id).unwrap();
+        }
+        let ty = catalog.node_type("City").unwrap().id;
+        for i in 0..3 * PEOPLE {
+            let dst = find_typed_entity_id(&txn, &city(i), ty).unwrap().unwrap();
+            let (src, row) = (ids[&person(i % PEOPLE).0], keyed(i));
+            merge_keyed_edge::<GraphError>(
+                &mut txn,
+                catalog,
+                src,
+                "LIVES_IN",
+                dst,
+                false,
+                &row,
+                |_| Ok(()),
+            )
+            .unwrap();
+            let row = props(&[("since", Value::Int(i))]);
+            merge_edge(&mut txn, catalog, src, "VISITED", dst, &row).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    /// One in five keys comes twice, one pass later.
+    fn keyed(i: i64) -> Props {
+        let key = if i >= PEOPLE && i % 5 == 0 {
+            i - PEOPLE
+        } else {
+            i
+        };
+        edge_props(&format!("e{key}"), &Value::Int(i))
+    }
+
+    /// The same rows as `many_by_transactions`; relationships come from several threads if told.
+    fn feed_many(db: &Database, load: &mut BulkLoader, threads: i64) {
+        for i in 0..200 {
+            load.node("City", &city(i), &Props::new(), None, false)
+                .unwrap();
+        }
+        for i in 0..PEOPLE {
+            let ((key, row), who) = (person(i), acl("a"));
+            let who = (i % 3 == 0).then_some(&who);
+            load.node("Person", &key, &row, who, i % 7 == 0).unwrap();
+        }
+        for i in (0..PEOPLE).step_by(7) {
+            let key = person(i).0;
+            load.node("Person", &key, &change(i), None, true).unwrap();
+        }
+        let (reader, load) = (load.reader(), Mutex::new(load));
+        std::thread::scope(|s| {
+            for thread in 0..threads {
+                let (reader, load) = (reader.clone(), &load);
+                s.spawn(move || {
+                    for from in (thread * 100..3 * PEOPLE).step_by(100 * threads as usize) {
+                        let row = |i: i64| (person(i % PEOPLE).0, city(i), i);
+                        let ends: Vec<_> = (from..from + 100).map(row).collect();
+                        for rel in ["LIVES_IN", "VISITED"] {
+                            let keyed = rel == "LIVES_IN";
+                            let row = |i| match keyed {
+                                true => self::keyed(i),
+                                false => props(&[("since", Value::Int(i))]),
+                            };
+                            let rows: Vec<Props> = ends.iter().map(|e| row(e.2)).collect();
+                            let rows: Vec<_> = ends
+                                .iter()
+                                .zip(&rows)
+                                .map(|((src, dst, i), props)| EdgeRow {
+                                    src,
+                                    dst,
+                                    props,
+                                    // The same pair may come from different passes.
+                                    repeated: !keyed || i % 5 == 0,
+                                })
+                                .collect();
+                            let batch = reader.edges(db, rel, ("Person", "City"), &rows);
+                            assert!(batch.missing.is_empty());
+                            let (added, result) = load.lock().unwrap().add_edges(batch);
+                            result.unwrap();
+                            assert_eq!(added, 100);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn many_loader(db: &Database, catalog: &Catalog, budget: usize) -> BulkLoader {
+        let rels = ["LIVES_IN", "VISITED"];
+        db.bulk_loader(catalog, &["Person", "City"], &rels, budget)
+            .unwrap()
+    }
+
+    /// Hundreds of runs, merged in tiers and in parts, and logs of repeated rows on disk.
+    #[test]
+    fn hundreds_of_runs_store_what_the_transactions_store() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_ra, txn_db, catalog) = open(a.path());
+        many_by_transactions(&txn_db, &catalog);
+        let (_rb, mut db, catalog) = open(b.path());
+        let mut load = many_loader(&db, &catalog, TINY);
+        feed_many(&db, &mut load, 1);
+        assert!(load.held_bytes() <= TINY);
+        assert!(load.scratch_bytes() > 10 * TINY as u64);
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        let (expected, actual) = (content(&txn_db), content(&db));
+        for name in COLUMN_FAMILIES {
+            assert!(expected[name] == actual[name], "family {name} differs");
+        }
+        check_invariants(&db).unwrap();
+        assert!(!b.path().join(SCRATCH_DIR).exists());
+    }
+
+    #[test]
+    fn several_threads_can_feed_one_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        let mut load = many_loader(&db, &catalog, TINY);
+        feed_many(&db, &mut load, 4);
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        check_invariants(&db).unwrap();
+        let counts = db.begin().counts().unwrap().unwrap();
+        assert_eq!(counts.total_nodes(), 200 + PEOPLE as u64);
+        let rel = |name: &str| counts.edges[&catalog.edge_type(name).unwrap().id];
+        // The second and third pass each repeat a fifth of the pass before or two before.
+        let keys: HashSet<_> = (0..3 * PEOPLE)
+            .map(|i| {
+                (
+                    person(i % PEOPLE).0,
+                    city(i),
+                    format!("{:?}", keyed(i)["edge_key"]),
+                )
+            })
+            .collect();
+        assert_eq!(rel("LIVES_IN"), keys.len() as u64);
+        let pairs: HashSet<_> = keys.iter().map(|(src, dst, _)| (src, dst)).collect();
+        assert_eq!(rel("VISITED"), pairs.len() as u64);
+    }
+
+    /// The counts and source sets a publish leaves are the ones a recount finds.
+    #[test]
+    fn exact_counts_stay_exact_without_a_recount() {
+        let dir = tempfile::tempdir().unwrap();
+        let (res, mut db, catalog) = open(dir.path());
+        assert!(db.counts_tracked());
+        let mut load = many_loader(&db, &catalog, TINY);
+        feed_many(&db, &mut load, 1);
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        assert!(db.counts_tracked());
+        let kept = crate::counts::load(&db.db, db.commit_sequence()).unwrap();
+        assert!(kept.is_some());
+        let meta = db.cf("meta").unwrap();
+        db.db.delete_cf(&meta, crate::counts::MARKER).unwrap();
+        drop(meta);
+        drop(db);
+        let db = Database::open(dir.path(), &res).unwrap();
+        assert!(db.rebuild_counts().unwrap());
+        assert_eq!(
+            crate::counts::load(&db.db, db.commit_sequence()).unwrap(),
+            kept
+        );
+    }
+
+    /// A key given twice undeclared is refused wherever its two rows end up.
+    #[test]
+    fn a_node_key_given_twice_is_refused_in_one_run_and_across_runs() {
+        for (budget, rels) in [
+            (DEFAULT_BUDGET, &[][..]),
+            (TINY, &[]),
+            (TINY, &["LIVES_IN"]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_res, db, catalog) = open(dir.path());
+            let mut load = db.bulk_loader(&catalog, &["City"], rels, budget).unwrap();
+            let mut give = |i: i64| load.node("City", &format!("k{i}"), &Props::new(), None, false);
+            for i in 0..2000 {
+                give(i).unwrap();
+            }
+            // The error may come now or with a merge, but the load never publishes.
+            let result = give(3).and_then(|()| load.finish().map(|_| ()));
+            let Err(BulkError::Refused(why)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(why.contains("City") && why.contains("repeat"), "{why}");
+        }
+        // Undeclared first, declared later.
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, db, catalog) = open(dir.path());
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], TINY).unwrap();
+        load.node("City", "k", &Props::new(), None, false).unwrap();
+        let again = load.node("City", "k", &Props::new(), None, true);
+        assert!(again.is_err() || load.finish().is_err());
+    }
+
+    /// A failure while rows go to disk ends the load: no later call may publish without them.
+    #[test]
+    fn a_failed_spill_or_merge_ends_the_load_and_leaves_the_store_alone() {
+        for point in [3, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_res, mut db, catalog) = open(dir.path());
+            let before = raw(&db);
+            let mut load = db.bulk_loader(&catalog, &["City"], &[], TINY).unwrap();
+            FAIL_AT.with(|f| f.set(point));
+            let mut failures = 0;
+            for i in 0..20_000 {
+                let key = format!("k{}", i * 7919 % 20_000);
+                failures += u32::from(load.node("City", &key, &Props::new(), None, false).is_err());
+            }
+            assert!(failures > 1, "point {point}: {failures}");
+            assert!(matches!(load.finish(), Err(BulkError::Refused(_))));
+            assert!(raw(&db) == before && !dir.path().join(SCRATCH_DIR).exists());
+            let mut load = many_loader(&db, &catalog, TINY);
+            feed_many(&db, &mut load, 1);
+            db.publish_bulk(load.finish().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_volume_without_room_ends_the_load_before_it_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_res, mut db, catalog) = open(dir.path());
+        let before = raw(&db);
+        db.disk_reserve = 1 << 62;
+        let mut load = db.bulk_loader(&catalog, &["City"], &[], TINY).unwrap();
+        let failed = (0..20_000)
+            .find_map(|i| {
+                let key = format!("k{i}");
+                load.node("City", &key, &Props::new(), None, false).err()
+            })
+            .unwrap();
+        assert!(matches!(
+            failed,
+            BulkError::Store(StoreError::DiskFull { .. })
+        ));
+        assert!(!dir.path().join(SCRATCH_DIR).exists());
+        assert!(load.finish().is_err());
+        assert!(raw(&db) == before && !dir.path().join(SCRATCH_DIR).exists());
+    }
+
+    /// Run by the test below in a process of its own, which it kills at the point given.
+    #[test]
+    fn a_load_to_be_killed() {
+        let Ok(told) = std::env::var("BULK_KILL") else {
+            return;
+        };
+        let (point, dir) = told.split_once(' ').unwrap();
+        let point: usize = point.parse().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let mut db = Database::open(Path::new(dir), &res).unwrap();
+        let catalog = db.catalog().unwrap().unwrap();
+        HANG.with(|h| h.set(true));
+        match point {
+            0..10 => FAIL_AT.with(|f| f.set(point as u8)),
+            _ => STOP_AFTER_INGESTS.with(|s| s.set(point - 10)),
+        }
+        let mut load = many_loader(&db, &catalog, TINY);
+        feed_many(&db, &mut load, 1);
+        db.publish_bulk(load.finish().unwrap()).unwrap();
+        unreachable!("point {point} was never reached");
+    }
+
+    #[test]
+    fn a_process_killed_at_any_step_leaves_the_store_as_it_was() {
+        use std::io::BufRead;
+        // A run, a merge, the pending record, one ingested family, all of them, the end.
+        for point in [3, 4, 1, 11, 16, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (res, db, catalog) = open(dir.path());
+            let before = raw(&db);
+            drop(db);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "bulk::tests::a_load_to_be_killed", "--nocapture"])
+                .env("BULK_KILL", format!("{point} {}", dir.path().display()))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+            let reached = said.any(|line| line.unwrap().contains("ready to die"));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(reached, "point {point}");
+            assert!(dir.path().join(SCRATCH_DIR).exists());
+            let mut db = Database::open(dir.path(), &res).unwrap();
+            assert!(!dir.path().join(SCRATCH_DIR).exists());
+            check_invariants(&db).unwrap();
+            // At point 2 the commit had landed.
+            if point == 2 {
+                assert_eq!(db.stats().unwrap().nodes, 200 + PEOPLE as u64);
+                continue;
+            }
+            assert!(raw(&db) == before, "point {point}");
+            let mut load = many_loader(&db, &catalog, TINY);
+            feed_many(&db, &mut load, 1);
+            db.publish_bulk(load.finish().unwrap()).unwrap();
+            check_invariants(&db).unwrap();
+        }
+    }
+
+    /// Only the deletion of a node that a loaded relationship uses stops the publish.
+    #[test]
+    fn deleting_stored_nodes_during_a_load_matters_only_to_its_relationships() {
+        let deletions: [(&str, std::ops::Range<i64>, bool); 5] = [
+            ("Person", 0..1, true),
+            ("City", 0..1, true),
+            ("Person", 1..3, false),
+            ("Tag", 0..90, false),
+            // More than the watch remembers: any of them may be an end node.
+            ("Person", 1..90, true),
+        ];
+        for (label, gone, refused) in deletions {
+            let dir = tempfile::tempdir().unwrap();
+            let (_res, mut db, catalog) = open(dir.path());
+            let mut txn = db.begin();
+            for i in 0..90 {
+                for label in ["Person", "City", "Tag"] {
+                    merge_node(&mut txn, &catalog, label, &format!("k{i}"), &Props::new()).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+            let mut load = db
+                .bulk_loader(&catalog, &[], &["VISITED"], DEFAULT_BUDGET)
+                .unwrap();
+            let ends = (("Person", "k0"), ("City", "k0"));
+            load.edge(&db, "VISITED", ends.0, ends.1, &Props::new(), false)
+                .unwrap();
+            let ty = catalog.node_type(label).unwrap().id;
+            let mut txn = db.begin();
+            for i in gone.clone() {
+                let id = find_typed_entity_id(&txn, &format!("k{i}"), ty).unwrap();
+                detach_delete(&mut txn, id.unwrap()).unwrap();
+            }
+            txn.commit().unwrap();
+            let result = db.publish_bulk(load.finish().unwrap());
+            assert_eq!(result.is_err(), refused, "{label} {gone:?}: {result:?}");
+            check_invariants(&db).unwrap();
         }
     }
 }

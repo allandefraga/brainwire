@@ -25,7 +25,7 @@ use std::time::Instant;
 use brainwire_core::ids::NodeId;
 use brainwire_core::schema::{Catalog, GraphMapping};
 use brainwire_core::value::Value;
-use brainwire_store::bulk::{BulkError, BulkLoader};
+use brainwire_store::bulk::{BulkError, BulkLoader, EdgeRow, NodeRow};
 use brainwire_store::db::Database;
 use brainwire_store::graph::{self as store, NodeRecord};
 use brainwire_store::txn::{Cf, Txn};
@@ -614,17 +614,15 @@ fn label_with_nodes<'a>(
 fn pipeline(
     load: &mut BulkLoader,
     scan: impl FnOnce(&mut dyn FnMut(FullRow) -> Result<(), RunError>) -> Result<(), RunError>,
-    each: impl Fn(&mut BulkLoader, FullRow) -> Result<(), BulkError> + Sync,
+    add: impl Fn(&mut BulkLoader, Vec<FullRow>) -> Result<(), BulkError> + Sync,
 ) -> Result<u64, RunError> {
     const BATCH: usize = 4096;
     std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<FullRow>>(4);
-        let each = &each;
+        let add = &add;
         let worker = scope.spawn(move || {
             for batch in rx {
-                for row in batch {
-                    each(load, row).map_err(bulk_err)?;
-                }
+                add(load, batch).map_err(bulk_err)?;
             }
             Ok::<_, RunError>(())
         });
@@ -2016,11 +2014,22 @@ impl Run<'_> {
                     |push| {
                         export::full_rows_from(self.stxn, Table::Vertex(v), None, only, order, push)
                     },
-                    |load, row| {
-                        let props = with_nulls(names, row.props);
-                        let acl = row.acl.as_ref().filter(|_| governed);
-                        let again = repeated.contains(&row.key);
-                        load.node(&v.label, &row.key, &props, acl, again)
+                    |load, rows| {
+                        let rows: Vec<_> = rows
+                            .into_iter()
+                            .map(|row| {
+                                let acl = row.acl.filter(|_| governed);
+                                (row.key, with_nulls(names, row.props), acl)
+                            })
+                            .collect();
+                        let rows = rows.iter().map(|(key, props, acl)| NodeRow {
+                            key,
+                            props,
+                            acl: acl.clone(),
+                            repeated: repeated.contains(key),
+                        });
+                        let batch = load.reader().nodes(&v.label, rows);
+                        load.add_nodes(batch).1
                     },
                 )?;
             } else if changed > 0 {
@@ -2205,15 +2214,32 @@ impl Run<'_> {
                             push,
                         )
                     },
-                    |load, row| {
-                        let again = repeated.contains(&row.key);
-                        let mut props = with_nulls(names, row.props);
-                        props.insert("edge_key".into(), Value::Str(row.key));
-                        let (s, t) = (
-                            row.source.unwrap_or_default(),
-                            row.target.unwrap_or_default(),
-                        );
-                        load.edge(db, &e.rel_type, (sl, &s), (tl, &t), &props, again)
+                    |load, rows| {
+                        let rows: Vec<_> = rows
+                            .into_iter()
+                            .map(|row| {
+                                let again = repeated.contains(&row.key);
+                                let mut props = with_nulls(names, row.props);
+                                props.insert("edge_key".into(), Value::Str(row.key));
+                                let ends = (row.source, row.target);
+                                (
+                                    ends.0.unwrap_or_default(),
+                                    ends.1.unwrap_or_default(),
+                                    props,
+                                    again,
+                                )
+                            })
+                            .collect();
+                        let rows: Vec<_> = rows
+                            .iter()
+                            .map(|(src, dst, props, repeated)| EdgeRow {
+                                src,
+                                dst,
+                                props,
+                                repeated: *repeated,
+                            })
+                            .collect();
+                        load.edges(db, &e.rel_type, (sl, tl), &rows)
                     },
                 )?;
             } else if changed > 0 {
@@ -3025,14 +3051,23 @@ mod tests {
             (r.mode, r.bulk_fallback.as_deref()),
             ("transactional", None)
         );
-        // A budget the key maps cannot fit: refused before writing, then transactions.
+        // The least budget there is still loads in bulk.
         options.bulk = true;
         options.bulk_memory = 1;
         let r = materialize(&fx.config, "shop", "small", &options).unwrap();
-        assert_eq!(r.mode, "transactional");
-        assert!(r.bulk_fallback.unwrap().contains("budget"));
+        assert_eq!((r.mode, r.bulk_fallback), ("bulk", None));
         assert_eq!(graph(&fx, "small"), graph(&fx, "plain"));
         assert_eq!(content(&fx, "small"), content(&fx, "plain"));
+        // A full-text index, which the loader does not build: refused, then transactions.
+        let mapping = brainwire_virtual::catalog::load_one(&fx.config.server.data_dir, "shop");
+        let mut ontology = export::ontology(&mapping.unwrap(), &Default::default());
+        let customer = ontology.nodes.iter_mut().find(|n| n.label == "Customer");
+        customer.unwrap().fulltext_fields = vec!["name".into()];
+        Databases::create_with_ontology(&fx.config, "text", &ontology).unwrap();
+        let r = materialize(&fx.config, "shop", "text", &options).unwrap();
+        assert_eq!(r.mode, "transactional");
+        assert!(r.bulk_fallback.unwrap().contains("full-text"));
+        assert_eq!(graph(&fx, "text"), graph(&fx, "plain"));
     }
 
     fn no_feed(fx: &Fx, target: &str) -> Report {

@@ -305,7 +305,7 @@ pub struct Database {
     /// bytes of it given back for now.
     cache: Option<(Cache, usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
     pub(crate) records: std::sync::Arc<Records>,
-    /// Relationship types written while a bulk load is open, see [`crate::bulk::BulkWatch`].
+    /// What commits changed while a bulk load is open, see [`crate::bulk::BulkWatch`].
     pub(crate) bulk_watch: std::sync::Arc<crate::bulk::BulkWatch>,
 }
 
