@@ -156,10 +156,17 @@ flowchart LR
 | A full volume | Deletes `.disk-reserve` (64 MiB), opens, and refuses writes until there is space |
 | A log damaged before commits that were acknowledged | Refuses to open and names the file |
 | An older log that is missing | Refuses to open and names the file |
+| A damaged or missing file of the database | Refuses to open and names the file |
 
-The last two are damage from outside (a bad disk, a deleted file). Opening would lose
+The last three are damage from outside (a bad disk, a deleted file). Opening would lose
 acknowledged writes without saying so; restore a checkpoint instead. A deleted *newest* log
 cannot be told from an empty one, so never delete `.log` files by hand.
+
+With several databases in the data directory, only the damaged one is left out: the server
+starts, logs `DAMAGED`, serves the others, and answers
+`Neo.DatabaseError.Database.UnableToStartDatabase` for that one until it is restored and the
+server restarted. If the default database is the damaged one the server does not start, because
+its readiness check reads it.
 
 The reserve is written on a volume with at least 1 GiB free. It is not a substitute for
 monitoring: free some space or grow the volume.

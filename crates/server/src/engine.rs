@@ -529,6 +529,12 @@ fn open_database(
                 "Neo.TransientError.Database.DatabaseUnavailable",
                 format!("bulk publish in progress on database {name:?}; retry"),
             )
+        } else if databases.is_damaged(name) {
+            // Never "not found": a client could answer that by creating and loading it again.
+            error(
+                "Neo.DatabaseError.Database.UnableToStartDatabase",
+                format!("database {name:?} is damaged and is not served; see the server log"),
+            )
         } else {
             error(
                 "Neo.ClientError.Database.DatabaseNotFound",

@@ -16,6 +16,8 @@ use crate::config::Config;
 pub struct Databases {
     data_dir: PathBuf,
     databases: Mutex<BTreeMap<String, Arc<Database>>>,
+    /// Databases on disk that are damaged and were not opened, so the others can serve.
+    damaged: Mutex<std::collections::BTreeSet<String>>,
     // One cache and write-buffer budget is shared by every opened database.
     resources: Resources,
     query_limits: brainwire_cypher::ExecutionLimits,
@@ -279,6 +281,7 @@ impl Databases {
         let registry = Self {
             data_dir,
             databases: Mutex::new(BTreeMap::new()),
+            damaged: Mutex::default(),
             resources,
             query_limits: brainwire_cypher::ExecutionLimits {
                 timeout: Some(std::time::Duration::from_millis(
@@ -320,7 +323,15 @@ impl Databases {
                 && entry.file_type().map_err(|e| e.to_string())?.is_dir()
                 && entry.path().join("CURRENT").is_file()
             {
-                registry.create(&name)?;
+                // One damaged database does not take the others down. Any other failure (a
+                // lock, a full disk, a newer format) still refuses the start, as does damage
+                // to the default database: a server without it would look healthy and is not.
+                if let Err(error) = registry.create(&name) {
+                    if name == config.server.default_database || !registry.is_damaged(&name) {
+                        return Err(error);
+                    }
+                    eprintln!("database {name}: DAMAGED, not served; the others are. {error}");
+                }
             }
         }
         registry.create(&config.server.default_database)?;
@@ -366,7 +377,7 @@ impl Databases {
         let invalid: BTreeMap<String, String> = loaded.invalid.iter().cloned().collect();
         self.online.configure(options, cache_root);
         for (name, mapping) in loaded.ok {
-            if self.get(&name).is_some() {
+            if self.get(&name).is_some() || self.is_damaged(&name) {
                 return Err(format!(
                     "virtual graph {name:?} has the same name as a stored graph"
                 ));
@@ -704,6 +715,15 @@ impl Databases {
         self.databases.lock().ok()?.get(name).cloned()
     }
 
+    fn damaged(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<String>> {
+        self.damaged.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `name` is on disk and could not be opened because its files are damaged.
+    pub(crate) fn is_damaged(&self, name: &str) -> bool {
+        self.damaged().contains(name)
+    }
+
     pub fn names(&self) -> Vec<String> {
         self.databases
             .lock()
@@ -758,9 +778,14 @@ impl Databases {
             };
             result.map_err(|e| format!("cannot open experimental request-ledger database {name}; legacy activation/restore is unsupported: {e}"))?
         } else {
-            Database::open(&path, &self.resources)
-                .map_err(|e| format!("cannot open database {name}: {e}"))?
+            Database::open(&path, &self.resources).map_err(|e| {
+                if matches!(e, brainwire_store::db::StoreError::Corrupt(_)) {
+                    self.damaged().insert(name.to_owned());
+                }
+                format!("cannot open database {name}: {e}")
+            })?
         };
+        self.damaged().remove(name);
         if !self.standalone && db.has_relationship_index_format() {
             return Err("relationship indexes require standalone storage".into());
         }
@@ -907,13 +932,41 @@ mod tests {
     }
 
     #[test]
-    fn refuses_to_start_if_a_named_database_is_corrupt() {
+    fn a_damaged_database_does_not_take_the_others_down() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(&dir.path().join("data"));
-        let broken = config.server.data_dir.join("broken");
-        std::fs::create_dir_all(&broken).unwrap();
-        std::fs::write(broken.join("CURRENT"), "invalid manifest\n").unwrap();
-        let result = Databases::open_all(&config);
-        assert!(matches!(result, Err(message) if message.contains("broken")));
+        let data = &config.server.data_dir;
+        let dbs = Databases::open_all(&config).unwrap();
+        dbs.create("broken").unwrap();
+        dbs.create("fine").unwrap();
+        drop(dbs);
+        let current = data.join("broken").join("CURRENT");
+        let good = std::fs::read(&current).unwrap();
+        std::fs::write(&current, "MANIFEST-999999\n").unwrap();
+        let dbs = Databases::open_all(&config).unwrap();
+        assert_eq!(dbs.names(), vec!["default", "fine"]);
+        assert!(dbs.is_damaged("broken") && !dbs.is_damaged("fine"));
+        // Nor is it created again over what is there.
+        assert!(dbs.create("broken").is_err());
+        drop(dbs);
+        // Put back, it serves again.
+        std::fs::write(&current, good).unwrap();
+        let dbs = Databases::open_all(&config).unwrap();
+        assert_eq!(dbs.names(), vec!["broken", "default", "fine"]);
+        assert!(!dbs.is_damaged("broken"));
+        drop(dbs);
+        // The default database is what the readiness check reads: without it, no start.
+        std::fs::write(data.join("default").join("CURRENT"), "MANIFEST-999999\n").unwrap();
+        assert!(matches!(Databases::open_all(&config), Err(e) if e.contains("default")));
+    }
+
+    #[test]
+    fn a_locked_database_still_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(&dir.path().join("data"));
+        std::fs::create_dir_all(&config.server.data_dir).unwrap();
+        let busy = config.server.data_dir.join("busy");
+        let _held = Database::open(&busy, &Resources::new(StoreConfig::for_tests())).unwrap();
+        assert!(matches!(Databases::open_all(&config), Err(e) if e.contains("busy")));
     }
 }

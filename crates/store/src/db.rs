@@ -258,6 +258,23 @@ pub enum StoreError {
     DiskFull { free: u64, needed: u64 },
 }
 
+/// Tells files that are damaged, missing or unreadable from what passes by itself (a lock, a
+/// full disk), which must not be taken for damage.
+fn open_error(e: rocksdb::Error) -> StoreError {
+    let text = e.to_string();
+    let lost = e.kind() == rocksdb::ErrorKind::IOError
+        && ["No such file or directory", "Input/output error"]
+            .iter()
+            .any(|cause| text.contains(cause));
+    if lost || e.kind() == rocksdb::ErrorKind::Corruption {
+        StoreError::Corrupt(format!(
+            "{e} A database file is damaged or missing: put it back, or restore a checkpoint"
+        ))
+    } else {
+        e.into()
+    }
+}
+
 /// Bytes the WAL may reach before the families pinning it are flushed.
 fn wal_limit(res: &Resources) -> u64 {
     u64::try_from(res.config.memtable_bytes)
@@ -439,7 +456,7 @@ impl Database {
         opts.set_track_and_verify_wals_in_manifest(true);
         let existing_families = if path.join("CURRENT").is_file() {
             crate::wal_check::check(path)?;
-            DB::list_cf(&opts, path)?
+            DB::list_cf(&opts, path).map_err(open_error)?
         } else {
             Vec::new()
         };
@@ -475,15 +492,7 @@ impl Database {
                     .then_some(crate::bulk::PENDING_FAMILY),
             )
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res, name)));
-        let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(|e| {
-            if e.kind() == rocksdb::ErrorKind::Corruption {
-                StoreError::Corrupt(format!(
-                    "{e} A database file is damaged or missing: put it back, or restore a checkpoint"
-                ))
-            } else {
-                e.into()
-            }
-        })?;
+        let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(open_error)?;
         crate::bulk::recover(&mut db, path)?;
         let sequence = load_commit_sequence(&db)?;
         let database = Database {
