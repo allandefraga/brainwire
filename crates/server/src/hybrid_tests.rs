@@ -1987,6 +1987,39 @@ fn each_attached_graph_has_its_own_grant() {
     }
 }
 
+/// An attached graph cannot apply `property_scope` or `denied_tables`: to a reader who carries
+/// one it is a graph without a grant.
+#[test]
+fn a_reader_with_property_rules_reads_no_attached_graph() {
+    let fx = fixture(Kind::File).unwrap();
+    let db = fx.dbs().get("crm").unwrap();
+    let attached = fx.dbs().hybrid("crm").unwrap();
+    for (policy, reads) in [
+        (r#"{"allow_all":true}"#, true),
+        (r#"{"allow_all":true,"denied_tables":["hr"]}"#, false),
+        (
+            r#"{"allow_all":true,"property_scope":{"name":{"tables":["hr"]}}}"#,
+            false,
+        ),
+    ] {
+        let policy: ReadVisibility = serde_json::from_str(policy).unwrap();
+        let mut tx = QueryTransaction::begin(&db)
+            .unwrap()
+            .with_attachments(Box::new(
+                attached.begin_with(Some(policy.clone()), &|_: &str| true),
+            ))
+            .with_read_visibility(policy)
+            .unwrap();
+        let p = BTreeMap::new();
+        tx.run("MATCH (c:Customer) RETURN count(c)", &p).unwrap();
+        match tx.run("MATCH (o:Order) RETURN count(o)", &p) {
+            Ok(_) => assert!(reads),
+            Err(ExecError::Forbidden(_)) => assert!(!reads),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// `db.labels()` and `db.relationshipTypes()` list the virtual labels, relationship types and
 /// links of the attached graphs the reader may read, and nothing of the others.
 #[test]

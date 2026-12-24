@@ -721,13 +721,24 @@ pub(super) fn run(
         return Ok(vec![bind(schema::values(ctx, yields.len())?)?]);
     }
     if name == "dbms.components" {
-        return Ok(vec![bind(vec![
-            value(Value::Str("Brainwire".into())),
-            value(Value::List(vec![Value::Str(
-                env!("CARGO_PKG_VERSION").into(),
-            )])),
-            value(Value::Str("community".into())),
-        ])?]);
+        let row = |name: &str, versions: &[&str]| {
+            let versions = versions.iter().map(|v| Value::Str((*v).into())).collect();
+            bind(vec![
+                value(Value::Str(name.into())),
+                value(Value::List(versions)),
+                value(Value::Str("community".into())),
+            ])
+        };
+        let mut rows = vec![row("Brainwire", &[env!("CARGO_PKG_VERSION")])?];
+        // What a client may send in a read visibility beyond the first fields. A purely
+        // virtual graph refuses them.
+        if ctx.catalog.virtual_source.is_none() {
+            rows.push(row(
+                "Read visibility",
+                &brainwire_core::acl::POLICY_FEATURES,
+            )?);
+        }
+        return Ok(rows);
     }
     if matches!(
         name,
@@ -1359,6 +1370,7 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
     let table_visibility = brainwire_core::acl::ReadVisibility {
         allow_all: true,
         table_scope: policy.table_scope.clone(),
+        denied_tables: policy.denied_tables.clone(),
         ..Default::default()
     };
     let mut visible = VisibleSchema::default();

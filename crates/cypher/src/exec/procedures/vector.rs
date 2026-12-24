@@ -196,7 +196,7 @@ fn nearest(
                     return Ok(());
                 }
                 let visible = fulltext::visible(&mut judge, ctx, hit.node)?;
-                if !visible {
+                if !visible || graph::node_property_hidden(ctx, hit.node, &index.property)? {
                     return Ok(());
                 }
                 heap.push(hit);

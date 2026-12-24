@@ -7,6 +7,13 @@
   list of its packages and Rust crates. See [how to check](docs/container.md#check-the-image-before-you-run-it).
 - The build fails on a dependency with a known vulnerability, and its actions are pinned to
   exact commits. The unmaintained `rustls-pemfile` is gone.
+- **A property can be hidden by the table that wrote it.** On a node merged from a readable and
+  a blocked table, `property_scope` in the read policy makes the blocked table's properties read
+  as null everywhere: filters, sorts, aggregates, maps, returned elements, and index, full-text
+  and vector searches. `denied_tables` hides every node and relationship a table wrote, whatever
+  else grants it. `dbms.components()` has a second row naming the policy fields the server
+  applies. Stored graphs only: a virtual graph refuses such a reader. Policies without the
+  fields behave as before. See [node access](docs/node-acl.md#hiding-a-property-by-the-table-that-wrote-it).
 - **Reads over several hops cost about 2 to 16 times less CPU.** A quarter of `memory.cache` now
   keeps hot node rows, relationship lists and access lists ready to use, and a query that only
   counts its last hop no longer builds a row per match. On 200,000 nodes and 3 million

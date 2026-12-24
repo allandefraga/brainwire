@@ -1289,11 +1289,18 @@ fn names_a_client_depends_on_stay_the_same() {
     assert_eq!(out.fields, ["name", "versions", "edition"]);
     assert_eq!(
         table(out.rows),
-        [[
-            "Brainwire".to_string(),
-            format!("[{}]", env!("CARGO_PKG_VERSION")),
-            "community".to_string()
-        ]]
+        [
+            [
+                "Brainwire".to_string(),
+                format!("[{}]", env!("CARGO_PKG_VERSION")),
+                "community".to_string()
+            ],
+            [
+                "Read visibility".to_string(),
+                "[denied_tables,property_scope]".to_string(),
+                "community".to_string()
+            ]
+        ]
     );
 }
 
