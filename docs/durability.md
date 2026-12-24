@@ -495,7 +495,8 @@ Result: **pass**.
 - Throughput was host-bound: an earlier run on a quieter host acknowledged
   5,355 batches (2.7 million Customers) in the first 60 s, against 2,124 here.
 
-Not covered: power loss or a kernel crash (SIGKILL leaves the page cache to
-the kernel; `sync = true` is what protects against power loss), a WAL larger
+Not covered by this harness: power loss or a kernel crash (SIGKILL leaves the
+page cache to the kernel; simulated power cuts were
+tested [apart](#which-disk-to-use)), a WAL larger
 than 128 MiB (larger `memory.memtables`), bulk loads and full-text builds
 under a kill, and stores larger than the host's page cache.

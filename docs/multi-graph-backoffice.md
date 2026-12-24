@@ -128,7 +128,7 @@ files, and symlinks are not followed. Left/Right selects a graph, Up/Down a file
 F1 opens the explanation on narrow terminals. Contents are never decoded.
 `db files NAME --json --limit 256` exposes the same inspection.
 
-Use the [connected workspace](https://allandefraga.github.io/brainwire/#terminal)
+Use the [connected workspace](connected-status.md)
 to inspect a running server and the CLI or a Bolt client to execute Cypher.
 The offline Memory panel explains the shared server reservation pool and the
 query deadline. To observe query reservations on a running server, use the

@@ -2,7 +2,6 @@
 
 **Start with the [Brainwire documentation site](https://allandefraga.github.io/brainwire/).**
 Use the site to [run your first query](https://allandefraga.github.io/brainwire/#start),
-[explore the terminal workspace](https://allandefraga.github.io/brainwire/#terminal),
 or [browse the guides](https://allandefraga.github.io/brainwire/#guides).
 [Introdução em português](https://allandefraga.github.io/brainwire/pt-br.html).
 
@@ -31,10 +30,7 @@ flowchart LR
   C --> D["Permissions<br/>bolt-auth<br/>node-acl"]
 ```
 
-The same four steps, with one line each, are in the
-[README](../README.md#from-data-to-answers). To size memory for your container,
-start with the [table in the README](../README.md#choose-memory) and then read
-[memory budgets](memory-defaults.md).
+To size memory for your container, read [memory budgets](memory-defaults.md).
 
 ## Model, query and explore
 
@@ -102,7 +98,7 @@ and distributed production failover remains unqualified. The standard Docker,
 Kubernetes and Swarm templates run one instance. The replication guide is a
 separate experimental setup.
 
-[Current limits](../README.md#current-limits) summarize the boundaries of the
+[Current limits](limits.md) summarize the boundaries of the
 current release.
 
 ## Contribute

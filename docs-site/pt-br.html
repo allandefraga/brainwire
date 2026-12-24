@@ -3,85 +3,72 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Brainwire é um banco de grafos de código aberto para dados conectados. Modele relações, consulte com Cypher e explore o grafo no terminal.">
-  <meta name="theme-color" content="#f8f9fb">
-  <title>Brainwire · Guia inicial em português</title>
+  <meta name="description" content="Brainwire é um banco de grafo de código aberto que mostra a cada pessoa só o que ela pode ver. Cypher por Bolt, busca de texto e vetorial, um servidor que você mesmo roda.">
+  <title>Brainwire · O banco de grafo que sabe quem está perguntando</title>
   <link rel="icon" href="assets/brainwire-icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <link rel="alternate" hreflang="en" href="index.html">
 </head>
-<body>
-<a class="skip" href="#main">Pular para o conteúdo</a>
-<div class="docs-layout">
-  <aside class="sidebar">
-    <a class="brand" href="#overview" aria-label="Início do guia Brainwire"><img src="assets/brainwire-logo.svg" alt="Brainwire" width="500" height="128"></a>
-    <div class="edition"><span class="edition-label">Guia inicial em português</span></div>
-    <nav class="section-nav" aria-label="Seções do guia">
-      <a href="#start">Como rodar</a>
-      <a href="#homebrew">Homebrew</a>
-      <a href="#examples">Exemplos</a>
-      <a href="index.html#guides" hreflang="en">Guias de referência</a>
-    </nav>
-    <div class="sidebar-footer"><span><a href="https://github.com/allandefraga/brainwire/blob/main/LICENSE">Apache 2.0</a> · Rust · RocksDB</span><a href="https://github.com/allandefraga/brainwire">Repositório no GitHub ↗</a></div>
-  </aside>
-  <main id="main">
-    <header class="topbar"><span>Documentação</span><div><a href="index.html" lang="en" hreflang="en">English</a><a href="https://github.com/allandefraga/brainwire/releases">Versões ↗</a></div></header>
-    <section id="overview" class="intro">
-      <h1>Um banco de grafos open source para dados conectados</h1>
-      <p class="intro-copy">Crie grafos de conhecimento, conecte dados da sua empresa e forneça contexto para agentes de IA. Percorra relações com Cypher e explore o grafo no terminal.</p>
-      <div class="actions"><a class="button primary" href="#start">Criar um grafo →</a><a class="button secondary" href="#examples">Ver exemplos</a></div>
-      <p class="release-line"><span class="badge">Versão</span> v0.45.0 <!-- brainwire-release-version --> <span class="dot-separator" aria-hidden="true">·</span> <a href="index.html#limits" hreflang="en">Limites de implantação</a></p>
-      <p>Este guia e os <a href="https://github.com/allandefraga/brainwire/blob/main/docs/getting-started.pt-BR.md">primeiros passos</a> estão em português. A documentação de referência continua em inglês.</p>
-    </section>
-
-    <section id="start" class="doc-section">
-      <div class="section-head"><h2>Escolha como rodar</h2><p>Use dados de exemplo no primeiro teste. Teste a restauração antes de usar dados reais.</p></div>
-      <div class="two-column">
-        <article><h3>CLI local no macOS</h3><p>Instale pelo Homebrew, crie um grafo no disco e rode Cypher no terminal.</p><a href="#homebrew">Instalar e consultar →</a></article>
-        <article><h3>Servidor Docker no Linux ou macOS</h3><p>Inicie um servidor Bolt para aplicações e outros clientes. O Docker Compose preserva os dados em um volume entre reinícios.</p><a href="index.html#docker" hreflang="en">Ver comandos do Docker →</a></article>
-      </div>
-      <p class="next-link"><a href="index.html#cli" hreflang="en">Compilar a CLI →</a><a href="index.html#limits" hreflang="en">Limites atuais →</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-containers.md" hreflang="en">Proteger um servidor compartilhado →</a></p>
-    </section>
-
-    <section id="homebrew" class="doc-section">
-      <div class="section-head"><h2>Abra um grafo local no Mac</h2><p>Confira a versão com <code>brew info allandefraga/brainwire/brainwire</code>. Instale a CLI, ligue um projeto a uma decisão e consulte essa relação em um grafo descartável.</p></div>
-      <div class="code-block"><div class="code-header"><span>Terminal · macOS</span></div><pre><code>brew install allandefraga/brainwire/brainwire
-brainwire_prefix="$(brew --prefix allandefraga/brainwire/brainwire)"
-export PATH="$brainwire_prefix/bin:$PATH"
-graph_dir="$(mktemp -d)"
-brainwire cypher --database "$graph_dir/graph" \
-  --ontology "$brainwire_prefix/share/brainwire/company-ontology.json" \
-  --query "CREATE (:Project {entity_id:'release', name:'Release'})-[:HAS_DECISION]->(:Decision {entity_id:'retry', title:'Retry failed requests'})"
-brainwire cypher --database "$graph_dir/graph" \
-  --query "MATCH (p:Project)-[:HAS_DECISION]->(d:Decision) RETURN p.name AS project, d.title AS decision"</code></pre></div>
-      <div class="result"><span>Resultado</span><code>{"fields":["project","decision"],"rows":[["Release","Retry failed requests"]]}</code></div>
-      <p>Cada diretório do RocksDB pode ser aberto por um processo por vez. Para atender vários clientes, use <code>brainwire serve</code> ou Docker Compose e conecte via Bolt.</p>
-      <p class="next-link"><a href="https://github.com/allandefraga/homebrew-brainwire">Tap do Homebrew →</a><a href="https://github.com/allandefraga/brainwire/blob/main/docs/getting-started.pt-BR.md">Primeiros passos em português →</a><a href="index.html#cli" hreflang="en">Compilar a CLI →</a></p>
-    </section>
-
-    <section id="examples" class="doc-section">
-      <div class="section-head"><h2>Explore o grafo e veja o que dá para criar</h2></div>
-      <div class="guide-row">
-        <a href="index.html#ingestion" hreflang="en"><strong>Importar dados</strong><span>Carregue dados do DuckDB ou DuckLake e aplique atualizações em lotes.</span></a>
-        <a href="index.html#terminal" hreflang="en"><strong>Explore as conexões no terminal</strong><span>Veja o esquema, os índices e uma amostra das relações. Use <code>--lang pt-BR</code> para a interface em português.</span></a>
-        <a href="index.html#use-cases" hreflang="en"><strong>Veja outros usos</strong><span>Conecte a informação da empresa, modele dependências e crie grafos de conhecimento.</span></a>
-      </div>
-      <p class="next-link"><a href="index.html#agent-memory" hreflang="en">Contexto para agentes →</a> Grave uma decisão e consulte a fonte ligada a ela.</p>
-      <p>Um adaptador MCP opcional permite que agentes consultem nós, vizinhos e fontes, ou filtrem IDs explícitos por texto. Ele usa as permissões de um leitor em um grafo configurado. <a href="https://allandefraga.github.io/brainwire/guides/agent-mcp.pt-BR.html">Configurar MCP →</a></p>
-      <p><strong>Grafos virtuais.</strong> Consulte com Cypher tabelas em DuckDB, DuckLake, Parquet ou Delta (inclusive tabelas do Databricks lidas direto do storage e exportações do Redshift via <code>UNLOAD</code>) sem copiar os dados, ou as tabelas Delta do Unity Catalog e do Microsoft Fabric (OneLake) no lugar, ou leia ao vivo um cluster Redshift ou um SQL warehouse do Databricks, com filtros, chaves e agregações de uma tabela enviados ao warehouse. Cada transação lê um snapshot fixo, e as permissões de cada leitor valem linha a linha. Um cache local opcional acelera as travessias, e <code>vgraph materialize</code> copia o grafo para o armazenamento nativo. <a href="index.html#virtual" hreflang="en">Grafos virtuais →</a></p>
-      <p><strong>Grafos híbridos.</strong> Combine dados locais e tabelas virtuais por uma chave compartilhada. Consulte o plano com <code>EXPLAIN</code>.</p>
-      <p><strong>Consultas Cypher.</strong> Subconsultas, datas e algoritmos de grafo funcionam. Exemplos:</p>
-      <pre><code>MATCH (a:Page) WHERE EXISTS { (a)-[:LINK]-&gt;(b) WHERE b.score &gt; 1 } RETURN a
-
-MATCH (c:Contract) WHERE date(c.ends_at) &lt; date() + duration('P30D') RETURN c.name
-
-MATCH (a:Page {entity_id: 'home'}) CALL algo.BFS(a, 2, null) YIELD nodes RETURN nodes</code></pre>
-      <p>Um nó tem um só rótulo. Uma data não é gravada como propriedade: grave o texto com <code>toString()</code>. Fusos horários só por deslocamento, como <code>-03:00</code>. <a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md" hreflang="en">Cypher suportado →</a></p>
-      <p><strong>Busca textual.</strong> Índices BM25 sobre propriedades de nós, com a sintaxe do Neo4j, respeitando o snapshot e a visibilidade de cada leitor. <a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md" hreflang="en">Guia de busca textual →</a></p>
-    </section>
-
-    <footer><span>Brainwire · Guia inicial</span><a href="index.html" lang="en" hreflang="en">English documentation →</a></footer>
-  </main>
-</div>
+<body class="landing">
+<a class="skip" href="#main">Ir para o conteúdo</a>
+<header class="bar" id="overview">
+  <a class="brand" href="#overview" aria-label="Brainwire"><img src="assets/brainwire-logo.svg" alt="Brainwire" width="500" height="128"></a>
+  <nav><a href="#start">Começar</a><a href="#guides">Guias</a><a href="#limits">Limites</a><a href="index.html" lang="en">English</a><a href="https://github.com/allandefraga/brainwire">GitHub</a></nav>
+</header>
+<main id="main">
+  <section class="hero">
+    <div>
+      <h1>O banco de grafo que sabe quem está perguntando</h1>
+      <p class="lede">O Brainwire guarda como os seus dados se conectam, responde em Cypher e mostra a cada pessoa só o que ela pode ver. Código aberto, um servidor, seu.</p>
+      <p class="actions"><a class="button primary" href="#start">Rodar a primeira consulta</a> <a class="button" href="#guides">Ver os guias</a></p>
+      <p class="version">v0.45.0 <!-- brainwire-release-version --> · Apache 2.0</p>
+    </div>
+    <div class="readers" role="group" aria-label="A mesma pergunta, duas pessoas">
+      <p class="readers-title">A mesma pergunta, duas pessoas</p>
+      <input type="radio" name="reader" id="reader-a" checked><label for="reader-a">Financeiro</label>
+      <input type="radio" name="reader" id="reader-b"><label for="reader-b">Suporte</label>
+      <pre><code>MATCH (c:Customer {name: 'Acme'})--(x)
+RETURN c.name, x.kind, x.detail</code></pre>
+      <table><thead><tr><th>cliente</th><th>tipo</th><th>detalhe</th></tr></thead><tbody><tr class="closed"><td>Acme</td><td>renovação</td><td>assinada, 2027</td></tr><tr class="open"><td>Acme</td><td>chamado</td><td>não consegue entrar</td></tr><tr class="closed"><td>Acme</td><td>fatura</td><td>vencida</td></tr></tbody></table>
+      <p class="note a"><b>3 linhas.</b> Pode ler contratos, faturas e chamados.</p>
+      <p class="note b"><b>1 linha.</b> Pode ler chamados. As outras duas linhas nem foram enviadas.</p>
+    </div>
+  </section>
+  <section>
+    <h2>O que você ganha</h2>
+    <div class="cards"><article><h3>Pergunte</h3><p>Cypher por Bolt, conferido com a suíte do openCypher a cada mudança. Busca de texto e vetorial na mesma consulta.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/fulltext.md">Texto</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/vectors.md">Vetores</a></p></article><article><h3>Proteja</h3><p>A permissão fica no motor, em cada nó. Esqueceu um WHERE no app? O que é escondido continua escondido. Uma negação sempre vence.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/node-acl.md">Permissões</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/bolt-auth.md">Tokens de serviço</a></p></article><article><h3>Conecte</h3><p>Carregue dados novos em massa com o servidor no ar, ou deixe as tabelas onde estão e consulte como grafo.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-bulk-load.md">Carga em massa</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/virtual-graphs.md">Grafos virtuais</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/hybrid-graphs.md">Grafos híbridos</a></p></article><article><h3>Durma tranquilo</h3><p>A escrita está no disco antes do “ok”. O backup não para o servidor. O servidor lê o próprio limite de memória e se ajusta.</p><p class="more"><a href="https://github.com/allandefraga/brainwire/blob/main/docs/durability.md">Durabilidade</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backup</a> <a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memória</a></p></article></div>
+  </section>
+  <section id="start">
+    <h2>Seu primeiro grafo, em um comando</h2>
+    <p>Só precisa de Docker. O comando cria dois nós ligados, mostra a ligação e não deixa nada para trás.</p>
+    <div class="code-block"><button type="button" data-done="Copiado">Copiar</button><pre><code id="query">BRAINWIRE_IMAGE=ghcr.io/allandefraga/brainwire:v0.45.0 # brainwire-release-version
+docker run --rm --network none &quot;$BRAINWIRE_IMAGE&quot; cypher \
+  --database /data/demo --ontology /opt/brainwire/example-schema.json \
+  --query &quot;CREATE (c:Customer {entity_id:&#x27;customer-1&#x27;, name:&#x27;Ada&#x27;})-[r:IN_SEGMENT]-&gt;(s:Segment {entity_id:&#x27;segment-1&#x27;, name:&#x27;beta&#x27;}) RETURN c.name AS customer, type(r) AS relationship, s.name AS segment&quot;</code></pre></div>
+    <p>A resposta traz <code>[["Ada", "IN_SEGMENT", "beta"]]</code>. Depois:</p>
+    <ul class="steps"><li><a href="https://github.com/allandefraga/brainwire/blob/main/README.md#start-the-docker-server">Subir um servidor que guarda os dados</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/README.md#connect-a-python-application">Conectar com Python</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/homebrew.md">Usar no Mac sem Docker</a></li></ul>
+  </section>
+  <section id="guides">
+    <h2>Guias</h2>
+    <p>Os que você precisa primeiro. A maioria está em inglês.</p>
+    <div class="groups"><div><h3>Começar</h3><ul><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/getting-started.pt-BR.md">Primeiros passos</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/online-catalog.md">Definir o seu grafo</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/python-client.md">Cliente Python</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/connected-status.md">Terminal</a></li></ul></div><div><h3>Construir</h3><ul><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/local-cypher.md">Cypher</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/indexes.md">Índices</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/agent-quickstart.md">Contexto para agentes de IA</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/agent-mcp.pt-BR.md">Servidor MCP</a></li></ul></div><div><h3>Operar</h3><ul><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/protected-containers.md">Implantação protegida</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/memory-defaults.md">Memória</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/checkpoints.md">Backup</a></li><li><a href="https://github.com/allandefraga/brainwire/blob/main/docs/architecture.md">Como funciona</a></li></ul></div></div>
+    <p><a class="button" href="https://github.com/allandefraga/brainwire/blob/main/docs/README.md">Todos os guias</a></p>
+  </section>
+  <section id="limits">
+    <h2>O que ele não faz</h2>
+    <p>Melhor saber agora.</p>
+    <ul class="limits"><li><b>Uma instância.</b> Sem troca automática em caso de falha. A replicação existe e é experimental.</li><li><b>Um label por nó.</b></li><li><b>Sem volta no tempo.</b> Modele o histórico como eventos.</li><li><b>A busca vetorial compara todos os vetores do label,</b> então o tempo cresce com eles.</li><li><b>Grafos virtuais são só leitura.</b></li></ul>
+    <p><a href="https://github.com/allandefraga/brainwire/blob/main/docs/limits.md">A lista completa de limites</a></p>
+  </section>
+</main>
+<footer><span>v0.45.0 <!-- brainwire-release-version --></span><a href="https://github.com/allandefraga/brainwire/releases">Novidades</a><a href="https://github.com/allandefraga/brainwire/blob/main/LICENSE">Apache 2.0</a></footer>
+<script>
+document.querySelector('.code-block button').addEventListener('click', async (event) => {
+  const button = event.currentTarget, label = button.textContent
+  await navigator.clipboard.writeText(document.querySelector('#query').textContent)
+  button.textContent = button.dataset.done
+  setTimeout(() => { button.textContent = label }, 1500)
+})
+</script>
 </body>
 </html>
