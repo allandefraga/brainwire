@@ -9,13 +9,15 @@
 use std::collections::BTreeMap;
 
 use brainwire_core::acl::{PropertyRule, ReadVisibility, TableScope};
-use brainwire_core::{schema::GraphMapping, value::Value};
+use brainwire_core::{schema::GraphMapping, temporal::Temporal, value::Value};
 use brainwire_cypher::{execute, LazyRun, Out, QueryAccess, QueryTransaction, RunOutput};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 
 const TABLES: [&str; 4] = ["crm.clients", "erp.orders", "hr.people", "lake.events"];
-const NODE_PROPS: [&str; 8] = ["l", "x", "s", "t", "term", "title", "v", "z"];
+const NODE_PROPS: [&str; 9] = ["d", "l", "x", "s", "t", "term", "title", "v", "z"];
 const EDGE_PROPS: [&str; 4] = ["w", "s", "title", "z"];
+/// Readers of one graph. Each has its own grants and refusals on every node.
+const USERS: [&str; 4] = ["u", "ana", "group:sales", "user:7"];
 const WORDS: [&str; 6] = ["alpha", "beta", "gamma", "delta", "alps", "beta max"];
 
 struct Rng(u64);
@@ -94,8 +96,8 @@ struct Node {
     props: Props,
     written: Written,
     title_from: Option<usize>,
-    allowed: bool,
-    denied: bool,
+    allowed: [bool; 4],
+    denied: [bool; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -168,14 +170,19 @@ fn graph(rng: &mut Rng, count: usize) -> Graph {
                 let n = rng.below(4);
                 props.insert("l".into(), Value::List((0..n).map(|_| word(rng)).collect()));
             }
+            if !rng.one_in(4) {
+                // 2026-01-01 to 2026-01-05.
+                let day = 20_454 + rng.below(5) as i64;
+                props.insert("d".into(), Value::Temporal(Temporal::Date(day)));
+            }
             let title_from = title_from(rng, &mut props);
             Node {
                 label: if rng.one_in(3) { "B" } else { "A" },
                 props,
                 written: Written::random(rng),
                 title_from,
-                allowed: !rng.one_in(6),
-                denied: rng.one_in(12),
+                allowed: std::array::from_fn(|_| !rng.one_in(6)),
+                denied: std::array::from_fn(|_| rng.one_in(12)),
             }
         })
         .collect();
@@ -218,6 +225,7 @@ fn graph(rng: &mut Rng, count: usize) -> Graph {
 /// The policy as this file reads it.
 #[derive(Clone, Debug, Default)]
 struct Rules {
+    user: usize,
     allow_all: bool,
     /// Names and whether they are the readable ones.
     scope: Option<(Vec<usize>, bool)>,
@@ -226,7 +234,7 @@ struct Rules {
 }
 
 impl Rules {
-    fn random(rng: &mut Rng) -> Self {
+    fn random(rng: &mut Rng, user: usize) -> Self {
         let mut props = BTreeMap::new();
         for name in NODE_PROPS.iter().chain(&EDGE_PROPS) {
             let (tables, writer) = (rng.some_tables(), *name == "title" && !rng.one_in(3));
@@ -236,6 +244,7 @@ impl Rules {
             props.insert(name.to_string(), (tables, writer));
         }
         Self {
+            user,
             allow_all: rng.one_in(4),
             scope: (!rng.one_in(4)).then(|| (rng.some_tables(), rng.one_in(3))),
             denied: if rng.one_in(3) {
@@ -269,7 +278,9 @@ impl Rules {
     }
 
     fn sees_node(&self, node: &Node) -> bool {
-        self.sees(&node.written) && !node.denied && (self.allow_all || node.allowed)
+        self.sees(&node.written)
+            && !node.denied[self.user]
+            && (self.allow_all || node.allowed[self.user])
     }
 
     fn sees_edge(&self, edge: &Edge, nodes: &[Node]) -> bool {
@@ -306,7 +317,7 @@ impl Rules {
             .collect();
         ReadVisibility {
             allow_all: self.allow_all,
-            principals: vec!["u".into()],
+            principals: vec![USERS[self.user].into()],
             table_scope: self.scope.as_ref().map(|(names, allow)| TableScope {
                 names: spell(names),
                 allow: *allow,
@@ -338,8 +349,8 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
     // `z` is not declared, so it is stored beside the columns.
     let node = |label: &str| {
         serde_json::json!({"label": label,
-            "properties": ["x","s","t","term","title","title_from","v","l"],
-            "indexed_fields": if label == "A" { vec!["x", "s", "term", "l"] } else { vec![] }})
+            "properties": ["d","x","s","t","term","title","title_from","v","l"],
+            "indexed_fields": if label == "A" { vec!["d", "x", "s", "term", "l"] } else { vec![] }})
     };
     let mut edges = vec![];
     for kind in ["R", "S"] {
@@ -388,13 +399,16 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
             );
         }
         let names: Vec<Vec<Value>> = graph.nodes.iter().map(|n| n.written.spelled(rng)).collect();
-        let strs = |s: &[&str]| Value::List(s.iter().map(|s| Value::Str((*s).into())).collect());
+        let who = |yes: &[bool; 4]| {
+            let named = USERS.iter().zip(yes).filter(|(_, yes)| **yes);
+            Value::List(named.map(|(user, _)| Value::Str((*user).into())).collect())
+        };
         let acls = these(&|i, n| {
             map(vec![
                 ("label", Value::Str(label.into())),
                 ("entityId", Value::Str(format!("n{i}"))),
-                ("allow", strs(if n.allowed { &["u"] } else { &["other"] })),
-                ("deny", strs(if n.denied { &["u"] } else { &[] })),
+                ("allow", who(&n.allowed)),
+                ("deny", who(&n.denied)),
                 ("sources", Value::List(names[i].clone())),
             ])
         });
@@ -435,7 +449,7 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
     (dir, db)
 }
 
-/// Removes from `db` what `rules` hides, keeping every id, and opens the rest to `u`.
+/// Removes from `db` what `rules` hides, keeping every id, and opens the rest to its reader.
 fn filter(db: &Database, graph: &Graph, rules: &Rules) {
     let none = BTreeMap::new();
     for edge in &graph.edges {
@@ -500,7 +514,10 @@ fn filter(db: &Database, graph: &Graph, rules: &Rules) {
                 map(vec![
                     ("label", Value::Str(label.into())),
                     ("entityId", Value::Str(format!("n{i}"))),
-                    ("allow", Value::List(vec![Value::Str("u".into())])),
+                    (
+                        "allow",
+                        Value::List(vec![Value::Str(USERS[rules.user].into())]),
+                    ),
                 ])
             })
             .collect();
@@ -647,6 +664,25 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "MATCH (a:A) RETURN a.entity_id, size(a.t), toUpper(a.s), a.x + 1, a.v[0], a.x = a.x, a.t CONTAINS 'a'",
         "MATCH (a), (b) WHERE a.title = b.title AND a.entity_id < b.entity_id RETURN a.entity_id, b.entity_id",
         "EXPLAIN MATCH (n:A {x: 1})-[r:R {w: 1}]->(b) WHERE n.s = 'alpha' RETURN n, r.w",
+        // Subqueries, quantifiers and the other aggregates.
+        "MATCH (a:A) RETURN a.entity_id, COUNT { MATCH (a)-[r]->(b) WHERE b.x IS NULL OR r.w > 1 }, COLLECT { MATCH (a)-[]->(b) RETURN b.title ORDER BY b.title }",
+        "MATCH (a:A) WHERE COUNT { (a)--() } > 1 RETURN a.entity_id",
+        "MATCH (a) WHERE NOT EXISTS { MATCH (a)-->(b) WHERE NOT EXISTS { MATCH (b)-->(a) } } RETURN a.entity_id",
+        "MATCH (a:A) CALL { WITH a MATCH (a)-[:R]->(b) RETURN b.s AS s UNION MATCH (c:B) RETURN c.s AS s } RETURN a.entity_id, s",
+        "MATCH (a)-[r]->(b) WITH a, collect(r.w) AS w, collect(b.x) AS x WHERE any(i IN w WHERE i > 1) OR all(i IN x WHERE i < 3) RETURN a.entity_id, none(i IN x WHERE i = 2), single(i IN w WHERE i = 1)",
+        "MATCH (n:A) RETURN stDev(n.x), percentileCont(n.x, 0.5), percentileDisc(n.x, 0.9)",
+        "MATCH p = (a:A)-[*0..2]->(b) RETURN a.entity_id, [n IN nodes(p) | n.x], [r IN relationships(p) | r.w], length(p)",
+        "MATCH (a:A)-[:R]->(b), (a)-[:S]->(c) RETURN a.entity_id, b.entity_id, c.entity_id",
+        // Dates.
+        "MATCH (n) RETURN n.entity_id, n.d, n.d.year, n.d + duration('P1M'), toString(n.d)",
+        "MATCH (n:A) RETURN min(n.d), max(n.d), count(DISTINCT n.d)",
+        "MATCH (n:A) WHERE n.d > date('2026-01-02') RETURN n.entity_id ORDER BY n.d, n.entity_id",
+        "MATCH (a:A)-[]->(b) RETURN a.entity_id, b.entity_id, duration.inDays(a.d, b.d).days",
+        // A hop between two nodes already named, and one that closes a cycle.
+        "MATCH (a:A)-[r:R]->(b) MATCH (a)-[q]->(b) RETURN a.entity_id, b.entity_id, type(q), q.w",
+        "MATCH (a), (b) WHERE (a)-[:R]->(b) RETURN a.entity_id, b.entity_id",
+        "MATCH (a)-[r:R]->(b)-[q:R]->(c)-[t:S]->(a) RETURN a.entity_id, b.entity_id, c.entity_id, t.w",
+        "MATCH (a)-[]->(b) WHERE NOT (b)-[]->(a) RETURN a.entity_id, b.entity_id",
         // Refused alike, and nothing of the values said.
         "MATCH (n:A) RETURN n.s + 1 - n.x",
         "MATCH (n) RETURN sum(n.s)",
@@ -685,6 +721,10 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("MATCH ()-[r]->() WHERE r['{e}'] IS NOT NULL RETURN r.{e}"),
         format!("MATCH (a)-[r*1..3 {{w: {k}}}]->(b) RETURN count(*)"),
         format!("MATCH (n) WHERE CASE WHEN n.x = {k} THEN true ELSE false END RETURN n.entity_id"),
+        format!("MATCH (a {{entity_id:'n{a}'}})-[r]->(b {{entity_id:'n{b}'}}) RETURN type(r), r"),
+        format!("MATCH (a:A {{entity_id:'n{a}'}}), (b {{entity_id:'n{b}'}}) OPTIONAL MATCH (a)-[r:R]-(b) RETURN a.x, r.w, b.x"),
+        format!("MATCH (b {{entity_id:'n{b}'}}) MATCH (a)-[r:S]->(b) RETURN a.entity_id, r.{e}"),
+        format!("MATCH (n:A) WHERE n.d = date('2026-01-0{}') RETURN n.entity_id", k + 1),
         // Paths.
         format!("MATCH (a {{entity_id:'n{a}'}}), (b {{entity_id:'n{b}'}}) MATCH p = shortestPath((a)-[*1..4]->(b)) RETURN length(p)"),
         format!("MATCH (a {{entity_id:'n{a}'}}), (b {{entity_id:'n{b}'}}) MATCH p = allShortestPaths((a)-[*1..4]-(b)) RETURN p"),
@@ -692,7 +732,7 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("MATCH (a {{entity_id:'n{a}'}}) CALL algo.BFS(a, 3, null) YIELD nodes, edges RETURN nodes, edges"),
         format!("MATCH (a {{entity_id:'n{a}'}}), (b {{entity_id:'n{b}'}}) CALL algo.maxFlow({{sourceNodes:[a], targetNodes:[b], relationshipTypes:['R'], capacityProperty:'w'}}) YIELD maxFlow RETURN maxFlow"),
         format!("MATCH (a {{entity_id:'n{a}'}}) CALL algo.SSpaths({{sourceNode:a, weightProp:'w', pathCount:0, maxLen:2}}) YIELD path, pathWeight RETURN path, pathWeight"),
-        format!("CALL graph.reachable({{source: 'n{a}', sourceLabel: 'A', maxDepth: 3}}) YIELD node, distance RETURN node, distance"),
+        format!("CALL graph.reachable({{source: 'n{a}', sourceLabel: 'A', maxDepth: 3}}) YIELD node, depth RETURN node, depth"),
         // Text, vectors and ranking.
         format!("CALL db.index.fulltext.queryNodes('words', '{w}') YIELD node, score RETURN node, score"),
         format!("CALL db.index.fulltext.queryNodes('words', '{w} {w2}') YIELD node, score RETURN node.entity_id, score"),
@@ -719,22 +759,29 @@ fn number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// A policy as it arrives: through JSON.
+fn as_sent(policy: &ReadVisibility) -> ReadVisibility {
+    serde_json::from_str(&serde_json::to_string(policy).unwrap()).unwrap()
+}
+
+fn reads_all_that_is_left(rules: &Rules) -> ReadVisibility {
+    ReadVisibility {
+        principals: vec![USERS[rules.user].into()],
+        ..Default::default()
+    }
+}
+
 /// Compares one graph under one policy; returns how many answers held rows, and how many of
 /// the queries the policy made differ from the unrestricted answer.
 fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
     let mut rng = Rng(seed);
     let graph = graph(&mut rng, nodes);
-    let rules = Rules::random(&mut rng);
+    let rules = Rules::random(&mut rng, seed as usize % USERS.len());
     let (_full_dir, full) = load(&graph, &mut rng);
     let (_left_dir, left) = load(&graph, &mut rng);
     filter(&left, &graph, &rules);
-    let policy = rules.policy(&mut rng);
-    let sent = serde_json::to_string(&policy).unwrap();
-    let policy: ReadVisibility = serde_json::from_str(&sent).unwrap();
-    let everyone = ReadVisibility {
-        principals: vec!["u".into()],
-        ..Default::default()
-    };
+    let policy = as_sent(&rules.policy(&mut rng));
+    let everyone = reads_all_that_is_left(&rules);
     let everything = ReadVisibility {
         allow_all: true,
         ..Default::default()
@@ -781,6 +828,62 @@ fn a_policy_answers_as_if_what_it_hides_were_not_there() {
         total.2 * 3 > total.0,
         "the policies hide too little: {total:?}"
     );
+}
+
+/// What the server keeps in memory for one reader (rows, relationship lists, access lists) must
+/// never answer another: four of them, with policies of their own, ask the same graph at once.
+#[test]
+fn four_readers_at_once_each_see_only_their_own() {
+    let first = number("PROPERTY_ACL_SEED", 1);
+    let mut apart = 0;
+    for seed in first..first + number("PROPERTY_ACL_READERS", 6) {
+        let mut rng = Rng(500_000 + seed);
+        let nodes = 8 + (seed as usize * 7) % 30;
+        let graph = graph(&mut rng, nodes);
+        let (_dir, full) = load(&graph, &mut rng);
+        let asked = queries(&mut rng, nodes);
+        let readers: Vec<_> = (0..USERS.len())
+            .map(|user| {
+                let rules = Rules::random(&mut rng, user);
+                let (dir, left) = load(&graph, &mut rng);
+                filter(&left, &graph, &rules);
+                let policy = as_sent(&rules.policy(&mut rng));
+                let order = rng.below(asked.len());
+                (rules, dir, left, policy, order)
+            })
+            .collect();
+        let start = std::sync::Barrier::new(readers.len());
+        let answers: Vec<Vec<_>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = readers
+                .iter()
+                .map(|(rules, _, left, policy, order)| {
+                    let (start, full, asked) = (&start, &full, &asked);
+                    scope.spawn(move || {
+                        let everyone = reads_all_that_is_left(rules);
+                        let mut answers = vec![Ok(vec![]); asked.len()];
+                        start.wait();
+                        // Twice: the second time from what the first ones left in memory.
+                        for i in 0..asked.len() * 2 {
+                            let at = (order + i) % asked.len();
+                            let how = [How::Rows, How::Pages, How::Lazy][i % 3];
+                            let query = &asked[at];
+                            let got = answer(full, policy, query, how);
+                            let want = answer(left, &everyone, query, how);
+                            assert_eq!(got, want, "seed {seed}: {query}\n{rules:?}");
+                            answers[at] = got;
+                        }
+                        answers
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        apart += (0..asked.len())
+            .filter(|&q| answers.iter().any(|a| a[q] != answers[0][q]))
+            .count();
+    }
+    eprintln!("four readers: {apart} questions with different answers");
+    assert!(apart > 100, "the readers see too much alike: {apart}");
 }
 
 /// Enough nodes for parallel scans and for verdicts judged a page at a time.
