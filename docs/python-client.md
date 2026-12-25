@@ -400,8 +400,8 @@ materializing an entire table as one Python list, but it is not zero-copy
 Rust/Bolt ingestion. The SDK does not require PyArrow; supplied objects need
 the standard `to_batches()`, `to_pylist()`, or `read_next_batch()` methods.
 RecordBatchReader sources are consumed but not closed; the caller owns them.
-Lists are allowed property values; vector similarity indexes are not provided by
-this helper. The ontology remains authoritative for accepted property types.
+Lists are allowed property values, embeddings included; the helper creates no
+index, so create a [vector index](vectors.md) with Cypher. The ontology remains authoritative for accepted property types.
 
 The helpers preserve input order for repeated identities, including mixed
 property shapes. Each bounded batch commits atomically; a later invalid row or

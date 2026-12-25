@@ -241,8 +241,8 @@ approximately `8 * (N + 1) + 12 * E` bytes. Building it has a higher peak.
 
 This is single-process analytics. The embedded CLI needs exclusive database
 access; the Bolt server can run the same procedures against a selected named
-database. There is no distributed execution, persistent projection registry,
-vector similarity index or live algorithm visualization in the TUI yet.
+database. There is no distributed execution, persistent projection registry
+or live algorithm visualization in the TUI yet.
 Configured [node visibility](node-acl.md) filters topology before algorithms;
 restricted callers cannot request `scannedRelationshipCount`. The server's shared query pool and per-RUN guard account conservatively for
 projection growth before allocation. Components also reserve their algorithm
