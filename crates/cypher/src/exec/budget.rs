@@ -811,10 +811,15 @@ impl Reservation {
                     (error, pool)
                 })
             })
-            .inspect_err(|_| {
+            .inspect_err(|error| {
                 let total = self.turn.bytes.load(Ordering::Relaxed);
-                // Starting again helps only if others hold memory or wait for it.
-                let others = self.pool.reserved.load(Ordering::Relaxed) > total
+                // Starting again helps only if others hold memory or wait for it, or did when it
+                // failed: since it left the line they may have gone.
+                let then = match error {
+                    ExecError::MemoryPoolExhausted { reserved, .. } => *reserved,
+                    _ => 0,
+                };
+                let others = then.max(self.pool.reserved.load(Ordering::Relaxed)) > total
                     || self.pool.line.waiting.load(Ordering::Acquire) > 0;
                 if gave_way.get() {
                     // With only the room it had, a heavy one would meet the same queries again

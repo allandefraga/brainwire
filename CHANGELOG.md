@@ -85,6 +85,8 @@
   the other families; it now reads every family in order, side by side, and compares sums. Only a
   difference makes it look the records up, to name the wrong one. It also no longer keeps every
   node id in memory.
+- **A heavy query that made way for others no longer fails when they finish at that moment.** It
+  answered `shared query memory pool exhausted` instead of starting again.
 - **Schema statements sent one after the other no longer fail with `Transaction.Outdated`.** After
   `CREATE INDEX`, the job that builds the index changes the catalog too, and the next statement
   could lose to it. They now wait for each other.
