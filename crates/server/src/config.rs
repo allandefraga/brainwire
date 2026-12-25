@@ -3114,6 +3114,10 @@ mod tests {
                 ("BRAINWIRE_AUDIT_STATEMENT_TEXT", "true"),
                 ("BRAINWIRE_AUDIT_MAX_SIZE", "2MiB"),
                 ("BRAINWIRE_AUDIT_KEEP", "3"),
+                ("BRAINWIRE_JWT_JWKS_FILE", "/run/jwks.json"),
+                ("BRAINWIRE_JWT_ISSUER", "https://idp.example.com/"),
+                ("BRAINWIRE_JWT_AUDIENCE", "graph"),
+                ("BRAINWIRE_JWT_CLAIM", "email"),
                 ("BRAINWIRE_MEMORY_VIRTUAL", "1GiB"),
                 ("BRAINWIRE_MEMORY_TOTAL", "8GiB"),
             ]),
@@ -3168,6 +3172,15 @@ mod tests {
                 statement_text: true,
                 max_size: ByteSize(2 << 20),
                 keep: 3,
+            }
+        );
+        assert_eq!(
+            loaded.config.jwt,
+            JwtSection {
+                jwks_file: Some("/run/jwks.json".into()),
+                issuer: "https://idp.example.com/".into(),
+                audience: "graph".into(),
+                claim: "email".into(),
             }
         );
         for key in KEYS {
