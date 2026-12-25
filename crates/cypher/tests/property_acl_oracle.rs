@@ -1,23 +1,43 @@
-//! Differential proof of `property_scope`, `denied_tables` and `table_scope` together.
+//! Differential proof of the visible-subgraph property, over every axis of `ReadVisibility`: a
+//! restricted reader is answered as if what the policy hides had never been there.
 //!
-//! Each case builds one random graph twice. The first keeps everything and is read under a
-//! random policy. The second is the oracle: this file decides, with its own few lines of rules,
-//! what the policy hides, and removes it from the data; it is then read by a reader who may see
-//! all that is left. Every query must give the same answer, or the same error, on both.
+//! Each case builds one random graph three times. The first keeps everything and is read under a
+//! random policy. The other two are the oracle: this file decides, with its own few lines of
+//! rules, what the policy hides. In the second it is deleted, so every id must agree too; the
+//! third never held it, so the ids agree by what they name. Both are read by a reader who may
+//! see all that is left. Every query must give the same answer, or the same error, on the three.
 //!
 //! `PROPERTY_ACL_CASES=n` and `PROPERTY_ACL_SEED=n` explore further.
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use brainwire_core::acl::{PropertyRule, ReadVisibility, TableScope};
-use brainwire_core::{schema::GraphMapping, temporal::Temporal, value::Value};
-use brainwire_cypher::{execute, LazyRun, Out, QueryAccess, QueryTransaction, RunOutput};
+use brainwire_core::{ids::IdKey, schema::GraphMapping, temporal::Temporal, value::Value};
+use brainwire_cypher::{
+    execute, ExecutionLimits, LazyRun, Out, QueryAccess, QueryMemoryPool, QueryTransaction,
+    RunOutput,
+};
 use brainwire_store::db::{Database, Resources, StoreConfig};
 
 const TABLES: [&str; 4] = ["crm.clients", "erp.orders", "hr.people", "lake.events"];
-const NODE_PROPS: [&str; 9] = ["d", "l", "x", "s", "t", "term", "title", "v", "z"];
+const NODE_PROPS: [&str; 10] = [
+    "d",
+    "document_id",
+    "l",
+    "x",
+    "s",
+    "t",
+    "term",
+    "title",
+    "v",
+    "z",
+];
 const EDGE_PROPS: [&str; 4] = ["w", "s", "title", "z"];
 /// Readers of one graph. Each has its own grants and refusals on every node.
 const USERS: [&str; 4] = ["u", "ana", "group:sales", "user:7"];
+const CONNECTORS: [&str; 3] = ["crm:1", "erp:1", "drive:1"];
+/// Document grants, each named by a digit that fills its token.
+const GRANTS: [&str; 2] = ["a", "b"];
 const WORDS: [&str; 6] = ["alpha", "beta", "gamma", "delta", "alps", "beta max"];
 
 struct Rng(u64);
@@ -39,8 +59,12 @@ impl Rng {
     fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
     }
+    /// Some of the first `n` numbers.
+    fn some(&mut self, n: usize) -> Vec<usize> {
+        (0..n).filter(|_| self.one_in(3)).collect()
+    }
     fn some_tables(&mut self) -> Vec<usize> {
-        (0..TABLES.len()).filter(|_| self.one_in(3)).collect()
+        self.some(TABLES.len())
     }
     /// One of the spellings of a table that name the same one.
     fn spell(&mut self, table: usize) -> String {
@@ -98,6 +122,10 @@ struct Node {
     title_from: Option<usize>,
     allowed: [bool; 4],
     denied: [bool; 4],
+    connectors: Vec<usize>,
+    grants: Vec<usize>,
+    /// Not loaded: the graph is what a reader sees of a larger one.
+    gone: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +133,7 @@ struct Edge {
     kind: &'static str,
     from: usize,
     to: usize,
+    gone: bool,
     props: Props,
     /// `None`: it declares no `acl_sources`.
     written: Option<Written>,
@@ -176,6 +205,11 @@ fn graph(rng: &mut Rng, count: usize) -> Graph {
                 props.insert("d".into(), Value::Temporal(Temporal::Date(day)));
             }
             let title_from = title_from(rng, &mut props);
+            // One with a grant and no `document_id` is a document as well.
+            let document = rng.one_in(4);
+            if document && !rng.one_in(4) {
+                props.insert("document_id".into(), word(rng));
+            }
             Node {
                 label: if rng.one_in(3) { "B" } else { "A" },
                 props,
@@ -183,6 +217,13 @@ fn graph(rng: &mut Rng, count: usize) -> Graph {
                 title_from,
                 allowed: std::array::from_fn(|_| !rng.one_in(6)),
                 denied: std::array::from_fn(|_| rng.one_in(12)),
+                connectors: rng.some(CONNECTORS.len()),
+                grants: if document {
+                    rng.some(GRANTS.len())
+                } else {
+                    vec![]
+                },
+                gone: false,
             }
         })
         .collect();
@@ -213,6 +254,7 @@ fn graph(rng: &mut Rng, count: usize) -> Graph {
                 kind,
                 from,
                 to,
+                gone: false,
                 props,
                 written,
                 title_from,
@@ -231,6 +273,10 @@ struct Rules {
     scope: Option<(Vec<usize>, bool)>,
     denied: Vec<usize>,
     props: BTreeMap<String, (Vec<usize>, bool)>,
+    /// Connectors allowed and open to all.
+    connectors: Option<(Vec<usize>, Vec<usize>)>,
+    strict: bool,
+    grants: Option<Vec<usize>>,
 }
 
 impl Rules {
@@ -253,6 +299,13 @@ impl Rules {
                 vec![]
             },
             props,
+            connectors: rng.one_in(3).then(|| {
+                let mut allowed = rng.some(CONNECTORS.len());
+                allowed.push(rng.below(CONNECTORS.len()));
+                (allowed, rng.some(CONNECTORS.len()))
+            }),
+            strict: rng.one_in(3),
+            grants: rng.one_in(3).then(|| rng.some(GRANTS.len())),
         }
     }
 
@@ -278,9 +331,24 @@ impl Rules {
     }
 
     fn sees_node(&self, node: &Node) -> bool {
-        self.sees(&node.written)
-            && !node.denied[self.user]
-            && (self.allow_all || node.allowed[self.user])
+        if !self.sees(&node.written) || node.denied[self.user] {
+            return false;
+        }
+        if let Some(held) = &self.grants {
+            if !node.grants.is_empty() || node.props.contains_key("document_id") {
+                return node.grants.iter().any(|g| held.contains(g));
+            }
+        }
+        let row = node.allowed[self.user];
+        self.allow_all
+            || match &self.connectors {
+                None => row,
+                Some(_) if node.connectors.is_empty() => row && !self.strict,
+                Some((allowed, open)) => {
+                    node.connectors.iter().any(|c| allowed.contains(c))
+                        && (row || node.connectors.iter().all(|c| open.contains(c)))
+                }
+            }
     }
 
     fn sees_edge(&self, edge: &Edge, nodes: &[Node]) -> bool {
@@ -324,9 +392,46 @@ impl Rules {
             }),
             denied_tables: spell(&self.denied),
             property_scope: Some(props.try_into().unwrap()),
+            allowed_connectors: self.connectors.as_ref().map(|c| connectors(&c.0)),
+            open_connectors: self
+                .connectors
+                .as_ref()
+                .map_or(vec![], |c| connectors(&c.1)),
+            entry_strict: self.strict,
+            knowledge_grants: self.grants.as_deref().map(grants),
             ..Default::default()
         }
     }
+}
+
+fn connectors(these: &[usize]) -> Vec<String> {
+    these.iter().map(|&c| CONNECTORS[c].into()).collect()
+}
+
+fn grants(these: &[usize]) -> Vec<String> {
+    let token = |&g: &usize| format!("knowledge-doc:{}", GRANTS[g].repeat(64));
+    these.iter().map(token).collect()
+}
+
+/// What is left of `graph` for the reader of `rules`: the rest is marked as gone.
+fn visible(graph: &Graph, rules: &Rules) -> Graph {
+    let (mut nodes, mut edges) = (graph.nodes.clone(), graph.edges.clone());
+    for edge in &mut edges {
+        edge.gone = !rules.sees_edge(edge, &graph.nodes);
+        let written = edge.written.take().unwrap_or_default();
+        let from = edge.title_from;
+        edge.props.retain(|p, _| !rules.hides(p, &written, from));
+    }
+    for node in &mut nodes {
+        node.gone = !rules.sees_node(node);
+        let (written, from) = (std::mem::take(&mut node.written), node.title_from);
+        node.props.retain(|p, _| !rules.hides(p, &written, from));
+        node.allowed = std::array::from_fn(|user| user == rules.user);
+        node.denied = [false; 4];
+        node.connectors.clear();
+        node.grants.clear();
+    }
+    Graph { nodes, edges }
 }
 
 fn run(db: &Database, query: &str, params: &BTreeMap<String, Value>) {
@@ -346,10 +451,13 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
     let resources = Resources::new(StoreConfig::for_tests());
     let mut db = Database::open(dir.path(), &resources).unwrap();
     db.enable_relationship_index_format(&resources).unwrap();
-    // `z` is not declared, so it is stored beside the columns.
+    // The ids shown are those of one store: what is compared is what they stand for.
+    db.set_id_key(IdKey::new([7; 16]));
+    // `z` is not declared, so it is stored beside the columns; on a `B` nor is `document_id`.
     let node = |label: &str| {
-        serde_json::json!({"label": label,
-            "properties": ["d","x","s","t","term","title","title_from","v","l"],
+        let mut declared = vec!["d", "x", "s", "t", "term", "title", "title_from", "v", "l"];
+        declared.extend((label == "A").then_some("document_id"));
+        serde_json::json!({"label": label, "properties": declared,
             "indexed_fields": if label == "A" { vec!["d", "x", "s", "term", "l"] } else { vec![] }})
     };
     let mut edges = vec![];
@@ -381,7 +489,7 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| n.label == label)
+                .filter(|(_, n)| n.label == label && !n.gone)
                 .map(|(i, n)| with(i, n))
                 .collect::<Vec<_>>()
         };
@@ -399,16 +507,18 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
             );
         }
         let names: Vec<Vec<Value>> = graph.nodes.iter().map(|n| n.written.spelled(rng)).collect();
-        let who = |yes: &[bool; 4]| {
+        let list = |names: Vec<String>| Value::List(names.into_iter().map(Value::Str).collect());
+        let who = |yes: &[bool; 4]| -> Vec<String> {
             let named = USERS.iter().zip(yes).filter(|(_, yes)| **yes);
-            Value::List(named.map(|(user, _)| Value::Str((*user).into())).collect())
+            named.map(|(user, _)| (*user).into()).collect()
         };
         let acls = these(&|i, n| {
             map(vec![
                 ("label", Value::Str(label.into())),
                 ("entityId", Value::Str(format!("n{i}"))),
-                ("allow", who(&n.allowed)),
-                ("deny", who(&n.denied)),
+                ("allow", list([who(&n.allowed), grants(&n.grants)].concat())),
+                ("deny", list(who(&n.denied))),
+                ("connectorIds", list(connectors(&n.connectors))),
                 ("sources", Value::List(names[i].clone())),
             ])
         });
@@ -420,7 +530,7 @@ fn load(graph: &Graph, rng: &mut Rng) -> (tempfile::TempDir, Database) {
             );
         }
     }
-    for edge in &graph.edges {
+    for edge in graph.edges.iter().filter(|e| !e.gone) {
         let mut props = edge.props.clone();
         if let Some(written) = &edge.written {
             props.insert("acl_sources".into(), Value::List(written.spelled(rng)));
@@ -538,13 +648,23 @@ enum How {
     Lazy,
 }
 
-/// The rows as text, in order when the query orders them, or the error.
+/// The rows as text, in the order they came, or the error.
 fn answer(
     db: &Database,
     policy: &ReadVisibility,
     query: &str,
     how: How,
 ) -> Result<Vec<String>, String> {
+    let rows = ask(db, policy, query, how)?;
+    Ok(rows.iter().map(|row| format!("{row:?}")).collect())
+}
+
+fn ask(
+    db: &Database,
+    policy: &ReadVisibility,
+    query: &str,
+    how: How,
+) -> Result<Vec<Vec<Out>>, String> {
     let access = QueryAccess {
         write: false,
         instance_admin: false,
@@ -597,11 +717,46 @@ fn answer(
         }
     };
     result.map_err(|e| e.to_string())?;
-    let mut text: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
-    if !query.contains("ORDER BY") {
-        text.sort();
+    Ok(rows)
+}
+
+/// What each id a reader is shown stands for: the numbers of two stores differ, not these.
+struct Names(BTreeMap<String, String>);
+
+impl Names {
+    fn of(db: &Database, policy: &ReadVisibility) -> Self {
+        let nodes = "MATCH (n) RETURN toString(id(n)), n.entity_id";
+        let edges =
+            "MATCH (a)-[r]->(b) RETURN toString(id(r)), a.entity_id + type(r) + b.entity_id";
+        let mut names = BTreeMap::new();
+        for query in [nodes, edges] {
+            for row in ask(db, policy, query, How::Rows).unwrap() {
+                let [Out::Value(Value::Str(id)), Out::Value(Value::Str(name))] = &row[..] else {
+                    panic!("{row:?}")
+                };
+                assert_eq!(
+                    names.insert(id.clone(), format!("<{name}>")),
+                    None,
+                    "one id twice"
+                );
+            }
+        }
+        Self(names)
     }
-    Ok(text)
+
+    /// `text` with a name for each id. What is shown has 10 digits or more, and no value has.
+    fn put(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(|c: char| c.is_ascii_digit()) {
+            out += &rest[..at];
+            let end = rest[at..].find(|c: char| !c.is_ascii_digit());
+            let end = at + end.unwrap_or(rest.len() - at);
+            out += self.0.get(&rest[at..end]).map_or(&rest[at..end], |n| n);
+            rest = &rest[end..];
+        }
+        out + rest
+    }
 }
 
 /// Queries with a random literal in some of them.
@@ -683,12 +838,49 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "MATCH (a), (b) WHERE (a)-[:R]->(b) RETURN a.entity_id, b.entity_id",
         "MATCH (a)-[r:R]->(b)-[q:R]->(c)-[t:S]->(a) RETURN a.entity_id, b.entity_id, c.entity_id, t.w",
         "MATCH (a)-[]->(b) WHERE NOT (b)-[]->(a) RETURN a.entity_id, b.entity_id",
+        // Ids, shown and sent back.
+        "MATCH (n) RETURN n.entity_id, id(n), elementId(n)",
+        "MATCH ()-[r]->() RETURN id(r), elementId(r), id(startNode(r)), r",
+        "MATCH (n:A) WITH id(n) AS i MATCH (m) WHERE id(m) = i RETURN m",
+        "MATCH (n) WITH elementId(n) AS i MATCH (m) WHERE elementId(m) = i RETURN m.entity_id",
+        "MATCH (n:A) WHERE id(n) > 0 RETURN n.entity_id ORDER BY id(n) LIMIT 3",
+        "MATCH (n) RETURN n.entity_id ORDER BY elementId(n) DESC",
+        "UNWIND range(0, 40) AS i MATCH (n) WHERE id(n) = i + 4398046511104 RETURN n",
+        // The first rows of an answer nothing orders.
+        "MATCH (n) RETURN n.entity_id LIMIT 3",
+        "MATCH (a:A)-[r]->(b) RETURN a.entity_id, type(r), b.entity_id SKIP 1 LIMIT 3",
+        "MATCH (n:A) WITH n LIMIT 4 RETURN collect(n.x)",
+        // A value only a hidden row has must not raise its error.
+        "MATCH (n) RETURN 12 / n.x",
+        "MATCH (n:A) WHERE 12 / n.x > 3 RETURN n.entity_id",
+        "MATCH (n:A) WHERE n.x = 0 AND 12 / n.x > 3 RETURN n.entity_id",
+        "MATCH ()-[r]->() RETURN sum(12 / r.w)",
+        "MATCH (n) WHERE date(n.s) = n.d RETURN n.entity_id",
+        // Plans, and the rest of what describes the graph.
+        "EXPLAIN MATCH (a:A)-[r]->(b:B) RETURN count(*)",
+        "EXPLAIN MATCH (a)-[r:R]->(b:A) WHERE b.x > 1 AND a.s = 'beta' RETURN a, b ORDER BY id(a) LIMIT 2",
+        "CALL db.counts()",
+        "CALL db.nodeAcls([{label: 'A', entityId: 'n0'}])",
+        "CALL graph.project() YIELD scannedRelationshipCount RETURN scannedRelationshipCount",
         // Refused alike, and nothing of the values said.
         "MATCH (n:A) RETURN n.s + 1 - n.x",
         "MATCH (n) RETURN sum(n.s)",
     ]
     .map(String::from)
     .into();
+    // A write is refused before it looks at the graph, whether what it names is there or not.
+    all.extend(
+        [
+            "CREATE (n:A {entity_id: 'n#'})",
+            "MERGE (n:A {entity_id: 'n#'}) RETURN n",
+            "MATCH (n {entity_id: 'n#'}) DELETE n",
+            "MATCH (n {entity_id: 'n#'}) DETACH DELETE n",
+            "MATCH (n {entity_id: 'n#'}) SET n.x = 1 RETURN count(n)",
+            "MATCH (a {entity_id: 'n#'}), (b) MERGE (a)-[r:R]->(b) RETURN count(r)",
+            "CALL db.setNodeAcl({label: 'A', entityId: 'n#', allow: []})",
+        ]
+        .map(|q| q.replace('#', &a.to_string())),
+    );
     all.extend([
         // Index anchors, each with and without a hidden value behind it.
         format!("MATCH (n:A {{x: {k}}}) RETURN n.entity_id, n.x"),
@@ -780,12 +972,14 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
     let (_full_dir, full) = load(&graph, &mut rng);
     let (_left_dir, left) = load(&graph, &mut rng);
     filter(&left, &graph, &rules);
+    let (_never_dir, never) = load(&visible(&graph, &rules), &mut rng);
     let policy = as_sent(&rules.policy(&mut rng));
     let everyone = reads_all_that_is_left(&rules);
     let everything = ReadVisibility {
         allow_all: true,
         ..Default::default()
     };
+    let (shown, original) = (Names::of(&full, &policy), Names::of(&never, &everyone));
     let (mut ran, mut with_rows, mut changed) = (0, 0, 0);
     // Work in the square of the nodes says nothing more on a large graph.
     let square = ["(b:A {x: a.x})", "(a), (b) WHERE", "HarmonicCentrality"];
@@ -794,23 +988,32 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
             continue;
         }
         let how = *rng.pick(&[How::Rows, How::Pages, How::Lazy]);
-        let t0 = std::time::Instant::now();
         let got = answer(&full, &policy, &query, how);
-        let t1 = t0.elapsed();
         let want = answer(&left, &everyone, &query, how);
-        if nodes > 1000 && t0.elapsed().as_millis() > 1500 {
-            eprintln!(
-                "SLOW {:.1} {:.1} {query}",
-                t1.as_secs_f32(),
-                t0.elapsed().as_secs_f32()
+        let context = || {
+            format!(
+                "seed {seed}: {query}\n{rules:?}\n{:#?}",
+                graph.nodes.iter().take(20).enumerate().collect::<Vec<_>>()
+            )
+        };
+        assert_eq!(got, want, "{}", context());
+        // Ids are in no order, so what they order differs from store to store.
+        if !["ORDER BY id(", "ORDER BY elementId("]
+            .iter()
+            .any(|o| query.contains(o))
+        {
+            let named = |answer: &Result<Vec<String>, String>, names: &Names| {
+                let rows = answer.as_ref().map_err(|e| names.put(e))?;
+                Ok::<Vec<_>, String>(rows.iter().map(|row| names.put(row)).collect())
+            };
+            let fresh = answer(&never, &everyone, &query, how);
+            assert_eq!(
+                named(&got, &shown),
+                named(&fresh, &original),
+                "never: {}",
+                context()
             );
         }
-        assert_eq!(
-            got,
-            want,
-            "seed {seed}: {query}\n{rules:?}\n{:#?}",
-            graph.nodes.iter().take(20).enumerate().collect::<Vec<_>>()
-        );
         if let (Err(e), true) = (&want, std::env::var("PROPERTY_ACL_ERRORS").is_ok()) {
             eprintln!("refused alike: {query}: {e}");
         }
@@ -893,6 +1096,69 @@ fn four_readers_at_once_each_see_only_their_own() {
     }
     eprintln!("four readers: {apart} questions with different answers");
     assert!(apart > 100, "the readers see too much alike: {apart}");
+}
+
+/// The most memory a query had reserved when it ended or failed.
+fn peak(db: &Database, policy: &ReadVisibility, query: &str) -> usize {
+    let limits = ExecutionLimits {
+        memory_bytes: 256 << 20,
+        ..Default::default()
+    };
+    let pool = Arc::new(QueryMemoryPool::new(limits.memory_bytes));
+    let mut tx = QueryTransaction::begin_with_pool(db, limits, Arc::clone(&pool))
+        .unwrap()
+        .with_read_visibility(policy.clone())
+        .unwrap();
+    let access = QueryAccess {
+        write: false,
+        instance_admin: false,
+    };
+    let _ = tx.run_with_access(query, &BTreeMap::new(), access);
+    pool.usage().peak_bytes
+}
+
+/// A limit counts what its reader sees: with a few visible nodes among many hidden ones, no
+/// query asks for more memory than without those, but for a fixed amount.
+#[test]
+fn hidden_data_does_not_use_up_a_limit() {
+    let mut rng = Rng(number("PROPERTY_ACL_SEED", 1));
+    let few = 12;
+    let mut graph = graph(&mut rng, 3000);
+    let rules = Rules {
+        connectors: Some((vec![0], vec![])),
+        ..Default::default()
+    };
+    for (i, node) in graph.nodes.iter_mut().enumerate() {
+        (node.allowed[0], node.denied[0]) = (i < few, i >= few);
+        node.connectors = vec![0];
+    }
+    // The hidden ones hang from a visible one, both ways.
+    for i in few..graph.nodes.len() {
+        let (from, to) = if i % 2 == 0 { (0, i) } else { (i, 1) };
+        graph.edges.push(Edge {
+            kind: "R",
+            from,
+            to,
+            gone: false,
+            props: Props::from([("w".into(), Value::Int(1))]),
+            written: None,
+            title_from: None,
+        });
+    }
+    let (_full_dir, full) = load(&graph, &mut rng);
+    let (_never_dir, never) = load(&visible(&graph, &rules), &mut rng);
+    let (policy, everyone) = (rules.policy(&mut rng), reads_all_that_is_left(&rules));
+    let mut over = vec![];
+    for query in queries(&mut rng, few) {
+        let (with, without) = (
+            peak(&full, &policy, &query),
+            peak(&never, &everyone, &query),
+        );
+        if with > without + (8 << 10) {
+            over.push(format!("{with} for {without}: {query}"));
+        }
+    }
+    assert!(over.is_empty(), "{}\n{}", over.len(), over.join("\n"));
 }
 
 /// Enough nodes for parallel scans and for verdicts judged a page at a time.
