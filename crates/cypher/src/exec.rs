@@ -585,7 +585,7 @@ impl<'db> QueryTransaction<'db> {
         let mut txn = db.begin();
         // A plain read: read-only transactions must not join the committer's
         // writer set. Writers add the catalog dependency before commit.
-        let catalog = load_catalog(&mut txn)?;
+        let catalog = load_catalog(&txn)?;
         Ok(Self {
             txn: Some(txn),
             catalog,
