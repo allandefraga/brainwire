@@ -208,7 +208,13 @@ where
         auth,
         shutdown,
         grace,
-        (process_headroom, None, None, std::time::Duration::ZERO),
+        (
+            process_headroom,
+            None,
+            None,
+            std::time::Duration::ZERO,
+            None,
+        ),
     )
     .await
 }
@@ -238,6 +244,7 @@ where
             ledger,
             tls: None,
             ingress_wait: std::time::Duration::ZERO,
+            audit: None,
         },
     )
     .await
@@ -249,6 +256,8 @@ pub struct ListenerOptions {
     pub tls: Option<TlsAcceptor>,
     /// How long a message may wait for input memory before it is refused; zero refuses at once.
     pub ingress_wait: std::time::Duration,
+    /// The audit log, when it is on.
+    pub audit: Option<Arc<crate::audit::Log>>,
 }
 
 pub async fn serve_with_listener_options<E, F>(
@@ -271,7 +280,13 @@ where
         auth,
         shutdown,
         grace,
-        (None, options.ledger, options.tls, options.ingress_wait),
+        (
+            None,
+            options.ledger,
+            options.tls,
+            options.ingress_wait,
+            options.audit,
+        ),
     )
     .await
 }
@@ -303,11 +318,15 @@ impl Drop for Place {
     }
 }
 
+/// The audit log, when it is on, and the client of a connection.
+type Audited = Option<(Arc<crate::audit::Log>, std::net::SocketAddr)>;
+
 type Admission = (
     Option<ProcessHeadroom>,
     Option<Arc<brainwire_core::admission::MemoryAdmission>>,
     Option<TlsAcceptor>,
     std::time::Duration,
+    Option<Arc<crate::audit::Log>>,
 );
 async fn serve_admitted<E, F>(
     listener: TcpListener,
@@ -316,7 +335,7 @@ async fn serve_admitted<E, F>(
     auth: AuthMode,
     shutdown: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
-    (process_headroom, ledger, tls, ingress_wait): Admission,
+    (process_headroom, ledger, tls, ingress_wait, audit): Admission,
 ) -> std::io::Result<usize>
 where
     E: QueryEngine + Send + 'static,
@@ -357,7 +376,7 @@ where
             accepted = listener.accept() => accepted,
             () = &mut shutdown => break,
         };
-        let (stream, _) = match accepted {
+        let (stream, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(err) => {
                 // A single bad `accept()` must never end the process: with a
@@ -425,6 +444,7 @@ where
         });
         let ingress_pool = Arc::clone(&ingress_pool);
         let local = stream.local_addr().ok();
+        let audit = audit.clone().map(|log| (log, peer));
         let connection = async move {
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
@@ -447,7 +467,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    (ingress_pool, ingress_wait, Some(place), local),
+                    (ingress_pool, ingress_wait, Some(place), local, audit),
                 )
                 .await;
                 if result.is_ok() {
@@ -465,7 +485,7 @@ where
                 auth,
                 (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                (ingress_pool, ingress_wait, Some(place), local),
+                (ingress_pool, ingress_wait, Some(place), local, audit),
             )
             .await;
         };
@@ -647,7 +667,7 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        (pool, std::time::Duration::ZERO, None, None),
+        (pool, std::time::Duration::ZERO, None, None, None),
     )
     .await
 }
@@ -868,11 +888,12 @@ async fn handle_connection_with_ingress<
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
     mut draining: watch::Receiver<bool>,
-    (ingress_pool, ingress_wait, mut place, local): (
+    (ingress_pool, ingress_wait, mut place, local, audit): (
         Arc<IngressPool>,
         std::time::Duration,
         Option<Place>,
         Option<std::net::SocketAddr>,
+        Audited,
     ),
 ) -> std::io::Result<()> {
     let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
@@ -886,6 +907,9 @@ async fn handle_connection_with_ingress<
     }
     let mut session = Session::new(engine, auth);
     session.listens_on(local);
+    if let Some((log, peer)) = audit {
+        session.audited(log, peer);
+    }
     let mut authentication_deadline = Some(tokio::time::Instant::now() + authentication_timeout);
     let mut request_deadline = None;
     let mut ingress = ingress_pool.lease();
@@ -1294,7 +1318,7 @@ mod tests {
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
             watch::channel(false).1,
-            (pool, wait, None, None),
+            (pool, wait, None, None, None),
         ))
     }
 

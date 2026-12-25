@@ -1,5 +1,6 @@
 //! Bolt protocol server for Brainwire (spec 3.3).
 
+pub mod audit;
 pub mod chunk;
 pub mod handshake;
 pub mod message;

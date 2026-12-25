@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::audit::{Audit, Statement};
 use crate::auth::AccessContext;
 pub use crate::auth::AuthMode;
 use crate::message::{Request, Response};
@@ -366,6 +367,11 @@ pub trait QueryEngine {
         query: &str,
         params: &PackValue,
     ) -> Result<QueryResult, EngineError>;
+    /// What a statement does and its text without values, for the audit log: `None` when the
+    /// engine cannot tell. Only called while that log is on.
+    fn describe(&self, _query: &str) -> Option<(&'static str, String)> {
+        None
+    }
     /// Rows of the last RUN the engine still holds after its `QueryResult` rows:
     /// the session asks for them with [`QueryEngine::pull`]. Zero for engines that
     /// answer RUN with every row.
@@ -489,6 +495,8 @@ struct OpenResult {
     running: std::time::Duration,
     /// Time spent in PULL and DISCARD.
     consuming: std::time::Duration,
+    /// For the audit log, when it is on.
+    statement: Option<Statement>,
 }
 
 pub struct Session<E: QueryEngine> {
@@ -515,6 +523,8 @@ pub struct Session<E: QueryEngine> {
     auth: AuthMode,
     /// What this session logged in with; `None` before LOGON, after LOGOFF, without a policy.
     login: Option<crate::auth::Login>,
+    /// What this session tells the audit log, when it is on.
+    audit: Option<Audit>,
 }
 
 fn milliseconds(time: std::time::Duration) -> PackValue {
@@ -588,7 +598,17 @@ impl<E: QueryEngine> Session<E> {
             address: None,
             auth,
             login: None,
+            audit: None,
         }
+    }
+
+    /// From here on this session, of the client at `peer`, is in the audit log.
+    pub(crate) fn audited(
+        &mut self,
+        log: std::sync::Arc<crate::audit::Log>,
+        peer: std::net::SocketAddr,
+    ) {
+        self.audit = Some(Audit::new(log, peer));
     }
 
     pub fn state(&self) -> State {
@@ -609,10 +629,11 @@ impl<E: QueryEngine> Session<E> {
     ) -> Result<Response, Response> {
         let db = Self::database(extra)?;
         check_bookmarks(Some(bookmarks))?;
-        let db = self
-            .engine
-            .route(db.as_deref())
-            .map_err(Self::engine_failure)?;
+        let db = self.engine.route(db.as_deref()).map_err(|error| {
+            // For `fail`, which clears it.
+            self.db = db;
+            Self::engine_failure(error)
+        })?;
         let address = client_address(routing)
             .or_else(|| self.address.clone())
             .ok_or_else(|| invalid("ROUTE needs the address in its routing context"))?;
@@ -634,6 +655,17 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn cleanup(&mut self) -> Result<(), EngineError> {
+        if let Some(audit) = &mut self.audit {
+            // What ran and was not read to its end is told too: its rows may have been.
+            let unread = self
+                .others
+                .drain(..)
+                .chain([std::mem::take(&mut self.open)]);
+            for statement in unread.filter_map(|result| result.statement) {
+                audit.abandoned(statement);
+            }
+            audit.ended("rollback", "ok");
+        }
         self.open = OpenResult::default();
         self.others.clear();
         self.runs = 0;
@@ -655,6 +687,16 @@ impl<E: QueryEngine> Session<E> {
     fn fail(&mut self, response: Response) -> Vec<Response> {
         if let Response::Failure { code, .. } = &response {
             crate::metrics::failed(code);
+            if let Some(audit) = &mut self.audit {
+                if audit.running.is_none() {
+                    audit.running = self.open.statement.take();
+                }
+                if audit.running.is_some() {
+                    audit.finish(code);
+                } else {
+                    audit.refused(self.db.as_deref(), code);
+                }
+            }
         }
         match self.cleanup() {
             Ok(()) => {
@@ -673,6 +715,9 @@ impl<E: QueryEngine> Session<E> {
     pub fn refuse(&mut self, error: EngineError) -> Vec<Response> {
         if self.state == State::Failed {
             return vec![Response::Ignored];
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.request();
         }
         self.fail(Self::engine_failure(error))
     }
@@ -706,6 +751,9 @@ impl<E: QueryEngine> Session<E> {
         let cleanup = self.cleanup();
         // Revoke even if abort fails; the connection will close in that case.
         let revoke = self.engine.set_access(AccessContext::Unauthenticated);
+        if let Some(audit) = &mut self.audit {
+            audit.logged_off();
+        }
         cleanup.and(revoke)
     }
 
@@ -724,7 +772,12 @@ impl<E: QueryEngine> Session<E> {
                 }
                 Err(_) => {
                     crate::metrics::login_refused();
+                    let why = self.audit.is_some().then(|| policy.refusal(auth));
                     let _ = self.revoke();
+                    if let (Some(audit), Some((reason, login))) = (&mut self.audit, why) {
+                        let code = "Neo.ClientError.Security.Unauthorized";
+                        audit.login(login, code, Some(reason));
+                    }
                     self.state = State::Defunct;
                     return vec![Response::Failure {
                         code: "Neo.ClientError.Security.Unauthorized".into(),
@@ -733,13 +786,20 @@ impl<E: QueryEngine> Session<E> {
                 }
             },
         };
+        let login = self.login.as_ref().map(|login| login.id().to_owned());
         match self.engine.set_access(access) {
             Ok(()) => {
+                if let Some(audit) = &mut self.audit {
+                    audit.login(login, "ok", None);
+                }
                 self.state = State::Ready;
                 vec![meta(vec![])]
             }
             Err(error) => {
                 let _ = self.revoke();
+                if let Some(audit) = &mut self.audit {
+                    audit.login(login, &error.code, None);
+                }
                 self.state = State::Defunct;
                 vec![Self::engine_failure(error)]
             }
@@ -758,6 +818,9 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn begin(&mut self, extra: &PackValue, autocommit: bool) -> Result<(), Response> {
+        if let Some(audit) = &mut self.audit {
+            audit.begin(Self::database(extra).ok().flatten(), !autocommit);
+        }
         self.db = Self::database(extra)?;
         check_bookmarks(extra.get("bookmarks"))?;
         if matches!(extra, PackValue::Map(fields) if fields.iter().filter(|(name, _)| name == "mode").count() > 1)
@@ -864,7 +927,13 @@ impl<E: QueryEngine> Session<E> {
         let started = std::time::Instant::now();
         match self.engine.run(self.db.as_deref(), query, params) {
             Ok(result) => {
+                let kind = result.summary.iter().find_map(|(name, value)| match value {
+                    PackValue::String(kind) if name == "type" => Some(kind.as_str()),
+                    _ => None,
+                });
+                let statement = self.audit.as_mut().and_then(|audit| audit.ran(kind));
                 self.open = OpenResult {
+                    statement,
                     qid: self.runs,
                     rows: result.rows.into(),
                     deferred: self.engine.deferred_rows(),
@@ -920,6 +989,9 @@ impl<E: QueryEngine> Session<E> {
                 };
                 if !discard {
                     out.push(Response::Record(row));
+                    if let Some(statement) = &mut self.open.statement {
+                        statement.rows += 1;
+                    }
                 }
                 if !unlimited {
                     left -= 1;
@@ -997,6 +1069,9 @@ impl<E: QueryEngine> Session<E> {
                     ..OpenResult::default()
                 },
             };
+            if let Some(audit) = &mut self.audit {
+                audit.running = done.statement;
+            }
             let mut summary = done.summary;
             if !summary.iter().any(|(name, _)| name == "type") {
                 summary.push(("type".into(), PackValue::String("r".into())));
@@ -1015,6 +1090,9 @@ impl<E: QueryEngine> Session<E> {
                 }
             }
             crate::metrics::finished(done.running + done.consuming);
+            if let Some(audit) = &mut self.audit {
+                audit.finish("ok");
+            }
             self.state = match (in_tx, self.open.qid) {
                 (false, _) => State::Ready,
                 (true, -1) => State::TxReady,
@@ -1022,6 +1100,9 @@ impl<E: QueryEngine> Session<E> {
             };
             out.push(Response::Success(summary));
         } else {
+            if let (Some(audit), Some(statement)) = (&self.audit, &mut self.open.statement) {
+                audit.paused(statement);
+            }
             out.push(meta(vec![("has_more", PackValue::Bool(true))]));
         }
         out
@@ -1116,13 +1197,27 @@ impl<E: QueryEngine> Session<E> {
 
     fn handle_inner(&mut self, req: Request) -> Vec<Response> {
         use State::*;
+        if let Some(audit) = &mut self.audit {
+            audit.request();
+            if let (Ready | TxReady | TxStreaming, Request::Run { query, .. }) = (self.state, &req)
+            {
+                audit.run(query, self.engine.describe(query));
+            }
+        }
         if self.state != Defunct && !matches!(req, Request::Goodbye) && self.login_expired() {
             // The open transaction goes with the login. Drivers drop the connection on this
             // code and log in again, which gets a principal that is still there its new grants.
+            let code = "Neo.ClientError.Security.AuthorizationExpired";
+            if let Some(audit) = &mut self.audit {
+                // A statement that came with this request was not looked at.
+                audit.running = None;
+                let login = self.login.as_ref().map(|login| login.id().to_owned());
+                audit.login(login, code, None);
+            }
             let _ = self.revoke();
             self.state = Defunct;
             return vec![Response::Failure {
-                code: "Neo.ClientError.Security.AuthorizationExpired".into(),
+                code: code.into(),
                 message: "the login of this session changed or was removed; log in again".into(),
             }];
         }
@@ -1264,6 +1359,9 @@ impl<E: QueryEngine> Session<E> {
             (Streaming | TxStreaming, Request::Discard { extra }) => self.pull(&extra, true),
             (TxReady, Request::Commit) => match self.commit() {
                 Ok(bookmark) => {
+                    if let Some(audit) = &mut self.audit {
+                        audit.ended("commit", "ok");
+                    }
                     self.state = Ready;
                     vec![meta(
                         bookmark
@@ -1272,7 +1370,12 @@ impl<E: QueryEngine> Session<E> {
                             .collect(),
                     )]
                 }
-                Err(error) => self.fail(Self::engine_failure(error)),
+                Err(error) => {
+                    if let Some(audit) = &mut self.audit {
+                        audit.ended("commit", &error.code);
+                    }
+                    self.fail(Self::engine_failure(error))
+                }
             },
             (TxReady, Request::Rollback) => match self.cleanup() {
                 Ok(()) => {

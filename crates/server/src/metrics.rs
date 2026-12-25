@@ -22,6 +22,7 @@ pub(crate) struct Source {
     pub max_connections: usize,
     pub memory_limit: u64,
     pub started: Instant,
+    pub audit: Option<Arc<brainwire_bolt::audit::Log>>,
 }
 
 pub(crate) async fn serve(listener: TcpListener, source: Source) {
@@ -137,6 +138,25 @@ fn render(source: &Source) -> String {
             ("{class=\"database\"}", bolt.database_errors as f64),
         ],
     );
+
+    if let Some(audit) = &source.audit {
+        let counts = audit.counts();
+        metric(
+            "audit_lines_total",
+            "counter",
+            "Lines written to the audit log.",
+            &one(counts.written),
+        );
+        metric(
+            "audit_lines_lost_total",
+            "counter",
+            "Lines the audit log lost. queue: more came than it could write; disk: the file could not be written.",
+            &[
+                ("{reason=\"queue\"}", counts.lost_queue as f64),
+                ("{reason=\"disk\"}", counts.lost_disk as f64),
+            ],
+        );
+    }
 
     if let Some(databases) = source.databases.upgrade() {
         metric(

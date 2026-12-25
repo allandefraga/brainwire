@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use brainwire_bolt::audit::Level;
 use brainwire_store::db::MAX_FULLTEXT_BUILD_THREADS;
 use serde::Deserialize;
 
@@ -28,7 +29,72 @@ pub struct Config {
     pub server: ServerSection,
     pub memory: MemorySection,
     pub housekeeping: HousekeepingSection,
+    pub audit: AuditSection,
 }
+
+/// The audit and slow-statement log (docs/audit-log.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditSection {
+    /// Where the log goes; unset is no log.
+    pub file: Option<PathBuf>,
+    pub level: Level,
+    /// A statement that takes this long is logged at every level; 0 is off.
+    pub slow_ms: u64,
+    /// Log the text of reads and writes too, with the values written in it.
+    pub statement_text: bool,
+    /// The size a file is rotated at, and how many rotated ones are kept.
+    pub max_size: ByteSize,
+    pub keep: u64,
+}
+
+impl Default for AuditSection {
+    fn default() -> Self {
+        AuditSection {
+            file: None,
+            level: Level::Write,
+            slow_ms: 0,
+            statement_text: false,
+            max_size: ByteSize(64 << 20),
+            keep: 9,
+        }
+    }
+}
+
+impl AuditSection {
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 6] {
+        [
+            ("audit.file", Field::File(&mut self.file)),
+            ("audit.level", Field::Level(&mut self.level)),
+            ("audit.slow_ms", Field::U64(&mut self.slow_ms)),
+            (
+                "audit.statement_text",
+                Field::Bool(&mut self.statement_text),
+            ),
+            ("audit.max_size", Field::Size(&mut self.max_size)),
+            ("audit.keep", Field::U64(&mut self.keep)),
+        ]
+    }
+
+    /// The log of a server whose default graph is `graph`, if there is to be one.
+    pub fn options(&self, graph: &str) -> Option<brainwire_bolt::audit::Options> {
+        Some(brainwire_bolt::audit::Options {
+            file: self.file.clone()?,
+            level: self.level,
+            slow: (self.slow_ms > 0).then(|| std::time::Duration::from_millis(self.slow_ms)),
+            statement_text: self.statement_text,
+            max_bytes: self.max_size.0,
+            keep: self.keep,
+            default_graph: graph.to_owned(),
+        })
+    }
+}
+
+const LEVELS: [(&str, Level); 4] = [
+    ("off", Level::Off),
+    ("admin", Level::Admin),
+    ("write", Level::Write),
+    ("all", Level::All),
+];
 
 /// The background housekeeping routines (docs/guides/housekeeping.md).
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +147,70 @@ enum Field<'a> {
     Bool(&'a mut bool),
     U64(&'a mut u64),
     Size(&'a mut ByteSize),
+    File(&'a mut Option<PathBuf>),
+    Level(&'a mut Level),
+}
+
+impl Field<'_> {
+    fn set(self, key: &str, text: &str) -> Result<(), ConfigError> {
+        let bad = |message: String| ConfigError::BadValue {
+            key: key.into(),
+            message,
+        };
+        match self {
+            Field::Bool(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|_| bad("must be true or false".into()))?
+            }
+            Field::U64(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|e: std::num::ParseIntError| bad(e.to_string()))?
+            }
+            Field::Size(v) => {
+                *v = text
+                    .parse()
+                    .map_err(|e: crate::size::ParseByteSizeError| bad(e.to_string()))?
+            }
+            Field::File(v) => *v = Some(nonblank_path(key, text.into())?),
+            Field::Level(v) => {
+                *v = LEVELS
+                    .iter()
+                    .find(|(name, _)| *name == text)
+                    .ok_or_else(|| bad("must be off, admin, write or all".into()))?
+                    .1
+            }
+        }
+        Ok(())
+    }
+
+    fn text(self) -> String {
+        match self {
+            Field::Bool(v) => v.to_string(),
+            Field::U64(v) => v.to_string(),
+            Field::Size(v) => v.to_string(),
+            Field::File(v) => v
+                .as_ref()
+                .map_or_else(|| "<unset>".into(), |path| path.display().to_string()),
+            Field::Level(v) => LEVELS
+                .iter()
+                .find(|(_, level)| level == v)
+                .map_or("", |(name, _)| name)
+                .to_owned(),
+        }
+    }
+}
+
+impl Config {
+    /// The field of a `housekeeping.*` or `audit.*` key.
+    fn field(&mut self, key: &str) -> Option<Field<'_>> {
+        self.housekeeping
+            .fields()
+            .into_iter()
+            .chain(self.audit.fields())
+            .find_map(|(name, field)| (name == key).then_some(field))
+    }
 }
 
 impl HousekeepingSection {
@@ -133,44 +263,6 @@ impl HousekeepingSection {
                 Field::U64(&mut self.bulk_publish_drain_timeout_secs),
             ),
         ]
-    }
-
-    fn set(&mut self, key: &str, text: &str) -> Result<bool, ConfigError> {
-        let bad = |message: String| ConfigError::BadValue {
-            key: key.into(),
-            message,
-        };
-        let Some((_, field)) = self.fields().into_iter().find(|(k, _)| *k == key) else {
-            return Ok(false);
-        };
-        match field {
-            Field::Bool(v) => {
-                *v = text
-                    .parse()
-                    .map_err(|_| bad("must be true or false".into()))?
-            }
-            Field::U64(v) => {
-                *v = text
-                    .parse()
-                    .map_err(|e: std::num::ParseIntError| bad(e.to_string()))?
-            }
-            Field::Size(v) => {
-                *v = text
-                    .parse()
-                    .map_err(|e: crate::size::ParseByteSizeError| bad(e.to_string()))?
-            }
-        }
-        Ok(true)
-    }
-
-    fn text(&self, key: &str) -> Option<String> {
-        let mut copy = self.clone();
-        let (_, field) = copy.fields().into_iter().find(|(k, _)| *k == key)?;
-        Some(match field {
-            Field::Bool(v) => v.to_string(),
-            Field::U64(v) => v.to_string(),
-            Field::Size(v) => v.to_string(),
-        })
     }
 }
 
@@ -341,7 +433,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 45] = [
+pub(crate) const KEYS: [&str; 51] = [
     "server.listen",
     "server.data_dir",
     "server.metrics_listen",
@@ -387,6 +479,12 @@ pub(crate) const KEYS: [&str; 45] = [
     "housekeeping.rocksdb_log_max_size",
     "housekeeping.bulk_session_idle_secs",
     "housekeeping.bulk_publish_drain_timeout_secs",
+    "audit.file",
+    "audit.level",
+    "audit.slow_ms",
+    "audit.statement_text",
+    "audit.max_size",
+    "audit.keep",
 ];
 
 /// The minimum block cache: below this, RocksDB has no room left for the
@@ -415,7 +513,7 @@ pub fn unknown_settings<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String>
                 return None;
             }
             let (section, field) = rest.split_once('_').unwrap_or(("", rest));
-            let sectioned = matches!(section, "SERVER" | "MEMORY" | "HOUSEKEEPING");
+            let sectioned = matches!(section, "SERVER" | "MEMORY" | "HOUSEKEEPING" | "AUDIT");
             let field = if sectioned { field } else { rest };
             let meant = known
                 .iter()
@@ -450,9 +548,11 @@ struct FileConfig {
     server: FileServerSection,
     #[serde(default)]
     memory: FileMemorySection,
-    /// Checked key by key against `HousekeepingSection::fields`.
+    /// These two are checked key by key against `Config::field`.
     #[serde(default)]
     housekeeping: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    audit: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -966,17 +1066,22 @@ fn apply_file(
         set_memory(&mut config.memory.limit, "memory.limit", v, shares);
         sources.insert("memory.limit", Source::File(path.to_path_buf()));
     }
-    for (name, value) in &file.housekeeping {
-        let key = format!("housekeeping.{name}");
+    let sections = [("housekeeping", &file.housekeeping), ("audit", &file.audit)];
+    for (section, name, value) in sections
+        .iter()
+        .flat_map(|(section, keys)| keys.iter().map(move |(name, value)| (section, name, value)))
+    {
+        let key = format!("{section}.{name}");
         let text = match value {
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
         };
-        if !config.housekeeping.set(&key, &text)? {
+        let Some(field) = config.field(&key) else {
             return Err(ConfigError::Parse(format!(
-                "unknown field `{name}` in [housekeeping]"
+                "unknown field `{name}` in [{section}]"
             )));
-        }
+        };
+        field.set(&key, &text)?;
         let key = KEYS
             .iter()
             .find(|k| **k == key)
@@ -1288,10 +1393,10 @@ fn apply_env(
         );
         sources.insert("memory.limit", Source::Env(var));
     }
-    for key in KEYS.iter().filter(|k| k.starts_with("housekeeping.")) {
+    for key in KEYS {
         let var = env_var_name(key);
-        if let Some(v) = env.get(&var) {
-            config.housekeeping.set(key, v)?;
+        if let (Some(v), Some(field)) = (env.get(&var), config.field(key)) {
+            field.set(key, v)?;
             sources.insert(key, Source::Env(var));
         }
     }
@@ -1350,6 +1455,16 @@ fn parse_byte_size(value: &str, key: &str) -> Result<ByteSize, ConfigError> {
 }
 
 fn validate(config: &Config) -> Result<(), ConfigError> {
+    if config.audit.max_size.0 < 1 << 20 || config.audit.keep > 1000 {
+        return Err(ConfigError::Invalid(
+            "audit.max_size must be at least 1 MiB and audit.keep at most 1000".into(),
+        ));
+    }
+    if config.audit.slow_ms > 0 && config.audit.file.is_none() {
+        return Err(ConfigError::Invalid(
+            "audit.slow_ms needs audit.file, the file slow statements are written to".into(),
+        ));
+    }
     if config.housekeeping.interval_secs == 0 || config.housekeeping.rocksdb_log_keep == 0 {
         return Err(ConfigError::Invalid(
             "housekeeping.interval_secs and housekeeping.rocksdb_log_keep must be positive (turn housekeeping off with housekeeping.enabled = false)".into(),
@@ -1583,7 +1698,20 @@ pub fn default_file() -> String {
          # Online bulk load sessions: abort one unused this long; wait this long for running\n\
          # queries before publishing.\n\
          # bulk_session_idle_secs = 900\n\
-         # bulk_publish_drain_timeout_secs = 60\n",
+         # bulk_publish_drain_timeout_secs = 60\n\
+         \n\
+         [audit]\n\
+         # Who did what, and slow statements, as JSON lines (docs/audit-log.md). Unset is no log.\n\
+         # file = \"/var/log/brainwire/audit.log\"\n\
+         # off (slow statements only), admin (logins, refusals, schema, permissions), write, all.\n\
+         # level = \"write\"\n\
+         # Log every statement that takes this long, whatever the level; 0 is off.\n\
+         # slow_ms = 0\n\
+         # Also log the text of reads and writes, with the values written in it.\n\
+         # statement_text = false\n\
+         # The size a file is rotated at, and how many rotated files are kept.\n\
+         # max_size = \"64MiB\"\n\
+         # keep = 9\n",
         listen = d.server.listen,
         data_dir = d.server.data_dir.display(),
         default_database = d.server.default_database,
@@ -1806,7 +1934,11 @@ fn value_text(config: &Config, key: &str) -> String {
         "memory.limit" => config.memory.limit.to_string(),
         "memory.virtual" => config.memory.virtual_graphs.to_string(),
         "memory.total" => config.memory.total.to_string(),
-        key => config.housekeeping.text(key).unwrap_or_default(),
+        key => config
+            .clone()
+            .field(key)
+            .map(Field::text)
+            .unwrap_or_default(),
     }
 }
 
@@ -2907,6 +3039,12 @@ mod tests {
                     "BRAINWIRE_HOUSEKEEPING_BULK_PUBLISH_DRAIN_TIMEOUT_SECS",
                     "9",
                 ),
+                ("BRAINWIRE_AUDIT_FILE", "/log/audit.log"),
+                ("BRAINWIRE_AUDIT_LEVEL", "all"),
+                ("BRAINWIRE_AUDIT_SLOW_MS", "250"),
+                ("BRAINWIRE_AUDIT_STATEMENT_TEXT", "true"),
+                ("BRAINWIRE_AUDIT_MAX_SIZE", "2MiB"),
+                ("BRAINWIRE_AUDIT_KEEP", "3"),
                 ("BRAINWIRE_MEMORY_VIRTUAL", "1GiB"),
                 ("BRAINWIRE_MEMORY_TOTAL", "8GiB"),
             ]),
@@ -2952,6 +3090,17 @@ mod tests {
         assert_eq!(loaded.config.memory.query.0, 128 << 20);
         assert_eq!(loaded.config.memory.ingress.0, 16 << 20);
         assert_eq!(loaded.config.memory.limit.0, 3 << 30);
+        assert_eq!(
+            loaded.config.audit,
+            AuditSection {
+                file: Some("/log/audit.log".into()),
+                level: Level::All,
+                slow_ms: 250,
+                statement_text: true,
+                max_size: ByteSize(2 << 20),
+                keep: 3,
+            }
+        );
         for key in KEYS {
             assert!(
                 matches!(&loaded.sources[key], Source::Env(_)),
@@ -3001,6 +3150,29 @@ mod tests {
         assert!(matches!(
             load(Some(&file), &env(&[])),
             Err(ConfigError::BadValue { .. })
+        ));
+    }
+
+    #[test]
+    fn audit_keys_are_checked_and_slow_statements_need_a_file() {
+        assert_eq!(load(None, &env(&[])).unwrap().config.audit.file, None);
+        for (key, value) in [
+            ("BRAINWIRE_AUDIT_LEVEL", "everything"),
+            ("BRAINWIRE_AUDIT_FILE", " "),
+            ("BRAINWIRE_AUDIT_MAX_SIZE", "1KiB"),
+            ("BRAINWIRE_AUDIT_SLOW_MS", "100"),
+        ] {
+            assert!(load(None, &env(&[(key, value)])).is_err(), "{key}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brainwire.toml");
+        std::fs::write(&file, "[audit]\nfile = \"/log/a\"\nslow_ms = 9\n").unwrap();
+        let audit = load(Some(&file), &env(&[])).unwrap().config.audit;
+        assert_eq!((audit.slow_ms, audit.level), (9, Level::Write));
+        std::fs::write(&file, "[audit]\nfiles = \"/log/a\"\n").unwrap();
+        assert!(matches!(
+            load(Some(&file), &env(&[])),
+            Err(ConfigError::Parse(_))
         ));
     }
 

@@ -100,6 +100,10 @@ impl Login {
     pub(crate) fn principal(&self) -> Principal {
         self.verifier.principal.clone()
     }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.verifier.principal.id
+    }
 }
 
 #[derive(Deserialize)]
@@ -277,6 +281,18 @@ impl AuthPolicy {
 
     pub fn authenticate(&self, auth: &PackValue) -> Result<Principal, AuthError> {
         self.login(auth).map(|login| login.principal())
+    }
+
+    /// For the audit log only: why [`AuthPolicy::login`] refused, and the login if there is one
+    /// of that name. Another name is not repeated: people paste a token there.
+    pub(crate) fn refusal(&self, auth: &PackValue) -> (&'static str, Option<String>) {
+        let Some(PackValue::String(id)) = auth.get("principal") else {
+            return ("malformed", None);
+        };
+        match self.principals().iter().any(|v| v.principal.id == *id) {
+            true => ("wrong token", Some(id.clone())),
+            false => ("unknown login", None),
+        }
     }
 
     pub(crate) fn login(&self, auth: &PackValue) -> Result<Login, AuthError> {

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use brainwire_bolt::audit::Log;
 use brainwire_bolt::auth::{AuthMode, AuthPolicy};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -21,6 +22,8 @@ type Contents = Vec<Vec<u8>>;
 /// Files that go together, and what to do when what they say changes.
 struct Watched {
     what: &'static str,
+    /// Its name in the audit log.
+    event: &'static str,
     /// Of what was last read, or of why it could not be: each is acted on and logged once.
     seen: [u8; 32],
     read: Box<dyn Fn() -> Result<Contents, String> + Send>,
@@ -77,6 +80,7 @@ impl Credentials {
                 let current = Arc::clone(&policy);
                 watched.push(Watched {
                     what: "authentication policy",
+                    event: "policy",
                     seen,
                     read: Box::new(read),
                     apply: Box::new(move |contents| {
@@ -113,6 +117,7 @@ impl Credentials {
                 let current = Arc::clone(&resolver);
                 watched.push(Watched {
                     what: "Bolt TLS certificate",
+                    event: "certificate",
                     seen,
                     read: Box::new(read),
                     apply: Box::new(move |contents| {
@@ -136,7 +141,7 @@ impl Credentials {
 
     /// Read the files again every few seconds, for as long as the process lives. Their content
     /// is compared, not their time: a mounted secret may change without a newer one.
-    pub(crate) fn watch(&mut self) -> Result<(), String> {
+    pub(crate) fn watch(&mut self, audit: Option<Arc<Log>>) -> Result<(), String> {
         let mut watched = std::mem::take(&mut self.watched);
         if watched.is_empty() {
             return Ok(());
@@ -146,7 +151,18 @@ impl Credentials {
             .spawn(move || loop {
                 std::thread::sleep(RELOAD);
                 for files in &mut watched {
-                    match files.poll() {
+                    let changed = files.poll();
+                    if let (Some(log), Some(result)) = (&audit, &changed) {
+                        log.event(
+                            files.event,
+                            if result.is_ok() {
+                                "reloaded"
+                            } else {
+                                "refused"
+                            },
+                        );
+                    }
+                    match changed {
                         None => {}
                         Some(Ok(())) => eprintln!("brainwire: {} reloaded", files.what),
                         Some(Err(why)) => eprintln!(

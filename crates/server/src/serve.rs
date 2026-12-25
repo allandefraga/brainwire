@@ -58,6 +58,8 @@ pub fn run(
         .build()
         .map_err(|e| format!("cannot start server runtime: {e}"))?;
     let grace = std::time::Duration::from_millis(loaded.config.server.shutdown_grace_ms);
+    let mut log = None;
+    let started_log = &mut log;
     let result = runtime.block_on(async move {
         // Bind before opening the stores, so a port conflict does not leave a
         // partly initialized server that appears to be accepting queries.
@@ -74,7 +76,14 @@ pub fn run(
         if refuse_empty {
             has_default(data_dir, &loaded.config.server.default_database)?;
         }
-        credentials.watch()?;
+        let audit = loaded
+            .config
+            .audit
+            .options(&loaded.config.server.default_database)
+            .map(|options| brainwire_bolt::audit::Log::start(options).map(Arc::new))
+            .transpose()?;
+        *started_log = audit.clone();
+        credentials.watch(audit.clone())?;
         let Credentials { auth, tls, .. } = credentials;
         // Unknown on other systems: neither released nor kept.
         let free_bytes = || brainwire_store::db::volume_bytes(data_dir).map(|(free, _)| free);
@@ -180,6 +189,7 @@ pub fn run(
                 max_connections: loaded.config.server.max_connections,
                 memory_limit: loaded.config.memory.limit.0,
                 started: std::time::Instant::now(),
+                audit: audit.clone(),
             }));
         }
         // Registered after the stores open, so a signal during recovery still
@@ -224,6 +234,7 @@ pub fn run(
                 ledger: shared_admission,
                 tls,
                 ingress_wait: std::time::Duration::from_millis(loaded.config.server.admission_wait_ms),
+                audit,
             },
         )
         .await
@@ -233,6 +244,9 @@ pub fn run(
     // Abandoned sessions roll back when their tasks drop; a running engine
     // call is not awaited past this bound.
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    if let Some(log) = log {
+        log.stop();
+    }
     let (open, stores) = result?;
     close_stores(stores);
     if open == 0 {

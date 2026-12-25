@@ -384,6 +384,10 @@ impl QueryEngine for DbEngine {
         Ok(result)
     }
 
+    fn describe(&self, query: &str) -> Option<(&'static str, String)> {
+        brainwire_cypher::shape::shape(query)
+    }
+
     fn client_gone(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.admission.gone))
     }
