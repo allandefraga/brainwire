@@ -96,7 +96,7 @@ Filtering precedes MATCH predicates, index/primary-key results, counts, both
 traversal endpoints, CSR topology/degrees/PageRank/WCC/SCC and ranking top-K.
 Edges are visible only when both endpoint nodes are visible and the tables they
 declare are readable; they have no grants of their own. Hidden traversal sources behave as unknown sources.
-Physical scan caps still bound hidden records. Restricted readers cannot request
+Hidden records count toward no cap. Restricted readers cannot request
 `graph.project.scannedRelationshipCount`, which would reveal hidden edge volume.
 
 Restricted visibility policies deny all writes, including MERGE without MATCH.
@@ -188,7 +188,14 @@ flowchart LR
   picks; plain comparisons keep their pushdown.
 - **No counting of hidden records.** `maxCandidates`, `maxNodes` and
   `maxRelationships` count visible records; full-text IDF counts visible
-  documents.
+  documents. The memory limit of a query counts what it reads for the reader, not what
+  it skips, and the row limit of a live warehouse table counts the rows the reader sees.
+- **Ids say nothing.** `id()`, `elementId()` and the ids of returned nodes and
+  relationships are scrambled for a restricted reader, with a key each database keeps.
+  They are stable, unique and below 2^53, and work in `WHERE id(n) = $id`; they do not
+  show how many nodes exist or which came first. They are in no useful order, so page by
+  `entity_id`, not by `id(n)`: a page by id sorts the whole label. An unrestricted caller keeps the stored
+  ids, so ids do not pass from one kind of caller to the other: use `entity_id` for that.
 - **Errors.** A restricted reader of a virtual or hybrid graph receives
   source, conversion and arithmetic failures as a fixed message with an error
   id; the detail is in the server log. Statements that carry credentials never echo
@@ -200,6 +207,29 @@ Full-text scores and graph algorithms count only what the reader may see. `db.la
 `db.relationshipTypes()`, `db.propertyKeys()`, `db.schema()` and `SHOW INDEXES` leave out what
 the reader's table scope blocks.
 
+### The property, and where it ends
+
+**Visible-subgraph equivalence.** A query by a restricted reader answers what it would answer on
+a graph from which the nodes, relationships and properties hidden from that reader had been
+deleted: the same rows with the same values, scores and shown ids, or the same error.
+
+It covers reads in Cypher, `graph.*` algorithms, full-text and vector search, on stored graphs,
+and the policy fields `principals`, `deny`, `allowed_connectors`, `open_connectors`,
+`entry_strict`, `knowledge_grants`, `table_scope`, `denied_tables` and `property_scope`. A
+restricted reader writes nothing, so `MERGE` and unique keys answer nothing either: every write is
+refused before it is planned.
+
+How it is tested: `crates/cypher/tests/property_acl_oracle.rs` makes random graphs, policies and
+queries, and runs each query on the whole graph, on a copy whose hidden data was deleted, and on
+a new database that never held it. It judges the policy with code of its own. On live tables,
+`crates/virtual/tests/graph.rs` and `crates/server/src/hybrid_tests.rs` do the same for a set of
+queries.
+
+Rows without `ORDER BY` have no defined order, as in openCypher, so the property holds for the
+set of rows, repeats included, and not for which rows a bare `LIMIT` keeps. In practice
+both are the same as well while a scan runs on one thread. A sum or average of
+floats added by several threads may differ in its last bits.
+
 Not covered, for a reader who can run queries:
 
 - **Names.** A label or property whose tables the reader may read is listed, also when a row rule
@@ -209,7 +239,17 @@ Not covered, for a reader who can run queries:
   longer when more rows are hidden. Many repetitions can tell the two apart. Do not put a secret
   in an `entity_id`.
 - **Activity.** Bookmarks and `db.commitState()` carry the commit number, so a reader can tell
-  that something was written, not what.
+  that something was written, not what. `SHOW INDEXES` tells whether an index is still being
+  built, not how far it is.
+- **Resources.** A statement that hidden data makes slower can reach its time limit, and one that
+  runs when the server is out of memory is refused. The memory of a query may differ by a few
+  KiB per thread, and by the size of a hidden property stored on a record the reader does see.
+- **Live relationships.** A relationship table has no permission columns. Its rows count toward
+  the row limit of a warehouse scan also when one end is hidden. The refusal names no table and no
+  number.
+- **Long texts.** A full-text index keeps the first 4,096 different words of a document. A hidden
+  field can use some of them, so a word late in a very long visible text may not be found.
+- **Two sources.** A hybrid graph reads each source as of its own moment.
 
 ## Hiding a property by the table that wrote it
 

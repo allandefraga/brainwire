@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **What a restricted reader cannot see no longer shows in ids and limits.** `id()`, `elementId()`
+  and the ids of returned nodes and relationships are scrambled for a reader with permissions
+  (stable, unique, below 2^53, and they work in `WHERE id(n) = $id`), so they do not tell how many
+  nodes exist. The memory limit of its full-text searches and `graph.*` calls, and the row limit
+  of a live warehouse table, count only what it sees. Unrestricted callers see no change, and
+  stores of earlier versions open as they are. An id saved by a restricted reader under an earlier
+  version no longer matches: use `entity_id`. See
+  [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
 - **Logins and the TLS certificate change without a restart.** The server reads the policy and
   certificate files again every 5 seconds. A login that was removed, or lost a grant, ends its open
   connections and their transactions; the others notice nothing. A broken file changes nothing. See
