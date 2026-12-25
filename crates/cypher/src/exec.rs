@@ -582,7 +582,7 @@ impl<'db> QueryTransaction<'db> {
                 "query allocation limit must be positive".into(),
             ));
         }
-        let mut txn = db.begin();
+        let txn = db.begin();
         // A plain read: read-only transactions must not join the committer's
         // writer set. Writers add the catalog dependency before commit.
         let catalog = load_catalog(&txn)?;
