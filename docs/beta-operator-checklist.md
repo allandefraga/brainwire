@@ -34,6 +34,8 @@ store. Every live-source/deployment step needs an explicit selected environment.
    memtables 16 MiB and authenticated network IO 300 seconds. These are independent
    accounting limits, not a 144 MiB process RSS ceiling. Container memory and disk
    capacity require their own selected resource envelope.
+7. Turn on the [audit log](audit-log.md) with `audit.file`, on another disk than the
+   data, and alert on `brainwire_audit_lines_lost_total`. It is off by default.
 
 ## Governed readers
 

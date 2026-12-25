@@ -203,6 +203,7 @@ run one instance; extra pods are not automatic replicas.
 | Authentication | Separate absolute 10-second IO deadline; LOGOFF starts another |
 | `server.io_timeout_ms` | 300,000 ms for each complete authenticated request read and response write |
 | `server.metrics_listen` | Off. An address for `GET /metrics`, see [metrics](metrics.md) |
+| `audit.file` | Off. A file for logins, refusals, changes and slow statements, see [audit log](audit-log.md) |
 | `server.query_timeout_ms` | 30,000 ms cooperative query execution deadline; in `CALL { } IN TRANSACTIONS`, of each batch |
 | `server.admission_wait_ms` | 900,000 ms a query may wait for memory before it is refused; 0 refuses at once |
 | `server.max_message` | 256 MiB assembled payload per request |

@@ -16,6 +16,10 @@
   [change logins while the server runs](docs/bolt-auth.md#change-logins-while-the-server-runs).
 - **Metrics for Prometheus.** `server.metrics_listen` answers `GET /metrics` with connections, statement
   times, failures, memory and disk. Off by default. See [metrics](docs/metrics.md).
+- **Audit and slow-statement log.** `audit.file` turns on a file of JSON lines, readable by its owner
+  only: logins, refused statements, writes and changes of schema, databases and permissions, and with
+  `audit.slow_ms` the slow statements. Values and parameters are left out, and it rotates by itself.
+  Off by default. See [audit log](docs/audit-log.md).
 - **`serve --refuse-empty`** stops a server whose data disk is missing or empty, instead of starting
   with an empty database.
 - **`auth init --graph '*'`** (or `prefix*`) makes an administrator of every graph, also of those
