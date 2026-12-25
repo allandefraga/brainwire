@@ -432,9 +432,11 @@ dependencies = [
 name = "brainwire-bolt"
 version = "0.45.0"
 dependencies = [
+ "base64 0.22.1",
  "brainwire-core",
  "brainwire-cypher",
  "brainwire-store",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -495,6 +497,7 @@ dependencies = [
 name = "brainwire-server"
 version = "0.45.0"
 dependencies = [
+ "base64 0.22.1",
  "brainwire-bolt",
  "brainwire-core",
  "brainwire-cypher",
@@ -506,6 +509,7 @@ dependencies = [
  "duckdb",
  "libc",
  "openraft",
+ "ring",
  "rocksdb",
  "rustix 1.1.6",
  "rustls",

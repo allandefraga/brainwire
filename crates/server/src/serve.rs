@@ -32,7 +32,7 @@ pub fn run(
     if let Some(warning) = config::small_memory_warning(&loaded) {
         eprintln!("{warning}");
     }
-    let mut credentials = Credentials::load(&loaded.config.server)?;
+    let mut credentials = Credentials::load(&loaded.config)?;
     let memory_pressure = crate::memory_pressure::PressureGuard::shared();
     eprintln!(
         "memory pressure admission: {:?} {:?} (sampled cgroup usage; not an RSS ceiling)",

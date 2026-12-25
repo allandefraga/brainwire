@@ -30,6 +30,40 @@ pub struct Config {
     pub memory: MemorySection,
     pub housekeeping: HousekeepingSection,
     pub audit: AuditSection,
+    pub jwt: JwtSection,
+}
+
+/// Login with signed tokens of an identity provider (docs/token-login.md).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JwtSection {
+    /// The provider's public keys; unset is no token login.
+    pub jwks_file: Option<PathBuf>,
+    pub issuer: String,
+    pub audience: String,
+    /// The claim that names the login.
+    pub claim: String,
+}
+
+impl Default for JwtSection {
+    fn default() -> Self {
+        JwtSection {
+            jwks_file: None,
+            issuer: String::new(),
+            audience: String::new(),
+            claim: "sub".into(),
+        }
+    }
+}
+
+impl JwtSection {
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 4] {
+        [
+            ("jwt.jwks_file", Field::File(&mut self.jwks_file)),
+            ("jwt.issuer", Field::Text(&mut self.issuer)),
+            ("jwt.audience", Field::Text(&mut self.audience)),
+            ("jwt.claim", Field::Text(&mut self.claim)),
+        ]
+    }
 }
 
 /// The audit and slow-statement log (docs/audit-log.md).
@@ -149,6 +183,7 @@ enum Field<'a> {
     Size(&'a mut ByteSize),
     File(&'a mut Option<PathBuf>),
     Level(&'a mut Level),
+    Text(&'a mut String),
 }
 
 impl Field<'_> {
@@ -174,6 +209,7 @@ impl Field<'_> {
                     .map_err(|e: crate::size::ParseByteSizeError| bad(e.to_string()))?
             }
             Field::File(v) => *v = Some(nonblank_path(key, text.into())?),
+            Field::Text(v) => *v = text.to_owned(),
             Field::Level(v) => {
                 *v = LEVELS
                     .iter()
@@ -198,17 +234,19 @@ impl Field<'_> {
                 .find(|(_, level)| level == v)
                 .map_or("", |(name, _)| name)
                 .to_owned(),
+            Field::Text(v) => v.clone(),
         }
     }
 }
 
 impl Config {
-    /// The field of a `housekeeping.*` or `audit.*` key.
+    /// The field of a `housekeeping.*`, `audit.*` or `jwt.*` key.
     fn field(&mut self, key: &str) -> Option<Field<'_>> {
         self.housekeeping
             .fields()
             .into_iter()
             .chain(self.audit.fields())
+            .chain(self.jwt.fields())
             .find_map(|(name, field)| (name == key).then_some(field))
     }
 }
@@ -433,7 +471,7 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 51] = [
+pub(crate) const KEYS: [&str; 55] = [
     "server.listen",
     "server.data_dir",
     "server.metrics_listen",
@@ -485,6 +523,10 @@ pub(crate) const KEYS: [&str; 51] = [
     "audit.statement_text",
     "audit.max_size",
     "audit.keep",
+    "jwt.jwks_file",
+    "jwt.issuer",
+    "jwt.audience",
+    "jwt.claim",
 ];
 
 /// The minimum block cache: below this, RocksDB has no room left for the
@@ -548,11 +590,13 @@ struct FileConfig {
     server: FileServerSection,
     #[serde(default)]
     memory: FileMemorySection,
-    /// These two are checked key by key against `Config::field`.
+    /// These three are checked key by key against `Config::field`.
     #[serde(default)]
     housekeeping: BTreeMap<String, toml::Value>,
     #[serde(default)]
     audit: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    jwt: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1066,7 +1110,11 @@ fn apply_file(
         set_memory(&mut config.memory.limit, "memory.limit", v, shares);
         sources.insert("memory.limit", Source::File(path.to_path_buf()));
     }
-    let sections = [("housekeeping", &file.housekeeping), ("audit", &file.audit)];
+    let sections = [
+        ("housekeeping", &file.housekeeping),
+        ("audit", &file.audit),
+        ("jwt", &file.jwt),
+    ];
     for (section, name, value) in sections
         .iter()
         .flat_map(|(section, keys)| keys.iter().map(move |(name, value)| (section, name, value)))
@@ -1465,6 +1513,18 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             "audit.slow_ms needs audit.file, the file slow statements are written to".into(),
         ));
     }
+    let jwt = &config.jwt;
+    let set = [&jwt.issuer, &jwt.audience].map(|text| !text.trim().is_empty());
+    if set != [jwt.jwks_file.is_some(); 2] {
+        return Err(ConfigError::Invalid(
+            "jwt.jwks_file, jwt.issuer and jwt.audience must be configured together".into(),
+        ));
+    }
+    if jwt.jwks_file.is_some() && (config.server.auth_file.is_none() || jwt.claim.is_empty()) {
+        return Err(ConfigError::Invalid(
+            "jwt.jwks_file needs server.auth_file, the policy that says what each login may do, and a jwt.claim".into(),
+        ));
+    }
     if config.housekeeping.interval_secs == 0 || config.housekeeping.rocksdb_log_keep == 0 {
         return Err(ConfigError::Invalid(
             "housekeeping.interval_secs and housekeeping.rocksdb_log_keep must be positive (turn housekeeping off with housekeeping.enabled = false)".into(),
@@ -1711,7 +1771,16 @@ pub fn default_file() -> String {
          # statement_text = false\n\
          # The size a file is rotated at, and how many rotated files are kept.\n\
          # max_size = \"64MiB\"\n\
-         # keep = 9\n",
+         # keep = 9\n\
+         \n\
+         [jwt]\n\
+         # Login with signed tokens of an identity provider (docs/token-login.md): its public\n\
+         # keys in a local file, and what a token must say. The first three go together.\n\
+         # jwks_file = \"/run/secrets/jwks.json\"\n\
+         # issuer = \"https://idp.example.com/\"\n\
+         # audience = \"brainwire\"\n\
+         # The claim compared with the `jwt_subject` of each principal of the policy.\n\
+         # claim = \"sub\"\n",
         listen = d.server.listen,
         data_dir = d.server.data_dir.display(),
         default_database = d.server.default_database,
@@ -3174,6 +3243,53 @@ mod tests {
             load(Some(&file), &env(&[])),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn token_login_is_configured_whole_and_with_a_policy_or_not_at_all() {
+        let policy = ("BRAINWIRE_SERVER_AUTH_FILE", "/run/policy.json");
+        let whole = [
+            ("BRAINWIRE_JWT_JWKS_FILE", "/run/jwks.json"),
+            ("BRAINWIRE_JWT_ISSUER", "https://idp.example.com/"),
+            ("BRAINWIRE_JWT_AUDIENCE", "brainwire"),
+        ];
+        let load_with = |pairs: &[(&str, &str)]| load(None, &env(pairs));
+        assert_eq!(
+            load(None, &env(&[])).unwrap().config.jwt,
+            JwtSection::default()
+        );
+        let [keys, issuer, audience] = whole;
+        let jwt = load_with(&[policy, keys, issuer, audience])
+            .unwrap()
+            .config
+            .jwt;
+        assert_eq!((jwt.issuer.as_str(), jwt.claim.as_str()), (issuer.1, "sub"));
+        for (part, wanted) in [
+            (vec![policy, keys], "together"),
+            (vec![policy, issuer, audience], "together"),
+            (vec![policy, keys, issuer], "together"),
+            (vec![policy, keys, audience], "together"),
+            (
+                vec![policy, keys, issuer, ("BRAINWIRE_JWT_AUDIENCE", " ")],
+                "together",
+            ),
+            (vec![keys, issuer, audience], "server.auth_file"),
+            (
+                vec![policy, keys, issuer, audience, ("BRAINWIRE_JWT_CLAIM", "")],
+                "jwt.claim",
+            ),
+        ] {
+            let error = load_with(&part).unwrap_err().to_string();
+            assert!(error.contains(wanted), "{part:?}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("brainwire.toml");
+        let text = "[server]\nauth_file='/p'\n[jwt]\njwks_file='/k'\nissuer='i'\naudience='a'\nclaim='email'\n";
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(
+            load(Some(&file), &env(&[])).unwrap().config.jwt.claim,
+            "email"
+        );
     }
 
     #[test]

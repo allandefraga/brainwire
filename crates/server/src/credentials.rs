@@ -1,19 +1,21 @@
-//! The login policy and the TLS certificate `serve` starts with, and their files read again
-//! while it runs: a login added or removed, or a certificate renewed, needs no restart.
+//! The login policy, the keys of signed tokens and the TLS certificate `serve` starts with, and
+//! their files read again while it runs: a login added or removed, or a key or certificate
+//! renewed, needs no restart.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use brainwire_bolt::audit::Log;
 use brainwire_bolt::auth::{AuthMode, AuthPolicy};
+use brainwire_bolt::jwt::{Keys, TokenRules};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 use tokio_rustls::TlsAcceptor;
 
-use crate::config::{self, ServerSection};
+use crate::config::{self, Config, JwtSection};
 
 const RELOAD: Duration = Duration::from_secs(5);
 
@@ -65,7 +67,8 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
-    pub(crate) fn load(server: &ServerSection) -> Result<Self, String> {
+    pub(crate) fn load(config: &Config) -> Result<Self, String> {
+        let server = &config.server;
         let mut watched = Vec::new();
         let auth = match server.auth_file.clone() {
             None => {
@@ -73,10 +76,14 @@ impl Credentials {
                 AuthMode::AllowAll
             }
             Some(path) => {
-                let read = move || Ok(vec![read_policy(&path)?]);
+                let read = move || read_file(&path, "authentication policy");
                 let contents = read();
                 let seen = digest(&contents);
-                let policy = Arc::new(parse_policy(contents?)?);
+                let policy = parse_policy(contents?)?;
+                let policy = match config.jwt.jwks_file.clone() {
+                    None => Arc::new(policy),
+                    Some(path) => token_login(&config.jwt, path, policy, &mut watched)?,
+                };
                 let current = Arc::clone(&policy);
                 watched.push(Watched {
                     what: "authentication policy",
@@ -177,13 +184,48 @@ impl Credentials {
     }
 }
 
-fn read_policy(path: &Path) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|_| "cannot open authentication policy file")?;
+/// `policy` with token login on, by the keys in the file at `path`.
+fn token_login(
+    jwt: &JwtSection,
+    path: PathBuf,
+    policy: AuthPolicy,
+    watched: &mut Vec<Watched>,
+) -> Result<Arc<AuthPolicy>, String> {
+    let rules = TokenRules {
+        issuer: jwt.issuer.clone(),
+        audience: jwt.audience.clone(),
+        claim: jwt.claim.clone(),
+    };
+    let read = move || read_file(&path, "token key");
+    let contents = read();
+    let seen = digest(&contents);
+    let policy = Arc::new(policy.accept_tokens(rules, parse_keys(contents?)?));
+    let current = Arc::clone(&policy);
+    watched.push(Watched {
+        what: "token keys",
+        event: "keys",
+        seen,
+        read: Box::new(read),
+        apply: Box::new(move |contents| {
+            current.replace_keys(parse_keys(contents)?);
+            Ok(())
+        }),
+    });
+    Ok(policy)
+}
+
+fn parse_keys(contents: Contents) -> Result<Keys, String> {
+    Keys::from_json(&contents.concat()).map_err(|why| format!("invalid token key file: {why}"))
+}
+
+/// One byte more than the 1 MiB a policy or key file may have, for its reader to refuse.
+fn read_file(path: &Path, what: &str) -> Result<Contents, String> {
+    let file = std::fs::File::open(path).map_err(|_| format!("cannot open {what} file"))?;
     let mut bytes = Vec::new();
     file.take(1_048_577)
         .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read authentication policy file")?;
-    Ok(bytes)
+        .map_err(|_| format!("cannot read {what} file"))?;
+    Ok(vec![bytes])
 }
 
 fn parse_policy(contents: Contents) -> Result<AuthPolicy, String> {

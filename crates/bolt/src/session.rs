@@ -770,11 +770,10 @@ impl<E: QueryEngine> Session<E> {
                     self.login = Some(login);
                     AccessContext::Authenticated(principal)
                 }
-                Err(_) => {
+                Err((reason, login)) => {
                     crate::metrics::login_refused();
-                    let why = self.audit.is_some().then(|| policy.refusal(auth));
                     let _ = self.revoke();
-                    if let (Some(audit), Some((reason, login))) = (&mut self.audit, why) {
+                    if let Some(audit) = &mut self.audit {
                         let code = "Neo.ClientError.Security.Unauthorized";
                         audit.login(login, code, Some(reason));
                     }
@@ -1187,12 +1186,24 @@ impl<E: QueryEngine> Session<E> {
         }
     }
 
-    /// Whether the policy this session logged in under changed what it says about it.
-    fn login_expired(&mut self) -> bool {
-        match (&self.auth, &mut self.login) {
-            (AuthMode::Required(policy), Some(login)) => !policy.holds(login),
-            _ => false,
+    /// The code and message that end this session, if the policy or key file it logged in
+    /// under says something else about it now, or its token expired. Drivers drop the
+    /// connection on both codes and log in again; on `TokenExpired` one that was given a way to
+    /// get tokens gets a new one first.
+    fn login_ended(&mut self) -> Option<(&'static str, &'static str)> {
+        let (AuthMode::Required(policy), Some(login)) = (&self.auth, &mut self.login) else {
+            return None;
+        };
+        if !policy.holds(login) {
+            return Some((
+                "Neo.ClientError.Security.AuthorizationExpired",
+                "the login of this session changed or was removed; log in again",
+            ));
         }
+        login.token_expired().then_some((
+            "Neo.ClientError.Security.TokenExpired",
+            "the token of this session expired; log in with a new one",
+        ))
     }
 
     fn handle_inner(&mut self, req: Request) -> Vec<Response> {
@@ -1204,10 +1215,13 @@ impl<E: QueryEngine> Session<E> {
                 audit.run(query, self.engine.describe(query));
             }
         }
-        if self.state != Defunct && !matches!(req, Request::Goodbye) && self.login_expired() {
-            // The open transaction goes with the login. Drivers drop the connection on this
-            // code and log in again, which gets a principal that is still there its new grants.
-            let code = "Neo.ClientError.Security.AuthorizationExpired";
+        // LOGOFF may end a login that is over: a driver with a new token sends it before LOGON.
+        let ended = match (self.state, &req) {
+            (Defunct, _) | (_, Request::Goodbye | Request::Logoff) => None,
+            _ => self.login_ended(),
+        };
+        if let Some((code, message)) = ended {
+            // The open transaction goes with the login.
             if let Some(audit) = &mut self.audit {
                 // A statement that came with this request was not looked at.
                 audit.running = None;
@@ -1218,7 +1232,7 @@ impl<E: QueryEngine> Session<E> {
             self.state = Defunct;
             return vec![Response::Failure {
                 code: code.into(),
-                message: "the login of this session changed or was removed; log in again".into(),
+                message: message.into(),
             }];
         }
         match (self.state, req) {
@@ -2490,6 +2504,82 @@ mod protected_tests {
             matches!(&session.handle(Request::Logon { auth: credentials() })[0],
             Response::Failure { code, .. } if code == "Neo.ClientError.Security.Unauthorized")
         );
+    }
+
+    fn token_policy(keys: crate::jwt::Keys) -> Arc<AuthPolicy> {
+        let policy = AuthPolicy::from_json(br#"{"principals":[{"id":"alice","jwt_subject":"u-1","graphs":{"tickets":"read"},"instance_admin":false}]}"#);
+        Arc::new(
+            policy
+                .unwrap()
+                .accept_tokens(crate::jwt::tests::rules(), keys),
+        )
+    }
+    fn logon_with(token: &str) -> Request {
+        let text = |name: &str, value: &str| (name.into(), PackValue::String(value.into()));
+        Request::Logon {
+            auth: PackValue::Map(vec![text("scheme", "bearer"), text("credentials", token)]),
+        }
+    }
+
+    #[test]
+    fn a_session_ends_with_its_token_or_the_key_that_signed_it() {
+        use crate::jwt::tests::{claims, Provider};
+        let provider = Provider::new();
+        // Year 2255: this test only moves the expiry of the session.
+        let token = provider.token("ES256", &claims("u-1", 9_000_000_000));
+        for (key_removed, code) in [
+            (true, "Neo.ClientError.Security.AuthorizationExpired"),
+            (false, "Neo.ClientError.Security.TokenExpired"),
+        ] {
+            let policy = token_policy(provider.keys(&["ES256", "EdDSA"]));
+            let (mut session, trace) = session(AuthMode::Required(policy.clone()));
+            let answer = session.handle(logon_with(&token));
+            assert!(matches!(answer[0], Response::Success(_)));
+            session.handle(Request::Begin { extra: empty() });
+            // The other key goes and comes: this session has nothing to do with it.
+            policy.replace_keys(provider.keys(&["ES256"]));
+            assert!(matches!(session.handle(run())[0], Response::Success(_)));
+            if key_removed {
+                // Another key under the same name is another key.
+                policy.replace_keys(Provider::new().keys(&["ES256", "EdDSA"]));
+            } else {
+                session.login.as_mut().unwrap().expire();
+            }
+            let answer = session.handle(Request::Pull { extra: empty() });
+            assert!(matches!(&answer[..], [Response::Failure { code: told, .. }] if told == code));
+            assert_eq!(session.state(), State::Defunct);
+            assert!(session.handle(Request::Commit).is_empty());
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            assert!(trace.events.contains(&"abort") && !trace.events.contains(&"commit"));
+        }
+    }
+
+    #[test]
+    fn an_expired_session_may_log_off_and_log_on_with_a_new_token() {
+        use crate::jwt::tests::{claims, Provider};
+        let provider = Provider::new();
+        let token = provider.token("EdDSA", &claims("u-1", 9_000_000_000));
+        let policy = token_policy(provider.keys(&["EdDSA"]));
+        let (mut session, trace) = session(AuthMode::Required(policy));
+        session.handle(logon_with(&token));
+        session.login.as_mut().unwrap().expire();
+        assert!(matches!(
+            session.handle(Request::Logoff)[0],
+            Response::Success(_)
+        ));
+        assert!(matches!(session.handle(run())[0], Response::Failure { .. }));
+        assert!(!trace.lock().unwrap().events.contains(&"run"));
+        session.handle(logon_with(&token));
+        assert!(matches!(session.handle(run())[0], Response::Success(_)));
+        // An expired token gets no new session, and the client is not told why.
+        session.handle(Request::Reset);
+        session.handle(Request::Logoff);
+        let old = provider.token("EdDSA", &claims("u-1", 1));
+        let answer = session.handle(logon_with(&old));
+        assert!(matches!(&answer[0], Response::Failure { code, message }
+                if code == "Neo.ClientError.Security.Unauthorized" && message == "authentication failed"));
+        assert_eq!(session.state(), State::Defunct);
     }
 
     #[test]

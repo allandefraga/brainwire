@@ -48,3 +48,6 @@ tikv-jemalloc-sys = "0.7"
 brainwire-store = { path = "../store", features = ["test-fault-injection"] }
 tempfile.workspace = true
 rocksdb.workspace = true
+# To sign the tokens of tests/token_login.rs.
+base64 = "0.22"
+ring = "0.17"

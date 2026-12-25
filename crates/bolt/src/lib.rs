@@ -10,5 +10,6 @@ pub mod server;
 pub mod session;
 
 pub mod auth;
+pub mod jwt;
 
 mod ingress;
