@@ -355,15 +355,23 @@ fn remove_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Makes every file of `dir` private.
-fn restrict_files(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("materialize state: {e}"))? {
-        use std::os::unix::fs::PermissionsExt;
-        let path = entry.map_err(|e| format!("materialize state: {e}"))?.path();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+/// Makes every file of `dir` private, and all of it safe from a power cut: once it has its name,
+/// the next run trusts it.
+fn seal_files(dir: &Path) -> Result<(), String> {
+    let state = |e: std::io::Error| format!("materialize state: {e}");
+    for entry in std::fs::read_dir(dir).map_err(state)? {
+        let path = entry.map_err(state)?.path();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
             .map_err(|e| format!("cannot restrict {}: {e}", path.display()))?;
+        std::fs::File::open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(state)?;
     }
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(state)?;
     Ok(())
 }
 
@@ -1761,7 +1769,7 @@ fn run_once(
         txn.put(Cf::Meta, key, token);
         Ok(())
     })?;
-    restrict_files(&next)?;
+    seal_files(&next)?;
     remove_dir(&state)?;
     std::fs::rename(&next, &state).map_err(|e| format!("materialize state: {e}"))?;
     remove_marker(&marker)?;
