@@ -1231,7 +1231,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
             match first() {
                 Val::Null => Val::Null,
                 Val::Node(id) => Val::Int(graph::shown_id(ctx, id).0 as i64),
-                Val::Rel(rel) => Val::Int(graph::shown_rel(ctx, &rel).0),
+                Val::Rel(rel) => Val::Int(graph::shown_rel(ctx, &rel)),
                 other => return Err(type_error("id", &other)),
             }
         }
@@ -1246,7 +1246,7 @@ fn function(name: &str, mut args: Vec<Val>, ctx: &Context<'_, '_>) -> Result<Val
                     Val::Str(super::hybrid::rel_element_id(ctx, &rel)?)
                 }
                 Val::Node(id) => Val::Str(graph::shown_id(ctx, id).element_id()),
-                Val::Rel(rel) => Val::Str(graph::shown_rel(ctx, &rel).1),
+                Val::Rel(rel) => Val::Str(graph::shown_rel_element(ctx, &rel)),
                 other => return Err(type_error("elementId", &other)),
             }
         }

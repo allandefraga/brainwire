@@ -2595,15 +2595,16 @@ pub(super) fn node_ok(
     id: NodeId,
     row: &[Val],
 ) -> Result<bool, ExecError> {
-    node_ok_with_value(ctx, node, id, row, None)
+    node_ok_judged(ctx, node, id, row, false)
 }
 
-fn node_ok_with_value(
+/// `judged`: the caller already found the node visible in this same context.
+fn node_ok_judged(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     id: NodeId,
     row: &[Val],
-    _value: Option<&[u8]>,
+    judged: bool,
 ) -> Result<bool, ExecError> {
     if !node.labels.is_empty() {
         let label = graph::label_of(ctx, id)?;
@@ -2612,7 +2613,7 @@ fn node_ok_with_value(
         }
     }
     let visibility_checked = !node.bound && ctx.visibility.is_some();
-    if visibility_checked && !graph::visible(ctx, id)? {
+    if visibility_checked && !judged && !graph::visible(ctx, id)? {
         return Ok(false);
     }
     // Raw-row retention can consume headroom needed by later projections.
@@ -2816,7 +2817,7 @@ fn anchor(
             if judged.get() {
                 graph::preset_visible(ctx, id);
             }
-            if !node_ok_with_value(ctx, node, id, &row, value)? {
+            if !node_ok_judged(ctx, node, id, &row, judged.get())? {
                 return Ok(());
             }
             let row = {
@@ -2983,6 +2984,7 @@ fn anchor(
             }
             flush(&mut pending)?;
             let ids: Vec<NodeId> = ids.into_iter().collect();
+            judged.set(true);
             for chunk in ids.chunks(ROW_BATCH) {
                 store::visit_nodes_by_id::<Flow>(ctx.txn, chunk, &mut candidate)?;
             }
@@ -3122,6 +3124,7 @@ fn anchor(
                     return scan(&mut candidate);
                 }
             }
+            judged.set(true);
             for id in ids {
                 candidate(id, None)?;
             }
@@ -4227,7 +4230,7 @@ mod merge_budget_tests {
                 access: Access::Scan,
                 prefetch: Default::default(),
             };
-            node_ok_with_value(&context, &step, id, &[], Some(&raw))
+            node_ok(&context, &step, id, &[])
         };
         store::set_node_acl(
             &mut txn,

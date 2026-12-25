@@ -677,7 +677,7 @@ pub(super) fn rel_out(
     let start_element = node_element(ctx, rel.source)?;
     let end_element = node_element(ctx, rel.target)?;
     with_rel(ctx, rel, |r| RelationshipOut {
-        id: super::graph::shown_rel(ctx, rel).0,
+        id: super::graph::shown_rel(ctx, rel),
         element_id: r.element_id.clone(),
         start: super::graph::shown_id(ctx, r.start),
         end: super::graph::shown_id(ctx, r.end),

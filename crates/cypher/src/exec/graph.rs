@@ -440,16 +440,32 @@ pub(super) fn stored_id(ctx: &Context<'_, '_>, id: NodeId) -> NodeId {
     }
 }
 
-/// `id()` of a relationship, and `elementId()` of a stored one.
-pub(super) fn shown_rel(ctx: &Context<'_, '_>, rel: &Relationship) -> (i64, String) {
-    let Some(key) = id_key(ctx) else {
-        return (rel.legacy_id(), rel.element_id());
-    };
+/// The parts of a stored relationship's id as `key` shows them: source, type, target, id.
+fn sealed_rel(ctx: &Context<'_, '_>, key: IdKey, rel: &Relationship) -> [u64; 4] {
     let (source, target) = (shown_id(ctx, rel.source).0, shown_id(ctx, rel.target).0);
     let (ty, id) = (key.seal(u64::from(rel.edge_type.0)), key.seal(rel.id.0));
-    (
-        fnv(source, &ty.to_be_bytes(), target, id),
-        format!("e:{source}:{ty}:{target}:{id}"),
+    [source, ty, target, id]
+}
+
+/// `id()` of a relationship.
+pub(super) fn shown_rel(ctx: &Context<'_, '_>, rel: &Relationship) -> i64 {
+    id_key(ctx).map_or_else(
+        || rel.legacy_id(),
+        |key| {
+            let [source, ty, target, id] = sealed_rel(ctx, key, rel);
+            fnv(source, &ty.to_be_bytes(), target, id)
+        },
+    )
+}
+
+/// `elementId()` of a stored relationship.
+pub(super) fn shown_rel_element(ctx: &Context<'_, '_>, rel: &Relationship) -> String {
+    id_key(ctx).map_or_else(
+        || rel.element_id(),
+        |key| {
+            let [source, ty, target, id] = sealed_rel(ctx, key, rel);
+            format!("e:{source}:{ty}:{target}:{id}")
+        },
     )
 }
 
@@ -807,10 +823,9 @@ pub(super) fn rel_out(
     // Type and element identity are cloned; property payloads are moved below.
     ctx.budget
         .charge(type_of(ctx, rel)?.len().saturating_add(128))?;
-    let (id, element_id) = shown_rel(ctx, rel);
     Ok(RelationshipOut {
-        id,
-        element_id,
+        id: shown_rel(ctx, rel),
+        element_id: shown_rel_element(ctx, rel),
         start: shown_id(ctx, rel.source),
         end: shown_id(ctx, rel.target),
         start_element_id: None,
