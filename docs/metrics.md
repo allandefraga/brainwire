@@ -50,16 +50,43 @@ Counters start from zero when the server starts.
 
 ## Alerts to begin with
 
+[`deploy/monitoring/alerts.yml`](../deploy/monitoring/alerts.yml) has these as Prometheus rules, each with
+a severity, a `for` time and a note on what to do. The job name in them is `brainwire`.
+
 | Alert | Expression |
 | --- | --- |
 | Server down | `up{job="brainwire"} == 0` for 2 minutes |
-| Disk below 15% | `brainwire_disk_free_bytes / brainwire_disk_total_bytes < 0.15` |
-| A damaged graph | `brainwire_graphs_damaged > 0` |
+| Disk below 15% | `brainwire_disk_free_bytes / brainwire_disk_total_bytes < 0.15` for 10 minutes |
+| A damaged graph | `brainwire_graphs_damaged > 0` for 1 minute |
 | Server faults | `increase(brainwire_failures_total{class="database"}[10m]) > 0` |
-| Connections near the limit | `brainwire_connections_open / brainwire_connections_max > 0.9` |
+| Connections near the limit | `brainwire_connections_open / (brainwire_connections_max > 0) > 0.9` for 5 minutes |
 | Gaps in the audit log | `increase(brainwire_audit_lines_lost_total[10m]) > 0` |
 | Someone guesses passwords | `increase(brainwire_logins_refused_total[5m]) > 20` |
-| Slow statements | `histogram_quantile(0.99, rate(brainwire_statement_seconds_bucket[5m])) > 5` |
+| Slow statements | p99 of `brainwire_statement_seconds` over 5 minutes above 5 seconds, for 5 minutes, and only while the server runs more than 0.1 statements a second |
+
+A limit of 0 is "none", so it is left out of the ratios. With no traffic the p99 has no value and
+the slow-statement alert stays quiet. A counter begins at its first scrape, so a fault in the very
+first scrape after a restart is not counted: the audit log has it.
+
+## Dashboard and alerts
+
+```mermaid
+flowchart LR
+  B[brainwire serve] -- /metrics --> P[Prometheus] --> G[Grafana dashboard]
+  P --> A[alerts.yml]
+```
+
+- **Grafana:** Dashboards, New, Import, upload [`dashboard.json`](../deploy/monitoring/dashboard.json), and
+  pick your Prometheus. It has no fixed data source. Or put the file in a provisioning folder.
+- **Prometheus:** add `rule_files: [alerts.yml]` and check it with `promtool check rules alerts.yml`.
+  `promtool test rules alerts_test.yml` runs the tests next to it.
+- **Try both on one computer:** start Brainwire with `BRAINWIRE_SERVER_METRICS_LISTEN=0.0.0.0:2004`
+  (the port has no login: only on a computer you trust), then
+  `docker compose -f deploy/monitoring/compose.yaml up`. Prometheus is on `127.0.0.1:9090` and Grafana on
+  `127.0.0.1:3000`, both for this computer only. Grafana lets anyone on this computer look without a
+  login. It is a demo, not a setup to keep.
+
+The audit panels stay empty, not red, when the audit log is off.
 
 The age of the last backup comes from the backup tool, not from here: see
 [`status`](object-storage-backup.md). For the memory of one graph, `CALL db.memory()` has more detail.

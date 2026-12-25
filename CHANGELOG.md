@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A ready Grafana dashboard and Prometheus alert rules.** `deploy/monitoring/` has a dashboard
+  (health, traffic and time, memory, connections, audit log), rules for the alerts in the metrics page
+  with tests, and a small Compose file that runs Prometheus and Grafana on this computer. See
+  [metrics](docs/metrics.md#dashboard-and-alerts).
 - **The official Neo4j drivers are tested in CI.** JavaScript, Java and Go (versions 5 and 6) run a
   set of checks against a server with authentication and TLS on, and [a new page](docs/drivers.md)
   lists what differs from Neo4j: Bolt 5.4, no Point type, one-server routing, other limit codes.
