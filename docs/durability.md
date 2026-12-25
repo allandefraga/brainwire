@@ -158,12 +158,14 @@ flowchart LR
 | A half-published bulk load | Finishes it or undoes it, then opens |
 | A full volume | Deletes `.disk-reserve` (64 MiB), opens, and refuses writes until there is space |
 | A log damaged before commits that were acknowledged | Refuses to open and names the file |
-| An older log that is missing | Refuses to open and names the file |
+| An older log that is missing, or no log at all | Refuses to open and says which |
 | A damaged or missing file of the database | Refuses to open and names the file |
 
 The last three are damage from outside (a bad disk, a deleted file). Opening would lose
-acknowledged writes without saying so; restore a checkpoint instead. A deleted *newest* log
-cannot be told from an empty one, so never delete `.log` files by hand.
+acknowledged writes without saying so; restore a checkpoint instead. Two cases cannot be told
+from a crash and open without the writes that are gone: the *newest* log deleted while older ones
+are left, and the newest log emptied or cut short. So never delete or truncate `.log` files, and
+keep clean-up jobs for `*.log` away from the data directory.
 
 With several databases in the data directory, only the damaged one is left out: the server
 starts, logs `DAMAGED`, serves the others, and answers

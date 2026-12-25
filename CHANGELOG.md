@@ -89,6 +89,9 @@
   answered `shared query memory pool exhausted` instead of starting again.
 - **A power cut can no longer damage the state of `vgraph materialize`.** Its files are synced
   before the next run may trust them.
+- **A graph whose logs were deleted is refused instead of opening without its latest writes.** The
+  error says how to go on. A graph without its file `CURRENT` is reported as damaged; it was
+  reported as not found.
 - **Schema statements sent one after the other no longer fail with `Transaction.Outdated`.** After
   `CREATE INDEX`, the job that builds the index changes the catalog too, and the next statement
   could lose to it. They now wait for each other.

@@ -151,6 +151,21 @@ fn warn_virtuals_ignored(data_dir: &std::path::Path) {
     }
 }
 
+/// A store's data without the file that names its manifest: damage, not some other directory.
+fn lost_current(path: &std::path::Path) -> bool {
+    !path.join("CURRENT").is_file()
+        && fs::read_dir(path).is_ok_and(|mut files| {
+            files.any(|file| {
+                file.is_ok_and(|file| {
+                    let name = file.file_name();
+                    std::path::Path::new(&name)
+                        .extension()
+                        .is_some_and(|x| x == "sst" || x == "log")
+                })
+            })
+        })
+}
+
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -347,7 +362,7 @@ impl Databases {
             }
             if valid_name(&name)
                 && entry.file_type().map_err(|e| e.to_string())?.is_dir()
-                && entry.path().join("CURRENT").is_file()
+                && (entry.path().join("CURRENT").is_file() || lost_current(&entry.path()))
             {
                 found.push(name);
             }
@@ -899,6 +914,15 @@ impl Databases {
         // one name do not both open it: the store's own lock file refuses the second.
         let path = self.data_dir.join(name);
         match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() && lost_current(&path) => {
+                self.damaged().insert(name.to_owned());
+                return Err(format!(
+                    "{} has data but its file CURRENT is missing. Nothing was changed. Restore a \
+                     checkpoint, or write the name of the newest MANIFEST-* file there and a line \
+                     break into CURRENT",
+                    path.display()
+                ));
+            }
             Ok(metadata) if !metadata.is_dir() || !path.join("CURRENT").is_file() => {
                 return Err(format!("{} exists but is not a database", path.display()));
             }
@@ -1101,6 +1125,12 @@ mod tests {
         assert!(dbs.is_damaged("broken") && !dbs.is_damaged("fine"));
         // Nor is it created again over what is there.
         assert!(dbs.create("broken").is_err());
+        drop(dbs);
+        // Gone altogether, it is still damaged, not unknown.
+        std::fs::remove_file(&current).unwrap();
+        let dbs = Databases::open_all(&config).unwrap();
+        assert!(dbs.is_damaged("broken") && !dbs.is_damaged("fine"));
+        assert!(matches!(dbs.create("broken"), Err(e) if e.contains("newest MANIFEST")));
         drop(dbs);
         // Put back, it serves again.
         std::fs::write(&current, good).unwrap();
