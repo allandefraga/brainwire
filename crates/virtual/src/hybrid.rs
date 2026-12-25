@@ -1217,9 +1217,12 @@ mod runtime {
         }
         for e in &mut m.edges {
             if let Some(keep) = projection.get(&e.rel_type) {
-                // A `datetime_utc` property also decides which rows are relationships.
+                // A `datetime_utc` property also decides which rows are relationships, and an
+                // entry named as a key column keeps the column from being added as a property.
+                let key = &e.key;
                 e.properties.retain(|p, c| {
                     keep.contains(p)
+                        || key.contains(p)
                         || matches!(
                             crate::mapping::computed(c),
                             Some(crate::mapping::Computed::Utc(_))

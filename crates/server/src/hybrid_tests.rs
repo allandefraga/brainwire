@@ -962,6 +962,7 @@ const TIMELINE_CORPUS: &[&str] = &[
     "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) WHERE r.event_type = 'order_shipped' RETURN c.entity_id AS c, o.entity_id AS o, r.at AS at ORDER BY c, o",
     "MATCH (c:Customer)-[r:HAD_EVENT]->(x) WHERE r.at >= '2026-09-01' AND r.at < $until RETURN c.entity_id AS c, r.event_type AS t, r.at AS at ORDER BY at, c, t",
     "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) RETURN r, o.status AS s ORDER BY r.at, r.event_type",
+    "MATCH (c:Customer)-[r:HAD_EVENT]->(o:Order) MATCH (c)-[s:HAD_EVENT]->(x:Order) RETURN r ORDER BY r.at, r.event_type",
     "MATCH (c:Customer)-[r:HAD_EVENT]->() RETURN type(r) AS t, r.event_type AS e, count(*) AS n ORDER BY t, e",
     "MATCH (c:Customer {entity_id:'c2'})-[r]->(x) RETURN type(r) AS t, r.event_type AS e, x.entity_id AS x ORDER BY t, e, x",
     "MATCH (o:Order)<-[r:HAD_EVENT]-(c:Customer) WHERE o.status = 'late' AND r.event_type IN ['order_placed'] RETURN o.entity_id AS o, r.at AS at ORDER BY o",

@@ -1509,6 +1509,11 @@ const AGGREGATES: &[(&str, bool)] = &[
         "MATCH (e:Entry) WHERE e.grp = 1 RETURN sum(e.amount), count(DISTINCT e.flag)",
         true,
     ),
+    // A deviation over a group key needs the rows of the group.
+    (
+        "MATCH (e:Entry) WHERE e.grp >= 2 RETURN e.grp AS g, sum(e.grp) AS s, stDev(e.grp) AS d ORDER BY g",
+        false,
+    ),
     (
         "MATCH (e:Entry) WHERE e.grp >= 4 RETURN sum(e.amount), avg(e.amount), sum(DISTINCT e.grp)",
         true,

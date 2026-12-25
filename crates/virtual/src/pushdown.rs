@@ -323,7 +323,7 @@ const AGG_IN_MAX: usize = 10_000;
 /// Aggregate functions the translator emits besides the five it can push (`collect` is `list`;
 /// a grouped node carries its other columns with `any_value`), and `unnest`, which multiplies
 /// rows. Over grouped rows they would see one row per group.
-const OTHER_AGGREGATES: [&str; 3] = ["list", "any_value", "unnest"];
+const OTHER_AGGREGATES: [&str; 5] = ["list", "any_value", "unnest", "stddev_samp", "stddev_pop"];
 
 /// What a table reference reads: a warehouse table directly, or a CTE that wraps one
 /// (`SELECT * [REPLACE (bw_iso(c) AS c)] FROM t [WHERE acl]`, read exactly once).
@@ -1588,7 +1588,6 @@ impl Regroup<'_> {
                     })
                 } else {
                     !OTHER_AGGREGATES.contains(&name.as_str())
-                        && !matches!(name.as_str(), "stdev" | "stddev_samp" | "stddev_pop")
                         && !*distinct
                         && args.iter_mut().all(|a| self.walk(a, aggregates))
                 }

@@ -24,6 +24,10 @@
 - **Virtual graphs: a restricted reader keeps the rows of an `OPTIONAL MATCH` that found nothing.** An
   expression that can fail (a division, a function), asked of the absent node after a `WITH`, was null
   for that reader, so `coalesce(1 / n.x, 0)` was null and `1 / n.x > 5 OR n.x IS NULL` lost the row.
+- **Virtual graphs: `stDev` of a property that is also the group key, beside `sum` or `count`, answers on
+  Redshift and Databricks.** It failed with a binder error.
+- **Hybrid graphs: a link with `constants` no longer shows its key columns as properties** when a query
+  crosses the same type twice (`MATCH (a)-[r:T]->() MATCH (a)-[s:T]->() RETURN r`).
 - **Bulk load: a repeated node row without `acl` keeps the node's permission.** The last row decided
   it before, so a row that only changed properties left the node without one. See
   [bulk load](docs/online-bulk-load.md#keys-that-come-more-than-once).
