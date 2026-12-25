@@ -666,7 +666,7 @@ fn ask(
     how: How,
 ) -> Result<Vec<Vec<Out>>, String> {
     let access = QueryAccess {
-        write: false,
+        write: true, // so that it is the policy which refuses a write
         instance_admin: false,
     };
     let params = BTreeMap::new();
@@ -846,6 +846,8 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "MATCH (n:A) WHERE id(n) > 0 RETURN n.entity_id ORDER BY id(n) LIMIT 3",
         "MATCH (n) RETURN n.entity_id ORDER BY elementId(n) DESC",
         "UNWIND range(0, 40) AS i MATCH (n) WHERE id(n) = i + 4398046511104 RETURN n",
+        // What comes next to an id: with ids in sequence, the gaps would tell what is hidden.
+        "MATCH (n) WITH id(n) + 1 AS i MATCH (m) WHERE id(m) = i RETURN m",
         // The first rows of an answer nothing orders.
         "MATCH (n) RETURN n.entity_id LIMIT 3",
         "MATCH (a:A)-[r]->(b) RETURN a.entity_id, type(r), b.entity_id SKIP 1 LIMIT 3",
@@ -886,6 +888,8 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("MATCH (n:A {{x: {k}}}) RETURN n.entity_id, n.x"),
         format!("MATCH (n:A) WHERE n.x = {k} RETURN n"),
         format!("MATCH (n:A) WHERE n.x IN [{k}, {k2}] RETURN n.entity_id"),
+        format!("MATCH (n:A) WHERE n.entity_id IN ['n{a}', 'n{b}', 'n0', 'n1'] RETURN n.entity_id, n.x"),
+        "UNWIND ['n0', 'n1', 'n2', 'n3'] AS i MATCH (n:A {entity_id: i}) RETURN i, n.x".into(),
         format!("MATCH (n:A) WHERE n.x > {k} RETURN n.entity_id"),
         format!("MATCH (n:A) WHERE n.x >= {k} AND n.x < {} RETURN count(*)", k + 2),
         format!("MATCH (n:A) WHERE n.s = '{w}' RETURN n.entity_id"),
@@ -982,7 +986,20 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
     let (shown, original) = (Names::of(&full, &policy), Names::of(&never, &everyone));
     let (mut ran, mut with_rows, mut changed) = (0, 0, 0);
     // Work in the square of the nodes says nothing more on a large graph.
-    let square = ["(b:A {x: a.x})", "(a), (b) WHERE", "HarmonicCentrality"];
+    let square = [
+        "(b:A {x: a.x})",
+        "(a), (b) WHERE",
+        "HarmonicCentrality",
+        "UNION MATCH (c:B)",
+    ];
+    // Where several rows fail, the thread that is first says which: any quoted value will do.
+    let answer = |db: &Database, policy: &ReadVisibility, query: &str, how: How| {
+        let rows = answer(db, policy, query, how);
+        rows.map_err(|e| match nodes > 1000 {
+            true => e.split('"').step_by(2).collect::<Vec<_>>().join("\"\""),
+            false => e,
+        })
+    };
     for query in queries(&mut rng, nodes) {
         if nodes > 1000 && square.iter().any(|q| query.contains(q)) {
             continue;

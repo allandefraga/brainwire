@@ -226,9 +226,10 @@ a new database that never held it. It judges the policy with code of its own. On
 queries.
 
 Rows without `ORDER BY` have no defined order, as in openCypher, so the property holds for the
-set of rows, repeats included, and not for which rows a bare `LIMIT` keeps. In practice
-both are the same as well while a scan runs on one thread. A sum or average of
-floats added by several threads may differ in its last bits.
+set of rows, repeats included, and not for which rows a bare `LIMIT` keeps. The oracle finds
+both the same as well, up to the 78,000 nodes it tries. Two more things are left open when
+several threads share a scan: which of several failing rows gives the error text, and the last
+bits of a sum or average of floats. The rows in question are always visible ones.
 
 Not covered, for a reader who can run queries:
 
