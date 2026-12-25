@@ -411,7 +411,12 @@ fn wcc(ctx: &Context<'_, '_>, args: &[Val], bind: Bind<'_>) -> Result<Vec<Bindin
     net.ids
         .iter()
         .zip(&result.components)
-        .map(|(id, rep)| bind(vec![Val::Node(*id), Val::Int(net.ids[*rep].0 as i64)]))
+        .map(|(id, rep)| {
+            bind(vec![
+                Val::Node(*id),
+                Val::Int(graph::shown_id(ctx, net.ids[*rep]).0 as i64),
+            ])
+        })
         .collect()
 }
 
@@ -462,7 +467,10 @@ fn label_propagation(
     net.ids
         .iter()
         .zip(label)
-        .map(|(id, l)| bind(vec![Val::Node(*id), Val::Int(l)]))
+        .map(|(id, l)| {
+            let community = graph::shown_id(ctx, NodeId(l as u64)).0 as i64;
+            bind(vec![Val::Node(*id), Val::Int(community)])
+        })
         .collect()
 }
 

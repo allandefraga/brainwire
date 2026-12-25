@@ -868,11 +868,17 @@ fn run_query(
             out
         }
     };
+    // A restricted reader is shown sealed ids; the oracle knows the stored ones.
+    let restricted = policy.as_ref().is_some_and(|p| !p.sees_everything());
+    let stored = |id: u64| match restricted {
+        true => db.id_key().open(id),
+        false => id,
+    };
     Ok(out
         .rows
         .into_iter()
         .map(|row| match &row[..] {
-            [Out::Value(Value::Int(id)), Out::Value(Value::Float(s))] => (*id as u64, *s),
+            [Out::Value(Value::Int(id)), Out::Value(Value::Float(s))] => (stored(*id as u64), *s),
             other => panic!("row {other:?}"),
         })
         .collect())

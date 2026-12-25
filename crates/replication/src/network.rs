@@ -308,6 +308,10 @@ impl TransportSettings {
     pub fn node_id(&self) -> u64 {
         self.node_id
     }
+    /// A secret the replicas share, for `purpose` only: it does not give the token away.
+    pub fn shared_secret(&self, purpose: &str) -> [u8; 32] {
+        Sha256::digest([purpose.as_bytes(), &[0], self.token.as_bytes()].concat()).into()
+    }
     pub fn cluster_id(&self) -> &str {
         &self.cluster_id
     }

@@ -253,6 +253,7 @@ impl Replica {
             .ok_or("replicated Bolt serving requires server.auth_file")?;
         cluster.bind_identity(&config.server.data_dir)?;
         let databases = Arc::new(Databases::open_replica(config)?);
+        databases.share_ids(settings.shared_secret("brainwire shown ids"));
         let app = Arc::new(application::GraphApplication::open(
             Arc::clone(&databases),
             &config.server.data_dir,

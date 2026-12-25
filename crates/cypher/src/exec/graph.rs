@@ -2,6 +2,7 @@
 //! single-property reads, full property maps and output conversion.
 use super::val::Val;
 use super::*;
+use brainwire_core::ids::IdKey;
 use brainwire_store::graph::*;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -203,7 +204,8 @@ fn page_verdict(
                 std::mem::size_of::<Page>()
                     + std::mem::size_of::<[u64; VISIBLE_PAGE as usize / 64]>(),
             );
-            let admitted = ctx.budget.try_retain_cache(bytes, 0)?;
+            // As many as the label has ids, hidden nodes included.
+            let admitted = ctx.budget.set_aside(bytes);
             ty.get_or_init(|| {
                 admitted.then(|| Pages {
                     list: (0..count).map(|_| Page::default()).collect(),
@@ -413,6 +415,44 @@ fn node_record(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeRecord, ExecErro
         .ok_or(GraphError::NodeNotFound(id))?)
 }
 
+/// The key of the ids this reader is shown, `None` when it is shown the stored ones. A stored id
+/// is a sequence number: to a reader who does not see every node, the gaps would tell how many
+/// it is not shown. Everything that leaves the engine with an id goes through [`shown_id`] or
+/// [`shown_rel`], and what comes back through [`stored_id`].
+pub(super) fn id_key(ctx: &Context<'_, '_>) -> Option<IdKey> {
+    let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+    restricted.then(|| ctx.txn.database().id_key())
+}
+
+pub(super) fn shown_id(ctx: &Context<'_, '_>, id: NodeId) -> NodeId {
+    match id_key(ctx) {
+        // The id of a virtual node counts the ones its query bound, which the reader saw.
+        Some(key) if !super::hybrid::is_virtual(id) => NodeId(key.seal(id.0)),
+        _ => id,
+    }
+}
+
+/// The node behind an id the reader sent.
+pub(super) fn stored_id(ctx: &Context<'_, '_>, id: NodeId) -> NodeId {
+    match id_key(ctx) {
+        Some(key) => NodeId(key.open(id.0)),
+        None => id,
+    }
+}
+
+/// `id()` of a relationship, and `elementId()` of a stored one.
+pub(super) fn shown_rel(ctx: &Context<'_, '_>, rel: &Relationship) -> (i64, String) {
+    let Some(key) = id_key(ctx) else {
+        return (rel.legacy_id(), rel.element_id());
+    };
+    let (source, target) = (shown_id(ctx, rel.source).0, shown_id(ctx, rel.target).0);
+    let (ty, id) = (key.seal(u64::from(rel.edge_type.0)), key.seal(rel.id.0));
+    (
+        fnv(source, &ty.to_be_bytes(), target, id),
+        format!("e:{source}:{ty}:{target}:{id}"),
+    )
+}
+
 pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, ExecError> {
     if super::hybrid::is_virtual(id) {
         return super::hybrid::node_out(ctx, id);
@@ -451,7 +491,7 @@ pub(super) fn node_out(ctx: &Context<'_, '_>, id: NodeId) -> Result<NodeOut, Exe
         props.insert("entity_id".into(), Value::Str(shown));
     }
     Ok(NodeOut {
-        id,
+        id: shown_id(ctx, id),
         label: ty.label.clone(),
         props,
         element_id: None,
@@ -767,11 +807,12 @@ pub(super) fn rel_out(
     // Type and element identity are cloned; property payloads are moved below.
     ctx.budget
         .charge(type_of(ctx, rel)?.len().saturating_add(128))?;
+    let (id, element_id) = shown_rel(ctx, rel);
     Ok(RelationshipOut {
-        id: rel.legacy_id(),
-        element_id: rel.element_id(),
-        start: rel.source,
-        end: rel.target,
+        id,
+        element_id,
+        start: shown_id(ctx, rel.source),
+        end: shown_id(ctx, rel.target),
         start_element_id: None,
         end_element_id: None,
         rel_type: type_of(ctx, rel)?.to_string(),

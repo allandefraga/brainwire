@@ -26,6 +26,9 @@ pub struct Databases {
     index_workers: AtomicBool,
     request_ledger: bool,
     standalone: bool,
+    /// What the replicas of a group derive the key of the ids they show from
+    /// ([`Databases::share_ids`]); unset, each store makes and keeps its own.
+    id_secret: std::sync::OnceLock<[u8; 32]>,
     housekeeping: crate::housekeeping::Housekeeping,
     /// Online bulk load sessions (`db.bulk.*`) and the databases being published.
     bulk: crate::bulk_session::Sessions,
@@ -195,6 +198,24 @@ impl Databases {
         Ok(())
     }
 
+    /// Restricted readers get the same ids from every replica, without a write of its own.
+    pub(crate) fn share_ids(&self, secret: [u8; 32]) {
+        let _ = self.id_secret.set(secret);
+        let databases = self.databases.lock().unwrap_or_else(|p| p.into_inner());
+        for (name, database) in databases.iter() {
+            self.share_id_key(name, database);
+        }
+    }
+
+    fn share_id_key(&self, name: &str, database: &Database) {
+        use sha2::{Digest, Sha256};
+        if let Some(secret) = self.id_secret.get() {
+            let key = Sha256::digest([&secret[..], name.as_bytes()].concat());
+            let key = key[..16].try_into().expect("half a digest");
+            database.set_id_key(brainwire_core::ids::IdKey::new(key));
+        }
+    }
+
     pub fn open_all(config: &Config) -> Result<Self, String> {
         Self::check_standalone_config(config)?;
         Self::open(config, true, true)
@@ -330,6 +351,7 @@ impl Databases {
             index_workers: AtomicBool::new(false),
             request_ledger: config.server.request_ledger,
             standalone,
+            id_secret: Default::default(),
             housekeeping: crate::housekeeping::Housekeeping::new(config.housekeeping.clone()),
             bulk: crate::bulk_session::Sessions::new(
                 Duration::from_secs(config.housekeeping.bulk_session_idle_secs),
@@ -960,6 +982,7 @@ impl Databases {
             })?
         };
         self.damaged().remove(name);
+        self.share_id_key(name, &db);
         if !self.standalone && db.has_relationship_index_format() {
             return Err("relationship indexes require standalone storage".into());
         }

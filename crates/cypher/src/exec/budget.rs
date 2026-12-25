@@ -971,6 +971,9 @@ pub(super) struct Budget<'a> {
     retained: Cell<usize>,
     /// The part of `retained` that optional caches hold: they outlive the operator that fills them.
     cached: Cell<usize>,
+    /// Held on the engine's account and not on the query's: it counts for the pool and never for
+    /// `limit`, whose refusals a restricted reader sees.
+    aside: Cell<usize>,
     peak: Cell<usize>,
     reservation: Option<std::borrow::Cow<'a, Reservation>>,
     deadline: Cell<Option<Instant>>,
@@ -998,6 +1001,7 @@ impl<'a> Budget<'a> {
             used: Cell::new(0),
             retained: Cell::new(0),
             cached: Cell::new(0),
+            aside: Cell::new(0),
             peak: Cell::new(0),
             reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(
@@ -1161,7 +1165,7 @@ impl<'a> Budget<'a> {
             });
         }
         if let Some(reservation) = self.reservation.as_deref() {
-            self.grow(reservation, execution, 0)?;
+            self.grow(reservation, execution.saturating_add(self.aside.get()), 0)?;
         }
         self.used.set(used);
         self.peak.set(self.peak.get().max(attempted));
@@ -1238,7 +1242,7 @@ impl<'a> Budget<'a> {
             return Ok(false);
         };
         if let Some(reservation) = self.reservation.as_deref() {
-            match reservation.grow_to(attempted) {
+            match reservation.grow_to(attempted.saturating_add(self.aside.get())) {
                 Ok(()) => {}
                 Err(
                     ExecError::MemoryPoolExhausted { .. } | ExecError::ProcessMemoryLimit { .. },
@@ -1250,6 +1254,20 @@ impl<'a> Budget<'a> {
         self.cached.set(self.cached.get().saturating_add(growth));
         self.peak.set(self.peak.get().max(attempted));
         Ok(true)
+    }
+
+    /// Takes `bytes` from the pool, for the rest of the RUN, for something whose size depends on
+    /// data the reader may not see. `false` when they are not free.
+    pub fn set_aside(&self, bytes: usize) -> bool {
+        let aside = self.aside.get().saturating_add(bytes);
+        let free = self.reservation.as_deref().is_none_or(|reservation| {
+            let held = self.held().saturating_add(aside);
+            reservation.try_grow(held).is_ok()
+        });
+        if free {
+            self.aside.set(aside);
+        }
+        free
     }
 
     /// Deadline check for hot paths: reads the clock on every 32nd call.
@@ -1390,6 +1408,7 @@ impl<'a> Budget<'a> {
             used: Cell::new(0),
             retained: Cell::new(0),
             cached: Cell::new(0),
+            aside: Cell::new(0),
             peak: Cell::new(0),
             reservation: reservation.map(std::borrow::Cow::Borrowed),
             deadline: Cell::new(self.deadline.get()),

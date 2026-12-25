@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
-use brainwire_core::ids::{EdgeId, NodeId, TypeId};
+use brainwire_core::ids::{EdgeId, IdKey, NodeId, TypeId};
 
 use crate::db::{Database, StoreError};
 use crate::txn::{Cf, Txn, TxnError};
@@ -42,6 +42,9 @@ struct Block {
     end: u64,
 }
 
+/// Where a store keeps its [`IdKey`].
+const ID_KEY: &[u8] = b"ids/key";
+
 const EDGE_COUNTER_KEY: &[u8] = b"seq/edge";
 
 pub(crate) fn node_counter_key(ty: TypeId) -> Vec<u8> {
@@ -51,6 +54,39 @@ pub(crate) fn node_counter_key(ty: TypeId) -> Vec<u8> {
 }
 
 impl Database {
+    /// The key of the ids shown to restricted readers. A store makes its own the first time one
+    /// is needed and keeps it: copies and backups made later show the same ids.
+    pub fn id_key(&self) -> IdKey {
+        *self.id_key.get_or_init(|| {
+            let fresh = IdKey::new(uuid::Uuid::new_v4().into_bytes());
+            // A store that cannot be written (a full disk) still answers, under a key that
+            // lasts until it closes.
+            self.stored_id_key(fresh).unwrap_or(fresh)
+        })
+    }
+
+    /// Gives the store a key from outside, before it serves: the replicas of one graph share it.
+    pub fn set_id_key(&self, key: IdKey) {
+        let _ = self.id_key.set(key);
+    }
+
+    fn stored_id_key(&self, fresh: IdKey) -> Result<IdKey, StoreError> {
+        loop {
+            let mut txn = self.begin();
+            if let Some(bytes) = txn.get_for_update(Cf::Meta, ID_KEY)? {
+                return <[u8; 16]>::try_from(bytes.as_slice())
+                    .map(IdKey::new)
+                    .map_err(|_| StoreError::Corrupt("id key".into()));
+            }
+            txn.put(Cf::Meta, ID_KEY.to_vec(), fresh.to_bytes().to_vec());
+            match txn.commit() {
+                Ok(_) => return Ok(fresh),
+                Err(TxnError::Conflict) => continue,
+                Err(TxnError::Store(e)) => return Err(e),
+            }
+        }
+    }
+
     pub fn next_node_id(&self, ty: TypeId) -> Result<NodeId, StoreError> {
         let seq = self.next_seq(node_counter_key(ty), 0)?;
         NodeId::new(0, ty, seq).map_err(|e| StoreError::Corrupt(e.to_string()))
@@ -147,7 +183,7 @@ impl Database {
 
 #[cfg(test)]
 mod tests {
-    use brainwire_core::ids::{EdgeId, NodeId, TypeId};
+    use brainwire_core::ids::{EdgeId, IdKey, NodeId, TypeId};
 
     use crate::db::{Database, Resources, StoreConfig, StoreError};
     use crate::txn::Cf;
@@ -161,6 +197,25 @@ mod tests {
             .map(|_| db.next_node_id(TypeId(1)).unwrap())
             .collect();
         assert!(ids.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_store_and_its_copies_show_the_same_ids_and_another_store_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let res = Resources::new(StoreConfig::for_tests());
+            Database::open(&dir.path().join(name), &res).unwrap()
+        };
+        let db = open("one");
+        let shown = db.id_key().seal(1);
+        db.checkpoint(&dir.path().join("copy")).unwrap();
+        drop(db);
+        assert_eq!(open("one").id_key().seal(1), shown);
+        assert_eq!(open("copy").id_key().seal(1), shown);
+        assert_ne!(open("two").id_key().seal(1), shown);
+        let shared = open("three");
+        shared.set_id_key(IdKey::new([7; 16]));
+        assert_eq!(shared.id_key().seal(1), IdKey::new([7; 16]).seal(1));
     }
 
     #[test]

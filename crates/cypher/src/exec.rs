@@ -280,21 +280,23 @@ impl Relationship {
     }
     /// A stable nonnegative integer id (FNV-1a over the identity).
     fn legacy_id(&self) -> i64 {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in self
-            .source
-            .0
-            .to_be_bytes()
-            .into_iter()
-            .chain(self.edge_type.0.to_be_bytes())
-            .chain(self.target.0.to_be_bytes())
-            .chain(self.id.0.to_be_bytes())
-        {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        (hash >> 1) as i64
+        let ty = self.edge_type.0.to_be_bytes();
+        fnv(self.source.0, &ty, self.target.0, self.id.0)
     }
+}
+fn fnv(source: u64, ty: &[u8], target: u64, id: u64) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source
+        .to_be_bytes()
+        .iter()
+        .chain(ty)
+        .chain(&target.to_be_bytes())
+        .chain(&id.to_be_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash >> 1) as i64
 }
 struct Context<'a, 'db> {
     txn: &'a Txn<'db>,

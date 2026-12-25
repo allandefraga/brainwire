@@ -677,10 +677,10 @@ pub(super) fn rel_out(
     let start_element = node_element(ctx, rel.source)?;
     let end_element = node_element(ctx, rel.target)?;
     with_rel(ctx, rel, |r| RelationshipOut {
-        id: rel.legacy_id(),
+        id: super::graph::shown_rel(ctx, rel).0,
         element_id: r.element_id.clone(),
-        start: r.start,
-        end: r.end,
+        start: super::graph::shown_id(ctx, r.start),
+        end: super::graph::shown_id(ctx, r.end),
         start_element_id: Some(start_element),
         end_element_id: Some(end_element),
         rel_type: r.rel_type.clone(),
@@ -692,7 +692,7 @@ fn node_element(ctx: &Context<'_, '_>, id: NodeId) -> Result<String, ExecError> 
     if is_virtual(id) {
         element_id(ctx, id)
     } else {
-        Ok(id.element_id())
+        Ok(super::graph::shown_id(ctx, id).element_id())
     }
 }
 
@@ -993,7 +993,10 @@ fn convert(
                 };
                 if end.is_some_and(|b| b.key.is_some()) {
                     let node = if *stored_is_source { start } else { finish };
-                    r.element_id = format!("{}@{}", r.element_id, node.element_id());
+                    r.element_id = {
+                        let node = super::graph::shown_id(ctx, node);
+                        format!("{}@{}", r.element_id, node.element_id())
+                    };
                 }
             }
             if let Some(p) = run.public.get(&r.rel_type) {

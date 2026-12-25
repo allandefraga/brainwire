@@ -1265,7 +1265,9 @@ impl Planner<'_, '_, '_> {
             is_key(order)
                 || matches!(order, Expr::Var(name) if projection.items.iter().any(|(e, slot)| Some(*slot) == self.vars.slot(name) && is_key(e)))
         };
-        let (by_id, by_entity) = (sorted_by(&is_id), sorted_by(&is_entity));
+        // The ids a restricted reader is shown are not in storage order.
+        let by_id = graph::id_key(self.ctx).is_none() && sorted_by(&is_id);
+        let by_entity = sorted_by(&is_entity);
         if (by_id || by_entity) && self.page_before_index(anchor, projection) {
             anchor.access = Access::Scan;
         }

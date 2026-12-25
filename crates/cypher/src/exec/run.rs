@@ -2752,6 +2752,15 @@ fn prefetch_unwind_keys(
             .collect()
     });
     ids.retain(|id| !cache.2.borrow().contains_key(id));
+    if ctx.visibility.is_some() {
+        let mut seen = Vec::with_capacity(ids.len());
+        for id in ids {
+            if graph::visible(ctx, id)? {
+                seen.push(id);
+            }
+        }
+        ids = seen;
+    }
     let mut bytes = 0usize;
     let mut full = false;
     for chunk in ids.chunks(ROW_BATCH) {
@@ -2942,7 +2951,7 @@ fn anchor(
             let mut pending: Vec<&str> = Vec::with_capacity(BATCH);
             let mut flush = |pending: &mut Vec<&str>| -> Result<(), Flow> {
                 store::find_typed_entity_ids::<Flow>(ctx.txn, pending, ty.id, |id| {
-                    if !ids.contains(&id) {
+                    if !ids.contains(&id) && graph::visible(ctx, id)? {
                         ctx.budget.charge(128)?;
                         ids.insert(id);
                     }
@@ -3094,7 +3103,8 @@ fn anchor(
                 let ready =
                     store::visit_by_indexed_property::<Flow>(ctx.txn, ty, field, &value, |id| {
                         ctx.budget.tick()?;
-                        if !ids.contains(&id) {
+                        // Only what the reader sees counts against its limit.
+                        if !ids.contains(&id) && graph::visible(ctx, id)? {
                             // Include tree-node/allocation overhead before insertion.
                             ctx.budget.charge(128)?;
                             ids.insert(id);
@@ -3211,6 +3221,7 @@ fn anchor(
                 },
                 _ => return Ok(()),
             };
+            let id = graph::stored_id(ctx, id);
             if ty.is_some_and(|ty| ty.id != id.type_id())
                 || !ctx.catalog.node_types.iter().any(|t| t.id == id.type_id())
                 || !store::node_exists(ctx.txn, id)?
