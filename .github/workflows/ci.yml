@@ -157,6 +157,22 @@ jobs:
       - name: Verify native Bolt TLS and recovery
         run: python crates/server/tests/native_bolt_tls.py --binary target/debug/brainwire
 
+      # The official Neo4j drivers (JavaScript, Java, Go; majors 5 and 6) against the binary built
+      # above, with authentication on. Expected values live in tests/drivers/, so no Neo4j runs here.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Verify the official Neo4j drivers over Bolt
+        run: scripts/driver_compat.sh target/debug/brainwire
+
       - name: Verify semantic examples and graph visibility
         run: |
           python -m examples.semantic_metrics.acceptance --binary target/debug/brainwire
