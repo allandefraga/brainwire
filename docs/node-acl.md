@@ -196,11 +196,20 @@ flowchart LR
 - **Fail-closed configuration.** A policy that delegates visibility refuses a
   read-only principal without `node_visibility` (or `legacy_unrestricted`).
 
-Not covered: corpus size and average length in full-text scores, and timing (a restricted
-read can take longer when more rows are hidden). `db.labels()` leaves out a
-label whose every table the reader's scope blocks, and `EXPLAIN` hides the
-snapshot sequence from a restricted reader; relationship type and property
-names are still listed.
+Full-text scores and graph algorithms count only what the reader may see. `db.labels()`,
+`db.relationshipTypes()`, `db.propertyKeys()`, `db.schema()` and `SHOW INDEXES` leave out what
+the reader's table scope blocks.
+
+Not covered, for a reader who can run queries:
+
+- **Names.** A label or property whose tables the reader may read is listed, also when a row rule
+  hides every row of it.
+- **Timing.** A lookup of a hidden `entity_id` takes a little longer than one of an id that does
+  not exist (308 against 324 microseconds in a debug build on one machine), and a scan takes
+  longer when more rows are hidden. Many repetitions can tell the two apart. Do not put a secret
+  in an `entity_id`.
+- **Activity.** Bookmarks and `db.commitState()` carry the commit number, so a reader can tell
+  that something was written, not what.
 
 ## Hiding a property by the table that wrote it
 
