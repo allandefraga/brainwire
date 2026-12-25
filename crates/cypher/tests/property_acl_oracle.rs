@@ -1115,13 +1115,19 @@ fn four_readers_at_once_each_see_only_their_own() {
     assert!(apart > 100, "the readers see too much alike: {apart}");
 }
 
-/// The most memory a query had reserved when it ended or failed.
-fn peak(db: &Database, policy: &ReadVisibility, query: &str) -> usize {
+/// Runs `query` under a memory limit of its own in a large pool: what it had reserved at most, and
+/// its error.
+fn limited(
+    db: &Database,
+    policy: &ReadVisibility,
+    query: &str,
+    memory_bytes: usize,
+) -> (usize, Option<String>) {
     let limits = ExecutionLimits {
-        memory_bytes: 256 << 20,
+        memory_bytes,
         ..Default::default()
     };
-    let pool = Arc::new(QueryMemoryPool::new(limits.memory_bytes));
+    let pool = Arc::new(QueryMemoryPool::new(256 << 20));
     let mut tx = QueryTransaction::begin_with_pool(db, limits, Arc::clone(&pool))
         .unwrap()
         .with_read_visibility(policy.clone())
@@ -1130,8 +1136,8 @@ fn peak(db: &Database, policy: &ReadVisibility, query: &str) -> usize {
         write: false,
         instance_admin: false,
     };
-    let _ = tx.run_with_access(query, &BTreeMap::new(), access);
-    pool.usage().peak_bytes
+    let result = tx.run_with_access(query, &BTreeMap::new(), access);
+    (pool.usage().peak_bytes, result.err().map(|e| e.to_string()))
 }
 
 /// A limit counts what its reader sees: with a few visible nodes among many hidden ones, no
@@ -1140,7 +1146,7 @@ fn peak(db: &Database, policy: &ReadVisibility, query: &str) -> usize {
 fn hidden_data_does_not_use_up_a_limit() {
     let mut rng = Rng(number("PROPERTY_ACL_SEED", 1));
     let few = 12;
-    let mut graph = graph(&mut rng, 3000);
+    let mut graph = graph(&mut rng, 30_000);
     let rules = Rules {
         connectors: Some((vec![0], vec![])),
         ..Default::default()
@@ -1149,8 +1155,8 @@ fn hidden_data_does_not_use_up_a_limit() {
         (node.allowed[0], node.denied[0]) = (i < few, i >= few);
         node.connectors = vec![0];
     }
-    // The hidden ones hang from a visible one, both ways.
-    for i in few..graph.nodes.len() {
+    // Hidden ones hang from a visible one, both ways.
+    for i in few..3000 {
         let (from, to) = if i % 2 == 0 { (0, i) } else { (i, 1) };
         graph.edges.push(Edge {
             kind: "R",
@@ -1167,12 +1173,10 @@ fn hidden_data_does_not_use_up_a_limit() {
     let (policy, everyone) = (rules.policy(&mut rng), reads_all_that_is_left(&rules));
     let mut over = vec![];
     for query in queries(&mut rng, few) {
-        let (with, without) = (
-            peak(&full, &policy, &query),
-            peak(&never, &everyone, &query),
-        );
-        if with > without + (8 << 10) {
-            over.push(format!("{with} for {without}: {query}"));
+        let (enough, without) = limited(&never, &everyone, &query, 256 << 20);
+        let (_, with) = limited(&full, &policy, &query, enough + (8 << 10));
+        if with != without {
+            over.push(format!("{with:?} for {without:?}: {query}"));
         }
     }
     assert!(over.is_empty(), "{}\n{}", over.len(), over.join("\n"));

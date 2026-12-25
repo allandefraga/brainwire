@@ -162,8 +162,11 @@ fn nearest(
     let next = AtomicUsize::new(0);
     // The worst rank of a worker with a full heap: nothing below it can be among the best.
     let floor = AtomicU32::new(f32::NEG_INFINITY.to_bits());
+    // How many threads share the scan depends on every node of the label, seen or not, so the
+    // heaps of as many as there can be are paid for: the limit must not tell.
+    ctx.budget
+        .charge(workers(usize::MAX) * size * size_of::<Hit>())?;
     let scan = |_: usize, ctx: &Context<'_, '_>| -> Result<Vec<Hit>, ExecError> {
-        ctx.budget.charge(size * size_of::<Hit>())?;
         let mut heap: BinaryHeap<Hit> = BinaryHeap::with_capacity(size + 1);
         let mut judge = fulltext::judge(ctx)?;
         loop {
