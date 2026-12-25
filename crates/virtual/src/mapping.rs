@@ -1702,5 +1702,7 @@ mod tests {
         assert_eq!(settled(two, edge, denied), None);
         assert_eq!(settled(column, edge, denied), None);
         assert_eq!(settled(one, "", denied), None);
+        // A label that names no table is hidden whole, as a stored node without tables.
+        assert_eq!(settled("", edge, denied), Some((names(&["Crm.A"]), false)));
     }
 }

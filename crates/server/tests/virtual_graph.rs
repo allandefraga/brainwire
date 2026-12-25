@@ -1234,8 +1234,9 @@ fn an_invalid_definition_does_not_break_the_valid_ones() {
     assert_eq!(code(&failure), "Neo.ClientError.Database.DatabaseNotFound");
 }
 
-/// What `property_scope` and `denied_tables` hide is in no message of a stored graph, and a
-/// virtual graph, which cannot apply them, refuses the transaction.
+/// What `property_scope` and `denied_tables` hide is in no message of a stored graph. A virtual
+/// graph whose label names no table hides it whole under a denied table, and refuses the
+/// transaction where a rule would hide one property of rows that stay visible.
 #[test]
 fn a_delegated_property_scope_hides_over_bolt() {
     let dir = tempfile::tempdir().unwrap();
@@ -1328,13 +1329,22 @@ fn a_delegated_property_scope_hides_over_bolt() {
         match begun {
             PackValue::Struct { tag: 0x7f, .. } => Err(()),
             _ => bolt
-                .query("MATCH (n) RETURN count(n)", vec![])
-                .map(drop)
+                .query("MATCH (n) RETURN count(n) > 0", vec![])
+                .map(|rows| rows[0][0].clone())
                 .map_err(drop),
         }
     };
-    assert_eq!(begin(visible_to("user:a"), "shop"), Ok(()));
-    assert_eq!(begin(policy, "shop"), Err(()));
+    let some = |rows: bool| Ok(PackValue::Bool(rows));
+    assert_eq!(begin(visible_to("user:a"), "shop"), some(true));
+    assert_eq!(begin(policy, "shop"), some(false));
+    let one_property = PackValue::Map(vec![
+        ("principals".into(), list("user:a")),
+        (
+            "property_scope".into(),
+            map("name", map("tables", list("crm"))),
+        ),
+    ]);
+    assert_eq!(begin(one_property, "shop"), Err(()));
     let unknown = PackValue::Map(vec![("property_scopes".into(), PackValue::Map(vec![]))]);
     assert_eq!(begin(unknown, "stored"), Err(()));
 }

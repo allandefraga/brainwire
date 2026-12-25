@@ -57,6 +57,9 @@ pub struct VirtualGraph {
     inner: Arc<Inner>,
 }
 
+const CANNOT_SETTLE: &str =
+    "this virtual graph cannot apply the reader's denied_tables or property_scope";
+
 impl VirtualGraph {
     /// Opens the source and describes every mapped table once, for Cypher comparison semantics.
     /// No local cache, whatever the mapping says.
@@ -183,14 +186,11 @@ impl VirtualGraph {
     }
 
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<VirtualTxn, VirtualError> {
-        let settled = match visibility.filter(|v| v.needs_recorded_writers()) {
-            Some(v) => Some(self.inner.mapping.settled(v).ok_or_else(|| {
-                VirtualError::Procedure(ExecError::Forbidden(
-                    "this virtual graph cannot apply the reader's denied_tables or property_scope",
-                ))
-            })?),
-            None => None,
-        };
+        let settled = visibility
+            .filter(|v| v.needs_recorded_writers())
+            .map(|v| self.inner.mapping.settled(v).ok_or(CANNOT_SETTLE))
+            .transpose()
+            .map_err(|why| VirtualError::Procedure(ExecError::Forbidden(why)))?;
         let visibility = settled.as_ref().or(visibility);
         let txn = self.inner.source.begin(visibility)?;
         let cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));

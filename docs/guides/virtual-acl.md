@@ -113,7 +113,8 @@ when one element of the graph:
 
 - names several tables, and the policy blocks some of them;
 - takes its `sources` from a column, or names none, while the policy denies a table or has a rule
-  on one of the element's properties;
+  on one of the element's properties. A label that names no table is the exception under
+  `denied_tables`: as on a stored graph, all its rows are hidden and the rest of the graph is read;
 - maps a column that a `writer` rule reads.
 
 So name the table of every label, relationship and link that such readers use.
