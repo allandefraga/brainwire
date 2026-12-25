@@ -1,7 +1,7 @@
 // Official Neo4j JavaScript driver against Brainwire. One line per check, exit 1 on any failure.
 // Expected values are written here: no Neo4j is needed. Environment: see scripts/driver_compat.sh.
 import neo4j from 'neo4j-driver';
-const { BW_URI, BW_ROUTING_URI, BW_TLS_URI, BW_USER, BW_PASSWORD } = process.env;
+const { BW_URI, BW_ROUTING_URI, BW_TLS_URI, BW_USER, BW_PASSWORD, BW_BEARER } = process.env;
 const auth = neo4j.auth.basic(BW_USER, BW_PASSWORD);
 let failed = 0;
 const J = v => JSON.stringify(v, (k, x) => neo4j.isInt(x) ? `int:${x}` : x);
@@ -22,6 +22,10 @@ await check('login', 1, async () => Number(await val('RETURN 1 AS v')));
 await check('wrong_password', 'Neo.ClientError.Security.Unauthorized', async () => {
   const d = neo4j.driver(BW_URI, neo4j.auth.basic(BW_USER, BW_PASSWORD + 'x'));
   try { await d.getServerInfo(); return 'accepted'; } catch (e) { return e.code; } finally { await d.close(); }
+});
+await check('bearer_token', 1, async () => {
+  const d = neo4j.driver(BW_URI, neo4j.auth.bearer(BW_BEARER));
+  try { return Number((await d.executeQuery('RETURN 1 AS v')).records[0].get('v')); } finally { await d.close(); }
 });
 // Brainwire is schema-first: declare the label and relationship type (an existing one is fine).
 for (const q of ["CALL db.createLabel('Drv')", "CALL db.createRelationshipType('KN','Drv','Drv')", 'MATCH (n:Drv) DETACH DELETE n']) await one(q).catch(() => {});

@@ -37,6 +37,8 @@ start_server() { # name port [tls]
   mkdir -p "$dir"
   export BRAINWIRE_SERVER_DATA_DIR=$dir/data BRAINWIRE_SERVER_LISTEN=$BIND:$port \
     BRAINWIRE_SERVER_AUTH_FILE=$WORK/auth/policy.json BRAINWIRE_MEMORY_CACHE=64MiB \
+    BRAINWIRE_JWT_JWKS_FILE=$WORK/jwks.json BRAINWIRE_JWT_ISSUER=https://idp.example.com/ \
+    BRAINWIRE_JWT_AUDIENCE=drivers \
     BRAINWIRE_MEMORY_MEMTABLES=16MiB BRAINWIRE_MEMORY_QUERY=128MiB
   if [ "${3:-}" = tls ]; then
     BRAINWIRE_SERVER_TLS_CERT_FILE=$WORK/tls.crt BRAINWIRE_SERVER_TLS_KEY_FILE=$WORK/tls.key
@@ -64,10 +66,31 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null
 chmod 600 "$WORK/tls.key"
 
+# Token login (docs/token-login.md): a key, its public half as a key set, the administrator's
+# subject in the policy, and a token for it.
+openssl genrsa -out "$WORK/jwt.key" 2048 2>/dev/null
+BW_BEARER=$(python3 - "$WORK" <<'PY'
+import base64, json, subprocess, sys, time
+work = sys.argv[1]
+def openssl(*args, **kw): return subprocess.run(["openssl", *args], check=True, capture_output=True, **kw).stdout
+def b64(data): return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+def part(value): return b64(json.dumps(value).encode())
+modulus = openssl("rsa", "-in", f"{work}/jwt.key", "-noout", "-modulus").decode().strip().split("=")[1]
+key = {"kty": "RSA", "kid": "test", "use": "sig", "alg": "RS256", "n": b64(bytes.fromhex(modulus)), "e": "AQAB"}
+json.dump({"keys": [key]}, open(f"{work}/jwks.json", "w"))
+policy = json.load(open(f"{work}/auth/policy.json"))
+next(p for p in policy["principals"] if p["id"] == "admin")["jwt_subject"] = "driver-check"
+json.dump(policy, open(f"{work}/auth/policy.json", "w"))
+claims = {"iss": "https://idp.example.com/", "aud": "drivers", "sub": "driver-check", "exp": int(time.time()) + 3600}
+signed = part({"alg": "RS256", "kid": "test", "typ": "JWT"}) + "." + part(claims)
+print(signed + "." + b64(openssl("dgst", "-sha256", "-sign", f"{work}/jwt.key", input=signed.encode())))
+PY
+)
+
 PORT=$(free_port); TLS_PORT=$(free_port)
 start_server plain "$PORT"
 start_server tls "$TLS_PORT" tls
-export BW_USER BW_PASSWORD BW_URI=bolt://$HOST:$PORT BW_ROUTING_URI=neo4j://$HOST:$PORT BW_TLS_URI=bolt+ssc://$HOST:$TLS_PORT
+export BW_USER BW_PASSWORD BW_BEARER BW_URI=bolt://$HOST:$PORT BW_ROUTING_URI=neo4j://$HOST:$PORT BW_TLS_URI=bolt+ssc://$HOST:$TLS_PORT
 
 fail=0
 run() { # label command...

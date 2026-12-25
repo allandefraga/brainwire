@@ -74,6 +74,15 @@ func main() {
 		defer bad.Close(ctx)
 		return "accepted", bad.VerifyConnectivity(ctx)
 	})
+	check("bearer_token", int64(1), func() (any, error) {
+		t, _ := neo4j.NewDriverWithContext(os.Getenv("BW_URI"), neo4j.BearerAuth(os.Getenv("BW_BEARER")))
+		defer t.Close(ctx)
+		r, err := exec(t, "RETURN 1", nil)
+		if err != nil {
+			return nil, err
+		}
+		return r.Records[0].Values[0], nil
+	})
 	// Brainwire is schema-first: declare the label and relationship type (an existing one is fine).
 	for _, q := range []string{"CALL db.createLabel('Drv')", "CALL db.createRelationshipType('KN','Drv','Drv')", "MATCH (n:Drv) DETACH DELETE n"} {
 		_, _ = exec(d, q, nil)

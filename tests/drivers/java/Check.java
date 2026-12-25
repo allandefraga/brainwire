@@ -46,6 +46,9 @@ public class Check {
     check("wrong_password", "error Neo.ClientError.Security.Unauthorized", () -> {
       try (Driver bad = GraphDatabase.driver(URI, AuthTokens.basic(USER, PASS + "x"), QUIET)) { bad.verifyConnectivity(); return "accepted"; }
     });
+    check("bearer_token", 1L, () -> {
+      try (Driver t = GraphDatabase.driver(URI, AuthTokens.bearer(System.getenv("BW_BEARER")), QUIET); Session s = t.session()) { return s.run("RETURN 1 AS v").single().get("v").asLong(); }
+    });
     // Brainwire is schema-first: declare the label and relationship type (an existing one is fine).
     for (String q : new String[] {"CALL db.createLabel('Drv')", "CALL db.createRelationshipType('KN','Drv','Drv')", "MATCH (n:Drv) DETACH DELETE n"})
       try { run(q); } catch (Exception ignored) { }
