@@ -92,6 +92,7 @@
   deleting or updating millions of nodes takes the memory of one batch. `ON ERROR CONTINUE | BREAK
   | FAIL` and `REPORT STATUS` work as in Neo4j. See
   [large changes](docs/local-cypher.md#supported-cypher).
+  An index created or dropped meanwhile does not stop it.
 - **Writes inside `CALL { }`, and `FOREACH`.** Both were refused. A subquery can also call the
   procedures that only read, such as a vector search for each row.
 - **Search anywhere in a query.** `db.index.fulltext.queryNodes` takes its words from the row and

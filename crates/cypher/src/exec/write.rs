@@ -141,7 +141,7 @@ fn apply_rows(
             let (label, entity_id, expected) =
                 procedures::node_state_arguments(args, &env_ctx(env, txn))?;
             let ty = env
-                .catalog
+                .catalog()
                 .node_type(&label)
                 .ok_or(ExecError::PreconditionFailed)?;
             // Cover both dependency keys and transient lookup key copies.
@@ -207,7 +207,7 @@ fn apply_rows(
 fn env_ctx<'t, 'db>(env: &'t Env<'_>, txn: &'t Txn<'db>) -> Context<'t, 'db> {
     Context {
         txn,
-        catalog: env.catalog,
+        catalog: env.catalog(),
         params: env.params,
         budget: env.budget,
         visibility: env.visibility,
@@ -278,7 +278,7 @@ fn existing(
     let ty = node
         .label
         .as_deref()
-        .and_then(|label| env.catalog.node_type(label))
+        .and_then(|label| env.catalog().node_type(label))
         .expect("validated label");
     let values = props(env, txn, row, &node.props)?;
     if let Some((name, _)) = values.iter().find(|(_, value)| **value == Value::Null) {
@@ -349,7 +349,7 @@ fn write_pattern(
             continue;
         }
         let label = node.label.as_deref().expect("planned label");
-        let ty = env.catalog.node_type(label).expect("validated label");
+        let ty = env.catalog().node_type(label).expect("validated label");
         let mut values = props(env, txn, row, &node.props)?;
         let entity_id = match values.remove("entity_id") {
             Some(Value::Str(entity_id)) => entity_id,
@@ -374,7 +374,7 @@ fn write_pattern(
             )));
         }
         created |= !exists;
-        let id = store::merge_node(txn, env.catalog, label, &entity_id, &values)?;
+        let id = store::merge_node(txn, env.catalog(), label, &entity_id, &values)?;
         overlay.charge(txn, env)?;
         row[node.slot] = Val::Node(id);
         ids.push(id);
@@ -387,7 +387,7 @@ fn write_pattern(
         };
         let values = props(env, txn, row, &rel.props)?;
         let ty = env
-            .catalog
+            .catalog()
             .edge_type(&rel.rel_type)
             .expect("validated type");
         if !ty.merge_key_fields.is_empty() {
@@ -407,7 +407,7 @@ fn write_pattern(
                 with_edge_write_budget(env, &values, |control| {
                     store::merge_keyed_edge::<ExecError>(
                         txn,
-                        env.catalog,
+                        env.catalog(),
                         source,
                         &rel.rel_type,
                         target,
@@ -439,7 +439,7 @@ fn write_pattern(
         created |= with_edge_write_budget(env, &values, |control| {
             store::merge_edge_with_outcome(
                 txn,
-                env.catalog,
+                env.catalog(),
                 source,
                 &rel.rel_type,
                 target,
@@ -557,10 +557,10 @@ fn set_items(
     let wrote = !changes.is_empty();
     for (target, values) in changes {
         match target {
-            Target::Node(id) => store::update_node(txn, env.catalog, id, &values)?,
+            Target::Node(id) => store::update_node(txn, env.catalog(), id, &values)?,
             Target::Rel(rel) => {
                 let keyed = env
-                    .catalog
+                    .catalog()
                     .edge_types
                     .iter()
                     .find(|ty| ty.id == rel.edge_type)
@@ -580,7 +580,7 @@ fn set_items(
                 with_edge_write_budget(env, &values, |control| {
                     store::update_edge_with_control(
                         txn,
-                        env.catalog,
+                        env.catalog(),
                         &name,
                         (rel.source, rel.target, rel.id),
                         &values,
@@ -661,7 +661,7 @@ fn delete(
         }
         {
             let _scope = env.budget.scope();
-            store::detach_delete_with_control(txn, env.catalog, id, |bytes| {
+            store::detach_delete_with_control(txn, env.catalog(), id, |bytes| {
                 env.budget.charge(bytes)
             })?;
         }

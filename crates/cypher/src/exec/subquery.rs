@@ -594,9 +594,10 @@ pub(super) fn in_transactions(
     let (db, budget) = (txn.database(), env.budget);
     let reader = std::mem::replace(txn, db.begin());
     let ctx = &env.ctx(&reader);
-    let catalog = reader.get(Cf::Meta, b"catalog")?;
+    let mut catalog = reader.get(Cf::Meta, b"catalog")?;
     // The rows before it and the batches read different snapshots: a cache each.
-    let own = Env {
+    let mut own = Env {
+        newer: env.newer.clone(),
         cache: NodeCache::default(),
         in_sets: eval::InSets::new(env.param_vals),
         ..*env
@@ -621,9 +622,7 @@ pub(super) fn in_transactions(
         let turn = budget.deadline().map_or(turn, |end| turn.min(end));
         let mut txn = db.begin();
         loop {
-            if txn.get(Cf::Meta, b"catalog")? != catalog {
-                return Err(ExecError::Conflict);
-            }
+            follow(&txn, &mut catalog, &mut own)?;
             let _scope = budget.scope();
             let mut wrote = false;
             let done = write(&mut txn, &own, plan, rows.to_vec(), &mut wrote)?;
@@ -718,8 +717,34 @@ pub(super) fn in_transactions(
     }
     let out = out.finish(ctx)?;
     *txn = db.begin();
+    if keep {
+        follow(txn, &mut catalog, &mut own)?;
+        if let Some(newer) = own.newer.take() {
+            // Only a second subquery of the query finds a different one here.
+            let newer = env.newer.get_or_init(|| newer.clone()) == &newer;
+            newer.then_some(()).ok_or(ExecError::Conflict)?;
+        }
+    }
     txn.add_changes(&changes);
     Ok(out)
+}
+
+/// Goes on with the catalog `txn` reads when only indexes changed since `seen`, or types and
+/// properties were added: an access by an index that is gone reads the label instead, and a
+/// write keeps the entries of a new one.
+fn follow(txn: &Txn<'_>, seen: &mut Option<Vec<u8>>, env: &mut Env<'_>) -> Result<(), ExecError> {
+    let now = txn.get(Cf::Meta, b"catalog")?;
+    if now == *seen {
+        return Ok(());
+    }
+    let newer = super::load_catalog(txn)?;
+    // ponytail: any other change ends the query; plan it again if that is asked for.
+    if env.hybrid.is_some() || !newer.extends(env.catalog()) {
+        return Err(ExecError::Conflict);
+    }
+    env.newer = newer.into();
+    *seen = now;
+    Ok(())
 }
 
 /// [`run_part`] for a part that may write: the values of its columns.

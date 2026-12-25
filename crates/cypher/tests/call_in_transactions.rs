@@ -237,6 +237,55 @@ fn batches_and_other_writers_share_the_nodes() {
     });
 }
 
+/// An index made or dropped while the batches run does not end them: the next batch goes on with
+/// it, keeps its entries, and so does what the query reads after the batches.
+#[test]
+fn an_index_made_or_dropped_meanwhile_does_not_stop_the_batches() {
+    let (_dir, db) = open();
+    let run = |query: &str| execute(&db, query, &BTreeMap::new()).unwrap();
+    run("UNWIND range(1, 600) AS i CREATE (:P {entity_id: toString(i), n: i}), (:Q {entity_id: toString(i), n: i})");
+    run("CREATE INDEX p_n FOR (p:P) ON (p.n)");
+    while db.index_step(1000).unwrap() {}
+    // Finds each node by the index that goes away, and writes the property of the one that comes.
+    let move_all = "UNWIND range(1, 600) AS i CALL { WITH i MATCH (p:P {n: i}) MATCH (q:Q {entity_id: p.entity_id}) \
+                    SET q.n = -i } IN TRANSACTIONS OF 5 ROWS \
+                    WITH count(*) AS done MATCH (p:P {n: 7}) MATCH (q:Q {n: -7}) RETURN p.entity_id, q.entity_id";
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| execute(&db, move_all, &BTreeMap::new()));
+        let start = db.commit_sequence().unwrap();
+        while db.commit_sequence().unwrap() < start + 20 && !work.is_finished() {
+            std::thread::yield_now();
+        }
+        run("CREATE INDEX q_n FOR (q:Q) ON (q.n)");
+        run("DROP INDEX p_n");
+        while db.index_step(1000).unwrap() {}
+        assert!(
+            !work.is_finished(),
+            "the change came too late to say anything"
+        );
+        assert_eq!(text(work.join().unwrap().unwrap().rows), ["7 7"]);
+    });
+    while db.index_step(1000).unwrap() {}
+    let online = "SHOW INDEXES YIELD name, state WHERE name = 'q_n' RETURN state";
+    assert_eq!(text(run(online).rows), ["scalar_equality_ready"]);
+    // By the index, and by reading every node.
+    check(
+        &db,
+        "UNWIND range(1, 600) AS i MATCH (q:Q {n: -i}) RETURN count(q) AS n",
+        &["600"],
+    );
+    check(
+        &db,
+        "UNWIND range(1, 600) AS i MATCH (q:Q {n: i}) RETURN count(q) AS n",
+        &["0"],
+    );
+    check(
+        &db,
+        "MATCH (q:Q) WHERE q.n + 0 < 0 RETURN count(q) AS n",
+        &["600"],
+    );
+}
+
 #[test]
 fn the_form_is_refused_where_it_cannot_commit() {
     let (_dir, db) = open();

@@ -270,6 +270,9 @@ flowchart LR
 - The server's query timeout (30 s) counts for each batch. A timeout the client asks for counts
   for the whole query.
 - A batch that meets another writer runs again by itself, up to ten times.
+- Indexes can be created and dropped, and labels, relationship types and properties added, while
+  it runs: the next batch goes on with them. Without an index it was using, each row reads the whole
+  label, so drop that one afterwards. Any other schema change stops it, with what was committed.
 - The clauses after it read every batch.
 - Send it as a query of its own (`session.run` in the drivers). It is refused in an explicit
   transaction, including `execute_query` and `execute_write`, inside another subquery or a

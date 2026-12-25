@@ -128,7 +128,8 @@ ContextClient(graph).search('message_text', question,
 - **No missed neighbours by design.** Every vector of the label is compared, by a one-byte
   code per dimension, and the best candidates are scored again with the stored numbers. Scores
   are exact. A neighbour can be missed only among more than `max(4k, k + 100)` nodes that are
-  almost equally near.
+  almost equally near. Embeddings of hundreds of dimensions rarely are; many vectors of a few
+  numbers are, so ask for a larger `k` there and keep the first ones.
 - **It is never behind.** A write is found as soon as it commits, and inside its own
   transaction before that. A restart or a crash loses nothing that was acknowledged.
 - **Bounded memory.** The index lives on disk and is read through the block cache or the

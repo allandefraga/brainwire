@@ -494,6 +494,37 @@ impl Catalog {
             .flatten()
             .any(|column| column.property_type.is_some())
     }
+    /// `old` with, at most, other indexes and new types and properties: what names its types and
+    /// properties is still right.
+    pub fn extends(&self, old: &Catalog) -> bool {
+        let node = |new: &NodeType, old: &NodeType| {
+            let bare = |ty: &NodeType| NodeType {
+                columns: vec![],
+                indexed: vec![],
+                index_names: BTreeMap::new(),
+                populating: vec![],
+                extended_indexes: vec![],
+                fulltext: vec![],
+                vector: vec![],
+                ..ty.clone()
+            };
+            new.columns.starts_with(&old.columns) && bare(new) == bare(old)
+        };
+        let edge = |new: &EdgeType, old: &EdgeType| {
+            let bare = |ty: &EdgeType| EdgeType {
+                columns: vec![],
+                property_indexes: vec![],
+                ..ty.clone()
+            };
+            new.columns.starts_with(&old.columns) && bare(new) == bare(old)
+        };
+        self.streams == old.streams
+            && self.node_types.len() >= old.node_types.len()
+            && self.edge_types.len() >= old.edge_types.len()
+            && std::iter::zip(&self.node_types, &old.node_types).all(|(new, old)| node(new, old))
+            && std::iter::zip(&self.edge_types, &old.edge_types).all(|(new, old)| edge(new, old))
+    }
+
     pub fn node_type(&self, label: &str) -> Option<&NodeType> {
         self.node_types.iter().find(|t| t.label == label)
     }

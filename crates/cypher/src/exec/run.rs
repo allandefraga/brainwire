@@ -46,7 +46,10 @@ pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
 /// Shared, immutable execution settings; a `Context` is rebuilt around them
 /// whenever the transaction is borrowed immutably between writes.
 pub(super) struct Env<'a> {
-    pub catalog: &'a Catalog,
+    /// What the query was planned with: read it through [`Env::catalog`].
+    pub planned: &'a Catalog,
+    /// The catalog now, when indexes changed under the batches of `CALL { } IN TRANSACTIONS`.
+    pub newer: std::cell::OnceCell<Catalog>,
     pub params: &'a BTreeMap<String, Value>,
     pub budget: &'a Budget<'a>,
     pub visibility: Option<&'a ReadVisibility>,
@@ -59,10 +62,14 @@ pub(super) struct Env<'a> {
 }
 
 impl<'a> Env<'a> {
+    pub(super) fn catalog(&self) -> &Catalog {
+        self.newer.get().unwrap_or(self.planned)
+    }
+
     pub(super) fn ctx<'t, 'db>(&'t self, txn: &'t Txn<'db>) -> Context<'t, 'db> {
         Context {
             txn,
-            catalog: self.catalog,
+            catalog: self.catalog(),
             params: self.params,
             budget: self.budget,
             visibility: self.visibility,
@@ -3951,7 +3958,8 @@ mod merge_budget_tests {
         };
         let plan = plan::plan(&parse(query).unwrap(), &context).unwrap();
         let env = Env {
-            catalog: &catalog,
+            planned: &catalog,
+            newer: Default::default(),
             params: &params,
             budget: &budget,
             visibility: None,
@@ -4068,7 +4076,8 @@ mod merge_budget_tests {
             };
             let plan = plan::plan(&query, &context).unwrap();
             let env = Env {
-                catalog: &catalog,
+                planned: &catalog,
+                newer: Default::default(),
                 params: &params,
                 budget: &budget,
                 visibility: None,

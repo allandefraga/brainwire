@@ -1607,7 +1607,7 @@ impl<'db> QueryTransaction<'db> {
 
 /// The transaction's catalog. Reading it for update makes a write transaction
 /// conflict with any catalog change that commits first.
-fn load_catalog(txn: &mut Txn<'_>) -> Result<Catalog, ExecError> {
+fn load_catalog(txn: &Txn<'_>) -> Result<Catalog, ExecError> {
     Ok(match txn.get(Cf::Meta, b"catalog")? {
         Some(bytes) => {
             serde_json::from_slice(&bytes).map_err(|e| StoreError::Catalog(e.to_string()))?
@@ -1856,7 +1856,8 @@ fn execute_clauses_with<T: FromOutput>(
         .map(|(k, v)| (k.clone(), val::Val::from(v)))
         .collect();
     let env = run::Env {
-        catalog,
+        planned: catalog,
+        newer: Default::default(),
         params,
         budget: &budget,
         visibility,
