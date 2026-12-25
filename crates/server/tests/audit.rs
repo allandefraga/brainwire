@@ -57,6 +57,8 @@ fn command(dir: &Path, extra: &[(&str, &str)]) -> Command {
         .env("BRAINWIRE_MEMORY_CACHE", "64MiB")
         .env("BRAINWIRE_MEMORY_MEMTABLES", "16MiB")
         .env("BRAINWIRE_MEMORY_QUERY", "16MiB")
+        // A debug build on a busy machine: the time limit is not what these tests are about.
+        .env("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "300000")
         .envs(extra.iter().copied())
         .stdout(Stdio::null());
     c
@@ -229,7 +231,7 @@ fn who_did_what_and_when_it_was_refused() {
         dir.path(),
         &[
             ("BRAINWIRE_AUDIT_FILE", log.to_str().unwrap()),
-            ("BRAINWIRE_AUDIT_SLOW_MS", "300"),
+            ("BRAINWIRE_AUDIT_SLOW_MS", "100"),
             ("BRAINWIRE_SERVER_METRICS_LISTEN", &metrics),
         ],
     );
@@ -271,7 +273,7 @@ fn who_did_what_and_when_it_was_refused() {
     let run = vec![query_text("CREATE (t:Ticket) RETURN t"), map(&[]), map(&[])];
     assert_eq!(outcome(&admin.ask(0x10, run)), "ok");
     assert_eq!(outcome(&admin.ask(0x0f, vec![])), "ok");
-    let slow = "UNWIND range(1, 3000) AS a UNWIND range(1, 3000) AS b RETURN sum(a * b) AS n";
+    let slow = "UNWIND range(1, 1500) AS a UNWIND range(1, 1500) AS b RETURN sum(a * b) AS n";
     assert_eq!(admin.run(slow), "ok");
     assert_eq!(
         admin.run("RETURN 'not closed"),
@@ -399,7 +401,7 @@ fn who_did_what_and_when_it_was_refused() {
     assert_ne!(ids(4)[0], ids(19)[0]);
     let slow = &lines[17];
     assert_eq!((&slow["slow"], &slow["rows"]), (&true.into(), &1.into()));
-    assert!(slow["ms"].as_f64().unwrap() >= 300.0);
+    assert!(slow["ms"].as_f64().unwrap() >= 100.0);
     assert!(lines[4]["client"]
         .as_str()
         .unwrap()
@@ -441,7 +443,7 @@ fn the_log_changes_no_answer() {
             "MATCH (t:Ticket) RETURN t, id(t), elementId(t)",
             "MATCH (t:Ticket) RETURN count(t)",
             "UNWIND range(1, 2500) AS i RETURN i",
-            "UNWIND range(1, 5000000) AS i RETURN collect(i)",
+            "UNWIND range(1, 1500000) AS i RETURN collect(i)",
             "CREATE (:Ticket)",
             "MATCH (t:Ticket) RETURN t.i / 0",
             "CALL db.memory()",
@@ -462,6 +464,10 @@ fn the_log_changes_no_answer() {
     };
     let without = ask(&[]);
     assert_eq!(without[0].len(), 1 + 1200 + 1);
+    assert_eq!(
+        outcome(&without[3][0]),
+        "Neo.ClientError.Statement.MemoryLimitExceeded"
+    );
     assert!(!log.exists());
     let with = ask(&[
         ("BRAINWIRE_AUDIT_FILE", log.to_str().unwrap()),
