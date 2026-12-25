@@ -183,8 +183,8 @@ Use a local disk or a block volume attached to one host at a time. Network file 
 a second engine can open the same directory, and the first one can write to it when it
 comes back. In 1 of 8 simulated runs over NFS that destroyed the data.
 
-On a local volume (ext4), 363 simulated power cuts lost no acknowledged commit and left nothing
-half done. 300 of them (2026-12-25) hit writes, deletes, index changes, checkpoints, bulk loads,
+On a local volume (ext4), more than 900 simulated power cuts lost no acknowledged commit and left nothing
+half done. Most of them (2026-12-25) hit writes, deletes, index changes, checkpoints, bulk loads,
 `CREATE` and `DROP DATABASE`, `CALL { } IN TRANSACTIONS` and vector index builds. The same test
 with syncs turned off lost data at the first cut, so it does notice. It assumes a disk that keeps
 what it says it synced.
