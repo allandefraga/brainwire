@@ -17,6 +17,10 @@
   stores of earlier versions open as they are. An id saved by a restricted reader under an earlier
   version no longer matches: use `entity_id`. See
   [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **Virtual graphs: `sources` of a relationship also count when it lives in its node's own table.**
+  A relationship or link kept in a column of the node's table now follows its own `sources` for a
+  reader with a `table_scope`, as one in a table of its own did. See
+  [the table axis](docs/guides/virtual-acl.md#the-table-axis).
 - **Bulk load: a repeated node row without `acl` keeps the node's permission.** The last row decided
   it before, so a row that only changed properties left the node without one. See
   [bulk load](docs/online-bulk-load.md#keys-that-come-more-than-once).

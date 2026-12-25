@@ -1902,14 +1902,18 @@ impl<'a> Cx<'a> {
             .collect();
         let mut filter = (!instants.is_empty()).then(|| fold(BinOp::And, true, instants));
         // H2: relationships from a table the reader may not read are none.
-        if let (true, Some(sources), Some(v)) =
-            (self.acl_on(), &e.sources, self.opts.visibility.as_ref())
-        {
-            if !v.reads_tables(sources) {
-                filter = Some(SqlExpr::Bool(false));
-            }
+        if self.edge_blocked(e) {
+            filter = Some(SqlExpr::Bool(false));
         }
         self.source_ref(&e.table, cached, alias, filter)
+    }
+
+    /// The reader may read none of the tables the relationship declares.
+    fn edge_blocked(&self, e: &EdgeTable) -> bool {
+        match (self.acl_on(), &e.sources, &self.opts.visibility) {
+            (true, Some(sources), Some(v)) => !v.reads_tables(sources),
+            _ => false,
+        }
     }
 
     /// A vertex table reference. Under the filter it keeps only visible rows, so every join,
@@ -2461,6 +2465,7 @@ impl<'a> Cx<'a> {
                     && near_norm.is_none()
                     // A label the reader cannot see is an empty stand-in of the node's columns.
                     && self.label_visible(nodes[i]) != Some(false)
+                    && !self.edge_blocked(e)
                     && (self.opts.cache.is_none() || self.opts.uncached.contains(&e.table))
                     // A warehouse reads the self-join as one grouped statement (`pushdown`);
                     // a single scan of the row would fetch every row to aggregate locally.

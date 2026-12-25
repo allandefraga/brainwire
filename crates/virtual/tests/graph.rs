@@ -2798,6 +2798,48 @@ fn an_edge_table_from_a_blocked_table_reads_nothing() {
     );
 }
 
+/// The same for a relationship kept in a column of its node's own table, which is read without a
+/// join: the node stays, the relationship goes.
+#[test]
+fn a_relationship_in_its_nodes_own_table_is_judged_by_its_own_sources() {
+    let setup = "CREATE TABLE cities(id INTEGER, acl VARCHAR[]);
+        INSERT INTO cities VALUES (1, ['user:a']);
+        CREATE TABLE people(id INTEGER, city INTEGER, acl VARCHAR[]);
+        INSERT INTO people VALUES (1, 1, ['user:a']), (2, NULL, ['user:a']);";
+    let json = r#"{"version":"1","source":{"kind":"duckdb","path":"PATH"},"governed":true,
+        "nodes":[{"label":"City","table":"cities","key":["id"],
+                  "acl":{"allow":"acl","sources":{"const":["crm.cities"]}}},
+                 {"label":"Person","table":"people","key":["id"],
+                  "acl":{"allow":"acl","sources":{"const":["crm.people"]}}}],
+        "edges":[{"type":"LIVES","table":"people","key":["id"],"sources":["hr.homes"],
+                  "source":{"label":"Person","columns":["id"]},
+                  "target":{"label":"City","columns":["city"]}}]}"#;
+    let d = tempfile::tempdir().unwrap();
+    let g = graph_in(d.path(), setup, json);
+    let ask = |blocked: &str, q: &str| {
+        let v = ReadVisibility {
+            table_scope: Some(brainwire_core::acl::TableScope {
+                names: vec![blocked.into()],
+                allow: false,
+            }),
+            ..vis(&["user:a"], None)
+        };
+        count(&g, &v, q)
+    };
+    for (q, linked) in [
+        ("MATCH (:Person)-[r:LIVES]->(:City) RETURN count(r)", 1),
+        ("MATCH (:City)<-[r]-(:Person) RETURN count(r)", 1),
+        (
+            "MATCH (p:Person) OPTIONAL MATCH (p)-[:LIVES]->(c) RETURN count(c)",
+            1,
+        ),
+    ] {
+        assert_eq!(ask("other.table", q), linked, "{q}");
+        assert_eq!(ask("hr.homes", q), 0, "{q}");
+    }
+    assert_eq!(ask("hr.homes", "MATCH (p:Person) RETURN count(p)"), 2);
+}
+
 #[test]
 fn explicit_deny_hides_nodes_and_relationships_even_on_open_connectors() {
     let dir = tempfile::tempdir().unwrap();
