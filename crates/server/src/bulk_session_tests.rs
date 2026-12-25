@@ -1032,3 +1032,46 @@ fn the_documented_repair_leaves_one_relationship_per_merge_key() {
     }
     ok(&mut admin, "default", again, &[]);
 }
+
+/// A load decides who sees its rows, for a reader that already asked too: a key sent again without
+/// an `acl` keeps the one it had, and the same key loaded again for other readers is theirs only.
+#[test]
+fn a_loaded_node_keeps_its_permission_and_a_second_load_replaces_it() {
+    let fx = fixture(|_| {});
+    let mut admin = engine(&fx);
+    let mut ann = reader(&fx, "default", "ann");
+    let mut bo = reader(&fx, "default", "bo");
+    let count = "MATCH (p:Person) RETURN count(p)";
+    let mut sees = || {
+        [&mut ann, &mut bo].map(|e| match ok(e, "default", count, &[])[0][0] {
+            PackValue::Int(n) => n,
+            ref other => panic!("{other:?}"),
+        })
+    };
+    for (who, expected) in [("ann", [2, 0]), ("bo", [0, 2])] {
+        assert_eq!(sees(), [0, 0]);
+        let session = begin(&mut admin, "default", &["Person"], &[]).unwrap();
+        let repeated = |row| match row {
+            PackValue::Map(mut m) => {
+                m.push(("repeated".into(), PackValue::Bool(true)));
+                PackValue::Map(m)
+            }
+            other => other,
+        };
+        let rows = vec![
+            repeated(person("p1", "Ann", 1, Some(who))),
+            repeated(person("p1", "Anna", 2, None)),
+            person("p2", "Bo", 3, Some(who)),
+        ];
+        nodes(&mut admin, "default", &session, "Person", rows);
+        assert_eq!(sees(), [0, 0]);
+        publish(&mut admin, "default", &session).unwrap();
+        assert_eq!(sees(), expected, "{who}");
+        ok(
+            &mut admin,
+            "default",
+            "MATCH (p:Person) DETACH DELETE p",
+            &[],
+        );
+    }
+}

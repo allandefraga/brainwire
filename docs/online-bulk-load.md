@@ -24,7 +24,9 @@ writes.
 An edge whose end node does not exist is skipped, as the transactional path
 does. `missing` counts them and `missingIndex` lists their positions in the
 `rows` of that call (from 0). A row must carry every property it will have
-(`null` removes one), because a repeated key merges like consecutive writes.
+(`null` removes one), because a repeated key merges like consecutive writes: a later
+`acl` replaces the earlier one, and a row without `acl` leaves the node's permission as
+the rows before it set it.
 
 Relationship types with and without a merge key both load. A type without one
 holds a single relationship per pair of end nodes, as `MERGE (a)-[r:T]->(b)

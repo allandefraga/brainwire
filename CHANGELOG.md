@@ -17,6 +17,9 @@
   stores of earlier versions open as they are. An id saved by a restricted reader under an earlier
   version no longer matches: use `entity_id`. See
   [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **Bulk load: a repeated node row without `acl` keeps the node's permission.** The last row decided
+  it before, so a row that only changed properties left the node without one. See
+  [bulk load](docs/online-bulk-load.md#keys-that-come-more-than-once).
 - **Logins and the TLS certificate change without a restart.** The server reads the policy and
   certificate files again every 5 seconds. A login that was removed, or lost a grant, ends its open
   connections and their transactions; the others notice nothing. A broken file changes nothing. See

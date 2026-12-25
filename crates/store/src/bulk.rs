@@ -1599,7 +1599,10 @@ impl BulkLoader {
                 let (acl, delta) = rest
                     .split_at_checked(len.saturating_sub(1))
                     .ok_or_else(bad)?;
-                node.acl = (len > 0).then(|| acl.to_vec());
+                // A row without one leaves the ACL of the rows before it, as `merge_node` does.
+                if len > 0 {
+                    node.acl = Some(acl.to_vec());
+                }
                 node.row.schema_version = shared.catalog.version;
                 let delta = decode_row(delta).map_err(StoreError::from)?.extra;
                 apply_props(&mut node.row, &of(identity)?.1.columns, &delta);
@@ -1694,8 +1697,8 @@ mod tests {
     use super::*;
     use crate::db::{Resources, StoreConfig, COLUMN_FAMILIES};
     use crate::graph::{
-        check_invariants, clear_node_acl, detach_delete, find_typed_entity_id, merge_edge,
-        merge_keyed_edge, merge_node, set_node_acl,
+        check_invariants, detach_delete, find_typed_entity_id, merge_edge, merge_keyed_edge,
+        merge_node, set_node_acl,
     };
     use crate::txn::{Cf, Txn};
     use brainwire_core::schema::GraphMapping;
@@ -1786,7 +1789,7 @@ mod tests {
                 Some(acl("c")),
             ),
             ("City", "c1", props(&[("title", s("Rio"))]), None),
-            // A repeated key: the last row wins, its ACL cleared and its index entries moved.
+            // A repeated key: the last row wins, its ACL stays and its index entries move.
             ("Person", "p3", person(s("Cyd"), Value::Null, &[]), None),
             (
                 "City",
@@ -1843,9 +1846,8 @@ mod tests {
             let mut txn = db.begin();
             for (label, key, p, a) in chunk {
                 let id = merge_node(&mut txn, catalog, label, key, p).unwrap();
-                match a {
-                    Some(a) => set_node_acl(&mut txn, id, a).unwrap(),
-                    None => clear_node_acl(&mut txn, id).unwrap(),
+                if let Some(a) = a {
+                    set_node_acl(&mut txn, id, a).unwrap();
                 }
             }
             txn.commit().unwrap();
@@ -2611,9 +2613,8 @@ mod tests {
                 let mut txn = txn_db.begin();
                 for (label, key, p, acl) in chunk {
                     let id = merge_node(&mut txn, &catalog, label, key, p).unwrap();
-                    match acl {
-                        Some(acl) => set_node_acl(&mut txn, id, acl).unwrap(),
-                        None => clear_node_acl(&mut txn, id).unwrap(),
+                    if let Some(acl) = acl {
+                        set_node_acl(&mut txn, id, acl).unwrap();
                     }
                 }
                 txn.commit().unwrap();
@@ -2834,8 +2835,7 @@ mod tests {
             ids.insert(key, id);
         }
         for i in (0..PEOPLE).step_by(7) {
-            let id = merge_node(&mut txn, catalog, "Person", &person(i).0, &change(i)).unwrap();
-            clear_node_acl(&mut txn, id).unwrap();
+            merge_node(&mut txn, catalog, "Person", &person(i).0, &change(i)).unwrap();
         }
         let ty = catalog.node_type("City").unwrap().id;
         for i in 0..3 * PEOPLE {
