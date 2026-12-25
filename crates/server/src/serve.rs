@@ -1,16 +1,15 @@
 //! Durable Bolt entry point for the named database registry.
 
-use brainwire_bolt::auth::{AuthMode, AuthPolicy};
+use brainwire_bolt::auth::AuthMode;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 use crate::config;
+use crate::credentials::Credentials;
 use crate::databases::Databases;
 use crate::disk_reserve;
 use crate::engine::DbEngine;
@@ -19,6 +18,7 @@ pub fn run(
     explicit_config: Option<&Path>,
     cluster_config: Option<&Path>,
     allow_unauthenticated_remote: bool,
+    refuse_empty: bool,
 ) -> Result<(), String> {
     let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"))?;
     let implicit = config::find_file(&cwd);
@@ -32,7 +32,7 @@ pub fn run(
     if let Some(warning) = config::small_memory_warning(&loaded) {
         eprintln!("{warning}");
     }
-    let tls = tls_acceptor(&loaded.config.server)?;
+    let mut credentials = Credentials::load(&loaded.config.server)?;
     let memory_pressure = crate::memory_pressure::PressureGuard::shared();
     eprintln!(
         "memory pressure admission: {:?} {:?} (sampled cgroup usage; not an RSS ceiling)",
@@ -45,24 +45,7 @@ pub fn run(
     if cluster_config.is_some() && loaded.config.server.request_ledger {
         return Err("experimental request ledger is standalone only".into());
     }
-    let auth = match &loaded.config.server.auth_file {
-        None => {
-            eprintln!("warning: development mode, Bolt authentication is disabled; use an isolated network");
-            AuthMode::AllowAll
-        }
-        Some(path) => {
-            let file =
-                std::fs::File::open(path).map_err(|_| "cannot open authentication policy file")?;
-            let mut bytes = Vec::new();
-            file.take(1_048_577)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "cannot read authentication policy file")?;
-            let policy =
-                AuthPolicy::from_json(&bytes).map_err(|_| "invalid authentication policy file")?;
-            AuthMode::Required(Arc::new(policy))
-        }
-    };
-    let protected = matches!(auth, AuthMode::Required(_));
+    let protected = matches!(credentials.auth, AuthMode::Required(_));
     let max_message = usize::try_from(loaded.config.server.max_message.0)
         .map_err(|_| "server.max_message exceeds platform address size")?;
     let max_decoded_message = usize::try_from(loaded.config.server.max_decoded_message.0)
@@ -84,6 +67,11 @@ pub fn run(
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         validate_listener_security(address, protected, allow_unauthenticated_remote)?;
         let data_dir = &loaded.config.server.data_dir;
+        if refuse_empty {
+            has_default(data_dir, &loaded.config.server.default_database)?;
+        }
+        credentials.watch()?;
+        let Credentials { auth, tls, .. } = credentials;
         // Unknown on other systems: neither released nor kept.
         let free_bytes = || brainwire_store::db::volume_bytes(data_dir).map(|(free, _)| free);
         disk_reserve::release(data_dir, free_bytes());
@@ -271,43 +259,17 @@ fn warm_up(databases: &Databases) {
         .spawn(read);
 }
 
-fn tls_acceptor(server: &config::ServerSection) -> Result<Option<TlsAcceptor>, String> {
-    use rustls::pki_types::pem::{self, PemObject};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let Some(cert_path) = &server.tls_cert_file else {
-        return Ok(None);
-    };
-    let key_path = server
-        .tls_key_file
-        .as_ref()
-        .ok_or("missing Bolt TLS private key file")?;
-    let mut cert_pem =
-        config::read_tls_pem(cert_path).map_err(|e| format!("Bolt TLS certificate file: {e}"))?;
-    let certs = CertificateDer::pem_reader_iter(&mut cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| "invalid Bolt TLS certificate PEM")?;
-    if certs.is_empty()
-        || certs
-            .iter()
-            .any(|cert| rustls::server::ParsedCertificate::try_from(cert).is_err())
-    {
-        return Err("invalid Bolt TLS certificate chain".into());
+/// `--refuse-empty`: a disk that lost its graphs, or was not mounted, would otherwise be served
+/// as a new, empty database that looks healthy.
+fn has_default(data_dir: &Path, name: &str) -> Result<(), String> {
+    if data_dir.join(name).join("CURRENT").is_file() {
+        return Ok(());
     }
-    let mut key_pem =
-        config::read_tls_pem(key_path).map_err(|e| format!("Bolt TLS private key file: {e}"))?;
-    let key = PrivateKeyDer::from_pem_reader(&mut key_pem).map_err(|e| match e {
-        pem::Error::NoItemsFound => "missing Bolt TLS private key in PEM",
-        _ => "invalid Bolt TLS private key PEM",
-    })?;
-    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+    Err(format!(
+        "refusing to start: {} holds no graph named {name}. Check that the data disk is mounted, \
+         restore a backup, or start once without --refuse-empty to create it",
+        data_dir.display()
     ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "invalid Bolt TLS protocol configuration")?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|_| "invalid Bolt TLS certificate chain or mismatched private key")?;
-    Ok(Some(TlsAcceptor::from(Arc::new(tls))))
 }
 
 /// Engine worker threads release their store handles after their sessions

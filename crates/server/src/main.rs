@@ -6,6 +6,7 @@ mod bulk_session;
 mod client_auth;
 mod cluster;
 mod config;
+mod credentials;
 mod cypher;
 mod databases;
 mod disk_reserve;
@@ -66,6 +67,10 @@ enum Commands {
         /// Allow unauthenticated non-loopback serving on isolated development networks only.
         #[arg(long)]
         allow_unauthenticated_remote: bool,
+        /// Do not start when the data directory has no default graph, instead of creating an
+        /// empty one: for a server that already holds data.
+        #[arg(long, conflicts_with = "cluster_config")]
+        refuse_empty: bool,
     },
     /// Administer an authenticated private consensus endpoint.
     Cluster {
@@ -180,6 +185,8 @@ enum AuthCommands {
     Init {
         #[arg(long)]
         directory: PathBuf,
+        /// The graph to grant, or `prefix*` for every graph whose name begins so, also those
+        /// made later. With a prefix the health login reads the graph `default` alone.
         #[arg(long, default_value = "default")]
         graph: String,
     },
@@ -497,6 +504,7 @@ fn main() {
             config,
             cluster_config,
             allow_unauthenticated_remote,
+            refuse_empty,
         } => {
             if open_files < 65_536 {
                 eprintln!("warning: this process may keep {open_files} files open, enough for about {} graphs; raise the limit (ulimit -n, LimitNOFILE, --ulimit nofile)", open_files / 20);
@@ -505,6 +513,7 @@ fn main() {
                 config.as_deref(),
                 cluster_config.as_deref(),
                 allow_unauthenticated_remote,
+                refuse_empty,
             )
         }
         Commands::Cluster {

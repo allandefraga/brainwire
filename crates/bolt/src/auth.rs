@@ -1,6 +1,12 @@
 //! Service-token authentication policy for protected Bolt sessions.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, PoisonError, RwLock,
+    },
+};
 
 use serde::{
     de::{Error, MapAccess, Visitor},
@@ -71,12 +77,29 @@ pub enum AuthError {
 }
 
 // Verifiers deliberately do not implement Debug or expose their digest.
+#[derive(PartialEq, Eq)]
 struct Verifier {
     principal: Principal,
     digest: [u8; 32],
 }
+
+/// Who may log in, and to what. [`AuthPolicy::replace`] changes it under open sessions.
 pub struct AuthPolicy {
-    principals: Vec<Verifier>,
+    principals: RwLock<Arc<Vec<Arc<Verifier>>>>,
+    /// Grows after each replacement, so a session looks its login up only then.
+    version: AtomicU64,
+}
+
+/// What a session logged in with, to notice when the policy no longer says the same.
+pub(crate) struct Login {
+    verifier: Arc<Verifier>,
+    version: u64,
+}
+
+impl Login {
+    pub(crate) fn principal(&self) -> Principal {
+        self.verifier.principal.clone()
+    }
 }
 
 #[derive(Deserialize)]
@@ -173,7 +196,7 @@ impl AuthPolicy {
         // declares no `node_visibility` would read everything by omission. Fail closed: it must
         // declare one (`{"allow_all":true}` for a full reader) or `legacy_unrestricted`.
         let delegating = file.principals.iter().any(|p| p.visibility_delegate);
-        let mut principals = Vec::<Verifier>::new();
+        let mut principals = Vec::<Arc<Verifier>>::new();
         for entry in file.principals {
             let reader = !entry.instance_admin
                 && !entry.visibility_delegate
@@ -201,7 +224,7 @@ impl AuthPolicy {
                 return Err(AuthError::InvalidPolicy);
             }
             let digest = decode_hash(&entry.token_sha256).ok_or(AuthError::InvalidPolicy)?;
-            principals.push(Verifier {
+            principals.push(Arc::new(Verifier {
                 principal: Principal {
                     id: entry.id,
                     graphs: entry.graphs,
@@ -210,12 +233,53 @@ impl AuthPolicy {
                     visibility_delegate: entry.visibility_delegate,
                 },
                 digest,
-            });
+            }));
         }
-        Ok(Self { principals })
+        Ok(Self {
+            principals: RwLock::new(Arc::new(principals)),
+            version: AtomicU64::new(0),
+        })
+    }
+
+    /// Put `next` in force: for new logins at once, for an open session at its next request.
+    pub fn replace(&self, next: AuthPolicy) {
+        let next = next
+            .principals
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        *self
+            .principals
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = next;
+        // After the list: who reads the new version also reads the new list.
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn principals(&self) -> Arc<Vec<Arc<Verifier>>> {
+        Arc::clone(
+            &self
+                .principals
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Whether the policy still says about `login` exactly what it said when it logged in:
+    /// the same token, graphs, administration and visibility.
+    pub(crate) fn holds(&self, login: &mut Login) -> bool {
+        let version = self.version.load(Ordering::Acquire);
+        if version == login.version {
+            return true;
+        }
+        login.version = version;
+        self.principals().contains(&login.verifier)
     }
 
     pub fn authenticate(&self, auth: &PackValue) -> Result<Principal, AuthError> {
+        self.login(auth).map(|login| login.principal())
+    }
+
+    pub(crate) fn login(&self, auth: &PackValue) -> Result<Login, AuthError> {
         let PackValue::Map(fields) = auth else {
             return Err(AuthError::AuthenticationFailed);
         };
@@ -244,12 +308,18 @@ impl AuthPolicy {
             return Err(AuthError::AuthenticationFailed);
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let verifier = self.principals.iter().find(|v| v.principal.id == id);
+        // Before the list: a replacement in between only makes the session look again.
+        let version = self.version.load(Ordering::Acquire);
+        let principals = self.principals();
+        let verifier = principals.iter().find(|v| v.principal.id == id);
         // Unknown identities still perform the digest comparison; no verifier is returned.
         let expected = verifier.map(|v| &v.digest).unwrap_or(&[0; 32]);
         let matches = bool::from(digest.ct_eq(expected));
         match verifier {
-            Some(v) if matches => Ok(v.principal.clone()),
+            Some(v) if matches => Ok(Login {
+                verifier: Arc::clone(v),
+                version,
+            }),
             _ => Err(AuthError::AuthenticationFailed),
         }
     }
@@ -288,7 +358,7 @@ mod tests {
             )
         };
         let policy_ok = policy(r#"{"bank_*":"read","bank_1*":"write","bank_13":"read"}"#).unwrap();
-        let principal = &policy_ok.principals[0].principal;
+        let principal = &policy_ok.principals()[0].principal;
         for (graph, access) in [
             ("bank_2", Some(GraphAccess::Read)),
             ("bank_1", Some(GraphAccess::Write)),

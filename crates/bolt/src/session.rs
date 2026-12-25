@@ -511,6 +511,8 @@ pub struct Session<E: QueryEngine> {
     /// connected to, or else the socket's own.
     address: Option<String>,
     auth: AuthMode,
+    /// What this session logged in with; `None` before LOGON, after LOGOFF, without a policy.
+    login: Option<crate::auth::Login>,
 }
 
 fn milliseconds(time: std::time::Duration) -> PackValue {
@@ -583,6 +585,7 @@ impl<E: QueryEngine> Session<E> {
             logged_off: false,
             address: None,
             auth,
+            login: None,
         }
     }
 
@@ -694,6 +697,7 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn revoke(&mut self) -> Result<(), EngineError> {
+        self.login = None;
         let cleanup = self.cleanup();
         // Revoke even if abort fails; the connection will close in that case.
         let revoke = self.engine.set_access(AccessContext::Unauthenticated);
@@ -707,8 +711,12 @@ impl<E: QueryEngine> Session<E> {
                 eprintln!("warning: unauthenticated Bolt session (no server.auth_file): development mode only");
                 AccessContext::Unrestricted
             }
-            AuthMode::Required(policy) => match policy.authenticate(auth) {
-                Ok(principal) => AccessContext::Authenticated(principal),
+            AuthMode::Required(policy) => match policy.login(auth) {
+                Ok(login) => {
+                    let principal = login.principal();
+                    self.login = Some(login);
+                    AccessContext::Authenticated(principal)
+                }
                 Err(_) => {
                     let _ = self.revoke();
                     self.state = State::Defunct;
@@ -1090,8 +1098,26 @@ impl<E: QueryEngine> Session<E> {
         }
     }
 
+    /// Whether the policy this session logged in under changed what it says about it.
+    fn login_expired(&mut self) -> bool {
+        match (&self.auth, &mut self.login) {
+            (AuthMode::Required(policy), Some(login)) => !policy.holds(login),
+            _ => false,
+        }
+    }
+
     fn handle_inner(&mut self, req: Request) -> Vec<Response> {
         use State::*;
+        if self.state != Defunct && !matches!(req, Request::Goodbye) && self.login_expired() {
+            // The open transaction goes with the login. Drivers drop the connection on this
+            // code and log in again, which gets a principal that is still there its new grants.
+            let _ = self.revoke();
+            self.state = Defunct;
+            return vec![Response::Failure {
+                code: "Neo.ClientError.Security.AuthorizationExpired".into(),
+                message: "the login of this session changed or was removed; log in again".into(),
+            }];
+        }
         match (self.state, req) {
             (Defunct, _) => vec![],
             (_, Request::Goodbye) => {
@@ -2289,6 +2315,70 @@ mod protected_tests {
             params: empty(),
             extra: empty(),
         }
+    }
+
+    #[test]
+    fn a_replaced_policy_ends_the_sessions_whose_login_changed_and_no_other() {
+        const DIGEST: &str = "a8ae6e6ee929abea3afcfc5258c8ccd6f85273e0d4626d26c7279f3250f77c8e";
+        let parse = |entries: &str| {
+            AuthPolicy::from_json(format!(r#"{{"principals":[{entries}]}}"#).as_bytes()).unwrap()
+        };
+        let reader = |digest: &str, access: &str| {
+            format!(
+                r#"{{"id":"reader","token_sha256":"{digest}","graphs":{{"tickets":"{access}"}},"instance_admin":false}}"#
+            )
+        };
+        let other = format!(
+            r#"{{"id":"other","token_sha256":"{}","graphs":{{"*":"read"}},"instance_admin":false}}"#,
+            "0".repeat(64)
+        );
+        let same = reader(DIGEST, "read");
+        let policy = Arc::new(parse(&same));
+        let (mut session, trace) = session(AuthMode::Required(policy.clone()));
+        login(&mut session);
+        session.handle(Request::Begin { extra: empty() });
+        // Someone else's login arrives: the open transaction goes on.
+        policy.replace(parse(&format!("{same},{other}")));
+        assert!(matches!(session.handle(run())[0], Response::Success(_)));
+        for changed in [
+            reader(DIGEST, "write"),
+            reader(&"1".repeat(64), "read"),
+            other.clone(),
+        ] {
+            policy.replace(parse(&same));
+            let (mut session, trace) = self::session(AuthMode::Required(policy.clone()));
+            login(&mut session);
+            session.handle(Request::Begin { extra: empty() });
+            session.handle(run());
+            policy.replace(parse(&changed));
+            // Not even the rows already made are given out, and nothing is committed.
+            let answer = session.handle(Request::Pull { extra: empty() });
+            assert!(
+                matches!(&answer[..], [Response::Failure { code, .. }]
+                    if code == "Neo.ClientError.Security.AuthorizationExpired"),
+                "{changed}"
+            );
+            assert_eq!(session.state(), State::Defunct);
+            assert!(session.handle(Request::Commit).is_empty());
+            let trace = trace.lock().unwrap();
+            assert_eq!(trace.access.last(), Some(&AccessContext::Unauthenticated));
+            assert!(trace.events.contains(&"abort") && !trace.events.contains(&"commit"));
+        }
+        assert!(!trace.lock().unwrap().events.contains(&"abort"));
+        // A logged-off session has no login to lose; its next LOGON meets the policy in force.
+        policy.replace(parse(&same));
+        let (mut session, _) = self::session(AuthMode::Required(policy.clone()));
+        login(&mut session);
+        session.handle(Request::Logoff);
+        policy.replace(parse(&other));
+        assert!(matches!(
+            session.handle(Request::Reset)[0],
+            Response::Success(_)
+        ));
+        assert!(
+            matches!(&session.handle(Request::Logon { auth: credentials() })[0],
+            Response::Failure { code, .. } if code == "Neo.ClientError.Security.Unauthorized")
+        );
     }
 
     #[test]

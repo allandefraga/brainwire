@@ -96,15 +96,25 @@ def run(binary):
             return command(settings, "probe", "--address", address, "--mode", mode,
                            "--timeout-ms", str(timeout))
 
-        def start_server(settings):
+        def start_server(settings, *arguments):
             with (root / "server.log").open("ab") as log:
                 return subprocess.Popen(
-                    [binary, "serve"], env=settings, cwd=root, stdout=subprocess.DEVNULL,
+                    [binary, "serve", *arguments], env=settings, cwd=root, stdout=subprocess.DEVNULL,
                     stderr=log,
                 )
 
         def log_tail():
             return (root / "server.log").read_text(errors="replace")[-2000:]
+
+        def replace(name, content, message):
+            """Replace a file the running server watches and wait until it says so."""
+            said = (root / "server.log").read_text(errors="replace").count(message)
+            (root / f"{name}.new").write_bytes(content)
+            (root / f"{name}.new").replace(root / name)
+            deadline = time.monotonic() + 15
+            while (root / "server.log").read_text(errors="replace").count(message) == said:
+                assert time.monotonic() < deadline, f"no {message!r}:\n{log_tail()}"
+                time.sleep(.1)
 
         def wait_for_handshake(server, settings, timeout=8):
             deadline = time.monotonic() + timeout
@@ -234,7 +244,13 @@ def run(binary):
         finally:
             stop_server(server)
 
-        server = start_server(tls_env)
+        empty = env | {"BRAINWIRE_SERVER_DATA_DIR": str(root / "unmounted")}
+        refused = subprocess.run([binary, "serve", "--refuse-empty"], env=empty, cwd=root,
+                                 timeout=4, capture_output=True, text=True)
+        assert refused.returncode != 0 and "no graph named default" in refused.stderr, refused.stderr
+        assert not (root / "unmounted").exists(), "a refused start created a store"
+
+        server = start_server(tls_env, "--refuse-empty")
         try:
             wait_for_handshake(server, client_tls)
             with open_python() as graph:
@@ -242,6 +258,52 @@ def run(binary):
                     "MATCH (c:Customer {entity_id: 'tls-committed'}) RETURN c.name AS name"
                 )
                 assert result == [{"name": "TLS canary"}], result
+
+            # The certificate and the logins change under the open connections.
+            with open_python() as reader, open_python(principal="writer") as writer:
+                one = "RETURN 1 AS ok"
+                assert reader.run_cypher(one) == writer.run_cypher(one) == [{"ok": 1}]
+                good = Path(cert).read_bytes()
+                replace("server.crt", (root / "wrong-san.crt").read_bytes(), "certificate reloaded")
+                expect_python_certificate_error()
+                assert reader.run_cypher(one) == [{"ok": 1}], "an open connection was dropped"
+                replace("server.crt", good[:100], "Bolt TLS certificate not reloaded")
+                replace("server.crt", good, "certificate reloaded")
+
+                whole = json.dumps(policy).encode()
+                replace("policy.json", whole[:-20], "authentication policy not reloaded")
+                assert probe("live", read_client_tls).returncode == 0
+                with writer.driver.session(database="default") as session:
+                    transaction = session.begin_transaction()
+                    transaction.run("CREATE (:Customer {entity_id: 'revoked'})").consume()
+                    rest = [p for p in policy["principals"] if p["id"] != "writer"]
+                    replace("policy.json", json.dumps({"principals": rest}).encode(),
+                            "authentication policy reloaded")
+                    try:
+                        transaction.commit()
+                    except Neo4jError as error:
+                        assert error.code.endswith("Security.AuthorizationExpired"), error.code
+                    else:
+                        raise AssertionError("a removed login committed")
+                try:
+                    writer.run_cypher(one)
+                except Neo4jError as error:
+                    assert error.code.endswith("Security.Unauthorized"), error.code
+                else:
+                    raise AssertionError("a removed login came back")
+                find = "MATCH (c:Customer {entity_id: 'revoked'}) RETURN c.entity_id AS id"
+                assert reader.run_cypher(find) == [], "the transaction of a removed login stayed"
+
+                for principal in rest:
+                    if principal["id"] == "reader":
+                        principal["graphs"]["default"] = "write"
+                replace("policy.json", json.dumps({"principals": rest}).encode(),
+                        "authentication policy reloaded")
+                try:  # the old connection is told once, and the driver opens another
+                    reader.run_cypher(one)
+                except Neo4jError as error:
+                    assert error.code.endswith("Security.AuthorizationExpired"), error.code
+                reader.run_cypher("CREATE (:Customer {entity_id: 'granted'})")
         finally:
             stop_server(server)
 
@@ -268,7 +330,8 @@ def run(binary):
             assert probe("handshake", client_tls).returncode != 0
         finally:
             stop_server(server)
-    print("PASS: TLS-only Bolt, Python/agent CLI/probe/TUI verification, auth, restart, connection cap and drain")
+    print("PASS: TLS-only Bolt, Python/agent CLI/probe/TUI verification, auth, restart, connection cap, drain, "
+          "logins and certificate replaced while serving, refusal of an empty disk")
 
 
 if __name__ == "__main__":
