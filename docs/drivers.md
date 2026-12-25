@@ -37,7 +37,8 @@ These differences were seen when the same checks ran against Neo4j 5.26 Communit
 | Points | `Point` 2D and 3D parameters and results work | Refused with `Neo.ClientError.Statement.TypeError`. | Not supported |
 | `neo4j://` routing | The table lists the cluster members | The table lists the one server, at the address the driver used. Reads and writes both go there. | By design |
 | Schema | Labels appear when written | Declare a label with `CALL db.createLabel('X')` and a relationship type with `CALL db.createRelationshipType('R','A','B')` before you write them. Every node needs `entity_id`. | By design |
-| Memory and time limits | `MemoryPoolOutOfMemoryError` (retryable); `TransactionTimedOutClientConfiguration` | `Neo.ClientError.Statement.ExecutionTimedOut`, not retryable, for both. | Different code |
+| Memory limits | `MemoryPoolOutOfMemoryError`, retryable | [Two codes](memory-defaults.md): `Neo.TransientError.General.MemoryPressure`, retryable, when the server is busy, and `Neo.ClientError.Statement.MemoryLimitExceeded`, not retryable, when one statement needs more than its limit. | Different code |
+| Time limits | `TransactionTimedOutClientConfiguration` | `Neo.ClientError.Statement.ExecutionTimedOut`, not retryable. | Different code |
 | Notifications | A cartesian product returns a notification | The list is empty. | Not supported |
 
 ## Connect
