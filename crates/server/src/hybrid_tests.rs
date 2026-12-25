@@ -2535,10 +2535,12 @@ fn capped_constant_acl_pushes_or_skips_the_scan() {
         let p = BTreeMap::new();
         let alice = readers()[1].1.clone();
         let mallory = constant_acl_readers()[3].1.clone();
+        // Only this fixture's statements: the stand-ins are shared with tests running alongside.
+        let schema = fx.schema.clone().unwrap();
         let orders_statements = |before: usize| -> Vec<String> {
             warehouse_statements(kind)[before..]
                 .iter()
-                .filter(|s| s.contains("orders"))
+                .filter(|s| s.contains(&schema) && s.contains("orders"))
                 .cloned()
                 .collect()
         };
@@ -5408,8 +5410,13 @@ fn property_rules_oracle(kind: Kind) {
     ];
     let params = corpus_params();
     let (mut diffs, mut seen) = (vec![], 0);
+    // Every policy on the file; on a warehouse, slower, two that differ in all they send.
+    let (readers, forms): (&[&[&str]], &[&str]) = match kind {
+        Kind::File => (&readers, &["block", "allow", "deny", "both"]),
+        _ => (&readers[..2], &["both"]),
+    };
     for blocked in readers {
-        for form in ["block", "allow", "deny", "both"] {
+        for &form in forms {
             let mut rules: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
             for (table, properties) in declared.iter().filter(|(t, _)| blocked.contains(t)) {
                 for p in *properties {
