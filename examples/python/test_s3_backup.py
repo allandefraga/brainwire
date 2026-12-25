@@ -341,6 +341,22 @@ class S3BackupTests(Base):
         self.assertEqual(rows[1]["problem"], "no good backup")
         self.assertEqual(s3_backup.status(S3(), "s3://example-bucket/empty"), ([], True))
 
+    def test_a_retired_graph_raises_no_alert_until_it_is_backed_up_again(self):
+        store = "s3://example-bucket/store"
+        with self.assertRaisesRegex(ValueError, "nothing to retire"):
+            s3_backup.retire(self.remote, URI)
+        self.backup()
+        for key in self.remote.keys("research/backups/"):
+            self.remote.when[key] -= timedelta(hours=30)
+        self.assertTrue(s3_backup.status(self.remote, store, max_age=24)[1])
+        s3_backup.retire(self.remote, URI)
+        rows, failed = s3_backup.status(self.remote, store, max_age=24)
+        self.assertFalse(failed)
+        self.assertTrue(rows[0]["retired"] and rows[0]["backups"] == 1)
+        self.assertTrue(s3_backup.status(self.remote, store, 24, ["research"])[1])  # named: it must have one
+        self.remote.when[ROOT + "retired"] -= timedelta(hours=40)  # a backup came after it
+        self.assertTrue(s3_backup.status(self.remote, store, max_age=24)[1])
+
     def test_listing_has_no_page_cap(self):
         for index in range(300):
             self.remote.put_object(Bucket="b", Key=f"{ROOT}objects/{index:064x}", Body=b"x")
@@ -367,7 +383,13 @@ class FakeDriver:
     def session(self, **kwargs):
         return self
 
-    def run(self, query):
+    def single(self, strict):
+        return {"mapping": '{"version": "1"}'}
+
+    def run(self, query, **parameters):
+        if "dbms.vgraph.show" in query:
+            assert parameters == {"name": "lake"}
+            return self
         assert query == "SHOW DATABASES"
         return [{"name": name} for name in self.names]
 
@@ -396,7 +418,9 @@ class BackupAllTests(Base):
             rows = s3_backup.backup_all(self.remote, "bolt://127.0.0.1:7687", "s3://example-bucket/p", self.root)
         by_graph = {row["graph"]: row for row in rows}
         self.assertIn("checkpoint refused", by_graph["broken"]["error"])
-        self.assertIn("virtual", by_graph["lake"]["skipped"])
+        self.assertTrue(by_graph["lake"]["virtual"])
+        s3_backup.restore(self.remote, "s3://example-bucket/p/lake", self.root / "restored")
+        self.assertEqual((self.root / "restored" / "mapping.json").read_text(), '{"version": "1"}')
         self.assertIn("disk full", by_graph["virtual_sales"]["error"])  # its name is no reason to skip it
         self.assertEqual(by_graph["good"]["files"], 3)
         self.assertEqual(by_graph["also"]["uploaded_files"], 3)  # objects are kept per graph

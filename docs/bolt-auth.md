@@ -181,7 +181,7 @@ bytes; uppercase/lowercase token text differs. Verifier comparison uses
 on any non-loopback address now requires a valid policy file unless the explicit
 `--allow-unauthenticated-remote` development override is set.
 
-Policies are bounded to 1MiB and 1–64 unique principals. Names use 1–128 ASCII
+Policies are bounded to 1MiB and 1–1,024 unique principals. Names use 1–128 ASCII
 letters/digits/underscores/hyphens. Graph grants are a nonempty map from a name to
 `read` or `write`. A name that ends in `*` covers every graph whose name begins so, also
 those made later: `sales_*`, or `*` for all. An exact name wins over a prefix, and a longer
@@ -206,9 +206,26 @@ LOGOFF discards queued results before revoking identity. Inside an explicit
 transaction it is refused and the transaction rolls back. After LOGOFF the
 connection takes LOGON, RESET and GOODBYE; any other request fails. RESET cannot
 restore a revoked login. Invalid or misplaced LOGON closes the
-connection. Impersonation metadata is unsupported and rejected. Token rotation
-and permission changes require replacing the policy **and restarting the server**;
-existing sessions do not hot-reload revocations. Update client secrets coherently.
+connection. Impersonation metadata is unsupported and rejected.
+
+### Change logins while the server runs
+
+The server reads the policy file again every 5 seconds. When its content changes and is
+valid, it is in force at once for new logins, and for an open connection at its next
+request:
+
+- A connection whose principal is the same, word for word, notices nothing.
+- One whose principal was removed, or has another token, other graphs or another
+  visibility, gets `Neo.ClientError.Security.AuthorizationExpired` and is closed. Its open
+  transaction is rolled back. Neo4j drivers open a new connection, which gets the new
+  grants or is refused. A query that is already running ends first.
+
+A file that is missing, half written or invalid changes nothing: the server logs a warning
+and keeps the policy it had. Write the new file beside the old one and rename it over it. In
+a container, mount the **directory** that holds the policy: a mount of the file itself goes
+on showing the old one after a rename.
+
+Update client secrets coherently.
 Python helpers read credentials when constructing a driver; recreate the driver
 or restart its process after changing the client file. Existing Python pools do
 not automatically reread it. Native probes load the file for each connection,

@@ -45,9 +45,13 @@ requires a login, `BRAINWIRE_BOLT_USER` and `BRAINWIRE_BOLT_PASSWORD`. The serve
 It backs up every graph that `SHOW DATABASES` lists, or only those named with `--graph`. For each
 graph it checkpoints, uploads, writes the manifest, removes its local checkpoint and, with
 `--keep N`, prunes. One graph failing does not stop the others. It prints one JSON line per graph
-with the bytes sent and the bytes in the backup, and exits 1 if any graph failed. A virtual graph
-has no store to copy and is skipped, with a line that says so: keep its mapping file yourself. The
-same goes for the server's configuration and access policy.
+with the bytes sent and the bytes in the backup, and exits 1 if any graph failed.
+
+A [virtual graph](virtual-graphs.md) has no store to copy: its backup is its definition, one
+`mapping.json`. Reading it takes the login of an instance admin that may read the default graph. Its data stays in the source, and
+credentials set with `dbms.vgraph.setCredentials` are never part of it. Keep the server's
+configuration, its access policy and the attachments of [hybrid graphs](hybrid-graphs.md)
+(`brainwire hgraph status` prints them) yourself.
 
 To upload a checkpoint you already made, use `upload CHECKPOINT_DIR s3://graph-backups/prod/GRAPH`.
 
@@ -62,6 +66,17 @@ backups. It exits 1 if a graph has no backup or the newest is older than `--max-
 it as the alert check. A graph that never had a backup appears only if you name it with `--graph`.
 The check reads manifests, not every object: restore into scratch storage now and then.
 
+A graph you dropped has no new backups, so the check would complain about it from then on. Say
+that it was on purpose:
+
+```sh
+python -m examples.python.s3_backup retire s3://graph-backups/prod/research
+```
+
+Its backups stay and can be restored; `status` shows it as `retired` and does not fail for it. The
+helper never decides this by itself, because a server that lost its disk also stops listing its
+graphs. When a graph of the same name is backed up again, the check counts it again.
+
 ## Restore
 
 ```sh
@@ -74,6 +89,9 @@ appears whole or not at all; an existing destination is refused. The directory h
 store, ready to be the graph under the data root. Stop the server, move it into `server.data_dir`
 under an unused name with the right owner, run `brainwire db check NAME`, then start the server
 (see [restore](checkpoints.md)).
+
+For a virtual graph the directory holds `mapping.json`: create the graph again with
+`brainwire vgraph create NAME --mapping mapping.json`, or with `CALL dbms.vgraph.create`.
 
 ## Keep the bucket small
 

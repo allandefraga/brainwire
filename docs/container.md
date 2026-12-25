@@ -201,6 +201,10 @@ name. The download is about 190 MiB.
 An image you build yourself has them only with
 `--build-arg FEATURES=virtual-duckdb`.
 
+A server whose data directory is empty creates its default graph and starts. Once a server holds
+data, add `--refuse-empty` to `serve`: if the volume is missing, or was replaced by an empty one,
+it then stops with an error instead of serving an empty database that looks healthy.
+
 One volume can hold multiple independent named graphs. Stop the server before
 creating another graph, then use the same volume and a different name:
 

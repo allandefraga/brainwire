@@ -26,7 +26,7 @@ Add `node_visibility` to a service principal in the protected auth policy:
 }
 ```
 
-Restart the server after changing the policy. Claims come only from trusted
+The running server [reads a changed policy by itself](bolt-auth.md#change-logins-while-the-server-runs). Claims come only from trusted
 server configuration, never Cypher parameters or client auth extras. This is
 static service policy, not JWT validation or dynamic per-request external application user
 delegation. Missing `node_visibility` preserves existing graph-wide service

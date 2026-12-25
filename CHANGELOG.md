@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Logins and the TLS certificate change without a restart.** The server reads the policy and
+  certificate files again every 5 seconds. A login that was removed, or lost a grant, ends its open
+  connections and their transactions; the others notice nothing. A broken file changes nothing. See
+  [change logins while the server runs](docs/bolt-auth.md#change-logins-while-the-server-runs).
+- **`serve --refuse-empty`** stops a server whose data disk is missing or empty, instead of starting
+  with an empty database.
+- **`auth init --graph '*'`** (or `prefix*`) makes an administrator of every graph, also of those
+  created later.
+- **Backups include virtual graphs**, as the definition that `CALL dbms.vgraph.show(name)` returns,
+  and `s3_backup.py retire` ends the alert for a graph that was dropped on purpose.
 - **The schema explains itself in business words.** An ontology may give each type `synonyms` and
   each property a description, and `db.schema()` and the agent tools return them. See
   [descriptions](docs/ontology-descriptions.md).

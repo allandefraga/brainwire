@@ -4,7 +4,7 @@ For a shared graph, configure the server policy and a separate read-only
 health credential with [service-token setup](bolt-auth.md). Grant the health
 principal read access to the configured default database. The base manifests
 bind to non-loopback addresses inside the container and require a policy.
-Restart Brainwire after changing the policy.
+The running server [reads a changed policy by itself](bolt-auth.md#change-logins-while-the-server-runs).
 
 The auth overlays configure service tokens for one standalone instance. Bolt
 uses plaintext unless you configure native TLS and give clients and health probes
@@ -143,7 +143,8 @@ load a token. Provision a separate owner-readable copy for that app.
 `bwcompose down` retains the volume; `down --volumes` deletes its graph data.
 On later starts, reuse the same project, runtime paths and image variable, and
 run `bwcompose up --no-build --wait --wait-timeout 900`; do not regenerate tokens.
-Changing the policy requires a coordinated server restart and client refresh.
+A Compose file secret mounts the file itself: after replacing it by a rename, recreate the
+container so that it sees the new one. Refresh clients whose token changed.
 Back up and verify the volume before upgrades.
 
 Docker Desktop on macOS and rootless/remapped Linux use different host-file
@@ -175,7 +176,7 @@ manager consensus does not replicate Brainwire graph writes. Swarm's secret
 transport/storage protections do not encrypt application Bolt traffic.
 [Docker Swarm secrets](https://docs.docker.com/engine/swarm/secrets/).
 
-Versioned secret names and a controlled service restart are needed for rotation;
+A Swarm secret never changes: rotation takes a new secret name and a service update;
 do not update a client token without making the server load its matching policy.
 Keep a working health credential during the change and test readiness afterward.
 Recreate Python drivers/client processes so their cached auth tuples use the new
@@ -200,9 +201,9 @@ makes it readable to the non-root process. Missing Secret/keys block mounting;
 invalid policy content fails server startup. The inherited readiness check uses
 the mounted health credential and reads the default graph.
 
-Projected Secret files update eventually; Kubernetes does not automatically
-restart Brainwire or reload its policy when a Secret changes. Coordinate a rollout
-and verify old credentials are rejected afterward. Recreate Python drivers/client
+Kubernetes updates the projected files some time after a Secret changes (a minute or two),
+and the running server then loads the policy by itself, with no rollout. Its log says
+`authentication policy reloaded`; verify that old credentials are rejected. Recreate Python drivers/client
 processes when their credentials change. This mount uses no subPath.
 [Kubernetes Secret behavior](https://kubernetes.io/docs/concepts/configuration/secret/).
 

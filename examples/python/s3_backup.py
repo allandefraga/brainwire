@@ -3,6 +3,7 @@
     s3_backup.py backup --uri bolt://host:7687 --checkpoint-root DIR s3://bucket/prefix [--keep N]
     s3_backup.py upload CHECKPOINT_DIR s3://bucket/prefix/GRAPH
     s3_backup.py status s3://bucket/prefix [--max-age HOURS]
+    s3_backup.py retire s3://bucket/prefix/GRAPH
     s3_backup.py restore s3://bucket/prefix/GRAPH LOCAL_DIR [--backup ID]
     s3_backup.py prune s3://bucket/prefix/GRAPH --keep N [--dry-run]
 
@@ -24,6 +25,7 @@ from pathlib import Path
 import secrets
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -36,7 +38,8 @@ MAX_MANIFEST = 256 << 20
 STALE_LOCK = timedelta(hours=1)  # a live run renews its lock every RENEW seconds
 RENEW = 300
 WORKERS = 8
-OBJECTS, BACKUPS, LOCK = "objects/", "backups/", "lock"
+OBJECTS, BACKUPS, LOCK, RETIRED = "objects/", "backups/", "lock", "retired"
+MAPPING = "mapping.json"  # the only file in a backup of a virtual graph
 
 
 def location(uri, graph=False):
@@ -169,7 +172,7 @@ def parse_manifest(raw, graph=None):
                 or not isinstance(digest, str) or not old.SHA256.fullmatch(digest)):
             raise ValueError("invalid backup manifest entry")
         files[name] = (size, digest)
-    if "CURRENT" not in files:
+    if "CURRENT" not in files and set(files) != {MAPPING}:
         raise ValueError("backup manifest is missing CURRENT")
     return files
 
@@ -194,7 +197,9 @@ def upload(client, source, uri, receipt=None, lock=None):
     bucket, prefix = location(uri, graph=True)
     graph = prefix.rstrip("/").rsplit("/", 1)[-1]
     paths = list(local._files(source))
-    if source.is_symlink() or any(path.parent != source for path in paths) or not (source / "CURRENT").is_file():
+    names = [path.name for path in paths]
+    if (source.is_symlink() or any(path.parent != source for path in paths)
+            or not ("CURRENT" in names or names == [MAPPING])):
         raise ValueError(f"{source} is not a flat checkpoint directory")
     with nullcontext(lock) if lock else Lock(client, bucket, prefix) as lock:
         have = {key: size for key, (size, _) in sizes(client, bucket, prefix + OBJECTS).items()}
@@ -315,6 +320,10 @@ def status(client, uri, max_age=None, graphs=()):
             age = (now - listing[key][1]).total_seconds() / 3600
             row.update(backup=key[:-5], age_hours=round(age, 2), bytes=sum(s for s, _ in files.values()))
             break
+        ended = [when for _, when in sizes(client, bucket, gprefix + RETIRED).values()]
+        if ended and listing and graph not in graphs and max(ended) >= max(w for _, w in listing.values()):
+            rows.append({**row, "retired": True})
+            continue
         if row["backup"] is None or (max_age is not None and row["age_hours"] > max_age):
             failed = True
             row["problem"] = "no good backup" if row["backup"] is None else f"older than {max_age} hours"
@@ -322,6 +331,16 @@ def status(client, uri, max_age=None, graphs=()):
     if not rows:
         failed = True
     return rows, failed
+
+
+def retire(client, uri):
+    """Say that a graph was dropped on purpose: `status` stops asking for new backups of it."""
+    bucket, prefix = location(uri, graph=True)
+    ids = backup_ids(client, bucket, prefix)
+    if not ids:
+        raise ValueError("no backups found: nothing to retire")
+    client.put_object(Bucket=bucket, Key=prefix + RETIRED, Body=b"{}")
+    return {"graph": prefix.rstrip("/").rsplit("/", 1)[-1], "retired": True, "backups": len(ids)}
 
 
 # --- backup (online) --------------------------------------------------------
@@ -332,6 +351,22 @@ def bolt_auth():
         return user, password
     from examples.python.connection import auth_from_env
     return auth_from_env()
+
+
+def backup_mapping(client, graph, target, keep, lock):
+    """A virtual graph has no store: its definition, which the default graph gives, is the backup."""
+    try:
+        with graph.driver.session() as session:
+            found = session.run("CALL dbms.vgraph.show($name) YIELD mapping", name=graph.database).single(strict=True)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("cannot read the definition of a virtual graph (needs Brainwire 0.46 and an "
+                           f"instance admin): {exc}") from exc
+    with tempfile.TemporaryDirectory(prefix="brainwire-mapping-") as directory:
+        (Path(directory) / MAPPING).write_text(found["mapping"])
+        row = upload(client, directory, target, {"virtual": True}, lock)
+    if keep is not None:
+        prune(client, target, keep, lock=lock)
+    return {**row, "virtual": True}
 
 
 def backup_one(client, graph, target, root, keep, lock):
@@ -345,7 +380,7 @@ def backup_one(client, graph, target, root, keep, lock):
         receipt = graph.checkpoint(checkpoint.name)
     except Exception as exc:  # noqa: BLE001
         if "only catalog procedures run on a virtual graph" in str(exc):
-            return {"skipped": "virtual graph, no store to copy"}
+            return backup_mapping(client, graph, target, keep, lock)
         raise
     try:
         row = upload(client, checkpoint, target, receipt, lock)
@@ -400,6 +435,8 @@ def main(argv=None):
     cmd.add_argument("destination")
     cmd.add_argument("--max-age", type=float, help="hours; older counts as a failure")
     cmd.add_argument("--graph", action="append", default=[], help="graph that must have a backup")
+    cmd = commands.add_parser("retire", help="the graph was dropped: keep its backups, end its alert")
+    cmd.add_argument("graph_uri")
     cmd = commands.add_parser("restore", help="verify and download into a new directory")
     cmd.add_argument("graph_uri")
     cmd.add_argument("destination")
@@ -426,6 +463,7 @@ def main(argv=None):
             else:
                 failed = False
                 rows = [{"upload": lambda: upload(client, args.source, args.graph_uri),
+                         "retire": lambda: retire(client, args.graph_uri),
                          "restore": lambda: restore(client, args.graph_uri, args.destination, args.backup),
                          "prune": lambda: prune(client, args.graph_uri, args.keep, args.dry_run)}[args.command]()]
     except (ValueError, RuntimeError, OSError, BotoCoreError, ClientError) as exc:

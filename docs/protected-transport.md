@@ -24,7 +24,9 @@ The equivalent TOML options are `server.tls_cert_file` and
 `server.tls_key_file`. Set both together. The configured listener accepts TLS
 1.2 and 1.3 and starts Bolt negotiation after successful TLS setup. With no
 certificate and key configured, the listener serves plaintext. Rotate the
-certificate or key by replacing the files and restarting the server. Raft peer
+certificate or key by replacing the files: the running server reads them again every 5
+seconds and shows the new certificate to new connections; open ones go on. A certificate that
+does not match the key yet is ignored, with a warning, until both are in place. Raft peer
 TLS has its own configuration.
 
 Python's `bolt+s://` validates certificates against its trust store. For a

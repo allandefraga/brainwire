@@ -196,6 +196,7 @@ graph and a write transaction; others get `Neo.ClientError.Security.Forbidden`. 
 | `dbms.vgraph.create(name, mappingJson, {replace: true}?)` | the checks of `vgraph create`, then stores and serves it; `replace` replaces an existing one, and the graphs attaching it read the new one. With `replace`, a mapping equal to the served one is a no-op (`unchanged`) | `name, status, detail` |
 | `dbms.vgraph.drop(name)` | refused while a stored graph attaches it | `name` |
 | `dbms.vgraph.list()` | every definition | `name, kind, status, credentials, mapping_digest` |
+| `dbms.vgraph.show(name)` | the stored definition, as `create` takes it (to back it up or copy it) | `name, mapping` |
 | `dbms.vgraph.setCredentials(name, map)` | in-memory credentials ([shapes](warehouse-sources.md#credentials)) | `name, status, detail` |
 | `db.hybrid.attach(definitionJson)` | the checks of `hgraph attach`, on the session's graph; replaces its attachment set | `graph, attached` |
 | `db.hybrid.detach(vgraphName)` | removes one attached graph and its links | `graph, attached` |
