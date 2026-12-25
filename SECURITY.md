@@ -19,7 +19,7 @@ no guaranteed response or patch timeline.
 - For shared access, configure [authentication and grants](docs/bolt-auth.md),
   use [protected containers](docs/protected-containers.md) and follow the
   [encrypted transport guide](docs/protected-transport.md). Enable native Bolt TLS with a matching private key and certificate chain.
-  Clients must verify the server name. Restart the server after certificate rotation.
+  Clients must verify the server name. A renewed certificate is read without a restart.
 - Give applications only their required graph and operation permissions. Keep
   administrator credentials separate from application and health credentials.
 - Keep secret files private, redact logs before sharing and use synthetic data
