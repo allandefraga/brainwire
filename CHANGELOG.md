@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The official Neo4j drivers are tested in CI.** JavaScript, Java and Go (versions 5 and 6) run a
+  set of checks against a server with authentication and TLS on, and [a new page](docs/drivers.md)
+  lists what differs from Neo4j: Bolt 5.4, no Point type, one-server routing, other limit codes.
 - **What a restricted reader cannot see no longer shows in ids and limits.** `id()`, `elementId()`
   and the ids of returned nodes and relationships are scrambled for a reader with permissions
   (stable, unique, below 2^53, and they work in `WHERE id(n) = $id`), so they do not tell how many
