@@ -245,6 +245,8 @@ Not covered, for a reader who can run queries:
 - **Resources.** A statement that hidden data makes slower can reach its time limit, and one that
   runs when the server is out of memory is refused. The memory of a query may differ by a few
   KiB per thread, and by the size of a hidden property stored on a record the reader does see.
+  Rows streamed from a label of 50,000 nodes or more, hidden ones included, are made by up to
+  8 threads that divide the limit, so a single row that needs more than its part is refused.
 - **Live relationships.** A relationship table has no permission columns. Its rows count toward
   the row limit of a warehouse scan also when one end is hidden. The refusal names no table and no
   number.

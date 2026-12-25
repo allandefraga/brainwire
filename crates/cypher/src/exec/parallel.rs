@@ -11,6 +11,28 @@ use brainwire_store::graph as store;
 const MIN_NODES: u64 = 50_000;
 pub(super) const MAX_WORKERS: usize = 8;
 
+/// How many threads scan depends on every node of the label, and each has only a share of the
+/// memory limit. Where that is too little for a reader who is not shown them all, `work` leaves
+/// the scan to one thread, whose need depends only on what the reader sees.
+fn or_one_thread<T>(
+    ctx: &Context<'_, '_>,
+    work: impl FnOnce() -> Result<Option<T>, ExecError>,
+) -> Result<Option<T>, ExecError> {
+    let (used, retained) = (ctx.budget.scope(), ctx.budget.retained());
+    match work() {
+        Err(ExecError::MemoryLimit { .. }) if graph::id_key(ctx).is_some() => {
+            ctx.budget
+                .release(ctx.budget.retained().saturating_sub(retained));
+            Ok(None)
+        }
+        result => {
+            // What it charged stays charged.
+            std::mem::forget(used);
+            result
+        }
+    }
+}
+
 pub(super) fn project(
     ctx: &Context<'_, '_>,
     segment: &[Op],
@@ -35,21 +57,23 @@ pub(super) fn project(
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}
     }
-    let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
-        let mut acc = Accumulator::new(projection, worker)?.with_origin(index);
-        match stream(worker, segment, row, &mut |row| acc.push(worker, row)) {
-            Ok(()) | Err(Flow::Stop) => acc.flush_if_spilled(worker).map(|()| acc),
-            Err(Flow::Error(error)) => Err(error),
+    or_one_thread(ctx, || {
+        let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
+            let mut acc = Accumulator::new(projection, worker)?.with_origin(index);
+            match stream(worker, segment, row, &mut |row| acc.push(worker, row)) {
+                Ok(()) | Err(Flow::Stop) => acc.flush_if_spilled(worker).map(|()| acc),
+                Err(Flow::Error(error)) => Err(error),
+            }
+        })?
+        else {
+            return Ok(None);
+        };
+        let mut merged = Accumulator::new(projection, ctx)?;
+        for partial in partials {
+            merged.merge(ctx, partial?)?;
         }
-    })?
-    else {
-        return Ok(None);
-    };
-    let mut merged = Accumulator::new(projection, ctx)?;
-    for partial in partials {
-        merged.merge(ctx, partial?)?;
-    }
-    merged.finish(ctx).map(Some)
+        merged.finish(ctx).map(Some)
+    })
 }
 
 /// A final streaming segment (no blocking projection): each worker collects
@@ -60,28 +84,30 @@ pub(super) fn collect(
     segment: &[Op],
     input: &[Row],
 ) -> Result<Option<Vec<Row>>, ExecError> {
-    let Some(partials) = split(ctx, segment, input, |_, worker, segment, row| {
+    or_one_thread(ctx, || {
+        let Some(partials) = split(ctx, segment, input, |_, worker, segment, row| {
+            let mut rows = vec![];
+            match stream(worker, segment, row, &mut |row| {
+                worker.budget.retain_row(&row)?;
+                rows.push(row);
+                Ok(())
+            }) {
+                Ok(()) | Err(Flow::Stop) => Ok(rows),
+                Err(Flow::Error(error)) => Err(error),
+            }
+        })?
+        else {
+            return Ok(None);
+        };
         let mut rows = vec![];
-        match stream(worker, segment, row, &mut |row| {
-            worker.budget.retain_row(&row)?;
-            rows.push(row);
-            Ok(())
-        }) {
-            Ok(()) | Err(Flow::Stop) => Ok(rows),
-            Err(Flow::Error(error)) => Err(error),
+        for partial in partials {
+            for row in partial? {
+                ctx.budget.retain_row(&row)?;
+                rows.push(row);
+            }
         }
-    })?
-    else {
-        return Ok(None);
-    };
-    let mut rows = vec![];
-    for partial in partials {
-        for row in partial? {
-            ctx.budget.retain_row(&row)?;
-            rows.push(row);
-        }
-    }
-    Ok(Some(rows))
+        Ok(Some(rows))
+    })
 }
 
 /// Run `work` on every chunk of the segment's anchor label scan, or return

@@ -222,8 +222,8 @@ fn nearest(
     let workers = workers(chunks);
     let candidates = best(parallel::on_workers(ctx, workers, scan)?, size);
     let next = AtomicUsize::new(0);
+    ctx.budget.charge(candidates.len() * size_of::<Hit>())?;
     let rescore = |_: usize, ctx: &Context<'_, '_>| -> Result<Vec<Hit>, ExecError> {
-        ctx.budget.charge(candidates.len() * size_of::<Hit>())?;
         let mut hits = vec![];
         while let Some(hit) = candidates.get(next.fetch_add(1, Relaxed)) {
             let _scope = ctx.budget.scope();

@@ -1146,7 +1146,7 @@ fn limited(
 fn hidden_data_does_not_use_up_a_limit() {
     let mut rng = Rng(number("PROPERTY_ACL_SEED", 1));
     let few = 12;
-    let mut graph = graph(&mut rng, 30_000);
+    let mut graph = graph(&mut rng, number("PROPERTY_ACL_HIDDEN", 30_000) as usize);
     let rules = Rules {
         connectors: Some((vec![0], vec![])),
         ..Default::default()
