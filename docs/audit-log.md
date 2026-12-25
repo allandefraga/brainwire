@@ -36,7 +36,7 @@ is best on another disk than the data.
 | Level | Lines |
 | --- | --- |
 | `off` | Slow statements only. No logins |
-| `admin` | Logins, reloaded logins and certificates, every refused statement, and changes of schema, databases and permissions, and `CALL dbms.*` administration |
+| `admin` | Logins, reloaded logins, token keys and certificates, every refused statement, and changes of schema, databases and permissions, and `CALL dbms.*` administration |
 | `write` | The same, and writes |
 | `all` | The same, and reads |
 
@@ -49,7 +49,7 @@ is best on another disk than the data.
 | Field | Meaning |
 | --- | --- |
 | `time` | UTC, when the line was made: at the end of the statement |
-| `event` | `statement`, `login`, `commit`, `rollback`, `access` (a graph refused before any statement), `policy`, `certificate`, `server`, `lost` |
+| `event` | `statement`, `login`, `commit`, `rollback`, `access` (a graph refused before any statement), `policy`, `keys` (of [signed tokens](token-login.md)), `certificate`, `server`, `lost` |
 | `outcome` | `ok`, the error code, or `abandoned`: the client did not read the result to its end. `Neo.ClientError.Security.Forbidden` is a refusal |
 | `connection`, `tx` | Join the lines of one connection, and of one transaction in it. They start again with the server |
 | `login`, `client` | The name in the login file, and the address the connection came from |
@@ -57,7 +57,7 @@ is best on another disk than the data.
 | `ms`, `rows` | Time the server worked on it, without the time the client took to read, and the rows sent |
 | `slow` | `true` when it took `audit.slow_ms` or more |
 | `fingerprint`, `shape` | The statement without its values, and a short hash of that to group by |
-| `reason` | Of a refused login: `wrong token`, `unknown login` or `malformed` |
+| `reason` | Of a refused login: `wrong token`, `unknown login` or `malformed`. Of a [signed token](token-login.md) also `expired`, `not yet valid`, `wrong issuer`, `wrong audience`, `unknown key`, `wrong algorithm`, `bad signature`, `unsupported token` or `token login is off`; it never has a `login` |
 
 `ok` on a statement inside `BEGIN` says that it ran. Whether it stayed is the `commit` or
 `rollback` line with the same `connection` and `tx`.
@@ -71,8 +71,8 @@ jq -r 'select(.slow) | [.ms, .fingerprint, .shape] | @tsv' audit.log | sort -rn 
 
 ## What is never written
 
-- Tokens, passwords and their hashes. The name of an unknown login is left out too, because people
-  paste a token there. A run of 64 or more hex digits anywhere becomes `?`.
+- Tokens, passwords and their hashes, and what a signed token says. The name of an unknown login is
+  left out too, because people paste a token there. A run of 64 or more hex digits anywhere becomes `?`.
 - Parameter values, at any setting.
 - Values written in a statement, unless you turn on `audit.statement_text`. Even then an
   administrative or invalid statement has no text. Names of labels, properties and variables are

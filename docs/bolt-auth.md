@@ -8,6 +8,9 @@ The generated credentials here can see every record in their granted graph.
 Use a policy with [node visibility rules](node-acl.md) if readers need
 separate access to records in that graph.
 
+People and services that already have an identity provider can log in with
+[its signed tokens](token-login.md) instead, under the same policy.
+
 ## Initialize an admin without a default password
 
 On Linux/macOS (including the Linux image), the native CLI can create the initial
@@ -174,7 +177,9 @@ yet execute them.
 
 A client file has exactly `principal` and `credentials`. The token is 64 ASCII
 hex characters, generated from 32 random bytes. Policy JSON contains `principals`,
-with each entry specifying `id`, `token_sha256`, `graphs`, and `instance_admin`.
+with each entry specifying `id`, `token_sha256`, `graphs`, and `instance_admin`. An entry may have
+a `jwt_subject` beside or instead of `token_sha256`, to log in with a
+[signed token](token-login.md).
 The verifier is SHA-256 of the **exact ASCII token string**, not its decoded hex
 bytes; uppercase/lowercase token text differs. Verifier comparison uses
 `subtle::ConstantTimeEq`; principal lookup is not claimed constant-time. Serving

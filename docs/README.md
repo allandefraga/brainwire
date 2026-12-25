@@ -68,7 +68,7 @@ To size memory for your container, read [memory budgets](memory-defaults.md).
 | Docker commands and volumes | [Containers](container.md) |
 | Run a shared server | [Protected deployment](protected-containers.md) |
 | Configuration and memory controls | [Server](serve.md) · [Memory budgets](memory-defaults.md) · [Reads larger than the cache](stored-read-performance.md) |
-| Authentication and permissions | [Bolt authentication](bolt-auth.md) · [Node ACL](node-acl.md) |
+| Authentication and permissions | [Bolt authentication](bolt-auth.md) · [Token login](token-login.md) · [Node ACL](node-acl.md) |
 | Keep storage tidy (idle flush, compaction, orphan repair, schema prune) | [Housekeeping](guides/housekeeping.md) |
 | Cap connections, regex and allocation cost | [Connection limits](connection-limits.md) · [Cypher regex](cypher-regex.md) · [Allocation guards](query-allocation-guards.md) |
 | An encrypted connection boundary | [Protected transport](protected-transport.md) |

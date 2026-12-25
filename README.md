@@ -32,6 +32,7 @@ yourself, and it is open source.
 - [Permissions per node](docs/node-acl.md): the engine filters every read, so a forgotten
   `WHERE` in your app does not leak a row. A deny always wins.
 - [Service tokens](docs/bolt-auth.md): decide who reads, who writes and who administers the server.
+- [Token login](docs/token-login.md): people log in with the tokens of your identity provider.
 
 **Connect**
 

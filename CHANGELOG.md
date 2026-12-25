@@ -17,6 +17,13 @@
   certificate files again every 5 seconds. A login that was removed, or lost a grant, ends its open
   connections and their transactions; the others notice nothing. A broken file changes nothing. See
   [change logins while the server runs](docs/bolt-auth.md#change-logins-while-the-server-runs).
+- **Log in with a token of your identity provider.** With `jwt.jwks_file`, `jwt.issuer` and
+  `jwt.audience` a client may log in with a signed token (JWT, `bearer` in the Neo4j drivers), checked
+  against the provider's public keys in a local file. The token only names the login: a principal must
+  accept it with a `jwt_subject` in the policy, and its grants stay there. The session ends when the
+  token expires, or when its key leaves the file. Off by default, and policy files of earlier versions
+  need no change. A policy that uses `jwt_subject` is refused by earlier versions, so take it out before
+  you go back to one. See [token login](docs/token-login.md).
 - **Metrics for Prometheus.** `server.metrics_listen` answers `GET /metrics` with connections, statement
   times, failures, memory and disk. Off by default. See [metrics](docs/metrics.md).
 - **Audit and slow-statement log.** `audit.file` turns on a file of JSON lines, readable by its owner

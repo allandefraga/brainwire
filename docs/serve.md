@@ -186,9 +186,13 @@ private service-token policy file. A configured policy must be valid before the
 server listens. Use [protected Bolt](bolt-auth.md) for grants and credentials,
 [protected containers](protected-containers.md) for secret mounts, and
 [protected transport](protected-transport.md) to configure verified encryption.
+To accept signed tokens of an identity provider as well, set `jwt.jwks_file`,
+`jwt.issuer` and `jwt.audience` (`BRAINWIRE_JWT_JWKS_FILE`, `BRAINWIRE_JWT_ISSUER`,
+`BRAINWIRE_JWT_AUDIENCE`), and `jwt.claim` if the login is not in `sub`. They need the
+policy file. See [token login](token-login.md).
 Set both `server.tls_cert_file` and `server.tls_key_file` to enable native
-Bolt TLS. The listener then requires TLS before Bolt negotiation. Certificate
-updates take effect after restarting the server.
+Bolt TLS. The listener then requires TLS before Bolt negotiation. The policy, token
+key and certificate files are read again while the server runs.
 
 A Docker network, Kubernetes Service or Swarm overlay does not provide the
 authentication/encrypted boundary by itself. The standard deployment templates
@@ -203,6 +207,7 @@ run one instance; extra pods are not automatic replicas.
 | Authentication | Separate absolute 10-second IO deadline; LOGOFF starts another |
 | `server.io_timeout_ms` | 300,000 ms for each complete authenticated request read and response write |
 | `server.metrics_listen` | Off. An address for `GET /metrics`, see [metrics](metrics.md) |
+| `jwt.jwks_file` | Off. Public keys of an identity provider, see [token login](token-login.md) |
 | `audit.file` | Off. A file for logins, refusals, changes and slow statements, see [audit log](audit-log.md) |
 | `server.query_timeout_ms` | 30,000 ms cooperative query execution deadline; in `CALL { } IN TRANSACTIONS`, of each batch |
 | `server.admission_wait_ms` | 900,000 ms a query may wait for memory before it is refused; 0 refuses at once |

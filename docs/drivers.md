@@ -2,13 +2,14 @@
 
 Brainwire speaks Bolt, so the official Neo4j drivers connect to it. This page lists what was
 run against which driver, where Brainwire answers differently from Neo4j, and how to connect.
-Sign-in uses the principal and token that [`brainwire auth init`](bolt-auth.md) creates.
+Sign-in uses the principal and token that [`brainwire auth init`](bolt-auth.md) creates, or a
+[signed token](token-login.md) of your identity provider.
 
 ## What was tested
 
 [`scripts/driver_compat.sh`](../scripts/driver_compat.sh) starts a server with authentication on
 and runs one small program per language from [`tests/drivers/`](../tests/drivers). It runs in CI
-on every change. Each program checks: connect and login, a wrong password, auto-commit,
+on every change. Each program checks: connect and login, a wrong password, a signed token (`bearer`), auto-commit,
 managed read and write transactions (with a retry), explicit commit and rollback, two open
 results in one transaction, parameter and result types, node, relationship and path, summary
 counters, the code of a syntax error, bookmarks, a `neo4j://` URL, and (when the script gives a
@@ -71,6 +72,9 @@ driver, _ := neo4j.NewDriverWithContext("bolt://localhost:7687", neo4j.BasicAuth
 defer driver.Close(ctx)
 res, err := neo4j.ExecuteQuery(ctx, driver, "RETURN 1 AS v", nil, neo4j.EagerResultTransformer)
 ```
+
+With a [signed token](token-login.md) use `neo4j.auth.bearer(token)`, `AuthTokens.bearer(token)` or
+`neo4j.BearerAuth(token)` instead of the basic one.
 
 For TLS use `bolt+s://` with a certificate the client trusts, or `bolt+ssc://` to skip the check
 on a self-signed one ([TLS guide](protected-transport.md)). `neo4j://` works too.
