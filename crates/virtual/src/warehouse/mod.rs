@@ -993,8 +993,11 @@ impl Session {
             }
             // The warehouse snapshot lives in the session. Committing DuckDB
             // between pages frees each dropped staging table and lets its
-            // buffer manager spill the accumulated destination.
-            if reduce && pushed_limit.is_none_or(|n| n > cap) {
+            // buffer manager spill the accumulated destination. Pages also serve a reader's
+            // filter the warehouse was not sent: only the rows it keeps are loaded, and only
+            // they count against the cap.
+            let visible = scan.visible.as_deref();
+            if (reduce || visible.is_some()) && pushed_limit.is_none_or(|n| n > cap) {
                 let (sql, params) = match (&remote.backend, &mut self.state) {
                     (Backend::Redshift(_), _) => (
                         redshift::select(&name, scan, &part, limit, false, &widened(&cols)).0,
@@ -1040,7 +1043,11 @@ impl Session {
                             .sum(),
                     };
                     let _page = reserve(lease, bytes.saturating_mul(3))?;
-                    total += load(conn, (&scan.table, &dest, &stage), &wanted, page, only)?;
+                    let names = (&*scan.table, &*dest, &*stage);
+                    total += load(conn, names, &wanted, page, only, visible)?;
+                    if !reduce && total > cap {
+                        return Err(too_many_rows(&scan.table, cap));
+                    }
                     conn.execute_batch("COMMIT; BEGIN TRANSACTION;")
                         .map_err(|e| src(e.to_string()))?;
                     Ok(())
@@ -1115,22 +1122,32 @@ impl Session {
             };
             let dest = format!("temp.main.{}", quote_ident(&scan.temp));
             let stage = format!("{}_stage", scan.temp);
-            total += load(conn, (&scan.table, &dest, &stage), &wanted, rows, only)?;
+            total += load(
+                conn,
+                (&scan.table, &dest, &stage),
+                &wanted,
+                rows,
+                only,
+                None,
+            )?;
             drop(buffer);
             self.held.extend(stage_hold);
             self.held.extend(table_hold);
             if total > cap && pushed_limit.is_none_or(|l| l > cap) {
-                return Err(VirtualError::TooLarge(format!(
-                    "a scan of warehouse table \"{}\" returned more than \
-                     server.virtual_warehouse_max_rows ({cap}) rows; add a selective filter \
-                     (an indexed key, a value), run large aggregates as SQL in the warehouse, or copy the table (UNLOAD to Parquet, Delta files) \
-                     and map it as a files source, which supports the cache and vgraph materialize",
-                    scan.table
-                )));
+                return Err(too_many_rows(&scan.table, cap));
             }
         }
         Ok(total)
     }
+}
+
+fn too_many_rows(table: &str, cap: u64) -> VirtualError {
+    VirtualError::TooLarge(format!(
+        "a scan of warehouse table \"{table}\" returned more than \
+         server.virtual_warehouse_max_rows ({cap}) rows; add a selective filter \
+         (an indexed key, a value), run large aggregates as SQL in the warehouse, or copy the table (UNLOAD to Parquet, Delta files) \
+         and map it as a files source, which supports the cache and vgraph materialize"
+    ))
 }
 
 /// The bytes a Redshift cursor page aims for: large enough that a remote client is not bound by
@@ -1302,6 +1319,7 @@ impl Session {
             aggregate: None,
             join: None,
             probe: None,
+            visible: None,
         };
         let name = self.remote.remote_name(table)?.to_string();
         let (sql, params) = match (&self.remote.backend, &self.state) {
@@ -1320,7 +1338,14 @@ impl Session {
         };
         let mut total = 0;
         self.stream(table, &unlimited(sql), params, stop, &mut |rows| {
-            total += load(conn, (table, dest, "bw_copy_stage"), &cols, rows, None)?;
+            total += load(
+                conn,
+                (table, dest, "bw_copy_stage"),
+                &cols,
+                rows,
+                None,
+                None,
+            )?;
             Ok(())
         })?;
         Ok(total)
@@ -1375,7 +1400,14 @@ impl Session {
         .map_err(|e| src(e.to_string()))?;
         let mut total = 0;
         self.stream(table, &sql, params, stop, &mut |rows| {
-            total += load(conn, (table, &raw, "bw_copy_stage"), &cols, rows, None)?;
+            total += load(
+                conn,
+                (table, &raw, "bw_copy_stage"),
+                &cols,
+                rows,
+                None,
+                None,
+            )?;
             Ok(())
         })?;
         conn.execute_batch(&format!(
@@ -1399,12 +1431,11 @@ fn load(
     cols: &[RemoteColumn],
     rows: Rows,
     only: Option<(&str, &[String], &[Value])>,
+    visible: Option<&str>,
 ) -> Result<u64, VirtualError> {
     let db = |e: duckdb::Error| src(e.to_string());
-    let n;
     match rows {
         Rows::Text(rows) => {
-            n = rows.len() as u64;
             if rows.is_empty() {
                 return Ok(0);
             }
@@ -1428,7 +1459,6 @@ fn load(
             app.flush().map_err(db)?;
         }
         Rows::Arrow(batches, _) => {
-            n = batches.iter().map(|b| b.num_rows() as u64).sum();
             let Some(first) = batches.first() else {
                 return Ok(0);
             };
@@ -1496,20 +1526,41 @@ fn load(
         let key = functions.iter().fold(cast(c), |e, f| format!("{f}({e})"));
         filter = format!(" WHERE {key} IN (SELECT v FROM temp.main.bw_chunk)");
     }
-    conn.execute_batch(&format!(
-        "INSERT INTO {dest} SELECT {} FROM temp.main.{s}{filter}; DROP TABLE temp.main.{s};",
-        select.join(", "),
-        s = quote_ident(stage)
-    ))
-    .map_err(|e| match crate::duck::classify_text(e.to_string()) {
-        // DuckDB quotes the value; it may belong to a row the reader cannot see.
-        VirtualError::TypeMismatch(_) => VirtualError::TypeMismatch(format!(
-            "a value of warehouse table \"{table}\" does not convert to its column's type \
-             (the value is not shown)"
-        )),
-        e => e,
-    })?;
-    Ok(n)
+    let mut from = format!("temp.main.{}", quote_ident(stage));
+    if let Some(visible) = visible {
+        // The lists of a text result are JSON until they are cast.
+        let lists: Vec<String> = cols
+            .iter()
+            .filter(|c| c.json_list && visible.contains(&quote_ident(&c.name)))
+            .map(|c| format!("{} AS {}", cast(c), quote_ident(&c.name)))
+            .collect();
+        if !lists.is_empty() {
+            from = format!("(SELECT * REPLACE ({}) FROM {from})", lists.join(", "));
+        }
+        filter += if filter.is_empty() {
+            " WHERE "
+        } else {
+            " AND "
+        };
+        filter += visible;
+    }
+    let select = select.join(", ");
+    let n = conn
+        .execute(
+            &format!("INSERT INTO {dest} SELECT {select} FROM {from}{filter}"),
+            [],
+        )
+        .map_err(|e| match crate::duck::classify_text(e.to_string()) {
+            // DuckDB quotes the value; it may belong to a row the reader cannot see.
+            VirtualError::TypeMismatch(_) => VirtualError::TypeMismatch(format!(
+                "a value of warehouse table \"{table}\" does not convert to its column's type \
+                 (the value is not shown)"
+            )),
+            e => e,
+        })?;
+    conn.execute_batch(&format!("DROP TABLE temp.main.{};", quote_ident(stage)))
+        .map_err(db)?;
+    Ok(n as u64)
 }
 
 /// The DuckDB type of an Arrow column a warehouse sends.
@@ -1572,6 +1623,47 @@ mod tests {
             let inner = &t["VARCHAR /* ".len()..t.len() - " */".len()];
             assert!(!inner.contains("*/") && !inner.contains("/*"), "{t}");
         }
+    }
+
+    /// A text result (Redshift) keeps its lists as JSON until the load casts them; the reader's
+    /// filter reads the lists, and only the rows it keeps are loaded and counted.
+    #[test]
+    fn a_page_keeps_and_counts_only_the_rows_the_reader_sees() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP MACRO bw_visible(a,b,c,d,e,f) AS coalesce(list_contains(a, 'me'), false);
+             CREATE TEMP TABLE kept (n BIGINT, acl VARCHAR[]);",
+        )
+        .unwrap();
+        let column = |name: &str, duck: &str, json_list| RemoteColumn {
+            name: name.into(),
+            duck: duck.into(),
+            json_list,
+            kind: ColumnType::String,
+            pushable: false,
+            search: None,
+        };
+        let cols = [
+            column("n", "BIGINT", false),
+            column("acl", "VARCHAR[]", true),
+        ];
+        let row = |n: &str, acl: Option<&str>| vec![Some(n.to_string()), acl.map(String::from)];
+        let page = Rows::Text(vec![
+            row("1", Some(r#"["me","you"]"#)),
+            row("no number", Some(r#"["you"]"#)),
+            row("no number", None),
+            row("2", Some(r#"["me"]"#)),
+        ]);
+        let visible = r#"bw_visible("acl", NULL, NULL, NULL, NULL, false)"#;
+        let names = ("t", "temp.main.kept", "stage");
+        assert_eq!(
+            load(&conn, names, &cols, page, None, Some(visible)).unwrap(),
+            2
+        );
+        let sum: i64 = conn
+            .query_row("SELECT sum(n)::BIGINT FROM kept", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum, 3);
     }
 
     #[test]

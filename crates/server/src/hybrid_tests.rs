@@ -5337,6 +5337,37 @@ fn capped_row_acl_sends_the_reader_principals() {
     }
 }
 
+/// The row cap counts what a restricted reader sees, also when the warehouse cannot be sent its
+/// filter whole: here it has more principals than a scan carries. 6000 orders it may not read
+/// do not take the 5000 from it. Run alone by `warehouse_it.sh` (the row cap is process-wide).
+#[test]
+fn capped_row_acl_counts_only_what_the_reader_sees() {
+    for kind in [Kind::Databricks, Kind::Redshift] {
+        let Some(fx) = fixture_with(kind, |c| c.server.virtual_warehouse_max_rows = 5000) else {
+            eprintln!("skipped: BRAINWIRE_WAREHOUSE_IT is not set");
+            return;
+        };
+        let p = BTreeMap::new();
+        let mut alice = readers()[1].1.clone().unwrap();
+        alice
+            .principals
+            .extend((0..100).map(|i| format!("group:{i}")));
+        let queries = [
+            "MATCH (o:Order) RETURN o.entity_id AS o, o.amount AS a ORDER BY o",
+            "MATCH (o:Order) RETURN o",
+            "MATCH (o:Order)-[:CONTAINS]->(i:Item) RETURN o.entity_id AS o, i.entity_id AS i ORDER BY o, i",
+        ];
+        let ask = |q: &str| {
+            run(&fx, "crm", q, &p, Some(alice.clone()))
+                .unwrap_or_else(|e| panic!("{kind:?} {q}: {e}"))
+        };
+        let before = queries.map(ask);
+        more_orders(&fx, kind, 6000);
+        assert_eq!(queries.map(ask), before, "{kind:?}");
+        assert!(before.iter().all(|rows| !rows.is_empty()));
+    }
+}
+
 /// A restricted reader's traversal over a large virtual table costs about what an admin's
 /// does: the ACL is a vectorized SQL filter inside the scan (also for a platform reader, which
 /// always carries document grants), not a per-row call. 300,000 more orders, half visible to
