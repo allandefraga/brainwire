@@ -21,6 +21,9 @@
   A relationship or link kept in a column of the node's table now follows its own `sources` for a
   reader with a `table_scope`, as one in a table of its own did. See
   [the table axis](docs/guides/virtual-acl.md#the-table-axis).
+- **Virtual graphs: a restricted reader keeps the rows of an `OPTIONAL MATCH` that found nothing.** An
+  expression that can fail (a division, a function), asked of the absent node after a `WITH`, was null
+  for that reader, so `coalesce(1 / n.x, 0)` was null and `1 / n.x > 5 OR n.x IS NULL` lost the row.
 - **Bulk load: a repeated node row without `acl` keeps the node's permission.** The last row decided
   it before, so a row that only changed properties left the node without one. See
   [bulk load](docs/online-bulk-load.md#keys-that-come-more-than-once).

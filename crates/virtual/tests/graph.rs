@@ -2760,6 +2760,21 @@ fn a_hidden_row_changes_no_answer_and_no_error() {
     assert!(answered >= 23, "{answered}");
 }
 
+/// The absent node of an `OPTIONAL MATCH` hides nothing: an expression that could fail holds or not
+/// on it as for a reader without restrictions.
+#[test]
+fn an_absent_node_answers_a_restricted_reader_as_any_other() {
+    let d = tempfile::tempdir().unwrap();
+    let g = governed(d.path());
+    // Nobody bought the third product.
+    let bought = "MATCH (p:Product) OPTIONAL MATCH (p)<-[:BOUGHT]-(c:Customer) WITH p, c";
+    let a = vis(&["user:a"], None);
+    let absent = format!("{bought} WHERE 1 / c.customer_id > 5 OR c.name IS NULL RETURN count(p)");
+    assert_eq!(count(&g, &a, &absent), 1);
+    let absent = format!("{bought} WITH coalesce(1 / c.customer_id, 7) AS x RETURN sum(x)");
+    assert_eq!(count(&g, &a, &absent), 3 + 7);
+}
+
 /// H2: an edge table that declares its `sources` is judged by the reader's table axis.
 #[test]
 fn an_edge_table_from_a_blocked_table_reads_nothing() {

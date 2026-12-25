@@ -1986,7 +1986,23 @@ impl<'a> Cx<'a> {
             }
             if self.label_visible(v).is_none() {
                 let args = self.visible_args(v, &|n| vcol(&alias, carried.as_ref(), n));
-                parts.push(call("bw_visible", args));
+                // The absent node of an `OPTIONAL MATCH` hides nothing, and `n.x IS NULL` holds on
+                // it: a row whose key and ACL columns are all NULL.
+                let absent = carried.is_some().then(|| {
+                    let key = vcol(&alias, carried.as_ref(), &v.key[0]);
+                    let columns = args
+                        .iter()
+                        .filter(|a| matches!(a, SqlExpr::Column(..)))
+                        .cloned();
+                    let nulls = std::iter::once(key).chain(columns);
+                    let nulls = nulls.map(|c| SqlExpr::IsNull(bx(c), false)).collect();
+                    fold(BinOp::And, true, nulls)
+                });
+                let visible = call("bw_visible", args);
+                parts.push(match absent {
+                    Some(absent) => bin(BinOp::Or, visible, absent),
+                    None => visible,
+                });
             }
         }
         (!parts.is_empty()).then(|| fold(BinOp::And, true, parts))
