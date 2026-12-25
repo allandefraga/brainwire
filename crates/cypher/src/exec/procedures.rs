@@ -764,7 +764,7 @@ pub(super) fn run(
         "db.labels" | "db.relationshipTypes" | "db.propertyKeys"
     ) {
         let mut names = BTreeSet::new();
-        let visible = visible_schema(ctx)?;
+        let visible = visible_schema(ctx, name != "db.labels")?;
         match name {
             "db.labels" => {
                 // A label whose every table the reader's table scope blocks is not listed.
@@ -922,6 +922,11 @@ pub(super) fn run(
             )>,
         }
         let only = index_kind(args)?;
+        // An index names its label and property: one of a label the reader may not know of is
+        // left out, as `db.labels` leaves out the label.
+        let edges = ctx.catalog.edge_types.iter();
+        let visible = visible_schema(ctx, edges.clone().any(|ty| !ty.property_indexes.is_empty()))?;
+        let knows = |ty| visible.as_ref().is_none_or(|v| v.nodes.contains(&ty));
         let bind_index = |i: Index| {
             if name == "db.showIndexes" {
                 let (properties, options, documents, truncated) = match i.fulltext {
@@ -987,7 +992,7 @@ pub(super) fn run(
             }
             Ok::<_, ExecError>(())
         };
-        for ty in &ctx.catalog.node_types {
+        for ty in ctx.catalog.node_types.iter().filter(|ty| knows(ty.id)) {
             for field in &ty.indexed {
                 let st = state(ty, field);
                 add(Index {
@@ -1003,7 +1008,11 @@ pub(super) fn run(
                 })?;
             }
         }
-        for ty in &ctx.catalog.edge_types {
+        for ty in edges.filter(|ty| {
+            visible
+                .as_ref()
+                .is_none_or(|v| v.edges.iter().any(|&(id, _, _)| id == ty.id))
+        }) {
             for index in &ty.property_indexes {
                 let st = match index.state {
                     brainwire_core::schema::RelationshipIndexState::Populating => "populating",
@@ -1031,7 +1040,7 @@ pub(super) fn run(
             .catalog
             .node_types
             .iter()
-            .filter(|_| name == "db.showIndexes");
+            .filter(|ty| name == "db.showIndexes" && knows(ty.id));
         for ty in typed {
             for index in &ty.vector {
                 let percent = brainwire_store::vector::population_percent(ctx.txn, ty.id, index)?;
@@ -1377,8 +1386,34 @@ struct VisibleSchema {
     )>,
 }
 
-/// Apply table-scope discovery filters without hiding catalog entries by row ACL.
-fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecError> {
+/// How a scan that looks for one example ends early.
+enum Search {
+    Found,
+    Failed(ExecError),
+}
+
+impl<E: Into<ExecError>> From<E> for Search {
+    fn from(error: E) -> Self {
+        Search::Failed(error.into())
+    }
+}
+
+fn searched(result: Result<(), Search>) -> Result<(), ExecError> {
+    match result {
+        Ok(()) | Err(Search::Found) => Ok(()),
+        Err(Search::Failed(error)) => Err(error),
+    }
+}
+
+/// Apply table-scope discovery filters without hiding catalog entries by row ACL. One visible
+/// example settles a label or a signature, so a scan goes on only for what has none yet.
+/// Without `relationships` only the labels are looked for.
+// ponytail: a relationship type whose every row is hidden is read whole. Keep the table sets of
+// each type beside its count, as `label_hidden` has them, if that takes too long somewhere.
+fn visible_schema(
+    ctx: &Context<'_, '_>,
+    relationships: bool,
+) -> Result<Option<VisibleSchema>, ExecError> {
     use brainwire_store::{graph as store, txn::Cf};
     let Some(policy) = ctx.visibility.filter(|v| v.tables_engaged()) else {
         return Ok(None);
@@ -1392,6 +1427,16 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
         denied_tables: policy.denied_tables.clone(),
         ..Default::default()
     };
+    let node_visible = |id| {
+        let _scope = ctx.budget.scope();
+        store::existing_node_visible_with_control::<ExecError>(
+            ctx.txn,
+            ctx.catalog,
+            id,
+            &table_visibility,
+            |bytes| ctx.budget.charge(bytes),
+        )
+    };
     let mut visible = VisibleSchema::default();
     for ty in &ctx.catalog.node_types {
         if ctx
@@ -1400,62 +1445,61 @@ fn visible_schema(ctx: &Context<'_, '_>) -> Result<Option<VisibleSchema>, ExecEr
         {
             continue;
         }
-        store::visit_nodes_of_type::<ExecError>(ctx.txn, ty.id, |id| {
+        searched(store::visit_nodes_of_type(ctx.txn, ty.id, |id| {
             ctx.budget.tick()?;
-            if !visible.nodes.contains(&ty.id)
-                && store::existing_node_visible_with_control::<ExecError>(
-                    ctx.txn,
-                    ctx.catalog,
-                    id,
-                    &table_visibility,
-                    |bytes| ctx.budget.charge(bytes),
-                )?
-            {
+            if node_visible(id)? {
                 visible.nodes.insert(ty.id);
+                return Err(Search::Found);
             }
             Ok(())
-        })?;
-        if !visible.nodes.contains(&ty.id) {
+        }))?;
+    }
+    for ty in ctx.catalog.node_types.iter().filter(|_| relationships) {
+        let mut wanted: BTreeSet<_> = ctx
+            .catalog
+            .edge_types
+            .iter()
+            .flat_map(|edge| {
+                edge.signatures
+                    .iter()
+                    .map(|&(from, to)| (edge.id, from, to))
+            })
+            .filter(|(_, from, to)| {
+                *from == ty.id && visible.nodes.contains(from) && visible.nodes.contains(to)
+            })
+            .collect();
+        if wanted.is_empty() {
             continue;
         }
-        store::visit_edges_of_label::<ExecError>(
+        let types: Vec<_> = wanted.iter().map(|&(edge, _, _)| edge).collect();
+        searched(store::visit_edges_of_label(
             ctx.txn,
             Cf::Out,
             ty.id,
-            &[],
-            |source, edge, _| {
+            &types,
+            |source, edge, row| {
                 ctx.budget.tick()?;
                 let signature = (edge.edge_type, ty.id, edge.other.type_id());
-                if !visible.edges.contains(&signature)
-                    && store::existing_node_visible_with_control::<ExecError>(
-                        ctx.txn,
-                        ctx.catalog,
-                        source,
-                        &table_visibility,
-                        |bytes| ctx.budget.charge(bytes),
-                    )?
-                    && store::existing_node_visible_with_control::<ExecError>(
-                        ctx.txn,
-                        ctx.catalog,
-                        edge.other,
-                        &table_visibility,
-                        |bytes| ctx.budget.charge(bytes),
-                    )?
-                    && graph::edge_visible(
-                        ctx,
-                        &Relationship {
-                            source,
-                            target: edge.other,
-                            edge_type: edge.edge_type,
-                            id: edge.id,
-                        },
-                    )?
-                {
+                if !wanted.contains(&signature) {
+                    return Ok(());
+                }
+                // The row is at hand: judge it before looking up either end.
+                let readable = {
+                    let _scope = ctx.budget.scope();
+                    store::edge_bytes_readable(ctx.catalog, edge.edge_type, row, policy, |bytes| {
+                        ctx.budget.charge(bytes)
+                    })?
+                };
+                if readable && node_visible(source)? && node_visible(edge.other)? {
                     visible.edges.insert(signature);
+                    wanted.remove(&signature);
+                    if wanted.is_empty() {
+                        return Err(Search::Found);
+                    }
                 }
                 Ok(())
             },
-        )?;
+        ))?;
     }
     Ok(Some(visible))
 }

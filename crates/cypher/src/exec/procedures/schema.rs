@@ -304,7 +304,7 @@ pub(super) fn values(ctx: &Context<'_, '_>, yield_count: usize) -> Result<Vec<Bi
         .saturating_mul(yield_count.saturating_add(1));
     ctx.budget.charge(bytes)?;
 
-    let visible = super::visible_schema(ctx)?;
+    let visible = super::visible_schema(ctx, true)?;
     let mut nodes = Vec::with_capacity(ctx.catalog.node_types.len());
     for ty in &ctx.catalog.node_types {
         if visible.as_ref().is_some_and(|v| !v.nodes.contains(&ty.id)) {

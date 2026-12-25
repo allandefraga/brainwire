@@ -10,6 +10,10 @@
   with an empty database.
 - **`auth init --graph '*'`** (or `prefix*`) makes an administrator of every graph, also of those
   created later.
+- **A reader limited to some tables no longer sees the others in `SHOW INDEXES` and `db.indexes()`**,
+  which named the labels and properties that `db.labels()` already left out. For such a reader
+  `db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()` and `db.schema()` stop at the first
+  readable example of each type, where they read the whole graph.
 - **Backups include virtual graphs**, as the definition that `CALL dbms.vgraph.show(name)` returns,
   and `s3_backup.py retire` ends the alert for a graph that was dropped on purpose.
 - **The schema explains itself in business words.** An ontology may give each type `synonyms` and
