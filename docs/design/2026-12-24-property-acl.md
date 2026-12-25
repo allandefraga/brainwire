@@ -78,8 +78,10 @@ kept per distinct ACL row.
 - A policy with a field the server does not know, by every version: an older server refuses it
   rather than ignore it. A server that knows them says so in the second row of
   `dbms.components()`.
-- Virtual graphs. A purely virtual graph refuses the transaction. In a hybrid graph the
-  attached part is closed to the reader and queries over stored data run.
+- Virtual graphs whose elements do not each name one source table. A purely virtual graph
+  refuses the transaction. In a hybrid graph the attached part is closed to the reader and
+  queries over stored data run. With one table each, the policy
+  [is settled before the query](../guides/virtual-acl.md#property-rules-and-denied-tables).
 - Writes, as for every reader with a visibility policy.
 
 ## Known limits

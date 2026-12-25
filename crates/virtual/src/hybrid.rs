@@ -782,6 +782,9 @@ mod runtime {
         name: String,
         source: &'static str,
         mapping: VirtualMapping,
+        /// `mapping` with every link as an edge, without the stored labels they reach: all that
+        /// a reader's policy is judged on.
+        whole: VirtualMapping,
         links: Vec<Link>,
         labels: BTreeSet<String>,
         types: BTreeMap<String, AttachedType>,
@@ -812,9 +815,12 @@ mod runtime {
                     },
                 );
             }
+            let mut whole = with_links(mapping, links.iter());
+            whole.nodes.truncate(mapping.nodes.len());
             Self {
                 name: name.to_string(),
                 source: mapping.source.kind(),
+                whole,
                 labels: mapping.nodes.iter().map(|n| n.label.clone()).collect(),
                 types,
                 mapping: mapping.clone(),
@@ -1140,19 +1146,18 @@ mod runtime {
             visibility: Option<ReadVisibility>,
             allowed: &dyn Fn(&str) -> bool,
         ) -> HybridTxn {
-            // An attached graph cannot apply every policy (see `VirtualGraph::begin`): to such a
-            // reader it is one it has no access to, and stored-only queries run.
-            let judged = visibility
-                .as_ref()
-                .is_none_or(|v| !v.needs_recorded_writers());
+            // An attached graph cannot apply every policy (see `VirtualMapping::settled`): to such
+            // a reader it is one it has no access to, and stored-only queries run.
+            let hard = visibility.as_ref().filter(|v| v.needs_recorded_writers());
+            let allowed = self
+                .parts
+                .iter()
+                .map(|p| allowed(&p.name) && hard.is_none_or(|v| p.whole.settled(v).is_some()))
+                .collect();
             HybridTxn {
                 attached: Arc::clone(self),
                 visibility,
-                allowed: self
-                    .parts
-                    .iter()
-                    .map(|p| judged && allowed(&p.name))
-                    .collect(),
+                allowed,
                 txns: self.parts.iter().map(|_| None).collect(),
             }
         }

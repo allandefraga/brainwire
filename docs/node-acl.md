@@ -296,8 +296,9 @@ The list of a rule takes up to 100,000 table names over all properties.
 whose versions name the fields the server applies. Without it, or without a field,
 do not send it: every version refuses a policy with a field it does not know.
 
-**Virtual graphs** cannot apply these fields. A virtual graph refuses the transaction. In a
-hybrid graph the attached graphs are closed to such a reader, as without a grant, and
-queries over stored data run.
+**Virtual graphs** apply both fields when every element names its one source table. Otherwise a
+virtual graph refuses the transaction, and in a hybrid graph the attached graph is closed to such a
+reader, as without a grant, while queries over stored data run. See
+[property rules and denied tables](guides/virtual-acl.md#property-rules-and-denied-tables).
 
 See the [design](design/2026-12-24-property-acl.md).

@@ -51,7 +51,8 @@ its properties, including those the blocked table wrote. On stored graphs two
 more policy fields, `property_scope` and `denied_tables`, hide a property or the
 whole node by the table that wrote it
 ([node ACL](../node-acl.md#hiding-a-property-by-the-table-that-wrote-it));
-virtual graphs cannot apply them and refuse such a reader. A virtual row has one
+a virtual graph applies them [when its elements name their
+tables](#property-rules-and-denied-tables). A virtual row has one
 table, so a blocked table hides it. `*` (untracked) is never a table, and
 a node without tables is hidden while the scope restricts anything. Names
 compare in one canonical form on both sides (spaces trimmed, `"` and backtick
@@ -92,6 +93,30 @@ flowchart LR
 
 Without `sources` on it, the edge between `a` and `b` is still returned; the edge to `c` is not,
 because `c` is hidden.
+
+### Property rules and denied tables
+
+A virtual row comes from one table. When the mapping names that table (`"sources": {"const":
+["crm.clients"]}` on a label, `"sources": ["crm.clients"]` on a relationship or link), a reader's
+`property_scope` and `denied_tables` are settled once per transaction: either the reader may read
+the table and nothing of the row is hidden, or the whole row is.
+
+```mermaid
+flowchart LR
+  P["policy with property_scope<br/>or denied_tables"] --> Q{"would a rule hide a property<br/>of a row that stays visible,<br/>or is a table not known?"}
+  Q -->|no| R["runs, on the table axis alone"]
+  Q -->|yes| F["refused"]
+```
+
+A reader is refused, and in a hybrid graph the attached graph is closed to it as without a grant,
+when one element of the graph:
+
+- names several tables, and the policy blocks some of them;
+- takes its `sources` from a column, or names none, while the policy denies a table or has a rule
+  on one of the element's properties;
+- maps a column that a `writer` rule reads.
+
+So name the table of every label, relationship and link that such readers use.
 
 ### Deny
 

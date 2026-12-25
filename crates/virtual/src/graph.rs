@@ -183,13 +183,15 @@ impl VirtualGraph {
     }
 
     pub fn begin(&self, visibility: Option<&ReadVisibility>) -> Result<VirtualTxn, VirtualError> {
-        // ponytail: the SQL this compiles to does not judge single properties. A mapping whose
-        // tables are constant could be checked once, here, when such a reader needs it.
-        if visibility.is_some_and(ReadVisibility::needs_recorded_writers) {
-            return Err(VirtualError::Procedure(ExecError::Forbidden(
-                "a virtual graph cannot apply denied_tables or property_scope",
-            )));
-        }
+        let settled = match visibility.filter(|v| v.needs_recorded_writers()) {
+            Some(v) => Some(self.inner.mapping.settled(v).ok_or_else(|| {
+                VirtualError::Procedure(ExecError::Forbidden(
+                    "this virtual graph cannot apply the reader's denied_tables or property_scope",
+                ))
+            })?),
+            None => None,
+        };
+        let visibility = settled.as_ref().or(visibility);
         let txn = self.inner.source.begin(visibility)?;
         let cache = self.inner.cache.as_ref().and_then(|c| c.lookup(&txn));
         Ok(VirtualTxn {

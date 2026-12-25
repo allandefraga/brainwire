@@ -1989,10 +1989,10 @@ fn each_attached_graph_has_its_own_grant() {
     }
 }
 
-/// An attached graph cannot apply `property_scope` or `denied_tables`: to a reader who carries
-/// one it is a graph without a grant.
+/// An attached graph whose elements name no tables cannot apply `denied_tables`, nor a rule on
+/// one of its properties: to a reader who carries one it is a graph without a grant.
 #[test]
-fn a_reader_with_property_rules_reads_no_attached_graph() {
+fn a_reader_whose_rules_an_attached_graph_cannot_settle_does_not_read_it() {
     let fx = fixture(Kind::File).unwrap();
     let db = fx.dbs().get("crm").unwrap();
     let attached = fx.dbs().hybrid("crm").unwrap();
@@ -2000,8 +2000,12 @@ fn a_reader_with_property_rules_reads_no_attached_graph() {
         (r#"{"allow_all":true}"#, true),
         (r#"{"allow_all":true,"denied_tables":["hr"]}"#, false),
         (
-            r#"{"allow_all":true,"property_scope":{"name":{"tables":["hr"]}}}"#,
+            r#"{"allow_all":true,"property_scope":{"status":{"tables":["hr"]}}}"#,
             false,
+        ),
+        (
+            r#"{"allow_all":true,"property_scope":{"no_property":{"tables":["hr"]}}}"#,
+            true,
         ),
     ] {
         let policy: ReadVisibility = serde_json::from_str(policy).unwrap();
@@ -5307,6 +5311,166 @@ fn warehouse_row_acl_oracle_databricks_3_of_4() {
 #[test]
 fn warehouse_row_acl_oracle_databricks_4_of_4() {
     row_acl_oracle(Kind::Databricks, 3, 4);
+}
+
+/// The table every element is read from, one each, as a platform declares them.
+fn one_table(name: &str) -> &'static str {
+    match name {
+        "Order" | "PLACED_BY" => "lake.orders",
+        "Item" | "CONTAINS" => "lake.items",
+        "Payment" | "PAID_FROM" => "lake.payments",
+        "HAD_EVENT" => "lake.order_events",
+        other => panic!("{other}"),
+    }
+}
+
+/// The policies a platform sends to a server that hides properties: beside the table axis, a
+/// rule for every property a blocked table declares, under any label, and denied tables. Where
+/// every virtual element names its table they answer as on a stored graph.
+fn property_rules_oracle(kind: Kind) {
+    let Some(mut fx) = fixture(kind) else {
+        eprintln!("skipped: the source of this kind is not available");
+        return;
+    };
+    row_acl(&mut fx, kind);
+    let data = fx.config.server.data_dir.clone();
+    fx.dbs = None;
+    let mut lake = brainwire_virtual::catalog::load_one(&data, "lake").unwrap();
+    for n in &mut lake.nodes {
+        let table = serde_json::json!({"const": [one_table(&n.label)]});
+        n.acl.as_mut().unwrap().sources = serde_json::from_value(table).unwrap();
+    }
+    for e in &mut lake.edges {
+        e.sources = Some(vec![one_table(&e.rel_type).into()]);
+    }
+    brainwire_virtual::catalog::remove(&data, "lake").unwrap();
+    brainwire_virtual::catalog::save(&data, "lake", &lake).unwrap();
+    let mut def = serde_json::to_value(
+        brainwire_virtual::hybrid::load(&data, "crm")
+            .unwrap()
+            .unwrap()
+            .public(),
+    )
+    .unwrap();
+    for l in def["links"].as_array_mut().unwrap() {
+        l["sources"] = serde_json::json!([one_table(l["type"].as_str().unwrap())]);
+    }
+    let def = brainwire_virtual::hybrid::HybridDefinition::from_json(&def.to_string()).unwrap();
+    brainwire_virtual::hybrid::save(&data, "crm", &def).unwrap();
+    let dbs = Arc::new(Databases::open_all(&fx.config).unwrap());
+    let oracle = dbs.get("oracle").unwrap();
+    let quoted = |l: Acl| {
+        let l: Vec<_> = l.unwrap_or(&[]).iter().map(|s| format!("'{s}'")).collect();
+        l.join(",")
+    };
+    for (_, _, label, rows) in lake_rows() {
+        for (k, (id, allow)) in rows.iter().enumerate().filter(|(_, r)| r.1.is_some()) {
+            let (deny, cids) = row_extra(k);
+            run_stored(
+                &oracle,
+                &format!(
+                    "CALL db.setNodeAcl({{label:'{label}', entityId:'{id}', allow:[{}], deny:[{}], connectorIds:[{}], sources:['{}']}})",
+                    quoted(*allow),
+                    quoted(deny),
+                    quoted(cids),
+                    one_table(label)
+                ),
+            );
+        }
+    }
+    for (from, t) in [
+        ("Order", "PLACED_BY"),
+        ("Order", "CONTAINS"),
+        ("Payment", "PAID_FROM"),
+        ("Customer", "HAD_EVENT"),
+    ] {
+        let to = if t == "HAD_EVENT" { ":Order" } else { "" };
+        let table = one_table(t);
+        run_stored(
+            &oracle,
+            &format!("MATCH (:{from})-[r:{t}]->({to}) SET r.acl_sources = ['{table}']"),
+        );
+    }
+    fx.dbs = Some(dbs);
+
+    let declared: [(&str, &[&str]); 4] = [
+        ("lake.orders", &["order_id", "status", "amount"]),
+        ("lake.items", &["item_id", "sku"]),
+        ("lake.payments", &["payment_id", "amount"]),
+        ("lake.order_events", &["event_type", "at", "importance"]),
+    ];
+    let readers: [&[&str]; 5] = [
+        &["lake.orders"],
+        &["lake.order_events"],
+        &["lake.items", "lake.payments"],
+        &["lake.payments"],
+        &["other.table"],
+    ];
+    let params = corpus_params();
+    let (mut diffs, mut seen) = (vec![], 0);
+    for blocked in readers {
+        for form in ["block", "allow", "deny", "both"] {
+            let mut rules: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for (table, properties) in declared.iter().filter(|(t, _)| blocked.contains(t)) {
+                for p in *properties {
+                    rules.entry(p).or_default().push(table);
+                }
+            }
+            let rules: BTreeMap<_, _> = rules
+                .into_iter()
+                .map(|(p, tables)| (p, serde_json::json!({ "tables": tables })))
+                .collect();
+            let readable: Vec<&str> = declared
+                .iter()
+                .map(|(t, _)| *t)
+                .chain(["crm.customers"])
+                .filter(|t| !blocked.contains(t))
+                .collect();
+            let mut policy = serde_json::json!({"principals": ["alice", "bob"]});
+            if form == "allow" {
+                policy["table_scope"] = serde_json::json!({"names": readable, "allow": true});
+            } else if form != "deny" {
+                policy["table_scope"] = serde_json::json!({"names": blocked, "allow": false});
+            }
+            if form == "deny" || form == "both" {
+                policy["denied_tables"] = serde_json::json!(blocked);
+            }
+            if form != "deny" && !rules.is_empty() {
+                policy["property_scope"] = serde_json::json!(rules);
+            }
+            let policy: ReadVisibility = serde_json::from_value(policy).unwrap();
+            for q in CORPUS
+                .iter()
+                .chain(AGG_CORPUS)
+                .chain(UNTYPED_CORPUS)
+                .chain(TWO_HOP_CORPUS)
+                .chain(TIMELINE_CORPUS)
+            {
+                let want = run(&fx, "oracle", q, &params, Some(policy.clone()))
+                    .unwrap_or_else(|e| panic!("oracle {form} {blocked:?}: {q}: {e}"));
+                let got = run(&fx, "crm", q, &params, Some(policy.clone()))
+                    .unwrap_or_else(|e| panic!("hybrid {form} {blocked:?}: {q}: {e}"));
+                seen += want.len();
+                if got != want {
+                    diffs.push(format!(
+                        "{form} {blocked:?}: {q}\n  got  {got:?}\n  want {want:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(seen > 0, "nothing came back: the comparison proves nothing");
+    assert!(diffs.is_empty(), "{}", diffs.join("\n"));
+}
+
+#[test]
+fn property_rules_oracle_duckdb_file() {
+    property_rules_oracle(Kind::File);
+}
+
+#[test]
+fn warehouse_property_rules_oracle_redshift() {
+    property_rules_oracle(Kind::Redshift);
 }
 
 /// A restricted reader of a per-row ACL sends its principals with the scan, so a table larger
