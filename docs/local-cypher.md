@@ -260,6 +260,8 @@ flowchart LR
 ```
 
 - Without `OF n ROWS` a batch has 1,000 rows. The number is a literal or a parameter.
+- A login that is changed or removed in the middle does not stop it: the batches left are
+  committed (see [bolt-auth.md](bolt-auth.md#change-logins-while-the-server-runs)).
 - **What was committed stays**, also when a later batch fails or the query times out. Write
   the query so that it can run again: `MERGE`, or a `WHERE` that skips what is done.
 - `ON ERROR FAIL`, the default, stops the query with the error. `ON ERROR CONTINUE` undoes that

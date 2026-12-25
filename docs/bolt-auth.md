@@ -223,7 +223,12 @@ request:
 - One whose principal was removed, or has another token, other graphs or another
   visibility, gets `Neo.ClientError.Security.AuthorizationExpired` and is closed. Its open
   transaction is rolled back. Neo4j drivers open a new connection, which gets the new
-  grants or is refused. A query that is already running ends first.
+  grants or is refused. A query that is already running ends first: the rows it still has to
+  send stop within a page of 1000, and a write that the client did not see confirmed is rolled
+  back.
+- A running `CALL { } IN TRANSACTIONS` also ends first, and **every batch it still has is
+  committed**. After taking a grant to write away, wait for such statements to end, or restart
+  the server to stop them now.
 
 A file that is missing, half written or invalid changes nothing: the server logs a warning
 and keeps the policy it had. Write the new file beside the old one and rename it over it. In

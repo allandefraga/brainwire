@@ -108,7 +108,7 @@ The connection is closed after that answer.
 - **An open transaction is rolled back**, also when the next request is its `COMMIT`. Let a token
   live longer than your longest transaction.
 - **A statement that is already running ends first.** The rows it still has to send stop within a
-  page of 1000.
+  page of 1000. A `CALL { } IN TRANSACTIONS` goes on committing its batches until it ends.
 - An idle connection is not closed by itself. It just cannot ask anything any more, except to log off
   and log on with a new token.
 
