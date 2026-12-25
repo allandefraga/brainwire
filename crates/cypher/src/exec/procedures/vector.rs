@@ -119,10 +119,7 @@ pub(super) fn run(
     let query = query_vector(index, vector)?;
     if index.populating {
         let percent = population_percent(ctx.txn, label.id, index)?;
-        return Err(semantic(format!(
-            "index {} is populating ({percent}%)",
-            index.name
-        )));
+        return Err(populating(ctx, &index.name, percent));
     }
     let column = label.column(&index.property);
     nearest(ctx, label.id, index, column, &query, k)?
@@ -249,6 +246,16 @@ fn nearest(
     // Reading a node is slow only when it comes from disk, where threads do help.
     let workers = workers.min(candidates.len().div_ceil(16)).max(1);
     Ok(best(parallel::on_workers(ctx, workers, rescore)?, k))
+}
+
+/// The refusal of a search while its index is built; how far it is counts hidden nodes too, so a
+/// reader is not told.
+pub(super) fn populating(ctx: &Context<'_, '_>, name: &str, percent: u8) -> ExecError {
+    let progress = match ctx.visibility {
+        Some(v) if !v.sees_everything() => String::new(),
+        _ => format!(" ({percent}%)"),
+    };
+    semantic(format!("index {name} is populating{progress}"))
 }
 
 fn workers(chunks: usize) -> usize {

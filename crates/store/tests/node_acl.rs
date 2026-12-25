@@ -232,19 +232,16 @@ fn visibility_filter_keeps_dangling_corruption_detection_and_control_errors() {
     key[10..18].copy_from_slice(&(b.0 + 1000).to_be_bytes());
     broken.put(Cf::Out, key, value);
     broken.commit().unwrap();
-    assert!(matches!(
-        graph::sparse_projection_with_visibility_and_control(
-            &db.begin(),
-            &opts,
-            Some(&deny),
-            |_| Ok(())
-        ),
-        Err(ProjectionError::MissingNode)
-    ));
+    let project = |policy| {
+        graph::sparse_projection_with_visibility_and_control(&db.begin(), &opts, policy, |_| Ok(()))
+    };
+    assert!(matches!(project(None), Err(ProjectionError::MissingNode)));
+    // A reader is not told that a relationship it cannot see is broken.
+    assert!(project(Some(&deny)).unwrap().nodes.is_empty());
 }
 
 #[test]
-fn visibility_precharges_acl_and_full_record_paths_keep_node_guards() {
+fn judging_is_not_charged_and_full_record_paths_keep_node_guards() {
     let (_dir, _resources, db, catalog) = setup();
     let mut tx = db.begin();
     let node = graph::merge_node(
@@ -266,27 +263,22 @@ fn visibility_precharges_acl_and_full_record_paths_keep_node_guards() {
             + identity_len
             + std::mem::size_of::<graph::NodeRecord>()
             + raw_len;
-    let raw_acl = tx.get(Cf::Acl, &node.0.to_be_bytes()).unwrap().unwrap();
-    let acl_estimate = raw_acl.len() * 32 + 1024;
-    let mut attempts = Vec::new();
-    let error = graph::node_visible_with_control::<graph::GraphError>(
-        &tx,
-        &catalog,
-        node,
-        &policy(),
-        |bytes| {
-            attempts.push(bytes);
-            if bytes > 0 {
-                Err(graph::GraphError::UnknownLabel("guard sentinel".into()))
-            } else {
+    // Neither the ACL nor the record is charged: a refusal would tell of a node that is hidden.
+    let mut document_policy = policy();
+    document_policy.knowledge_grants = Some(vec![]);
+    for policy in [policy(), document_policy] {
+        let visible = graph::node_visible_with_control::<graph::GraphError>(
+            &tx,
+            &catalog,
+            node,
+            &policy,
+            |bytes| {
+                assert_eq!(bytes, 0);
                 Ok(())
-            }
-        },
-    )
-    .unwrap_err();
-    assert!(matches!(error,graph::GraphError::UnknownLabel(ref value) if value=="guard sentinel"));
-    assert_eq!(attempts, vec![0, acl_estimate]);
-    assert!(acl_estimate < node_estimate);
+            },
+        );
+        assert!(visible.unwrap());
+    }
     // APIs returning an owned node still reserve before decoding it.
     let mut attempts = Vec::new();
     let error = graph::get_node_with_visibility_and_control::<graph::GraphError>(
@@ -311,31 +303,6 @@ fn visibility_precharges_acl_and_full_record_paths_keep_node_guards() {
         matches!(error,graph::GraphError::UnknownLabel(ref value) if value=="node guard sentinel")
     );
     assert_eq!(attempts, vec![0, node_estimate]);
-    let mut document_policy = policy();
-    document_policy.knowledge_grants = Some(vec![]);
-    let mut attempts = Vec::new();
-    let error = graph::node_visible_with_control::<graph::GraphError>(
-        &tx,
-        &catalog,
-        node,
-        &document_policy,
-        |bytes| {
-            attempts.push(bytes);
-            if bytes > 0 {
-                Err(graph::GraphError::UnknownLabel(
-                    "document guard sentinel".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error,graph::GraphError::UnknownLabel(ref value) if value=="document guard sentinel")
-    );
-    // The ACL row alone; the payload is not decoded to learn that it is no document.
-    assert_eq!(attempts, vec![0, acl_estimate]);
     assert_eq!(
         graph::node_visible_with_control::<graph::GraphError>(
             &tx,
@@ -351,34 +318,9 @@ fn visibility_precharges_acl_and_full_record_paths_keep_node_guards() {
     let mut broken = db.begin();
     let mut raw_acl = vec![b'{'; 20_000];
     raw_acl[0] = 1;
-    broken.put(Cf::Acl, node.0.to_be_bytes().to_vec(), raw_acl.clone());
+    broken.put(Cf::Acl, node.0.to_be_bytes().to_vec(), raw_acl);
     broken.commit().unwrap();
     let tx = db.begin();
-    let mut positive_calls = 0;
-    let mut charged = 0;
-    let error = graph::node_visible_with_control::<graph::GraphError>(
-        &tx,
-        &catalog,
-        node,
-        &policy(),
-        |bytes| {
-            charged += bytes;
-            if bytes > 0 {
-                positive_calls += 1;
-            }
-            if positive_calls == 1 {
-                Err(graph::GraphError::UnknownLabel("ACL guard sentinel".into()))
-            } else {
-                Ok(())
-            }
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error,graph::GraphError::UnknownLabel(ref value) if value=="ACL guard sentinel")
-    );
-    assert_eq!(positive_calls, 1);
-    assert_eq!(charged, raw_acl.len() * 32 + 1024);
     assert!(graph::node_visible(&tx, &catalog, node, &policy()).is_err());
 }
 

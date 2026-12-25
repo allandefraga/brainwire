@@ -399,6 +399,11 @@ fn declarations_in_both_dialects() {
     assert!(db.has_vector_index_format());
     let pending = "CALL db.idx.vector.queryNodes('Doc','embedding',1,vecf32([1.0,2.0])) YIELD node RETURN node";
     assert!(error(&db, pending).contains("vector_Doc_embedding is populating (0%)"));
+    // How far a build is counts what the reader cannot see.
+    let building = restricted(&db, "alice", pending, &BTreeMap::new()).unwrap_err();
+    assert!(building
+        .to_string()
+        .ends_with("vector_Doc_embedding is populating"));
     db.build_pending_indexes().unwrap();
     assert!(run(&db, pending).rows.is_empty());
     let shown = run(

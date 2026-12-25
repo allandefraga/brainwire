@@ -672,6 +672,7 @@ pub(super) fn prepare_node_acl(
 fn projection_error(error: ProjectionError) -> ExecError {
     match error {
         ProjectionError::Store(error) => error.into(),
+        ProjectionError::Graph(error) => error.into(),
         ProjectionError::Interrupted => ExecError::TimedOut,
         ProjectionError::MemoryLimit { limit, attempted } => {
             ExecError::MemoryLimit { limit, attempted }
@@ -984,6 +985,9 @@ pub(super) fn run(
                 "declared_only"
             }
         };
+        // How far a build is counts hidden nodes too: a reader gets null.
+        let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
+        let progress = |p: u8| (p == 100 || !restricted).then(|| f64::from(p));
         let percent = |state: &str| (state != "populating").then_some(100.0);
         let mut rows = Vec::new();
         let mut add = |i: Index| {
@@ -1055,7 +1059,7 @@ pub(super) fn run(
                     name: &index.name,
                     entity: "node",
                     kind: "VECTOR",
-                    percent: Some(f64::from(percent)),
+                    percent: progress(percent),
                     options: vector::shown_options(index),
                     fulltext: None,
                 })?;
@@ -1070,9 +1074,7 @@ pub(super) fn run(
                     let stats = ctx.txn.fulltext_stats(ft.id);
                     (stats.documents, stats.truncated)
                 });
-                let percent = f64::from(brainwire_store::fulltext::population_percent(
-                    ctx.txn, ty, ft,
-                )?);
+                let percent = brainwire_store::fulltext::population_percent(ctx.txn, ty, ft)?;
                 add(Index {
                     label: &ty.label,
                     property: "",
@@ -1080,7 +1082,7 @@ pub(super) fn run(
                     name: &ft.name,
                     entity: "node",
                     kind: "FULLTEXT",
-                    percent: Some(percent),
+                    percent: progress(percent),
                     options: BTreeMap::new(),
                     fulltext: Some((ft, counters)),
                 })?;

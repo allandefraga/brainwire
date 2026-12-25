@@ -116,6 +116,8 @@ pub enum ProjectionError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
+    Graph(#[from] GraphError),
+    #[error(transparent)]
     Matrix(#[from] SparseMatrixError),
     #[error("edge references a node missing from the node column family")]
     MissingNode,
@@ -177,8 +179,9 @@ pub fn sparse_projection_with_control(
     sparse_projection_with_visibility_and_control(txn, options, None, control)
 }
 
-/// Filter private node ACLs before creating CSR indices or computing degrees.
-/// Physical node/edge scan caps still include hidden records.
+/// Filter private node ACLs before creating CSR indices or computing degrees. A restricted
+/// reader's limits, bytes included, count what it sees: a hidden node or relationship charged to
+/// them would tell how many there are (M4). The deadline bounds the scan.
 pub fn sparse_projection_with_visibility_and_control(
     txn: &Txn<'_>,
     options: &ProjectionOptions,
@@ -220,28 +223,21 @@ pub fn sparse_projection_with_visibility_and_control(
             }
         };
     let mut nodes = Vec::new();
-    let mut hidden_nodes = Vec::new();
+    let mut judge = match (visibility, &catalog) {
+        (Some(policy), Some(catalog)) => Some(NodeJudge::new(txn, catalog, policy)?),
+        _ => None,
+    };
     let mut scanned_nodes = 0;
-    txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, value| {
+    txn.visit_prefix::<ProjectionError>(Cf::Node, &[], |key, _| {
         control(0)?;
-        reserve(128, &mut control)?;
         let id = node_id_value(key)?;
-        if let Some(policy) = visibility {
-            reserve(estimate_node_allocation(value)?, &mut control)?;
-            let (_, row) =
-                decode_node(value).map_err(|e| ProjectionError::Invalid(e.to_string()))?;
-            let acl_bytes = txn.get(Cf::Acl, key)?;
-            if let Some(bytes) = &acl_bytes {
-                reserve(estimate_acl_allocation(bytes)?, &mut control)?;
-            }
-            let acl = acl_bytes.as_deref().map(decode_node_acl).transpose()?;
-            if !policy.is_visible(acl.as_ref(), has_document_id(catalog.as_ref(), id, &row)) {
-                hidden_nodes.push(id);
+        if visibility.is_some() {
+            let judged = judge.as_mut().map(|judge| judge.visible(id, |_| Ok(())));
+            if !judged.unwrap_or(Ok::<_, ProjectionError>(false))? {
                 return Ok(());
             }
         }
-        // A restricted reader's limits count what it sees: a hidden node or relationship
-        // charged to them would tell how many there are (M4). The deadline bounds the scan.
+        reserve(128, &mut control)?;
         if scanned_nodes == options.max_nodes {
             return Err(ProjectionError::Limit {
                 resource: "maxNodes",
@@ -278,19 +274,14 @@ pub fn sparse_projection_with_visibility_and_control(
         }
         let row = nodes.binary_search(&source).ok();
         let col = nodes.binary_search(&target).ok();
-        if (row.is_none() && hidden_nodes.binary_search(&source).is_err())
-            || (col.is_none() && hidden_nodes.binary_search(&target).is_err())
-        {
-            return Err(ProjectionError::MissingNode);
-        }
         let (Some(row), Some(col)) = (row, col) else {
-            return Ok(());
+            // An end a restricted reader does not have may only be hidden from it.
+            return match visibility {
+                Some(_) => Ok(()),
+                None => Err(ProjectionError::MissingNode),
+            };
         };
         if let Some(policy) = visibility.filter(|p| p.tables_engaged()) {
-            reserve(
-                estimate_row_allocation(value).map_err(StoreError::from)?,
-                &mut control,
-            )?;
             let record = decode_row(value).map_err(StoreError::from)?;
             if !edge_row_readable(catalog.as_ref(), edge_type, &record, policy) {
                 return Ok(());
@@ -1384,7 +1375,7 @@ pub fn node_visible(
 }
 
 /// Check visibility without owning node properties. Stored node bytes are still validated;
-/// private ACL allocation is admitted before decoding. Under document grants the stored value
+/// the ACL is decoded for the moment (8 MiB at most) and not charged to the reader. Under document grants the stored value
 /// also tells whether the node has a `document_id`, when its ACL row leaves that open.
 /// Callback errors preserve their type.
 pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
@@ -1490,14 +1481,14 @@ impl Verdict {
     }
 }
 
+/// Judging costs the reader's limit nothing: the size of a hidden node's ACL would tell of it.
+/// What it allocates ends with the call, but for the decisions kept, and `MAX_ACL_BYTES` bounds it.
 fn acl_verdict<E: From<StoreError>>(
     acl_bytes: Option<&[u8]>,
     policy: &ReadVisibility,
     control: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Verdict, E> {
-    if let Some(acl_bytes) = acl_bytes {
-        control(estimate_acl_allocation(acl_bytes)?)?;
-    }
+    control(0)?;
     Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
 }
 
@@ -1584,9 +1575,7 @@ pub fn node_tables<E: From<StoreError>>(
         if let Some(tables) = NODE_TABLES.with(|kept| kept.borrow().get(key).cloned()) {
             return Ok(tables);
         }
-        if let Some(bytes) = acl_bytes {
-            control(estimate_acl_allocation(bytes)?)?;
-        }
+        control(0)?;
         let acl = acl_bytes.map(decode_node_acl).transpose()?;
         let sources = acl.map(|acl| acl.sources).unwrap_or_default();
         let tables = std::rc::Rc::new(ElementTables::new(&sources));
@@ -1716,7 +1705,8 @@ pub(crate) fn read_acl_page<E: From<GraphError> + From<StoreError>>(
     let mut listed = 0u32.to_be_bytes().to_vec();
     let mut wide = false;
     let rows = txn.visit_range::<E>(Cf::Acl, &from, &to, |key, acl| {
-        control(estimate_acl_allocation(acl)?)?;
+        control(0)?;
+        estimate_acl_allocation(acl)?;
         let kind = &mut kinds[place(key)?];
         if *kind == 0 {
             return Ok(());
@@ -3600,47 +3590,32 @@ mod tests {
     }
 
     #[test]
-    fn visibility_without_document_grants_does_not_allocate_the_node_payload() {
+    fn judging_a_node_costs_the_reader_nothing() {
         let (_dir, _resources, db, catalog, id) = visibility_fixture();
         let txn = db.begin();
         for (principal, expected) in [("alice", true), ("bob", false)] {
-            let mut charged = 0usize;
             let policy = ReadVisibility {
                 principals: vec![principal.into()],
                 ..Default::default()
             };
             let visible =
                 node_visible_with_control::<GraphError>(&txn, &catalog, id, &policy, |bytes| {
-                    charged = charged.checked_add(bytes).unwrap();
-                    if charged > 16_384 {
-                        Err(GraphError::Catalog("synthetic allocation limit".into()))
-                    } else {
-                        Ok(())
-                    }
+                    assert_eq!(bytes, 0);
+                    Ok(())
                 })
                 .unwrap();
             assert_eq!(visible, expected);
-            assert!(charged > 0 && charged < 16_384);
         }
+        // The deadline is still asked.
         let error = node_visible_with_control::<GraphError>(
             &txn,
             &catalog,
             id,
             &ReadVisibility::default(),
-            |bytes| {
-                if bytes == 0 {
-                    Ok(())
-                } else {
-                    Err(GraphError::Catalog(
-                        "synthetic ACL admission refusal".into(),
-                    ))
-                }
-            },
+            |_| Err(GraphError::Catalog("synthetic deadline".into())),
         )
         .unwrap_err();
-        assert!(
-            matches!(error, GraphError::Catalog(ref text) if text == "synthetic ACL admission refusal")
-        );
+        assert!(matches!(error, GraphError::Catalog(ref text) if text == "synthetic deadline"));
     }
 
     #[test]

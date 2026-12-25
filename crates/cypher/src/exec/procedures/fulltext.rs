@@ -101,7 +101,7 @@ pub(super) fn prepare<'a>(args: &[Expr], ctx: &Context<'a, '_>) -> Result<Query<
         .terms;
     if index.state != FulltextState::Ready {
         let percent = population_percent(ctx.txn, ty, index)?;
-        return Err(semantic(format!("index {name} is populating ({percent}%)")));
+        return Err(super::vector::populating(ctx, &name, percent));
     }
     Ok(Query {
         ty,
@@ -212,20 +212,25 @@ impl<'q> Cursor<'q> {
     }
 }
 
-/// Adds the postings of every key that starts with `prefix` to `found`.
+/// Adds the postings of every key that starts with `prefix` to `found`, without those the
+/// reader may not see: kept until the search ends, they would count against its limit.
 fn gather(
     ctx: &Context<'_, '_>,
+    ruled: &[(u16, &str)],
     prefix: &[u8],
     found: &mut Vec<(NodeId, FieldHit)>,
 ) -> Result<(), ExecError> {
     ctx.txn
         .visit_prefix::<ExecError>(Cf::Idx, prefix, |key, value| {
             ctx.budget.tick()?;
-            let hits = decode_posting(value)?;
+            let node = key_node(key)?;
+            if !graph::visible(ctx, node)? {
+                return Ok(());
+            }
+            let hits = read_hits(value, hidden_fields(ctx, ruled, node)?)?;
             // Twice, for the room a growing vector keeps.
             ctx.budget
                 .charge(hits.len() * 2 * std::mem::size_of::<(NodeId, FieldHit)>())?;
-            let node = key_node(key)?;
             found.extend(hits.into_iter().map(|hit| (node, hit)));
             Ok(())
         })
@@ -235,6 +240,7 @@ fn gather(
 /// start that is already too far skips every word that shares it.
 fn fuzzy_list(
     ctx: &Context<'_, '_>,
+    ruled: &[(u16, &str)],
     index: u32,
     word: &str,
     edits: u8,
@@ -262,7 +268,7 @@ fn fuzzy_list(
             near => {
                 let postings = term_prefix(index, &term);
                 if near.is_ok() {
-                    gather(ctx, &postings, &mut found)?;
+                    gather(ctx, ruled, &postings, &mut found)?;
                 }
                 [&postings[..], &[0xFF; 9]].concat()
             }
@@ -470,6 +476,7 @@ pub(super) fn run(
     ctx.budget
         .charge(k.saturating_mul(HIT_BYTES).saturating_add(cursor_bytes))?;
     let id = query.index.id;
+    let ruled = ruled_fields(ctx, &query);
     let lists = query
         .terms
         .iter()
@@ -477,10 +484,10 @@ pub(super) fn run(
             Term::Word(_) => Ok(Vec::new()),
             Term::Prefix(start) => {
                 let mut found = Vec::new();
-                gather(ctx, &terms_from(id, start), &mut found)?;
+                gather(ctx, &ruled, &terms_from(id, start), &mut found)?;
                 listed(ctx, found)
             }
-            Term::Fuzzy(word, edits) => fuzzy_list(ctx, id, word, *edits),
+            Term::Fuzzy(word, edits) => fuzzy_list(ctx, &ruled, id, word, *edits),
             Term::Phrase(words) => phrase_list(ctx, &query, words),
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -498,7 +505,6 @@ pub(super) fn run(
         .collect();
     let mut df = vec![0u64; query.terms.len()];
     let restricted = ctx.visibility.is_some_and(|v| !v.sees_everything());
-    let ruled = ruled_fields(ctx, &query);
     // Pass 1: df per positive term, also for a single term, so every score is
     // final before it enters the heap and ties are exact at the K boundary.
     // ponytail: one extra key scan per single-term query; skip it (scaling by
@@ -590,8 +596,13 @@ pub(super) fn run(
     while let Some(node) = lowest(&mut cursors, &positive, ctx)? {
         let _scope = ctx.budget.scope();
         ctx.budget.tick()?;
-        // Whether the node itself is hidden is asked last, and drops it whatever this says.
-        let hidden = hidden_fields(ctx, &ruled, node)?;
+        // Whether the node itself is hidden is asked last, when no field is: nothing of a hidden
+        // one is read.
+        let hidden = if ruled.is_empty() || visible(&mut judge, ctx, node)? {
+            hidden_fields(ctx, &ruled, node)?
+        } else {
+            u16::MAX
+        };
         let mut matched = true;
         let mut found = false;
         let mut score = 0.0;
