@@ -178,6 +178,8 @@ impl HousekeepingSection {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerSection {
     pub listen: String,
+    /// Where `GET /metrics` answers; empty is nowhere.
+    pub metrics_listen: String,
     pub data_dir: PathBuf,
     pub default_database: String,
     pub max_message: ByteSize,
@@ -228,6 +230,7 @@ impl Default for ServerSection {
     fn default() -> Self {
         ServerSection {
             listen: "127.0.0.1:7687".to_string(),
+            metrics_listen: String::new(),
             data_dir: PathBuf::from("./data"),
             default_database: "default".to_string(),
             max_message: ByteSize(256 << 20),
@@ -338,9 +341,10 @@ pub enum ConfigError {
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 44] = [
+pub(crate) const KEYS: [&str; 45] = [
     "server.listen",
     "server.data_dir",
+    "server.metrics_listen",
     "server.default_database",
     "server.max_message",
     "server.max_decoded_message",
@@ -458,6 +462,8 @@ struct FileServerSection {
     listen: Option<String>,
     #[serde(default)]
     data_dir: Option<PathBuf>,
+    #[serde(default)]
+    metrics_listen: Option<String>,
     #[serde(default)]
     default_database: Option<String>,
     #[serde(default)]
@@ -812,6 +818,10 @@ fn apply_file(
         config.server.data_dir = v;
         sources.insert("server.data_dir", Source::File(path.to_path_buf()));
     }
+    if let Some(v) = file.server.metrics_listen {
+        config.server.metrics_listen = v;
+        sources.insert("server.metrics_listen", Source::File(path.to_path_buf()));
+    }
     if let Some(v) = file.server.default_database {
         config.server.default_database = v;
         sources.insert("server.default_database", Source::File(path.to_path_buf()));
@@ -1008,6 +1018,11 @@ fn apply_env(
         sources.insert("server.data_dir", Source::Env(var));
     }
 
+    let var = env_var_name("server.metrics_listen");
+    if let Some(v) = env.get(&var) {
+        config.server.metrics_listen = v.clone();
+        sources.insert("server.metrics_listen", Source::Env(var));
+    }
     let var = env_var_name("server.default_database");
     if let Some(v) = env.get(&var) {
         config.server.default_database = v.clone();
@@ -1464,6 +1479,8 @@ pub fn default_file() -> String {
          [server]\n\
          # Address the Bolt server listens on.\n\
          listen = \"{listen}\"\n\
+         # Where a monitor reads GET /metrics (Prometheus). It has no login: private network only.\n\
+         # metrics_listen = \"127.0.0.1:2004\"\n\
          # Directory holding one subdirectory per database.\n\
          data_dir = \"{data_dir}\"\n\
          # Database used when a driver does not name one in BEGIN or RUN.\n\
@@ -1729,6 +1746,7 @@ fn value_text(config: &Config, key: &str) -> String {
     match key {
         "server.listen" => config.server.listen.clone(),
         "server.data_dir" => config.server.data_dir.display().to_string(),
+        "server.metrics_listen" => config.server.metrics_listen.clone(),
         "server.default_database" => config.server.default_database.clone(),
         "server.max_message" => config.server.max_message.to_string(),
         "server.max_decoded_message" => config.server.max_decoded_message.to_string(),
@@ -2845,6 +2863,7 @@ mod tests {
             &env(&[
                 ("BRAINWIRE_SERVER_LISTEN", "0.0.0.0:9999"),
                 ("BRAINWIRE_SERVER_DATA_DIR", "/tmp/brainwire-data"),
+                ("BRAINWIRE_SERVER_METRICS_LISTEN", "127.0.0.1:2004"),
                 ("BRAINWIRE_SERVER_DEFAULT_DATABASE", "other_db"),
                 ("BRAINWIRE_SERVER_MAX_MESSAGE", "512MiB"),
                 ("BRAINWIRE_SERVER_MAX_DECODED_MESSAGE", "32MiB"),
@@ -2898,6 +2917,7 @@ mod tests {
             loaded.config.server.data_dir,
             PathBuf::from("/tmp/brainwire-data")
         );
+        assert_eq!(loaded.config.server.metrics_listen, "127.0.0.1:2004");
         assert_eq!(loaded.config.server.default_database, "other_db");
         assert_eq!(loaded.config.server.max_message.0, 512 << 20);
         assert_eq!(loaded.config.server.max_decoded_message.0, 32 << 20);

@@ -15,6 +15,7 @@ mod housekeeping;
 #[cfg(feature = "virtual-duckdb-engine")]
 mod materialize;
 mod memory_pressure;
+mod metrics;
 mod probe;
 mod process_memory;
 mod remote;

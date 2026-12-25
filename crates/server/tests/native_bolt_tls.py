@@ -1,6 +1,7 @@
 """Exercise TLS-only Bolt with a synthetic CA, policy and disposable store."""
 import argparse
 from contextlib import ExitStack
+from http import client as http_client
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 
 def run(binary):
-    from neo4j import TrustCustomCAs
+    from neo4j import GraphDatabase, TrustCustomCAs
     from neo4j.exceptions import Neo4jError, ServiceUnavailable
 
     from brainwire import connect
@@ -324,14 +325,60 @@ def run(binary):
         finally:
             stop_server(server)
 
-        server = start_server(env)
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            metrics_at = reserved.getsockname()
+        server = start_server(env | {"BRAINWIRE_SERVER_METRICS_LISTEN": "%s:%s" % metrics_at})
         try:
             wait_for_handshake(server, {})
             assert probe("handshake", client_tls).returncode != 0
+
+            def http(method, path):
+                connection = http_client.HTTPConnection(*metrics_at, timeout=5)
+                connection.request(method, path)
+                answer = connection.getresponse()
+                return answer.status, answer.read().decode()
+
+            def metrics():
+                status, body = http("GET", "/metrics")
+                assert status == 200, status
+                samples = (line.rsplit(" ", 1) for line in body.splitlines() if line[0] != "#")
+                return body, {name: float(value) for name, value in samples}
+
+            _, before = metrics()
+            login = ("reader", tokens["reader"])
+            with GraphDatabase.driver(f"bolt://{address}", auth=login) as driver:
+                for _ in range(3):
+                    driver.execute_query("MATCH (c:Customer) RETURN c.entity_id AS id")
+                try:
+                    driver.execute_query("RETURN nowhere")
+                except Neo4jError:
+                    pass
+                with GraphDatabase.driver(f"bolt://{address}", auth=("reader", "wrong")) as stranger:
+                    try:
+                        stranger.verify_connectivity()
+                    except Neo4jError:
+                        pass
+                body, after = metrics()
+            grown = lambda name: after[name] - before[name]
+            assert grown("brainwire_statement_seconds_count") == 3, body
+            assert after['brainwire_statement_seconds_bucket{le="+Inf"}'] == after["brainwire_statement_seconds_count"]
+            assert grown("brainwire_statement_seconds_sum") > 0
+            assert grown('brainwire_failures_total{class="client"}') == 1, body
+            assert grown("brainwire_logins_refused_total") == 1, body
+            assert after["brainwire_connections_open"] >= 1 and after["brainwire_connections_max"] == 64
+            assert after["brainwire_graphs"] == len(list((root / "store").glob("*/CURRENT"))) and after["brainwire_graphs_damaged"] == 0
+            assert 0 < after["brainwire_disk_free_bytes"] < after["brainwire_disk_total_bytes"]
+            assert not any(name in body for name in ("reader", "default", "Customer")), body
+            assert http("GET", "/")[0] == 404 and http("POST", "/metrics")[0] == 405
+            silent = [socket.create_connection(metrics_at) for _ in range(7)]
+            metrics()  # still a place for the monitor
+            for connection in silent:
+                connection.close()
         finally:
             stop_server(server)
     print("PASS: TLS-only Bolt, Python/agent CLI/probe/TUI verification, auth, restart, connection cap, drain, "
-          "logins and certificate replaced while serving, refusal of an empty disk")
+          "logins and certificate replaced while serving, refusal of an empty disk, metrics")
 
 
 if __name__ == "__main__":

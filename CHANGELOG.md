@@ -6,6 +6,8 @@
   certificate files again every 5 seconds. A login that was removed, or lost a grant, ends its open
   connections and their transactions; the others notice nothing. A broken file changes nothing. See
   [change logins while the server runs](docs/bolt-auth.md#change-logins-while-the-server-runs).
+- **Metrics for Prometheus.** `server.metrics_listen` answers `GET /metrics` with connections, statement
+  times, failures, memory and disk. Off by default. See [metrics](docs/metrics.md).
 - **`serve --refuse-empty`** stops a server whose data disk is missing or empty, instead of starting
   with an empty database.
 - **`auth init --graph '*'`** (or `prefix*`) makes an administrator of every graph, also of those

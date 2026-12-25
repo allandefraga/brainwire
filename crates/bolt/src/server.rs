@@ -395,6 +395,7 @@ where
             Err(_) => None,
         };
         let Some(permit) = permit else {
+            crate::metrics::refused();
             // Few at a time and not for long; the others are closed without a word.
             if let Ok(refusal) = Arc::clone(&refusals).try_acquire_owned() {
                 let tls = tls.clone();
@@ -469,7 +470,7 @@ where
             .await;
         };
         tokio::spawn(async move {
-            let _permit = permit;
+            let _permit = (permit, crate::metrics::Open::new());
             tokio::select! {
                 () = connection => {}
                 // An error means the place was given up: the client logged on.

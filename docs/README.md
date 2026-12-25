@@ -71,6 +71,7 @@ To size memory for your container, read [memory budgets](memory-defaults.md).
 | Keep storage tidy (idle flush, compaction, orphan repair, schema prune) | [Housekeeping](guides/housekeeping.md) |
 | Cap connections, regex and allocation cost | [Connection limits](connection-limits.md) · [Cypher regex](cypher-regex.md) · [Allocation guards](query-allocation-guards.md) |
 | An encrypted connection boundary | [Protected transport](protected-transport.md) |
+| Monitoring | [Metrics for Prometheus](metrics.md) |
 | Backups and recovery | [Checkpoints](checkpoints.md) · [Object storage backup](object-storage-backup.md) · [Termination and recovery](termination-recovery.md) · [WAL, memory and disk, with a crash test](durability.md) |
 | Transaction and retry behavior | [Transactions](transactions.md) · [Identified request outcomes](standalone-requests.md) |
 | Kubernetes or Swarm | [Orchestrator templates](orchestrators.md) |

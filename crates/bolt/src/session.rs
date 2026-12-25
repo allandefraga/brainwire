@@ -485,6 +485,8 @@ struct OpenResult {
     output_memory: Option<OutputMemory>,
     pull_memory: Option<OutputMemory>,
     summary: Vec<(String, PackValue)>,
+    /// Time spent in RUN.
+    running: std::time::Duration,
     /// Time spent in PULL and DISCARD.
     consuming: std::time::Duration,
 }
@@ -651,6 +653,9 @@ impl<E: QueryEngine> Session<E> {
     }
 
     fn fail(&mut self, response: Response) -> Vec<Response> {
+        if let Response::Failure { code, .. } = &response {
+            crate::metrics::failed(code);
+        }
         match self.cleanup() {
             Ok(()) => {
                 self.state = State::Failed;
@@ -718,6 +723,7 @@ impl<E: QueryEngine> Session<E> {
                     AccessContext::Authenticated(principal)
                 }
                 Err(_) => {
+                    crate::metrics::login_refused();
                     let _ = self.revoke();
                     self.state = State::Defunct;
                     return vec![Response::Failure {
@@ -864,6 +870,7 @@ impl<E: QueryEngine> Session<E> {
                     deferred: self.engine.deferred_rows(),
                     output_memory: result.memory,
                     summary: result.summary,
+                    running: started.elapsed(),
                     ..OpenResult::default()
                 };
                 self.runs += 1;
@@ -1007,6 +1014,7 @@ impl<E: QueryEngine> Session<E> {
                     }
                 }
             }
+            crate::metrics::finished(done.running + done.consuming);
             self.state = match (in_tx, self.open.qid) {
                 (false, _) => State::Ready,
                 (true, -1) => State::TxReady,

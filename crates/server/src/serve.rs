@@ -65,6 +65,10 @@ pub fn run(
             .await
             .map_err(|e| format!("cannot bind {}: {e}", loaded.config.server.listen))?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
+        let metrics = match loaded.config.server.metrics_listen.as_str() {
+            "" => None,
+            at => Some(TcpListener::bind(at).await.map_err(|e| format!("cannot bind server.metrics_listen {at}: {e}"))?),
+        };
         validate_listener_security(address, protected, allow_unauthenticated_remote)?;
         let data_dir = &loaded.config.server.data_dir;
         if refuse_empty {
@@ -166,6 +170,18 @@ pub fn run(
             }
             None
         };
+        if let Some(listener) = metrics {
+            let at = listener.local_addr().map_err(|e| e.to_string())?;
+            let warning = if at.ip().is_loopback() { "" } else { "; it has no login, keep it on a private network" };
+            eprintln!("brainwire: metrics at http://{at}/metrics{warning}");
+            tokio::spawn(crate::metrics::serve(listener, crate::metrics::Source {
+                databases: Arc::downgrade(&databases),
+                data_dir: data_dir.clone(),
+                max_connections: loaded.config.server.max_connections,
+                memory_limit: loaded.config.memory.limit.0,
+                started: std::time::Instant::now(),
+            }));
+        }
         // Registered after the stores open, so a signal during recovery still
         // stops at once (crash-safe), and before the first accept.
         let stop = termination().map_err(|e| format!("cannot install signal handlers: {e}"))?;

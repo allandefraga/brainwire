@@ -198,10 +198,11 @@ run one instance; extra pods are not automatic replicas.
 
 | Setting | Default / role |
 | --- | --- |
-| Connections | At most 64 admitted sessions. A client over that gets `Neo.TransientError.Request.NoThreadsAvailable`, which drivers retry; when many come at once some are closed without it |
+| Connections | `server.max_connections` sessions, 256 by default. A client over that gets `Neo.TransientError.Request.NoThreadsAvailable`, which drivers retry; when many come at once some are closed without it |
 | Handshake | Absolute 10-second IO deadline shared by TLS (when enabled) and Bolt negotiation |
 | Authentication | Separate absolute 10-second IO deadline; LOGOFF starts another |
 | `server.io_timeout_ms` | 300,000 ms for each complete authenticated request read and response write |
+| `server.metrics_listen` | Off. An address for `GET /metrics`, see [metrics](metrics.md) |
 | `server.query_timeout_ms` | 30,000 ms cooperative query execution deadline; in `CALL { } IN TRANSACTIONS`, of each batch |
 | `server.admission_wait_ms` | 900,000 ms a query may wait for memory before it is refused; 0 refuses at once |
 | `server.max_message` | 256 MiB assembled payload per request |

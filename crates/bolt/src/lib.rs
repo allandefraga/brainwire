@@ -3,6 +3,7 @@
 pub mod chunk;
 pub mod handshake;
 pub mod message;
+pub mod metrics;
 pub mod packstream;
 pub mod server;
 pub mod session;
