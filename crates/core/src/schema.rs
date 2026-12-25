@@ -317,12 +317,15 @@ fn description<'a>(
     Ok(resolved.cloned())
 }
 
+/// The synonyms and the property descriptions that one entry of an ontology declares.
+type Meaning<'a> = (&'a Option<Vec<String>>, &'a BTreeMap<String, String>);
+
 /// Stores the synonyms and the property descriptions that `specs` declare for one type.
 fn describe(
     owner: &str,
     columns: &mut [Column],
     synonyms: &mut Vec<String>,
-    specs: &[(&Option<Vec<String>>, &BTreeMap<String, String>)],
+    specs: &[Meaning<'_>],
 ) -> Result<(), SchemaError> {
     let declared: Vec<&Vec<String>> = specs.iter().filter_map(|spec| spec.0.as_ref()).collect();
     if !declared.is_empty() {
