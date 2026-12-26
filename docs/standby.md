@@ -77,6 +77,7 @@ Two things to do by hand, because a release older than this one does not know th
   by default: a log file goes as soon as it is flushed, and a follower that was away is told to
   copy again. When it is on and the volume has less than `floor` bytes free, the oldest kept files
   of any graph go first, before a commit is refused. A follower that is gone cannot stop writes.
+- `Database::check_rows(from, max_bytes)` hashes a stretch of the graph's rows at one sequence.
 
 ## The follower
 
@@ -85,6 +86,7 @@ Two things to do by hand, because a release older than this one does not know th
 - `Follower::apply` checks the whole page first: identity, column families and their ids, every
   record's format, no sequence missing. Then it writes the page as one synced batch. RocksDB's own
   sequence is the position, so a killed follower goes on from what it holds.
+- `Follower::agrees` compares a stretch of content with the primary's hash, at the same sequence.
 - While it follows, the directory is locked: it cannot be opened as a `Database`, and a copy that
   someone is opening or has promoted is never replaced or removed.
 - To promote it, close it and open the directory with `Database::open`. That ends the following

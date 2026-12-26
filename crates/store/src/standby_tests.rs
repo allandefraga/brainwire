@@ -1209,6 +1209,78 @@ fn a_copy_promoted_while_a_follower_opens_it_does_not_follow() {
     ));
 }
 
+/// Compare the whole content in stretches of `bytes`, as a standby does a little at a time.
+fn agree(pair: &mut Pair, bytes: usize, meanwhile: impl Fn(&Database, i64)) -> bool {
+    let mut from = Place::default();
+    for i in 0.. {
+        let checked = pair.primary().check_rows(&from, bytes).unwrap();
+        // Commits that come after it are left for later.
+        meanwhile(pair.primary(), i);
+        let mut page = pair.page(usize::MAX).unwrap();
+        page.up_to(checked.sequence);
+        let follower = pair.follower.as_mut().unwrap();
+        follower.apply(&page).unwrap();
+        if !follower.agrees(&from, &checked).unwrap() {
+            return false;
+        }
+        match checked.next {
+            Some(next) => from = next,
+            None => return i > 0 || bytes > 1 << 20,
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn the_content_check_finds_any_difference_and_nothing_else() {
+    let mut pair = Pair::new(small(None));
+    for i in 0..200 {
+        person(pair.primary(), &format!("p{i}"), i);
+    }
+    pair.follow();
+    assert!(agree(&mut pair, usize::MAX, |_, _| {}));
+    for bytes in [1, 100, 10_000] {
+        assert!(agree(&mut pair, bytes, |_, _| {}));
+        assert!(agree(&mut pair, bytes, |db, i| {
+            person(db, "beside", i);
+        }));
+    }
+    pair.follow();
+    // One value, one row more, one less, and a row that moved to another family.
+    let names: Vec<_> = pair.primary().all_family_names().collect();
+    let mut found = 0;
+    for name in names {
+        let follower = pair.follower.as_ref().unwrap();
+        let cf = follower.db.cf_handle(name).unwrap();
+        let row = follower.db.iterator_cf(&cf, rocksdb::IteratorMode::End);
+        let Some((key, value)) = row.map(Result::unwrap).next() else {
+            continue;
+        };
+        found += 1;
+        let more = [&*key, b"x"].concat();
+        for change in 0..3 {
+            let checked = pair.primary().check_rows(&Place::default(), usize::MAX);
+            let mut checked = checked.unwrap();
+            let mut batch = WriteBatch::default();
+            match change {
+                0 => batch.put_cf(&cf, &key, [&*value, b"x"].concat()),
+                1 => batch.put_cf(&cf, &more, b""),
+                _ => batch.delete_cf(&cf, &key),
+            }
+            follower.db.write(batch).unwrap();
+            checked.sequence = follower.sequence();
+            assert!(!follower.agrees(&Place::default(), &checked).unwrap());
+            let mut back = WriteBatch::default();
+            back.put_cf(&cf, &key, &value);
+            back.delete_cf(&cf, &more);
+            follower.db.write(back).unwrap();
+            checked.sequence = follower.sequence();
+            assert!(follower.agrees(&Place::default(), &checked).unwrap());
+        }
+    }
+    assert!(found > 5);
+}
+
 /// With no standby configured nothing is left on disk, and no log is kept.
 #[test]
 fn without_a_standby_the_store_is_as_it_was() {

@@ -250,6 +250,66 @@ pub struct LogPage {
     pub records: Vec<Vec<u8>>,
 }
 
+/// Where a check of the content goes on: a family and a key in it.
+pub type Place = (String, Vec<u8>);
+
+/// What the primary holds in one stretch of its rows at one sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub sequence: u64,
+    /// The first row after the stretch; `None` at the end of the graph.
+    pub next: Option<Place>,
+    pub rows: u64,
+    pub hash: String,
+}
+
+/// The rows from `from` up to `until`, or for about `max_bytes`; they are not left in the cache.
+fn check_rows(
+    db: &DB,
+    snapshot: &rocksdb::Snapshot<'_>,
+    mut names: Vec<&str>,
+    from: &Place,
+    until: Option<&Place>,
+    max_bytes: usize,
+) -> Result<Checked, StoreError> {
+    names.sort_unstable();
+    let (mut rows, mut bytes, mut hash, mut next) = (0, 0, Sha256::new(), None);
+    'families: for name in names.into_iter().filter(|name| **name >= *from.0) {
+        let Some(cf) = db.cf_handle(name) else {
+            continue;
+        };
+        let mut options = rocksdb::ReadOptions::default();
+        options.fill_cache(false);
+        options.set_snapshot(snapshot);
+        if name == from.0 {
+            options.set_iterate_lower_bound(from.1.clone());
+        }
+        for row in db.iterator_cf_opt(&cf, options, rocksdb::IteratorMode::Start) {
+            let (key, value) = row?;
+            let here = (name, &*key);
+            if until.is_some_and(|(family, key)| here >= (family, key)) {
+                break 'families;
+            }
+            if bytes >= max_bytes {
+                next = Some((name.to_owned(), key.into_vec()));
+                break 'families;
+            }
+            for part in [name.as_bytes(), &key, &value] {
+                hash.update((part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+            rows += 1;
+            bytes += key.len() + value.len();
+        }
+    }
+    Ok(Checked {
+        sequence: 0,
+        next,
+        rows,
+        hash: format!("{:x}", hash.finalize()),
+    })
+}
+
 impl Database {
     fn openings(&self) -> std::sync::MutexGuard<'_, Openings> {
         self.openings.lock().unwrap_or_else(|p| p.into_inner())
@@ -351,6 +411,20 @@ impl Database {
 
     /// Stops at the first record that does not follow the one before it: RocksDB may step over
     /// a deleted file without an error.
+    /// What this graph holds from `from` on, about `max_bytes` of it, for
+    /// [`Follower::agrees`]. Commits wait only while the sequence is read.
+    pub fn check_rows(&self, from: &Place, max_bytes: usize) -> Result<Checked, StoreError> {
+        let (snapshot, sequence) = self
+            .committer
+            .exclusive(|| (self.db.snapshot(), self.latest_sequence()));
+        let names = self.all_family_names().collect();
+        let checked = check_rows(&self.db, &snapshot, names, from, None, max_bytes)?;
+        Ok(Checked {
+            sequence,
+            ..checked
+        })
+    }
+
     fn read_records(
         &self,
         after: u64,
@@ -543,6 +617,19 @@ impl Follower {
         }
         Ok(last)
     }
+
+    /// Whether this copy holds from `from` on what the primary `checked`. Asked at the same
+    /// sequence (see [`LogPage::up_to`]); a difference is damage, or a defect, on either side.
+    pub fn agrees(&self, from: &Place, checked: &Checked) -> Result<bool, StandbyError> {
+        if self.sequence() != checked.sequence {
+            return Err(StoreError::Checkpoint("check at another sequence".into()).into());
+        }
+        let names = self.families.values().map(String::as_str).collect();
+        let until = checked.next.as_ref();
+        let snapshot = self.db.snapshot();
+        let own = check_rows(&self.db, &snapshot, names, from, until, usize::MAX)?;
+        Ok((own.rows, own.hash) == (checked.rows, checked.hash.clone()))
+    }
 }
 
 #[cfg(test)]
@@ -569,6 +656,18 @@ pub(crate) struct LogRetention {
 
 /// Where RocksDB moves a log file once it is flushed, when something keeps it.
 pub(crate) const ARCHIVE: &str = "archive";
+
+impl LogPage {
+    /// Leave out what comes after `sequence`, which is one that the primary was at.
+    pub fn up_to(&mut self, sequence: u64) {
+        let begins = |record: &Vec<u8>| {
+            record
+                .first_chunk()
+                .is_some_and(|first| u64::from_le_bytes(*first) <= sequence)
+        };
+        self.records.retain(begins);
+    }
+}
 
 impl LogRetention {
     pub(crate) fn new(seconds: u64, floor: u64) -> Self {
