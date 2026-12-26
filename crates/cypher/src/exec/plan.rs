@@ -219,18 +219,31 @@ pub(super) enum Access {
 }
 
 impl Access {
-    /// The property a lookup reads.
-    fn field(&self) -> Option<&str> {
+    /// The values a lookup is given, evaluated before any node is.
+    pub(super) fn values(&self) -> Vec<&Expr> {
         match self {
-            Access::EntityEq(_) | Access::EntityIn(_) | Access::EntityRange { .. } => {
-                Some("entity_id")
+            Access::Empty | Access::Bound | Access::Scan | Access::IdRange(None) => vec![],
+            Access::EntityEq(e)
+            | Access::EntityIn(e)
+            | Access::NodeId(e)
+            | Access::IdRange(Some(e))
+            | Access::IndexEq(_, e)
+            | Access::IndexIn(_, e)
+            | Access::IndexHas(_, e)
+            | Access::IndexPrefix(_, e) => vec![e],
+            Access::EntityRange {
+                lower,
+                upper,
+                prefix,
+            } => {
+                let bounds = [lower, upper].into_iter().flatten().map(|(e, _)| e);
+                bounds.chain(prefix).collect()
             }
-            Access::IndexEq(field, _)
-            | Access::IndexIn(field, _)
-            | Access::IndexHas(field, _)
-            | Access::IndexRange { field, .. }
-            | Access::IndexPrefix(field, _) => Some(field),
-            _ => None,
+            Access::IndexRange { lower, upper, .. } => [lower, upper]
+                .into_iter()
+                .flatten()
+                .map(|(e, _)| e)
+                .collect(),
         }
     }
 
@@ -2038,15 +2051,8 @@ impl Planner<'_, '_, '_> {
                     .push(conjunct),
             }
         }
-        // What an index answers is tested first. Whether the index or a scan names the nodes
-        // depends on the data, and the other filters must raise their errors for the same nodes.
-        for Step { kind, filters } in &mut steps {
-            let (StepKind::Anchor(node) | StepKind::Expand(Expand { to: node, .. })) = kind else {
-                continue;
-            };
-            if let Some(field) = node.access.field() {
-                filters.sort_by_key(|test| !self.looks_up(node.slot, field, test));
-            }
+        for step in &mut steps {
+            self.index_first(step);
         }
         Ok(MatchPlan {
             optional,
@@ -2235,20 +2241,113 @@ impl Planner<'_, '_, '_> {
         Ok(())
     }
 
-    /// Whether `test` compares `field` of the node in `slot` with a value that does not read the
-    /// node: the shapes [`Self::access`] looks up.
-    fn looks_up(&self, slot: usize, field: &str, test: &Expr) -> bool {
-        let is_node = |v: &String| self.vars.slot(v) == Some(slot);
-        let is_field = |e: &Expr| matches!(e, Expr::Prop(base, name) if name == field && matches!(base.as_ref(), Expr::Var(v) if is_node(v)));
-        let (a, b) = match test {
-            Expr::Cmp(a, _, b) | Expr::In(a, b) | Expr::Text(a, _, b) => (a, b),
-            _ => return false,
+    /// Puts what an index answers before the other conditions of `step`. Whether the index or a
+    /// scan names the candidates depends on how much the graph holds, and the others must raise
+    /// their errors for the same ones. Nothing else moves, but for the values of the pattern
+    /// (`{k: 1 / x}`) that can fail, which join the conditions behind it.
+    fn index_first(&self, step: &mut Step) {
+        let property = |e: &Expr, of: usize| match e {
+            Expr::Prop(base, name) if matches!(base.as_ref(), Expr::Var(v) if self.vars.slot(v) == Some(of)) => {
+                Some(name.clone())
+            }
+            _ => None,
         };
-        [(a, b), (b, a)].into_iter().any(|(property, value)| {
-            let mut free = BTreeSet::new();
-            free_vars(value, &mut free);
-            is_field(property) && !free.iter().any(is_node)
-        })
+        // Whether `test` is `field op value`, either way round, for an `(op, value)` of `asked`.
+        let compares = |test: &Expr, of, asked: &dyn Fn(&str, CmpOp, &Expr) -> bool| {
+            let Expr::Cmp(a, op, b) = test else {
+                return false;
+            };
+            [(a, *op, b), (b, flip(*op), a)]
+                .into_iter()
+                .any(|(a, op, b)| property(a, of).is_some_and(|field| asked(&field, op, b)))
+        };
+        let can_fail = |(_, e): &(String, Expr)| {
+            !matches!(e, Expr::Param(_) | Expr::Literal(_) | Expr::Var(_))
+        };
+        let behind = |props: &mut Vec<(String, Expr)>, of: usize| -> Vec<Expr> {
+            let (behind, stay) = std::mem::take(props).into_iter().partition(can_fail);
+            *props = stay;
+            let behind: Vec<(String, Expr)> = behind;
+            let of = Box::new(Expr::Var(self.slot_name(of)));
+            let equal = |(field, value)| {
+                Expr::Cmp(
+                    Box::new(Expr::Prop(of.clone(), field)),
+                    CmpOp::Eq,
+                    Box::new(value),
+                )
+            };
+            behind.into_iter().map(equal).collect()
+        };
+        let filters = &mut step.filters;
+        match &mut step.kind {
+            StepKind::Anchor(node) => {
+                let slot = node.slot;
+                if let Access::IndexEq(field, value) = &node.access {
+                    let asked = |(f, v): &(String, Expr)| f == field && v == value;
+                    if node.props.iter().any(asked) {
+                        node.props.sort_by_key(|prop| !asked(prop));
+                        return;
+                    }
+                }
+                let bound = |b: &Option<(Expr, bool)>, op: CmpOp, value: &Expr| {
+                    let inclusive = matches!(op, CmpOp::Ge | CmpOp::Le);
+                    b.as_ref().is_some_and(|b| *b == (value.clone(), inclusive))
+                };
+                let access = &node.access;
+                let asked = |test: &Expr| match (access, test) {
+                    (Access::IndexEq(field, value), _) => compares(test, slot, &|f, op, v| {
+                        f == field && op == CmpOp::Eq && v == value
+                    }),
+                    (
+                        Access::IndexRange {
+                            field,
+                            lower,
+                            upper,
+                        },
+                        _,
+                    ) => compares(test, slot, &|f, op, v| {
+                        f == field
+                            && match op {
+                                CmpOp::Gt | CmpOp::Ge => bound(lower, op, v),
+                                CmpOp::Lt | CmpOp::Le => bound(upper, op, v),
+                                _ => false,
+                            }
+                    }),
+                    (Access::IndexIn(field, list), Expr::In(a, b)) => {
+                        property(a, slot).as_ref() == Some(field) && **b == *list
+                    }
+                    (Access::IndexHas(field, value), Expr::In(a, b)) => {
+                        property(b, slot).as_ref() == Some(field) && **a == *value
+                    }
+                    (Access::IndexPrefix(field, text), Expr::Text(a, TextOp::StartsWith, b)) => {
+                        property(a, slot).as_ref() == Some(field) && **b == *text
+                    }
+                    _ => false,
+                };
+                if !filters.iter().any(asked) {
+                    return;
+                }
+                filters.sort_by_key(|test| !asked(test));
+                let first = filters.iter().take_while(|test| asked(test)).count();
+                filters.splice(first..first, behind(&mut node.props, slot));
+            }
+            // A relationship index is asked for a constant (`run::scan_relationship_index`).
+            StepKind::Expand(expand) if expand.length.is_none() && !expand.rel_bound => {
+                let constant = |e: &Expr| matches!(e, Expr::Param(_) | Expr::Literal(_));
+                let rel = expand.rel;
+                let asked =
+                    |test: &Expr| compares(test, rel, &|_, op, v| op != CmpOp::Ne && constant(v));
+                let first = filters.iter().filter(|test| asked(test)).count();
+                if first == 0 && !expand.rel_props.iter().any(|(_, v)| constant(v)) {
+                    return;
+                }
+                filters.sort_by_key(|test| !asked(test));
+                let mut moved = behind(&mut expand.to.props, expand.to.slot);
+                moved.extend(behind(&mut expand.rel_props, rel));
+                filters.splice(first..first, moved);
+            }
+            _ => {}
+        }
     }
 
     /// The best index or id access for one node pattern given the conjuncts.

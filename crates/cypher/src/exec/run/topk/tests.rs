@@ -782,3 +782,47 @@ fn hidden_nodes_do_not_decide_whether_a_range_raises_an_error() {
         assert_eq!(format!("{rows:?}"), "[[Value(Int(1))], [Value(Int(2))]]");
     }
 }
+
+/// Only what the index was asked for goes first: a condition it did not answer keeps its place.
+#[test]
+fn a_filter_no_index_answers_is_not_moved_before_one_that_fails_no_row() {
+    let int = |i| Some(Value::Int(i));
+    let (_dir, db) = load(false, &[Doc(int(1), 1, "ana"), Doc(int(5), 1, "ana")]);
+    let run = |query: &str| {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        tx.run(query, &Params::new()).map(|out| out.rows.len())
+    };
+    for tests in [
+        "n.k = 99 AND n.p >= -5 AND n.p <> 1 / z",
+        "n.p >= -5 AND n.k = 99 AND n.p <> 1 / z",
+        "n.p <> 1 / z AND n.p > 7",
+    ] {
+        let query = format!("WITH 0 AS z MATCH (n:D) WHERE {tests} RETURN n");
+        assert_eq!(run(&query).unwrap(), 0, "{query}");
+    }
+    let query = "WITH 0 AS z MATCH (n:D {k: 1 / z}) WHERE n.p > 7 RETURN n";
+    assert_eq!(run(query).unwrap(), 0);
+    let query = "WITH 0 AS z MATCH (n:D {k: 1 / z}) WHERE n.p > 3 RETURN n";
+    run(query).unwrap_err();
+}
+
+/// A sum is judged whole: a part of it, which is what one thread or one order of the rows gives,
+/// may not fit.
+#[test]
+fn a_sum_fails_only_when_the_whole_of_it_does_not_fit() {
+    let (_dir, db) = load(false, &[]);
+    let sum = |list: &str| {
+        let mut tx = QueryTransaction::begin(&db).unwrap();
+        let query = format!("WITH 9223372036854775807 AS m UNWIND {list} AS x RETURN sum(x)");
+        tx.run(&query, &Params::new())
+            .map(|out| format!("{:?}", out.rows))
+    };
+    let max = format!("[[Value(Int({}))]]", i64::MAX);
+    for list in ["[m, 1, -1]", "[1, m, -1]", "[-1, m, m, 1, -m]"] {
+        assert_eq!(sum(list).unwrap(), max, "{list}");
+    }
+    for list in ["[m, 1]", "[-m, -m]"] {
+        let error = sum(list).unwrap_err().to_string();
+        assert!(error.contains("integer overflow in sum"), "{list}: {error}");
+    }
+}

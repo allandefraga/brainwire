@@ -1223,6 +1223,391 @@ fn hidden_data_does_not_use_up_a_limit() {
     assert!(over.is_empty(), "{}\n{}", over.len(), over.join("\n"));
 }
 
+/// `visible` nodes of a label with indexes, the same for every number of `hidden` ones among them:
+/// the reader is not told of those, by principal, nor of some relationships and of the label `F`,
+/// by table. Without `keep` none of what is hidden was ever stored. `zero` says which nodes make
+/// `12 / n.k` fail (none, few, many, the last alone), and `low` puts every `p` they see below 0.
+fn crowd(
+    rng: &mut Rng,
+    (visible, hidden): (usize, usize),
+    (zero, low): (u64, bool),
+    keep: bool,
+) -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().unwrap();
+    let resources = Resources::new(StoreConfig::for_tests());
+    let mut db = Database::open(dir.path(), &resources).unwrap();
+    db.enable_relationship_index_format(&resources).unwrap();
+    let to = ["D", "E", "F"].map(|to| {
+        serde_json::json!({"type": "R", "from": {"label": "D"}, "to": {"label": to}, "properties": ["w"]})
+    });
+    let mapping: GraphMapping = serde_json::from_value(serde_json::json!({"version": "1", "nodes": [
+        {"label": "D", "properties": ["p", "k", "s", "l", "big"], "indexed_fields": ["p", "l", "s"]},
+        {"label": "E", "properties": ["p"], "indexed_fields": ["p"]},
+        {"label": "F", "properties": ["p"]}], "edges": to}))
+    .unwrap();
+    db.apply_ontology(&mapping).unwrap();
+    run(
+        &db,
+        "CREATE INDEX r_w FOR ()-[r:R]-() ON (r.w)",
+        &BTreeMap::new(),
+    );
+    let (mut nodes, mut acls) = (vec![], vec![]);
+    let mut put = |label: &str, id: String, props: Vec<(&str, Value)>, user: &str, table: &str| {
+        let text = |t: &str| Value::Str(t.into());
+        nodes.push((
+            label.to_string(),
+            map(vec![("id", text(&id)), ("p", map(props))]),
+        ));
+        acls.push(map(vec![
+            ("label", text(label)),
+            ("entityId", text(&id)),
+            ("allow", Value::List(vec![text(user)])),
+            ("sources", Value::List(vec![text(table)])),
+        ]));
+    };
+    let doc = |p, k, s: &str, big| {
+        let list = Value::List(vec![Value::Str(s[..1].into())]);
+        vec![
+            ("p", Value::Int(p)),
+            ("k", Value::Int(k)),
+            ("s", Value::Str(s.into())),
+            ("l", list),
+            ("big", Value::Int(big)),
+        ]
+    };
+    for i in 0..visible {
+        let k = match zero {
+            0 => 1,
+            1 => i64::from(!rng.one_in(50)),
+            2 => rng.below(3) as i64,
+            _ => i64::from(i + 1 < visible),
+        };
+        let p = match rng.below(12) as i64 - 3 {
+            p if low => -1 - p.abs(),
+            // The last node is also the last by `p`.
+            p if i + 1 < visible => p,
+            _ => 9,
+        };
+        // The sum fits in the order of the nodes, and that of the last ones does not.
+        let big = [-(1 << 62), -(1 << 62), 0, 1 << 62][if i < 2 {
+            i
+        } else {
+            2 + usize::from(i + 3 >= visible)
+        }];
+        put(
+            "D",
+            format!("v{i:05}"),
+            doc(p, k, rng.pick(&WORDS), big),
+            "u",
+            TABLES[0],
+        );
+        for j in (0..hidden / visible).filter(|_| keep) {
+            put(
+                "D",
+                format!("h{i:05}-{j}"),
+                doc(3, 0, "alpha", 1 << 62),
+                "ana",
+                TABLES[0],
+            );
+        }
+    }
+    if keep {
+        put(
+            "E",
+            "e".into(),
+            vec![("p", Value::Int(1))],
+            "ana",
+            TABLES[0],
+        );
+        put("F", "f".into(), vec![("p", Value::Int(1))], "u", TABLES[2]);
+    }
+    for label in ["D", "E", "F"] {
+        let these: Vec<Value> = nodes
+            .iter()
+            .filter(|(of, _)| of == label)
+            .map(|(_, n)| n.clone())
+            .collect();
+        for batch in these.chunks(5000) {
+            let make =
+                format!("UNWIND $rows AS r CREATE (n:{label} {{entity_id: r.id}}) SET n += r.p");
+            run(&db, &make, &rows("rows", batch.to_vec()));
+        }
+    }
+    for batch in acls.chunks(5000) {
+        run(
+            &db,
+            "CALL db.setNodeAcls($rows) YIELD updated RETURN count(*)",
+            &rows("rows", batch.to_vec()),
+        );
+    }
+    let mut edges = vec![];
+    let mut edge = |from: usize, to: String, w: i64, table: &str| {
+        edges.push(map(vec![
+            ("a", Value::Str(format!("v{from:05}"))),
+            ("b", Value::Str(to)),
+            ("w", Value::Int(w)),
+            ("t", Value::List(vec![Value::Str(table.into())])),
+        ]));
+    };
+    for i in 0..visible {
+        let (to, w) = match (rng.below(visible), rng.below(9) as i64) {
+            // One that leads to the last node, below the values asked for.
+            (_, w) if i == 1 => (visible - 1, w.min(3)),
+            other => other,
+        };
+        // The first node has only relationships the reader is not shown.
+        let shown = i == 1 || i > 0 && !rng.one_in(4);
+        if shown || keep {
+            edge(i, format!("v{to:05}"), w, TABLES[if shown { 0 } else { 2 }]);
+        }
+        if keep && hidden >= visible {
+            edge(i, format!("h{i:05}-0"), 7, TABLES[0]);
+        }
+    }
+    run(
+        &db,
+        "UNWIND $rows AS r MATCH (a:D {entity_id: r.a}), (b:D {entity_id: r.b}) \
+         CREATE (a)-[e:R {w: r.w, acl_sources: r.t}]->(b)",
+        &rows("rows", edges),
+    );
+    db.build_pending_indexes().unwrap();
+    (dir, db)
+}
+
+/// Queries with an expression that can fail, beside what an index answers and before and after it.
+fn failing(rng: &mut Rng) -> String {
+    let z = *rng.pick(&[
+        "",
+        "WITH 0 AS z ",
+        // The rows before the MATCH are all there first: only then do threads share a scan.
+        "WITH DISTINCT 0 AS z ",
+        "UNWIND [0] AS z ",
+        "WITH 1 AS z ",
+    ]);
+    let one = |rng: &mut Rng, all: &[&str]| loop {
+        let this = *rng.pick(all);
+        if !z.is_empty() || !this.contains('z') {
+            return this.to_string();
+        }
+    };
+    let props = [
+        "",
+        "",
+        "",
+        " {k: 1 / z}",
+        " {k: 1 / z, p: 3}",
+        " {p: 3, k: 1 / z}",
+        " {p: 1 / z}",
+    ];
+    if rng.one_in(6) {
+        // Where the way to read is picked by how much there is, and only a late row fails.
+        let test = *rng.pick(&["n.p >= -5", "n.s >= 'a'", "n.p IS NOT NULL", "true"]);
+        let page = 66 + rng.below(130);
+        return match rng.below(5) {
+            4 => format!(
+                "WITH DISTINCT 0 AS z MATCH (n:D)-[r:R]->(m:D {{k: 1 / z}}) WHERE r.w > {} \
+                 RETURN count(*)",
+                5 + rng.below(6)
+            ),
+            0 => format!(
+                "MATCH (n:D) WHERE {test} RETURN 12 / n.k AS x, n.p ORDER BY n.p LIMIT {page}"
+            ),
+            1 => format!("MATCH (n:D) WHERE {test} RETURN sum(n.big)"),
+            2 => "MATCH (n:D) WHERE right(n.entity_id, 3) IN ['000', '199'] AND 12 / n.k > 3 \
+                  RETURN n.p ORDER BY n.p LIMIT 0"
+                .into(),
+            _ => format!(
+                "MATCH (n:D)-[r:R]->(m:D) WHERE 12 / m.k > 3 AND r.w > {} RETURN count(*)",
+                3 + rng.below(6)
+            ),
+        };
+    }
+    if rng.one_in(4) {
+        // Relationships, and a label nothing of which the reader sees.
+        let pattern = one(
+            rng,
+            &[
+                "(n:D)-[r:R]->(m:D {k: 1 / z})",
+                "(n:D {entity_id: 'v00000'})-[r:R]->(m {k: 1 / z})",
+                "(n:D {entity_id: 'v00000'})-[r:R]->({k: 1 / z})",
+                "(n)-[r:R {w: 7}]->(m {k: 1 / z})",
+                "(n:D)-[r:R {w: 1 / z}]->(m:D)",
+                "(n)-[r:R]->(m)",
+                "(n:D)-[r:R]->(m)",
+                "(n:D)-[r:R*1..2]->(m:D {k: 1 / z})",
+                "(m:D)<-[r:R]-(n:D {k: 1 / z})",
+                "(n:D {k: 1 / z}), (m:E)",
+                "(n:D {k: 1 / z}), (m:F)",
+                "(n:D {k: 1 / z}), (m:E {p: 1})",
+                "(n:D), (m:E {p: 1 / z})",
+                "(n:D)-[r:R]->(m:F {p: 1 / z})",
+            ],
+        );
+        let mut tests: Vec<String> = (0..rng.below(3))
+            .map(|_| {
+                one(
+                    rng,
+                    &["12 / n.k > 3", "n.k <> 1 / z", "n.p >= 0", "n.p = 5"],
+                )
+            })
+            .collect();
+        if pattern.contains("->(m") && !pattern.contains('*') {
+            tests.extend((0..rng.below(3)).map(|_| {
+                one(
+                    rng,
+                    &[
+                        "r.w = 7",
+                        "r.w > 5",
+                        "r.w <> 1 / z",
+                        "12 / m.k > 3",
+                        "12 / r.w > 3",
+                        "m.p = 3",
+                    ],
+                )
+            }));
+        }
+        let test = if tests.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", tests.join(" AND "))
+        };
+        let optional = if rng.one_in(4) { "OPTIONAL " } else { "" };
+        let back = *rng.pick(&["count(*)", "n.entity_id, m.entity_id", "count(m)"]);
+        return format!("{z}{optional}MATCH {pattern}{test} RETURN {back}");
+    }
+    let props = one(rng, &props);
+    let mut tests: Vec<String> = (0..1 + rng.below(3))
+        .map(|_| {
+            one(
+                rng,
+                &[
+                    "n.p >= 0",
+                    "n.p >= -5",
+                    "n.p > 2 AND n.p < 9",
+                    "n.p = 3",
+                    "n.p = 5",
+                    "n.p IN [3, 4]",
+                    "'a' IN n.l",
+                    "n.s STARTS WITH 'al'",
+                    "n.s >= 'b'",
+                    "n.p IS NOT NULL",
+                    "n.p >= 1 / z",
+                    "n.p = 1 / z",
+                    "n.p < 1 / z",
+                    "n.p IN [1 / z]",
+                    "1 / z IN n.l",
+                ],
+            )
+        })
+        .collect();
+    for _ in 0..rng.below(3) {
+        let test = one(
+            rng,
+            &[
+                "n.p <> 1 / z",
+                "n.p <> 12 / n.k",
+                "n.s CONTAINS toString(1 / z)",
+                "n.s =~ toString(1 / z)",
+                "n.s ENDS WITH toString(1 / z)",
+                "12 / n.k > 3",
+                "n.k = 99",
+                "n.k = 1 / z",
+            ],
+        );
+        tests.insert(rng.below(tests.len() + 1), test);
+    }
+    if rng.one_in(8) {
+        tests.clear();
+    }
+    let test = if tests.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", tests.join(" AND "))
+    };
+    let page = *rng.pick(&["0", "1", "3", "70", "100", "190", "250"]);
+    let back = match rng.below(9) {
+        0 => "n.entity_id".into(),
+        1 => "count(*), sum(n.big)".into(),
+        2 => "n.p, count(*), max(12 / n.k)".into(),
+        3 => "count(12 / n.k) LIMIT 0".into(),
+        4 => format!("n.p, 12 / n.k AS x ORDER BY n.p LIMIT {page}"),
+        5 => format!("n.entity_id, n.s ORDER BY n.s DESC LIMIT {page}"),
+        6 => format!("12 / n.k AS x, n.entity_id ORDER BY n.entity_id LIMIT {page}"),
+        7 => format!("n.p, n.entity_id ORDER BY 12 / n.k, n.p, n.entity_id LIMIT {page}"),
+        _ => format!("12 / n.k AS x, n.p ORDER BY n.p LIMIT {page}"),
+    };
+    let query = format!("MATCH (n:D{props}){test} RETURN {back}");
+    match rng.below(8) {
+        0 => format!("{z}OPTIONAL {query}"),
+        1 if !z.is_empty() && !back.contains("n.p,") && !back.contains(", n.") => {
+            let inner = format!("MATCH (n:D{props}){test}");
+            format!("{z}RETURN COUNT {{ {inner} RETURN n }}")
+        }
+        _ => format!("{z}{query}"),
+    }
+}
+
+/// Whether a query fails is part of its answer: it depends on no node the reader cannot see, nor
+/// on how many there are. The numbers are those at which another way to read takes over: the first
+/// rows from an index, a wide range left to a scan, and several threads.
+#[test]
+fn hidden_nodes_do_not_decide_whether_an_expression_fails() {
+    let seed = number("PROPERTY_ACL_SEED", 1);
+    let policy = ReadVisibility {
+        principals: vec!["u".into()],
+        table_scope: Some(TableScope {
+            names: vec![TABLES[0].into()],
+            allow: true,
+        }),
+        ..Default::default()
+    };
+    let mut wrong = vec![];
+    let (mut ran, mut failed) = (0, 0);
+    for (nodes, zero, low) in [
+        ((3, 17_001), 2, true),
+        ((200, 3_000), 3, false),
+        ((200, 17_000), 1, true),
+        ((200, 60_000), 3, false),
+    ] {
+        let what = ((zero + seed - 1) % 4, low != seed.is_multiple_of(2));
+        let seed = seed * 100_000 + nodes.1 as u64;
+        let began = std::time::Instant::now();
+        let (_full_dir, full) = crowd(&mut Rng(seed), nodes, what, true);
+        let (_never_dir, never) = crowd(&mut Rng(seed), nodes, what, false);
+        eprintln!("{nodes:?} loaded {:?}", began.elapsed());
+        let mut rng = Rng(seed);
+        for _ in 0..number("PROPERTY_ACL_FAILING", 300) {
+            let query = failing(&mut rng);
+            let ask = |db: &Database| {
+                let mut rows = answer(db, &policy, &query, How::Rows)?;
+                if !query.contains("ORDER BY") {
+                    rows.sort();
+                }
+                Ok::<_, String>(rows)
+            };
+            let (got, want) = (ask(&full), ask(&never));
+            ran += 1;
+            failed += usize::from(want.is_err());
+            if got != want {
+                let short = |a: &Result<Vec<String>, String>| {
+                    format!("{a:?}").chars().take(120).collect::<String>()
+                };
+                wrong.push(format!(
+                    "{nodes:?}: {query}\n    {} for {}",
+                    short(&got),
+                    short(&want)
+                ));
+            }
+        }
+    }
+    eprintln!("{ran} queries, {failed} fail, {} differ", wrong.len());
+    assert!(
+        failed * 5 > ran && failed * 5 < ran * 4,
+        "{failed} of {ran}"
+    );
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Enough nodes for parallel scans and for verdicts judged a page at a time.
 #[test]
 #[ignore = "50,000 nodes twice: minutes in a debug build"]

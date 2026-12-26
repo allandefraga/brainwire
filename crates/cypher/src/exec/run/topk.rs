@@ -132,7 +132,8 @@ impl<'p> TopK<'p> {
     }
 
     /// How many index entries to read before the usual plan takes over: a small part of what
-    /// that plan reads. Rejected and hidden nodes count, and so do ties.
+    /// that plan reads, and none for a page larger than that. Rejected and hidden nodes count,
+    /// and so do ties. `None`: there is no page to read, whatever the graph holds.
     fn patience(&self, ctx: &Context<'_, '_>) -> Option<usize> {
         let count = |e: &Option<Expr>| e.as_ref().map_or(Ok(0), |e| eval::limit(e, ctx)).ok();
         let limit = count(&self.projection.limit).filter(|limit| *limit > 0)?;
@@ -144,7 +145,7 @@ impl<'p> TopK<'p> {
         let nodes = store::node_seq_bound(ctx.txn, self.ty.id).ok()? as usize;
         let patience = keep.saturating_mul(4).saturating_add(1024);
         let patience = patience.min((nodes / 16).max(64));
-        (keep <= patience).then_some(patience)
+        Some(if keep <= patience { patience } else { 0 })
     }
 
     /// The rows, or `None` when the index alone does not give them, `left` entries were not

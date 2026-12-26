@@ -226,13 +226,16 @@ a choice that depends on the data is made at run time, and the plan says so.
 
 How it is tested: `crates/cypher/tests/property_acl_oracle.rs` makes random graphs, policies and
 queries, and runs each query on the whole graph, on a copy whose hidden data was deleted, and on
-a new database that never held it, `EXPLAIN` of the query included. It judges the policy with code of its own. On live tables,
+a new database that never held it, `EXPLAIN` of the query included. One of its tests asks only
+queries that can fail, with as many hidden nodes as make the server read another way. It judges
+the policy with code of its own. On live tables,
 `crates/virtual/tests/graph.rs` and `crates/server/src/hybrid_tests.rs` do the same for a set of
 queries.
 
 Rows without `ORDER BY` have no defined order, as in openCypher, so the property holds for the
-set of rows, repeats included, and not for which rows a bare `LIMIT` keeps. In the
-oracle's runs, up to 78,000 nodes, both were the same too. Two more things are left open when
+set of rows, repeats included, and not for which rows a bare `LIMIT` keeps, nor for whether an
+expression fails on one of those that it, or an `EXISTS`, reads before it stops. In the
+oracle's runs, up to 78,000 nodes, all were the same too. Two more things are left open when
 several threads share a scan: which of several failing rows gives the error text, and the last
 bits of a sum or average of floats. The rows in question are always visible ones.
 

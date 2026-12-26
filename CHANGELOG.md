@@ -45,9 +45,11 @@
   with the number of principals: counting 400,000 nodes took 0.09 s with 1, 0.4 with 500 and 4.6 with
   5,000, and takes about 0.1 with any of them. One hop over 2,000 relationships with 500 principals
   went from 5 ms to 1.
-- **Whether a filter raises an error no longer depends on how an index is read.** What an index
-  answers is tested before the other filters of a node, so `n.d >= $day AND 12 / n.x > 3` raises for
-  the same nodes from an index, from a scan and for a reader with permissions.
+- **Whether an expression fails no longer depends on nodes the reader cannot see.** What an index
+  answers is tested before the other conditions of a node or relationship, so the same query raises
+  its error, or does not, from an index, from a scan and from several threads. A `sum` of integers
+  fails when the whole of it does not fit, not when a part of it does not. See
+  [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
 - **`ORDER BY n.entity_id` with a `LIMIT` puts the nodes created without one last**, as any order
   does with null. They came before the ids that do not begin with an ASCII character.
 - **`ORDER BY c.entity_id` with a `LIMIT` sorts by the column `c`** where `WITH ... AS c` gave the

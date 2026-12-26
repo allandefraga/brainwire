@@ -609,7 +609,9 @@ pub(super) fn stream(
 enum AggState {
     Count(i64),
     Sum {
-        int: i64,
+        /// Wide enough for any number of rows: whether the sum fits is asked of the whole of it,
+        /// so it does not depend on the order of the rows or on how threads share them.
+        int: i128,
         float: f64,
         floats: bool,
     },
@@ -685,6 +687,7 @@ fn encode_states(out: &mut Vec<u8>, states: &[AggState], seen: &[Option<HashSet<
             }
             AggState::Sum { int, float, floats } => {
                 out.push(1);
+                spill::put_u64(out, (*int >> 64) as u64);
                 spill::put_u64(out, *int as u64);
                 spill::put_u64(out, float.to_bits());
                 out.push(u8::from(*floats));
@@ -748,7 +751,7 @@ fn decode_states(input: &mut spill::Cursor<'_>) -> Result<Decoded, ExecError> {
         states.push(match input.u8()? {
             0 => AggState::Count(input.u64()? as i64),
             1 => AggState::Sum {
-                int: input.u64()? as i64,
+                int: (i128::from(input.u64()? as i64) << 64) | i128::from(input.u64()?),
                 float: f64::from_bits(input.u64()?),
                 floats: input.u8()? != 0,
             },
@@ -1754,9 +1757,7 @@ fn merge_state(
             },
         ) => {
             if !*floats && !fl2 {
-                *int = int
-                    .checked_add(i2)
-                    .ok_or_else(|| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?;
+                *int += i2;
             } else {
                 let mine = if *floats { *float } else { *int as f64 };
                 *float = mine + if fl2 { f2 } else { i2 as f64 };
@@ -1854,10 +1855,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
     match state {
         AggState::Count(n) => *n += 1,
         AggState::Sum { int, float, floats } => match value {
-            Val::Int(i) if !*floats => match int.checked_add(i) {
-                Some(total) => *int = total,
-                None => return Err(ExecError::statement(ARITHMETIC, "integer overflow in sum")),
-            },
+            Val::Int(i) if !*floats => *int += i128::from(i),
             other => {
                 if !*floats {
                     *float = *int as f64;
@@ -1961,7 +1959,10 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
             if floats {
                 Val::Float(float)
             } else {
-                Val::Int(int)
+                Val::Int(
+                    i64::try_from(int)
+                        .map_err(|_| ExecError::statement(ARITHMETIC, "integer overflow in sum"))?,
+                )
             }
         }
         AggState::Avg { sum, n } => {
@@ -2057,26 +2058,76 @@ fn label_hidden(ctx: &Context<'_, '_>, label: &str) -> Result<bool, Flow> {
         .label_hidden(ty.id, |tables| policy.reads_tables(tables))?)
 }
 
-/// A pattern with an unbound node of a hidden label matches nothing.
+/// A pattern with an unbound node of a hidden label matches nothing. `false` also when an
+/// expression evaluated on the way to that node could fail: a label with nothing in it and one
+/// whose nodes are hidden another way must not differ in whether it does.
 fn match_hidden(ctx: &Context<'_, '_>, steps: &[Step]) -> Result<bool, Flow> {
     if ctx.visibility.is_none_or(|p| !p.tables_engaged()) {
         return Ok(false);
     }
+    let mut nodes = vec![];
     for step in steps {
-        let node = match &step.kind {
-            StepKind::Anchor(node) => node,
-            StepKind::Expand(expand) => &expand.to,
-            StepKind::Path { .. } | StepKind::Shortest(_) => continue,
+        let (node, rel_props, anchor) = match &step.kind {
+            StepKind::Anchor(node) => (node, [].as_slice(), true),
+            StepKind::Expand(expand) => (&expand.to, expand.rel_props.as_slice(), false),
+            StepKind::Path { .. } => continue,
+            StepKind::Shortest(_) => return Ok(false),
         };
+        nodes.push(node.slot);
+        let safe = |e: &Expr| safe_value(ctx, &nodes, e);
         if !node.bound {
             for label in &node.labels {
                 if label_hidden(ctx, label)? {
-                    return Ok(true);
+                    return Ok(!anchor || node.access.values().into_iter().all(safe));
                 }
             }
         }
+        if !node.props.iter().chain(rel_props).all(|(_, e)| safe(e))
+            || !step.filters.iter().all(|test| safe_test(ctx, &nodes, test))
+        {
+            return Ok(false);
+        }
+        if let StepKind::Expand(expand) = &step.kind {
+            nodes.extend(expand.length.is_none().then_some(expand.rel));
+        }
     }
     Ok(false)
+}
+
+/// Whether evaluating `e` cannot fail: a value given, or a property of one of the `elements`.
+fn safe_value(ctx: &Context<'_, '_>, elements: &[usize], e: &Expr) -> bool {
+    match e {
+        Expr::Param(_) | Expr::Literal(_) | Expr::Var(_) => true,
+        Expr::Prop(base, _) => {
+            matches!(base.as_ref(), Expr::Var(v) if ctx.vars.slot(v).is_some_and(|s| elements.contains(&s)))
+        }
+        Expr::List(items) => items.iter().all(|e| safe_value(ctx, elements, e)),
+        _ => false,
+    }
+}
+
+/// The same of a condition.
+fn safe_test(ctx: &Context<'_, '_>, elements: &[usize], e: &Expr) -> bool {
+    let value = |e: &Expr| safe_value(ctx, elements, e);
+    match e {
+        Expr::Cmp(a, _, b) => value(a) && value(b),
+        Expr::Text(a, op, b) => *op != TextOp::Regex && value(a) && value(b),
+        Expr::IsNull(e, _) => value(e),
+        Expr::In(a, b) => {
+            let list = match b.as_ref() {
+                Expr::List(_) => value(b),
+                Expr::Literal(list) => matches!(list, Value::List(_)),
+                Expr::Param(name) => matches!(ctx.params.get(name), Some(Value::List(_))),
+                _ => false,
+            };
+            list && value(a)
+        }
+        Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => {
+            safe_test(ctx, elements, a) && safe_test(ctx, elements, b)
+        }
+        Expr::Not(e) => safe_test(ctx, elements, e),
+        _ => false,
+    }
 }
 
 pub(super) fn run_match(
@@ -3336,6 +3387,22 @@ pub(super) fn rel_props_ok(
     Ok(true)
 }
 
+/// Whether `expand` may end on `other` over `rel`. The properties of a visible end are asked for
+/// only over a relationship the reader sees too: asking can fail.
+fn hop_ok(
+    ctx: &Context<'_, '_>,
+    expand: &Expand,
+    other: NodeId,
+    rel: &Relationship,
+    row: &[Val],
+) -> Result<bool, ExecError> {
+    Ok(
+        (expand.to.props.is_empty() || graph::edge_visible(ctx, rel)?)
+            && node_ok(ctx, &expand.to, other, row)?
+            && rel_props_ok(ctx, &expand.rel_props, rel, row)?,
+    )
+}
+
 /// Try one adjacency entry of `from`; binds the relationship and target.
 fn try_edge(
     ctx: &Context<'_, '_>,
@@ -3350,17 +3417,11 @@ fn try_edge(
     if rel_used(row, &expand.distinct_from, &rel) {
         return Ok(());
     }
-    if expand.to.bound
-        && (row[expand.to.slot] != Val::Node(edge.other)
-            || !node_ok(ctx, &expand.to, edge.other, row)?)
-    {
+    if expand.to.bound && row[expand.to.slot] != Val::Node(edge.other) {
         return Ok(());
     }
     let mut rest = || {
-        if !expand.to.bound && !node_ok(ctx, &expand.to, edge.other, row)? {
-            return Ok(());
-        }
-        if !rel_props_ok(ctx, &expand.rel_props, &rel, row)? {
+        if !hop_ok(ctx, expand, edge.other, &rel, row)? {
             return Ok(());
         }
         let mut next_row = row.to_vec();
@@ -3567,8 +3628,7 @@ fn expand_from(
                     let _scope = ctx.budget.scope();
                     let rel = relationship(from, &edge, cf);
                     if !rel_used(&row, &expand.distinct_from, &rel)
-                        && node_ok(ctx, &expand.to, edge.other, &row)?
-                        && rel_props_ok(ctx, &expand.rel_props, &rel, &row)?
+                        && hop_ok(ctx, expand, edge.other, &rel, &row)?
                     {
                         matches += 1;
                     }

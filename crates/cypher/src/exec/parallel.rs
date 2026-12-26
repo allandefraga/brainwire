@@ -44,8 +44,7 @@ pub(super) fn project(
     }
     match &projection.aggregate {
         // The distinct values of two workers merge in no particular order, which these do not
-        // depend on (a collect keeps its own). A sum does: it can overflow on the way, and
-        // floats round differently.
+        // depend on (a collect keeps its own). A sum of floats does.
         Some(agg)
             if agg.aggs.iter().any(|a| {
                 a.distinct && !matches!(a.func.as_str(), "count" | "min" | "max" | "collect")
@@ -56,6 +55,10 @@ pub(super) fn project(
         Some(_) => {}
         None if projection.order.is_empty() || projection.limit.is_none() => return Ok(None),
         None => {}
+    }
+    // Nothing is asked for: one thread stops at the first row, before a later one can fail.
+    if (projection.limit.as_ref()).is_some_and(|e| matches!(eval::limit(e, ctx), Ok(0))) {
+        return Ok(None);
     }
     or_one_thread(ctx, || {
         let Some(partials) = split(ctx, segment, input, |index, worker, segment, row| {
