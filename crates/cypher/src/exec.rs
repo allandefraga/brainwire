@@ -1296,7 +1296,8 @@ impl<'db> QueryTransaction<'db> {
             && !self.replicated_mode
             && run.is_none()
             && !query.deep_clauses().iter().any(|clause| {
-                matches!(clause, Clause::Call { name, .. } if !plan::is_admin_call(name))
+                matches!(clause, Clause::Call { name, .. }
+                    if !plan::is_admin_call(name) && !sets_acl(name))
                     || batched(clause)
             });
         // Until when it may wait for its turn, and run.
@@ -1723,9 +1724,13 @@ fn finish_rows(
     ))
 }
 
+fn sets_acl(procedure: &str) -> bool {
+    matches!(procedure, "db.setNodeAcl" | "db.setNodeAcls")
+}
+
 fn mutates(clause: &Clause) -> bool {
     clause.writes()
-        || matches!(clause, Clause::Call { name, .. } if name == "db.setNodeAcl" || name == "db.setNodeAcls" || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
+        || matches!(clause, Clause::Call { name, .. } if sets_acl(name) || name == "db.checkpoint" || name == ASSERT_NODE_STATE || plan::is_admin_call(name))
 }
 
 /// The Bolt query type.

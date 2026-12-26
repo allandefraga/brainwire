@@ -107,8 +107,9 @@ These behave as before, and may still get `Outdated`, so keep the driver's retry
 
 - the second and later statements of a transaction, and the first if it only reads (read a balance,
   then write it). One statement that does both, such as `SET a.balance = a.balance - $x`, waits;
-- statements that call a procedure (other than a schema change), that touch more than 200,000 keys (about 10,000 rows that
-  each merge two nodes and a relationship), or that run on a graph with an attached virtual graph;
+- statements that call a procedure (other than a schema change, `db.setNodeAcl` and
+  `db.setNodeAcls`), that touch more than 200,000 keys (about 10,000 rows that each merge two nodes
+  and a relationship), or that run on a graph with an attached virtual graph;
 - quorum mode, where one writer at a time is admitted anyway, and bulk sessions;
 - the embedded API, unless the transaction is begun with `taking_turns()`.
 

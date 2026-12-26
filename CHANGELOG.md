@@ -6,6 +6,9 @@
   (health, traffic and time, memory, connections, audit log), rules for the alerts in the metrics page
   with tests, and a small Compose file that runs Prometheus and Grafana on this computer. See
   [metrics](docs/metrics.md#dashboard-and-alerts).
+- **Permission changes wait for their turn like other writes.** `db.setNodeAcl` and `db.setNodeAcls`,
+  sent on their own, could fail with `Transaction.Outdated` when the index job or another writer of
+  the node committed first. See [transactions](docs/transactions.md#writers-of-the-same-nodes).
 - **The official Neo4j drivers are tested in CI.** JavaScript, Java and Go (versions 5 and 6) run a
   set of checks against a server with authentication and TLS on, and [a new page](docs/drivers.md)
   lists what differs from Neo4j: Bolt 5.4, no Point type, one-server routing, other limit codes.

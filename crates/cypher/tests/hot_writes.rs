@@ -249,6 +249,8 @@ fn a_schema_change_and_a_write_do_not_lose_to_the_index_job() {
     for (i, query) in [
         "CALL db.createLabel('L')",
         "CREATE (:A {entity_id:'c', n:1})",
+        "CALL db.setNodeAcl({label:'A', entityId:'a', allow:['user:x']}) \
+         YIELD updated RETURN 1",
     ]
     .into_iter()
     .enumerate()
@@ -261,6 +263,25 @@ fn a_schema_change_and_a_write_do_not_lose_to_the_index_job() {
     }
     let ready =
         "CALL db.indexes() YIELD state WHERE state = 'scalar_equality_ready' RETURN count(*)";
-    assert_eq!(run(&db, ready), [2]);
+    assert_eq!(run(&db, ready), [3]);
     assert_eq!(run(&db, "MATCH (c:A) RETURN count(c)"), [3]);
+}
+
+/// Two changes of one node's permissions: the second waits, and neither is refused.
+#[test]
+fn permission_changes_take_turns() {
+    let (_dir, db) = setup();
+    let acl = |who| format!("CALL db.setNodeAcls([{{label:'A', entityId:'a', allow:['{who}']}}])");
+    let mut first = begin(&db);
+    first.run(&acl("user:x"), &BTreeMap::new()).unwrap();
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| {
+            let mut tx = begin(&db);
+            tx.run(&acl("user:y"), &BTreeMap::new()).unwrap();
+            tx.commit()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        first.commit().unwrap();
+        second.join().unwrap().unwrap();
+    });
 }
