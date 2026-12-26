@@ -45,6 +45,11 @@ scrape_configs:
 | `brainwire_disk_free_bytes`, `brainwire_disk_total_bytes` | The data volume |
 | `brainwire_audit_lines_total` | Lines written to the [audit log](audit-log.md). Only there when it is on |
 | `brainwire_audit_lines_lost_total{reason}` | Lines it lost. `queue`: they came faster than the disk took them. `disk`: the file could not be written |
+| `brainwire_standby_connected`, `_last_contact_seconds` | The link to the other server of an experimental [standby](standby.md) pair. These are only there with `--standby-config` |
+| `brainwire_standby_copies_total` | Whole copies of a graph made |
+| `brainwire_standby_graphs{state}` | On the standby: graphs by `following`, `copying`, `waiting`, `failing` |
+| `brainwire_standby_lag_seconds`, `_lag_operations` | On the standby: the age of the oldest copy, and how much the one furthest behind lacks |
+| `brainwire_standby_checked_bytes_total`, `_differences_total` | On the standby: content compared with the primary's, and copies found to differ. Any is a reason to look at both disks |
 
 Counters start from zero when the server starts.
 

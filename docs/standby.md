@@ -1,30 +1,130 @@
-# Experimental physical standby (storage level)
+# Experimental standby server
 
-`brainwire_store::standby` keeps a second copy of a graph close behind the first by appending the
-records of its write-ahead log. This is the storage part only: **no server command, setting or
-network protocol uses it yet**, so there is nothing to turn on. To survive the loss of a machine
-today, use a replicated block volume and [checkpoints](checkpoints.md).
+A second Brainwire server keeps a copy of every stored graph close behind the first, over the
+network. It is **experimental and off by default**, and this release has **no promotion**: the
+copies are kept, checked and measured, but a command that turns the standby into the primary is
+not there yet. To survive the loss of a machine today, use a replicated block volume and
+[checkpoints](checkpoints.md).
 
-It is asynchronous: a commit is acknowledged before the copy has it. Losing the primary loses the
-last commits that had not been copied. A copy also repeats mistakes: a wrong `DELETE` reaches it,
-so it does not replace checkpoints.
+It is asynchronous: a commit is acknowledged before the copy has it, so losing the primary loses
+the last commits that had not been copied. A copy also repeats mistakes: a wrong `DELETE` reaches
+it, so it does not replace checkpoints.
 
 ```mermaid
 flowchart LR
-  subgraph P["Primary: Database"]
-    W["commits"] --> L["log, live and kept"]
-    I["identity"]
-    C["seed: online checkpoint"]
+  A[applications] -->|Bolt| P
+  subgraph M1["machine 1"]
+    P["primary<br/>serves queries"] --- D1[("graphs and<br/>kept log files")]
   end
-  subgraph F["Follower: plain RocksDB"]
-    A["install: checksums,<br/>then one rename"]
-    R["apply: check the page,<br/>one synced write"]
+  subgraph M2["machine 2"]
+    S["standby<br/>answers no query"] --- D2[("copies")]
   end
-  C --> A
-  L -->|"records after N"| R
-  I -->|"on every page"| R
-  R -->|"my sequence is N"| L
+  S -->|"asks: what changed? records, copies, checks<br/>mutual TLS and a token"| P
 ```
+
+The standby asks for everything; the primary only answers. No commit waits for the standby, and a
+standby that is slow, hung or gone costs the primary nothing but the log files it keeps for it.
+
+## Set it up
+
+You need two machines with the same release, a certificate for each signed by an authority of your
+own (each names its host, for server and client use), and one shared token of 32 to 256 characters
+in a file with mode 0400, 0600, 0440 or 0640.
+
+`primary.toml` on the first machine:
+
+```toml
+role = "primary"
+cluster_id = "graphs"
+listen = "0.0.0.0:7690"
+peer = "db2.internal:7690"          # the standby; its certificate must name this host
+token_file = "/run/secrets/standby-token"
+
+[tls]
+cert = "/run/secrets/db1.crt"
+key = "/run/secrets/db1.key"
+ca = "/run/secrets/ca.crt"
+```
+
+`standby.toml` on the second:
+
+```toml
+role = "standby"
+cluster_id = "graphs"
+peer = "db1.internal:7690"          # the primary: whom it calls
+token_file = "/run/secrets/standby-token"
+
+[tls]
+cert = "/run/secrets/db2.crt"
+key = "/run/secrets/db2.key"
+ca = "/run/secrets/ca.crt"
+```
+
+Then `brainwire serve --standby-config primary.toml` and, with an **empty data directory**,
+`brainwire serve --standby-config standby.toml`. The usual `brainwire.toml` and environment apply
+to both.
+
+| Setting | Side | Default | Meaning |
+| --- | --- | --- | --- |
+| `retention_secs` | primary | 3600 | How long flushed log files are kept for a standby that is away. After that it copies the graph again |
+| `min_free` | both | `"10GiB"` | Free disk below which kept log files go, and no whole copy is made or received |
+| `check_mib_per_sec` | standby | 4 | How fast the content of both sides is compared; 0 is never |
+
+Without `[tls]` both sides refuse any address but this machine's own. A changed certificate or
+token needs a restart of that server. Leave the port of `listen` closed to everyone but the
+standby: whoever reaches it still needs the token **and** a trusted certificate.
+
+## Watch it
+
+`brainwire standby status` on the standby's machine, with the same configuration, says what the
+running server last wrote. It fails when the server is not running or not connected; `--json` is
+for scripts.
+
+```text
+standby 0.46.0, other side 0.46.0, last contact 0.4 s ago
+copies made 2, compared 812 MiB, differences found 0
+GRAPH                            STATE        OPERATIONS        LAG
+default                          following             0      0.4 s
+orders                           following            31      0.5 s
+```
+
+**LAG** is an age: the copy has every commit that the primary had made by then. It counts on the
+standby's own clock, and it keeps growing while there is no connection, because nobody can know
+what the primary commits meanwhile. **OPERATIONS** is how many the copy lacks of those it knows of.
+
+| State | Meaning |
+| --- | --- |
+| `following` | The copy takes the primary's log |
+| `copying` | A whole copy arrives; an earlier copy stays until the new one is complete |
+| `waiting` | The graph cannot be read on the primary now: it is damaged there, or a bulk load is being published |
+| `failing` | The reason is shown, and it is tried again within 30 seconds |
+
+With `server.metrics_listen` both sides also report the `brainwire_standby_*`
+[metrics](metrics.md). Alert on the lag, on `failing` and on any difference.
+
+## What it does by itself
+
+- Graphs created on the primary are copied; dropped ones are removed on the standby. A graph that
+  is only damaged or being loaded on the primary keeps its copy.
+- The standby remembers which data directory it copies from. If the primary comes back with
+  another one, such as an empty disk, the standby stops, says so, and **removes nothing**.
+- It compares the content of both sides a stretch at a time, at the same point of the log, in a
+  round over all graphs. A difference is written to the log with the graph, the sequence and the
+  storage family, counted in the status and the metrics, and the graph is copied again. A graph
+  that did not change since its last whole comparison is skipped. At 4 MiB a second 100 GB takes
+  about 7 hours, and the primary reads as much from its disk.
+- The primary must not run a newer release than the standby: upgrade the standby first.
+
+## What it does not do
+
+- **No promotion.** Do not open the standby's directory with other commands: they refuse.
+- Definitions of virtual graphs, configuration, logins and checkpoints are not copied.
+- It does not work with `--cluster-config` or the request ledger.
+- One commit of more than 256 MiB does not go over the link; its graph is copied whole again.
+- A whole copy needs room for a second copy of that graph on the standby, for a moment.
+
+The rest of this page is how it works inside (`brainwire_store::standby`,
+`brainwire_replication::link`).
 
 ## The rule
 
@@ -67,7 +167,7 @@ Two things to do by hand, because a release older than this one does not know th
 - After it opened a **follower's** copy: delete `standby.following` there, or the copy would go on
   following with commits of its own in it.
 
-## The primary
+## The primary, in the store
 
 - `Database::seed(path)` makes a checkpoint and returns the identity it belongs to; `digests`
   gives the size and SHA-256 of its files.
@@ -79,7 +179,7 @@ Two things to do by hand, because a release older than this one does not know th
   of any graph go first, before a commit is refused. A follower that is gone cannot stop writes.
 - `Database::check_rows(from, max_bytes)` hashes a stretch of the graph's rows at one sequence.
 
-## The follower
+## The follower, in the store
 
 - `Follower::install` checks every file against the digests, then gives the copy its final name in
   one step. It replaces an earlier copy only if that is a follower's.
@@ -89,8 +189,8 @@ Two things to do by hand, because a release older than this one does not know th
 - `Follower::agrees` compares a stretch of content with the primary's hash, at the same sequence.
 - While it follows, the directory is locked: it cannot be opened as a `Database`, and a copy that
   someone is opening or has promoted is never replaced or removed.
-- To promote it, close it and open the directory with `Database::open`. That ends the following
-  for good, also when it is only `brainwire db check`: later the graph must be copied again.
+- `Database::open` on a closed follower ends the following for good, even if nothing is written:
+  later the graph must be copied again. The server's commands refuse a standby's directory for that.
   Unfinished index builds go on, and ids are not used twice.
 
 Nothing here stops an old primary that is still running. Until that part exists, make sure
