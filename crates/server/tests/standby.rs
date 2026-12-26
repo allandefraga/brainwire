@@ -186,7 +186,10 @@ impl Bolt {
 fn same(a: &Path, b: &Path) {
     let open = |path: &Path| {
         let names = DB::list_cf(&Options::default(), path).unwrap();
-        let db = DB::open_cf_for_read_only(&Options::default(), path, &names, false).unwrap();
+        // As the store has it: without this RocksDB crashes on a manifest that names log files.
+        let mut options = Options::default();
+        options.set_track_and_verify_wals_in_manifest(true);
+        let db = DB::open_cf_for_read_only(&options, path, &names, false).unwrap();
         (names.into_iter().collect::<BTreeSet<_>>(), db)
     };
     let ((names, a), (others, b)) = (open(a), open(b));
