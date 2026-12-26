@@ -96,14 +96,12 @@ pub(crate) fn tokenize_within(src: &str, room: Room<'_>) -> Result<Vec<Spanned>,
     Ok(out)
 }
 
-/// How many tokens [`tokenize`] would give, without keeping them.
-pub(crate) fn count_tokens(src: &str) -> Result<usize, ParseError> {
-    let mut count = 0;
-    scan(src, |_| {
-        count += 1;
+/// Shows every token [`tokenize`] would give, without keeping them.
+pub(crate) fn each_token(src: &str, mut see: impl FnMut(&Tok)) -> Result<(), ParseError> {
+    scan(src, |token| {
+        see(&token.tok);
         Ok(())
-    })?;
-    Ok(count)
+    })
 }
 
 fn scan(

@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use brainwire_core::value::Value;
 
 use crate::ast::*;
-use crate::lexer::{count_tokens, tokenize_within, Spanned, Tok};
+use crate::lexer::{each_token, tokenize_within, Spanned, Tok};
 
 mod subquery;
 pub use subquery::MAX_SUBQUERY_NESTING;
@@ -145,12 +145,30 @@ pub fn limit_query_text(bytes: usize) {
     TEXT_BYTES.store(bytes, Ordering::Relaxed);
 }
 
-/// What the tree and the plan made of it take per token, at most: a list of one-digit numbers,
-/// `tests/parse_memory.rs`.
-const TREE_BYTES: usize = 256;
-/// What the plan takes on top of that for each clause and each node of a pattern, and for each
-/// part of a UNION and each subquery.
-const STEP_BYTES: usize = 768;
+/// What the tree and the plan made of it take for one token, at most (`tests/parse_memory.rs`
+/// measures them): an entry of a list that has just doubled for most, and nothing for the
+/// tokens that only separate or close.
+fn token_bytes(tok: &Tok) -> isize {
+    match tok {
+        Tok::Comma | Tok::RParen | Tok::RBracket | Tok::RBrace => 0,
+        Tok::LParen | Tok::Dollar | Tok::Semicolon | Tok::Eof => 0,
+        Tok::Dot => 64,
+        // The first entry of a map makes room for four, and a key lies beside its value.
+        Tok::LBrace => 448,
+        Tok::Colon => -224,
+        // A comparison is planned from copies of both sides.
+        Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge => 320,
+        _ => 224,
+    }
+}
+fn tree_bytes(tokens: impl Iterator<Item = isize>, query: &str) -> usize {
+    usize::try_from(tokens.sum::<isize>()).unwrap_or(0) + 2 * query.len()
+}
+/// What the plan takes on top of that for each clause, each node of a pattern and each column,
+/// and for each part of a UNION and each subquery.
+const CLAUSE_BYTES: usize = 1280;
+const NODE_BYTES: usize = 1536;
+const COLUMN_BYTES: usize = 320;
 const PART_BYTES: usize = 3 << 10;
 
 /// Parses one Cypher query into a [`Query`]. Never panics: any input that is
@@ -164,7 +182,8 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
 pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseError> {
     check_length(query)?;
     let toks = tokenize_within(query, room)?;
-    ask(room, tree_bytes(toks.len(), query), true, 0)?;
+    let tree = tree_bytes(toks.iter().map(|token| token_bytes(&token.tok)), query);
+    ask(room, tree, true, 0)?;
     let mut p = Parser {
         room,
         src: query,
@@ -195,17 +214,17 @@ pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseEr
     Ok(Query { clauses, unions })
 }
 
-fn tree_bytes(tokens: usize, query: &str) -> usize {
-    tokens * TREE_BYTES + 2 * query.len()
-}
-
 /// The least that [`parse_within`] will ask for: what the finished query keeps, and what its
 /// tokens take meanwhile. Reads the text without keeping any of it.
 pub(crate) fn weigh(query: &str) -> Result<(usize, usize), ParseError> {
     check_length(query)?;
-    let tokens = count_tokens(query)?;
+    let (mut tokens, mut tree) = (0usize, 0);
+    each_token(query, |token| {
+        tokens += 1;
+        tree += token_bytes(token);
+    })?;
     let list = tokens.next_power_of_two() * std::mem::size_of::<Spanned>();
-    Ok((tree_bytes(tokens, query), list + query.len()))
+    Ok((tree_bytes(std::iter::once(tree), query), list + query.len()))
 }
 
 fn check_length(query: &str) -> Result<(), ParseError> {
@@ -399,7 +418,7 @@ impl<'a> Parser<'a> {
             && !self.check_keyword("UNION")
             && !(self.subqueries > 0 && self.check(&Tok::RBrace))
         {
-            ask(self.room, STEP_BYTES, true, at)?;
+            ask(self.room, CLAUSE_BYTES, true, at)?;
             clauses.push(self.parse_clause()?);
         }
         if clauses.is_empty() {
@@ -512,7 +531,7 @@ impl<'a> Parser<'a> {
             // Each hop's step in the plan names the hops of the clause before it.
             let before = hops * hops;
             hops += pattern.hops.len();
-            let steps = (1 + pattern.hops.len()) * STEP_BYTES + 4 * (hops * hops - before);
+            let steps = (1 + pattern.hops.len()) * NODE_BYTES + 4 * (hops * hops - before);
             ask(self.room, steps, true, at)?;
             patterns.push(pattern);
             if !self.check(&Tok::Comma) {
@@ -1148,7 +1167,7 @@ impl<'a> Parser<'a> {
             None
         };
         // A subquery in the item keeps texts of its own.
-        ask(self.room, end - start + 256, true, start)?;
+        ask(self.room, end - start + COLUMN_BYTES, true, start)?;
         let text = self.src[start..end].trim().to_string();
         Ok(ReturnItem { expr, alias, text })
     }

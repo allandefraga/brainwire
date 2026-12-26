@@ -567,10 +567,6 @@ pub struct QueryTransaction<'db> {
     takes_turns: bool,
     /// No RUN executed yet.
     fresh: bool,
-    /// Names the text of the current RUN among the heavy ones.
-    text: u64,
-    /// What the parsed text of the current RUN holds.
-    tree_bytes: usize,
     kind: &'static str,
 }
 
@@ -620,8 +616,6 @@ impl<'db> QueryTransaction<'db> {
             autocommit: false,
             takes_turns: false,
             fresh: true,
-            text: 0,
-            tree_bytes: 0,
             kind: "r",
         })
     }
@@ -1072,8 +1066,8 @@ impl<'db> QueryTransaction<'db> {
         query: &str,
         params: &BTreeMap<String, Value>,
         access: QueryAccess,
-        whole: Option<Whole<'_, T>>,
-        finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
+        mut whole: Option<Whole<'_, T>>,
+        mut finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
     ) -> Result<T, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
@@ -1083,34 +1077,76 @@ impl<'db> QueryTransaction<'db> {
             None => (false, query),
         };
         let source_bytes = query.len();
-        self.text = {
+        let reservation = self.reservation.clone().expect("active transaction");
+        reservation.begin_run({
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             query.hash(&mut hasher);
             hasher.finish()
-        };
-        match self.parse(query) {
-            Ok(parsed) => {
-                let query = &parsed.query;
-                if let Err(error) = access.authorize(query) {
+        });
+        let until = std::time::Instant::now() + reservation.patience();
+        loop {
+            // Whoever waits holds nothing: a statement known to be heavy, or with a long text,
+            // waits before its text is parsed. One that gave way comes back here, and the parsed
+            // text is dropped with the rest.
+            let turns = !explain && self.may_start_again();
+            let parsed = match self.parse_until(query, until, turns) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    reservation.leave_slot();
                     self.fail();
-                    return Err(error);
+                    return Err(self.own_deadline(error));
                 }
-                self.tree_bytes = parsed.bytes;
-                self.run_parsed_with(query, params, source_bytes, explain, whole, finish)
-                    .map_err(|e| self.for_reader(e))
-            }
-            Err(error) => {
+            };
+            if let Err(error) = access.authorize(&parsed.query) {
+                reservation.leave_slot();
                 self.fail();
-                Err(error)
+                return Err(error);
+            }
+            let ran = self.run_parsed_with(
+                &parsed.query,
+                params,
+                source_bytes,
+                (explain, until),
+                &mut whole,
+                &mut finish,
+            );
+            match ran.map_err(|e| self.for_reader(e))? {
+                Some(output) => return Ok(output),
+                None => drop(parsed),
             }
         }
+    }
+
+    /// Whether nothing of this transaction would be lost if its next statement began anew.
+    fn may_start_again(&self) -> bool {
+        (self.fresh || self.read_only) && !self.wrote && self.attachments.is_none()
     }
 
     /// Parses `text`, its tokens and its tree charged to this transaction before they are built.
     /// Busy memory is waited for as in a RUN.
     pub fn parse(&self, text: &str) -> Result<Parsed, ExecError> {
-        parse_admitted(text, &Budget::new(self.limits, self.reservation.as_ref()))
+        let patience = self.reservation.as_ref().map(|own| own.patience());
+        let until = std::time::Instant::now() + patience.unwrap_or_default();
+        self.parse_until(text, until, false)
+    }
+
+    /// `turns`: it takes its turn as a heavy statement if it is known as one.
+    fn parse_until(
+        &self,
+        text: &str,
+        until: std::time::Instant,
+        turns: bool,
+    ) -> Result<Parsed, ExecError> {
+        let budget = Budget::new(self.limits, self.reservation.as_ref());
+        budget.wait_until(until);
+        if let Some(cancellation) = &self.cancellation {
+            budget.set_cancellation(std::sync::Arc::clone(cancellation));
+        }
+        if let Some((own, end)) = self.reservation.as_ref().zip(self.transaction_deadline) {
+            own.ends_at(end);
+        }
+        parse_admitted(text, &budget, turns)
     }
 
     /// Under row visibility, an attached source's error keeps its code, and its text (paths,
@@ -1182,18 +1218,33 @@ impl<'db> QueryTransaction<'db> {
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
     ) -> Result<QueryOutput, ExecError> {
-        self.run_parsed_with(query, params, source_bytes, false, None, run::execute)
+        let run = (false, std::time::Instant::now());
+        let output = self.run_parsed_with(
+            query,
+            params,
+            source_bytes,
+            run,
+            &mut None,
+            &mut run::execute,
+        )?;
+        Ok(output.expect("a private pool has nobody to give way to"))
     }
 
+    /// `None`: it gave way to others, nothing of it was sent or written, and it begins anew once
+    /// the caller has dropped `query`. It waits until `until` for others.
     fn run_parsed_with<T: FromOutput>(
         &mut self,
         query: &Query,
         params: &BTreeMap<String, Value>,
         source_bytes: usize,
-        explain: bool,
-        mut whole: Option<Whole<'_, T>>,
-        mut finish: impl FnMut(&mut Txn<'_>, &run::Env<'_>, &plan::Plan) -> Result<(T, bool), ExecError>,
-    ) -> Result<T, ExecError> {
+        (explain, until): (bool, std::time::Instant),
+        whole: &mut Option<Whole<'_, T>>,
+        finish: &mut impl FnMut(
+            &mut Txn<'_>,
+            &run::Env<'_>,
+            &plan::Plan,
+        ) -> Result<(T, bool), ExecError>,
+    ) -> Result<Option<T>, ExecError> {
         self.check_transaction_deadline()?;
         self.ran = true;
         if self.identified_write
@@ -1290,9 +1341,9 @@ impl<'db> QueryTransaction<'db> {
         });
         // The snapshot stays, and nothing of this transaction is in it: a read that starts
         // again reads the same.
+        let again = self.may_start_again();
         let first = std::mem::take(&mut self.fresh);
-        let again = (first || self.read_only)
-            && !self.wrote
+        let again = again
             && run.is_none()
             && !explain
             && !query
@@ -1314,13 +1365,8 @@ impl<'db> QueryTransaction<'db> {
         let reservation = self.reservation.clone().expect("active transaction");
         // What wrote holds its keys until COMMIT, so it never pauses for others.
         let reads = !self.wrote && !query.deep_clauses().iter().any(|clause| clause.writes());
-        reservation.begin_run(
-            again.then_some(self.text),
-            self.transaction_deadline,
-            self.tree_bytes,
-        );
+        reservation.parsed(again);
         reservation.may_pause(reads);
-        let until = std::time::Instant::now() + reservation.patience();
         let cancelled = || {
             self.cancellation
                 .as_ref()
@@ -1328,9 +1374,6 @@ impl<'db> QueryTransaction<'db> {
                 || reservation.is_gone()
         };
         let result = loop {
-            if let Err(error) = reservation.wait_turn(until, &cancelled) {
-                break Err(error);
-            }
             let result = match &run {
                 _ if checked.is_some() => Err(checked.take().expect("checked above")),
                 Some(r) if !explain && hybrid::whole_virtual(r, &self.catalog, query) => {
@@ -1364,12 +1407,13 @@ impl<'db> QueryTransaction<'db> {
                             self.visibility.as_ref(),
                             self.checkpoint_dir.as_deref(),
                             (run.as_ref(), explain, self.cancellation.clone()),
-                            &mut finish,
+                            &mut *finish,
                         )
                     }),
             };
             if reservation.start_again(until) {
-                continue;
+                self.fresh = first;
+                return Ok(None);
             }
             if !takes_turns || !matches!(result, Ok((_, true))) {
                 break result;
@@ -1393,7 +1437,9 @@ impl<'db> QueryTransaction<'db> {
             drop(result);
             reservation.release_kept();
             let txn = self.txn.take().expect("active transaction");
+            let parked = reservation.park_tree();
             let txn = self.txn.insert(txn.restart(turn, &cancelled));
+            drop(parked);
             if cancelled() || end.is_some_and(|end| std::time::Instant::now() >= end) {
                 break Err(ExecError::TimedOut);
             }
@@ -1426,7 +1472,7 @@ impl<'db> QueryTransaction<'db> {
                     }
                 }
                 self.check_transaction_deadline()?;
-                Ok(output)
+                Ok(Some(output))
             }
             Err(error) => {
                 self.fail();
@@ -1672,80 +1718,96 @@ pub fn run_catalog_query(
 /// A parsed query, and its place in the memory of queries until it is dropped.
 pub struct Parsed {
     pub query: Query,
-    bytes: usize,
     _held: Vec<(QueryOutputLease, Option<budget::TextHold>)>,
 }
 
 /// What a parse takes without asking: the texts people write are far below it.
 const PARSE_FREE: usize = 64 << 10;
-/// Shorter texts are not worth reading twice.
-const WEIGHED: usize = 8 << 10;
+/// Shorter texts are not worth reading twice: their tokens alone never need more than that.
+const WEIGHED: usize = 1 << 10;
 
 /// Parses `text`, asking `budget` before the tokens and the tree take memory. Beside the caller's
-/// own charges, not among them: a RUN that starts again gives those back, and still has its tree.
-fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> {
+/// own charges, not among them: the limit of one query is for what it does. `turns`: a statement
+/// known to be heavy waits for its slot here.
+fn parse_admitted(text: &str, budget: &Budget<'_>, turns: bool) -> Result<Parsed, ExecError> {
     if text.len() > budget.limit() {
         return Err(ExecError::MemoryLimit {
             limit: budget.limit(),
             attempted: text.len(),
         });
     }
-    let (mut tokens, mut held, mut bytes) = (vec![], vec![], 0);
-    let (mut free, mut asked, mut refused) = (PARSE_FREE, 0usize, None);
     // A long text is weighed first: one that can never fit is refused at once, and another
     // waits for all it needs while it holds nothing. Two that each waited for the rest with half
     // of theirs in hand would wait for each other.
+    let (mut kept, mut meanwhile) = (0, 0);
     if text.len() > WEIGHED {
-        let (kept, meanwhile) = weigh(text)?;
+        (kept, meanwhile) = weigh(text)?;
         if kept + meanwhile > budget.limit() {
             return Err(ExecError::MemoryLimit {
                 limit: budget.limit(),
                 attempted: kept + meanwhile,
             });
         }
-        if let Some((tree, list)) = budget.lease_long_text(kept, meanwhile)? {
-            (bytes, asked, free) = (kept, kept + meanwhile, free + kept + meanwhile);
+        if kept + meanwhile <= PARSE_FREE {
+            (kept, meanwhile) = (0, 0);
+        }
+    }
+    loop {
+        let (mut tokens, mut held) = (vec![], vec![]);
+        let (mut free, mut asked, mut refused) = (PARSE_FREE, 0usize, None);
+        let alone = budget.may_stand();
+        if let Some((tree, list)) = budget.admit_text(kept, meanwhile, turns)? {
+            (asked, free) = (kept + meanwhile, free + kept + meanwhile);
             held.push(tree);
             tokens.push(list);
         }
-    }
-    let parsed = parse_within(text, &mut |wanted, kept| {
-        if wanted <= free {
-            free -= wanted;
-            return true;
-        }
-        let more = (wanted - free).max(PARSE_FREE);
-        asked = asked.saturating_add(more);
-        let lease = if asked > budget.limit() {
-            Err(ExecError::MemoryLimit {
-                limit: budget.limit(),
-                attempted: asked,
-            })
-        } else {
-            budget.lease_text(more)
-        };
-        match lease {
-            Ok(lease) if kept => {
-                bytes += more;
-                let hold = budget.hold_text(&lease);
-                held.push((lease, hold));
+        let parsed = parse_within(text, &mut |wanted, keeps| {
+            if wanted <= free {
+                free -= wanted;
+                return true;
             }
-            Ok(lease) => tokens.push(lease),
-            Err(error) => {
-                refused = Some(error);
-                return false;
+            let more = (wanted - free).max(PARSE_FREE);
+            asked = asked.saturating_add(more);
+            let lease = if asked > budget.limit() {
+                Err(ExecError::MemoryLimit {
+                    limit: budget.limit(),
+                    attempted: asked,
+                })
+            } else if alone {
+                budget.at_once(|| budget.lease_text(more))
+            } else {
+                budget.lease_text(more)
+            };
+            match lease {
+                Ok(lease) if keeps => {
+                    let hold = budget.hold_text(&lease);
+                    held.push((lease, hold));
+                }
+                Ok(lease) => tokens.push(lease),
+                Err(error) => {
+                    refused = Some(error);
+                    return false;
+                }
             }
+            free = free + more - wanted;
+            true
+        });
+        match refused {
+            None => {
+                return Ok(Parsed {
+                    query: parsed?,
+                    _held: held,
+                })
+            }
+            // It takes more than its tokens told and others have the rest: it gives back what it
+            // has, waits for that much more than it asked for so far, and is parsed again.
+            Some(ExecError::MemoryPoolExhausted { .. } | ExecError::ProcessMemoryLimit { .. })
+                if alone && asked < budget.largest_text() =>
+            {
+                kept = (2 * asked).min(budget.largest_text()) - meanwhile;
+            }
+            Some(error) => return Err(error),
         }
-        free = free + more - wanted;
-        true
-    });
-    match refused {
-        Some(error) => Err(error),
-        None => Ok(Parsed {
-            query: parsed?,
-            bytes,
-            _held: held,
-        }),
     }
 }
 
@@ -1767,7 +1829,7 @@ pub fn execute_with_limits(
 ) -> Result<QueryOutput, ExecError> {
     // Preserve syntax-error precedence over catalog loading for this API.
     let source_bytes = query.len();
-    let parsed = parse_admitted(query, &Budget::new(limits, None))?;
+    let parsed = parse_admitted(query, &Budget::new(limits, None), false)?;
     let mut transaction = QueryTransaction::begin_with_limits(db, limits)?.autocommit();
     let output = transaction.run_parsed(&parsed.query, params, source_bytes)?;
     transaction.commit()?;
