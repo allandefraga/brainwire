@@ -23,6 +23,7 @@ pub(crate) struct Source {
     pub memory_limit: u64,
     pub started: Instant,
     pub audit: Option<Arc<brainwire_bolt::audit::Log>>,
+    pub standby: Option<crate::standby::Side>,
 }
 
 pub(crate) async fn serve(listener: TcpListener, source: Source) {
@@ -209,6 +210,71 @@ fn render(source: &Source) -> String {
             "Requests for query memory that were refused.",
             &one(query.rejections as u64),
         );
+    }
+
+    if let Some(status) = source.standby.as_ref().and_then(|side| side.status()) {
+        let now = status.written_ms;
+        metric(
+            "standby_connected",
+            "gauge",
+            "1 while the primary and its standby talk.",
+            &one(status.connected.into()),
+        );
+        if let Some(contact) = status.contact_ms {
+            metric(
+                "standby_last_contact_seconds",
+                "gauge",
+                "Time since the other side last answered or asked.",
+                &[("", now.saturating_sub(contact) as f64 / 1e3)],
+            );
+        }
+        metric(
+            "standby_copies_total",
+            "counter",
+            "Whole copies of a graph made since the start.",
+            &one(status.seeds),
+        );
+        if status.role == Some(crate::standby::Role::Standby) {
+            let states = ["following", "copying", "waiting", "failing"].map(|state| {
+                let count = status.graphs.values().filter(|g| g.state == state).count();
+                (format!("{{state=\"{state}\"}}"), count as f64)
+            });
+            metric(
+                "standby_graphs",
+                "gauge",
+                "Graphs by what their copy does.",
+                &states
+                    .each_ref()
+                    .map(|(labels, count)| (labels.as_str(), *count)),
+            );
+            let behind = status.graphs.values().map(|g| g.behind()).max();
+            metric(
+                "standby_lag_operations",
+                "gauge",
+                "Operations the copy furthest behind lacks.",
+                &one(behind.unwrap_or(0)),
+            );
+            // A graph that was never whole here has no age; it counts as `copying` or `failing`.
+            let lag = status.graphs.values().filter_map(|g| g.lag_seconds(now));
+            metric(
+                "standby_lag_seconds",
+                "gauge",
+                "Age of the oldest copy: what the primary committed before is in every copy.",
+                &[("", lag.fold(0.0, f64::max))],
+            );
+            metric(
+                "standby_checked_bytes_total",
+                "counter",
+                "Content compared with the primary's.",
+                &one(status.checked_bytes),
+            );
+            metric(
+                "standby_differences_total",
+                "counter",
+                "Copies found to differ from the primary. Any is a reason to look at both disks.",
+                &one(status.mismatches),
+            );
+        }
     }
 
     if let Some(resident) = crate::process_memory::resident_bytes() {

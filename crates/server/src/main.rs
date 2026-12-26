@@ -24,6 +24,7 @@ mod remote_indexes;
 mod remote_memory;
 mod serve;
 mod size;
+mod standby;
 mod temporal_pack;
 
 use std::collections::BTreeMap;
@@ -62,6 +63,9 @@ enum Commands {
         /// Static three-voter cluster configuration; omitted keeps standalone serving.
         #[arg(long)]
         cluster_config: Option<PathBuf>,
+        /// Experimental: keep a copy of every graph on a second server, or be that server.
+        #[arg(long, conflicts_with = "cluster_config")]
+        standby_config: Option<PathBuf>,
         /// Config file; otherwise uses ./brainwire.toml. Environment overrides it.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -72,6 +76,11 @@ enum Commands {
         /// empty one: for a server that already holds data.
         #[arg(long, conflicts_with = "cluster_config")]
         refuse_empty: bool,
+    },
+    /// Look at an experimental standby.
+    Standby {
+        #[command(subcommand)]
+        command: StandbyCommands,
     },
     /// Administer an authenticated private consensus endpoint.
     Cluster {
@@ -190,6 +199,19 @@ enum AuthCommands {
         /// made later. With a prefix the health login reads the graph `default` alone.
         #[arg(long, default_value = "default")]
         graph: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StandbyCommands {
+    /// What the server on this data directory last said of the link and of each copy. Fails when
+    /// it is not running or not connected.
+    Status {
+        /// Config file of that server; otherwise uses ./brainwire.toml.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -504,6 +526,7 @@ fn main() {
         Commands::Serve {
             config,
             cluster_config,
+            standby_config,
             allow_unauthenticated_remote,
             refuse_empty,
         } => {
@@ -513,9 +536,21 @@ fn main() {
             serve::run(
                 config.as_deref(),
                 cluster_config.as_deref(),
+                standby_config.as_deref(),
                 allow_unauthenticated_remote,
                 refuse_empty,
             )
+        }
+        Commands::Standby {
+            command: StandbyCommands::Status { config, json },
+        } => {
+            let cwd = std::env::current_dir().map_err(|e| format!("config: {e}"));
+            cwd.and_then(|cwd| {
+                let file = config.or_else(|| config::find_file(&cwd));
+                let loaded = config::load(file.as_deref(), &std::env::vars().collect())
+                    .map_err(|e| format!("config: {e}"))?;
+                standby::print_status(&loaded.config.server.data_dir, json)
+            })
         }
         Commands::Cluster {
             cluster_config,

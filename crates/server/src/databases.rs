@@ -52,7 +52,7 @@ mod online;
 /// Runs online index builds and drops of one database in bounded batches.
 /// The thread holds only a weak reference, so it ends when the store closes.
 /// Begins the directory name of a graph dropped while the server ran.
-const DROPPED: &str = ".dropped-";
+pub(crate) const DROPPED: &str = ".dropped-";
 /// How long DROP DATABASE waits for the work on the graph to end.
 const DROP_WAIT: Duration = Duration::from_secs(30);
 
@@ -90,7 +90,7 @@ fn spawn_index_worker(name: &str, db: &Arc<Database>) {
     }
 }
 
-fn resources(config: &Config) -> Result<Resources, String> {
+pub(crate) fn resources(config: &Config) -> Result<Resources, String> {
     Ok(Resources::new(StoreConfig {
         cache_bytes: usize::try_from(config.memory.cache.0)
             .map_err(|_| "memory.cache exceeds platform address size")?,
@@ -195,7 +195,7 @@ impl Databases {
                     .into(),
             );
         }
-        Ok(())
+        crate::standby::refuse_standby_directory(&config.server.data_dir)
     }
 
     /// Restricted readers get the same ids from every replica, without a write of its own.
@@ -217,15 +217,41 @@ impl Databases {
     }
 
     pub fn open_all(config: &Config) -> Result<Self, String> {
+        Self::open_for_standby(config, None)
+    }
+
+    /// [`Self::open_all`], keeping flushed log files for a standby: seconds, and the free bytes
+    /// below which they go.
+    pub(crate) fn open_for_standby(
+        config: &Config,
+        log_retention: Option<(u64, u64)>,
+    ) -> Result<Self, String> {
         Self::check_standalone_config(config)?;
-        Self::open(config, true, true)
+        Self::open(config, true, true, log_retention)
+    }
+
+    /// Every stored graph and its handle; without one while it is damaged or being replaced.
+    pub(crate) fn stored(&self) -> Vec<(String, Option<Arc<Database>>)> {
+        // In this order, as `take_for_bulk` holds them: a graph is always in one of the two.
+        let databases = self.databases.lock().unwrap_or_else(|p| p.into_inner());
+        let publishing = self.publishing.lock().unwrap_or_else(|p| p.into_inner());
+        let absent = self
+            .damaged()
+            .clone()
+            .into_iter()
+            .chain(publishing.iter().cloned());
+        let absent = absent.map(|name| (name, None));
+        let present = databases
+            .iter()
+            .map(|(name, db)| (name.clone(), Some(db.clone())));
+        absent.chain(present).collect()
     }
 
     /// The default graph and no other: enough to create one offline without opening the rest.
     /// A server that runs holds the default graph, so this still refuses beside one.
     pub fn open_default(config: &Config) -> Result<Self, String> {
         Self::check_standalone_config(config)?;
-        let registry = Self::open(config, true, false)?;
+        let registry = Self::open(config, true, false, None)?;
         registry.create(&config.server.default_database)?;
         Ok(registry)
     }
@@ -274,7 +300,7 @@ impl Databases {
                 }
             }
         }
-        Self::open(config, false, false)
+        Self::open(config, false, false, None)
     }
 
     pub(crate) fn create_typed(
@@ -326,11 +352,19 @@ impl Databases {
         Ok(())
     }
 
-    fn open(config: &Config, standalone: bool, discover: bool) -> Result<Self, String> {
+    fn open(
+        config: &Config,
+        standalone: bool,
+        discover: bool,
+        log_retention: Option<(u64, u64)>,
+    ) -> Result<Self, String> {
         let data_dir = config.server.data_dir.clone();
         fs::create_dir_all(&data_dir)
             .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
-        let resources = resources(config)?;
+        let mut resources = resources(config)?;
+        if let Some((seconds, floor)) = log_retention {
+            resources = resources.with_log_retention(seconds, floor);
+        }
         let registry = Self {
             data_dir,
             databases: Mutex::new(BTreeMap::new()),
@@ -376,8 +410,8 @@ impl Databases {
         {
             let entry = entry.map_err(|e| format!("cannot list database entry: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(DROPPED) {
-                // A stop between a DROP DATABASE and the end of its cleaning up.
+            if name.starts_with(DROPPED) || name == crate::standby::SEEDS_DIR {
+                // A stop between a DROP DATABASE and the end of its cleaning up, or in a copy.
                 fs::remove_dir_all(entry.path())
                     .map_err(|e| format!("cannot remove dropped database {name}: {e}"))?;
                 continue;

@@ -17,6 +17,7 @@ use crate::engine::DbEngine;
 pub fn run(
     explicit_config: Option<&Path>,
     cluster_config: Option<&Path>,
+    standby_config: Option<&Path>,
     allow_unauthenticated_remote: bool,
     refuse_empty: bool,
 ) -> Result<(), String> {
@@ -44,6 +45,13 @@ pub fn run(
         .transpose()?;
     if cluster_config.is_some() && loaded.config.server.request_ledger {
         return Err("experimental request ledger is standalone only".into());
+    }
+    let standby_config = standby_config
+        .map(crate::standby::StandbyConfig::load)
+        .transpose()?;
+    if standby_config.is_some() && (cluster_config.is_some() || loaded.config.server.request_ledger)
+    {
+        return Err("a standby copies a standalone server without the request ledger".into());
     }
     let protected = matches!(credentials.auth, AuthMode::Required(_));
     let max_message = usize::try_from(loaded.config.server.max_message.0)
@@ -73,7 +81,9 @@ pub fn run(
         };
         validate_listener_security(address, protected, allow_unauthenticated_remote)?;
         let data_dir = &loaded.config.server.data_dir;
-        if refuse_empty {
+        // A standby starts empty.
+        let copies = |c: &crate::standby::StandbyConfig| c.role == crate::standby::Role::Standby;
+        if refuse_empty && !standby_config.as_ref().is_some_and(copies) {
             has_default(data_dir, &loaded.config.server.default_database)?;
         }
         let audit = loaded
@@ -88,12 +98,30 @@ pub fn run(
         // Unknown on other systems: neither released nor kept.
         let free_bytes = || brainwire_store::db::volume_bytes(data_dir).map(|(free, _)| free);
         disk_reserve::release(data_dir, free_bytes());
+        let copies = match &standby_config {
+            Some(standby) if standby.role == crate::standby::Role::Standby => {
+                let stop = termination().map_err(|e| format!("cannot install signal handlers: {e}"))?;
+                let listener = (listener, metrics);
+                serve_standby(&loaded.config, standby, listener, (auth, tls, audit), stop, grace).await?;
+                return Ok(None);
+            }
+            Some(standby) => {
+                let instance = crate::standby::prepare(data_dir, standby)?;
+                let at = standby.listen.ok_or("standby configuration: no `listen`")?;
+                let link = TcpListener::bind(at).await.map_err(|e| format!("cannot bind {at} for the standby: {e}"))?;
+                Some((standby, instance, link))
+            }
+            None => None,
+        };
         let (replica, databases) = if let Some(cluster) = &cluster_config {
             let peer_listener = TcpListener::bind(&cluster.listen).await.map_err(|_| "cannot bind private peer listener")?;
             let (replica, databases) = crate::cluster::Replica::start(&loaded.config, cluster, peer_listener).await?;
             (Some(replica), databases)
         } else {
-            let databases = Arc::new(Databases::open_all(&loaded.config)?);
+            let databases = Arc::new(Databases::open_for_standby(
+                &loaded.config,
+                copies.as_ref().map(|(standby, ..)| (standby.retention_secs, standby.min_free.0)),
+            )?);
             databases.start_index_workers();
             (None, databases)
         };
@@ -179,18 +207,21 @@ pub fn run(
             }
             None
         };
+        let copies = copies
+            .map(|(config, instance, link)| {
+                crate::standby::Primary::start(config, link, &databases, data_dir, instance)
+            })
+            .transpose()?;
         if let Some(listener) = metrics {
-            let at = listener.local_addr().map_err(|e| e.to_string())?;
-            let warning = if at.ip().is_loopback() { "" } else { "; it has no login, keep it on a private network" };
-            eprintln!("brainwire: metrics at http://{at}/metrics{warning}");
-            tokio::spawn(crate::metrics::serve(listener, crate::metrics::Source {
+            start_metrics(listener, crate::metrics::Source {
                 databases: Arc::downgrade(&databases),
                 data_dir: data_dir.clone(),
                 max_connections: loaded.config.server.max_connections,
                 memory_limit: loaded.config.memory.limit.0,
                 started: std::time::Instant::now(),
                 audit: audit.clone(),
-            }));
+                standby: copies.map(crate::standby::Side::Primary),
+            })?;
         }
         // Registered after the stores open, so a signal during recovery still
         // stops at once (crash-safe), and before the first accept.
@@ -239,7 +270,7 @@ pub fn run(
         )
         .await
         .map_err(|e| format!("Bolt server stopped: {e}"))?;
-        Ok::<_, String>((open, stores))
+        Ok::<_, String>(Some((open, stores)))
     });
     // Abandoned sessions roll back when their tasks drop; a running engine
     // call is not awaited past this bound.
@@ -247,7 +278,9 @@ pub fn run(
     if let Some(log) = log {
         log.stop();
     }
-    let (open, stores) = result?;
+    let Some((open, stores)) = result? else {
+        return Ok(());
+    };
     close_stores(stores);
     if open == 0 {
         eprintln!("brainwire: drained; all sessions closed");
@@ -258,6 +291,129 @@ pub fn run(
             grace.as_millis()
         ))
     }
+}
+
+fn start_metrics(listener: TcpListener, source: crate::metrics::Source) -> Result<(), String> {
+    let at = listener.local_addr().map_err(|e| e.to_string())?;
+    let warning = if at.ip().is_loopback() {
+        ""
+    } else {
+        "; it has no login, keep it on a private network"
+    };
+    eprintln!("brainwire: metrics at http://{at}/metrics{warning}");
+    tokio::spawn(crate::metrics::serve(listener, source));
+    Ok(())
+}
+
+/// Clients can log in to a standby, so that a health probe finds it alive, and nothing more.
+struct NoQueries;
+
+impl NoQueries {
+    fn refuse<T>() -> Result<T, brainwire_bolt::session::EngineError> {
+        Err(brainwire_bolt::session::EngineError {
+            code: "Neo.TransientError.General.DatabaseUnavailable".into(),
+            message: "this server is a standby and answers no queries; use the primary".into(),
+        })
+    }
+}
+
+impl brainwire_bolt::session::QueryEngine for NoQueries {
+    fn set_access(
+        &mut self,
+        _: brainwire_bolt::auth::AccessContext,
+    ) -> Result<(), brainwire_bolt::session::EngineError> {
+        Ok(())
+    }
+    fn begin(&mut self, _: Option<&str>) -> Result<(), brainwire_bolt::session::EngineError> {
+        Self::refuse()
+    }
+    fn begin_with_timeout(
+        &mut self,
+        _: Option<&str>,
+        _: bool,
+        _: Option<&str>,
+        _: Option<brainwire_core::acl::ReadVisibility>,
+        _: Option<std::time::Duration>,
+    ) -> Result<(), brainwire_bolt::session::EngineError> {
+        Self::refuse()
+    }
+    fn route(&mut self, _: Option<&str>) -> Result<String, brainwire_bolt::session::EngineError> {
+        Self::refuse()
+    }
+    fn commit(&mut self) -> Result<Option<String>, brainwire_bolt::session::EngineError> {
+        Self::refuse()
+    }
+    fn abort(&mut self) -> Result<(), brainwire_bolt::session::EngineError> {
+        Ok(())
+    }
+    fn run(
+        &mut self,
+        _: Option<&str>,
+        _: &str,
+        _: &brainwire_bolt::packstream::PackValue,
+    ) -> Result<brainwire_bolt::session::QueryResult, brainwire_bolt::session::EngineError> {
+        Self::refuse()
+    }
+}
+
+/// The other half of `serve`: no graph is opened as a database.
+async fn serve_standby(
+    config: &config::Config,
+    standby: &crate::standby::StandbyConfig,
+    (listener, metrics): (TcpListener, Option<TcpListener>),
+    (auth, tls, audit): (
+        AuthMode,
+        Option<tokio_rustls::TlsAcceptor>,
+        Option<Arc<brainwire_bolt::audit::Log>>,
+    ),
+    stop: impl std::future::Future<Output = ()>,
+    grace: std::time::Duration,
+) -> Result<(), String> {
+    let data_dir = &config.server.data_dir;
+    let resources = crate::databases::resources(config)?;
+    let copies = crate::standby::Standby::start(standby, data_dir, resources)?;
+    if let Some(listener) = metrics {
+        let source = crate::metrics::Source {
+            databases: std::sync::Weak::new(),
+            data_dir: data_dir.clone(),
+            max_connections: config.server.max_connections,
+            memory_limit: config.memory.limit.0,
+            started: std::time::Instant::now(),
+            audit: audit.clone(),
+            standby: Some(crate::standby::Side::Standby(Arc::downgrade(
+                &copies.shared,
+            ))),
+        };
+        start_metrics(listener, source)?;
+    }
+    let at = listener.local_addr().map_err(|e| e.to_string())?;
+    println!("brainwire serve {at} as the standby of {}", standby.peer);
+    let served = brainwire_bolt::server::serve_with_listener_options(
+        listener,
+        || NoQueries,
+        brainwire_bolt::server::ConnectionLimits {
+            max_connections: config.server.max_connections,
+            ..Default::default()
+        },
+        auth,
+        stop,
+        grace,
+        brainwire_bolt::server::ListenerOptions {
+            ledger: None,
+            tls,
+            ingress_wait: std::time::Duration::from_millis(config.server.admission_wait_ms),
+            audit,
+        },
+    )
+    .await;
+    if !copies.stop().await {
+        eprintln!("brainwire: a copy still works; exiting without closing it (what it holds is already synced)");
+        // SAFETY: as in `close_stores`.
+        unsafe { libc::_exit(1) }
+    }
+    served
+        .map(drop)
+        .map_err(|e| format!("Bolt server stopped: {e}"))
 }
 
 /// Reads the table files once, in the background, so the first queries after a start find them
