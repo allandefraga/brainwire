@@ -5478,7 +5478,7 @@ mod tests {
         // reserve_propagates_a_store_error_instead_of_panicking).
         drop(Database::open(dir.path(), &res).unwrap());
 
-        let opts = rocksdb::Options::default();
+        let opts = Database::read_only_options();
         let cfs = crate::db::COLUMN_FAMILIES
             .iter()
             .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, rocksdb::Options::default()));

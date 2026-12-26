@@ -349,7 +349,7 @@ mod tests {
         // txn.rs's a_failed_write_is_a_store_error_not_a_panic).
         drop(Database::open(dir.path(), &res).unwrap());
 
-        let opts = rocksdb::Options::default();
+        let opts = Database::read_only_options();
         let cfs = crate::db::COLUMN_FAMILIES
             .iter()
             .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, rocksdb::Options::default()));

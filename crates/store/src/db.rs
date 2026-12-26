@@ -1081,6 +1081,14 @@ impl Database {
 
 #[cfg(test)]
 impl Database {
+    /// To open a store read-only: RocksDB crashes on a manifest that names log files, as one
+    /// of ours may, unless it is told to track them.
+    pub(crate) fn read_only_options() -> Options {
+        let mut options = Options::default();
+        options.set_track_and_verify_wals_in_manifest(true);
+        options
+    }
+
     /// Wraps an already-open RocksDB handle (for example opened read-only,
     /// to reach a write failure `Database::open` cannot produce) as a
     /// `Database`, without depending on its exact field set from outside

@@ -2894,7 +2894,7 @@ mod tests {
         assert_eq!(seed.commit().unwrap(), 1);
         drop(writable);
 
-        let opts = rocksdb::Options::default();
+        let opts = Database::read_only_options();
         let cfs = crate::db::COLUMN_FAMILIES
             .iter()
             .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, rocksdb::Options::default()));

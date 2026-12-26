@@ -523,7 +523,7 @@ mod tests {
             .iter()
             .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, rocksdb::Options::default()));
         let raw = rocksdb::DB::open_cf_descriptors_read_only(
-            &rocksdb::Options::default(),
+            &Database::read_only_options(),
             directory.path(),
             families,
             false,
