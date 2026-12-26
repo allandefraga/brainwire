@@ -135,7 +135,10 @@ often one minute.
   Bolt protocol) every 10 seconds. Drivers skip it. It is sent only between messages,
   and every protocol version that the server offers allows it. A `NOOP` does not say
   how far the query is, and `server.query_timeout_ms` applies as before.
-- **While a connection is idle**, the server sends nothing. Set
+- **While a connection is idle**, the server sends no Bolt bytes. TCP keep-alive packets go out
+  after a silent minute and every 10 seconds until the other side answers; after about two
+  minutes without an answer the connection ends and its transaction rolls back. They keep a NAT
+  or firewall from forgetting the connection, but most proxies do not count them. Set
   `liveness_check_timeout` of the driver below the limit of the proxy, so that the
   driver checks a connection before it uses it again. An open transaction in which the
   client is silent is also idle.

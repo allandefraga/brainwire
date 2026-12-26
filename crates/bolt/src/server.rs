@@ -512,13 +512,10 @@ where
                 continue;
             }
         };
-        // Bolt exchanges several small request/response frames. Disable Nagle's
-        // algorithm so a response is not delayed while waiting for another
-        // small packet to fill a TCP segment.
-        if let Err(err) = stream.set_nodelay(true) {
+        if let Err(err) = prepare(&stream) {
             static LINES: Throttle = Throttle::new();
             if let Some(more) = LINES.pass() {
-                eprintln!("brainwire-bolt: failed to enable TCP_NODELAY: {err}{more}");
+                eprintln!("brainwire-bolt: cannot set the options of a socket: {err}{more}");
             }
             continue;
         }
@@ -765,6 +762,21 @@ async fn say_stopped(mut output: impl AsyncWrite + Unpin) -> std::io::Result<()>
         output.shutdown().await
     };
     tokio::time::timeout(LAST_ANSWER, answer).await?
+}
+
+/// The options of an accepted socket.
+fn prepare(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    // Bolt exchanges several small request/response frames. Disable Nagle's
+    // algorithm so a response is not delayed while waiting for another
+    // small packet to fill a TCP segment.
+    stream.set_nodelay(true)?;
+    // A client that lost its power or its network says nothing. The system asks after a silent
+    // minute, and ends the connection after another without an answer.
+    let ask = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(10))
+        .with_retries(6);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&ask)
 }
 
 /// True when an `accept()` error means the process (or the whole system) is
@@ -5102,5 +5114,19 @@ mod tests {
         stop.send(()).unwrap();
         assert_eq!(server.await.unwrap().unwrap(), 0);
         assert!(asked.elapsed() < LAST_CALL, "{:?}", asked.elapsed());
+    }
+
+    #[tokio::test]
+    async fn an_accepted_socket_asks_a_silent_client_if_it_is_there() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (_client, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+        let stream = accepted.unwrap().0;
+        prepare(&stream).unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap() && socket.tcp_nodelay().unwrap());
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), minute);
     }
 }

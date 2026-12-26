@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A client that vanished is noticed.** A computer that lost its power or its network left its
+  connection, its transaction and its locks until `server.io_timeout_ms`, and a running query until
+  its end. The server now turns on TCP keep-alive: after a silent minute the system asks, and after
+  another without an answer the connection ends. It costs a packet a minute for each idle
+  connection. The warning about sessions without a login comes once and not for every session.
 - **The real client behind a proxy, and a limit for each address.** Both are off by default, and
   nothing changes without them. `server.proxy_protocol_from` lists the proxies that send a PROXY
   protocol v2 header; from these it is required, and the audit log then shows the client and not
