@@ -35,7 +35,9 @@
   could exit with code 1 without closing the graphs. Now queries are cancelled, open
   transactions roll back, each client gets a transient error that drivers try again, a `COMMIT`
   that began is finished and answered, and the exit code is 0. It is 1 only when a session did not
-  end within 5 more seconds. The default grace stays 8 seconds, because `docker stop` kills
+  end within 5 more seconds. What takes effect at once, such as `CREATE DATABASE`, a bulk load or
+  the batches of `CALL { } IN TRANSACTIONS`, is answered with its result, or with
+  `CommitOutcomeUnknown` when it was stopped, and never as rolled back. The default grace stays 8 seconds, because `docker stop` kills
   after 10. The Compose, Swarm and Kubernetes files, which allow 60 seconds, now set 40, and the
   Kubernetes ones wait 5 seconds in `preStop` for the endpoint to leave the Service. See
   [termination](docs/termination-recovery.md).

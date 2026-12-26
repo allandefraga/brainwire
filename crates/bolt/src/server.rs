@@ -314,6 +314,10 @@ enum Drain {
 pub const LAST_CALL: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a client has to take its last answer then.
 const LAST_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a page that is on its way may take to its next record boundary, where the client can be
+/// told. The system takes more only when some hundred KB were read: 1.4 s for a client that reads
+/// 200 KB a second. Not longer, since `docker stop` kills 2 seconds after the default grace period.
+const LAST_RECORD: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 /// Connections that may lose their place to a new one, in the order they lose it: `false` goes
 /// before `true`, then the oldest first.
@@ -750,15 +754,25 @@ async fn reached(draining: &mut watch::Receiver<Drain>, stage: Drain) {
     }
 }
 
-/// What a session that was not done hears when the grace period is over. Drivers try again.
-async fn say_stopped(mut output: impl AsyncWrite + Unpin) -> std::io::Result<()> {
-    let answer = async {
-        write_failure(
-            &mut output,
+/// What a session that was not done hears when the grace period is over. Drivers try again,
+/// unless its transaction `lasts`: did something that the rollback did not undo.
+async fn say_stopped(mut output: impl AsyncWrite + Unpin, lasts: bool) -> std::io::Result<()> {
+    let (code, message) = if lasts {
+        (
+            "Neo.ClientError.Transaction.CommitOutcomeUnknown",
+            "the server is shutting down and stopped this work. What had taken effect stays: \
+             administrative statements, checkpoints, and the batches that \
+             CALL { } IN TRANSACTIONS committed. The rest was rolled back. \
+             Look at the graph before you run it again",
+        )
+    } else {
+        (
             "Neo.TransientError.General.DatabaseUnavailable",
             "the server is shutting down; what was not committed was rolled back",
         )
-        .await?;
+    };
+    let answer = async {
+        write_failure(&mut output, code, message).await?;
         output.shutdown().await
     };
     tokio::time::timeout(LAST_ANSWER, answer).await?
@@ -1277,16 +1291,22 @@ async fn handle_connection_with_ingress<
     };
     // The place in line of the message being read.
     let mut waiting: Option<Waiting> = None;
+    // Until when the client may still ask for the result of a statement that took effect.
+    let mut ask_until = None;
     loop {
         loop {
             // Also one that waits for memory, or whose client sends without a pause. An idle one
             // only closes, below.
             if *draining.borrow() == Drain::Over && !idle(session.state()) {
-                drop(input);
-                drop(ingress);
-                session.close();
-                let _ = say_stopped(output).await;
-                return Ok(Closed::Shutdown);
+                let now = tokio::time::Instant::now();
+                if !session.done() || *ask_until.get_or_insert(now + LAST_ANSWER) <= now {
+                    drop(input);
+                    drop(ingress);
+                    let lasts = session.lasts();
+                    session.close();
+                    let _ = say_stopped(output, lasts).await;
+                    return Ok(Closed::Shutdown);
+                }
             }
             input.reader.patient = !ingress_wait.is_zero()
                 && logged_on(session.state())
@@ -1506,6 +1526,8 @@ async fn handle_connection_with_ingress<
                             session.close();
                             return Ok(Closed::Client);
                         }
+                        // Nor is the end of a statement that took effect.
+                        let stoppable = interruptible && !commit && !session.done();
                         // RocksDB calls are synchronous. Keep them off Tokio's IO workers.
                         let lease = admission.take();
                         let worker_started = tokio::time::Instant::now();
@@ -1529,7 +1551,7 @@ async fn handle_connection_with_ingress<
                                         _ = input.watch() => {}
                                         () = reached(&mut draining, Drain::Over) => {}
                                     }
-                                }, if interruptible && !commit => {
+                                }, if stoppable => {
                                     if let Some(gone) = &gone {
                                         gone.store(true, Ordering::Release);
                                     }
@@ -1571,12 +1593,21 @@ async fn handle_connection_with_ingress<
                         });
                         // The client must learn how a commit ended; the rest a RESET drops.
                         let droppable = interruptible && !responses.settled;
-                        if droppable && *draining.borrow() == Drain::Over {
-                            session.close();
-                            let _ = say_stopped(output).await;
-                            return Ok(Closed::Shutdown);
-                        }
+                        // For the whole page, and not for each record of it. The answer to a commit
+                        // has until LAST_CALL: a session that ends before means its client knows.
+                        let mut over = draining.clone();
+                        let too_late = async {
+                            reached(&mut over, Drain::Over).await;
+                            tokio::time::sleep(LAST_RECORD).await;
+                        };
+                        tokio::pin!(too_late);
                         for r in responses {
+                            if droppable && *draining.borrow() == Drain::Over {
+                                let lasts = session.lasts();
+                                session.close();
+                                let _ = say_stopped(output, lasts).await;
+                                return Ok(Closed::Shutdown);
+                            }
                             check_io_deadline(&mut session, Some(deadline))?;
                             let dropped = droppable && input.signal() == Some(Signal::Reset);
                             let value = if dropped { Response::Ignored } else { r }.into_value();
@@ -1592,10 +1623,7 @@ async fn handle_connection_with_ingress<
                                 biased;
                                 written = io_with_deadline(&mut session, Some(deadline), write) => written,
                                 // It does not read: half a message is on its way, so no more is said.
-                                () = async {
-                                    reached(&mut draining, Drain::Over).await;
-                                    tokio::time::sleep(LAST_ANSWER).await;
-                                } => return Err(Closed::Shutdown.timed_out()),
+                                () = &mut too_late, if droppable => return Err(Closed::Shutdown.timed_out()),
                             };
                             if written.is_err() && input.signal() == Some(Signal::Leave) {
                                 return Ok(Closed::Client);
@@ -1663,7 +1691,12 @@ async fn handle_connection_with_ingress<
                 authentication_deadline.or(request_deadline),
                 input.read(),
             ) => n?,
-            () = reached(&mut draining, wait_for) => {
+            () = async {
+                reached(&mut draining, wait_for).await;
+                if let Some(ask_until) = ask_until {
+                    tokio::time::sleep_until(ask_until).await;
+                }
+            } => {
                 if wait_for == Drain::Over {
                     continue;
                 }
@@ -5073,8 +5106,124 @@ mod tests {
         assert_eq!(server.await.unwrap().unwrap(), 0);
     }
 
-    /// An engine with more rows than any client takes.
-    struct Endless;
+    /// An engine whose RUN ends when `release` says so, as `ends` says.
+    struct Lasts {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+        ends: (crate::session::Lasting, bool),
+    }
+    impl QueryEngine for Lasts {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, EngineError> {
+            self.entered.notify_one();
+            while !self.release.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if !self.ends.1 {
+                return Err(EngineError {
+                    code: "Neo.ClientError.Statement.ExecutionTimedOut".into(),
+                    message: "stopped".into(),
+                });
+            }
+            Ok(crate::session::QueryResult {
+                fields: vec![],
+                rows: vec![],
+                summary: vec![],
+                memory: None,
+            })
+        }
+        fn lasting(&self) -> crate::session::Lasting {
+            self.ends.0
+        }
+        fn commit(&mut self) -> Result<Option<String>, EngineError> {
+            Ok(None)
+        }
+        fn abort(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn what_took_effect_is_answered_or_said_to_stay_but_never_to_be_rolled_back() {
+        use crate::session::Lasting::*;
+        const PULL: u8 = 0x3F;
+        // The statement; alone or in a transaction; the PULL with it, after it or never.
+        for (ends, alone, pull) in [
+            ((Answered, true), true, "with"),
+            ((Answered, true), true, "after"),
+            ((Answered, true), true, "never"),
+            ((Answered, false), true, "with"),
+            ((Answered, true), false, "with"),
+            ((Partly, true), true, "with"),
+            ((Partly, false), true, "with"),
+            ((No, true), true, "with"),
+        ] {
+            let what = format!("{ends:?} alone={alone} PULL {pull}");
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let own = (Arc::clone(&entered), Arc::clone(&release));
+            let make = move || Lasts {
+                entered: Arc::clone(&own.0),
+                release: Arc::clone(&own.1),
+                ends,
+            };
+            let (address, stop, server) = stoppable(make, 0).await;
+            let mut client = TcpStream::connect(address).await.unwrap();
+            if alone {
+                login(&mut client).await;
+            } else {
+                login_and_begin(&mut client).await;
+            }
+            client.write_all(&run_message()).await.unwrap();
+            let all = || vec![PackValue::Map(vec![])];
+            if pull == "with" {
+                send_request(&mut client, PULL, all()).await;
+            }
+            entered.notified().await;
+            stop.send(()).unwrap();
+            // The grace period is over well before the statement is.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            release.store(true, Ordering::Release);
+            match ends {
+                (No, _) => {
+                    told_to_retry(&mut client).await;
+                    assert_eq!(server.await.unwrap().unwrap(), 0, "{what}");
+                    continue;
+                }
+                (Answered, false) => {
+                    let (code, _) = read_failure(&mut client).await;
+                    assert_eq!(
+                        code, "Neo.ClientError.Statement.ExecutionTimedOut",
+                        "{what}"
+                    );
+                }
+                (_, true) => read_success(&mut client).await,
+                (Partly, false) => {}
+            }
+            if pull == "after" {
+                send_request(&mut client, PULL, all()).await;
+            }
+            if ends.1 && alone && pull != "never" {
+                read_success(&mut client).await;
+            } else if ends != (Answered, false) {
+                let (code, message) = read_failure(&mut client).await;
+                let unknown = "Neo.ClientError.Transaction.CommitOutcomeUnknown";
+                assert_eq!(code, unknown, "{what}");
+                assert!(message.contains("committed. The rest"), "{message}");
+            }
+            assert_eq!(server.await.unwrap().unwrap(), 0, "{what}");
+        }
+    }
+
+    /// An engine with so many rows, of so many bytes.
+    struct Endless(usize, usize);
     impl QueryEngine for Endless {
         fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
             Ok(())
@@ -5085,11 +5234,11 @@ mod tests {
             _: &str,
             _: &PackValue,
         ) -> Result<crate::session::QueryResult, EngineError> {
-            let row = || vec![PackValue::String("x".repeat(1 << 20))];
+            let row = || vec![PackValue::String("x".repeat(self.1))];
             Ok(crate::session::QueryResult {
                 fields: vec!["x".into()],
-                rows: (0..64).map(|_| row()).collect(),
-                summary: vec![],
+                rows: (0..self.0).map(|_| row()).collect(),
+                summary: vec![("type".into(), PackValue::String("r".into()))],
                 memory: None,
             })
         }
@@ -5103,7 +5252,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_stopped_reading_does_not_hold_the_shutdown() {
-        let (address, stop, server) = stoppable(|| Endless, 100).await;
+        let (address, stop, server) = stoppable(|| Endless(64, 1 << 20), 100).await;
         let mut client = TcpStream::connect(address).await.unwrap();
         login(&mut client).await;
         client.write_all(&run_message()).await.unwrap();
@@ -5114,6 +5263,31 @@ mod tests {
         stop.send(()).unwrap();
         assert_eq!(server.await.unwrap().unwrap(), 0);
         assert!(asked.elapsed() < LAST_CALL, "{:?}", asked.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_that_reads_is_told_in_the_middle_of_a_page() {
+        let (address, stop, server) = stoppable(|| Endless(1000, 64 << 10), 100).await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        read_success(&mut client).await;
+        send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
+        stop.send(()).unwrap();
+        // 4 MB a second: the page takes 16 seconds. The system lets the server write again only
+        // when some hundred KB were read, so a much slower client is not told in time.
+        let mut read = Vec::new();
+        while !server.is_finished() {
+            let mut some = vec![0; 400_000];
+            let count = client.read(&mut some).await.unwrap();
+            read.extend_from_slice(&some[..count]);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+        client.read_to_end(&mut read).await.unwrap();
+        let end = String::from_utf8_lossy(&read[read.len() - 200..]).into_owned();
+        assert!(end.contains("DatabaseUnavailable"), "{end}");
+        assert!(read.len() < 40 << 20, "{}", read.len());
     }
 
     #[tokio::test]

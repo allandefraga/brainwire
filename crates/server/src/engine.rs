@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use brainwire_bolt::auth::{AccessContext, GraphAccess};
 use brainwire_bolt::packstream::{PackValue, MAX_DEPTH};
-use brainwire_bolt::session::{EngineError, OutputMemory, QueryEngine, QueryResult};
+use brainwire_bolt::session::{EngineError, Lasting, OutputMemory, QueryEngine, QueryResult};
 use brainwire_core::acl::ReadVisibility;
 use brainwire_core::value::Value;
 use brainwire_cypher::{
@@ -78,9 +78,15 @@ pub(crate) struct RunAdmission {
     pool: Arc<brainwire_cypher::QueryMemoryPool>,
     /// The client left or sent RESET: ends waits and running work, never a commit that began.
     gone: Arc<AtomicBool>,
+    /// What the last RUN did that a rollback does not undo.
+    lasting: Arc<std::sync::Mutex<Lasting>>,
 }
 
 impl RunAdmission {
+    fn lasts(&self, lasting: Lasting) {
+        *self.lasting.lock().unwrap_or_else(|e| e.into_inner()) = lasting;
+    }
+
     /// Ok when process and container memory let a new RUN start, after waiting in the query
     /// pool's line if they do not and `server.admission_wait_ms` is set.
     /// An `open` transaction that ran before goes ahead of new queries: they may need what it holds.
@@ -191,6 +197,7 @@ impl DbEngine {
             pressure,
             pool: databases.query_pool(),
             gone: Arc::default(),
+            lasting: Arc::default(),
         };
         Self {
             databases,
@@ -376,6 +383,7 @@ impl QueryEngine for DbEngine {
     ) -> Result<QueryResult, EngineError> {
         self.deferred = 0;
         self.last_pull_consumed = None;
+        self.admission.lasts(Lasting::No);
         // A later RUN of an open transaction is admitted by the worker, which knows its place.
         if !self.ran {
             if let Err(refusal) = self.admission.admit(self.deadline, None) {
@@ -403,6 +411,14 @@ impl QueryEngine for DbEngine {
 
     fn client_gone(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.admission.gone))
+    }
+
+    fn lasting(&self) -> Lasting {
+        *self
+            .admission
+            .lasting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn deferred_rows(&self) -> usize {
@@ -950,6 +966,7 @@ fn worker(
                                             name,
                                         )
                                         .expect("a bulk publish call");
+                                        admission.lasts(Lasting::Answered);
                                         let _ =
                                             reply.send(result.map(|result| {
                                                 (described(result, name, "s", NONE), 0)
@@ -972,6 +989,11 @@ fn worker(
                                         )
                                     }) {
                                         ran_query = true;
+                                        if graph_ddl::changes(&query)
+                                            || online_admin::changes(&query)
+                                        {
+                                            admission.lasts(Lasting::Answered);
+                                        }
                                         if result.is_err() {
                                             transaction.rollback();
                                         }
@@ -992,6 +1014,9 @@ fn worker(
                                         &reply,
                                     );
                                     transaction = back;
+                                    if transaction.outlasts_rollback() {
+                                        admission.lasts(Lasting::Partly);
+                                    }
                                     match lazy {
                                         Lazy::Finished(next) => {
                                             pending = next;

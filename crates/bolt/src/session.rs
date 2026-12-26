@@ -33,13 +33,25 @@ impl std::fmt::Debug for OutputMemory {
     }
 }
 
+/// What a RUN did that a rollback does not undo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Lasting {
+    #[default]
+    No,
+    /// It took effect at once, or failed, and nothing stops it on its way: its answer is true.
+    Answered,
+    /// If it failed, or was stopped, a part of it may have stayed.
+    Partly,
+}
+
 /// Responses retain their result accounting until consumed or dropped.
 /// The owned iterator must stay alive while each yielded response is processed.
 #[derive(Debug)]
 pub struct ResponseBatch {
     responses: Vec<Response>,
     memory: Option<OutputMemory>,
-    /// A commit was tried: the client must see how it ended, whatever it asked for since.
+    /// A commit was tried, or a statement took effect without one: the client must see how it
+    /// ended, whatever it asked for since.
     pub(crate) settled: bool,
 }
 impl std::ops::Deref for ResponseBatch {
@@ -389,6 +401,10 @@ pub trait QueryEngine {
     fn client_gone(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }
+    /// Whether something of the last RUN stays when its transaction does not.
+    fn lasting(&self) -> Lasting {
+        Lasting::No
+    }
     /// Actual rows consumed by the most recent pull, including discarded rows.
     /// Lazy engines must report this because their remaining size is unknown.
     fn last_pull_consumed(&self) -> Option<usize> {
@@ -535,6 +551,8 @@ pub struct Session<E: QueryEngine> {
     pending: bool,
     /// The request in hand reached the engine's commit.
     settled: bool,
+    /// This transaction did something that its rollback does not undo.
+    lasts: bool,
     /// LOGOFF ended the last login of this connection.
     logged_off: bool,
     /// The address this server is reached by, for the routing table: what the client says it
@@ -614,6 +632,7 @@ impl<E: QueryEngine> Session<E> {
             db: None,
             pending: false,
             settled: false,
+            lasts: false,
             logged_off: false,
             address: None,
             auth,
@@ -760,6 +779,16 @@ impl<E: QueryEngine> Session<E> {
         };
     }
 
+    /// This transaction did something that its rollback does not undo.
+    pub(crate) fn lasts(&self) -> bool {
+        self.lasts
+    }
+
+    /// A statement on its own that did its work: only its result is left to read.
+    pub(crate) fn done(&self) -> bool {
+        self.lasts && self.state == State::Streaming
+    }
+
     /// Release pending engine state before a transport-level failure is written.
     pub(crate) fn close(&mut self) {
         let _ = self.cleanup();
@@ -858,6 +887,7 @@ impl<E: QueryEngine> Session<E> {
         let request_id = durable_request_id(extra)?;
         let visibility = delegated_visibility(extra)?;
         let timeout = transaction_timeout(extra)?;
+        self.lasts = false;
         // A failed begin may still own partially initialized engine state.
         self.pending = true;
         let result = if autocommit {
@@ -884,6 +914,7 @@ impl<E: QueryEngine> Session<E> {
         self.settled = true;
         let bookmark = self.engine.commit()?;
         self.pending = false;
+        self.lasts = false;
         self.db = None;
         self.runs = 0;
         Ok(bookmark)
@@ -947,7 +978,15 @@ impl<E: QueryEngine> Session<E> {
             }
         }
         let started = std::time::Instant::now();
-        match self.engine.run(self.db.as_deref(), query, params) {
+        let result = self.engine.run(self.db.as_deref(), query, params);
+        let lasting = self.engine.lasting();
+        self.lasts |= lasting != Lasting::No;
+        self.settled |= match lasting {
+            Lasting::No => false,
+            Lasting::Answered => true,
+            Lasting::Partly => result.is_ok(),
+        };
+        match result {
             Ok(result) => {
                 let kind = result.summary.iter().find_map(|(name, value)| match value {
                     PackValue::String(kind) if name == "type" => Some(kind.as_str()),
@@ -1095,12 +1134,18 @@ impl<E: QueryEngine> Session<E> {
                 audit.running = done.statement;
             }
             let mut summary = done.summary;
+            // Nothing hangs on how the commit of a read ended, unless it did more than read.
+            let read = !self.lasts
+                && (summary.iter())
+                    .any(|(name, kind)| name == "type" && *kind == PackValue::String("r".into()));
             if !summary.iter().any(|(name, _)| name == "type") {
                 summary.push(("type".into(), PackValue::String("r".into())));
             }
             summary.push(("t_last".into(), milliseconds(done.consuming)));
             if !in_tx {
-                match self.commit() {
+                let committed = self.commit();
+                self.settled &= !read;
+                match committed {
                     Ok(Some(bookmark)) => {
                         summary.push(("bookmark".into(), PackValue::String(bookmark)))
                     }

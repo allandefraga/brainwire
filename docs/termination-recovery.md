@@ -19,16 +19,28 @@ Python commands below use the environment from [Python setup](python-package.md)
    says how many sessions that was. Running queries are cancelled, and open
    transactions roll back. Each client gets
    `Neo.TransientError.General.DatabaseUnavailable`, which drivers try again, and
-   its session closes. A `COMMIT` that began is not interrupted: it goes to its
-   end and is answered. This takes a moment, and 5 seconds at most. A client that
-   does not read gets one second.
+   its session closes, also in the middle of a page of records. A `COMMIT` that
+   began is not interrupted: it goes to its end and is answered. This takes a
+   moment, and 5 seconds at most. A client that does not read gets 1.5
+   seconds; below about 200 KB a second it can see a closed connection instead of
+   the error.
+
+   Some work stays although its transaction is rolled back: `CREATE DATABASE` and
+   `DROP DATABASE`, the procedures `db.bulk.*`, `db.hybrid.*`, `dbms.vgraph.*` and
+   `dbms.housekeeping.*`, `db.checkpoint`, and the batches that
+   `CALL { } IN TRANSACTIONS` committed. Such a statement gets its own result if it
+   ends in these 5 seconds. If it was stopped, or its transaction is still open,
+   the client gets `Neo.ClientError.Transaction.CommitOutcomeUnknown`, which
+   drivers do **not** try again: look at the graph first.
 5. The process then gives the async runtime up to one second to stop and waits up
    to five more seconds for store handles to be released before closing RocksDB on
    the main thread. If an engine call that did not hear its cancellation still
    holds them, it exits immediately without running destructors.
 6. The exit code is 0 when every session ended and the stores closed, also when
-   work was cancelled in step 4: its clients know. It is 1 when a session did not
-   end in time, so that a client may not know how its last request ended. Acknowledged commits are already synced to the
+   work was cancelled in step 4: its clients know, except those that did not read.
+   It is 1 when a session did not end in time, so that a client may not know how
+   its last request ended, for example because it did not read the answer to a
+   commit. Acknowledged commits are already synced to the
    WAL in both cases (graph commits and consensus metadata write with RocksDB
    `sync=true`: `crates/store/src/txn.rs`, `crates/replication/src/storage.rs`).
 

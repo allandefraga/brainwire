@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use brainwire_bolt::packstream::PackValue;
+
 mod support;
 use support::*;
 
@@ -243,16 +245,28 @@ fn a_trusted_proxy_names_the_client_for_the_audit_log_and_the_limit_of_an_addres
         let (bolt, answer) = Bolt::login_after(&header(host), &server.1, basic("admin", token));
         (bolt, outcome(&answer))
     };
+    // A client can see the end of its connection before the server has its place back.
+    let settled = |open: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !scrape(&metrics).contains(&format!("connections_open {open}\n")) {
+            assert!(Instant::now() < deadline, "not {open}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     let full = "Neo.TransientError.Request.NoThreadsAvailable";
     assert_eq!(login(8, READER).1, "Neo.ClientError.Security.Unauthorized");
+    settled(0);
     let mut members = vec![login(9, ADMIN), login(9, ADMIN)];
     assert_eq!(login(9, ADMIN).1, full, "a third one of the same address");
+    settled(2);
     // A header is required and never guessed.
     assert!(closed(&server.1, b""));
+    settled(2);
     assert!(closed(
         &server.1,
         b"PROXY TCP4 203.0.113.9 10.0.0.3 51224 7687\r\n"
     ));
+    settled(2);
     members.push(login(10, ADMIN));
     for (member, answer) in &mut members {
         assert_eq!(
@@ -279,7 +293,7 @@ fn a_trusted_proxy_names_the_client_for_the_audit_log_and_the_limit_of_an_addres
         .collect();
     let later = probe_with(&["--proxy-protocol"], dir.path(), &server.1, "handshake");
     assert!(later.status.success(), "{later:?}");
-    let hello = brainwire_bolt::packstream::PackValue::Struct {
+    let hello = PackValue::Struct {
         tag: 0x01,
         fields: vec![map(&[("user_agent", "brainwire-probe/0")])],
     };
@@ -320,4 +334,125 @@ fn a_header_from_anybody_else_is_refused() {
     let server = start(dir.path(), &[trusted]);
     assert!(closed(&server.1, &header(9)));
     assert_eq!(Bolt::connect(&server, "admin", ADMIN).run("RETURN 1"), "ok");
+}
+
+/// Told `ok`, it is there after a restart. Told that it was rolled back or not begun, it is not.
+#[test]
+fn what_a_shutdown_tells_of_a_statement_that_took_effect_is_true_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let grace = ("BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS", "0");
+    let ask = |client: &mut Bolt, query: &str| {
+        client.send(0x10, vec![query_text(query), map(&[]), map(&[])]);
+        client.send(0x3f, vec![map(&[])]);
+    };
+    // The first answer that is no success, or that of the PULL.
+    let told = |client: &mut Bolt| {
+        let mut last = client.receive();
+        if outcome(&last) == "ok" {
+            last = client.receive();
+        }
+        while matches!(last, PackValue::Struct { tag: 0x71, .. }) {
+            last = client.receive();
+        }
+        let text = match &last {
+            PackValue::Struct { fields, .. } => match fields[0].get("message") {
+                Some(PackValue::String(text)) => text.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        (outcome(&last), text)
+    };
+    let unavailable = "Neo.TransientError.General.DatabaseUnavailable";
+    let (mut asked, mut answered) = (vec![], 0);
+    for round in 0..8 {
+        let server = start(dir.path(), &[grace]);
+        let mut admin = Bolt::connect(&server, "admin", ADMIN);
+        if round == 0 {
+            assert_eq!(admin.run("CALL db.createLabel('Ticket')"), "ok");
+        }
+        // A load wants an empty label.
+        let label = format!("Loaded{round}");
+        assert_eq!(admin.run(&format!("CALL db.createLabel('{label}')")), "ok");
+        let begin = format!("CALL db.bulk.begin(['{label}'], [])");
+        let begun = admin.run_with(&begin, map(&[]), "");
+        let begun = format!("{begun:?}");
+        let bulk = begun
+            .split('"')
+            .find(|text| text.len() == 36)
+            .expect(&begun);
+        let rows = format!("[{{key: 'key{round}', props: {{}}}}]");
+        let nodes = format!("CALL db.bulk.nodes('{bulk}', '{label}', {rows})");
+        assert_eq!(admin.run(&nodes), "ok");
+        // Alone, since a publish refuses other work on its database for a moment.
+        let work = if round % 2 == 0 {
+            (0..3)
+                .map(|i| format!("second{round}{i}"))
+                .map(|name| (format!("CREATE DATABASE {name}"), name))
+                .collect()
+        } else {
+            let publish = format!("CALL db.bulk.publish('{bulk}')");
+            vec![(publish, format!("key{round}"))]
+        };
+        let mut clients = vec![];
+        for (query, name) in work {
+            let mut client = Bolt::connect(&server, "admin", ADMIN);
+            ask(&mut client, &query);
+            clients.push((client, name));
+        }
+        std::thread::sleep(Duration::from_millis(10 * round));
+        server.terminate();
+        for (mut client, name) in clients {
+            let (code, text) = told(&mut client);
+            assert!(code == "ok" || code == unavailable, "{code}: {text}");
+            answered += usize::from(code == "ok");
+            asked.push((name, code == "ok"));
+        }
+    }
+    assert!(answered > 0);
+
+    let server = start(dir.path(), &[grace]);
+    let mut admin = Bolt::connect(&server, "admin", ADMIN);
+    let shown = format!("{:?}", admin.run_with("SHOW DATABASES", map(&[]), ""));
+    let query = "MATCH (n) WHERE n.entity_id STARTS WITH 'key' RETURN collect(n.entity_id)";
+    let shown = shown + &format!("{:?}", admin.run_with(query, map(&[]), ""));
+    for (name, ok) in asked {
+        let there = shown.contains(&format!("\"{name}\""));
+        assert_eq!(there, ok, "{name}: {shown}");
+    }
+
+    // A database made in a transaction that goes, and batches of which some were committed.
+    let mut open = Bolt::connect(&server, "admin", ADMIN);
+    assert_eq!(outcome(&open.ask(0x11, vec![map(&[])])), "ok");
+    assert_eq!(open.run("CREATE DATABASE third"), "ok");
+    let mut batches = Bolt::connect(&server, "admin", ADMIN);
+    ask(
+        &mut batches,
+        "UNWIND range(1, 100000000) AS i CALL { WITH i CREATE (:Ticket {entity_id: toString(i)}) } \
+         IN TRANSACTIONS OF 10 ROWS",
+    );
+    let count = |client: &mut Bolt| {
+        let answers = client.run_with("MATCH (t:Ticket) RETURN count(t)", map(&[]), "");
+        let mut digits = format!("{:?}", answers[1]);
+        digits = digits.split("Int(").nth(1).unwrap().to_owned();
+        digits.split(')').next().unwrap().parse::<u64>().unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while count(&mut admin) == 0 {
+        assert!(Instant::now() < deadline, "no batch");
+    }
+    server.terminate();
+    let unknown = "Neo.ClientError.Transaction.CommitOutcomeUnknown";
+    for client in [&mut open, &mut batches] {
+        let last = client.receive();
+        assert_eq!(outcome(&last), unknown);
+        assert!(format!("{last:?}").contains("IN TRANSACTIONS committed. The rest"));
+    }
+    let server = start(dir.path(), &[]);
+    let mut admin = Bolt::connect(&server, "admin", ADMIN);
+    let kept = count(&mut admin);
+    assert!(kept > 0 && kept % 10 == 0, "{kept}");
+    let shown = format!("{:?}", admin.run_with("SHOW DATABASES", map(&[]), ""));
+    assert!(shown.contains("\"third\""), "{shown}");
 }
