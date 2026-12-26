@@ -29,20 +29,15 @@ pub(crate) fn certificate_expires() -> Option<u64> {
     validity.map(|(_, end)| end)
 }
 
-/// The validity of the certificate of a chain that expires first. A chain that rustls takes and
-/// this cannot read has none.
+/// The validity of the certificate of the server, the first of its chain. An authority after it can
+/// have expired without harm: clients that trust another one do not need it. A certificate that
+/// rustls takes and this cannot read has none.
 fn validity(chain: &[CertificateDer<'_>]) -> Option<(u64, u64)> {
     use x509_cert::der::Decode;
-    let validity = |der: &CertificateDer<'_>| {
-        let certificate = x509_cert::Certificate::from_der(der).ok()?;
-        let validity = certificate.tbs_certificate.validity;
-        let seconds = |time: x509_cert::time::Time| time.to_unix_duration().as_secs();
-        Some((seconds(validity.not_before), seconds(validity.not_after)))
-    };
-    chain
-        .iter()
-        .filter_map(validity)
-        .min_by_key(|(_, end)| *end)
+    let certificate = x509_cert::Certificate::from_der(chain.first()?).ok()?;
+    let validity = certificate.tbs_certificate.validity;
+    let seconds = |time: x509_cert::time::Time| time.to_unix_duration().as_secs();
+    Some((seconds(validity.not_before), seconds(validity.not_after)))
 }
 
 /// Takes the validity of a certificate that comes into force, and says if it ends soon.
@@ -368,7 +363,14 @@ AL/Zthg9+wvvEkHxHwIgLR56o21ENZ6NYNhvHL/sfz7BS//7aRwcONk9JIpaqiA=
         use rustls::pki_types::pem::PemObject;
         let certificate = CertificateDer::from_pem_slice(PEM.as_bytes()).unwrap();
         let (start, end) = (1_798_310_508, 1_806_086_508);
-        assert_eq!(validity(&[certificate]), Some((start, end)));
+        // The same with another end: an authority that expired long ago.
+        let mut old = certificate.to_vec();
+        let ends = b"270326184148Z";
+        let at = old.windows(ends.len()).position(|part| part == ends);
+        old[at.unwrap()..][..2].copy_from_slice(b"20");
+        let old = CertificateDer::from(old);
+        assert!(validity(std::slice::from_ref(&old)).unwrap().1 < start);
+        assert_eq!(validity(&[certificate, old]), Some((start, end)));
         assert_eq!(validity(&[]), None);
         assert_eq!(expiry_warning((start, end), end - 22 * DAY), None);
         let soon = expiry_warning((start, end), end - 20 * DAY - 3600).unwrap();

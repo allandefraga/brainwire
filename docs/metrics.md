@@ -35,7 +35,7 @@ scrape_configs:
 | `brainwire_connections_open`, `_max` | Bolt connections now, and their limit |
 | `brainwire_connections_refused_total` | Connections turned away at the limit |
 | `brainwire_connections_closed_total{reason}` | Connections that ended, see [below](#why-connections-end). Those turned away at the limit are not here |
-| `brainwire_tls_certificate_expiry_timestamp_seconds` | When the TLS certificate in force expires. Only there when the server speaks TLS itself |
+| `brainwire_tls_certificate_expiry_timestamp_seconds` | When the TLS certificate of the server expires, the first of its chain. Only there when the server speaks TLS itself |
 | `brainwire_logins_refused_total` | Logins with a wrong name or password |
 | `brainwire_statement_seconds` | Histogram of the time the server worked on each finished statement. The time a client takes to read is left out |
 | `brainwire_failures_total{class}` | Failed requests. `client`: the query. `transient`: worth a retry. `database`: a fault of the server |
