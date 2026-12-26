@@ -125,8 +125,9 @@ async fn ask_peer(
     loop {
         match tokio::time::timeout(Duration::from_secs(3), promoted(link)).await {
             Ok(Ok(epoch)) => return Ok(Some(epoch)),
-            Ok(Err(Some(_))) => return Ok(None),
-            _ => {}
+            // Refused, closed, or another answer: not a server that is starting.
+            Ok(Err(_)) => return Ok(None),
+            Err(_) => {}
         }
         let port = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(peer)).await;
         if !matches!(port, Ok(Ok(_))) {
