@@ -7,6 +7,7 @@
 //! bytes. That layout does not change, so that any two versions can tell each other apart.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +69,7 @@ pub struct LinkSettings {
     host: String,
     token: String,
     /// Rises with each promotion; both sides must be at the same one.
-    epoch: u64,
+    epoch: AtomicU64,
     verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
     tls: Option<TlsConfigs>,
 }
@@ -79,7 +80,7 @@ impl std::fmt::Debug for LinkSettings {
         f.debug_struct("LinkSettings")
             .field("cluster_id", &self.cluster_id)
             .field("peer", &self.peer)
-            .field("epoch", &self.epoch)
+            .field("epoch", &self.epoch.load(SeqCst))
             .field("tls", &self.tls.is_some())
             .finish_non_exhaustive()
     }
@@ -121,17 +122,28 @@ impl LinkSettings {
             peer,
             host,
             token: read_token(token_file)?,
-            epoch,
+            epoch: epoch.into(),
             verifier: tls.map(peer_verifier).transpose()?,
             tls: tls.map(tls_configs).transpose()?,
         })
     }
 
+    /// For a standby that starts empty: it joins the pair at the epoch it finds.
+    pub fn join(&self, epoch: u64) {
+        self.epoch.store(epoch, SeqCst);
+    }
+
     /// Call the peer and prove who this is.
     pub async fn call(&self, release: &str) -> Result<Connection, LinkError> {
+        self.call_at(self.epoch.load(SeqCst), release).await
+    }
+
+    /// [`Self::call`] as a server at `epoch` would: the answer to [`LinkError::Epoch`] comes
+    /// before the token is looked at, so this shows that the peer is of the same pair.
+    pub async fn call_at(&self, epoch: u64, release: &str) -> Result<Connection, LinkError> {
         let hello = async {
             let stream = connect(&self.peer, self.tls.as_ref()).await?;
-            let mut connection = Connection::new(stream, self.epoch);
+            let mut connection = Connection::new(stream, epoch);
             let hello = Hello {
                 cluster_id: self.cluster_id.clone(),
                 token: self.token.clone(),
@@ -153,7 +165,7 @@ impl LinkSettings {
 
     async fn accept(&self, stream: TcpStream, release: &str) -> Result<Connection, LinkError> {
         let (stream, certificates) = accept_tls(stream, self.tls.as_ref()).await?;
-        let mut connection = Connection::new(stream, self.epoch);
+        let mut connection = Connection::new(stream, self.epoch.load(SeqCst));
         if let Some(verifier) = &self.verifier {
             let named = verify_name(verifier, certificates.as_deref(), self.host.clone());
             if let Err(error) = named {
