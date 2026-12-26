@@ -52,6 +52,10 @@ spec:
               value: /data
             - name: BRAINWIRE_SERVER_LISTEN
               value: 0.0.0.0:7687
+            # Within the 60 s the pod has: preStop 5, this 40, then up to 11 to cancel what is
+            # left and close the graphs.
+            - name: BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS
+              value: "40000"
             - name: BRAINWIRE_MEMORY_CACHE
               value: 256MiB
             - name: BRAINWIRE_MEMORY_MEMTABLES
@@ -85,6 +89,11 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
+          # The endpoint leaves the Service while the server still accepts; then SIGTERM.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           # Only whether the process answers: no login, so a changed credential restarts nothing.
           livenessProbe:
             exec:

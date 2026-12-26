@@ -213,9 +213,12 @@ and query setting 256 MiB. The query setting is a conservative per-RUN
 allocation guard and a shared concurrent reservation pool. It is not an RSS
 ceiling; the default cooperative execution deadline is 30 seconds. See
 [its boundaries](query-allocation-guards.md). On SIGTERM the server
-drains for `server.shutdown_grace_ms` (default 8 s, inside the 60 s allowance);
-transactions still open after it are abandoned, so draining every transaction is
-not promised. Acknowledged
+drains for `server.shutdown_grace_ms`, which the manifest sets to 40 s inside the
+60 s allowance. Before the signal a `preStop` of 5 s lets the endpoint leave the
+Service while the server still accepts connections. Queries and transactions still
+open after the grace are cancelled and their clients told to try again
+([termination](termination-recovery.md)). If you raise one of these numbers, keep
+`terminationGracePeriodSeconds` at the `preStop` plus the grace plus 11 seconds. Acknowledged
 commits sync the WAL; interrupted uncommitted writes must disappear.
 
 ### Protect against accidental voluntary eviction

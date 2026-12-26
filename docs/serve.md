@@ -172,8 +172,9 @@ transaction. It is not a causal bookmark, source cursor, transaction-status API
 or historical snapshot ID.
 
 SIGTERM/SIGINT stop new work and begin a bounded drain. The default
-`server.shutdown_grace_ms` is 8,000 ms; container/orchestrator stop grace should
-allow it to finish. A timed-out network response may follow a commit that already
+`server.shutdown_grace_ms` is 8,000 ms; what is still open then is cancelled and its
+clients get an error they can try again. The stop grace of a container or orchestrator
+should be 11 seconds longer. A timed-out network response may follow a commit that already
 completed. See [termination and recovery](termination-recovery.md).
 
 ## Authentication and transport

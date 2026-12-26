@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A shutdown ends what is still open instead of dropping it.** After `server.shutdown_grace_ms`
+  a running query went on for seconds, its client saw only a closed connection, and the process
+  could exit with code 1 without closing the graphs. Now queries are cancelled, open
+  transactions roll back, each client gets a transient error that drivers try again, a `COMMIT`
+  that began is finished and answered, and the exit code is 0. It is 1 only when a session did not
+  end within 5 more seconds. The default grace stays 8 seconds, because `docker stop` kills
+  after 10. The Compose, Swarm and Kubernetes files, which allow 60 seconds, now set 40, and the
+  Kubernetes ones wait 5 seconds in `preStop` for the endpoint to leave the Service. See
+  [termination](docs/termination-recovery.md).
 - **A full server stays healthy.** With every connection in use the health probe was turned away
   too, so an orchestrator restarted a server that worked. Eight places are now kept for the probe
   of the same computer or container. They cannot be used for anything else and are not counted in

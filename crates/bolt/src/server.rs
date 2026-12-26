@@ -173,9 +173,11 @@ where
 /// Serve until `shutdown` completes, then drain: stop accepting, close each
 /// session at its next idle message boundary (outside a transaction or result
 /// stream), refuse new work with a transient FAILURE, and wait at most `grace`
-/// for open transactions/streams to finish. Returns the number of sessions
-/// still open at the deadline; their unacknowledged work is abandoned when the
-/// caller stops the runtime. Engine calls already running are not interrupted.
+/// for open transactions/streams to finish. Then the rest is ended: running
+/// queries are cancelled, open transactions roll back, a COMMIT that began goes
+/// to its end and is answered, and each client gets a transient FAILURE.
+/// Returns the number of sessions that did not end within [`LAST_CALL`]; their
+/// unacknowledged work is abandoned when the caller stops the runtime.
 pub async fn serve_until<E, F>(
     listener: TcpListener,
     make_engine: F,
@@ -285,6 +287,20 @@ where
     )
     .await
 }
+
+/// How far a shutdown went.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
+enum Drain {
+    No,
+    /// Idle sessions close; open transactions and results go on.
+    Started,
+    /// The grace period is over: everything ends.
+    Over,
+}
+/// How long the sessions have to end once the grace period is over.
+pub const LAST_CALL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a client has to take its last answer then.
+const LAST_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Connections that may lose their place to a new one, in the order they lose it: `false` goes
 /// before `true`, then the oldest first.
@@ -430,7 +446,7 @@ where
     let probe_places = Arc::new(Semaphore::new(PROBE_PLACES));
     let probing = Unproven::default();
     let mut accepted_count = 0u64;
-    let (drain, draining) = watch::channel(false);
+    let (drain, draining) = watch::channel(Drain::No);
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
@@ -527,7 +543,7 @@ where
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
                     biased;
-                    () = drain_started(&mut draining) => return,
+                    () = reached(&mut draining, Drain::Started) => return,
                     accepted = tokio::time::timeout_at(deadline, tls.accept(stream)) => accepted,
                 };
                 let Ok(Ok(mut stream)) = accepted else {
@@ -584,10 +600,23 @@ where
         });
     }
     drop(listener);
-    let _ = drain.send(true);
-    let all = u32::try_from(limits.max_connections).expect("connection limit fits u32");
-    let _ = tokio::time::timeout(grace, permits.acquire_many(all)).await;
-    Ok(limits.max_connections - permits.available_permits())
+    let _ = drain.send(Drain::Started);
+    let open = || limits.max_connections - permits.available_permits();
+    let all = u32::try_from(limits.max_connections).unwrap_or(u32::MAX);
+    if tokio::time::timeout(grace, permits.acquire_many(all))
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "brainwire: the shutdown grace of {} ms is over with {} session(s) open; cancelling \
+             their queries and rolling back what they did not commit",
+            grace.as_millis(),
+            open()
+        );
+        let _ = drain.send(Drain::Over);
+        let _ = tokio::time::timeout(LAST_CALL, permits.acquire_many(all)).await;
+    }
+    Ok(open())
 }
 
 /// Sessions that can close without losing acknowledged or in-flight work.
@@ -598,11 +627,25 @@ fn idle(state: State) -> bool {
     )
 }
 
-/// Completes once a drain starts; never, if the server has no drain signal.
-async fn drain_started(draining: &mut watch::Receiver<bool>) {
-    if draining.wait_for(|started| *started).await.is_err() {
+/// Completes once the shutdown went this far; never, if the server has no drain signal.
+async fn reached(draining: &mut watch::Receiver<Drain>, stage: Drain) {
+    if draining.wait_for(|now| *now >= stage).await.is_err() {
         std::future::pending::<()>().await;
     }
+}
+
+/// What a session that was not done hears when the grace period is over. Drivers try again.
+async fn say_stopped(mut output: impl AsyncWrite + Unpin) -> std::io::Result<()> {
+    let answer = async {
+        write_failure(
+            &mut output,
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "the server is shutting down; what was not committed was rolled back",
+        )
+        .await?;
+        output.shutdown().await
+    };
+    tokio::time::timeout(LAST_ANSWER, answer).await?
 }
 
 /// True when an `accept()` error means the process (or the whole system) is
@@ -705,7 +748,7 @@ async fn handle_connection_with_limits_and_timeouts<
         auth,
         handshake_timeout,
         authentication_timeout,
-        watch::channel(false).1,
+        watch::channel(Drain::No).1,
     )
     .await
 }
@@ -717,7 +760,7 @@ async fn handle_connection_with_drain<
 >(
     stream: S,
     engine: E,
-    draining: watch::Receiver<bool>,
+    draining: watch::Receiver<Drain>,
 ) -> std::io::Result<()> {
     handle_connection_with_connection_timeouts(
         stream,
@@ -742,7 +785,7 @@ async fn handle_connection_with_connection_timeouts<
     auth: AuthMode,
     handshake_timeout: std::time::Duration,
     authentication_timeout: std::time::Duration,
-    draining: watch::Receiver<bool>,
+    draining: watch::Receiver<Drain>,
 ) -> std::io::Result<()> {
     let pool = IngressPool::new(limits.ingress_memory_bytes);
     handle_connection_with_ingress(
@@ -983,7 +1026,7 @@ async fn handle_connection_with_ingress<
     limits: ConnectionLimits,
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
-    mut draining: watch::Receiver<bool>,
+    mut draining: watch::Receiver<Drain>,
     Shared {
         ingress_pool,
         ingress_wait,
@@ -996,7 +1039,7 @@ async fn handle_connection_with_ingress<
     let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
     let negotiated = tokio::select! {
         negotiated = handshake => negotiated,
-        () = drain_started(&mut draining) => return Ok(()),
+        () = reached(&mut draining, Drain::Started) => return Ok(()),
     }
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Bolt handshake timed out"))??;
     if !negotiated {
@@ -1021,6 +1064,14 @@ async fn handle_connection_with_ingress<
     let mut waiting: Option<Waiting> = None;
     loop {
         loop {
+            // Also one that waits for memory, or whose client sends without a pause. An idle one
+            // only closes, below.
+            if *draining.borrow() == Drain::Over && !idle(session.state()) {
+                drop(input);
+                drop(ingress);
+                session.close();
+                return say_stopped(output).await;
+            }
             input.reader.patient = !ingress_wait.is_zero()
                 && logged_on(session.state())
                 && !waiting.as_ref().is_some_and(|place| place.refused);
@@ -1106,6 +1157,7 @@ async fn handle_connection_with_ingress<
                     &mut request_deadline,
                 )
                 .await
+                    || *draining.borrow() == Drain::Over
                 {
                     break (decoded, false, hint);
                 }
@@ -1169,7 +1221,9 @@ async fn handle_connection_with_ingress<
                 probe = Some(held);
             }
             match request {
-                Some(rejected_request) if *draining.borrow() && idle(session.state()) => {
+                Some(rejected_request)
+                    if *draining.borrow() != Drain::No && idle(session.state()) =>
+                {
                     drop(rejected_request);
                     drop(input);
                     drop(ingress);
@@ -1228,11 +1282,16 @@ async fn handle_connection_with_ingress<
                             (session, responses, continuation)
                         });
                         // The engine stops waiting and working for a client that left or sent
-                        // RESET.
+                        // RESET, and when the server must go. A COMMIT goes to its end.
                         let worked = tokio::select! {
                             biased;
                             worked = &mut work => worked,
-                            _ = input.watch(), if interruptible && !commit => {
+                            () = async {
+                                tokio::select! {
+                                    _ = input.watch() => {}
+                                    () = reached(&mut draining, Drain::Over) => {}
+                                }
+                            }, if interruptible && !commit => {
                                 if let Some(gone) = &gone {
                                     gone.store(true, Ordering::Release);
                                 }
@@ -1266,6 +1325,10 @@ async fn handle_connection_with_ingress<
                         });
                         // The client must learn how a commit ended; the rest a RESET drops.
                         let droppable = interruptible && !responses.settled;
+                        if droppable && *draining.borrow() == Drain::Over {
+                            session.close();
+                            return say_stopped(output).await;
+                        }
                         for r in responses {
                             check_io_deadline(&mut session, Some(deadline))?;
                             let dropped = droppable && input.signal() == Some(Signal::Reset);
@@ -1278,8 +1341,15 @@ async fn handle_connection_with_ingress<
                                     write.await
                                 }
                             };
-                            let written =
-                                io_with_deadline(&mut session, Some(deadline), write).await;
+                            let written = tokio::select! {
+                                biased;
+                                written = io_with_deadline(&mut session, Some(deadline), write) => written,
+                                // It does not read: half a message is on its way, so no more is said.
+                                () = async {
+                                    reached(&mut draining, Drain::Over).await;
+                                    tokio::time::sleep(LAST_ANSWER).await;
+                                } => return Err(std::io::ErrorKind::TimedOut.into()),
+                            };
                             if written.is_err() && input.signal() == Some(Signal::Leave) {
                                 return Ok(());
                             }
@@ -1330,7 +1400,11 @@ async fn handle_connection_with_ingress<
             session.close();
             return Ok(());
         }
-        let wait_for_drain = idle(session.state());
+        let wait_for = if idle(session.state()) {
+            Drain::Started
+        } else {
+            Drain::Over
+        };
         let n = tokio::select! {
             biased;
             n = io_with_deadline(
@@ -1338,7 +1412,12 @@ async fn handle_connection_with_ingress<
                 authentication_deadline.or(request_deadline),
                 input.read(),
             ) => n?,
-            () = drain_started(&mut draining), if wait_for_drain => 0,
+            () = reached(&mut draining, wait_for) => {
+                if wait_for == Drain::Over {
+                    continue;
+                }
+                0
+            }
         };
         if n == 0 {
             session.close();
@@ -1430,7 +1509,7 @@ mod tests {
             ConnectionLimits::default(),
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
-            watch::channel(false).1,
+            watch::channel(Drain::No).1,
             Shared {
                 ingress_wait: wait,
                 ..Shared::new(pool)
@@ -1963,7 +2042,7 @@ mod tests {
                 AuthMode::AllowAll,
                 DEFAULT_HANDSHAKE_TIMEOUT,
                 DEFAULT_AUTHENTICATION_TIMEOUT,
-                watch::channel(false).1,
+                watch::channel(Drain::No).1,
             ));
             login(&mut client).await;
             send_request(
@@ -3944,7 +4023,7 @@ mod tests {
             AuthMode::AllowAll,
             DEFAULT_HANDSHAKE_TIMEOUT,
             DEFAULT_AUTHENTICATION_TIMEOUT,
-            watch::channel(false).1,
+            watch::channel(Drain::No).1,
         ))
     }
 
@@ -4184,7 +4263,7 @@ mod tests {
                 AuthMode::AllowAll,
                 DEFAULT_HANDSHAKE_TIMEOUT,
                 DEFAULT_AUTHENTICATION_TIMEOUT,
-                watch::channel(false).1,
+                watch::channel(Drain::No).1,
             ));
             login(&mut client).await;
             send_request(
@@ -4487,10 +4566,10 @@ mod tests {
     #[tokio::test]
     async fn drain_lets_an_open_transaction_commit_then_refuses_new_work() {
         let (server, mut client) = tokio::io::duplex(4096);
-        let (drain, draining) = tokio::sync::watch::channel(false);
+        let (drain, draining) = tokio::sync::watch::channel(Drain::No);
         let task = tokio::spawn(handle_connection_with_drain(server, StubEngine, draining));
         login_and_begin(&mut client).await;
-        drain.send(true).unwrap();
+        drain.send(Drain::Started).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!task.is_finished(), "a transaction is not idle");
         send_request(
@@ -4546,29 +4625,127 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn drain_deadline_reports_sessions_still_open() {
+    /// Serves until `stop` is sent, with a grace period of `grace_ms`.
+    async fn stoppable<E: QueryEngine + Send + 'static>(
+        make: impl Fn() -> E + Send + Sync + 'static,
+        grace_ms: u64,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<std::io::Result<usize>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(serve_until(
             listener,
-            || StubEngine,
+            make,
             ConnectionLimits::default(),
             AuthMode::AllowAll,
             async move {
                 let _ = stopped.await;
             },
-            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(grace_ms),
         ));
+        (address, stop, server)
+    }
+
+    async fn told_to_retry(client: &mut TcpStream) {
+        let (code, message) = read_failure(client).await;
+        assert_eq!(code, "Neo.TransientError.General.DatabaseUnavailable");
+        assert!(message.contains("rolled back"), "{message}");
+        assert!(matches!(client.read(&mut [0]).await, Ok(0) | Err(_)));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_grace_period_ends_an_open_transaction_and_says_so() {
+        let (address, stop, server) = stoppable(|| StubEngine, 100).await;
         let mut client = TcpStream::connect(address).await.unwrap();
         login_and_begin(&mut client).await;
         stop.send(()).unwrap();
-        let open = tokio::time::timeout(std::time::Duration::from_secs(2), server)
-            .await
-            .expect("the grace period bounds the drain")
-            .unwrap()
-            .unwrap();
-        assert_eq!(open, 1);
+        told_to_retry(&mut client).await;
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_the_grace_period_cancels_a_query_but_not_a_commit() {
+        let engine = Busy::default();
+        let (gone, release, events) = (
+            Arc::clone(&engine.gone),
+            Arc::clone(&engine.release),
+            Arc::clone(&engine.events),
+        );
+        // Each session has its own flag for a client that left, as the real engine.
+        let first = Mutex::new(Some(engine));
+        let (shared_release, shared_events) = (Arc::clone(&release), Arc::clone(&events));
+        let make = move || {
+            let own = first.lock().unwrap().take();
+            own.unwrap_or_else(|| Busy {
+                gone: Arc::default(),
+                release: Arc::clone(&shared_release),
+                events: Arc::clone(&shared_events),
+            })
+        };
+        let (address, stop, server) = stoppable(make, 100).await;
+        let mut commits = TcpStream::connect(address).await.unwrap();
+        login_and_begin(&mut commits).await;
+        let mut runs = TcpStream::connect(address).await.unwrap();
+        login(&mut runs).await;
+        send_request(&mut commits, 0x12, vec![]).await;
+        until(&events, "commit").await;
+        runs.write_all(&run_message()).await.unwrap();
+        until(&events, "run").await;
+        stop.send(()).unwrap();
+        told_to_retry(&mut runs).await;
+        assert!(!gone.load(Ordering::Acquire), "a commit is not interrupted");
+        assert!(!server.is_finished(), "it is waited for");
+        release.store(true, Ordering::Release);
+        read_success(&mut commits).await;
+        let more = commits.read(&mut [0]).await;
+        assert!(matches!(more, Ok(0)), "nothing after the answer: {more:?}");
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+    }
+
+    /// An engine with more rows than any client takes.
+    struct Endless;
+    impl QueryEngine for Endless {
+        fn begin(&mut self, _: Option<&str>) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn run(
+            &mut self,
+            _: Option<&str>,
+            _: &str,
+            _: &PackValue,
+        ) -> Result<crate::session::QueryResult, EngineError> {
+            let row = || vec![PackValue::String("x".repeat(1 << 20))];
+            Ok(crate::session::QueryResult {
+                fields: vec!["x".into()],
+                rows: (0..64).map(|_| row()).collect(),
+                summary: vec![],
+                memory: None,
+            })
+        }
+        fn commit(&mut self) -> Result<Option<String>, EngineError> {
+            Ok(None)
+        }
+        fn abort(&mut self) -> Result<(), EngineError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stopped_reading_does_not_hold_the_shutdown() {
+        let (address, stop, server) = stoppable(|| Endless, 100).await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        login(&mut client).await;
+        client.write_all(&run_message()).await.unwrap();
+        read_success(&mut client).await;
+        send_request(&mut client, 0x3F, vec![PackValue::Map(vec![])]).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let asked = std::time::Instant::now();
+        stop.send(()).unwrap();
+        assert_eq!(server.await.unwrap().unwrap(), 0);
+        assert!(asked.elapsed() < LAST_CALL, "{:?}", asked.elapsed());
     }
 }
