@@ -13,6 +13,11 @@
   (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
   or are refused, and the server stays up. See
   [long query texts](docs/query-allocation-guards.md#long-query-texts).
+- **A bulk load fits its server.** Without `budgetBytes` a session takes a third of `memory.limit`, at
+  most 1 GiB (as before from 4 GiB of memory up), and when the server gets short of memory it writes
+  its rows to disk early instead of stalling. A load of 450 MB finishes in a container of 512 MiB with
+  the defaults, and stores the same content. See
+  [bulk load](docs/online-bulk-load.md#any-size-in-bounded-memory).
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of

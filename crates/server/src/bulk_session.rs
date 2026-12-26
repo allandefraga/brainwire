@@ -22,7 +22,7 @@
 //! `nodes`, `edges` and `abort` with an immediate error.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -156,11 +156,26 @@ fn not_open() -> Refusal {
     )
 }
 
+/// Row buffers worth writing to disk early when memory is short: less frees little, and makes
+/// many small runs to merge.
+const WORTH_FLUSHING: u64 = 8 << 20;
+
+/// The budget of a session that asks for none: a third of `memory.limit`, and 1 GiB at most.
+fn default_budget(limit: Option<u64>) -> usize {
+    limit
+        .and_then(|limit| usize::try_from(limit / 3).ok())
+        .map_or(DEFAULT_BUDGET, |third| third.min(DEFAULT_BUDGET))
+}
+
 /// The server's bulk sessions: at most one open per database.
 pub(crate) struct Sessions {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     idle_timeout: Duration,
     drain_timeout: Duration,
+    /// A thread is writing row buffers to disk to give memory back.
+    relieving: AtomicBool,
+    /// Times it did.
+    pub(crate) early_flushes: AtomicU64,
     /// Test hook of the next publish: 1 panics while the load finishes, 2 is a store that asks
     /// to be opened again after it.
     #[cfg(test)]
@@ -173,6 +188,8 @@ impl Sessions {
             sessions: Mutex::default(),
             idle_timeout,
             drain_timeout,
+            relieving: AtomicBool::new(false),
+            early_flushes: AtomicU64::new(0),
             #[cfg(test)]
             fail: Default::default(),
         }
@@ -255,6 +272,63 @@ impl Sessions {
         drop(state);
         self.map().remove(&session.id);
         true
+    }
+
+    /// Bytes the open sessions hold in memory, and how many are open.
+    pub(crate) fn held(&self) -> (u64, usize) {
+        let map = self.map();
+        let held = map.values().map(|s| s.held.load(Ordering::Relaxed)).sum();
+        (held, map.len())
+    }
+
+    /// The process is short of memory: writes the row buffers of the sessions to disk. Near the
+    /// limit no call is admitted, so a session would keep its rows, and the server stay shut,
+    /// until it expires. On a thread of its own, one at a time: the caller watches the memory.
+    pub(crate) fn relieve(self: &Arc<Self>) {
+        if self.held().0 < WORTH_FLUSHING || self.relieving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let sessions = Arc::clone(self);
+        let started = std::thread::Builder::new()
+            .name("brainwire-bulk-relief".into())
+            .spawn(move || {
+                sessions.flush();
+                sessions.relieving.store(false, Ordering::Release);
+            });
+        if started.is_err() {
+            self.relieving.store(false, Ordering::Release);
+        }
+    }
+
+    fn flush(&self) {
+        let open: Vec<_> = self.map().values().cloned().collect();
+        for session in open {
+            // One at work flushes by its budget, and is asked again in a second.
+            let Ok(mut state) = session.state.try_lock() else {
+                continue;
+            };
+            let State::Open(loader) = &mut *state else {
+                continue;
+            };
+            let before = loader.held_bytes() as u64;
+            if before < WORTH_FLUSHING {
+                continue;
+            }
+            // An error ends the load, and the next call says why.
+            let _ = loader.flush();
+            let held = loader.held_bytes() as u64;
+            session.held.store(held, Ordering::Relaxed);
+            session
+                .scratch
+                .store(loader.scratch_bytes(), Ordering::Relaxed);
+            if held < before {
+                self.early_flushes.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "bulk load: memory is short; wrote {} MiB of rows to disk early",
+                    (before - held) >> 20
+                );
+            }
+        }
     }
 
     /// The housekeeping tick: abandoned sessions free their memory and scratch files.
@@ -409,9 +483,11 @@ pub(crate) fn procedure(
             arity(name, args, 2..=3)?;
             let labels = names(&args[0], "labels")?;
             let rels = names(&args[1], "rels")?;
+            let default =
+                || default_budget(crate::process_memory::installed().map(|memory| memory.limit()));
             let budget = match args.get(2) {
-                None | Some(Value::Null) => DEFAULT_BUDGET,
-                Some(Value::Int(n)) if *n <= 0 => DEFAULT_BUDGET,
+                None | Some(Value::Null) => default(),
+                Some(Value::Int(n)) if *n <= 0 => default(),
                 Some(Value::Int(n)) if *n > MAX_BUDGET => {
                     return Err(Argument(format!("budgetBytes may be at most {MAX_BUDGET}")))
                 }
