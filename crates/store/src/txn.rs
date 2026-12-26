@@ -810,6 +810,26 @@ impl Database {
     }
 }
 
+/// The formats a commit is the first to need. Their markers are made once nothing but the write
+/// itself can stop it: a commit that is refused must not shut out the versions before them.
+struct NewFormats {
+    temporal: bool,
+    extended_index: bool,
+}
+
+impl NewFormats {
+    /// Durable when it returns, so before the first row or catalog of the format.
+    fn mark(&self, db: &Database) -> Result<(), StoreError> {
+        if self.temporal {
+            db.ensure_temporal_format()?;
+        }
+        if self.extended_index {
+            db.ensure_extended_index_format()?;
+        }
+        Ok(())
+    }
+}
+
 impl<'db> Txn<'db> {
     /// What was written since the last call.
     pub fn take_changes(&mut self) -> Changes {
@@ -1720,11 +1740,8 @@ impl<'db> Txn<'db> {
             .get(&(Cf::Meta, crate::graph::CATALOG_KEY.to_vec()));
         catalog.and_then(|value| value.as_deref()).is_some_and(|c| {
             // One that does not read is not this check's to report.
-            serde_json::from_slice::<brainwire_core::schema::Catalog>(c).is_ok_and(|c| {
-                c.node_types
-                    .iter()
-                    .any(|ty| !ty.extended_indexes.is_empty())
-            })
+            serde_json::from_slice::<brainwire_core::schema::Catalog>(c)
+                .is_ok_and(|c| c.has_extended_index())
         })
     }
 
@@ -1882,13 +1899,11 @@ impl<'db> Txn<'db> {
             return Err(StoreError::Corrupt("full-text statistics are reserved".into()).into());
         }
         // Here, not where rows are encoded: this is the one place every row passes, a replicated
-        // batch included, and a transaction that never commits must not change the format.
-        if !db.has_temporal_format() && self.stages_temporals() {
-            db.ensure_temporal_format()?;
-        }
-        if !db.has_extended_index_format() && self.stages_extended_index() {
-            db.ensure_extended_index_format()?;
-        }
+        // batch included.
+        let formats = NewFormats {
+            temporal: !db.has_temporal_format() && self.stages_temporals(),
+            extended_index: !db.has_extended_index_format() && self.stages_extended_index(),
+        };
         if self.vector_format {
             db.ensure_vector_format()?;
         }
@@ -1942,7 +1957,7 @@ impl<'db> Txn<'db> {
             } else {
                 db.committer.lock()
             };
-            return self.commit_alone(st, batch, request, delta);
+            return self.commit_alone(st, batch, request, delta, formats);
         }
         let mut st = db.committer.lock();
         while st.draining > 0 && !st.unknown_write {
@@ -1958,6 +1973,7 @@ impl<'db> Txn<'db> {
             self.done = true;
             return Err(TxnError::Conflict.into());
         }
+        formats.mark(db)?;
         let seq = st
             .assigned
             .checked_add(1)
@@ -2014,6 +2030,7 @@ impl<'db> Txn<'db> {
         mut batch: rocksdb::WriteBatch,
         request: Option<crate::db::request_ledger::PreparedRequest>,
         delta: Option<crate::counts::Delta>,
+        formats: NewFormats,
     ) -> Result<u64, crate::db::request_ledger::LedgerError> {
         let db = self.db;
         if st.unknown_write {
@@ -2040,6 +2057,7 @@ impl<'db> Txn<'db> {
             return Err(TxnError::Conflict.into());
         }
         if writes || request.is_some() {
+            formats.mark(db)?;
             let seq = next_sequence;
             put_marker(db, &mut batch, seq)?;
             self.count(&mut st, &mut batch, delta, seq)?;

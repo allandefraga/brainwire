@@ -493,6 +493,12 @@ impl Catalog {
             .flatten()
             .any(|column| column.property_type.is_some())
     }
+    /// Whether an index has the form of [`NodeType::extended_indexes`].
+    pub fn has_extended_index(&self) -> bool {
+        self.node_types
+            .iter()
+            .any(|ty| !ty.extended_indexes.is_empty())
+    }
     /// `old` with, at most, other indexes and new types and properties: what names its types and
     /// properties is still right.
     pub fn extends(&self, old: &Catalog) -> bool {

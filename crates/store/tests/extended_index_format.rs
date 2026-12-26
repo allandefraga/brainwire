@@ -68,6 +68,40 @@ fn a_store_without_such_an_index_stays_open_to_an_older_version() {
 }
 
 #[test]
+fn a_declaration_that_loses_its_commit_leaves_the_store_open_to_an_older_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.apply_ontology(&mapping("")).unwrap();
+    let catalog = db.catalog().unwrap().unwrap();
+    let (mut loser, mut winner) = (db.begin(), db.begin());
+    create_index(&mut loser, "Doc", "body", None, false).unwrap();
+    for txn in [&mut loser, &mut winner] {
+        merge_node(txn, &catalog, "Doc", "a", &body("a".into())).unwrap();
+    }
+    winner.commit().unwrap();
+    loser.commit().unwrap_err();
+    drop(db);
+    older_version(dir.path()).unwrap();
+}
+
+/// As a build between v0.45 and v0.46 left it.
+#[test]
+fn a_store_with_such_an_index_and_no_marker_gets_it_when_it_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.apply_ontology(&mapping(r#""body""#)).unwrap();
+    drop(db);
+    let options = rocksdb::Options::default();
+    let families = rocksdb::DB::list_cf(&options, dir.path()).unwrap();
+    let db = rocksdb::DB::open_cf(&options, dir.path(), families).unwrap();
+    db.drop_cf("scalar_index_v3").unwrap();
+    drop(db);
+    older_version(dir.path()).unwrap();
+    assert!(open(dir.path()).has_extended_index_format());
+    assert_refused(dir.path());
+}
+
+#[test]
 fn an_older_version_refuses_the_store_from_the_declaration_of_the_index_on() {
     for by_ontology in [true, false] {
         let dir = tempfile::tempdir().unwrap();

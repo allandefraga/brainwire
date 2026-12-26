@@ -514,15 +514,16 @@ impl Database {
             records: res.records(),
             bulk_watch: Default::default(),
         };
-        if !create_typed
-            && database
-                .catalog()?
-                .is_some_and(|catalog| catalog.has_property_types())
-                != typed
-        {
+        let catalog = database.catalog()?;
+        let typed_catalog = catalog.as_ref().is_some_and(|c| c.has_property_types());
+        if !create_typed && typed_catalog != typed {
             return Err(StoreError::Corrupt(
                 "typed properties catalog and storage format disagree".into(),
             ));
+        }
+        // A build between two versions declared them without the marker.
+        if catalog.is_some_and(|c| c.has_extended_index()) {
+            database.ensure_extended_index_format()?;
         }
         database
             .committer
