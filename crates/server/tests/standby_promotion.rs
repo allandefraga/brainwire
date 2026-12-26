@@ -295,7 +295,10 @@ fn killed_at_any_moment_a_promotion_is_whole_and_the_next_one_finishes_it() {
         std::thread::sleep(most.mul_f64((random >> 40) as f64 / (1 << 24) as f64));
     };
     let (mut followers, mut promoted, mut mixed) = (0, 0, 0);
-    for round in 0..14 {
+    // At least 14 rounds, and more, up to a bound, until a stop was seen at each of the moments.
+    let mut round = 0;
+    while round < 14 || ((followers == 0 || promoted == 0 || mixed == 0) && round < 60) {
+        round += 1;
         copy();
         let mut child = command_of(
             b.dir,
@@ -303,7 +306,7 @@ fn killed_at_any_moment_a_promotion_is_whole_and_the_next_one_finishes_it() {
             &["promote", "--standby-config", "pair.toml"],
         );
         let mut child = child.stderr(std::process::Stdio::null()).spawn().unwrap();
-        if round % 2 == 0 {
+        if round % 2 == 1 {
             pause(whole);
         } else {
             // Around the one write that matters.
@@ -342,7 +345,12 @@ fn killed_at_any_moment_a_promotion_is_whole_and_the_next_one_finishes_it() {
             .all(|g| !g.join("standby.following").exists()));
     }
     eprintln!("killed as a follower {followers}, as a promoted server {promoted}; with some graphs opened {mixed}");
-    assert!(followers > 0);
+    assert!(followers > 0, "no stop before the rename in {round} rounds");
+    assert!(promoted > 0, "no stop after the rename in {round} rounds");
+    assert!(
+        mixed > 0,
+        "no stop with only some graphs opened in {round} rounds"
+    );
 }
 
 #[test]
