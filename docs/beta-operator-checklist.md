@@ -77,9 +77,10 @@ scalar result with a full-property read or a cold multi-hop traversal.
 
 ## Stop, recover and restore rehearsal
 
-1. Stop ingestion and record its last acknowledged receipt. The server currently
-   drains on SIGTERM for `server.shutdown_grace_ms` but does not cancel running
-   engine work.
+1. Stop ingestion and record its last acknowledged receipt. On SIGTERM the
+   server drains for `server.shutdown_grace_ms`, then cancels running queries,
+   rolls back open transactions and tells their clients. See
+   [termination](termination-recovery.md).
 2. Stop the owned server and wait for its process to exit before issuing offline
    commands. Exit code 0 means every session ended and its client was told; 1 means
    that one did not end in time. SIGKILL is a separate forced-failure test. Current

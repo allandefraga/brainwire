@@ -162,6 +162,13 @@ Then turn it on in the proxy: `send-proxy-v2` on the `server` line of HAProxy, o
 group attribute `proxy_protocol_v2.enabled` of an AWS Network Load Balancer. The header goes
 before TLS, whether the proxy ends TLS or passes it on.
 
+With a Network Load Balancer, also turn client IP preservation off
+(`preserve_client_ip.enabled = false`). While it is on, connections arrive with the address of the
+client and not of the load balancer. They then do not match `proxy_protocol_from`, and the server
+closes them because of the header. For TCP and TLS target groups AWS has it on for targets
+registered by instance and off for those registered by IP address. See
+[target group attributes](https://docs.aws.amazon.com/elasticloadbalancing/latest/network/edit-target-group-attributes.html#client-ip-preservation).
+
 - From these addresses the header is **required**. A connection without one, with version 1, or
   with one the server does not understand is closed and counted as `proxy_header`. Change the
   server and the proxy together.
