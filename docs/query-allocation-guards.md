@@ -151,6 +151,10 @@ slices, `list.*`, `collect`, `min` and `max`) charge the value **before** they a
 back what they charged beyond it when they return. A statement that asks for more than its limit is
 refused with nothing built, so many of them at once cannot pass the memory of the container.
 
+A group that moves to disk because its list (or DISTINCT set) is long is written and read back in
+pieces of about 1 MiB, so there is never a second copy of it in memory. A single row or value is
+still written whole.
+
 ## Long query texts
 
 A text becomes a tree of up to some 200 times its length, so the parser asks for its memory too, in

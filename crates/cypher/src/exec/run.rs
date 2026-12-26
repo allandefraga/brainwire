@@ -12,6 +12,7 @@ use brainwire_core::{ids::TypeId, schema::RelationshipIndexState};
 use brainwire_store::graph::{self as store, EdgeRef};
 use std::collections::{HashMap, HashSet};
 
+mod pieces;
 mod topk;
 
 pub(super) type Row = Vec<Val>;
@@ -990,11 +991,15 @@ impl Merge {
         };
         self.left -= 1;
         let (input, (_, _, row)) = &mut self.heads[first];
+        // Asked for before it is read: a row can be a list of the size of the limit.
+        let encoded = input.next_bytes()?;
+        budget.retain(encoded)?;
         let Some(record) = input.next_record()? else {
             return Err(ExecError::Spill("truncated sorted run".into()));
         };
         *row = spill::Cursor(&record).vals()?;
         drop(record);
+        budget.release(encoded);
         let bytes = budget::Budget::row_bytes(row);
         budget.retain(bytes)?;
         budget.release(bytes);
@@ -1155,16 +1160,14 @@ impl<'p> Accumulator<'p> {
     fn spill(&mut self, ctx: &Context<'_, '_>) -> Result<(), ExecError> {
         self.spill_state(ctx)?;
         let spilled = self.spilled.as_mut().expect("created above");
-        if self.plan.aggregate.is_some() {
+        if let Some(agg) = &self.plan.aggregate {
             self.groups = HashMap::new();
             for group in std::mem::take(&mut self.group_list) {
                 ctx.budget.tick()?;
                 let key = Key(group.key);
-                spilled.writer(spill::partition(&key, 0))?.record(|out| {
-                    spill::put_vals(out, &key.0);
-                    spill::put_u64(out, group.first);
-                    encode_states(out, &group.states, &group.seen);
-                })?;
+                let writer = spilled.writer(spill::partition(&key, 0))?;
+                let group = (group.first, group.states, group.seen);
+                pieces::write(writer, &key, group, &agg.aggs)?;
             }
         } else {
             // Rows of these keys are already in `out`: write markers that suppress
@@ -1619,7 +1622,13 @@ impl<'p> Accumulator<'p> {
         // Records are read in write order, so a key's partials fold in row order.
         for run in runs {
             let mut input = run.reader()?;
-            while let Some(record) = input.next_record()? {
+            loop {
+                let reading = ctx.budget.scope();
+                ctx.budget.charge(input.next_bytes()?)?;
+                let Some(record) = input.next_record()? else {
+                    break;
+                };
+                drop(reading);
                 ctx.budget.tick()?;
                 let mut cursor = spill::Cursor(&record);
                 let key = Key(cursor.vals()?);

@@ -6,8 +6,9 @@
   functions, operators, regular expressions and aggregations now take their place in `memory.query`
   first, so statements that ask for too much are refused with nothing allocated. No statement needs
   a larger limit than before, except that `min` and `max` now count the value they hold, and
-  several (`string.join`, `toJSON`, `||`, the regular expression functions) need less. See
-  [large values](docs/query-allocation-guards.md#large-values).
+  several (`string.join`, `toJSON`, `||`, the regular expression functions) need less. A
+  long `collect()` or DISTINCT set that spills goes to disk in pieces and not through a copy in memory.
+  See [large values](docs/query-allocation-guards.md#large-values).
 - **A long query text is charged like the rest of its statement.** Its tokens and its tree take their
   place in `memory.query` before they are built, and a text may have `server.max_query_text` bytes
   (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
