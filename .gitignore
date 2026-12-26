@@ -16,5 +16,6 @@ __pycache__/
 /dist/
 /*.egg-info/
 
-# Private local documentation notes.
+# Private local notes.
+/JOURNAL.md
 /docs/*.md.local
