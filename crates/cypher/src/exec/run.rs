@@ -3060,17 +3060,30 @@ fn anchor(
                 (None, Some(p)) => p.clone(),
                 (None, None) => String::new(),
             };
-            store::visit_entities_from::<Flow>(ctx.txn, &from, |entity_id, node_ty, id| {
-                if upper.as_deref().is_some_and(|u| entity_id > u)
-                    || prefix.as_deref().is_some_and(|p| !entity_id.starts_with(p))
-                {
-                    return Ok(false);
-                }
-                if node_ty == ty.id {
-                    candidate(id, None)?;
-                }
-                Ok(true)
-            })
+            // The key of a node made without an id starts with `~`. Its id reads as null, which
+            // no bound takes and which comes after every text.
+            let open = lower.is_none() && upper.is_none() && prefix.is_none();
+            let (named, after) = ("~", "\u{7f}");
+            let parts = [
+                (from.as_str(), Some(named)),
+                (from.as_str().max(after), None),
+                (named, Some(after)),
+            ];
+            for (start, end) in &parts[..if open { 3 } else { 2 }] {
+                store::visit_entities_from::<Flow>(ctx.txn, start, |entity_id, node_ty, id| {
+                    if end.is_some_and(|end| entity_id >= end)
+                        || upper.as_deref().is_some_and(|u| entity_id > u)
+                        || prefix.as_deref().is_some_and(|p| !entity_id.starts_with(p))
+                    {
+                        return Ok(false);
+                    }
+                    if node_ty == ty.id {
+                        candidate(id, None)?;
+                    }
+                    Ok(true)
+                })?;
+            }
+            Ok(())
         }
         Access::IndexEq(field, expr) => {
             let ty = ty.expect("index access has a label");

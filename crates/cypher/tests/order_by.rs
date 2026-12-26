@@ -129,3 +129,50 @@ fn a_sorted_page_of_whole_nodes_projects_only_the_kept_rows() {
         matches!(&out[1][1], Out::Node(n) if n.props["entity_id"] == Value::Str("n1002".into()))
     );
 }
+
+/// A node made without an id has none to show: null, after every text, also after those that do
+/// not begin with an ASCII letter.
+#[test]
+fn a_page_by_entity_id_has_the_nodes_without_one_last() {
+    let (_dir, db) = setup();
+    let ids = ["a", "z", "\u{7f}", "é", "日本"];
+    for id in ids.iter().rev() {
+        rows(&db, &format!("CREATE (:Customer {{entity_id: '{id}'}})"));
+        rows(&db, "CREATE (:Customer {name: 'none'})");
+    }
+    let page = |query: &str| -> Vec<Out> {
+        let query = format!("MATCH (c:Customer) {query}");
+        rows(&db, &query)
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect()
+    };
+    let none = || Out::Value(Value::Null);
+    let all: Vec<Out> = ids
+        .map(s)
+        .into_iter()
+        .chain((0..5).map(|_| none()))
+        .collect();
+    for limit in 1..=10 {
+        for (skip, by) in [
+            (0, "c.entity_id"),
+            (2, "c.entity_id"),
+            (0, "c.entity_id + ''"),
+        ] {
+            let query = format!("RETURN c.entity_id ORDER BY {by} SKIP {skip} LIMIT {limit}");
+            let want: Vec<&Out> = all.iter().skip(skip).take(limit).collect();
+            assert_eq!(page(&query).iter().collect::<Vec<_>>(), want, "{query}");
+        }
+    }
+    for (test, want) in [
+        ("c.entity_id > 'b'", &all[1..5]),
+        ("c.entity_id > 'b' AND c.entity_id < '日'", &all[1..4]),
+        ("c.entity_id >= 'é'", &all[3..5]),
+        ("c.entity_id STARTS WITH 'é'", &all[3..4]),
+        ("c.entity_id <= '~'", &all[..2]),
+        ("c.entity_id IS NULL", &all[5..]),
+    ] {
+        let query = format!("WHERE {test} RETURN c.entity_id ORDER BY c.entity_id LIMIT 9");
+        assert_eq!(page(&query), want, "{query}");
+    }
+}
