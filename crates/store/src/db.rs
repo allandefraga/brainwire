@@ -684,10 +684,6 @@ impl Database {
         if self.has_relationship_index_format() {
             return Ok(());
         }
-        let options = self
-            .family_format
-            .lock()
-            .map_err(|_| StoreError::Catalog("relationship format lock poisoned".into()))?;
         if crate::replicated_apply::applied_state(self)
             .map_err(|error| StoreError::Catalog(error.to_string()))?
             .is_some()
@@ -696,24 +692,25 @@ impl Database {
                 "cannot enable relationship indexes on replicated storage".into(),
             ));
         }
-        if !self.has_relationship_index_format() {
-            self.create_family(RELATIONSHIP_INDEX_FAMILY, &options)?;
-        }
-        Ok(())
+        self.ensure_marker(RELATIONSHIP_INDEX_FAMILY)
     }
 
-    /// The log does not tell a standby of a new family. Under the committer lock, so that no
-    /// checkpoint falls between the two: it would have the new identity and not the family.
-    fn create_family(&self, name: &str, options: &Options) -> Result<(), StoreError> {
-        self.committer.exclusive(|| {
-            self.forget_followers()?;
-            Ok(self.db.create_cf(name, options)?)
-        })
+    /// The log does not tell a standby of a new family. For a caller that holds the committer
+    /// lock, so that no checkpoint falls between the two: it would have the new identity and
+    /// not the family.
+    fn create_family_locked(&self, name: &str, options: &Options) -> Result<(), StoreError> {
+        self.forget_followers()?;
+        Ok(self.db.create_cf(name, options)?)
     }
 
     /// Before the first commit that stores a date, a time or a duration.
     pub(crate) fn ensure_temporal_format(&self) -> Result<(), StoreError> {
         self.ensure_marker(TEMPORAL_FAMILY)
+    }
+
+    /// The same for a commit, which holds the committer lock.
+    pub(crate) fn ensure_temporal_format_locked(&self) -> Result<(), StoreError> {
+        self.ensure_marker_locked(TEMPORAL_FAMILY)
     }
 
     /// Before the commit that declares the first extended index, so that no older server can
@@ -722,16 +719,27 @@ impl Database {
         self.ensure_marker(EXTENDED_INDEX_FAMILY)
     }
 
+    /// The same for a commit, which holds the committer lock.
+    pub(crate) fn ensure_extended_index_format_locked(&self) -> Result<(), StoreError> {
+        self.ensure_marker_locked(EXTENDED_INDEX_FAMILY)
+    }
+
     fn ensure_marker(&self, family: &str) -> Result<(), StoreError> {
         if self.db.cf_handle(family).is_some() {
             return Ok(());
         }
+        self.committer
+            .exclusive(|| self.ensure_marker_locked(family))
+    }
+
+    /// The committer lock first, always: a commit has it when it comes for `family_format`.
+    fn ensure_marker_locked(&self, family: &str) -> Result<(), StoreError> {
         let options = self
             .family_format
             .lock()
             .map_err(|_| StoreError::Catalog("family format lock poisoned".into()))?;
         if self.db.cf_handle(family).is_none() {
-            self.create_family(family, &options)?;
+            self.create_family_locked(family, &options)?;
         }
         Ok(())
     }
@@ -776,8 +784,9 @@ impl Database {
             return Ok(());
         }
         self.check_vector_format()?;
-        self.create_family(VECTOR_INDEX_FAMILY, &options)?;
-        Ok(())
+        // No commit comes for `vector_format` with the committer lock held.
+        self.committer
+            .exclusive(|| self.create_family_locked(VECTOR_INDEX_FAMILY, &options))
     }
 
     pub fn has_vector_index_format(&self) -> bool {
@@ -799,17 +808,15 @@ impl Database {
     }
 
     /// Every family there is, the ones without graph data included.
-    pub(crate) fn all_family_names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.family_names().chain(
-            [
-                rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
-                TYPED_PROPERTY_FAMILY,
-                TEMPORAL_FAMILY,
-                crate::bulk::PENDING_FAMILY,
-            ]
-            .into_iter()
-            .filter(|name| self.db.cf_handle(name).is_some()),
-        )
+    pub(crate) fn all_family_names(&self) -> impl Iterator<Item = &'static str> {
+        // `family_names` leaves out some of the optional ones; not a second list of which.
+        let named: Vec<_> = self.family_names().collect();
+        let others = [rocksdb::DEFAULT_COLUMN_FAMILY_NAME, TYPED_PROPERTY_FAMILY];
+        let others = others.into_iter().chain(OPTIONAL_FAMILIES);
+        let others = others
+            .filter(|name| !named.contains(name) && self.db.cf_handle(name).is_some())
+            .collect::<Vec<_>>();
+        named.into_iter().chain(others)
     }
 
     /// Native consistent checkpoint of committed data. Never overwrites a path.

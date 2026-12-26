@@ -586,6 +586,33 @@ fn a_format_changes_under_the_lock_a_capture_holds() {
     assert!(file.exists());
 }
 
+/// A commit holds the committer lock when it comes for the lock of the formats, so nobody may
+/// wait for the first with the second in hand.
+#[test]
+fn a_format_waits_for_the_committer_with_no_other_lock() {
+    let pair = Pair::new(small(None));
+    let db = pair.primary();
+    std::thread::scope(|scope| {
+        db.committer.exclusive(|| {
+            scope.spawn(|| db.ensure_relationship_format().unwrap());
+            scope.spawn(|| db.ensure_temporal_format().unwrap());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!db.has_relationship_index_format() && !db.has_temporal_format());
+            db.ensure_extended_index_format_locked().unwrap();
+        });
+    });
+    assert!(db.has_relationship_index_format() && db.has_temporal_format());
+    assert!(db.has_extended_index_format());
+    // The primary tells a follower of every one of them, or it copies again for ever.
+    db.ensure_vector_format().unwrap();
+    let there: BTreeSet<_> = DB::list_cf(&Options::default(), db.directory())
+        .unwrap()
+        .into_iter()
+        .collect();
+    let told: BTreeSet<_> = db.all_family_names().map(str::to_owned).collect();
+    assert_eq!(told, there);
+}
+
 /// Families a store comes with or lacks when it is opened, as other versions leave them.
 #[test]
 fn an_open_that_changes_the_families_ends_the_identity() {

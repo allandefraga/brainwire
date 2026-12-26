@@ -818,13 +818,14 @@ struct NewFormats {
 }
 
 impl NewFormats {
-    /// Durable when it returns, so before the first row or catalog of the format.
+    /// Durable when it returns, so before the first row or catalog of the format. The caller
+    /// holds the committer lock.
     fn mark(&self, db: &Database) -> Result<(), StoreError> {
         if self.temporal {
-            db.ensure_temporal_format()?;
+            db.ensure_temporal_format_locked()?;
         }
         if self.extended_index {
-            db.ensure_extended_index_format()?;
+            db.ensure_extended_index_format_locked()?;
         }
         Ok(())
     }
