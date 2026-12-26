@@ -1322,10 +1322,17 @@ fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
     define("changed", "/data/one.parquet");
     define("dropped", "/data/one.parquet");
     define("leaks", "/data/password=HUSH.parquet");
-    let link = r#"{"version":"1","attach":["kept"],"links":[{"type":"R","virtual":"kept","table":"t","key":["id"],
+    let link_text = r#"{"version":"1","attach":["kept"],"links":[{"type":"R","virtual":"kept","table":"t","key":["id"],
         "source":{"label":"A","columns":["id"]},"target":{"label":"P","columns":["p"]}}]}"#;
-    let link = hybrid::HybridDefinition::from_json(link).unwrap();
+    let link = hybrid::HybridDefinition::from_json(link_text).unwrap();
     hybrid::save(&theirs, "default", &link).unwrap();
+    // It loads, and the credential is in the name of a key, not in a text.
+    let leaky = link_text.replace(
+        r#""links":[{"#,
+        r#""links":[{"constants":{"api_key":"HUSH"},"#,
+    );
+    let leaky = hybrid::HybridDefinition::from_json(&leaky).unwrap();
+    hybrid::save(&theirs, "other", &leaky).unwrap();
     let broken = catalog::definitions_dir(&theirs).join("broken.json");
     std::fs::write(&broken, r#"{"password": "HUSH"}"#).unwrap();
     pair.start();
@@ -1335,7 +1342,7 @@ fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
         let ours = catalog::read_raw(&pair.copies(), name).ok();
         theirs.is_some() && ours == theirs
     };
-    pair.wait("left out", |s| s.left_out.len() == 2);
+    pair.wait("left out", |s| s.left_out.len() == 3);
     for name in ["kept", "changed", "dropped"] {
         assert!(copied(&pair, name), "{name}");
     }
@@ -1349,13 +1356,17 @@ fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
         shown.contains("broken is not copied: it does not load"),
         "{shown}"
     );
+    assert!(
+        shown.contains("other is not copied: it seems to hold a credential"),
+        "{shown}"
+    );
     // They follow, and the same after a restart; only what changed is written.
     define("changed", "/data/two.parquet");
     catalog::remove(&theirs, "dropped").unwrap();
     hybrid::remove(&theirs, "default").unwrap();
     std::fs::remove_file(&broken).unwrap();
     pair.wait("followed", |s| {
-        s.left_out.len() == 1
+        s.left_out.len() == 2
             && copied(&pair, "changed")
             && !catalog::definitions_dir(&ours)
                 .join("dropped.json")
@@ -1366,7 +1377,7 @@ fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
     let kept = catalog::definitions_dir(&ours).join("kept.json");
     let written = std::fs::metadata(&kept).unwrap().modified().unwrap();
     pair.start();
-    pair.wait("again", |s| s.connected && s.left_out.len() == 1);
+    pair.wait("again", |s| s.connected && s.left_out.len() == 2);
     std::thread::sleep(STATUS_EVERY * 2);
     pair.stop();
     assert_eq!(
@@ -1406,6 +1417,8 @@ fn what_looks_like_a_credential_is_one() {
         "AccountKey=x;",
         "AKIAABCDEFGHIJKLMNOP",
         "secret: x",
+        "SECRET 'x'",
+        "https://ghp_x@host/repo",
     ] {
         assert!(definitions::secret(text), "{text}");
     }
@@ -1416,6 +1429,7 @@ fn what_looks_like_a_credential_is_one() {
         "abfss://container@account.dfs.example/t",
         "s3://bucket/passwords/2024/*.parquet",
         "https://host/t.parquet",
+        "SECRETS are not here",
     ] {
         assert!(!definitions::secret(text), "{text}");
     }

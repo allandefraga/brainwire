@@ -43,37 +43,44 @@ pub(super) fn any(data_dir: &Path) -> Result<bool, String> {
         || !names(&hybrid::definitions_dir(data_dir))?.is_empty())
 }
 
+const WORDS: [&str; 13] = [
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "signature",
+    "credential",
+    "accountkey",
+    "account_key",
+    "accesskey",
+    "access_key",
+    "apikey",
+    "api_key",
+];
+
 /// Whether a text of a definition may hold a credential: `password=...` and its like, a signed
 /// or user:password@ address, an AWS key. Rather one too many: the operator is told.
 pub(super) fn secret(text: &str) -> bool {
-    const WORDS: [&str; 13] = [
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "token",
-        "signature",
-        "credential",
-        "accountkey",
-        "account_key",
-        "accesskey",
-        "access_key",
-        "apikey",
-        "api_key",
-    ];
     let text = mapping::percent_decode(text);
     let low = text.to_ascii_lowercase();
     let assigned = |at: usize| {
         let rest = low[at..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-        rest.trim_start_matches(['\'', '"', ' ', '\t'])
-            .starts_with(['=', ':'])
+        // `SECRET 'x'` too: the word, then the value.
+        rest.trim_start_matches([' ', '\t'])
+            .starts_with(['\'', '"'])
+            || rest
+                .trim_start_matches(['\'', '"', ' ', '\t'])
+                .starts_with(['=', ':'])
     };
-    let user = low.split("://").skip(1).any(|rest| {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        // A user alone is a name; abfss://container@account has no more than that.
+    let parts: Vec<&str> = low.split("://").collect();
+    let user = parts.windows(2).any(|pair| {
+        let authority = pair[1].split(['/', '?', '#']).next().unwrap_or("");
+        let scheme = pair[0].rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+        // On the web a user alone is a token; abfss://container@account has no more than a name.
         authority
             .rsplit_once('@')
-            .is_some_and(|(user, _)| user.contains(':'))
+            .is_some_and(|(user, _)| user.contains(':') || matches!(scheme, Some("http" | "https")))
     });
     let key = |prefix| {
         text.match_indices(prefix).any(|(at, _)| {
@@ -93,13 +100,19 @@ pub(super) fn secret(text: &str) -> bool {
             .any(|word| low.match_indices(word).any(|(at, _)| assigned(at)))
 }
 
+/// A key of a definition that names a credential, as `api_key` does: no `=` follows it there.
+fn named_secret(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    WORDS.iter().any(|word| low.contains(word)) || secret(key)
+}
+
 fn holds_secret(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::String(text) => secret(text),
         serde_json::Value::Array(all) => all.iter().any(holds_secret),
         serde_json::Value::Object(all) => all
             .iter()
-            .any(|(key, value)| secret(key) || holds_secret(value)),
+            .any(|(key, value)| named_secret(key) || holds_secret(value)),
         _ => false,
     }
 }
