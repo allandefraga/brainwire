@@ -88,8 +88,9 @@ The designs behind recent features, for readers who want the why:
 [warehouse join pushdown](design/2026-12-11-warehouse-join-pushdown.md),
 [lifting the virtual-graph limits](design/2026-12-11-lift-limits.md),
 [full-text BM25](design/2026-12-04-fulltext-bm25-design.md),
-[vector index](design/2026-12-23-vector-index.md) and
-[process memory ceiling](design/process-memory-ceiling.md).
+[vector index](design/2026-12-23-vector-index.md),
+[process memory ceiling](design/process-memory-ceiling.md) and
+[memory follow-ups](design/2026-12-26-memory-follow-ups.md).
 
 ## Deployment checklist
 

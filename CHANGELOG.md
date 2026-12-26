@@ -12,8 +12,10 @@
 - **A long query text is charged like the rest of its statement.** Its tokens and its tree take their
   place in `memory.query` before they are built, and a text may have `server.max_query_text` bytes
   (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
-  or are refused, and the server stays up. See
+  or are refused, short queries go on, and the server stays up. See
   [long query texts](docs/query-allocation-guards.md#long-query-texts).
+- **Waiting messages no longer wait for each other.** When large messages held all of
+  `memory.ingress`, the youngest gave way only if no other message came after it. It now does at once.
 - **A bulk load fits its server.** Without `budgetBytes` a session takes a third of `memory.limit`, at
   most 1 GiB (as before from 4 GiB of memory up), and when the server gets short of memory it writes
   its rows to disk early instead of stalling. A load of 450 MB finishes in a container of 512 MiB with

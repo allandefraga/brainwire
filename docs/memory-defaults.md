@@ -191,6 +191,36 @@ spill to the data directory: keep a few times the table's "Written" free there.
 - More heavy clients make the line longer, not the memory larger. Give clients a
   timeout that fits the line, or more memory.
 
+## What each size gives
+
+The defaults of a container, in MiB. **Beside the budgets** is what is left below the point where the
+server refuses new work (95% of `memory.limit`): connections, graphs, sockets and the allocator live
+there.
+
+| Container | Cache | Queries | Messages | One bulk load | Refuses new work from | Beside the budgets | Empty graphs that fit there | Heavy queries at once |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 512 MiB | 128 | 128 | 64 | 154 | 438 | 118 | 50 | 2 |
+| 1 GiB | 256 | 256 | 128 | 307 | 876 | 236 | 130 | 2 |
+| 2 GiB | 512 | 512 | 256 | 614 | 1,751 | 471 | 280 | 2 |
+| 4 GiB | 1,024 | 1,024 | 512 | 1,024 | 3,502 | 942 | 580 | 4 |
+| 8 GiB | 2,048 | 2,048 | 512 | 1,024 | 7,004 | 2,396 | 1,500 | 8 |
+| 16 GiB | 4,096 | 4,096 | 512 | 1,024 | 14,008 | 5,304 | 3,400 | 8 |
+
+Heavy queries also need two CPUs each. What a size does with a million nodes is under
+[How much memory](#how-much-memory). A bulk load is not in the first three budgets: the server counts
+it in its accounted total, and the load writes its rows to disk early when memory gets short.
+
+### Idle connections and many graphs
+
+| What | Costs | Example |
+| --- | --- | --- |
+| An idle connection | about 0.26 MB and one thread | 1,000 idle connections: 261 MB. Raise `server.max_connections` (256) only with that room, and close pools that clients do not use |
+| An empty graph | about 1.5 MB and one thread | 200 take 0.3 GB and 1,000 take 1.5 GB. A container of 2 GiB started again with 1,000 of them in 24 s and answered, but had no room left for work: give it 8 GiB, or 4 GiB with a smaller cache |
+| A graph with data | the same; its rows share the one cache and the one set of memtables | |
+
+The budgets above do not shrink for connections or graphs. For thousands of either, take the room they
+need out of the total first (`memory.total`, or a smaller `memory.cache`).
+
 ## Check the container before increasing load
 
 The Compose demo sets a 2 GiB Docker limit, a 256 MiB cache, 32 MiB memtables
@@ -320,10 +350,11 @@ whose temporary allocation overlap would not.
 
 The first 16 KiB of each message are outside this accounting, so RUN, COMMIT,
 ROLLBACK and RESET are read under any memory pressure, also before
-authentication. A connection reads one message at a time and there are at most 64
-connections, so this is at most 1 MiB, and the pool is smaller by that amount:
-both together stay inside `memory.ingress`. The bytes read from a socket and not yet decoded
-are also outside it, up to 128 KiB per logged-on connection (8 MiB for 64). Beyond that a message waits for
+authentication. A connection reads one message at a time, so with the default
+`server.max_connections` of 256 this is at most 4 MiB, and the pool is smaller by that amount
+(never by more than half): both together stay inside `memory.ingress`. The bytes read from a socket
+and not yet decoded are also outside it, up to 128 KiB for each logged-on connection that sends at
+that moment (32 MiB if all 256 do). Beyond that a message waits for
 memory, in order, for up to `server.admission_wait_ms`. A request that cannot fit returns
 `Neo.TransientError.General.MemoryPressure` with `reason=ingress` and a size
 hint before it reaches the engine. A logged-on session stays open: the rest of
