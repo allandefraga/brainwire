@@ -13,6 +13,7 @@ mod intents;
 mod records;
 mod relationship_index;
 pub mod replicated_apply;
+pub mod standby;
 pub mod txn;
 pub mod vector;
 mod wal_check;

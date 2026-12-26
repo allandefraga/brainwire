@@ -822,6 +822,7 @@ pub(crate) fn recover(db: &mut rocksdb::DB, path: &Path) -> Result<(), StoreErro
     let Some(pending) = db.cf_handle(PENDING_FAMILY) else {
         return Ok(());
     };
+    crate::standby::forget(path)?;
     if let Some(bytes) = db.get_cf(&pending, PENDING_KEY)? {
         let (ranges, rels) = parse_pending(&bytes)?;
         let cf = |name: &'static str| {
@@ -1096,6 +1097,8 @@ impl Database {
             record["rels"] = rels.iter().map(|et| et.id.0).collect();
         }
         let record = record.to_string();
+        // Nothing below but the record and the counters is in the log.
+        crate::standby::forget(self.directory())?;
         if load.temporal {
             self.ensure_temporal_format()?;
         }

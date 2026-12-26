@@ -456,7 +456,7 @@ fn copy_error(error: &StoreError) -> StoreError {
 /// 12-byte header (sequence, then record count, little endian) followed by
 /// its records, which is also the WAL record format; appending records and
 /// adding the counts is what RocksDB's own `WriteBatchInternal::Append` does.
-fn concat(batches: Vec<rocksdb::WriteBatch>) -> Result<rocksdb::WriteBatch, StoreError> {
+pub(crate) fn concat(batches: Vec<rocksdb::WriteBatch>) -> Result<rocksdb::WriteBatch, StoreError> {
     const HEADER: usize = 12;
     let mut batches = batches.into_iter();
     let first = batches.next().expect("a group has a commit");

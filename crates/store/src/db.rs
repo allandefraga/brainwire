@@ -113,6 +113,7 @@ pub struct Resources {
     /// Hot rows and adjacency lists of every open database, inside `cache_bytes`.
     records: std::sync::Mutex<Vec<std::sync::Weak<Records>>>,
     record_pool: std::sync::Arc<crate::records::Pool>,
+    log_retention: Option<std::sync::Arc<crate::standby::LogRetention>>,
 }
 
 /// The part of the configured cache that holds records (`crate::records`), one in this many.
@@ -159,6 +160,7 @@ impl Resources {
                 limit: records.into(),
                 used: 0.into(),
             }),
+            log_retention: None,
         }
     }
 
@@ -230,6 +232,18 @@ impl Resources {
         self.info_log = (keep.max(1), max_bytes);
         self
     }
+
+    /// Keep flushed write-ahead log files for `seconds`, so that a standby that was away can go
+    /// on from where it stopped (`crate::standby`, experimental). They are deleted earlier,
+    /// oldest first, while the volume has less than `floor_bytes` free. Applies to databases
+    /// opened afterwards; without it a log file goes as soon as it is flushed.
+    pub fn with_log_retention(mut self, seconds: u64, floor_bytes: u64) -> Resources {
+        // Above the space a commit asks for, so that it never has to be refused first.
+        let floor = floor_bytes.max(wal_limit(&self).saturating_mul(2));
+        let retention = crate::standby::LogRetention::new(seconds.max(1), floor);
+        self.log_retention = Some(std::sync::Arc::new(retention));
+        self
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -260,7 +274,7 @@ pub enum StoreError {
 
 /// Tells files that are damaged, missing or unreadable from what passes by itself (a lock, a
 /// full disk), which must not be taken for damage.
-fn open_error(e: rocksdb::Error) -> StoreError {
+pub(crate) fn open_error(e: rocksdb::Error) -> StoreError {
     let text = e.to_string();
     let lost = e.kind() == rocksdb::ErrorKind::IOError
         && ["No such file or directory", "Input/output error"]
@@ -299,6 +313,8 @@ pub struct Database {
     pub(crate) build_threads: usize,
     /// Free bytes a commit must leave on the volume, see [`Database::check_free_disk`].
     pub(crate) disk_reserve: u64,
+    /// Log files kept for a standby; they give way before a commit is refused.
+    log_retention: Option<std::sync::Arc<crate::standby::LogRetention>>,
     /// The DB options, kept to read RocksDB's tickers (WAL syncs in tests, block cache
     /// hits and misses for `db.memory()`); `None` for a database opened by `for_test`.
     pub(crate) statistics: Option<Options>,
@@ -322,7 +338,38 @@ pub struct BlockCacheStats {
     pub capacity_bytes: usize,
 }
 
-fn family_options(res: &Resources, name: &str) -> Options {
+/// The options of a store, whoever opens it. `create` it and the families it lacks.
+pub(crate) fn db_options(res: &Resources, create: bool) -> Options {
+    let mut opts = Options::default();
+    // Statistics feed `db.memory()`'s block-cache hit and miss counts. The tickers are
+    // relaxed atomic increments; `ExceptDetailedTimers` skips every timer and histogram
+    // that would add a clock read to the read path, so the cost is a few ns per block.
+    opts.enable_statistics();
+    opts.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
+    opts.create_if_missing(create);
+    opts.create_missing_column_families(create);
+    opts.set_write_buffer_manager(&res.write_buffers);
+    // RocksDB keeps 1,000 info logs by default; housekeeping removes any excess too.
+    opts.set_keep_log_file_num(res.info_log.0);
+    opts.set_max_log_file_size(res.info_log.1);
+    // Flushes and compactions run in parallel with ingestion.
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get()) as i32;
+    opts.increase_parallelism(cpus.max(2));
+    opts.set_max_background_jobs(cpus.clamp(4, 16));
+    opts.set_max_subcompactions(4);
+    // Every commit writes `meta` (the sequence marker), whose memtable
+    // then rarely fills; a WAL file is kept until every family with data
+    // in it has flushed, so without a cap the WAL grows to about four
+    // times all families' write buffers. Past twice the memtable budget,
+    // flush the families that pin the oldest WAL.
+    opts.set_max_total_wal_size(wal_limit(res));
+    // The MANIFEST names every closed log still needed, so an open refuses a store that
+    // lost one instead of replaying the later ones over the gap.
+    opts.set_track_and_verify_wals_in_manifest(true);
+    opts
+}
+
+pub(crate) fn family_options(res: &Resources, name: &str) -> Options {
     let mut opts = table_options(Some(&res.cache), name);
     // A family holds up to four memtables while flushes lag, and the shared budget does not
     // stall writers, so a small budget needs smaller memtables than RocksDB's 64 MiB.
@@ -430,38 +477,23 @@ impl Database {
         create: bool,
         create_typed: bool,
     ) -> Result<Database, StoreError> {
-        let mut opts = Options::default();
-        // Statistics feed `db.memory()`'s block-cache hit and miss counts. The tickers are
-        // relaxed atomic increments; `ExceptDetailedTimers` skips every timer and histogram
-        // that would add a clock read to the read path, so the cost is a few ns per block.
-        opts.enable_statistics();
-        opts.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptDetailedTimers);
-        opts.create_if_missing(create);
-        opts.create_missing_column_families(create);
-        opts.set_write_buffer_manager(&res.write_buffers);
-        // RocksDB keeps 1,000 info logs by default; housekeeping removes any excess too.
-        opts.set_keep_log_file_num(res.info_log.0);
-        opts.set_max_log_file_size(res.info_log.1);
-        // Flushes and compactions run in parallel with ingestion.
-        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get()) as i32;
-        opts.increase_parallelism(cpus.max(2));
-        opts.set_max_background_jobs(cpus.clamp(4, 16));
-        opts.set_max_subcompactions(4);
-        // Every commit writes `meta` (the sequence marker), whose memtable
-        // then rarely fills; a WAL file is kept until every family with data
-        // in it has flushed, so without a cap the WAL grows to about four
-        // times all families' write buffers. Past twice the memtable budget,
-        // flush the families that pin the oldest WAL.
-        opts.set_max_total_wal_size(wal_limit(res));
-        // The MANIFEST names every closed log still needed, so an open refuses a store that
-        // lost one instead of replaying the later ones over the gap.
-        opts.set_track_and_verify_wals_in_manifest(true);
+        let mut opts = db_options(res, create);
+        if let Some(retention) = &res.log_retention {
+            opts.set_wal_ttl_seconds(retention.seconds);
+        }
         let existing_families = if path.join("CURRENT").is_file() {
             crate::wal_check::check(path)?;
             DB::list_cf(&opts, path).map_err(open_error)?
         } else {
             Vec::new()
         };
+        if COLUMN_FAMILIES
+            .iter()
+            .any(|family| !existing_families.iter().any(|name| name == family))
+        {
+            // The open creates them.
+            crate::standby::forget(path)?;
+        }
         let relationship_indexes = existing_families
             .iter()
             .any(|name| name == RELATIONSHIP_INDEX_FAMILY);
@@ -495,6 +527,15 @@ impl Database {
             )
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res, name)));
         let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(open_error)?;
+        // Before the first write of its own.
+        crate::standby::stop_following(path)?;
+        match &res.log_retention {
+            Some(retention) => retention.watch(path),
+            // Kept by an earlier configuration: nothing deletes them any more.
+            None => {
+                let _ = std::fs::remove_dir_all(path.join(crate::standby::ARCHIVE));
+            }
+        }
         crate::bulk::recover(&mut db, path)?;
         if let Err(e) = crate::txn::clear_partial_checkpoint(path) {
             // It only holds space: not a reason to refuse the data.
@@ -514,6 +555,7 @@ impl Database {
             fulltext: Default::default(),
             build_threads: res.config.build_threads(),
             disk_reserve: wal_limit(res),
+            log_retention: res.log_retention.clone(),
             statistics: Some(opts),
             cache: Some((res.cache.clone(), res.block_bytes(), res.shed.clone())),
             records: res.records(),
@@ -635,9 +677,18 @@ impl Database {
             ));
         }
         if !self.has_relationship_index_format() {
-            self.db.create_cf(RELATIONSHIP_INDEX_FAMILY, &options)?;
+            self.create_family(RELATIONSHIP_INDEX_FAMILY, &options)?;
         }
         Ok(())
+    }
+
+    /// The log does not tell a standby of a new family. Under the committer lock, so that no
+    /// checkpoint falls between the two: it would have the new identity and not the family.
+    fn create_family(&self, name: &str, options: &Options) -> Result<(), StoreError> {
+        self.committer.exclusive(|| {
+            crate::standby::forget(self.directory())?;
+            Ok(self.db.create_cf(name, options)?)
+        })
     }
 
     /// Before the first commit that stores a date, a time or a duration.
@@ -650,7 +701,7 @@ impl Database {
             .lock()
             .map_err(|_| StoreError::Catalog("family format lock poisoned".into()))?;
         if !self.has_temporal_format() {
-            self.db.create_cf(TEMPORAL_FAMILY, &options)?;
+            self.create_family(TEMPORAL_FAMILY, &options)?;
         }
         Ok(())
     }
@@ -689,7 +740,7 @@ impl Database {
             return Ok(());
         }
         self.check_vector_format()?;
-        self.db.create_cf(VECTOR_INDEX_FAMILY, &options)?;
+        self.create_family(VECTOR_INDEX_FAMILY, &options)?;
         Ok(())
     }
 
@@ -709,6 +760,20 @@ impl Database {
                 self.has_vector_index_format()
                     .then_some(VECTOR_INDEX_FAMILY),
             )
+    }
+
+    /// Every family there is, the ones without graph data included.
+    pub(crate) fn all_family_names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.family_names().chain(
+            [
+                rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
+                TYPED_PROPERTY_FAMILY,
+                TEMPORAL_FAMILY,
+                crate::bulk::PENDING_FAMILY,
+            ]
+            .into_iter()
+            .filter(|name| self.db.cf_handle(name).is_some()),
+        )
     }
 
     /// Native consistent checkpoint of committed data. Never overwrites a path.
@@ -919,10 +984,19 @@ impl Database {
     pub(crate) fn check_free_disk(&self, bytes: usize, removes: bool) -> Result<(), StoreError> {
         let reserve = self.disk_reserve / if removes { 2 } else { 1 };
         let needed = reserve.saturating_add(bytes as u64);
-        match volume_bytes(self.directory()) {
-            Some((free, _)) if free < needed => Err(StoreError::DiskFull { free, needed }),
-            _ => Ok(()),
+        let free = || volume_bytes(self.directory()).map_or(u64::MAX, |(free, _)| free);
+        let mut left = free();
+        if let Some(retention) = &self.log_retention {
+            let target = needed.max(retention.floor);
+            if left < target {
+                retention.make_room(self.directory(), target, left < needed);
+                left = free();
+            }
         }
+        if left < needed {
+            return Err(StoreError::DiskFull { free: left, needed });
+        }
+        Ok(())
     }
 
     /// Free bytes of the volume when they are too few for a commit to be accepted.
@@ -1013,6 +1087,7 @@ impl Database {
             fulltext: Default::default(),
             build_threads: StoreConfig::for_tests().build_threads(),
             disk_reserve: 0,
+            log_retention: None,
             statistics: None,
             cache: None,
             records: std::sync::Arc::new(Records::new(Default::default())),
