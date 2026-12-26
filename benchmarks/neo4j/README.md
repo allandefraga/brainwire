@@ -184,7 +184,8 @@ flowchart LR
 - **Queries.** `point`, `hop1`, `hop2`, `hop3` (hubs are the usual middle step), `hub_in` (the in-neighbours of a hub), `topk` (by the `score` index),
   `group`, `count_nodes`, and on Brainwire only `fulltext` (BM25, top 10) and `vector` (top 10, cosine, 8 dimensions). The Brainwire-only
   indexes are created after the load, because the online loader refuses a label that has one. Their answer is the ranked list of ids; the scores are
-  digested apart and a difference is listed under `findings` in the receipt.
+  digested apart and a difference is listed under `findings` in the receipt. For `fulltext` one is expected: the scores of a restricted
+  reader are on a scale of their own (see [full-text search](../../docs/fulltext.md)). The order is what must agree.
 - **Answers.** (a), (b) and (d) must give the same digests, per query, parameter, share and number of principals. Any difference ends the
   run as failed. Every repetition of every parameter is in `raw.E2` of the receipt (`ms`, `digest`).
 - **Rounds.** `MODE=e2 PYTHON=.venv/bin/python BRAINWIRE_IMAGE=brainwire:TAG ./matrix.sh S 5 results/e2` runs five alternating rounds, compares after every pair and writes the report.

@@ -660,7 +660,7 @@ fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
         let f = once.lock().ok().and_then(|mut f| f.take());
         f.expect("runs once")()
     };
-    std::thread::scope(|s| match brainwire_core::threads::spawn_scoped(s, &run) {
+    std::thread::scope(|s| match brainwire_core::threads::spawn_scoped(s, run) {
         Ok(thread) => thread
             .join()
             .unwrap_or_else(|p| std::panic::resume_unwind(p)),
