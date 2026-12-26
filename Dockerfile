@@ -37,8 +37,10 @@ ARG DUCKDB_VERSION=2.0.1
 RUN mkdir -p /ext && case ",$FEATURES," in *,virtual-duckdb,*) \
       dir="/ext/v$DUCKDB_VERSION/linux_$TARGETARCH" && mkdir -p "$dir" && \
       for e in delta httpfs aws azure ducklake sqlite_scanner postgres_scanner; do \
-        curl -fsSL --retry 3 "https://extensions.duckdb.org/v$DUCKDB_VERSION/linux_$TARGETARCH/$e.duckdb_extension.gz" \
-          | gunzip > "$dir/$e.duckdb_extension" || exit 1; \
+        f="$dir/$e.duckdb_extension" && \
+        curl -fsSL --retry 5 --retry-all-errors -o "$f.gz" \
+          "https://extensions.duckdb.org/v$DUCKDB_VERSION/linux_$TARGETARCH/$e.duckdb_extension.gz" && \
+        gunzip "$f.gz" || exit 1; \
       done ;; \
     esac
 
