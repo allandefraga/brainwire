@@ -1291,7 +1291,7 @@ fn a_copy_that_cannot_be_opened_is_said_to_stop_the_server() {
     pair.stop();
     pair.lose_primary();
     let path = pair.copies().join("locked");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
     let mut problems = Vec::new();
     let result = promote::copies(&server(&pair.copies()), &mut problems);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
