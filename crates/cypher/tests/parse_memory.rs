@@ -213,7 +213,12 @@ fn long_texts_at_once_take_turns() {
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
     // Trees of more than half of the pool; of a share that four of them would nearly fill, with
     // nothing left for what the statements do; and texts too short to be weighed first.
-    for (numbers, memory) in [(75_000, 64 << 20), (28_000, 64 << 20), (16_000, 64 << 20), (3_500, 4 << 20)] {
+    for (numbers, memory) in [
+        (75_000, 64 << 20),
+        (28_000, 64 << 20),
+        (16_000, 64 << 20),
+        (3_500, 4 << 20),
+    ] {
         let pool = Arc::new(QueryMemoryPool::new(memory));
         pool.set_admission_wait(std::time::Duration::from_secs(600));
         let limits = ExecutionLimits {
@@ -229,9 +234,7 @@ fn long_texts_at_once_take_turns() {
         let refused = AtomicUsize::new(0);
         let many = || {
             for _ in 0..3 {
-                if let Err(error) = run(&long) {
-                    refused.fetch_add(1, Relaxed);
-                }
+                refused.fetch_add(usize::from(run(&long).is_err()), Relaxed);
             }
         };
         std::thread::scope(|scope| {
