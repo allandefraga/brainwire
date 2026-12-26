@@ -1098,7 +1098,7 @@ impl Database {
         }
         let record = record.to_string();
         // Nothing below but the record and the counters is in the log.
-        crate::standby::forget(self.directory())?;
+        self.forget_followers()?;
         if load.temporal {
             self.ensure_temporal_format()?;
         }

@@ -5,9 +5,14 @@
 //! One rule keeps it small: what the log cannot carry, the follower copies again. SST ingestion
 //! and families created or dropped are not in the log, so [`forget`] removes the graph's identity
 //! before each of them, and a follower of another identity is told to copy the graph again.
+//!
+//! A sequence alone is no position: a primary that lost the end of its log, or was put back from
+//! a copy, uses the lost numbers again for other commits. So each opening of the store starts a
+//! new identity at the sequence it found, and one that started below what a follower holds has
+//! another history than the follower.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -17,9 +22,12 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{db_options, family_options, open_error, Database, Resources, StoreError};
 
-/// Which history a primary's log belongs to. Absent: nobody follows what is here now, and the
-/// next one to ask gets a new identity. No checkpoint holds it, so a restored graph has another.
+/// The openings of a primary's store, oldest first: the identity each made and the sequence it
+/// started at. Absent: nobody follows what is here now, and the next one to ask gets the first
+/// identity. No checkpoint holds it, so a restored graph has another.
 const IDENTITY: &str = "standby.identity";
+/// Openings kept. A follower older than all of them copies the graph again.
+const OPENINGS: usize = 64;
 /// The identity a copy follows. Absent: this directory is no follower's.
 const FOLLOWING: &str = "standby.following";
 /// Bytes before the operations of a serialized batch: its sequence, then their count.
@@ -72,53 +80,85 @@ pub(crate) fn forget(dir: &Path) -> Result<(), StoreError> {
     remove(dir, &[IDENTITY, FOLLOWING])
 }
 
-/// A copy opened as an ordinary database goes its own way: it can never follow again.
-pub(crate) fn stop_following(dir: &Path) -> Result<(), StoreError> {
-    remove(dir, &[FOLLOWING])
-}
+pub(crate) type Openings = Vec<(String, u64)>;
 
-/// What tells this very file from a copy of it: a directory put back with ordinary tools holds
-/// an older history under the same identity.
-fn birth(file: &std::fs::File) -> std::io::Result<String> {
-    let meta = file.metadata()?;
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(not(unix))]
-    let inode = 0;
-    let born = meta
-        .created()
-        .ok()
-        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
-    Ok(format!("{inode} {}", born.map_or(0, |d| d.as_nanos())))
-}
-
-/// The identity in `dir`, if the file is whole and was made there.
-fn read_identity(dir: &Path) -> Result<Option<String>, StoreError> {
+/// Empty also when a line is damaged: whoever followed copies again.
+pub(crate) fn read_openings(dir: &Path) -> Result<Openings, StoreError> {
     let path = dir.join(IDENTITY);
-    let mut file = match std::fs::File::open(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Openings::new()),
         Err(e) => return Err(io(&path)(e)),
     };
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(io(&path))?;
-    let born = birth(&file).map_err(io(&path))?;
+    let line = |line: &str| {
+        let (identity, start) = line.split_once(' ')?;
+        Some((identity.to_owned(), start.parse().ok()?))
+    };
     Ok(text
-        .split_once('\n')
-        .filter(|(_, at)| *at == born)
-        .map(|(identity, _)| identity.to_owned()))
+        .lines()
+        .map(line)
+        .collect::<Option<_>>()
+        .unwrap_or_default())
+}
+
+fn add_opening(dir: &Path, openings: &mut Openings, sequence: u64) -> Result<(), StoreError> {
+    let mut all = openings.clone();
+    all.push((uuid::Uuid::new_v4().to_string(), sequence));
+    all.drain(..all.len().saturating_sub(OPENINGS));
+    let line = |(identity, start): &(String, u64)| format!("{identity} {start}\n");
+    write(dir, IDENTITY, &all.iter().map(line).collect::<String>())?;
+    *openings = all;
+    Ok(())
+}
+
+/// The store in `dir` was opened as an ordinary database and holds `sequence`. Durable before its
+/// first commit; nothing to do for a graph that nobody follows.
+pub(crate) fn opened(dir: &Path, sequence: u64) -> Result<(), StoreError> {
+    meanwhile();
+    // A copy goes its own way from here: it can never follow again.
+    remove(dir, &[FOLLOWING])?;
+    let mut openings = read_openings(dir)?;
+    if !openings.is_empty() {
+        add_opening(dir, &mut openings, sequence)?;
+    }
+    Ok(())
+}
+
+/// Held by whoever opens a follower's copy or puts another in its place, in this process or
+/// another: RocksDB's own lock goes with the files and cannot be held over a rename.
+pub(crate) struct Claim(#[allow(dead_code)] std::fs::File);
+
+/// The claim on the copy in `dir`, or `None` if it is no follower's.
+pub(crate) fn claim(dir: &Path) -> Result<Option<Claim>, StoreError> {
+    if !dir.join(FOLLOWING).exists() {
+        return Ok(None);
+    }
+    let used = || StoreError::Catalog(format!("standby: {} is in use", dir.display()));
+    let file = std::fs::File::open(dir).map_err(io(dir))?;
+    // A program that another thread starts holds a copy of the lock for an instant.
+    let mut tries = 0..200;
+    while file.try_lock().is_err() {
+        tries.next().ok_or_else(used)?;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |meta: std::io::Result<std::fs::Metadata>| meta.map(|m| m.ino());
+        // Another copy may have taken the name before the lock.
+        if inode(file.metadata()).map_err(io(dir))? != inode(dir.metadata()).map_err(io(dir))? {
+            return Err(used());
+        }
+    }
+    // Promoted before the lock.
+    Ok(dir.join(FOLLOWING).exists().then_some(Claim(file)))
 }
 
 /// Writes `name` whole or not at all; durable on return.
-fn write(
-    dir: &Path,
-    name: &str,
-    text: impl FnOnce(&std::fs::File) -> std::io::Result<String>,
-) -> Result<(), StoreError> {
+fn write(dir: &Path, name: &str, text: &str) -> Result<(), StoreError> {
     let (path, partial) = (dir.join(name), dir.join(format!("{name}.tmp")));
     let put = || {
         let mut file = std::fs::File::create(&partial)?;
-        let text = text(&file)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&partial, &path)
@@ -197,6 +237,9 @@ fn check_record(
 /// One answer to "I hold everything up to N": what follows it.
 #[derive(Debug, Clone)]
 pub struct LogPage {
+    /// The identity the follower asked with.
+    pub follows: String,
+    /// The one to ask with from now on: a new one after each restart of the primary.
     pub identity: String,
     /// The primary's column families by the id the records use.
     pub families: BTreeMap<u32, String>,
@@ -208,22 +251,31 @@ pub struct LogPage {
 }
 
 impl Database {
+    fn openings(&self) -> std::sync::MutexGuard<'_, Openings> {
+        self.openings.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// The identity a follower's copy and position belong to; made when nobody asked before.
     pub fn standby_identity(&self) -> Result<String, StoreError> {
-        if let Some(identity) = read_identity(self.directory())? {
-            return Ok(identity);
+        if let Some((identity, _)) = self.openings().last() {
+            return Ok(identity.clone());
         }
-        // Not between a `forget` and the change it announces, nor twice.
+        // Not between a `forget_followers` and the change it announces, nor twice.
         self.committer.exclusive(|| {
-            if let Some(identity) = read_identity(self.directory())? {
-                return Ok(identity);
+            let mut openings = self.openings();
+            if openings.is_empty() {
+                add_opening(self.directory(), &mut openings, self.latest_sequence())?;
             }
-            let identity = uuid::Uuid::new_v4().to_string();
-            write(self.directory(), IDENTITY, |file| {
-                Ok(format!("{identity}\n{}", birth(file)?))
-            })?;
-            Ok(identity)
+            Ok(openings.last().expect("just made").0.clone())
         })
+    }
+
+    /// See [`forget`].
+    pub(crate) fn forget_followers(&self) -> Result<(), StoreError> {
+        let mut openings = self.openings();
+        forget(self.directory())?;
+        openings.clear();
+        Ok(())
     }
 
     /// Copy the graph for a new follower with an online checkpoint at `destination`; returns
@@ -252,33 +304,44 @@ impl Database {
     ) -> Result<LogPage, StandbyError> {
         let latest = self.latest_sequence();
         let mut records = Vec::new();
-        let read = if after < latest {
-            self.read_records(after, max_bytes, &mut records)
-        } else {
-            Ok(())
-        };
+        let mut read = Ok(());
+        if after < latest {
+            read = self.read_records(after, max_bytes, &mut records);
+        }
         let families = family_ids(&self.db, self.all_family_names())?;
         // Last: a change the log does not carry gives up the identity before it begins, so an
         // identity that still holds means these records follow each other with nothing missing.
-        let current = self.standby_identity()?;
-        if current != identity {
+        let openings = self.openings();
+        let Some(known) = openings.iter().position(|(known, _)| known == identity) else {
             return Err(StandbyError::SeedAgain(
                 "the graph has another identity since a bulk load, a new storage format or a \
                  restore",
             ));
+        };
+        if openings[known + 1..]
+            .iter()
+            .any(|(_, start)| *start < after)
+        {
+            return Err(StandbyError::SeedAgain(
+                "the graph went back to an earlier state than the copy holds",
+            ));
         }
+        let current = openings.last().expect("one is known").0.clone();
+        drop(openings);
         if after > latest {
             return Err(StandbyError::SeedAgain("the copy is ahead of the graph"));
         }
         if records.is_empty() && after < latest {
             use rocksdb::ErrorKind::{Corruption, NotFound, TryAgain};
             return Err(match read {
-                // The disk's trouble, which may pass. RocksDB tells a gap in the other ways.
+                // The disk's trouble, or a kept log just deleted for room: the follower asks
+                // again. RocksDB tells a gap in the other ways.
                 Err(e) if !matches!(e.kind(), Corruption | NotFound | TryAgain) => e.into(),
                 _ => StandbyError::SeedAgain("the log no longer holds what follows the copy"),
             });
         }
         Ok(LogPage {
+            follows: identity.to_owned(),
             identity: current,
             families,
             latest,
@@ -346,9 +409,12 @@ fn rename_dir(_from: &Path, _to: &Path, _exchange: bool) -> std::io::Result<()> 
 /// counts, statistics and ids in memory and write on its own. To promote it, drop this and open
 /// the directory with [`Database::open`].
 pub struct Follower {
+    path: PathBuf,
     db: DB,
     identity: String,
     families: BTreeMap<u32, String>,
+    // Last: given back once the store is closed.
+    _claim: Claim,
 }
 
 impl Follower {
@@ -362,12 +428,6 @@ impl Follower {
         path: &Path,
         replaced: Option<Follower>,
     ) -> Result<(), StandbyError> {
-        drop(replaced);
-        let exists = path.symlink_metadata().is_ok();
-        if exists && !path.join(FOLLOWING).is_file() {
-            let found = format!("{} follows no graph; not replaced", path.display());
-            return Err(StoreError::Checkpoint(found).into());
-        }
         if digests(seed)? != *files {
             return Err(StandbyError::SeedAgain(
                 "a file of the copy is missing, damaged or not part of it",
@@ -376,7 +436,16 @@ impl Follower {
         for name in files.keys() {
             sync(&seed.join(name))?;
         }
-        write(seed, FOLLOWING, |_| Ok(identity.to_owned()))?;
+        write(seed, FOLLOWING, identity)?;
+        drop(replaced);
+        meanwhile();
+        let exists = path.symlink_metadata().is_ok();
+        // Held until the old copy is gone: nobody opens it, or commits to it, from here on.
+        let old = if exists { claim(path)? } else { None };
+        if exists && old.is_none() {
+            let found = format!("{} follows no graph; not replaced", path.display());
+            return Err(StoreError::Checkpoint(found).into());
+        }
         rename_dir(seed, path, exists).map_err(io(path))?;
         for name in [path, seed] {
             let parent = name.parent().filter(|p| !p.as_os_str().is_empty());
@@ -391,13 +460,10 @@ impl Follower {
 
     /// Open an installed copy, where it stopped. Takes RocksDB's exclusive lock.
     pub fn open(path: &Path, res: &Resources) -> Result<Follower, StandbyError> {
-        let identity = match std::fs::read_to_string(path.join(FOLLOWING)) {
-            Ok(identity) => identity,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(StandbyError::SeedAgain("this directory follows no graph"))
-            }
-            Err(e) => return Err(io(path)(e).into()),
-        };
+        const NOT_FOLLOWING: StandbyError =
+            StandbyError::SeedAgain("this directory follows no graph");
+        meanwhile();
+        let claim = claim(path)?.ok_or(NOT_FOLLOWING)?;
         let open = || {
             crate::wal_check::check(path)?;
             let names = DB::list_cf(&Options::default(), path).map_err(open_error)?;
@@ -412,10 +478,18 @@ impl Follower {
             e => e.into(),
         })?;
         let families = family_ids(&db, names.iter().map(String::as_str))?;
+        // Under RocksDB's lock too: a release without `claim` may have promoted it meanwhile.
+        let identity = match std::fs::read_to_string(path.join(FOLLOWING)) {
+            Ok(identity) => identity,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(NOT_FOLLOWING),
+            Err(e) => return Err(io(path)(e).into()),
+        };
         Ok(Follower {
+            path: path.to_owned(),
             db,
             identity,
             families,
+            _claim: claim,
         })
     }
 
@@ -432,7 +506,7 @@ impl Follower {
     /// Append a page read after [`Self::sequence`]. The whole page is checked before anything is
     /// written, then written as one synced batch; returns the new sequence.
     pub fn apply(&mut self, page: &LogPage) -> Result<u64, StandbyError> {
-        if page.identity != self.identity {
+        if page.follows != self.identity {
             return Err(StandbyError::SeedAgain("the page is of another identity"));
         }
         if page.families != self.families {
@@ -449,6 +523,11 @@ impl Follower {
             }
             last += count;
         }
+        if page.identity != self.identity {
+            // Before its records: what is held here is part of the new identity's history too.
+            write(&self.path, FOLLOWING, &page.identity)?;
+            self.identity.clone_from(&page.identity);
+        }
         if last == self.sequence() {
             return Ok(last);
         }
@@ -463,6 +542,19 @@ impl Follower {
             return Err(StandbyError::SeedAgain("the copy counted other operations"));
         }
         Ok(last)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What another process does between two steps of an install or an open.
+    static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
+fn meanwhile() {
+    #[cfg(test)]
+    if let Some(other) = MEANWHILE.take() {
+        other();
     }
 }
 
@@ -496,7 +588,12 @@ impl LogRetention {
     /// none is left. A follower that needed them copies the graph again: better than refusing
     /// commits. Unless `refusing` a commit, once a second is enough.
     pub(crate) fn make_room(&self, volume: &Path, target: u64, refusing: bool) {
-        let mut archives = self.archives.lock().unwrap_or_else(|p| p.into_inner());
+        let mut archives = match self.archives.try_lock() {
+            Ok(archives) => archives,
+            // Another commit is deleting: this one has the space it needs.
+            Err(_) if !refusing => return,
+            Err(_) => self.archives.lock().unwrap_or_else(|p| p.into_inner()),
+        };
         let recent = |t: Instant| t.elapsed() < Duration::from_secs(1);
         if !refusing && archives.1.is_some_and(recent) {
             return;

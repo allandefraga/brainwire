@@ -647,32 +647,41 @@ fn a_bulk_load_or_a_new_format_ends_an_identity_and_a_refused_load_does_not() {
 }
 
 #[test]
-fn a_restored_copied_or_promoted_directory_is_another_graph() {
+fn a_restored_or_promoted_directory_is_another_graph_and_a_restarted_one_is_not() {
     let mut pair = Pair::new(small(Some((HOUR, 0))));
     person(pair.primary(), "a", 1);
     pair.follow();
-    let identity = pair.primary().standby_identity().unwrap();
     let path = pair.primary().directory().to_owned();
     let checkpoint = pair.dir.path().join("checkpoint");
     pair.primary().checkpoint(&checkpoint).unwrap();
-    // The primary keeps it over a restart.
-    drop(pair.primary.take());
-    let open = |path: &Path| Database::open(path, &pair.res).unwrap();
-    assert_eq!(open(&path).standby_identity().unwrap(), identity);
-    // Put back from a checkpoint, from a copy made with ordinary tools, dropped and created.
-    let copy = pair.dir.path().join("copy");
-    let cp = |from: &Path, to: &Path| {
-        let mut cp = std::process::Command::new("cp");
-        assert!(cp.arg("-Rp").args([from, to]).status().unwrap().success());
-    };
-    cp(&path, &copy);
-    for restored in [checkpoint, copy, pair.dir.path().join("new")] {
-        std::fs::remove_dir_all(&path).unwrap();
-        if restored.exists() {
-            cp(&restored, &path);
+    // More restarts than are remembered: the follower learns of each.
+    for i in 0..OPENINGS as i64 + 3 {
+        drop(pair.primary.take());
+        pair.primary = Some(Database::open(&path, &pair.res).unwrap());
+        person(pair.primary(), "a", i);
+        if i > 2 {
+            pair.follow();
         }
-        assert_ne!(open(&path).standby_identity().unwrap(), identity);
     }
+    pair.check("restarts");
+    // As does one that was closed.
+    drop(pair.follower.take());
+    pair.follower = Some(Follower::open(&pair.at(), &pair.res).unwrap());
+    person(pair.primary(), "a", 1);
+    pair.follow();
+    assert_eq!(pair.seeds, 1);
+    assert_eq!(read_openings(&path).unwrap().len(), OPENINGS);
+    // Put back from a checkpoint; dropped and created again.
+    for restored in [Some(checkpoint), None] {
+        drop(pair.primary.take());
+        std::fs::remove_dir_all(&path).unwrap();
+        if let Some(checkpoint) = restored {
+            copy(&checkpoint, &path);
+        }
+        pair.primary = Some(Database::open(&path, &pair.res).unwrap());
+        assert!(matches!(pair.page(1), Err(StandbyError::SeedAgain(_))));
+    }
+    let identity = pair.follower.as_ref().unwrap().identity().to_owned();
     let promoted = pair.promote();
     assert_ne!(promoted.standby_identity().unwrap(), identity);
     person(&promoted, "b", 2);
@@ -856,7 +865,7 @@ fn a_page_that_does_not_fit_is_refused_before_anything_is_written() {
     let last = good.records.len() - 1;
     let node = |page: &LogPage| *page.families.iter().find(|f| f.1 == "node").unwrap().0;
     let pages = [
-        changed(&|page| page.identity.push('x')),
+        changed(&|page| page.follows.push('x')),
         // The first, one in the middle, a repeated one, two in the wrong order.
         changed(&|page| drop(page.records.remove(0))),
         changed(&|page| drop(page.records.remove(1))),
@@ -989,6 +998,217 @@ fn a_copy_damaged_later_is_copied_again() {
     ));
 }
 
+fn newest_log(dir: &Path) -> PathBuf {
+    let logs = std::fs::read_dir(dir).unwrap();
+    logs.map(|file| file.unwrap().path())
+        .filter(|file| file.extension().is_some_and(|x| x == "log"))
+        .max_by_key(|file| (file.metadata().unwrap().len() > 0, file.clone()))
+        .unwrap()
+}
+
+/// `rsync -a --delete from/ to/`: a file of the same size and time stays as it is.
+fn put_back(from: &Path, to: &Path) {
+    let files = |dir: &Path| -> BTreeMap<_, _> {
+        let files = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap());
+        files
+            .map(|file| (file.file_name(), file.metadata().unwrap()))
+            .filter(|(_, meta)| meta.is_file())
+            .map(|(name, meta)| (name, (meta.len(), meta.modified().unwrap())))
+            .collect()
+    };
+    let (saved, there) = (files(from), files(to));
+    for (name, meta) in &there {
+        if saved.get(name) != Some(meta) {
+            std::fs::remove_file(to.join(name)).unwrap();
+        }
+    }
+    for (name, meta) in &saved {
+        if there.get(name) != Some(meta) {
+            std::fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    }
+}
+
+/// Later commits get the numbers of the lost ones again: by its number alone the follower would
+/// be up to date, or go on from the wrong history.
+#[test]
+fn a_primary_that_went_back_is_not_followed_from_its_new_history() {
+    let way_out = |error: StoreError, before: &str, after: &str| {
+        let error = error.to_string();
+        let rest = error.split(before).nth(1).expect(&error).to_owned();
+        rest.split(after).next().unwrap().to_owned()
+    };
+    for route in ["last record lost", "log cut", "log given up", "put back"] {
+        for commits_after in 1..=2 {
+            let mut pair = Pair::new(small(Some((HOUR, 0))));
+            let path = pair.primary().directory().to_owned();
+            let backup = pair.dir.path().join("backup");
+            for i in 0..5 {
+                person(pair.primary(), &format!("p{i}"), i);
+            }
+            pair.follow();
+            drop(pair.primary.take());
+            copy(&path, &backup);
+            // The log of these is the only place they are in.
+            pair.primary = Some(Database::open(&path, &pair.res).unwrap());
+            for i in 5..10 {
+                person(pair.primary(), &format!("p{i}"), i);
+            }
+            if route == "log given up" {
+                pair.primary().flush_all().unwrap();
+            }
+            pair.follow();
+            pair.check("before");
+            assert_eq!(pair.seeds, 1);
+            let held = pair.follower.as_ref().unwrap().sequence();
+            drop(pair.primary.take());
+            let log = newest_log(&path);
+            let refused = || Database::open(&path, &pair.res).err().unwrap();
+            match route {
+                "last record lost" => {
+                    let file = std::fs::File::options().write(true).open(&log).unwrap();
+                    file.set_len(log.metadata().unwrap().len() - 3).unwrap();
+                }
+                "log cut" => {
+                    let mut bytes = std::fs::read(&log).unwrap();
+                    let middle = bytes.len() / 2;
+                    bytes[middle] ^= 0xff;
+                    std::fs::write(&log, &bytes).unwrap();
+                    let at = way_out(refused(), "truncate -s ", "`");
+                    let file = std::fs::File::options().write(true).open(&log).unwrap();
+                    file.set_len(at.parse().unwrap()).unwrap();
+                }
+                "log given up" => {
+                    for file in std::fs::read_dir(&path).unwrap() {
+                        let file = file.unwrap().path();
+                        if file.extension().is_some_and(|x| x == "log") {
+                            std::fs::remove_file(file).unwrap();
+                        }
+                    }
+                    let empty = way_out(refused(), "empty file ", " to start");
+                    std::fs::write(empty, "").unwrap();
+                }
+                _ => put_back(&backup, &path),
+            }
+            pair.primary = Some(Database::open(&path, &pair.res).unwrap());
+            let when = format!("{route}, {commits_after}");
+            let sequence = pair.primary().latest_sequence();
+            assert!(sequence < held || route == "log given up", "{when}");
+            // To the very number the follower holds, then past it.
+            let write = |operations: u64| {
+                let mut txn = pair.primary().begin();
+                for i in 0..operations {
+                    txn.put(Cf::Note, i.to_be_bytes().to_vec(), b"new".to_vec());
+                }
+                txn.commit().unwrap();
+                pair.primary().latest_sequence()
+            };
+            if sequence < held {
+                let own = write(1) - sequence - 1;
+                let missing = held - pair.primary().latest_sequence();
+                assert_eq!(write(missing - own), held, "{when}");
+            }
+            if commits_after == 2 {
+                write(1);
+            }
+            assert!(
+                matches!(pair.pull(1 << 20), Err(StandbyError::SeedAgain(_))),
+                "{when}"
+            );
+            pair.follow();
+            pair.check(&when);
+        }
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    let mut cp = std::process::Command::new("cp");
+    assert!(cp.arg("-Rp").args([from, to]).status().unwrap().success());
+}
+
+/// Kept logs are deleted for room at any moment, also under a copy in progress.
+#[test]
+fn a_kept_log_deleted_during_a_copy_does_not_fail_it() {
+    let pair = Pair::new(small(Some((HOUR, 0))));
+    let (db, done) = (pair.primary(), AtomicBool::new(false));
+    let archives = BTreeSet::from([db.directory().join(ARCHIVE)]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                delete_oldest(&archives, u64::MAX);
+            }
+        });
+        for i in 0..30 {
+            person(db, &format!("p{i}"), i);
+            db.flush_all().unwrap();
+            person(db, &format!("p{i}"), i + 1);
+            let copy = pair.dir.path().join("copy");
+            let identity = db.seed(&copy);
+            done.store(identity.is_err(), Ordering::Relaxed);
+            identity.unwrap();
+            std::fs::remove_dir_all(copy).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
+/// Someone promotes the old copy while the new one is being checked.
+#[test]
+fn a_copy_promoted_during_an_install_is_not_replaced() {
+    let mut pair = Pair::new(small(None));
+    pair.follow();
+    let seed = pair.dir.path().join("seed");
+    let identity = pair.primary().seed(&seed).unwrap();
+    let files = digests(&seed).unwrap();
+    let (at, res) = (pair.at(), small(None));
+    MEANWHILE.set(Some(Box::new(move || {
+        person(&Database::open(&at, &res).unwrap(), "mine", 1);
+    })));
+    let old = pair.follower.take();
+    assert!(Follower::install(&seed, &identity, &files, &pair.at(), old).is_err());
+    let promoted = Database::open(&pair.at(), &pair.res).unwrap();
+    assert!(find(&promoted, "mine").is_some());
+    // Nor one that is being promoted.
+    drop(promoted);
+    let mut pair = Pair::new(small(None));
+    pair.follow();
+    let seed = pair.dir.path().join("seed");
+    let identity = pair.primary().seed(&seed).unwrap();
+    let files = digests(&seed).unwrap();
+    let at = pair.at();
+    drop(pair.follower.take());
+    MEANWHILE.set(Some(Box::new(move || {
+        assert!(Follower::install(&seed, &identity, &files, &at, None).is_err());
+    })));
+    drop(pair.promote());
+    assert!(!pair.at().join(FOLLOWING).exists());
+    // Nor one that a follower holds open, in this process or another.
+    let mut pair = Pair::new(small(None));
+    pair.follow();
+    let seed = pair.dir.path().join("seed");
+    std::fs::create_dir(&seed).unwrap();
+    assert!(matches!(
+        Follower::install(&seed, "x", &BTreeMap::new(), &pair.at(), None),
+        Err(StandbyError::Store(StoreError::Catalog(why))) if why.contains("in use")
+    ));
+    pair.check("still there");
+}
+
+#[test]
+fn a_copy_promoted_while_a_follower_opens_it_does_not_follow() {
+    let mut pair = Pair::new(small(None));
+    pair.follow();
+    drop(pair.follower.take());
+    let (at, res) = (pair.at(), small(None));
+    MEANWHILE.set(Some(Box::new(move || {
+        person(&Database::open(&at, &res).unwrap(), "mine", 1);
+    })));
+    assert!(matches!(
+        Follower::open(&pair.at(), &pair.res),
+        Err(StandbyError::SeedAgain(_))
+    ));
+}
+
 /// With no standby configured nothing is left on disk, and no log is kept.
 #[test]
 fn without_a_standby_the_store_is_as_it_was() {
@@ -1043,6 +1263,7 @@ fn a_process_to_be_killed() {
                 .collect()
         };
         let page = LogPage {
+            follows: follower.identity.clone(),
             identity: follower.identity.clone(),
             families: follower.families.clone(),
             latest: 0,

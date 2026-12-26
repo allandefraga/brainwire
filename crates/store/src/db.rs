@@ -314,6 +314,8 @@ pub struct Database {
     pub(crate) build_threads: usize,
     /// Free bytes a commit must leave on the volume, see [`Database::check_free_disk`].
     pub(crate) disk_reserve: u64,
+    /// See `crate::standby`: empty while nobody follows this graph.
+    pub(crate) openings: std::sync::Mutex<crate::standby::Openings>,
     /// Log files kept for a standby; they give way before a commit is refused.
     log_retention: Option<std::sync::Arc<crate::standby::LogRetention>>,
     /// The DB options, kept to read RocksDB's tickers (WAL syncs in tests, block cache
@@ -478,12 +480,17 @@ impl Database {
         create: bool,
         create_typed: bool,
     ) -> Result<Database, StoreError> {
+        let claim = crate::standby::claim(path)?;
         let mut opts = db_options(res, create);
         if let Some(retention) = &res.log_retention {
             opts.set_wal_ttl_seconds(retention.seconds);
         }
         let existing_families = if path.join("CURRENT").is_file() {
-            crate::wal_check::check(path)?;
+            if let Err(damage) = crate::wal_check::check(path) {
+                // The operator's way out leaves out commits that a follower may hold.
+                crate::standby::forget(path)?;
+                return Err(damage);
+            }
             DB::list_cf(&opts, path).map_err(open_error)?
         } else {
             Vec::new()
@@ -529,7 +536,8 @@ impl Database {
             .map(|name| ColumnFamilyDescriptor::new(name, family_options(res, name)));
         let mut db = DB::open_cf_descriptors(&opts, path, families).map_err(open_error)?;
         // Before the first write of its own.
-        crate::standby::stop_following(path)?;
+        crate::standby::opened(path, db.latest_sequence_number())?;
+        drop(claim);
         match &res.log_retention {
             Some(retention) => retention.watch(path),
             // Kept by an earlier configuration: nothing deletes them any more.
@@ -556,6 +564,7 @@ impl Database {
             fulltext: Default::default(),
             build_threads: res.config.build_threads(),
             disk_reserve: wal_limit(res),
+            openings: std::sync::Mutex::new(crate::standby::read_openings(path)?),
             log_retention: res.log_retention.clone(),
             statistics: Some(opts),
             cache: Some((res.cache.clone(), res.block_bytes(), res.shed.clone())),
@@ -687,7 +696,7 @@ impl Database {
     /// checkpoint falls between the two: it would have the new identity and not the family.
     fn create_family(&self, name: &str, options: &Options) -> Result<(), StoreError> {
         self.committer.exclusive(|| {
-            crate::standby::forget(self.directory())?;
+            self.forget_followers()?;
             Ok(self.db.create_cf(name, options)?)
         })
     }
@@ -821,7 +830,12 @@ impl Database {
         }
         // Before the commit lock, so that the capture flushes only what arrives in between.
         self.flush_all()?;
-        self.committer.checkpoint(&self.db, &destination)
+        let capture = || self.committer.checkpoint(&self.db, &destination);
+        // Once more if a kept log was deleted for room while it was being listed.
+        match capture() {
+            Err(_) if self.log_retention.is_some() => capture(),
+            made => made,
+        }
     }
 
     /// Block-cache hits, misses, usage and size (see [`BlockCacheStats`]); zeros for a
@@ -1088,6 +1102,7 @@ impl Database {
             fulltext: Default::default(),
             build_threads: StoreConfig::for_tests().build_threads(),
             disk_reserve: 0,
+            openings: Default::default(),
             log_retention: None,
             statistics: None,
             cache: None,
