@@ -17,13 +17,13 @@ pub mod shape;
 mod tck;
 
 pub use brainwire_core::acl::ReadVisibility;
-pub use parser::{parse, ParseError};
+pub use parser::{limit_query_text, parse, ParseError};
 
 pub mod exec;
 pub use exec::{
     configure_spill, execute, execute_with_limits, explain_prefix, float_text, run_catalog_query,
     spill_bytes, spill_files_created, ExecError, ExecutionLimits, ExternalQueryBudget, LazyRun,
-    NodeOut, Out, PathOut, PreparedReplication, QueryAccess, QueryMemoryPool, QueryMemoryUsage,
-    QueryOutput, QueryStream, QueryTransaction, QueryTransactionState, RelationshipOut, RunOutput,
-    RESULT_TOO_LARGE,
+    NodeOut, Out, Parsed, PathOut, PreparedReplication, QueryAccess, QueryMemoryPool,
+    QueryMemoryUsage, QueryOutput, QueryStream, QueryTransaction, QueryTransactionState,
+    RelationshipOut, RunOutput, RESULT_TOO_LARGE,
 };

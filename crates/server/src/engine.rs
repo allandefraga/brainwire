@@ -845,12 +845,28 @@ fn worker(
                             let output = match params {
                                 Err(error) => Err(error),
                                 Ok(params) => {
-                                    if databases.request_ledger_enabled() {
-                                        match standalone_requests::status_query(
-                                            &query,
-                                            &params,
-                                            databases.query_limits().memory_bytes,
-                                        ) {
+                                    // What the server runs itself. A syntax error is reported by
+                                    // the RUN below.
+                                    let own = if databases.request_ledger_enabled()
+                                        || online_admin::may_call(&query)
+                                    {
+                                        match transaction.parse(&query) {
+                                            Ok(parsed) => Some(parsed),
+                                            Err(brainwire_cypher::ExecError::Syntax(_)) => None,
+                                            Err(error) => {
+                                                transaction.rollback();
+                                                let _ = reply.send(Err(execution_error(error)));
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(own) =
+                                        own.as_ref().filter(|_| databases.request_ledger_enabled())
+                                    {
+                                        match standalone_requests::status_query(&own.query, &params)
+                                        {
                                             Ok(Some(seed)) => {
                                                 let result = transaction
                                                     .admit_control_request(query.len(), &params)
@@ -895,7 +911,10 @@ fn worker(
                                             Ok(None) => {}
                                         }
                                     }
-                                    if online_admin::ends_transaction(&query)
+                                    let publishes = own
+                                        .as_ref()
+                                        .filter(|own| online_admin::ends_transaction(&own.query));
+                                    if publishes.is_some()
                                         && online_admin::is_admin(&access)
                                         && !restricted
                                         && query_access.write
@@ -910,11 +929,11 @@ fn worker(
                                         )));
                                         continue;
                                     }
-                                    if online_admin::ends_transaction(&query)
-                                        && online_admin::is_admin(&access)
-                                        && !restricted
-                                        && query_access.write
-                                    {
+                                    if let Some(own) = publishes.filter(|_| {
+                                        online_admin::is_admin(&access)
+                                            && !restricted
+                                            && query_access.write
+                                    }) {
                                         // The publish needs this database to have one owner: end
                                         // this transaction and let go of the handle first. The
                                         // statement is the transaction's last; a COMMIT after it
@@ -925,7 +944,7 @@ fn worker(
                                         drop(_writer_permit);
                                         drop(database);
                                         let result = online_admin::call(
-                                            &query,
+                                            &own.query,
                                             &params,
                                             &access,
                                             restricted,
@@ -946,7 +965,7 @@ fn worker(
                                     )
                                     .or_else(|| {
                                         online_admin::call(
-                                            &query,
+                                            &own.as_ref()?.query,
                                             &params,
                                             &access,
                                             restricted,
@@ -965,6 +984,7 @@ fn worker(
                                             }));
                                         continue;
                                     }
+                                    drop(own);
                                     ran_query = true;
                                     let (back, lazy) = lazy_run(
                                         transaction,

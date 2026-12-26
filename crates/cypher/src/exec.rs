@@ -28,7 +28,7 @@ pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;
 
-use crate::{ast::*, parse, ParseError};
+use crate::{ast::*, parser::parse_within, ParseError};
 use brainwire_core::{
     acl::ReadVisibility,
     ids::{NodeId, TypeId},
@@ -563,6 +563,8 @@ pub struct QueryTransaction<'db> {
     fresh: bool,
     /// Names the text of the current RUN among the heavy ones.
     text: u64,
+    /// What the parsed text of the current RUN holds.
+    tree_bytes: usize,
     kind: &'static str,
 }
 
@@ -613,6 +615,7 @@ impl<'db> QueryTransaction<'db> {
             takes_turns: false,
             fresh: true,
             text: 0,
+            tree_bytes: 0,
             kind: "r",
         })
     }
@@ -1073,14 +1076,6 @@ impl<'db> QueryTransaction<'db> {
             Some(rest) => (true, rest),
             None => (false, query),
         };
-        if query.len() > self.limits.memory_bytes {
-            let error = ExecError::MemoryLimit {
-                limit: self.limits.memory_bytes,
-                attempted: query.len(),
-            };
-            self.fail();
-            return Err(error);
-        }
         let source_bytes = query.len();
         self.text = {
             use std::hash::{Hash, Hasher};
@@ -1088,20 +1083,28 @@ impl<'db> QueryTransaction<'db> {
             query.hash(&mut hasher);
             hasher.finish()
         };
-        match parse(query) {
-            Ok(query) => {
-                if let Err(error) = access.authorize(&query) {
+        match self.parse(query) {
+            Ok(parsed) => {
+                let query = &parsed.query;
+                if let Err(error) = access.authorize(query) {
                     self.fail();
                     return Err(error);
                 }
-                self.run_parsed_with(&query, params, source_bytes, explain, whole, finish)
+                self.tree_bytes = parsed.bytes;
+                self.run_parsed_with(query, params, source_bytes, explain, whole, finish)
                     .map_err(|e| self.for_reader(e))
             }
             Err(error) => {
                 self.fail();
-                Err(error.into())
+                Err(error)
             }
         }
+    }
+
+    /// Parses `text`, its tokens and its tree charged to this transaction before they are built.
+    /// Busy memory is waited for as in a RUN.
+    pub fn parse(&self, text: &str) -> Result<Parsed, ExecError> {
+        parse_admitted(text, &Budget::new(self.limits, self.reservation.as_ref()))
     }
 
     /// Under row visibility, an attached source's error keeps its code, and its text (paths,
@@ -1305,7 +1308,11 @@ impl<'db> QueryTransaction<'db> {
         let reservation = self.reservation.clone().expect("active transaction");
         // What wrote holds its keys until COMMIT, so it never pauses for others.
         let reads = !self.wrote && !query.deep_clauses().iter().any(|clause| clause.writes());
-        reservation.begin_run(again.then_some(self.text), self.transaction_deadline);
+        reservation.begin_run(
+            again.then_some(self.text),
+            self.transaction_deadline,
+            self.tree_bytes,
+        );
         reservation.may_pause(reads);
         let until = std::time::Instant::now() + reservation.patience();
         let cancelled = || {
@@ -1656,6 +1663,66 @@ pub fn run_catalog_query(
     })
 }
 
+/// A parsed query, and its place in the memory of queries until it is dropped.
+pub struct Parsed {
+    pub query: Query,
+    bytes: usize,
+    _held: Vec<QueryOutputLease>,
+}
+
+/// What a parse takes without asking: the texts people write are far below it.
+const PARSE_FREE: usize = 64 << 10;
+
+/// Parses `text`, asking `budget` before the tokens and the tree take memory. Beside the caller's
+/// own charges, not among them: a RUN that starts again gives those back, and still has its tree.
+fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> {
+    if text.len() > budget.limit() {
+        return Err(ExecError::MemoryLimit {
+            limit: budget.limit(),
+            attempted: text.len(),
+        });
+    }
+    let (mut tokens, mut held, mut bytes) = (vec![], vec![], 0);
+    let (mut free, mut asked, mut refused) = (PARSE_FREE, 0usize, None);
+    let parsed = parse_within(text, &mut |wanted, kept| {
+        if wanted <= free {
+            free -= wanted;
+            return true;
+        }
+        let more = (wanted - free).max(PARSE_FREE);
+        asked = asked.saturating_add(more);
+        let lease = if asked > budget.limit() {
+            Err(ExecError::MemoryLimit {
+                limit: budget.limit(),
+                attempted: asked,
+            })
+        } else {
+            budget.lease(more)
+        };
+        match lease {
+            Ok(lease) if kept => {
+                bytes += more;
+                held.push(lease);
+            }
+            Ok(lease) => tokens.push(lease),
+            Err(error) => {
+                refused = Some(error);
+                return false;
+            }
+        }
+        free = free + more - wanted;
+        true
+    });
+    match refused {
+        Some(error) => Err(error),
+        None => Ok(Parsed {
+            query: parsed?,
+            bytes,
+            _held: held,
+        }),
+    }
+}
+
 /// Execute and atomically commit a single query.
 pub fn execute(
     db: &Database,
@@ -1672,17 +1739,11 @@ pub fn execute_with_limits(
     params: &BTreeMap<String, Value>,
     limits: ExecutionLimits,
 ) -> Result<QueryOutput, ExecError> {
-    if query.len() > limits.memory_bytes {
-        return Err(ExecError::MemoryLimit {
-            limit: limits.memory_bytes,
-            attempted: query.len(),
-        });
-    }
     // Preserve syntax-error precedence over catalog loading for this API.
     let source_bytes = query.len();
-    let query = parse(query)?;
+    let parsed = parse_admitted(query, &Budget::new(limits, None))?;
     let mut transaction = QueryTransaction::begin_with_limits(db, limits)?.autocommit();
-    let output = transaction.run_parsed(&query, params, source_bytes)?;
+    let output = transaction.run_parsed(&parsed.query, params, source_bytes)?;
     transaction.commit()?;
     Ok(output)
 }

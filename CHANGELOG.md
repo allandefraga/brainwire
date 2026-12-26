@@ -8,6 +8,11 @@
   a larger limit than before, except that `min` and `max` now count the value they hold, and
   several (`string.join`, `toJSON`, `||`, the regular expression functions) need less. See
   [large values](docs/query-allocation-guards.md#large-values).
+- **A long query text is charged like the rest of its statement.** Its tokens and its tree take their
+  place in `memory.query` before they are built, and a text may have `server.max_query_text` bytes
+  (16 MiB by default; parameters do not count). Many clients with very long texts now wait their turn
+  or are refused, and the server stays up. See
+  [long query texts](docs/query-allocation-guards.md#long-query-texts).
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of

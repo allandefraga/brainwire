@@ -111,22 +111,32 @@ pub(super) fn is_admin(access: &AccessContext) -> bool {
     }
 }
 
-/// Does `query` call `db.bulk.publish`? Publishing takes the database exclusively, so the
-/// engine ends the caller's transaction (which keeps the database open) before running it.
-pub(super) fn ends_transaction(query: &str) -> bool {
-    query.contains("db.bulk.publish")
-        && brainwire_cypher::parse(query).is_ok_and(|parsed| {
-            parsed
-                .clauses
-                .iter()
-                .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
-        })
+/// Whether `query` may call one of these procedures. Only gates the parse; the syntax tree
+/// decides.
+pub(super) fn may_call(query: &str) -> bool {
+    [
+        "dbms.vgraph.",
+        "db.hybrid.",
+        "dbms.housekeeping.",
+        "db.bulk.",
+    ]
+    .iter()
+    .any(|prefix| query.contains(prefix))
 }
 
-/// `None` when `query` calls none of these procedures; otherwise its result. `graph` is the
+/// Does `parsed` call `db.bulk.publish`? Publishing takes the database exclusively, so the
+/// engine ends the caller's transaction (which keeps the database open) before running it.
+pub(super) fn ends_transaction(parsed: &brainwire_cypher::ast::Query) -> bool {
+    parsed
+        .clauses
+        .iter()
+        .any(|c| matches!(c, Clause::Call { name, .. } if name == "db.bulk.publish"))
+}
+
+/// `None` when `parsed` calls none of these procedures; otherwise its result. `graph` is the
 /// session's database (`db.hybrid.*` act on it).
 pub(super) fn call(
-    query: &str,
+    parsed: &brainwire_cypher::ast::Query,
     params: &BTreeMap<String, Value>,
     access: &AccessContext,
     // The transaction reads under visibility: it acts for a caller, never as an admin.
@@ -136,15 +146,6 @@ pub(super) fn call(
     databases: &Databases,
     graph: &str,
 ) -> Option<Result<QueryResult, EngineError>> {
-    // Only gates the parse; the syntax tree decides.
-    if !query.contains("dbms.vgraph.")
-        && !query.contains("db.hybrid.")
-        && !query.contains("dbms.housekeeping.")
-        && !query.contains("db.bulk.")
-    {
-        return None;
-    }
-    let parsed = brainwire_cypher::parse(query).ok()?;
     let clauses = || {
         parsed
             .clauses
@@ -164,7 +165,7 @@ pub(super) fn call(
         return Some(Err(forbidden()));
     }
     Some(run(
-        &parsed, name, columns, params, access, write, databases, graph,
+        parsed, name, columns, params, access, write, databases, graph,
     ))
 }
 

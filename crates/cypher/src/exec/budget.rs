@@ -87,6 +87,8 @@ struct Heavy {
 /// Results of earlier RUNs that a transaction may hold while it waits for a slot: 1/1024 of the
 /// pool, so 64 of them leave the two that run 15/16 of it.
 const IDLE_SHARE: usize = 1024;
+/// The parsed text such a transaction may hold beside: with more, it runs once.
+const TREE_SHARE: usize = 64;
 /// The RUN runs once: a write, a later RUN of a transaction that may write, or a row went out.
 const ONCE: u8 = 0;
 /// It may still start again from nothing.
@@ -587,8 +589,9 @@ impl Reservation {
             turn: Arc::clone(&self.turn),
         }))
     }
-    /// A RUN begins. `text`: it may start again from nothing, and this names the query.
-    pub(super) fn begin_run(&self, text: Option<u64>, end: Option<Instant>) {
+    /// A RUN begins. `text`: it may start again from nothing, and this names the query. `tree`:
+    /// what its parsed text holds, which starting again does not give back.
+    pub(super) fn begin_run(&self, text: Option<u64>, end: Option<Instant>, tree: usize) {
         let turn = &self.turn;
         turn.waited.store(0, Ordering::Relaxed);
         turn.paused.store(0, Ordering::Relaxed);
@@ -601,7 +604,9 @@ impl Reservation {
         }
         let again = text.is_some()
             && self.pool.patience().is_some()
-            && turn.bytes.load(Ordering::Relaxed) <= self.pool.limit / IDLE_SHARE;
+            && turn.bytes.load(Ordering::Relaxed).saturating_sub(tree)
+                <= self.pool.limit / IDLE_SHARE
+            && tree <= self.pool.limit / TREE_SHARE;
         turn.again
             .store(if again { MAY_AGAIN } else { ONCE }, Ordering::Release);
     }
@@ -1639,6 +1644,10 @@ impl ExternalQueryBudget {
     }
     pub fn charge(&self, bytes: usize) -> Result<(), ExecError> {
         self.budget.charge(bytes)
+    }
+    /// [`super::QueryTransaction::parse`] under this budget.
+    pub fn parse(&self, text: &str) -> Result<super::Parsed, ExecError> {
+        super::parse_admitted(text, &self.budget)
     }
     pub fn check(&self) -> Result<(), ExecError> {
         if self.budget.cancelled() {
@@ -2914,7 +2923,7 @@ mod tests {
         pool.set_admission_wait(Duration::from_secs(30));
         let (other, read) = (patient(&pool, None), patient(&pool, None));
         let own = read.reservation.as_deref().unwrap();
-        own.begin_run(Some(7), None);
+        own.begin_run(Some(7), None, 0);
         other.charge(70).unwrap();
         read.charge(15).unwrap();
         std::thread::scope(|scope| {
@@ -2957,7 +2966,7 @@ mod tests {
         let reads = [0; HEAVY_SLOTS + 1].map(|_| patient(&pool, None));
         for read in &reads {
             let own = read.reservation.as_deref().unwrap();
-            own.begin_run(Some(7), None);
+            own.begin_run(Some(7), None, 0);
             read.charge(10).unwrap();
         }
         let (last, first) = reads.split_last().unwrap();
@@ -2979,20 +2988,20 @@ mod tests {
         let heavy = [0; HEAVY_SLOTS].map(|_| patient(&pool, None));
         for read in &heavy {
             let own = read.reservation.as_deref().unwrap();
-            own.begin_run(Some(7), None);
+            own.begin_run(Some(7), None, 0);
             read.spilled().unwrap();
         }
         let open = Reservation::new(Arc::clone(&pool));
         let gone = Arc::new(AtomicBool::new(false));
         open.watch_client(Arc::clone(&gone));
-        open.begin_run(Some(8), None);
+        open.begin_run(Some(8), None, 0);
         open.grow_to(10).unwrap();
         open.end_run(true).unwrap();
         // It keeps that until its owner says the result is gone.
-        open.begin_run(Some(7), None);
+        open.begin_run(Some(7), None, 0);
         assert_eq!(pool.usage().reserved_bytes, 10);
         open.release_kept();
-        open.begin_run(Some(7), None);
+        open.begin_run(Some(7), None, 0);
         assert_eq!(pool.usage().reserved_bytes, 0);
         let wait = || open.wait_turn(Instant::now() + Duration::from_secs(30), &|| false);
         std::thread::scope(|scope| {
@@ -3004,7 +3013,7 @@ mod tests {
         assert_eq!(pool.usage().waiting, 0);
         // A result of an earlier RUN that the client still reads: this one runs once.
         let result = open.reserve_output(10, 100).unwrap();
-        open.begin_run(Some(7), None);
+        open.begin_run(Some(7), None, 0);
         wait().unwrap();
         assert!(!open.start_again(Instant::now() + Duration::from_secs(30)));
         drop(result);
@@ -3017,14 +3026,14 @@ mod tests {
         let heavy = [0; HEAVY_SLOTS].map(|_| patient(&pool, None));
         for read in &heavy {
             let own = read.reservation.as_deref().unwrap();
-            own.begin_run(Some(7), None);
+            own.begin_run(Some(7), None, 0);
             read.spilled().unwrap();
         }
         let slow = patient(&pool, None);
         slow.charge(90).unwrap();
         let light = patient(&pool, None);
         let own = light.reservation.as_deref().unwrap();
-        own.begin_run(Some(8), None);
+        own.begin_run(Some(8), None, 0);
         light.charge(5).unwrap();
         std::thread::scope(|scope| {
             let next = patient(&pool, None);
@@ -3050,7 +3059,7 @@ mod tests {
                 .reservation
                 .as_deref()
                 .unwrap()
-                .begin_run(Some(7), None);
+                .begin_run(Some(7), None, 0);
             budget.charge(12).unwrap();
         }
         std::thread::scope(|scope| {
@@ -3073,7 +3082,7 @@ mod tests {
         let started = Instant::now();
         let late = patient(&pool, None);
         let own = late.reservation.as_deref().unwrap();
-        own.begin_run(None, Some(started + Duration::from_millis(50)));
+        own.begin_run(None, Some(started + Duration::from_millis(50)), 0);
         assert!(late.charge(60).is_err());
         let left = patient(&pool, None);
         left.reservation

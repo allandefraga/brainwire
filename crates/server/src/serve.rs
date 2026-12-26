@@ -100,6 +100,9 @@ pub fn run(
         if let Err(e) = disk_reserve::keep(data_dir, free_bytes()) {
             eprintln!("warning: cannot keep the disk reserve: {e}");
         }
+        brainwire_cypher::limit_query_text(
+            usize::try_from(loaded.config.server.max_query_text.0).unwrap_or(usize::MAX),
+        );
         if loaded.config.server.query_spill_mib > 0 {
             brainwire_cypher::configure_spill(
                 loaded.config.server.data_dir.join(".spill").join("query"),

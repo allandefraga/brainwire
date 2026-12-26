@@ -151,9 +151,25 @@ slices, `list.*`, `collect`, `min` and `max`) charge the value **before** they a
 back what they charged beyond it when they return. A statement that asks for more than its limit is
 refused with nothing built, so many of them at once cannot pass the memory of the container.
 
+## Long query texts
+
+A text becomes a tree of up to some 200 times its length, so the parser asks for its memory too, in
+the same `memory.query`, before it reads the tokens and before it builds the tree. The tree is held
+until the statement ends. A text of a few hundred words asks for nothing.
+
+| Text | Answer |
+| --- | --- |
+| Longer than `server.max_query_text` (16 MiB by default) | `Neo.ClientError.Statement.SyntaxError`: it never runs, so drivers do not repeat it |
+| Its tree does not fit the limit of one statement | `Neo.ClientError.Statement.MemoryLimitExceeded`, not repeated either |
+| It fits, but other statements hold the memory now | It waits, then `Neo.TransientError.General.MemoryPressure`, which drivers repeat |
+
+Send values as parameters (`UNWIND $rows AS row`), not as text: a parameter takes a tenth of the
+memory, and the plan is the same for every batch. A path written out with thousands of hops takes
+the square of its length.
+
 ## Remaining boundaries
 
-Parser/transport allocations, allocator overhead, individual storage decoding,
+Transport allocations, allocator overhead, individual storage decoding,
 RocksDB commit internals and all final-response serialization are not fully
 reserved before allocation. One operation can overshoot before a check. Eager
 operators remain conservative rather than refunding every temporary allocation.

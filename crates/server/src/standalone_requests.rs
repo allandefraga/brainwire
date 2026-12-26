@@ -79,22 +79,9 @@ pub(super) fn ledger_error(failure: LedgerError) -> EngineError {
 /// Only an isolated procedure call is accepted. Never classify request text by
 /// substring: comments, literals and other branches must not select this path.
 pub(super) fn status_query(
-    query: &str,
+    parsed: &brainwire_cypher::ast::Query,
     params: &BTreeMap<String, Value>,
-    memory_limit: usize,
 ) -> Result<Option<String>, EngineError> {
-    if query.len() > memory_limit {
-        return Err(super::execution_error(
-            brainwire_cypher::ExecError::MemoryLimit {
-                limit: memory_limit,
-                attempted: query.len(),
-            },
-        ));
-    }
-    let parsed = match brainwire_cypher::parse(query) {
-        Ok(query) => query,
-        Err(_) => return Ok(None),
-    };
     let has_status = parsed
         .clauses
         .iter()
@@ -200,15 +187,21 @@ pub(super) fn status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn status_query(
+        query: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Option<String>, EngineError> {
+        super::status_query(&brainwire_cypher::parse(query).unwrap(), params)
+    }
     #[test]
     fn status_is_ast_only_and_rejects_composition_before_other_effects() {
         let params = BTreeMap::from([("seed".into(), Value::Str("event-1".into()))]);
         assert_eq!(
-            status_query("CALL db.requestStatus($seed)", &params, usize::MAX).unwrap(),
+            status_query("CALL db.requestStatus($seed)", &params).unwrap(),
             Some("event-1".into())
         );
         assert_eq!(
-            status_query("RETURN 'CALL db.requestStatus($seed)'", &params, usize::MAX).unwrap(),
+            status_query("RETURN 'CALL db.requestStatus($seed)'", &params).unwrap(),
             None
         );
         for query in [
@@ -217,7 +210,7 @@ mod tests {
             "RETURN 1 UNION CALL db.requestStatus($seed)",
             "CALL db.requestStatus($seed) YIELD status RETURN status",
         ] {
-            assert!(status_query(query, &params, usize::MAX).is_err(), "{query}");
+            assert!(status_query(query, &params).is_err(), "{query}");
         }
     }
     #[test]
@@ -229,18 +222,10 @@ mod tests {
             "é".to_owned(),
         ] {
             let params = BTreeMap::from([("seed".into(), Value::Str(seed))]);
-            let error = status_query("CALL db.requestStatus($seed)", &params, usize::MAX)
+            let error = status_query("CALL db.requestStatus($seed)", &params)
                 .expect_err("invalid seed must be rejected before it is cloned");
             assert_eq!(error.code, "Neo.ClientError.Request.Invalid");
         }
-    }
-
-    #[test]
-    fn status_parser_refuses_source_before_building_an_ast() {
-        let failure =
-            status_query(&"invalid source ".repeat(1000), &BTreeMap::new(), 1024).unwrap_err();
-        assert_eq!(failure.code, brainwire_bolt::session::MEMORY_LIMIT);
-        assert!(failure.message.contains("reason=statement_limit"));
     }
 
     #[test]

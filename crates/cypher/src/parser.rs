@@ -30,10 +30,12 @@
 //! derived `Drop`) into a stack overflow; the tokenizer itself never recurses
 //! regardless of input length (see `lexer`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use brainwire_core::value::Value;
 
 use crate::ast::*;
-use crate::lexer::{tokenize, Spanned, Tok};
+use crate::lexer::{tokenize_within, Spanned, Tok};
 
 mod subquery;
 pub use subquery::MAX_SUBQUERY_NESTING;
@@ -79,6 +81,23 @@ fn split_chain(chain: Expr) -> Expr {
         .expect("a chain has a comparison")
 }
 
+/// Joins expressions in their order into a tree as shallow as it can be: a chain of thousands
+/// would recurse as deep.
+fn join(mut exprs: Vec<Expr>, by: fn(Box<Expr>, Box<Expr>) -> Expr) -> Option<Expr> {
+    while exprs.len() > 1 {
+        let mut pairs = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut rest = exprs.into_iter();
+        while let Some(a) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(b) => by(Box::new(a), Box::new(b)),
+                None => a,
+            });
+        }
+        exprs = pairs;
+    }
+    exprs.pop()
+}
+
 struct ParsedExpr {
     expr: Expr,
     depth: usize,
@@ -97,11 +116,68 @@ pub struct ParseError {
     pub offset: usize,
 }
 
+/// Asked for memory before the parser takes it: how many bytes, and whether the finished query
+/// keeps them. `false` stops the parse.
+pub(crate) type Room<'r> = &'r mut dyn FnMut(usize, bool) -> bool;
+
+pub(crate) fn ask(
+    room: Room<'_>,
+    bytes: usize,
+    kept: bool,
+    offset: usize,
+) -> Result<(), ParseError> {
+    if room(bytes, kept) {
+        return Ok(());
+    }
+    Err(ParseError {
+        message: "the query text needs more memory than there is".into(),
+        offset,
+    })
+}
+
+/// Longest query text by default. Values belong in parameters, which have limits of their own;
+/// a text of this length written by hand or by a program is a mistake or an attack.
+pub const DEFAULT_TEXT_BYTES: usize = 16 << 20;
+static TEXT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_TEXT_BYTES);
+
+/// Sets the longest query text this process parses.
+pub fn limit_query_text(bytes: usize) {
+    TEXT_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// What the tree and the plan made of it take per token, at most: a list of one-digit numbers,
+/// `tests/parse_memory.rs`.
+const TREE_BYTES: usize = 256;
+/// What the plan takes on top of that for each clause and each node of a pattern, and for each
+/// part of a UNION and each subquery.
+const STEP_BYTES: usize = 768;
+const PART_BYTES: usize = 3 << 10;
+
 /// Parses one Cypher query into a [`Query`]. Never panics: any input that is
 /// not valid comes back as `Err` with the byte offset where parsing stopped.
 pub fn parse(query: &str) -> Result<Query, ParseError> {
-    let toks = tokenize(query)?;
+    parse_within(query, &mut |_, _| true)
+}
+
+/// [`parse`] that asks `room` before it takes memory: a text makes a tree of up to some 200 times
+/// its length.
+pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseError> {
+    let longest = TEXT_BYTES.load(Ordering::Relaxed);
+    if query.len() > longest {
+        return Err(ParseError {
+            message: format!(
+                "the query text has {} bytes and may have {longest} \
+                 (server.max_query_text): send the values as parameters",
+                query.len()
+            ),
+            offset: 0,
+        });
+    }
+    let toks = tokenize_within(query, room)?;
+    let tree = toks.len() * TREE_BYTES + 2 * query.len();
+    ask(room, tree, true, 0)?;
     let mut p = Parser {
+        room,
         src: query,
         toks,
         pos: 0,
@@ -131,6 +207,7 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
 }
 
 struct Parser<'a> {
+    room: Room<'a>,
     src: &'a str,
     toks: Vec<Spanned>,
     pos: usize,
@@ -297,12 +374,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_part(&mut self) -> Result<Vec<Clause>, ParseError> {
+        let at = self.current_span().0;
+        ask(self.room, PART_BYTES, true, at)?;
         let mut clauses = Vec::new();
         while !self.is_eof()
             && !self.check(&Tok::Semicolon)
             && !self.check_keyword("UNION")
             && !(self.subqueries > 0 && self.check(&Tok::RBrace))
         {
+            ask(self.room, STEP_BYTES, true, at)?;
             clauses.push(self.parse_clause()?);
         }
         if clauses.is_empty() {
@@ -382,23 +462,24 @@ impl<'a> Parser<'a> {
         let patterns = self.parse_patterns();
         let alts = std::mem::replace(&mut self.alts, outer).unwrap_or_default();
         let patterns = patterns?;
-        let mut where_ = if self.eat_keyword("WHERE") {
+        let where_ = if self.eat_keyword("WHERE") {
             Some(self.parse_expr()?)
         } else {
             None
         };
         // `(n:A|B)` is `(n) WHERE n:A OR n:B`; a node has one label, so this is exact.
-        for (var, labels) in alts {
-            let any = labels
+        let mut conjuncts = vec![];
+        for (var, labels) in alts.into_iter().rev() {
+            // The tree and the plan name the variable once for each.
+            ask(self.room, 2 * var.len() * labels.len(), true, 0)?;
+            let labels = labels
                 .into_iter()
                 .map(|l| Expr::HasLabels(Box::new(Expr::Var(var.clone())), vec![l]))
-                .reduce(|a, b| Expr::Or(Box::new(a), Box::new(b)))
-                .expect("at least two alternatives");
-            where_ = Some(match where_ {
-                Some(w) => Expr::And(Box::new(any), Box::new(w)),
-                None => any,
-            });
+                .collect();
+            conjuncts.extend(join(labels, Expr::Or));
         }
+        conjuncts.extend(where_);
+        let where_ = join(conjuncts, Expr::And);
         Ok(Clause::Match {
             optional,
             patterns,
@@ -407,12 +488,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_patterns(&mut self) -> Result<Vec<Pattern>, ParseError> {
-        let mut patterns = vec![self.parse_pattern()?];
-        while self.check(&Tok::Comma) {
+        let (mut patterns, mut hops) = (vec![], 0);
+        loop {
+            let at = self.current_span().0;
+            let pattern = self.parse_pattern()?;
+            // Each hop's step in the plan names the hops of the clause before it.
+            let before = hops * hops;
+            hops += pattern.hops.len();
+            let steps = (1 + pattern.hops.len()) * STEP_BYTES + 4 * (hops * hops - before);
+            ask(self.room, steps, true, at)?;
+            patterns.push(pattern);
+            if !self.check(&Tok::Comma) {
+                return Ok(patterns);
+            }
             self.advance();
-            patterns.push(self.parse_pattern()?);
         }
-        Ok(patterns)
     }
 
     fn parse_call(&mut self) -> Result<Clause, ParseError> {
@@ -1040,6 +1130,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        // A subquery in the item keeps texts of its own.
+        ask(self.room, end - start + 256, true, start)?;
         let text = self.src[start..end].trim().to_string();
         Ok(ReturnItem { expr, alias, text })
     }
@@ -1993,6 +2085,10 @@ const EXPECTED_CLAUSE: &str =
     "expected a clause (MATCH, OPTIONAL MATCH, MERGE, CREATE, SET, REMOVE, DELETE, UNWIND, WITH, CALL, SHOW INDEXES or RETURN)";
 
 fn tok_desc(t: &Tok) -> String {
+    let short = |s: &str| match s.char_indices().nth(100) {
+        None => s.to_owned(),
+        Some((end, _)) => format!("{}...", &s[..end]),
+    };
     match t {
         Tok::LParen => "'('".to_string(),
         Tok::RParen => "')'".to_string(),
@@ -2023,12 +2119,12 @@ fn tok_desc(t: &Tok) -> String {
         Tok::Ge => "'>='".to_string(),
         Tok::Arrow => "'->'".to_string(),
         Tok::LArrow => "'<-'".to_string(),
-        Tok::Ident(s) => format!("identifier '{s}'"),
-        Tok::QuotedIdent(s) => format!("identifier `{s}`"),
+        Tok::Ident(s) => format!("identifier '{}'", short(s)),
+        Tok::QuotedIdent(s) => format!("identifier `{}`", short(s)),
         Tok::Int(n) => format!("integer {n}"),
         Tok::MinIntMagnitude => "integer magnitude 9223372036854775808".into(),
         Tok::Float(f) => format!("float {f}"),
-        Tok::Str(s) => format!("string {s:?}"),
+        Tok::Str(s) => format!("string {:?}", short(s)),
         Tok::Eof => "end of input".to_string(),
     }
 }

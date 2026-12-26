@@ -212,6 +212,7 @@ run one instance; extra pods are not automatic replicas.
 | `server.query_timeout_ms` | 30,000 ms cooperative query execution deadline; in `CALL { } IN TRANSACTIONS`, of each batch |
 | `server.admission_wait_ms` | 900,000 ms a query may wait for memory before it is refused; 0 refuses at once |
 | `server.max_message` | 256 MiB assembled payload per request |
+| `server.max_query_text` | 16 MiB of query text per statement. Parameters do not count. See [long query texts](query-allocation-guards.md#long-query-texts) |
 | `server.max_decoded_message` | 256 MiB accounted owned decoded storage per request |
 | `memory.ingress` | Shared admission of accounted Bolt request storage across connections. TLS buffers use additional memory. |
 | `memory.query` | Shared query reservation pool plus per-RUN accounting |

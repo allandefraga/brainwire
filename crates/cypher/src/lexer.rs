@@ -15,7 +15,7 @@
 //! by `(`). A backtick-quoted identifier is never a keyword, whatever text it
 //! holds, so it gets its own token kind (`QuotedIdent`).
 
-use crate::parser::ParseError;
+use crate::parser::{ask, ParseError, Room};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Tok {
@@ -75,14 +75,26 @@ pub(crate) struct Spanned {
 
 /// Scans `src` into a flat token stream, always ending with one `Tok::Eof`.
 pub(crate) fn tokenize(src: &str) -> Result<Vec<Spanned>, ParseError> {
+    tokenize_within(src, &mut |_, _| true)
+}
+
+/// [`tokenize`] that asks `room` before it takes memory; see `parser::parse_within`.
+pub(crate) fn tokenize_within(src: &str, room: Room<'_>) -> Result<Vec<Spanned>, ParseError> {
+    // Names and strings are copies of the text.
+    ask(room, src.len(), false, 0)?;
     let mut lx = Lexer {
         src,
         iter: src.char_indices().peekable(),
     };
-    let mut out = Vec::new();
+    let mut out: Vec<Spanned> = Vec::new();
     loop {
         lx.skip_trivia();
         let start = lx.offset();
+        if out.len() == out.capacity() {
+            let more = out.capacity().max(64);
+            ask(room, more * std::mem::size_of::<Spanned>(), false, start)?;
+            out.reserve_exact(more);
+        }
         let Some((_, c)) = lx.peek() else {
             out.push(Spanned {
                 tok: Tok::Eof,
