@@ -4,15 +4,16 @@ use brainwire_replication::network::{
 };
 use brainwire_replication::{Application, BasicNode, Command, Raft, Reply, Storage};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-use std::{
-    collections::BTreeMap, path::Path, process::Command as Process, sync::Arc, time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
+mod certs;
+use certs::{certificates, files};
+
 struct App;
 impl Application for App {
     fn apply(&self, _: &Command) -> Result<Reply, String> {
@@ -154,92 +155,6 @@ impl Drop for Fixture {
                 });
             }
         }
-    }
-}
-fn files(path: &Path, stem: &str) -> TlsFiles {
-    TlsFiles {
-        cert: path.join(format!("{stem}.crt")),
-        key: path.join(format!("{stem}.key")),
-        ca: path.join("ca.crt"),
-    }
-}
-fn openssl(path: &Path, args: &[&str]) {
-    let result = Process::new("openssl")
-        .current_dir(path)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "openssl failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-}
-fn certificates(path: &Path) {
-    std::fs::write(path.join("ca.cnf"), "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=synthetic-private-ca\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n").unwrap();
-    openssl(
-        path,
-        &[
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-keyout",
-            "ca.key",
-            "-out",
-            "ca.crt",
-            "-config",
-            "ca.cnf",
-            "-extensions",
-            "v3_ca",
-        ],
-    );
-    for (stem, san) in [
-        ("leaf", "IP:127.0.0.1,DNS:localhost"),
-        ("wrong", "DNS:wrong.example"),
-    ] {
-        std::fs::write(path.join(format!("{stem}.cnf")), format!("[leaf]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\nsubjectAltName={san}\n")).unwrap();
-        openssl(
-            path,
-            &[
-                "req",
-                "-new",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-subj",
-                "/CN=synthetic-peer",
-                "-keyout",
-                &format!("{stem}.key"),
-                "-out",
-                &format!("{stem}.csr"),
-            ],
-        );
-        openssl(
-            path,
-            &[
-                "x509",
-                "-req",
-                "-days",
-                "1",
-                "-in",
-                &format!("{stem}.csr"),
-                "-CA",
-                "ca.crt",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-out",
-                &format!("{stem}.crt"),
-                "-extfile",
-                &format!("{stem}.cnf"),
-                "-extensions",
-                "leaf",
-            ],
-        );
     }
 }
 async fn closed(mut stream: TcpStream) {

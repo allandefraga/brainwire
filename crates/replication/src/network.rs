@@ -81,7 +81,7 @@ pub struct TransportSettings {
     token: String,
     token_digest: [u8; 32],
     peer_verifier: Option<Arc<rustls::client::WebPkiServerVerifier>>,
-    tls: Option<(Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>)>,
+    tls: Option<TlsConfigs>,
 }
 impl std::fmt::Debug for TransportSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -94,7 +94,7 @@ impl std::fmt::Debug for TransportSettings {
     }
 }
 
-fn endpoint(address: &str) -> Result<(String, String, bool), TransportError> {
+pub(crate) fn endpoint(address: &str) -> Result<(String, String, bool), TransportError> {
     if let Ok(socket) = address.parse::<SocketAddr>() {
         if socket.port() == 0 {
             return Err(TransportError::Configuration("peer port must be nonzero"));
@@ -140,9 +140,9 @@ fn endpoint(address: &str) -> Result<(String, String, bool), TransportError> {
     Ok((format!("{host}:{port}"), host, loopback))
 }
 
-fn tls_configs(
-    files: &TlsFiles,
-) -> Result<(Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>), TransportError> {
+pub(crate) type TlsConfigs = (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>);
+
+pub(crate) fn tls_configs(files: &TlsFiles) -> Result<TlsConfigs, TransportError> {
     let load = |path: &Path| {
         std::fs::File::open(path)
             .map(BufReader::new)
@@ -191,7 +191,7 @@ fn tls_configs(
     Ok((Arc::new(client), Arc::new(server)))
 }
 
-fn peer_verifier(
+pub(crate) fn peer_verifier(
     files: &TlsFiles,
 ) -> Result<Arc<rustls::client::WebPkiServerVerifier>, TransportError> {
     let mut roots = rustls::RootCertStore::empty();
@@ -210,6 +210,77 @@ fn peer_verifier(
     )
     .build()
     .map_err(|_| TransportError::Configuration("invalid peer trust store"))
+}
+
+/// The shared secret of a token file that only its owner, or a secret group, can read.
+pub(crate) fn read_token(token_file: &Path) -> Result<String, TransportError> {
+    let metadata = std::fs::metadata(token_file)
+        .map_err(|_| TransportError::Configuration("token file unavailable"))?;
+    if !metadata.is_file() || metadata.len() > 258 {
+        return Err(TransportError::Configuration(
+            "invalid token file length/type",
+        ));
+    }
+    let file = std::fs::File::open(token_file)
+        .map_err(|_| TransportError::Configuration("token file unavailable"))?;
+    let opened_metadata = file
+        .metadata()
+        .map_err(|_| TransportError::Configuration("token file unavailable"))?;
+    if !opened_metadata.is_file() || opened_metadata.len() > 258 {
+        return Err(TransportError::Configuration(
+            "invalid token file length/type",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Check the opened file, including projected-secret symlink targets.
+        if !matches!(
+            opened_metadata.permissions().mode() & 0o7777,
+            0o400 | 0o600 | 0o440 | 0o640
+        ) {
+            return Err(TransportError::Configuration(
+                "peer token file must use mode 0400, 0600, 0440 or 0640",
+            ));
+        }
+    }
+    let mut token = String::new();
+    file.take(259)
+        .read_to_string(&mut token)
+        .map_err(|_| TransportError::Configuration("invalid token file"))?;
+    if token.len() > 258 {
+        return Err(TransportError::Configuration("invalid token file length"));
+    }
+    let token = token.trim_end_matches(['\r', '\n']).to_owned();
+    if !(32..=256).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_+/=".contains(&b))
+    {
+        return Err(TransportError::Configuration(
+            "token must contain 32..256 ASCII token characters",
+        ));
+    }
+    Ok(token)
+}
+
+/// The client certificate also names the host this peer is configured with: one signed by the
+/// same authority for another machine is not enough.
+pub(crate) fn verify_name(
+    verifier: &rustls::client::WebPkiServerVerifier,
+    certificates: Option<&[CertificateDer<'_>]>,
+    host: String,
+) -> Result<(), TransportError> {
+    use rustls::client::danger::ServerCertVerifier;
+    let (leaf, chain) = certificates
+        .and_then(|certs| certs.split_first())
+        .ok_or(TransportError::Tls)?;
+    let name = ServerName::try_from(host).map_err(|_| TransportError::Tls)?;
+    let now = rustls::pki_types::UnixTime::now();
+    verifier
+        .verify_server_cert(leaf, chain, &name, &[], now)
+        .map_err(|_| TransportError::Tls)?;
+    Ok(())
 }
 
 impl TransportSettings {
@@ -233,53 +304,7 @@ impl TransportSettings {
                 "exactly three members including this node are required",
             ));
         }
-        let metadata = std::fs::metadata(token_file)
-            .map_err(|_| TransportError::Configuration("token file unavailable"))?;
-        if !metadata.is_file() || metadata.len() > 258 {
-            return Err(TransportError::Configuration(
-                "invalid token file length/type",
-            ));
-        }
-        let file = std::fs::File::open(token_file)
-            .map_err(|_| TransportError::Configuration("token file unavailable"))?;
-        let opened_metadata = file
-            .metadata()
-            .map_err(|_| TransportError::Configuration("token file unavailable"))?;
-        if !opened_metadata.is_file() || opened_metadata.len() > 258 {
-            return Err(TransportError::Configuration(
-                "invalid token file length/type",
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Check the opened file, including projected-secret symlink targets.
-            if !matches!(
-                opened_metadata.permissions().mode() & 0o7777,
-                0o400 | 0o600 | 0o440 | 0o640
-            ) {
-                return Err(TransportError::Configuration(
-                    "peer token file must use mode 0400, 0600, 0440 or 0640",
-                ));
-            }
-        }
-        let mut token = String::new();
-        file.take(259)
-            .read_to_string(&mut token)
-            .map_err(|_| TransportError::Configuration("invalid token file"))?;
-        if token.len() > 258 {
-            return Err(TransportError::Configuration("invalid token file length"));
-        }
-        let token = token.trim_end_matches(['\r', '\n']).to_owned();
-        if !(32..=256).contains(&token.len())
-            || !token
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_+/=".contains(&b))
-        {
-            return Err(TransportError::Configuration(
-                "token must contain 32..256 ASCII token characters",
-            ));
-        }
+        let token = read_token(token_file)?;
         let mut normalized = BTreeMap::new();
         let mut addresses = BTreeSet::new();
         for (id, node) in peers {
@@ -454,9 +479,9 @@ fn encode<T: Serialize>(
     }
     Ok(writer.bytes)
 }
-trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait PeerStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> PeerStream for T {}
-type Stream = Box<dyn PeerStream>;
+pub(crate) type Stream = Box<dyn PeerStream>;
 async fn read_frame(stream: &mut Stream) -> Result<Vec<u8>, TransportError> {
     let count = stream
         .read_u32()
@@ -497,7 +522,10 @@ async fn next_frame(
     .await
     .map_err(|_| TransportError::Timeout)?
 }
-async fn read_body(stream: &mut Stream, count: usize) -> Result<Vec<u8>, TransportError> {
+pub(crate) async fn read_body(
+    stream: &mut Stream,
+    count: usize,
+) -> Result<Vec<u8>, TransportError> {
     Ok(read_body_accounted(stream, count, None).await?.bytes)
 }
 async fn read_body_accounted(
@@ -570,13 +598,19 @@ async fn outgoing(settings: &TransportSettings, target: u64) -> Result<Stream, T
         .peers
         .get(&target)
         .ok_or(TransportError::Authentication)?;
-    let (_, host, loopback) = endpoint(&peer.addr)?;
-    let addresses = tokio::net::lookup_host(&peer.addr)
+    connect(&peer.addr, settings.tls.as_ref()).await
+}
+pub(crate) async fn connect(
+    address: &str,
+    tls: Option<&TlsConfigs>,
+) -> Result<Stream, TransportError> {
+    let (_, host, loopback) = endpoint(address)?;
+    let addresses = tokio::net::lookup_host(address)
         .await
         .map_err(|_| TransportError::Unreachable)?
         .collect::<Vec<_>>();
     if addresses.is_empty()
-        || (settings.tls.is_none()
+        || (tls.is_none()
             && (!loopback || addresses.iter().any(|address| !address.ip().is_loopback())))
     {
         return Err(TransportError::Authentication);
@@ -592,7 +626,7 @@ async fn outgoing(settings: &TransportSettings, target: u64) -> Result<Stream, T
     stream
         .set_nodelay(true)
         .map_err(|_| TransportError::Unreachable)?;
-    if let Some((client, _)) = &settings.tls {
+    if let Some((client, _)) = tls {
         let name = ServerName::try_from(host).map_err(|_| TransportError::Tls)?;
         let tls = TlsConnector::from(client.clone())
             .connect(name, stream)
@@ -932,7 +966,27 @@ async fn dispatch(
     }
 }
 
-async fn accept_peer(listener: &TcpListener) -> Result<Option<TcpStream>, TransportError> {
+pub(crate) type Certificates = Option<Vec<CertificateDer<'static>>>;
+
+/// The stream after its TLS handshake, if TLS is on, and what the client proved with it.
+pub(crate) async fn accept_tls(
+    stream: TcpStream,
+    tls: Option<&TlsConfigs>,
+) -> Result<(Stream, Certificates), TransportError> {
+    let Some((_, server)) = tls else {
+        return Ok((Box::new(stream), None));
+    };
+    let tls = TlsAcceptor::from(server.clone())
+        .accept(stream)
+        .await
+        .map_err(|_| TransportError::Tls)?;
+    let certificates = tls.get_ref().1.peer_certificates().map(<[_]>::to_vec);
+    Ok((Box::new(tls), certificates))
+}
+
+pub(crate) async fn accept_peer(
+    listener: &TcpListener,
+) -> Result<Option<TcpStream>, TransportError> {
     let (stream, _) = listener
         .accept()
         .await
@@ -974,7 +1028,7 @@ pub async fn serve(
                 tasks.spawn(async move {
                     let _permit = permit;
                     let _: Result<(), TransportError> = async {
-                        let (mut stream, certificates): (Stream, _) = tokio::time::timeout(RPC_DEADLINE, async { if let Some((_, server)) = &settings.tls { let tls = TlsAcceptor::from(server.clone()).accept(stream).await.map_err(|_| TransportError::Tls)?; let certificates = tls.get_ref().1.peer_certificates().map(|c| c.to_vec()); Ok::<_, TransportError>((Box::new(tls) as Stream, certificates)) } else { Ok((Box::new(stream) as Stream, None)) } }).await.map_err(|_| TransportError::Timeout)??;
+                        let (mut stream, certificates) = tokio::time::timeout(RPC_DEADLINE, accept_tls(stream, settings.tls.as_ref())).await.map_err(|_| TransportError::Timeout)??;
                         // The first request must arrive within the RPC deadline; once a
                         // peer has authenticated, the connection stays open for reuse.
                         let (mut wait, mut sender) = (RPC_DEADLINE, None);
@@ -984,12 +1038,8 @@ pub async fn serve(
                                 let envelope: Envelope<'_> = serde_json::from_slice(&body.bytes).map_err(|_| TransportError::Protocol)?;
                                 settings.authenticate(&envelope, sender)?;
                                 if let Some(verifier) = &settings.peer_verifier {
-                                    use rustls::client::danger::ServerCertVerifier;
-                                    let certs = certificates.as_ref().ok_or(TransportError::Tls)?;
-                                    let (leaf, chain) = certs.split_first().ok_or(TransportError::Tls)?;
                                     let (_, host, _) = endpoint(&settings.peers[&envelope.sender].addr)?;
-                                    let name = ServerName::try_from(host).map_err(|_| TransportError::Tls)?;
-                                    verifier.verify_server_cert(leaf, chain, &name, &[], rustls::pki_types::UnixTime::now()).map_err(|_| TransportError::Tls)?;
+                                    verify_name(verifier, certificates.as_deref(), host)?;
                                 }
                                 // Pin the authenticated sender for this connection.
                                 sender = Some(envelope.sender);
