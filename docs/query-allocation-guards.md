@@ -167,6 +167,10 @@ Send values as parameters (`UNWIND $rows AS row`), not as text: a parameter take
 memory, and the plan is the same for every batch. A path written out with thousands of hops takes
 the square of its length.
 
+A text of more than 8 KB is weighed first, so one that can never fit is refused at once. Long texts
+take turns: each waits until all it needs is free while it holds nothing, and together their trees
+take at most half of `memory.query`, so the statements themselves have room to go on.
+
 ## Remaining boundaries
 
 Transport allocations, allocator overhead, individual storage decoding,

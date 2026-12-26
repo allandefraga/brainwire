@@ -1678,6 +1678,8 @@ pub struct Parsed {
 
 /// What a parse takes without asking: the texts people write are far below it.
 const PARSE_FREE: usize = 64 << 10;
+/// Shorter texts are not worth reading twice.
+const WEIGHED: usize = 8 << 10;
 
 /// Parses `text`, asking `budget` before the tokens and the tree take memory. Beside the caller's
 /// own charges, not among them: a RUN that starts again gives those back, and still has its tree.
@@ -1690,10 +1692,10 @@ fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> 
     }
     let (mut tokens, mut held, mut bytes) = (vec![], vec![], 0);
     let (mut free, mut asked, mut refused) = (PARSE_FREE, 0usize, None);
-    // A long text is weighed first: one that can never fit is refused at once, and a heavy one
+    // A long text is weighed first: one that can never fit is refused at once, and another
     // waits for all it needs while it holds nothing. Two that each waited for the rest with half
     // of theirs in hand would wait for each other.
-    if text.len() > PARSE_FREE {
+    if text.len() > WEIGHED {
         let (kept, meanwhile) = weigh(text)?;
         if kept + meanwhile > budget.limit() {
             return Err(ExecError::MemoryLimit {
@@ -1701,9 +1703,9 @@ fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> 
                 attempted: kept + meanwhile,
             });
         }
-        if let Some((tree, list)) = budget.lease_heavy_text(kept, meanwhile)? {
+        if let Some((tree, list)) = budget.lease_long_text(kept, meanwhile)? {
             (bytes, asked, free) = (kept, kept + meanwhile, free + kept + meanwhile);
-            held.push((tree, budget.hold_text(kept)));
+            held.push(tree);
             tokens.push(list);
         }
     }
@@ -1725,7 +1727,8 @@ fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> 
         match lease {
             Ok(lease) if kept => {
                 bytes += more;
-                held.push((lease, budget.hold_text(more)));
+                let hold = budget.hold_text(&lease);
+                held.push((lease, hold));
             }
             Ok(lease) => tokens.push(lease),
             Err(error) => {

@@ -83,6 +83,9 @@ struct Heavy {
     running: usize,
     places: BTreeSet<(u64, u64)>,
     texts: std::collections::VecDeque<u64>,
+    /// What the trees of long query texts hold, and who waits to parse one.
+    trees: usize,
+    parsing: BTreeSet<(u64, u64)>,
 }
 /// Results of earlier RUNs that a transaction may hold while it waits for a slot: 1/1024 of the
 /// pool, so 64 of them leave the two that run 15/16 of it.
@@ -138,6 +141,14 @@ impl Turn {
             reads: AtomicBool::new(false),
             end: OnceLock::new(),
         })
+    }
+    fn hold(self: &Arc<Self>, bytes: usize, counted: usize) -> TextHold {
+        self.tree.fetch_add(bytes, Ordering::Relaxed);
+        TextHold {
+            turn: Arc::clone(self),
+            bytes,
+            counted,
+        }
     }
     /// How long ago the RUN began.
     fn ran(&self) -> Duration {
@@ -543,8 +554,10 @@ impl QueryMemoryPool {
             wait_millis: self.line.millis.load(Ordering::Relaxed),
             waits_refused: self.line.refused.load(Ordering::Relaxed),
             longest_wait_millis: self.line.longest.load(Ordering::Relaxed),
-            waiting: self.line.waiting.load(Ordering::Relaxed)
-                + self.line.heavy.lock().expect("heavy queries").places.len(),
+            waiting: self.line.waiting.load(Ordering::Relaxed) + {
+                let heavy = self.line.heavy.lock().expect("heavy queries");
+                heavy.places.len() + heavy.parsing.len()
+            },
             process_headroom_bytes: self.headroom.get().map(|headroom| headroom()),
             process_limit_bytes: self.process_memory.get().map(|(limit, _)| *limit),
             process_rss_bytes: self.process_memory.get().and_then(|(_, rss)| rss()),
@@ -695,29 +708,57 @@ impl Reservation {
         if need == 0 && !known(&self.pool.line.heavy.lock().expect("heavy queries")) {
             return Ok(());
         }
-        self.wait_for_slot(need, until, cancelled)
+        let need = need.clamp(self.pool.limit / HEAVY_SHARE, self.pool.limit / 4 * 3);
+        let enter = |heavy: &mut Heavy| {
+            let room = self.pool.reserved.load(Ordering::Relaxed) + need <= self.pool.limit;
+            let enters = room && heavy.running < self.pool.heavy_slots;
+            if enters {
+                heavy.running += 1;
+                turn.slot.store(true, Ordering::Relaxed);
+            }
+            enters
+        };
+        self.stand(need, until, cancelled, |heavy| &mut heavy.places, enter)
     }
-    fn wait_for_slot(
+    /// The turn of a long text whose tree keeps `kept` bytes and that needs `need` to be parsed.
+    /// Trees have half of the pool together, or statements would find no room to go on.
+    fn wait_for_tree(
         &self,
+        kept: usize,
         need: usize,
         until: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), ExecError> {
+        let limit = self.pool.limit;
+        let enter = |heavy: &mut Heavy| {
+            let room = self.pool.reserved.load(Ordering::Relaxed) + need <= limit;
+            let enters = room && (heavy.trees == 0 || heavy.trees + kept <= limit / 2);
+            if enters {
+                heavy.trees += kept;
+            }
+            enters
+        };
+        self.stand(need, until, cancelled, |heavy| &mut heavy.parsing, enter)
+    }
+    /// Waits, the oldest transaction first, until `enter` lets this one in.
+    fn stand(
+        &self,
+        need: usize,
+        until: Instant,
+        cancelled: &dyn Fn() -> bool,
+        places: fn(&mut Heavy) -> &mut BTreeSet<(u64, u64)>,
+        enter: impl Fn(&mut Heavy) -> bool,
+    ) -> Result<(), ExecError> {
         let (turn, line) = (&self.turn, &self.pool.line);
         let mut heavy = line.heavy.lock().expect("heavy queries");
-        let need = need.clamp(self.pool.limit / HEAVY_SHARE, self.pool.limit / 4 * 3);
         let until = turn.end.get().map_or(until, |end| until.min(*end));
         let _parked = Parked::new(&self.pool, turn.bytes.load(Ordering::Relaxed));
         let place = (self.age, line.joined.fetch_add(1, Ordering::Relaxed) as u64);
-        let full = heavy.places.len() >= MAX_WAITERS;
-        heavy.places.insert(place);
+        let full = places(&mut heavy).len() >= MAX_WAITERS;
+        places(&mut heavy).insert(place);
         let started = Instant::now();
         let result = loop {
-            let room = self.pool.reserved.load(Ordering::Relaxed) + need <= self.pool.limit;
-            if heavy.places.first() == Some(&place) && heavy.running < self.pool.heavy_slots && room
-            {
-                heavy.running += 1;
-                turn.slot.store(true, Ordering::Relaxed);
+            if places(&mut heavy).first() == Some(&place) && enter(&mut heavy) {
                 break Ok(());
             }
             if full || Instant::now() >= until || cancelled() || self.is_gone() {
@@ -729,7 +770,7 @@ impl Reservation {
                 .expect("heavy queries")
                 .0;
         };
-        heavy.places.remove(&place);
+        places(&mut heavy).remove(&place);
         drop(heavy);
         line.turned.notify_all();
         line.record(started, result.is_err(), Short::Heavy);
@@ -947,16 +988,24 @@ impl Reservation {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 }
-/// See [`Budget::hold_text`].
+/// See [`Budget::hold_text`]. `counted`: its part of [`Heavy::trees`].
 pub(super) struct TextHold {
     turn: Arc<Turn>,
     bytes: usize,
+    counted: usize,
 }
 impl Drop for TextHold {
     fn drop(&mut self) {
         self.turn.tree.fetch_sub(self.bytes, Ordering::Relaxed);
+        if self.counted > 0 {
+            let line = &self.turn.pool.line;
+            line.heavy.lock().expect("heavy queries").trees -= self.counted;
+            line.turned.notify_all();
+        }
     }
 }
+/// The tree's lease, and what the parser holds only while it works.
+pub(super) type LongText = ((QueryOutputLease, Option<TextHold>), QueryOutputLease);
 pub(super) struct OutputReservation {
     _reservation: Reservation,
     output: Arc<AtomicUsize>,
@@ -1112,27 +1161,28 @@ impl<'a> Budget<'a> {
             turn.bytes.load(Ordering::Relaxed).saturating_sub(tree)
         })
     }
-    /// Says that the parsed text holds `bytes`, which no waiter of this transaction can release.
-    pub(super) fn hold_text(&self, bytes: usize) -> Option<TextHold> {
-        let turn = Arc::clone(&self.reservation.as_deref()?.turn);
-        turn.tree.fetch_add(bytes, Ordering::Relaxed);
-        Some(TextHold { turn, bytes })
+    /// Says that the parsed text holds `lease`, which no waiter of this transaction can release.
+    pub(super) fn hold_text(&self, lease: &QueryOutputLease) -> Option<TextHold> {
+        // What it got and not what it asked for: one that waited has some room ahead.
+        let lease = lease._reservation.as_ref()?;
+        let bytes = lease._reservation.bytes.load(Ordering::Relaxed);
+        Some(self.reservation.as_deref()?.turn.hold(bytes, 0))
     }
-    /// Leases what a heavy text keeps and what it needs `meanwhile`, both at once. It waits for
-    /// them holding nothing, among the heavy queries. `None` for a light text, which asks as it
-    /// goes.
-    pub(super) fn lease_heavy_text(
+    /// Leases what a long text keeps and what it needs `meanwhile`, both at once: it waits for
+    /// them holding nothing. `None` for one so short that its statement may start again, or one
+    /// whose transaction holds memory already: they ask as they go.
+    pub(super) fn lease_long_text(
         &self,
         kept: usize,
         meanwhile: usize,
-    ) -> Result<Option<(QueryOutputLease, QueryOutputLease)>, ExecError> {
+    ) -> Result<Option<LongText>, ExecError> {
         let Some(own) = self.reservation.as_deref() else {
             return Ok(None);
         };
         let (limit, need) = (own.pool.limit, kept + meanwhile);
         let holds = own.turn.bytes.load(Ordering::Relaxed);
-        let light = need <= limit / HEAVY_SHARE || holds > limit / IDLE_SHARE;
-        if light || self.patience.get().is_zero() || own.turn.slot.load(Ordering::Relaxed) {
+        if kept <= limit / TREE_SHARE || holds > limit / IDLE_SHARE || self.patience.get().is_zero()
+        {
             return Ok(None);
         }
         let until = Instant::now() + self.patience.get();
@@ -1141,15 +1191,17 @@ impl<'a> Budget<'a> {
             Ok(self.output_of(Some(lease)))
         };
         loop {
-            own.wait_for_slot(need, until, &|| self.cancelled())?;
-            let both = now(kept).and_then(|kept| Ok((kept, now(meanwhile)?)));
-            own.turn.release_slot();
-            match both {
-                Ok(both) => return Ok(Some(both)),
+            own.wait_for_tree(kept, need, until, &|| self.cancelled())?;
+            let hold = own.turn.hold(kept, kept);
+            match now(kept).and_then(|kept| Ok((kept, now(meanwhile)?))) {
+                Ok((kept, meanwhile)) => return Ok(Some(((kept, Some(hold)), meanwhile))),
                 Err(error @ ExecError::MemoryLimit { .. }) => return Err(error),
                 Err(error) if Instant::now() >= until || self.cancelled() => return Err(error),
                 // Another query took the room first.
-                Err(_) => std::thread::sleep(WAIT_POLL),
+                Err(_) => {
+                    drop(hold);
+                    std::thread::sleep(WAIT_POLL);
+                }
             }
         }
     }
@@ -1293,7 +1345,10 @@ impl<'a> Budget<'a> {
         if patience.is_zero() || bytes > reservation.pool.limit {
             return reservation.grow_to(bytes);
         }
-        let holds = own.max(holds);
+        // A RUN that holds nothing but its parsed text is not a new query: others may wait for it.
+        let holds = own
+            .max(holds)
+            .max(reservation.turn.tree.load(Ordering::Relaxed).min(1));
         // A new query does not pass the ones already waiting.
         let free = holds > 0 || reservation.pool.line.waiting.load(Ordering::Acquire) == 0;
         if bytes <= own || free && reservation.try_grow(bytes).is_ok() {

@@ -211,33 +211,41 @@ fn long_texts_at_once_take_turns() {
     let _alone = ALONE.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
-    let pool = Arc::new(QueryMemoryPool::new(64 << 20));
-    pool.set_admission_wait(std::time::Duration::from_secs(600));
-    let limits = ExecutionLimits {
-        memory_bytes: 64 << 20,
-        timeout: None,
-    };
-    let run = |text: &str| {
-        let mut tx = QueryTransaction::begin_with_pool(&db, limits, pool.clone()).unwrap();
-        tx.run(text, &BTreeMap::new()).unwrap()
-    };
-    // Its tree takes more than half of the pool.
-    let long = format!("RETURN size([{}1])", "1,".repeat(75_000));
-    let started = std::time::Instant::now();
-    let slowest = std::thread::scope(|scope| {
-        let all: Vec<_> = (0..12)
-            .map(|_| scope.spawn(|| (0..2).for_each(|_| drop(run(&long)))))
-            .collect();
-        let mut slowest = std::time::Duration::ZERO;
-        while all.iter().any(|one| !one.is_finished()) {
-            let asked = std::time::Instant::now();
-            run("RETURN 1");
-            slowest = slowest.max(asked.elapsed());
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        slowest
-    });
-    assert_eq!(pool.usage().reserved_bytes, 0);
-    let took = started.elapsed();
-    assert!(took.as_secs() < 300, "{took:?}, a short query {slowest:?}");
+    // Trees of more than half of the pool; of a share that four of them would nearly fill, with
+    // nothing left for what the statements do; and texts too short to be weighed first.
+    for (numbers, memory) in [(75_000, 64 << 20), (28_000, 64 << 20), (16_000, 64 << 20), (3_500, 4 << 20)] {
+        let pool = Arc::new(QueryMemoryPool::new(memory));
+        pool.set_admission_wait(std::time::Duration::from_secs(600));
+        let limits = ExecutionLimits {
+            memory_bytes: memory,
+            timeout: None,
+        };
+        let run = |text: &str| {
+            let mut tx = QueryTransaction::begin_with_pool(&db, limits, pool.clone()).unwrap();
+            tx.run(text, &BTreeMap::new()).map(|_| ())
+        };
+        let long = format!("RETURN size([{}1])", "1,".repeat(numbers));
+        let started = std::time::Instant::now();
+        let refused = AtomicUsize::new(0);
+        let many = || {
+            for _ in 0..3 {
+                if let Err(error) = run(&long) {
+                    refused.fetch_add(1, Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let all: Vec<_> = (0..12).map(|_| scope.spawn(many)).collect();
+            while all.iter().any(|one| !one.is_finished()) {
+                run("RETURN 1").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        assert_eq!(pool.usage().reserved_bytes, 0);
+        let (took, refused) = (started.elapsed(), refused.into_inner());
+        assert!(took.as_secs() < 300, "{numbers} numbers: {took:?}");
+        // Short ones take their memory bit by bit, so one may have to give way.
+        assert!(refused == 0 || numbers == 3_500, "{numbers}: {refused}");
+        eprintln!("{numbers}: {took:?}, {refused} refused");
+    }
 }
