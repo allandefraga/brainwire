@@ -21,6 +21,10 @@
 - **Many long scans at once take little memory.** What they read ahead (2 MiB each) is now bounded for
   all of them together, by an eighth of `memory.cache`; the scans beyond that read ahead less. See
   [what a long scan reads ahead](docs/memory-defaults.md#what-a-long-scan-reads-ahead).
+- **Metrics tell who holds the memory.** `GET /metrics` has memory by holder and what nobody accounts
+  for, blocks found in the cache by kind, refusals by reason, bytes written to disk by sorts, bulk
+  loads, the allocator, the container and files that wait for compaction, with three alerts and six
+  panels. See [metrics](docs/metrics.md).
 - **An empty graph costs less memory.** The counters of RocksDB, 1.3 MB for each graph, are now one set
   for the server. `blockCacheDataHits` and `blockCacheDataMisses` of `db.memory()` count all graphs.
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created

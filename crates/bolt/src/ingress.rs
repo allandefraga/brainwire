@@ -72,6 +72,7 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         let mut line = self.pool.line.lock().expect("ingress line");
         line.places.remove(&self.ticket);
+        crate::metrics::messages_waiting(0, 1);
         self.pool
             .waiting
             .store(line.places.len(), Ordering::Release);
@@ -183,6 +184,7 @@ impl IngressLease {
             Some(waiting) => waiting.ticket,
             None => {
                 line.joined += 1;
+                crate::metrics::messages_waiting(1, 0);
                 line.joined
             }
         };
@@ -243,6 +245,7 @@ impl IngressLease {
                 used.checked_add(extra).filter(|next| *next <= capacity)
             })
             .map_err(|_| Exhausted)?;
+        crate::metrics::message_bytes(extra, 0);
         if let Some(credit) = credit {
             credit.commit();
         }
@@ -255,6 +258,7 @@ impl IngressLease {
         self.bytes -= bytes;
         let bytes = before - self.charged(self.bytes);
         self.pool.reserved.fetch_sub(bytes, Ordering::AcqRel);
+        crate::metrics::message_bytes(0, bytes);
         if let Some(ledger) = &self.pool.ledger {
             ledger.release(bytes);
         }

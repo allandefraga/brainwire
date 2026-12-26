@@ -895,6 +895,21 @@ impl Database {
             .ok_or(StoreError::MissingColumnFamily(name))
     }
 
+    /// Whether the disk keeps up with the writes: files that wait at level 0 in the fullest
+    /// family, bytes that wait for compaction, and whether RocksDB slows or stops writes now.
+    pub fn write_backlog(&self) -> (u64, u64, bool) {
+        let (mut files, mut pending) = (0, 0);
+        for cf in self.family_names().filter_map(|name| self.cf(name).ok()) {
+            let int = |name| self.db.property_int_value_cf(&cf, name).ok().flatten();
+            files = files.max(int("rocksdb.num-files-at-level0").unwrap_or(0));
+            pending += int("rocksdb.estimate-pending-compaction-bytes").unwrap_or(0);
+        }
+        let int = |name| self.db.property_int_value(name).ok().flatten();
+        let slowed = int("rocksdb.is-write-stopped").unwrap_or(0) > 0
+            || int("rocksdb.actual-delayed-write-rate").unwrap_or(0) > 0;
+        (files, pending, slowed)
+    }
+
     /// Point-in-time RocksDB estimates per column family. These are engine
     /// properties, not exact graph counts or a complete process-RSS budget.
     pub fn storage_metrics(

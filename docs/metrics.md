@@ -39,9 +39,19 @@ scrape_configs:
 | `brainwire_failures_total{class}` | Failed requests. `client`: the query. `transient`: worth a retry. `database`: a fault of the server |
 | `brainwire_graphs`, `brainwire_graphs_damaged` | Graphs in service, and graphs that could not be opened |
 | `brainwire_memory_resident_bytes`, `brainwire_memory_limit_bytes` | Memory of the process and its ceiling (0 is none) |
-| `brainwire_cache_bytes`, `brainwire_memtable_bytes` | Block cache, and writes held in memory |
+| `brainwire_memory_part_bytes{part}` | The same memory by who holds it: `blocks`, `records` and `memtables` (together `memory.cache`), `queries`, `messages`, `scans` (what long scans read ahead) and `bulk_load` |
+| `brainwire_memory_unaccounted_bytes` | What the process holds beyond those parts: threads, open files, the allocator |
+| `brainwire_allocator_bytes{state}` | The allocator's view: `allocated`, `active`, `resident`, `retained` (address space only) |
+| `brainwire_container_memory_bytes{kind}`, `brainwire_container_at_limit_total` | In a container (cgroup v2): `used`, `file` and `dirty` pages, and how often it reached its limit |
+| `brainwire_cache_bytes`, `brainwire_memtable_bytes`, `brainwire_cache_pinned_bytes` | The cache, the writes held in memory inside it, and what running reads hold of it |
+| `brainwire_block_reads_total{kind,from}` | Blocks read, by `kind` (`data`, `index`, `filter`), from the `cache` or from `disk`. Long scans read past the cache and are not here |
 | `brainwire_query_memory_bytes`, `brainwire_query_memory_limit_bytes` | Memory reserved by queries, and the budget |
-| `brainwire_queries_waiting`, `brainwire_query_memory_refusals_total` | Queries that wait for memory now, and refused requests for it |
+| `brainwire_queries_waiting`, `brainwire_query_memory_waits_total`, `brainwire_messages_waiting` | Queries that wait for memory now, how often one did, and messages that wait to be read |
+| `brainwire_memory_refusals_total{reason}` | Requests refused for want of memory, by the [reason the client got](query-allocation-guards.md): `statement_limit`, `query_pool`, `process_limit`, `process_monitor`, `cgroup`, `ingress` |
+| `brainwire_query_memory_refusals_total` | Refused requests for query memory, all reasons |
+| `brainwire_query_spill_bytes`, `brainwire_query_spill_files_total` | What sorts, groups and DISTINCT hold on disk now, and the files they wrote |
+| `brainwire_bulk_sessions`, `brainwire_bulk_early_flushes_total` | [Bulk loads](online-bulk-load.md) open now, and how often one wrote to disk early because memory was short |
+| `brainwire_level0_files_max`, `brainwire_compaction_pending_bytes`, `brainwire_graphs_writes_slowed` | Whether the disk keeps up with the writes: files that wait in the fullest graph, bytes that wait in all, graphs whose writes are slowed now |
 | `brainwire_disk_free_bytes`, `brainwire_disk_total_bytes` | The data volume |
 | `brainwire_audit_lines_total` | Lines written to the [audit log](audit-log.md). Only there when it is on |
 | `brainwire_audit_lines_lost_total{reason}` | Lines it lost. `queue`: they came faster than the disk took them. `disk`: the file could not be written |
@@ -56,6 +66,9 @@ a severity, a `for` time and a note on what to do. The job name in them is `brai
 | Alert | Expression |
 | --- | --- |
 | Server down | `up{job="brainwire"} == 0` for 2 minutes |
+| Memory over 85% of its limit | `brainwire_memory_resident_bytes / (brainwire_memory_limit_bytes > 0) > 0.85` for 5 minutes. The server refuses work at 95% |
+| Work refused for want of memory | More than 10 `brainwire_memory_refusals_total` in 10 minutes, `statement_limit` left out |
+| Writes fall behind | `brainwire_level0_files_max > 40` for 5 minutes |
 | Disk below 15% | `brainwire_disk_free_bytes / brainwire_disk_total_bytes < 0.15` for 10 minutes |
 | A damaged graph | `brainwire_graphs_damaged > 0` for 1 minute |
 | Server faults | `increase(brainwire_failures_total{class="database"}[10m]) > 0` |

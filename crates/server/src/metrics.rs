@@ -2,6 +2,7 @@
 //! private network. It has no login, so it gives numbers only.
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -104,6 +105,7 @@ fn render(source: &Source) -> String {
     );
 
     let bolt = brainwire_bolt::metrics::snapshot();
+    let resident = crate::process_memory::resident_bytes();
     metric(
         "connections_open",
         "gauge",
@@ -185,6 +187,99 @@ fn render(source: &Source) -> String {
             &one(memtables as u64),
         );
         let query = databases.query_pool().usage();
+        let resources = databases.resources();
+        let (pinned, records) = resources.pinned_and_records();
+        let (bulk, bulk_sessions) = databases.bulk().held();
+        let parts = [
+            (
+                "{part=\"blocks\"}",
+                cache.saturating_sub(memtables + records) as f64,
+            ),
+            ("{part=\"records\"}", records as f64),
+            ("{part=\"memtables\"}", memtables as f64),
+            ("{part=\"queries\"}", query.reserved_bytes as f64),
+            ("{part=\"messages\"}", bolt.message_bytes as f64),
+            ("{part=\"scans\"}", resources.readahead_bytes() as f64),
+            ("{part=\"bulk_load\"}", bulk as f64),
+        ];
+        metric(
+            "memory_part_bytes",
+            "gauge",
+            "Memory by who holds it. blocks, records and memtables share memory.cache; queries reserve what they may use.",
+            &parts,
+        );
+        if let Some(resident) = resident {
+            let known: f64 = parts.iter().map(|(_, bytes)| bytes).sum();
+            metric(
+                "memory_unaccounted_bytes",
+                "gauge",
+                "Resident memory over the sum of the parts: threads, open files, the allocator. 0 when queries reserve more than they use.",
+                &[("", (resident as f64 - known).max(0.0))],
+            );
+        }
+        metric(
+            "cache_pinned_bytes",
+            "gauge",
+            "The part of the block cache that running reads hold.",
+            &one(pinned as u64),
+        );
+        let reads = resources.block_reads();
+        let reads: Vec<_> = reads
+            .iter()
+            .flat_map(|r| {
+                [("cache", r.hits), ("disk", r.misses)].map(|(from, n)| (r.kind, from, n))
+            })
+            .map(|(kind, from, n)| (format!("{{kind=\"{kind}\",from=\"{from}\"}}"), n as f64))
+            .collect();
+        let reads: Vec<_> = reads.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+        metric(
+            "block_reads_total",
+            "counter",
+            "Blocks read, from the cache or from disk, by kind. Long scans read past the cache and are not counted.",
+            &reads,
+        );
+        metric(
+            "bulk_sessions",
+            "gauge",
+            "Bulk loads open now.",
+            &one(bulk_sessions as u64),
+        );
+        metric(
+            "bulk_early_flushes_total",
+            "counter",
+            "Times a bulk load wrote its rows to disk early because memory was short.",
+            &one(databases.bulk().early_flushes.load(Relaxed)),
+        );
+        // Over every graph in service: the fullest one, the sum, and how many are slowed.
+        let (mut files, mut pending, mut slowed) = (0, 0, 0);
+        for graph in databases
+            .names()
+            .iter()
+            .filter_map(|name| databases.get(name))
+        {
+            let (at_level0, bytes, slow) = graph.write_backlog();
+            files = files.max(at_level0);
+            pending += bytes;
+            slowed += u64::from(slow);
+        }
+        metric(
+            "level0_files_max",
+            "gauge",
+            "Files that wait at level 0 in the fullest family of any graph. Writes slow down at 40 and stop at 64.",
+            &one(files),
+        );
+        metric(
+            "compaction_pending_bytes",
+            "gauge",
+            "Data that waits to be compacted, over every graph.",
+            &one(pending),
+        );
+        metric(
+            "graphs_writes_slowed",
+            "gauge",
+            "Graphs whose writes are slowed or stopped now because the disk does not keep up.",
+            &one(slowed),
+        );
         metric(
             "query_memory_bytes",
             "gauge",
@@ -209,9 +304,77 @@ fn render(source: &Source) -> String {
             "Requests for query memory that were refused.",
             &one(query.rejections as u64),
         );
+        metric(
+            "query_memory_waits_total",
+            "counter",
+            "Times a query waited for memory.",
+            &one(query.waits as u64),
+        );
     }
 
-    if let Some(resident) = crate::process_memory::resident_bytes() {
+    metric(
+        "messages_waiting",
+        "gauge",
+        "Messages of clients that wait for memory now.",
+        &one(bolt.messages_waiting),
+    );
+    let refused: Vec<_> = brainwire_bolt::metrics::REASONS
+        .iter()
+        .chain(&["other"])
+        .map(|reason| format!("{{reason=\"{reason}\"}}"))
+        .collect();
+    let refused: Vec<_> = refused
+        .iter()
+        .zip(bolt.memory_refused)
+        .map(|(labels, n)| (labels.as_str(), n as f64))
+        .collect();
+    metric(
+        "memory_refusals_total",
+        "counter",
+        "Requests refused for want of memory, by the reason the client got.",
+        &refused,
+    );
+    metric(
+        "query_spill_bytes",
+        "gauge",
+        "Bytes that sorts, groups and DISTINCT hold on disk now.",
+        &one(brainwire_cypher::spill_bytes()),
+    );
+    metric(
+        "query_spill_files_total",
+        "counter",
+        "Files they wrote.",
+        &one(brainwire_cypher::spill_files_created()),
+    );
+    if let Some(bytes) = crate::process_memory::allocator_bytes() {
+        let states = bytes.map(|(state, n)| (format!("{{state=\"{state}\"}}"), n as f64));
+        let states: Vec<_> = states.iter().map(|(l, n)| (l.as_str(), *n)).collect();
+        metric(
+            "allocator_bytes",
+            "gauge",
+            "The allocator's view. allocated: in use; active: pages that hold it; resident: pages it keeps; retained: address space only.",
+            &states,
+        );
+    }
+    if let Some(container) = crate::config::memory_defaults::container_memory() {
+        metric(
+            "container_memory_bytes",
+            "gauge",
+            "The container's view. used: everything it is charged for; file: file pages, which the kernel can take back; dirty: those still to be written.",
+            &[
+                ("{kind=\"used\"}", container.used as f64),
+                ("{kind=\"file\"}", container.file as f64),
+                ("{kind=\"dirty\"}", container.dirty as f64),
+            ],
+        );
+        metric(
+            "container_at_limit_total",
+            "counter",
+            "Times the container reached its limit and the kernel had to take pages back.",
+            &one(container.at_limit),
+        );
+    }
+    if let Some(resident) = resident {
         metric(
             "memory_resident_bytes",
             "gauge",
@@ -257,4 +420,93 @@ fn render(source: &Source) -> String {
     let sum = bolt.statement_time.as_secs_f64();
     let _ = writeln!(out, "{name}_sum {sum}\n{name}_count {count}");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every number an operator needs to say who holds the memory is there, with no name in it.
+    #[test]
+    fn the_page_tells_who_holds_the_memory_and_names_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = dir.path().to_path_buf();
+        let databases = Arc::new(Databases::open_all(&config).unwrap());
+        let db = databases.create("private-name").unwrap();
+        let mapping =
+            r#"{"version":"1","nodes":[{"label":"Secret","properties":["name"]}],"edges":[]}"#;
+        db.apply_ontology(&serde_json::from_str(mapping).unwrap())
+            .unwrap();
+        let begin = || brainwire_cypher::QueryTransaction::begin(&db).unwrap();
+        let mut tx = begin();
+        tx.run(
+            "UNWIND range(1, 2000) AS i CREATE (:Secret {entity_id: toString(i)})",
+            &Default::default(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        db.flush_all().unwrap();
+        for _ in 0..2 {
+            begin()
+                .run(
+                    "MATCH (n:Secret) RETURN count(n.entity_id)",
+                    &Default::default(),
+                )
+                .unwrap();
+        }
+        let page = render(&Source {
+            databases: Arc::downgrade(&databases),
+            data_dir: dir.path().into(),
+            max_connections: 1,
+            memory_limit: 1 << 30,
+            started: Instant::now(),
+            audit: None,
+        });
+        let value = |name: &str| -> f64 {
+            page.lines()
+                .find_map(|line| line.strip_prefix(&format!("brainwire_{name} ")))
+                .unwrap_or_else(|| panic!("no {name} in {page}"))
+                .parse()
+                .unwrap()
+        };
+        let parts = [
+            "blocks",
+            "records",
+            "memtables",
+            "queries",
+            "messages",
+            "scans",
+            "bulk_load",
+        ];
+        let known: f64 = parts
+            .iter()
+            .map(|p| value(&format!("memory_part_bytes{{part=\"{p}\"}}")))
+            .sum();
+        assert!(known > 0.0);
+        let resident = value("memory_resident_bytes");
+        let rest = value("memory_unaccounted_bytes");
+        assert!(
+            (resident - known - rest).abs() < 1.0 || rest == 0.0,
+            "{page}"
+        );
+        assert!(
+            value("block_reads_total{kind=\"data\",from=\"cache\"}") > 0.0,
+            "{page}"
+        );
+        for reason in brainwire_bolt::metrics::REASONS {
+            value(&format!("memory_refusals_total{{reason=\"{reason}\"}}"));
+        }
+        for name in [
+            "query_spill_bytes",
+            "level0_files_max",
+            "graphs_writes_slowed",
+            "bulk_sessions",
+        ] {
+            value(name);
+        }
+        for private in ["private-name", "Secret", "entity_id"] {
+            assert!(!page.contains(private), "{private}");
+        }
+    }
 }

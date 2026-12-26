@@ -117,3 +117,63 @@ tests:
             exp_annotations:
               summary: "a failed a request through a fault of its own"
               description: "A failure of class database is not the client's query. Read the server log around this time and the audit log for the statement."
+
+  - name: memory near the limit fires, a server without a limit and one below do not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_memory_resident_bytes{job="brainwire", instance="full"}'
+        values: '90+0x20'
+      - series: 'brainwire_memory_limit_bytes{job="brainwire", instance="full"}'
+        values: '100+0x20'
+      - series: 'brainwire_memory_resident_bytes{job="brainwire", instance="ok"}'
+        values: '80+0x20'
+      - series: 'brainwire_memory_limit_bytes{job="brainwire", instance="ok"}'
+        values: '100+0x20'
+      - series: 'brainwire_memory_resident_bytes{job="brainwire", instance="none"}'
+        values: '90+0x20'
+      - series: 'brainwire_memory_limit_bytes{job="brainwire", instance="none"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BrainwireMemoryNearLimit
+      - eval_time: 10m
+        alertname: BrainwireMemoryNearLimit
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: full}
+            exp_annotations:
+              summary: "full uses over 85% of its memory limit"
+              description: "Look at memory by holder on the dashboard. Queries or messages: fewer clients or smaller batches. A large part without a holder: many connections or many graphs. Otherwise give the container more memory."
+
+  - name: refusals of a busy server fire, statements over their own limit do not
+    interval: 1m
+    input_series:
+      - series: 'brainwire_memory_refusals_total{job="brainwire", instance="busy", reason="query_pool"}'
+        values: '0+1x20'
+      - series: 'brainwire_memory_refusals_total{job="brainwire", instance="busy", reason="ingress"}'
+        values: '0+1x20'
+      - series: 'brainwire_memory_refusals_total{job="brainwire", instance="large", reason="statement_limit"}'
+        values: '0+9x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: BrainwireMemoryRefusals
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: busy}
+            exp_annotations:
+              summary: "busy refuses work for want of memory"
+              description: "More than 10 requests in 10 minutes waited and were refused. The reason is on the dashboard: query_pool asks for a larger memory.query, ingress for smaller batches, process_limit and cgroup for a larger container."
+
+  - name: files that pile up at level 0 fire
+    interval: 1m
+    input_series:
+      - series: 'brainwire_level0_files_max{job="brainwire", instance="slow"}'
+        values: '50+0x20'
+      - series: 'brainwire_level0_files_max{job="brainwire", instance="ok"}'
+        values: '12+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: BrainwireWritesFallBehind
+        exp_alerts:
+          - exp_labels: {severity: warning, job: brainwire, instance: slow}
+            exp_annotations:
+              summary: "The disk of slow does not keep up with its writes"
+              description: "Over 40 files wait to be compacted in one graph: writes slow down, and stop at 64. Write less at once, or use a faster disk."
