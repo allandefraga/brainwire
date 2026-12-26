@@ -281,6 +281,9 @@ pub enum StoreError {
         "not enough free disk: {free} bytes left, {needed} needed; free space or grow the volume"
     )]
     DiskFull { free: u64, needed: u64 },
+    /// Refused before writing: the standby of this server was promoted (`Resources::refuse_commits`).
+    #[error("the standby of this server was promoted: nothing is written here any more")]
+    Fenced,
 }
 
 /// Tells files that are damaged, missing or unreadable from what passes by itself (a lock, a
@@ -1014,10 +1017,7 @@ impl Database {
         let mut left = free();
         if let Some(retention) = &self.log_retention {
             if retention.fenced.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(StoreError::Catalog(
-                    "the standby of this server was promoted: nothing is written here any more"
-                        .into(),
-                ));
+                return Err(StoreError::Fenced);
             }
             let target = needed.max(retention.floor);
             if left < target {

@@ -1889,6 +1889,11 @@ fn error_code(error: &ExecError) -> &'static str {
             GraphError::Store(StoreError::DiskFull { .. })
             | GraphError::Txn(TxnError::Store(StoreError::DiskFull { .. })),
         ) => "Neo.TransientError.General.DiskSpaceExhausted",
+        // Refused before the write: a driver may try another server, the promoted one.
+        ExecError::Graph(
+            GraphError::Store(StoreError::Fenced)
+            | GraphError::Txn(TxnError::Store(StoreError::Fenced)),
+        ) => "Neo.TransientError.General.DatabaseUnavailable",
         ExecError::Graph(_) => "Neo.DatabaseError.General.UnknownError",
         ExecError::External { code, .. } => code,
     }
@@ -1927,7 +1932,7 @@ fn internal_detail(error: &ExecError) -> bool {
     use brainwire_store::{db::StoreError, graph::GraphError, txn::TxnError};
     match error {
         ExecError::Graph(GraphError::Store(e) | GraphError::Txn(TxnError::Store(e))) => {
-            !matches!(e, StoreError::DiskFull { .. })
+            !matches!(e, StoreError::DiskFull { .. } | StoreError::Fenced)
         }
         ExecError::Spill(text) => text.starts_with("spill file:"),
         _ => false,
@@ -2632,6 +2637,48 @@ mod tests {
             "Neo.ClientError.Transaction.CommitOutcomeUnknown"
         );
         assert!(write.message.contains("outcome=unknown"));
+    }
+
+    #[test]
+    fn a_commit_refused_by_the_fence_is_a_retryable_rolled_back_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.server.data_dir = directory.path().join("data");
+        config.memory.cache = crate::size::ByteSize(64 << 20);
+        config.memory.memtables = crate::size::ByteSize(16 << 20);
+        let databases = Arc::new(Databases::open_for_standby(&config, Some((60, 1))).unwrap());
+        let mapping: GraphMapping =
+            serde_json::from_str(include_str!("../../core/tests/fixtures/graph_mapping.json"))
+                .unwrap();
+        databases
+            .get("default")
+            .unwrap()
+            .apply_ontology(&mapping)
+            .unwrap();
+        let mut engine = DbEngine::new(Arc::clone(&databases), "default".into()).unwrap();
+        engine.set_access(AccessContext::Unrestricted).unwrap();
+        databases.resources().refuse_commits();
+        let none = PackValue::Map(vec![]);
+        engine.begin(None).unwrap();
+        let run = engine.run(
+            None,
+            "MERGE (n:Customer {entity_id:'c'}) SET n.v = 1",
+            &none,
+        );
+        let failure = match run {
+            Err(failure) => failure,
+            Ok(_) => engine.commit().expect_err("the fence refuses the commit"),
+        };
+        assert_eq!(
+            failure.code,
+            "Neo.TransientError.General.DatabaseUnavailable"
+        );
+        assert!(failure.message.contains("promoted"), "{}", failure.message);
+        assert!(
+            !failure.message.contains("outcome=unknown"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]
