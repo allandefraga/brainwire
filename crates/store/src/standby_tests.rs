@@ -1023,7 +1023,7 @@ fn a_process_to_be_killed() {
             for w in 0..6 {
                 let db = &db;
                 scope.spawn(move || {
-                    for i in 0.. {
+                    for i in 0..i64::MAX {
                         person(db, &format!("{round}-{w}-{i}"), i % 90);
                         println!("committed {round}-{w}-{i}");
                     }
