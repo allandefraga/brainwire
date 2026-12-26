@@ -112,7 +112,12 @@ for v in $JAVA_VERSIONS; do
 <groupId>x</groupId><artifactId>x</artifactId><version>1</version>
 <dependencies><dependency><groupId>org.neo4j.driver</groupId><artifactId>neo4j-java-driver</artifactId><version>$v</version></dependency></dependencies></project>
 POM
-  (cd "$d" && mvn -q -B dependency:copy-dependencies -DoutputDirectory=lib)
+  # The plugin by its full name needs no prefix lookup, and a registry that is away gets three tries.
+  for try in 1 2 3; do
+    (cd "$d" && mvn -q -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory=lib) && break
+    [ "$try" = 3 ] && exit 1
+    sleep 30
+  done
   run "java neo4j-java-driver $v" bash -c "cd '$d' && java -cp 'lib/*' Check.java"
 done
 
