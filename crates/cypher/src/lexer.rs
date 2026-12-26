@@ -82,30 +82,50 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Spanned>, ParseError> {
 pub(crate) fn tokenize_within(src: &str, room: Room<'_>) -> Result<Vec<Spanned>, ParseError> {
     // Names and strings are copies of the text.
     ask(room, src.len(), false, 0)?;
+    let mut out: Vec<Spanned> = Vec::new();
+    scan(src, |token| {
+        if out.len() == out.capacity() {
+            let more = out.capacity().max(64);
+            let bytes = more * std::mem::size_of::<Spanned>();
+            ask(room, bytes, false, token.start)?;
+            out.reserve_exact(more);
+        }
+        out.push(token);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// How many tokens [`tokenize`] would give, without keeping them.
+pub(crate) fn count_tokens(src: &str) -> Result<usize, ParseError> {
+    let mut count = 0;
+    scan(src, |_| {
+        count += 1;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+fn scan(
+    src: &str,
+    mut each: impl FnMut(Spanned) -> Result<(), ParseError>,
+) -> Result<(), ParseError> {
     let mut lx = Lexer {
         src,
         iter: src.char_indices().peekable(),
     };
-    let mut out: Vec<Spanned> = Vec::new();
     loop {
         lx.skip_trivia();
         let start = lx.offset();
-        if out.len() == out.capacity() {
-            let more = out.capacity().max(64);
-            ask(room, more * std::mem::size_of::<Spanned>(), false, start)?;
-            out.reserve_exact(more);
-        }
         let Some((_, c)) = lx.peek() else {
-            out.push(Spanned {
+            return each(Spanned {
                 tok: Tok::Eof,
                 start,
                 end: start,
             });
-            break;
         };
-        out.push(lx.scan_token(c, start)?);
+        each(lx.scan_token(c, start)?)?;
     }
-    Ok(out)
 }
 
 struct Lexer<'a> {

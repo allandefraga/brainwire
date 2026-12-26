@@ -184,6 +184,13 @@ fn a_busy_pool_is_retried_and_a_text_too_long_is_not() {
         matches!(busy, ExecError::MemoryPoolExhausted { .. }),
         "{busy}"
     );
+    // One that can never fit does not even wait for the others: it says so at once.
+    let never = format!("RETURN size([{}1])", "1,".repeat(500_000));
+    let refused = begin().run(&never, &BTreeMap::new()).unwrap_err();
+    assert!(
+        matches!(refused, ExecError::MemoryLimit { .. }),
+        "{refused}"
+    );
     drop(large);
     begin().run(&text, &BTreeMap::new()).unwrap();
     let never = format!("RETURN size([{}1])", "1,".repeat(500_000));

@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use brainwire_core::value::Value;
 
 use crate::ast::*;
-use crate::lexer::{tokenize_within, Spanned, Tok};
+use crate::lexer::{count_tokens, tokenize_within, Spanned, Tok};
 
 mod subquery;
 pub use subquery::MAX_SUBQUERY_NESTING;
@@ -140,6 +140,8 @@ pub(crate) fn ask(
 pub const DEFAULT_TEXT_BYTES: usize = 16 << 20;
 static TEXT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_TEXT_BYTES);
 
+const LONG_TEXT: usize = 64 << 10;
+
 /// Sets the longest query text this process parses.
 pub fn limit_query_text(bytes: usize) {
     TEXT_BYTES.store(bytes, Ordering::Relaxed);
@@ -173,9 +175,17 @@ pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseEr
             offset: 0,
         });
     }
+    let tree = |tokens: usize| tokens * TREE_BYTES + 2 * query.len();
+    // A long text is read once more, to ask for its whole tree before the tokens take anything:
+    // one that can never fit is refused at once and does not wait for the memory of others.
+    let long = query.len() > LONG_TEXT;
+    if long {
+        ask(room, tree(count_tokens(query)?), true, 0)?;
+    }
     let toks = tokenize_within(query, room)?;
-    let tree = toks.len() * TREE_BYTES + 2 * query.len();
-    ask(room, tree, true, 0)?;
+    if !long {
+        ask(room, tree(toks.len()), true, 0)?;
+    }
     let mut p = Parser {
         room,
         src: query,

@@ -28,6 +28,8 @@ pub use spill::{configure_spill, spill_bytes, spill_files_created};
 mod val;
 mod write;
 
+#[cfg(test)]
+use crate::parse;
 use crate::{ast::*, parser::parse_within, ParseError};
 use brainwire_core::{
     acl::ReadVisibility,
