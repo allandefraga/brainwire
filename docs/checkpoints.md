@@ -168,3 +168,17 @@ online checkpoint 0.24 s; copy of 9 files / 3.1 MB 0.02 s; verify < 0.01 s;
 restore by copying into `data_dir` plus a full `db check` 2.9 s. The restored
 graph had 100,000 nodes; the live graph had 100,001 after a later write. These
 are local observations, not a benchmark or SLA.
+
+A large copy (2026-12-26, release build, container with 4 GiB on a laptop SSD, one run; 201.7
+million nodes and 101.3 million relationships, no vector or full-text index, a 23 GB checkpoint
+written by an earlier release):
+
+| Step | Time |
+| --- | --- |
+| Copy the checkpoint into an empty `data_dir` | 59 s |
+| Full `db check` (optional) | 11 min 56 s |
+| Start the server until it answers a query | 1.3 s |
+
+A checkpoint from an older release may hold no stored counts. The server then counts once in the
+background, here in under four minutes: until it ends, `MATCH (n) RETURN count(n)` scans (20 s
+here), and after it, it answers at once.
