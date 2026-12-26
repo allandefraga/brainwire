@@ -440,4 +440,13 @@ fn no_command_opens_a_graph_of_a_standby_directory() {
     );
     assert!(!ok && text.contains("belongs to a standby"), "{text}");
     assert!(b.dir.join("data/other/standby.following").exists());
+    // The definitions here are the primary's.
+    #[cfg(feature = "virtual-duckdb-engine")]
+    for args in [
+        &["create", "v", "--mapping", "none.json"][..],
+        &["drop", "v"],
+    ] {
+        let (ok, text) = said(command_of(b.dir, "vgraph", args).output().unwrap());
+        assert!(!ok && text.contains("belongs to a standby"), "{text}");
+    }
 }

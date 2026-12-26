@@ -769,6 +769,15 @@ fn restart_hint(config: &crate::config::Config, effect: &str) -> &'static str {
     }
 }
 
+/// The configuration for a command that writes definitions. Those of a standby are its
+/// primary's: it would take away what is written here.
+#[cfg(feature = "virtual-duckdb-engine")]
+fn load_to_define(config: Option<&Path>) -> Result<crate::config::Config, String> {
+    let config = load_config(config)?;
+    crate::standby::refuse_standby_directory(&config.server.data_dir)?;
+    Ok(config)
+}
+
 /// `brainwire vgraph create`: validates the mapping against its source, then stores it.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_create(
@@ -777,7 +786,7 @@ pub fn vgraph_create(
     ddl: Option<&Path>,
     config: Option<&Path>,
 ) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     let data_dir = &config.server.data_dir;
     if name == config.server.default_database {
         return Err(format!("{name:?} is already the name of a stored graph"));
@@ -1147,7 +1156,7 @@ pub fn vgraph_status(name: Option<&str>, json: bool, config: Option<&Path>) -> R
 /// `brainwire vgraph drop`: removes the definition; the source data is untouched.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn vgraph_drop(name: &str, config: Option<&Path>) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     brainwire_virtual::catalog::remove(&config.server.data_dir, name).map_err(|e| e.to_string())?;
     println!(
         "virtual graph {name} dropped{}",
@@ -1199,7 +1208,7 @@ pub fn vgraph_materialize(
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_attach(name: &str, definition: &Path, config: Option<&Path>) -> Result<(), String> {
     use brainwire_virtual::hybrid::{self, HybridDefinition};
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     let text = std::fs::read_to_string(definition)
         .map_err(|e| format!("{}: {e}", definition.display()))?;
     let def = HybridDefinition::from_json(&text).map_err(|e| e.to_string())?;
@@ -1402,7 +1411,7 @@ pub(crate) fn hgraph_report(
 /// `brainwire hgraph detach`: removes the attachment; both graphs are untouched.
 #[cfg(feature = "virtual-duckdb-engine")]
 pub fn hgraph_detach(name: &str, config: Option<&Path>) -> Result<(), String> {
-    let config = load_config(config)?;
+    let config = load_to_define(config)?;
     if !brainwire_virtual::hybrid::remove(&config.server.data_dir, name)
         .map_err(|e| e.to_string())?
     {
