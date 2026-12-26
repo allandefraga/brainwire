@@ -33,8 +33,8 @@ the incomplete directory private and retry with a fresh path.
 stamp ACLs. It does not grant access to every graph. `health` can only read the
 selected graph. Set `BRAINWIRE_SERVER_AUTH_FILE` to the generated `policy.json`
 for the server, and `BRAINWIRE_BOLT_AUTH_FILE` to `admin.json` for your client
-(or `health.json` for readiness probes). Restart the server after changing its
-policy; this command is offline setup, not online user management. Keep mounted
+(or `health.json` for readiness probes). A running server reads a changed
+policy within 5 seconds; this command is offline setup, not online user management. Keep mounted
 files readable by the container's UID 10001 with appropriate ownership rather
 than making credentials world-readable; see [protected containers](protected-containers.md).
 
