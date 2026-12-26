@@ -155,8 +155,10 @@ impl Definitions {
         Ok(all)
     }
 
-    /// Make the definitions in `data_dir` these. What cannot be written is left out, with why.
-    pub(super) fn write(&mut self, data_dir: &Path) -> Result<(), String> {
+    /// Make the definitions in `data_dir` these. What cannot be written is left out, with why; whether
+    /// something was.
+    pub(super) fn write(&mut self, data_dir: &Path) -> Result<bool, String> {
+        let mut failed = false;
         for name in names(&catalog::definitions_dir(data_dir))? {
             if !self.virtuals.contains_key(&name) {
                 catalog::remove(data_dir, &name).map_err(|e| e.to_string())?;
@@ -176,6 +178,7 @@ impl Definitions {
             if written.is_err() {
                 let why = "it could not be written on the standby";
                 self.left_out.insert(name.clone(), why.into());
+                failed = true;
             }
         }
         for (name, text) in &self.hybrids {
@@ -190,9 +193,10 @@ impl Definitions {
             {
                 let why = "it could not be written on the standby";
                 self.left_out.insert(name.clone(), why.into());
+                failed = true;
             }
         }
-        Ok(())
+        Ok(failed)
     }
 }
 

@@ -415,10 +415,11 @@ impl Shared {
             return Err(NONSENSE);
         }
         let data_dir = self.data_dir.clone();
-        let written = spawn_blocking(move || all.write(&data_dir).map(|()| all)).await;
+        let written =
+            spawn_blocking(move || all.write(&data_dir).map(|failed| (all, failed))).await;
         let mut status = lock(&self.status);
         match written.map_err(later)? {
-            Ok(all) => {
+            Ok((all, failed)) => {
                 if status.left_out != all.left_out {
                     for (name, why) in &all.left_out {
                         eprintln!("standby: definition of virtual graph {name} not copied: {why}");
@@ -426,7 +427,8 @@ impl Shared {
                 }
                 status.left_out = all.left_out;
                 status.policy = all.policy;
-                Ok(all.digest)
+                // A digest that is not kept is asked for again, and what failed is retried.
+                Ok(if failed { String::new() } else { all.digest })
             }
             Err(why) => {
                 eprintln!("standby: definitions of virtual graphs: {why}");

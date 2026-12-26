@@ -1404,6 +1404,26 @@ fn definitions_of_virtual_graphs_are_copied_without_a_secret() {
 }
 
 #[test]
+fn a_definition_that_could_not_be_written_is_tried_again() {
+    use brainwire_virtual::catalog;
+    let mut pair = Pair::new();
+    let (theirs, ours) = (pair.dir.path().join("primary"), pair.copies());
+    let text = r#"{"version":"1","source":{"kind":"files","tables":{"t":{"path":"/data/one.parquet","format":"parquet"}}},
+        "nodes":[{"label":"A","table":"t","key":["id"]}]}"#;
+    let mapping = brainwire_virtual::mapping::VirtualMapping::from_json(text).unwrap();
+    catalog::replace(&theirs, "late", &mapping).unwrap();
+    // Nothing can be written under that name yet: a directory sits where its temporary file goes.
+    let in_the_way = catalog::definitions_dir(&ours).join(".late.tmp");
+    std::fs::create_dir_all(&in_the_way).unwrap();
+    pair.start();
+    pair.wait("left out", |s| s.left_out.contains_key("late"));
+    std::fs::remove_dir(&in_the_way).unwrap();
+    pair.wait("written", |s| {
+        s.left_out.is_empty() && catalog::read_raw(&ours, "late").is_ok()
+    });
+}
+
+#[test]
 fn what_looks_like_a_credential_is_one() {
     for text in [
         "postgres:host=db password=x",
