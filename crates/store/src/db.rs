@@ -113,6 +113,43 @@ pub struct Resources {
     /// Hot rows and adjacency lists of every open database, inside `cache_bytes`.
     records: std::sync::Mutex<Vec<std::sync::Weak<Records>>>,
     record_pool: std::sync::Arc<crate::records::Pool>,
+    pub(crate) readahead: std::sync::Arc<Readahead>,
+}
+
+/// What a long scan reads ahead, and the part of the configured cache all of them may use for it.
+const LONG_SCAN_READAHEAD: usize = 2 << 20;
+const READAHEAD_SHARE: usize = 8;
+
+/// The read buffers of the long scans that run now, outside the cache. Each scan takes a place;
+/// one that finds none reads ahead as little as RocksDB does by itself (up to 256 KiB), so many
+/// scans at once stay small, and none waits or fails.
+pub(crate) struct Readahead {
+    limit: usize,
+    used: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) struct ReadaheadPlace(std::sync::Arc<Readahead>);
+
+impl Readahead {
+    /// Sets the readahead of a scan about to start. It holds its place until the scan ends.
+    pub(crate) fn take(
+        self: &std::sync::Arc<Self>,
+        options: &mut rocksdb::ReadOptions,
+    ) -> Option<ReadaheadPlace> {
+        let room = |used: usize| {
+            let used = used + LONG_SCAN_READAHEAD;
+            (used <= self.limit).then_some(used)
+        };
+        self.used.fetch_update(Relaxed, Relaxed, room).ok()?;
+        options.set_readahead_size(LONG_SCAN_READAHEAD);
+        Some(ReadaheadPlace(self.clone()))
+    }
+}
+
+impl Drop for ReadaheadPlace {
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(LONG_SCAN_READAHEAD, Relaxed);
+    }
 }
 
 /// The part of the configured cache that holds records (`crate::records`), one in this many.
@@ -136,6 +173,17 @@ impl Resources {
         )
     }
 
+    /// Part of [`Self::memory_usage`]'s cache: what running reads hold, and the rows of records.
+    pub fn pinned_and_records(&self) -> (usize, usize) {
+        let records = self.record_pool.used.load(Relaxed);
+        (self.cache.get_pinned_usage(), records)
+    }
+
+    /// Memory the running long scans hold to read ahead, beside the cache.
+    pub fn readahead_bytes(&self) -> usize {
+        self.readahead.used.load(Relaxed)
+    }
+
     pub fn new(config: StoreConfig) -> Resources {
         // LRU, not HyperClockCache: lowering an LRU cache's capacity evicts at once, so the
         // process can give memory back under pressure while idle (a clock cache evicts only
@@ -149,6 +197,10 @@ impl Resources {
             cache.clone(),
         );
         Resources {
+            readahead: std::sync::Arc::new(Readahead {
+                limit: config.cache_bytes / READAHEAD_SHARE,
+                used: 0.into(),
+            }),
             config,
             cache,
             write_buffers,
@@ -302,6 +354,7 @@ pub struct Database {
     /// The DB options, kept to read RocksDB's tickers (WAL syncs in tests, block cache
     /// hits and misses for `db.memory()`); `None` for a database opened by `for_test`.
     pub(crate) statistics: Option<Options>,
+    pub(crate) readahead: std::sync::Arc<Readahead>,
     /// The process-wide block cache this database reads through, its configured size and the
     /// bytes of it given back for now.
     cache: Option<(Cache, usize, std::sync::Arc<std::sync::atomic::AtomicUsize>)>,
@@ -515,6 +568,7 @@ impl Database {
             build_threads: res.config.build_threads(),
             disk_reserve: wal_limit(res),
             statistics: Some(opts),
+            readahead: res.readahead.clone(),
             cache: Some((res.cache.clone(), res.block_bytes(), res.shed.clone())),
             records: res.records(),
             bulk_watch: Default::default(),
@@ -1014,6 +1068,10 @@ impl Database {
             build_threads: StoreConfig::for_tests().build_threads(),
             disk_reserve: 0,
             statistics: None,
+            readahead: std::sync::Arc::new(Readahead {
+                limit: usize::MAX,
+                used: 0.into(),
+            }),
             cache: None,
             records: std::sync::Arc::new(Records::new(Default::default())),
             bulk_watch: Default::default(),
@@ -1092,6 +1150,40 @@ mod tests {
         assert!(grown[0] < 12 << 20, "the scan cached {} bytes", grown[0]);
         // The same ranges through the cache do fill it: the test measures something.
         assert!(grown[1] > 40 << 20, "cached only {} bytes", grown[1]);
+    }
+
+    /// Each long scan reads 2 MiB ahead while an eighth of the cache has room for it. The others
+    /// read ahead less, see the same rows, and take no memory of that size.
+    #[test]
+    fn many_long_scans_read_ahead_inside_their_share() {
+        use crate::txn::Cf;
+        let (_dir, resources, db) = flushed_store(20_000, 32 << 20);
+        let txn = db.begin();
+        // How many scans run inside each other, and what they hold at the deepest point.
+        fn nested(
+            txn: &crate::txn::Txn<'_>,
+            depth: usize,
+            resources: &Resources,
+        ) -> (usize, usize) {
+            let (mut rows, mut held) = (0, 0);
+            txn.visit_prefix::<StoreError>(Cf::Node, &[], |_, _| {
+                rows += 1;
+                if rows == 10_000 {
+                    held = resources.readahead_bytes();
+                    if depth > 1 {
+                        let (inner, most) = nested(txn, depth - 1, resources);
+                        assert_eq!(inner, 20_000);
+                        held = most;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            (rows, held)
+        }
+        assert_eq!(nested(&txn, 1, &resources), (20_000, 2 << 20));
+        assert_eq!(nested(&txn, 6, &resources), (20_000, 4 << 20));
+        assert_eq!(resources.readahead_bytes(), 0);
     }
 
     #[test]

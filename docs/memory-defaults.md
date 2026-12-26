@@ -253,6 +253,14 @@ flowchart LR
     B --> D[(disk)]
 ```
 
+### What a long scan reads ahead
+
+A long scan reads 2 MiB ahead, so that a disk serves it in large pieces. That buffer is beside the
+cache, one for each scan that runs. All of them together may take an eighth of `memory.cache`: 16 MiB
+in a container of 512 MiB (8 scans), 256 MiB in one of 8 GiB (128 scans). A scan that finds no room
+reads as little ahead as RocksDB does by itself (up to 256 KiB): it sees the same rows, waits for
+nobody and holds almost nothing.
+
 ### Hot nodes and relationship lists
 
 A quarter of `memory.cache` holds what queries read most, ready to use: node rows, the

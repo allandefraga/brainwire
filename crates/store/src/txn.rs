@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-use crate::db::{Database, StoreError, COMMIT_SEQUENCE_KEY};
+use crate::db::{Database, ReadaheadPlace, StoreError, COMMIT_SEQUENCE_KEY};
 use crate::fulltext::is_posting_key;
 use crate::intents::{Claim, Wanted};
 use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PAGE};
@@ -22,8 +22,6 @@ use crate::records::{acl_page_key, record_key, Key as RecordKey, Records, ACL_PA
 /// Keys a range scan reads through the block cache before it switches to an
 /// uncached, read-ahead iterator (see `visit_matching`).
 const LONG_SCAN_KEYS: usize = 4096;
-/// Readahead of a long scan's uncached iterator.
-const LONG_SCAN_READAHEAD: usize = 2 << 20;
 /// A transaction that touches more keys than this claims none: the table's lock is shared.
 /// About 10,000 rows that each merge two nodes and a relationship.
 const MAX_CLAIMED_KEYS: usize = 200_000;
@@ -1077,8 +1075,9 @@ impl<'db> Txn<'db> {
     pub fn sorted_reader(&self, cf: Cf) -> Result<SortedReader<'_, 'db>, StoreError> {
         let mut options = rocksdb::ReadOptions::default();
         options.fill_cache(false);
-        options.set_readahead_size(LONG_SCAN_READAHEAD);
+        let place = self.db.readahead.take(&mut options);
         Ok(SortedReader {
+            _place: place,
             txn: self,
             cf,
             disk: self
@@ -1092,6 +1091,7 @@ impl<'db> Txn<'db> {
     /// through the block cache, with no fixed readahead per seek.
     pub fn sparse_reader(&self, cf: Cf) -> Result<SortedReader<'_, 'db>, StoreError> {
         Ok(SortedReader {
+            _place: None,
             txn: self,
             cf,
             disk: self.snapshot.raw_iterator_cf(&self.db.cf(cf.name())?),
@@ -1316,7 +1316,8 @@ impl<'db> Txn<'db> {
         // skipping every newer, snapshot-invisible key past it (concurrent
         // writers make that skip grow with the write rate).
         let handle = self.db.cf(cf.name())?;
-        let iterator = |long: bool| {
+        let mut _place = None;
+        let mut iterator = |long: bool| {
             let mut options = rocksdb::ReadOptions::default();
             if let Some(upper) = &upper {
                 options.set_iterate_upper_bound(upper.clone());
@@ -1326,7 +1327,7 @@ impl<'db> Txn<'db> {
                 // of the block cache leaves the cache to the hot point reads and keeps
                 // process memory flat; the OS page cache and readahead serve the scan.
                 options.fill_cache(false);
-                options.set_readahead_size(LONG_SCAN_READAHEAD);
+                _place = self.db.readahead.take(&mut options);
             }
             self.snapshot.raw_iterator_cf_opt(&handle, options)
         };
@@ -3747,6 +3748,7 @@ impl KeyWalk<'_> {
 
 /// See [`Txn::sorted_reader`].
 pub struct SortedReader<'t, 'db> {
+    _place: Option<ReadaheadPlace>,
     txn: &'t Txn<'db>,
     cf: Cf,
     disk: rocksdb::DBRawIteratorWithThreadMode<'t, rocksdb::DB>,
