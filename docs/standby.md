@@ -198,6 +198,13 @@ proven by the certificate and the token, takes no more commits, stops, and refus
 directory from then on, also without `--standby-config`. It asks before it opens its graphs, so a
 machine that comes back after a promotion does not serve.
 
+If the port at `peer` is open but nothing answers, that is a promoted server that is still opening its
+graphs, since a standby never listens. The returning primary then waits, and says so once in its
+log, for up to 10 minutes, long enough to open large graphs; if the port stays silent, it does not
+start, so that it takes no commit that the other one would fence. A machine that is not there at
+all (connection refused, no route) does not hold it back: losing one machine must not stop the
+other.
+
 This **does not protect a network split**. A primary that is cut off from the promoted server but
 not from its clients goes on taking commits, and they are lost. It does not protect you either when
 the promoted server is down, or runs without `--standby-config` and so does not answer. Only

@@ -10,7 +10,7 @@ use brainwire_replication::network::TransportError;
 use brainwire_store::standby::{Place, StandbyError};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 use super::definitions::Definitions;
@@ -21,6 +21,8 @@ use crate::databases::Databases;
 /// if 20 ms of lag or a scan of a very long list of graphs ever matters.
 const LOOK: Duration = Duration::from_millis(20);
 const WATCH: Duration = Duration::from_secs(1);
+/// How long a returning primary waits for a peer whose port is open but silent.
+const SILENT_PEER: Duration = Duration::from_secs(600);
 /// Copies for new followers being read at once.
 const SEEDS: usize = 2;
 
@@ -85,6 +87,14 @@ impl Drop for Remove {
 /// Before the graphs open: what this directory is, and whether the other server took its place.
 /// A server that does not answer is no reason to wait for: that is how a standby looks, too.
 pub(crate) async fn prepare(data_dir: &Path, config: &StandbyConfig) -> Result<Pair, String> {
+    prepare_within(data_dir, config, SILENT_PEER).await
+}
+
+pub(super) async fn prepare_within(
+    data_dir: &Path,
+    config: &StandbyConfig,
+    patience: Duration,
+) -> Result<Pair, String> {
     let held = hold(data_dir)?;
     let marker = claim_directory(data_dir, config)?;
     let missing = "the primary's directory has no instance";
@@ -94,12 +104,51 @@ pub(crate) async fn prepare(data_dir: &Path, config: &StandbyConfig) -> Result<P
         epoch: marker.epoch,
         _held: held,
     };
-    let asked = tokio::time::timeout(Duration::from_secs(3), promoted(&pair.link)).await;
-    if let Ok(Ok(epoch)) = asked {
+    if let Some(epoch) = ask_peer(&pair.link, &config.peer, patience).await? {
         fence(data_dir, epoch)?;
         refuse_standby_directory(data_dir)?;
     }
     Ok(pair)
+}
+
+/// The epoch of the other server if it was promoted. A standby never listens, so a port that is
+/// open and silent is a promoted server that is still opening its graphs: wait for it, up to
+/// `patience`, and then do not start. A machine that is not there goes on, or losing one would
+/// stop the other.
+async fn ask_peer(
+    link: &LinkSettings,
+    peer: &str,
+    patience: Duration,
+) -> Result<Option<u64>, String> {
+    let until = Instant::now() + patience;
+    let mut said = false;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(3), promoted(link)).await {
+            Ok(Ok(epoch)) => return Ok(Some(epoch)),
+            Ok(Err(Some(_))) => return Ok(None),
+            _ => {}
+        }
+        let port = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(peer)).await;
+        if !matches!(port, Ok(Ok(_))) {
+            return Ok(None);
+        }
+        if Instant::now() >= until {
+            return Err(format!(
+                "the server at {peer} accepts connections but does not answer: it may be a \
+                 promoted server that is still starting. Not started, so that no commit is \
+                 taken that it would fence; try again when it answers or is stopped"
+            ));
+        }
+        if !said {
+            said = true;
+            eprintln!(
+                "standby: the server at {peer} accepts connections but does not answer yet: \
+                 waiting up to {} s for it, and not starting if it stays silent",
+                patience.as_secs()
+            );
+        }
+        tokio::time::sleep(FENCE_EVERY).await;
+    }
 }
 
 /// The epoch of the other server if it was promoted; else what it answers, `None` for nothing.

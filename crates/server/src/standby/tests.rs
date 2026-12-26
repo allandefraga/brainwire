@@ -13,6 +13,7 @@ use tokio::runtime::Runtime;
 
 use super::*;
 use crate::databases::Databases;
+use crate::standby::primary::prepare_within;
 
 fn runtime() -> Runtime {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -1448,4 +1449,41 @@ fn another_access_policy_is_no_reason_to_serve() {
     let to = configuration(pair.dir.path(), Role::Standby, NOBODY.into());
     assert!(promote(&config, &to, true).is_err());
     assert!(pair.marker("standby").role == Role::Standby);
+}
+
+#[test]
+fn a_returning_primary_waits_for_a_peer_that_is_open_but_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let on = runtime();
+    let (silent, address) = listen(&on);
+    // Accepts and never answers: a promoted server that is still opening its graphs.
+    let keep = on.spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let config = configuration(dir.path(), Role::Primary, address);
+    let started = Instant::now();
+    let why = on
+        .block_on(prepare_within(dir.path(), &config, Duration::from_secs(8)))
+        .err()
+        .expect("it must not start");
+    assert!(
+        why.contains("does not answer") && started.elapsed() >= Duration::from_secs(8),
+        "{why}"
+    );
+    keep.abort();
+    // Nobody at the address: today's rule, it goes on.
+    let nobody = {
+        let (closed, address) = listen(&on);
+        drop(closed);
+        address
+    };
+    let config = configuration(dir.path(), Role::Primary, nobody);
+    let started = Instant::now();
+    assert!(on
+        .block_on(prepare_within(dir.path(), &config, Duration::from_secs(8)))
+        .is_ok());
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
