@@ -1091,9 +1091,9 @@ fn max_flow(
     }
     // Arc 2k is relationship k, arc 2k+1 its reverse; the super source/sink are n and n+1.
     let (s, t) = (n, n + 1);
+    ctx.budget.charge(2 * (m + n) * 48 + (n + 2) * 48)?;
     let mut cap: Vec<f64> = Vec::with_capacity(2 * (m + n));
     let mut arcs: Vec<(usize, usize)> = Vec::with_capacity(2 * (m + n));
-    ctx.budget.charge(2 * (m + n) * 48 + (n + 2) * 48)?;
     for e in &net.edges {
         let c = match graph::edge_property(ctx, &e.rel, &capacity)? {
             Value::Int(c) if c >= 0 => c as f64,

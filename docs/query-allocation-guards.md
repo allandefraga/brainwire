@@ -143,6 +143,14 @@ transaction. Parsing, Bolt transport, a single storage operation, commit and
 long analytics/native calls are not preempted and can exceed the deadline.
 This is not hard cancellation or a total network request deadline.
 
+## Large values
+
+Functions, operators and aggregations that build something as large as the data (`string.join`,
+`toJSON`, `replace`, the regular expression functions, `+` and `||` on texts and lists, `split`,
+slices, `list.*`, `collect`, `min` and `max`) charge the value **before** they allocate it, and give
+back what they charged beyond it when they return. A statement that asks for more than its limit is
+refused with nothing built, so many of them at once cannot pass the memory of the container.
+
 ## Remaining boundaries
 
 Parser/transport allocations, allocator overhead, individual storage decoding,

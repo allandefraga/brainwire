@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A function charges a large value before it builds it.** Texts, lists and JSON made by
+  functions, operators, regular expressions and aggregations now take their place in `memory.query`
+  first, so statements that ask for too much are refused with nothing allocated. No statement needs
+  a larger limit than before, except that `min` and `max` now count the value they hold, and
+  several (`string.join`, `toJSON`, `||`, the regular expression functions) need less. See
+  [large values](docs/query-allocation-guards.md#large-values).
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of

@@ -1171,6 +1171,14 @@ impl<'a> Budget<'a> {
         self.peak.set(self.peak.get().max(attempted));
         Ok(())
     }
+    /// [`Self::charge`] for working memory beside the values a statement keeps. It takes its place
+    /// among the others, but a statement that fits its limit without it is not refused for it.
+    pub fn charge_work(&self, bytes: usize) -> Result<(), ExecError> {
+        if bytes > self.remaining() {
+            return Ok(());
+        }
+        self.charge(bytes)
+    }
     /// Pool growth with what is left of this RUN's patience. `holds` is what the query already
     /// has when `reservation` is a new lease of it.
     fn grow(&self, reservation: &Reservation, bytes: usize, holds: usize) -> Result<(), ExecError> {

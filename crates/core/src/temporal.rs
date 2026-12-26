@@ -583,7 +583,8 @@ pub fn read_offset(text: &str) -> Res<i32> {
         1
     } else {
         return Err(format!(
-            "{text:?} is not a time zone offset: use '+00:00', 'Z' or a name such as 'America/Sao_Paulo'"
+            "{} is not a time zone offset: use '+00:00', 'Z' or a name such as 'America/Sao_Paulo'",
+            quoted(text)
         ));
     };
     let hours = digits(s, 2);
@@ -601,8 +602,17 @@ pub fn read_offset(text: &str) -> Res<i32> {
             Ok(sign * (h * 3600 + m * 60 + sec) as i32)
         }
         _ => Err(format!(
-            "{text:?} is not a time zone offset from -18:00 to +18:00"
+            "{} is not a time zone offset from -18:00 to +18:00",
+            quoted(text)
         )),
+    }
+}
+
+/// `text` as an error message shows it: a caller's text may be many megabytes long.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(100) {
+        None => format!("{text:?}"),
+        Some((end, _)) => format!("{:?}...", &text[..end]),
     }
 }
 
@@ -612,14 +622,23 @@ pub fn read_zone(text: &str) -> Res<Tz> {
         return read_offset(text).map(Tz::Fixed);
     }
     Zone::read(text).map(Tz::Named).ok_or_else(|| {
-        format!("unknown time zone {text:?}: use a name such as 'America/Sao_Paulo' or an offset")
+        format!(
+            "unknown time zone {}: use a name such as 'America/Sao_Paulo' or an offset",
+            quoted(text)
+        )
     })
 }
 
 /// The value of `kind` an ISO 8601 text describes. A space may stand for the `T`. A date takes
 /// the date part of a datetime text; a datetime without an offset is UTC.
 pub fn parse(kind: Kind, text: &str) -> Res<Temporal> {
-    let wrong = || format!("{text:?} is not a {}: use ISO 8601 text", kind.name());
+    let wrong = || {
+        format!(
+            "{} is not a {}: use ISO 8601 text",
+            quoted(text),
+            kind.name()
+        )
+    };
     let bytes = text.as_bytes();
     if !text.is_ascii() {
         return Err(wrong());
@@ -661,7 +680,8 @@ pub fn parse(kind: Kind, text: &str) -> Res<Temporal> {
         let zoned = matches!(named, Some(Tz::Named(_)));
         if (parts.offset.is_some() || zoned) && !kind.has_offset() && kind != Kind::Date {
             return Err(format!(
-                "{text:?} has a time zone and a {} has none: use datetime()",
+                "{} has a time zone and a {} has none: use datetime()",
+                quoted(text),
                 kind.name()
             ));
         }
@@ -772,7 +792,12 @@ pub fn duration(months: i64, days: i64, seconds: i64, nanos: i64) -> Res<Tempora
 
 /// `P1Y2M3W4DT5H6M7.8S`. Any part may be negative or have a fraction; a leading `-` negates all.
 pub fn parse_duration(text: &str) -> Res<Temporal> {
-    let wrong = || format!("{text:?} is not a duration: use ISO 8601 text such as 'P1M2DT3H'");
+    let wrong = || {
+        format!(
+            "{} is not a duration: use ISO 8601 text such as 'P1M2DT3H'",
+            quoted(text)
+        )
+    };
     let mut s = text.as_bytes();
     let s = &mut s;
     let all = if eat(s, b'-') { -1i64 } else { 1 };
@@ -969,7 +994,7 @@ pub fn truncate(unit: &str, parts: Parts) -> Res<Parts> {
                 ..parts
             })
         } else {
-            Err(format!("cannot truncate a time to {unit:?}"))
+            Err(format!("cannot truncate a time to {}", quoted(unit)))
         };
     };
     let (year, month, _) = civil(days);
@@ -986,7 +1011,7 @@ pub fn truncate(unit: &str, parts: Parts) -> Res<Parts> {
         _ if unit.eq_ignore_ascii_case("decade") => years(10),
         _ if unit.eq_ignore_ascii_case("century") => years(100),
         _ if unit.eq_ignore_ascii_case("millennium") => years(1000),
-        _ => return Err(format!("cannot truncate this value to {unit:?}")),
+        _ => return Err(format!("cannot truncate this value to {}", quoted(unit))),
     };
     Ok(Parts {
         days: Some(days),

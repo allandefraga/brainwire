@@ -1111,7 +1111,7 @@ impl<'p> Accumulator<'p> {
         self
     }
 
-    /// Retained-byte growth of `work`, added to what a spill gives back.
+    /// Change of the retained bytes in `work`, added to what a spill gives back.
     fn held<T>(
         &mut self,
         ctx: &Context<'_, '_>,
@@ -1119,9 +1119,11 @@ impl<'p> Accumulator<'p> {
     ) -> Result<T, ExecError> {
         let before = ctx.budget.retained();
         let result = work(self);
+        // A minimum or maximum that gives way to a shorter one gives memory back.
         self.held = self
             .held
-            .saturating_add(ctx.budget.retained().saturating_sub(before));
+            .saturating_add(ctx.budget.retained())
+            .saturating_sub(before);
         result
     }
 
@@ -1769,16 +1771,14 @@ fn merge_state(
         (AggState::Min(a), AggState::Min(b)) => {
             if let Some(b) = b {
                 if a.as_ref().is_none_or(|x| val::sort_cmp(&b, x).is_lt()) {
-                    budget.retain(b.bytes())?;
-                    *a = Some(b);
+                    keep_one(a, b, budget)?;
                 }
             }
         }
         (AggState::Max(a), AggState::Max(b)) => {
             if let Some(b) = b {
                 if a.as_ref().is_none_or(|x| val::sort_cmp(&b, x).is_gt()) {
-                    budget.retain(b.bytes())?;
-                    *a = Some(b);
+                    keep_one(a, b, budget)?;
                 }
             }
         }
@@ -1806,6 +1806,17 @@ fn merge_state(
         }
         _ => unreachable!("merged states come from the same aggregate"),
     }
+    Ok(())
+}
+
+/// The value a `min` or `max` holds from now on. Its text or list is retained; the value itself is
+/// part of its group.
+fn keep_one(held: &mut Option<Val>, value: Val, budget: &Budget<'_>) -> Result<(), ExecError> {
+    let payload = |v: &Val| v.bytes() - std::mem::size_of::<Val>();
+    let old = held.take().map_or(0, |old| payload(&old));
+    budget.release(old);
+    budget.retain(payload(&value))?;
+    *held = Some(value);
     Ok(())
 }
 
@@ -1874,7 +1885,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
                 .as_ref()
                 .is_none_or(|c| val::sort_cmp(&value, c).is_lt())
             {
-                *current = Some(value);
+                keep_one(current, value, ctx.budget)?;
             }
         }
         AggState::Max(current) => {
@@ -1882,7 +1893,7 @@ fn update(state: &mut AggState, value: Val, ctx: &Context<'_, '_>) -> Result<(),
                 .as_ref()
                 .is_none_or(|c| val::sort_cmp(&value, c).is_gt())
             {
-                *current = Some(value);
+                keep_one(current, value, ctx.budget)?;
             }
         }
         AggState::Collect(items) => {
@@ -1989,7 +2000,7 @@ fn result(state: AggState, spec: &AggSpec, ctx: &Context<'_, '_>) -> Result<Val,
                 if items.is_empty() {
                     return Ok(Val::Null);
                 }
-                items.sort_by(f64::total_cmp);
+                items.sort_unstable_by(f64::total_cmp);
                 let position = fraction * (items.len() - 1) as f64;
                 let (low, high) = (position.floor() as usize, position.ceil() as usize);
                 Val::Float(items[low] + (items[high] - items[low]) * (position - low as f64))
