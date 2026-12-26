@@ -3,7 +3,6 @@
 //! anchored (bound variable, entity id, index, label scan) and push WHERE
 //! conjuncts down to the earliest step that binds their variables.
 use super::subquery::{clause_vars, Place, SubPlan};
-use super::val::Val;
 use super::*;
 use crate::ast::{Shortest, SubqueryKind};
 use std::collections::HashMap;
@@ -268,6 +267,10 @@ pub(super) struct ProjectPlan {
     /// Rows arrive already in ORDER BY order (an entity id or node id ordered scan),
     /// so LIMIT can stop the scan early.
     pub presorted: bool,
+    /// An index names the nodes, and the label in entity id order may fill the page first
+    /// (see [`run::label_first`]). For a restricted reader that is decided at run time: the
+    /// answer depends on nodes it is not shown, and `EXPLAIN` shows the plan.
+    pub by_entity: bool,
 }
 
 impl ProjectPlan {
@@ -1021,6 +1024,7 @@ impl Planner<'_, '_, '_> {
                             limit: None,
                             where_: after,
                             presorted: false,
+                            by_entity: false,
                         })));
                     }
                 }
@@ -1207,26 +1211,6 @@ impl Planner<'_, '_, '_> {
         }
     }
 
-    /// Whether the label read in order fills the page of `projection` before the index of
-    /// `anchor` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads
-    /// about `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
-    /// Only for a list, which had no index before: a value or a range is often a run of ids
-    /// (the newest rows), and the walk passes the nodes of every other label too.
-    fn page_before_index(&self, anchor: &NodeStep, projection: &ProjectPlan) -> bool {
-        let rows = |e: &Option<Expr>| match e.as_ref().map(|e| eval::eval(e, &[], self.ctx)) {
-            None => Some(0),
-            Some(Ok(Val::Int(rows))) => u64::try_from(rows).ok(),
-            Some(_) => None, // raised where the page is cut
-        };
-        let (Some(skip), Some(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
-            return false;
-        };
-        let page = skip.saturating_add(limit);
-        let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
-        matches!(anchor.access, Access::IndexHas(..))
-            && run::wide_lookup(self.ctx, anchor, page, most).unwrap_or(false)
-    }
-
     /// `MATCH (n:L) [WHERE ...] RETURN ... ORDER BY n.entity_id LIMIT k`: scan
     /// the primary key in entity id order and stop after `k` rows, so cursor
     /// pagination costs one page instead of one label scan. `ORDER BY id(n)` does the same in
@@ -1268,8 +1252,12 @@ impl Planner<'_, '_, '_> {
         // The ids a restricted reader is shown are not in storage order.
         let by_id = graph::id_key(self.ctx).is_none() && sorted_by(&is_id);
         let by_entity = sorted_by(&is_entity);
-        if (by_id || by_entity) && self.page_before_index(anchor, projection) {
-            anchor.access = Access::Scan;
+        if (by_id || by_entity) && matches!(anchor.access, Access::IndexHas(..)) {
+            if graph::id_key(self.ctx).is_some() {
+                projection.by_entity = true;
+            } else if run::label_first(self.ctx, anchor, projection) {
+                anchor.access = Access::Scan;
+            }
         }
         if by_id && matches!(anchor.access, Access::Scan) {
             // The filter stays, so the bound only says where to start.
@@ -1673,6 +1661,7 @@ impl Planner<'_, '_, '_> {
                 limit,
                 where_,
                 presorted: false,
+                by_entity: false,
             },
             next,
             columns,

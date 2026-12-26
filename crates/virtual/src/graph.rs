@@ -271,8 +271,25 @@ fn virtual_of(e: ExecError) -> VirtualError {
 }
 
 impl VirtualTxn {
+    /// `EXPLAIN` shows this reader nothing of the source's state (its version, whether the
+    /// cache has it): a write to what it may not read changes that too.
+    fn state_hidden(&self) -> bool {
+        self.visibility
+            .as_ref()
+            .is_some_and(|v| !v.sees_everything())
+    }
+
+    /// The source's version and the cache in use, as a query or its `EXPLAIN` has them.
+    fn state(&self, explain: bool) -> (Option<u64>, Option<&Generation>) {
+        if explain && self.state_hidden() {
+            return (None, None);
+        }
+        (self.txn.snapshot(), self.cache.as_deref())
+    }
+
     fn mapped_options(
         &self,
+        (snapshot, cache): (Option<u64>, Option<&Generation>),
         extra: &FragmentExtra,
         keys: Option<StoredKeys>,
         key_values: Vec<Value>,
@@ -281,7 +298,7 @@ impl VirtualTxn {
         let g = &self.graph;
         let mut column_types = g.column_types.clone();
         column_types.extend(extra.column_types.clone());
-        let mut temporal = if self.cache.is_some() {
+        let mut temporal = if cache.is_some() {
             g.temporal_cached.clone()
         } else {
             g.temporal.clone()
@@ -291,10 +308,10 @@ impl VirtualTxn {
         TranslateOptions {
             visibility_filter: self.visibility.is_some(),
             visibility: self.visibility.clone(),
-            snapshot: self.txn.snapshot(),
+            snapshot,
             column_types,
             temporal,
-            cache: self.cache.as_ref().map(|c| c.alias.clone()),
+            cache: cache.map(|c| c.alias.clone()),
             uncached: extra.uncached.clone(),
             stored_keys: keys,
             stored_var: stored_var.map(str::to_string),
@@ -338,15 +355,16 @@ impl VirtualTxn {
             (Some(_), true) => vec![Value::Int(0)],
             (Some(_), false) => vec![Value::Str("…".into())],
         };
+        let state = self.state(true);
         let t = translate(
             query,
             mapping,
             params,
-            &self.mapped_options(extra, keys, values, keyed),
+            &self.mapped_options(state, extra, keys, values, keyed),
         )
         .map_err(translate_error)?;
-        let sql = t.sql.clone() + &self.txn.explain_scans(&t.scans);
-        Ok((self.source_kind().into(), self.txn.snapshot(), sql))
+        let sql = t.sql.clone() + &self.txn.explain_scans(&t.scans, !self.state_hidden());
+        Ok((self.source_kind().into(), state.0, sql))
     }
 
     /// Runs `query` translated over `mapping` (the graph's own, or a hybrid fragment mapping)
@@ -392,7 +410,7 @@ impl VirtualTxn {
                         query,
                         mapping,
                         params,
-                        &self.mapped_options(extra, None, vec![], None),
+                        &self.mapped_options(self.state(false), extra, None, vec![], None),
                     )
                     .map_err(translate_error)?;
                     return Ok(fields(&t));
@@ -407,7 +425,13 @@ impl VirtualTxn {
                 }
             }
         };
-        let mut options = self.mapped_options(extra, stored_keys, key_values, stored_var);
+        let mut options = self.mapped_options(
+            self.state(false),
+            extra,
+            stored_keys,
+            key_values,
+            stored_var,
+        );
         let mut t = translate(query, mapping, params, &options).map_err(translate_error)?;
         if !fields_of(&fields(&t)) {
             return Ok(fields(&t));
@@ -863,17 +887,18 @@ impl VirtualTxn {
                 e => VirtualError::Procedure(e),
             });
         }
+        let (snapshot, cache) = self.state(explain);
         let mut options = TranslateOptions {
             visibility_filter: self.visibility.is_some(),
             visibility: self.visibility.clone(),
-            snapshot: self.txn.snapshot(),
+            snapshot,
             column_types: g.column_types.clone(),
-            temporal: if self.cache.is_some() {
+            temporal: if cache.is_some() {
                 g.temporal_cached.clone()
             } else {
                 g.temporal.clone()
             },
-            cache: self.cache.as_ref().map(|c| c.alias.clone()),
+            cache: cache.map(|c| c.alias.clone()),
             warehouse: g.warehouse.clone(),
             aggregate_columns: g.aggregate_columns.clone(),
             array_columns: g.array_columns.clone(),
@@ -905,12 +930,13 @@ impl VirtualTxn {
             }
             return Ok(Plan::Sql(t));
         }
-        let scans = self.txn.explain_scans(&t.scans);
+        let scans = self.txn.explain_scans(&t.scans, !self.state_hidden());
         let kind = g.mapping.source.kind();
-        let snapshot = self
-            .txn
-            .snapshot()
-            .map_or(Value::Null, |s| Value::Int(s as i64));
+        let snapshot = snapshot.map_or(Value::Null, |s| Value::Int(s as i64));
+        let cached = match self.state_hidden() {
+            true => Value::Null,
+            false => Value::Bool(cache.is_some()),
+        };
         Ok(Plan::Done(QueryOutput {
             fields: ["tier", "source", "snapshot", "sql", "cache"]
                 .map(String::from)
@@ -920,7 +946,7 @@ impl VirtualTxn {
                 Out::Value(Value::Str(kind.into())),
                 Out::Value(snapshot),
                 Out::Value(Value::Str(t.sql + &scans)),
-                Out::Value(Value::Bool(self.cache.is_some())),
+                Out::Value(cached),
             ]],
         }))
     }

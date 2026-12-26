@@ -219,9 +219,12 @@ and the policy fields `principals`, `deny`, `allowed_connectors`, `open_connecto
 restricted reader writes nothing, so `MERGE` and unique keys answer nothing either: every write is
 refused before it is planned.
 
+The plan `EXPLAIN` shows a restricted reader is a function of the query, the schema and the policy:
+a choice that depends on the data is made at run time, and the plan says so.
+
 How it is tested: `crates/cypher/tests/property_acl_oracle.rs` makes random graphs, policies and
 queries, and runs each query on the whole graph, on a copy whose hidden data was deleted, and on
-a new database that never held it. It judges the policy with code of its own. On live tables,
+a new database that never held it, `EXPLAIN` of the query included. It judges the policy with code of its own. On live tables,
 `crates/virtual/tests/graph.rs` and `crates/server/src/hybrid_tests.rs` do the same for a set of
 queries.
 

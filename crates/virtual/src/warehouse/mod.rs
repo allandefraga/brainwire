@@ -721,14 +721,14 @@ impl Session {
         self.held.clear();
     }
 
-    pub fn explain(&self, scan: &Scan) -> String {
+    pub fn explain(&self, scan: &Scan, pins: bool) -> String {
         let pin = |table: &str| match &self.state {
-            State::Databricks(versions) => self
+            State::Databricks(versions) if pins => self
                 .remote
                 .remote_name(table)
                 .ok()
                 .and_then(|n| versions.get(n).copied()),
-            State::Redshift(_) => None,
+            _ => None,
         };
         let mut scan = scan.clone();
         if let Some(j) = &mut scan.join {

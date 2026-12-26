@@ -2080,14 +2080,15 @@ impl SourceTxn {
         Ok(fetched)
     }
 
-    /// The statements the scans send, values as placeholders (`EXPLAIN`).
-    pub fn explain_scans(&self, scans: &[crate::pushdown::Scan]) -> String {
+    /// The statements the scans send, values as placeholders (`EXPLAIN`), with the versions of
+    /// the tables read so far if `pins`.
+    pub fn explain_scans(&self, scans: &[crate::pushdown::Scan], pins: bool) -> String {
         let Some(r) = &self.remote else {
             return String::new();
         };
         scans
             .iter()
-            .map(|s| format!("\n-- {} <- {}", s.temp, r.explain(s)))
+            .map(|s| format!("\n-- {} <- {}", s.temp, r.explain(s, pins)))
             .collect()
     }
 

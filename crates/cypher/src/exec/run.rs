@@ -2281,6 +2281,25 @@ pub(super) fn wide_lookup(
     }
 }
 
+/// Whether the label read in entity id order fills the page of `projection` before the index of
+/// `node` has named all its nodes. With `m` of `n` nodes named, a page of `k` rows reads about
+/// `k * n / m` nodes in order: fewer than `m` when `m * m > k * n`.
+/// Asked only for a list, which had no index before: a value or a range is often a run of ids
+/// (the newest rows), and the walk passes the nodes of every other label too.
+pub(super) fn label_first(
+    ctx: &Context<'_, '_>,
+    node: &NodeStep,
+    projection: &ProjectPlan,
+) -> bool {
+    let rows = |e: &Option<Expr>| e.as_ref().map_or(Ok(0), |e| eval::limit(e, ctx));
+    let (Ok(skip), Ok(limit)) = (rows(&projection.skip), rows(&projection.limit)) else {
+        return false; // raised where the page is cut
+    };
+    let page = skip.saturating_add(limit) as u64;
+    let most = |nodes: u64| page.saturating_mul(nodes).isqrt();
+    wide_lookup(ctx, node, page, most).unwrap_or(false)
+}
+
 /// Probe only when an index supplies a conservative set of physical edges.
 fn scan_relationship_index(
     ctx: &Context<'_, '_>,
@@ -3837,6 +3856,7 @@ mod merge_budget_tests {
             limit: None,
             where_: None,
             presorted: false,
+            by_entity: false,
         }
     }
 

@@ -1,6 +1,8 @@
 //! `MATCH (n:L) ... ORDER BY n.p LIMIT k` from an index on `p`: read in order, and only until
 //! `k` rows are found and every node tied with the last of them was seen. The rows go through
 //! the usual filters and the usual sort, so later ORDER BY keys and ties need nothing here.
+//! `ORDER BY n.entity_id` is read from the label in that order in the same way, when
+//! [`ProjectPlan::by_entity`] leaves the choice to this moment.
 use super::*;
 use brainwire_store::graph::Placed;
 use std::cell::RefCell;
@@ -40,8 +42,8 @@ pub(super) fn project(
         return Ok(rows);
     }
     match project_rows(ctx, segment, projection, input) {
-        // How far the walk got depends on nodes that a restricted reader is not shown, so it
-        // must not decide between an answer and an error (of a row past the page, say).
+        // Whether the walk went to its end depends on nodes that a restricted reader is not
+        // shown, so it must not decide between an answer and an error (of a row past the page).
         Err(error)
             if left == 0
                 && graph::id_key(ctx).is_some()
@@ -85,6 +87,17 @@ impl<'p> TopK<'p> {
         let [label] = node.labels.as_slice() else {
             return None;
         };
+        let ty = ctx.catalog.node_type(label)?;
+        if projection.by_entity {
+            return Some(Self {
+                ty,
+                field: "entity_id",
+                node,
+                filters,
+                projection,
+                never_null: true,
+            });
+        }
         let is_node = |e: &Expr| matches!(e, Expr::Var(v) if ctx.vars.slot(v) == Some(node.slot));
         let property = |e: &'p Expr| match e {
             Expr::Prop(base, field) if is_node(base) => Some(field.as_str()),
@@ -107,7 +120,6 @@ impl<'p> TopK<'p> {
             }
             _ => return None,
         };
-        let ty = ctx.catalog.node_type(label)?;
         // Null comes first in descending order.
         (ty.index_online(field) && (never_null || !*descending)).then_some(Self {
             ty,
@@ -125,6 +137,10 @@ impl<'p> TopK<'p> {
         let count = |e: &Option<Expr>| e.as_ref().map_or(Ok(0), |e| eval::limit(e, ctx)).ok();
         let limit = count(&self.projection.limit).filter(|limit| *limit > 0)?;
         let keep = limit.saturating_add(count(&self.projection.skip)?);
+        if self.projection.by_entity {
+            let first = label_first(ctx, self.node, self.projection);
+            return Some(if first { usize::MAX } else { 0 });
+        }
         let nodes = store::node_seq_bound(ctx.txn, self.ty.id).ok()? as usize;
         let patience = keep.saturating_mul(4).saturating_add(1024);
         let patience = patience.min((nodes / 16).max(64));
@@ -154,7 +170,7 @@ impl<'p> TopK<'p> {
         let keep = acc.borrow().out.keep;
         let mut complete = false;
         let mut walk = |candidate: &mut NodeCandidate<'_>| {
-            let visit = |id, placed| {
+            let mut visit = |id, placed| {
                 ctx.budget.tick()?;
                 if placed == Placed::Next && acc.borrow().kept >= keep {
                     complete = true;
@@ -173,6 +189,21 @@ impl<'p> TopK<'p> {
                 }
                 candidate(id, None)
             };
+            if self.projection.by_entity {
+                store::visit_entities_from::<Flow>(ctx.txn, "", |key, ty, id| {
+                    match ty == self.ty.id {
+                        // The key of a node made without an id, which reads as null.
+                        true if key.starts_with('~') && graph::visible(ctx, id)? => {
+                            return Err(Flow::Stop)
+                        }
+                        true => visit(id, Placed::Next)?,
+                        false => ctx.budget.tick()?,
+                    }
+                    Ok(true)
+                })?;
+                complete = true;
+                return Ok(());
+            }
             let all = store::visit_index_ordered::<Flow>(
                 ctx.txn,
                 self.ty,

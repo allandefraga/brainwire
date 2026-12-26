@@ -680,3 +680,78 @@ fn a_page_stops_at_its_last_row_and_at_the_time_limit() {
     );
     assert!(ask("MATCH (n:D) RETURN n.p ORDER BY n.p LIMIT 40").is_err());
 }
+
+/// A page in entity id order of the nodes a list names: whether the label or the index is read
+/// depends on hidden nodes, and nothing but time may tell.
+#[test]
+fn hidden_nodes_do_not_show_in_how_a_page_of_a_list_is_read() {
+    let list = |word: &str| Some(Value::List(vec![Value::Str(word.into())]));
+    let shown = (0..52).map(|i| match i {
+        3 => Doc(list("a"), 1, "ana"),
+        // A later row that fails.
+        4 => Doc(list("a"), 0, "ana"),
+        _ => Doc(list("b"), 1, "ana"),
+    });
+    let shown: Vec<Doc> = shown.collect();
+    let hidden: Vec<Doc> = (0..300).map(|_| Doc(list("a"), 1, "bob")).collect();
+    let (never, full) = (load(false, &shown), load(false, &shown));
+    let mut tx = full.1.begin();
+    write(&full.1, &mut tx, &hidden, 52);
+    tx.commit().unwrap();
+    for db in [&never.1, &full.1] {
+        let mut tx = db.begin();
+        // An id after every key that stands for no id, which is null and comes last.
+        for name in ["~none", "\u{e9}"] {
+            let props = Params::from([
+                ("p".into(), list("a").unwrap()),
+                ("k".into(), Value::Int(1)),
+            ]);
+            let catalog = db.catalog().unwrap().unwrap();
+            let id = merge_node(&mut tx, &catalog, "D", name, &props).unwrap();
+            let allow = vec!["ana".into()];
+            let acl = NodeAcl {
+                allow,
+                ..NodeAcl::default()
+            };
+            set_node_acl(&mut tx, id, &acl).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let run = |db: &Database, query: &str| {
+        let before = SERVED.with(|served| served.get());
+        let tx = QueryTransaction::begin(db).unwrap();
+        let mut tx = tx.with_read_visibility(reader("ana")).unwrap();
+        let rows = tx.run(query, &Params::new()).map(|out| out.rows);
+        let rows = format!("{:?}", rows.map_err(|e| e.to_string()));
+        (rows, SERVED.with(|served| served.get()) - before)
+    };
+    let page = "ORDER BY n.entity_id";
+    for (query, by_label) in [
+        (
+            format!("MATCH (n:D) WHERE 'a' IN n.p RETURN n.entity_id {page} LIMIT 1"),
+            1,
+        ),
+        (
+            format!(
+                "MATCH (n:D) WHERE 'a' IN n.p AND 1 / n.k > 0 RETURN n.entity_id {page} LIMIT 1"
+            ),
+            1,
+        ),
+        (
+            format!("MATCH (n:D) WHERE 'a' IN n.p RETURN n.entity_id {page} LIMIT 3"),
+            0,
+        ),
+    ] {
+        let ((with, served), (without, _)) = (run(&full.1, &query), run(&never.1, &query));
+        assert_eq!(with, without, "{query}");
+        assert!(with.starts_with("Ok"), "{query}: {with}");
+        assert_eq!(served, by_label, "{query}");
+        let explain = format!("EXPLAIN {query}");
+        let plan = run(&full.1, &explain).0;
+        assert_eq!(plan, run(&never.1, &explain).0);
+        assert!(
+            plan.contains("IndexHas(p) or EntityRange, chosen at run time"),
+            "{plan}"
+        );
+    }
+}

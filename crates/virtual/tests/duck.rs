@@ -1,11 +1,15 @@
 #![cfg(feature = "duckdb-engine")]
 use brainwire_core::acl::{NodeAcl, ReadVisibility, TableScope};
 use brainwire_core::value::Value;
+use brainwire_cypher::{ExecutionLimits, ExternalQueryBudget, QueryMemoryPool};
 use brainwire_virtual::duck::{ColumnType, DuckOptions, DuckSource};
 use brainwire_virtual::error::VirtualError;
-use brainwire_virtual::mapping::{SnapshotSpec, SourceSpec};
+use brainwire_virtual::graph::VirtualGraph;
+use brainwire_virtual::mapping::{SnapshotSpec, SourceSpec, VirtualMapping};
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn options() -> DuckOptions {
     DuckOptions {
@@ -690,6 +694,32 @@ fn ducklake_snapshot_is_pinned() {
             .unwrap(),
         vec![vec![Value::Int(2)]]
     );
+    // A plan names the version, but to a restricted reader: hidden writes make new ones too.
+    let json = format!(
+        r#"{{"version":"1","source":{{"kind":"ducklake","catalog":"{meta}","data_path":"{}"}},
+            "nodes":[{{"label":"T","table":"t","key":["a"]}}]}}"#,
+        data.display()
+    );
+    let graph = VirtualGraph::open("lk", VirtualMapping::from_json(&json).unwrap(), &opts).unwrap();
+    let plan = |who: Option<&ReadVisibility>| {
+        let mut budget = ExternalQueryBudget::begin(
+            &ExecutionLimits::default(),
+            &Arc::new(QueryMemoryPool::new(64 << 20)),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let query = "EXPLAIN MATCH (t:T) RETURN t.a";
+        let mut txn = graph.begin(who).unwrap();
+        txn.run(query, &BTreeMap::new(), &mut budget).unwrap().rows
+    };
+    let reader = ReadVisibility {
+        principals: vec!["ana".into()],
+        ..Default::default()
+    };
+    let (shown, whole) = (plan(Some(&reader)), plan(None));
+    w.execute_batch("INSERT INTO lk.t VALUES (3);").unwrap();
+    assert_eq!(plan(Some(&reader)), shown);
+    assert_ne!(plan(None), whole);
 }
 
 #[test]

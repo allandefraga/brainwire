@@ -430,7 +430,8 @@ returns one row with the columns `tier`, `source`, `snapshot`, `sql` and
 `cache`, for example `pushdown`, `duckdb`, null,
 `SELECT "n0"."name" AS "c0" FROM "customers" AS "n0" WHERE ("n0"."id" IS NOT NULL)`
 and `false`. `cache` is `true` when the transaction reads the local cache
-(section 13).
+(section 13). For a restricted reader `snapshot` and `cache` are null and the SQL names no
+version, because a write to rows it may not read changes them too.
 
 ## 6. Permissions
 

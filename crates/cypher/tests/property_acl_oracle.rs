@@ -908,6 +908,9 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id, n.l"),
         format!("MATCH (n:A) WHERE '{w}' IN n.l AND n.x = {k} RETURN count(*)"),
         format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id ORDER BY n.entity_id LIMIT 2"),
+        // The label in order or the index, whichever is short: a later row must not raise its error.
+        format!("MATCH (n:A) WHERE '{w}' IN n.l AND 12 / n.x > 3 RETURN n.entity_id ORDER BY n.entity_id LIMIT 1"),
+        format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id, n.x ORDER BY n.entity_id SKIP 1 LIMIT 3"),
         format!("MATCH (n:A) WHERE '{w}' IN n.l RETURN n.entity_id ORDER BY id(n) SKIP 1 LIMIT 2"),
         format!("MATCH (n:A) WHERE n.x = {k} RETURN n.entity_id ORDER BY n.entity_id LIMIT 2"),
         format!("MATCH (n:A) WHERE n.l = ['{w}'] RETURN n.entity_id"),
@@ -1023,6 +1026,23 @@ fn compare(seed: u64, nodes: usize) -> (usize, usize, usize) {
             )
         };
         assert_eq!(got, want, "{}", context());
+        // Its plan is that of the query, the schema and the policy.
+        if !query.starts_with("EXPLAIN") {
+            let explain = format!("EXPLAIN {query}");
+            let plan = answer(&full, &policy, &explain, how);
+            assert_eq!(
+                plan,
+                answer(&left, &everyone, &explain, how),
+                "{}",
+                context()
+            );
+            assert_eq!(
+                plan,
+                answer(&never, &everyone, &explain, how),
+                "{}",
+                context()
+            );
+        }
         // Ids are in no order, so what they order differs from store to store.
         if !["ORDER BY id(", "ORDER BY elementId("]
             .iter()
@@ -1150,7 +1170,7 @@ fn limited(
 }
 
 /// A limit counts what its reader sees: with a few visible nodes among many hidden ones, no
-/// query asks for more memory than without those, but for a fixed amount.
+/// query asks for more memory than without those, but for a fixed amount, and none has another plan.
 #[test]
 fn hidden_data_does_not_use_up_a_limit() {
     let mut rng = Rng(number("PROPERTY_ACL_SEED", 1));
@@ -1186,6 +1206,12 @@ fn hidden_data_does_not_use_up_a_limit() {
         let (_, with) = limited(&full, &policy, &query, enough + (8 << 10));
         if with != without {
             over.push(format!("{with:?} for {without:?}: {query}"));
+        }
+        let explain = format!("EXPLAIN {}", query.trim_start_matches("EXPLAIN "));
+        let plan = |db, policy| answer(db, policy, &explain, How::Rows);
+        let (with, without) = (plan(&full, &policy), plan(&never, &everyone));
+        if with != without {
+            over.push(format!("{with:?} for {without:?}: {explain}"));
         }
     }
     assert!(over.is_empty(), "{}\n{}", over.len(), over.join("\n"));

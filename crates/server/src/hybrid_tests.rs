@@ -2720,6 +2720,29 @@ fn a_transaction_reads_one_snapshot_on_both_sides() {
     assert_eq!(fresh.run(q, &p).map(rows).unwrap(), ["Int(9)"]);
 }
 
+/// The plan a restricted reader is shown stays the same when others write what it may not read.
+#[test]
+fn a_plan_does_not_tell_a_restricted_reader_of_a_write() {
+    let Some(fx) = fixture(Kind::Lake) else {
+        eprintln!("skipped: BRAINWIRE_TEST_DUCKLAKE_EXTENSION_DIR is not set");
+        return;
+    };
+    let alice = ReadVisibility {
+        principals: vec!["alice".into()],
+        ..Default::default()
+    };
+    let q = "EXPLAIN MATCH (c:Customer)<-[:PLACED_BY]-(o:Order) RETURN o";
+    let plans =
+        |who: Option<&ReadVisibility>| run(&fx, "crm", q, &BTreeMap::new(), who.cloned()).unwrap();
+    let (shown, whole) = (plans(Some(&alice)), plans(None));
+    let writer = fx.lake_writer.as_ref().unwrap();
+    writer
+        .execute_batch("INSERT INTO lk.orders VALUES ('o10', 'c1', 'ok', 1, ['bob']);")
+        .unwrap();
+    assert_eq!(plans(Some(&alice)), shown);
+    assert_ne!(plans(None), whole);
+}
+
 fn not_supported(r: Result<Vec<String>, ExecError>, needle: &str) {
     match r {
         Err(ExecError::External { code, message }) => {

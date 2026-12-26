@@ -31,6 +31,11 @@
   stores of earlier versions open as they are. An id saved by a restricted reader under an earlier
   version no longer matches: use `entity_id`. See
   [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **A restricted reader's `EXPLAIN` depends on the query, the schema and its permissions, and on no
+  data.** Where the way to read is picked by what the graph holds, the plan says that it is chosen
+  at run time. Over an attached source, the `snapshot` and `cache` columns are null for that reader
+  and the SQL names no version. Readers who see everything get the plan they got before. See
+  [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
 - **Virtual graphs: `sources` of a relationship also count when it lives in its node's own table.**
   A relationship or link kept in a column of the node's table now follows its own `sources` for a
   reader with a `table_scope`, as one in a table of its own did. See
