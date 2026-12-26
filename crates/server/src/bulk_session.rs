@@ -22,7 +22,7 @@
 //! `nodes`, `edges` and `abort` with an immediate error.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,47 @@ enum State {
     Done,
 }
 
+/// Bytes the open sessions hold in memory and how many are open, read without the map's lock: a
+/// session that starts may keep that lock for long, and the memory guard must not wait for it.
+#[derive(Default)]
+struct Total {
+    bytes: AtomicU64,
+    open: AtomicUsize,
+}
+
+/// One session's part of [`Total`], until it is dropped.
+struct Held {
+    bytes: AtomicU64,
+    total: Arc<Total>,
+}
+
+impl Held {
+    fn new(total: &Arc<Total>) -> Self {
+        total.open.fetch_add(1, Ordering::Relaxed);
+        Self {
+            bytes: AtomicU64::new(0),
+            total: Arc::clone(total),
+        }
+    }
+
+    fn get(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, bytes: u64) {
+        self.total.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let before = self.bytes.swap(bytes, Ordering::Relaxed);
+        self.total.bytes.fetch_sub(before, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.set(0);
+        self.total.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct Session {
     id: String,
     database: String,
@@ -93,7 +134,7 @@ struct Session {
     state: Mutex<State>,
     nodes: AtomicU64,
     edges: AtomicU64,
-    held: AtomicU64,
+    held: Held,
     scratch: AtomicU64,
     /// Milliseconds after `opened` of the last call.
     last_used: AtomicU64,
@@ -141,8 +182,7 @@ impl Session {
         };
         let (added, result) = add(loader);
         rows.fetch_add(added, Ordering::Relaxed);
-        self.held
-            .store(loader.held_bytes() as u64, Ordering::Relaxed);
+        self.held.set(loader.held_bytes() as u64);
         self.scratch
             .store(loader.scratch_bytes(), Ordering::Relaxed);
         self.touch();
@@ -172,6 +212,7 @@ pub(crate) struct Sessions {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     idle_timeout: Duration,
     drain_timeout: Duration,
+    total: Arc<Total>,
     /// A thread is writing row buffers to disk to give memory back.
     relieving: AtomicBool,
     /// Times it did.
@@ -182,12 +223,21 @@ pub(crate) struct Sessions {
     fail: std::sync::atomic::AtomicU8,
 }
 
+struct Relieving(Arc<Sessions>);
+
+impl Drop for Relieving {
+    fn drop(&mut self) {
+        self.0.relieving.store(false, Ordering::Release);
+    }
+}
+
 impl Sessions {
     pub(crate) fn new(idle_timeout: Duration, drain_timeout: Duration) -> Self {
         Self {
             sessions: Mutex::default(),
             idle_timeout,
             drain_timeout,
+            total: Arc::default(),
             relieving: AtomicBool::new(false),
             early_flushes: AtomicU64::new(0),
             #[cfg(test)]
@@ -276,9 +326,11 @@ impl Sessions {
 
     /// Bytes the open sessions hold in memory, and how many are open.
     pub(crate) fn held(&self) -> (u64, usize) {
-        let map = self.map();
-        let held = map.values().map(|s| s.held.load(Ordering::Relaxed)).sum();
-        (held, map.len())
+        let total = &self.total;
+        (
+            total.bytes.load(Ordering::Relaxed),
+            total.open.load(Ordering::Relaxed),
+        )
     }
 
     /// The process is short of memory: writes the row buffers of the sessions to disk. Near the
@@ -288,16 +340,11 @@ impl Sessions {
         if self.held().0 < WORTH_FLUSHING || self.relieving.swap(true, Ordering::AcqRel) {
             return;
         }
-        let sessions = Arc::clone(self);
-        let started = std::thread::Builder::new()
+        // Dropped however the thread ends, and when it cannot start.
+        let relieving = Relieving(Arc::clone(self));
+        let _ = std::thread::Builder::new()
             .name("brainwire-bulk-relief".into())
-            .spawn(move || {
-                sessions.flush();
-                sessions.relieving.store(false, Ordering::Release);
-            });
-        if started.is_err() {
-            self.relieving.store(false, Ordering::Release);
-        }
+            .spawn(move || relieving.0.flush());
     }
 
     fn flush(&self) {
@@ -317,7 +364,7 @@ impl Sessions {
             // An error ends the load, and the next call says why.
             let _ = loader.flush();
             let held = loader.held_bytes() as u64;
-            session.held.store(held, Ordering::Relaxed);
+            session.held.set(held);
             session
                 .scratch
                 .store(loader.scratch_bytes(), Ordering::Relaxed);
@@ -532,7 +579,7 @@ pub(crate) fn procedure(
                     state: Mutex::new(State::Open(Box::new(loader))),
                     nodes: AtomicU64::new(0),
                     edges: AtomicU64::new(0),
-                    held: AtomicU64::new(0),
+                    held: Held::new(&sessions.total),
                     scratch: AtomicU64::new(0),
                     last_used: AtomicU64::new(0),
                 }),
@@ -650,7 +697,7 @@ pub(crate) fn procedure(
                         strings(&s.labels),
                         strings(&s.rels),
                         int(s.nodes.load(Ordering::Relaxed) + s.edges.load(Ordering::Relaxed)),
-                        int(s.held.load(Ordering::Relaxed)),
+                        int(s.held.get()),
                         int(s.idle().as_secs()),
                         int(s.scratch.load(Ordering::Relaxed)),
                     ]

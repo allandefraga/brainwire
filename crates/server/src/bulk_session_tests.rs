@@ -816,6 +816,21 @@ fn a_session_writes_its_rows_to_disk_when_memory_is_short() {
     let bulk = fx.dbs.bulk();
     let full = bulk.held();
     assert!(full.0 > super::WORTH_FLUSHING && full.1 == 1, "{full:?}");
+    // Read while another session starts, which keeps the map's lock.
+    {
+        let _starts = bulk.map();
+        assert_eq!(bulk.held(), full);
+    }
+    // A flush that panics does not end the relief for ever.
+    let relieving = &bulk.relieving;
+    relieving.store(true, std::sync::atomic::Ordering::Release);
+    let guard = super::Relieving(std::sync::Arc::clone(bulk));
+    let panics = std::thread::spawn(move || {
+        let _guard = guard;
+        panic!("a flush that fails");
+    });
+    assert!(panics.join().is_err());
+    assert!(!relieving.load(std::sync::atomic::Ordering::Acquire));
     bulk.relieve();
     let started = std::time::Instant::now();
     while bulk.held().0 >= super::WORTH_FLUSHING {
