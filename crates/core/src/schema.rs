@@ -157,10 +157,11 @@ pub struct NodeType {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub populating: Vec<String>,
     /// Indexed properties whose index also holds the infinities, so that it answers a range
-    /// with one bound, and the elements of lists, for `x IN n.list`. Indexes built before v0.46
-    /// hold neither.
-    // ponytail: v0.45 ignores this and would index no infinity or list written while it runs;
-    // recreate the index after a downgrade and a new upgrade if a graph stores them.
+    /// with one bound, and the elements of lists, for `x IN n.list`, and keeps a long text
+    /// short. Indexes built before v0.46 do none of it.
+    // ponytail: v0.45 ignores this and would index no infinity or list written while it runs,
+    // and miss long texts; recreate the index after a downgrade and a new upgrade if a graph
+    // stores them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extended_indexes: Vec<String>,
     /// Column ids of dropped properties. They are never reused, so values

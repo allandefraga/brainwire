@@ -20,7 +20,7 @@ use brainwire_core::schema::{
 
 use crate::db::{Database, StoreError};
 use crate::graph::{
-    catalog_error, decode_node, index_field_prefix, index_keys, node_id_value, GraphError,
+    catalog_error, decode_node, index_field_prefix, index_keys, node_id_value, GraphError, Halt,
     CATALOG_KEY, INDEX_READY_KEY,
 };
 use crate::txn::{Cf, Txn, TxnError};
@@ -413,62 +413,99 @@ fn drop_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError>
     Ok(())
 }
 
+/// One batch of nodes for every pending index of the label of `job` that has got as far as the
+/// one furthest behind: indexes created together share one read of the label, and one created
+/// later catches up with the others first.
 fn build_batch(txn: &mut Txn, job: &[u8], batch: usize) -> Result<(), GraphError> {
-    let cursor = txn.get_for_update(Cf::Meta, job)?;
-    let prefix = &job[BUILD_JOB.len()..];
-    let mut input = prefix;
+    struct Build {
+        job: Vec<u8>,
+        field: String,
+        start: u64,
+        open: bool,
+    }
+    let mut input = &job[BUILD_JOB.len()..];
     let type_id = TypeId(get_u16(&mut input).map_err(StoreError::from)?);
-    let field = String::from_utf8(get_bytes(&mut input).map_err(StoreError::from)?)
-        .map_err(|_| StoreError::Corrupt("index job field".into()))?;
-    let mut catalog = load(txn)?;
-    let Some(ty) = catalog
-        .node_types
-        .iter()
-        .find(|ty| ty.id == type_id && ty.populating.contains(&field))
-        .cloned()
-    else {
-        txn.delete(Cf::Meta, job.to_vec());
-        return Ok(());
-    };
     let (lo, hi) = NodeId::type_range(0, type_id)?;
-    let start = match cursor.as_deref() {
-        Some(last) if !last.is_empty() => node_id_value(last)?.0 + 1,
-        _ => lo.0,
-    };
-    let keys = take_keys(batch, |visit| {
-        txn.visit_range(
-            Cf::Node,
-            &start.to_be_bytes(),
-            &(hi.0 + 1).to_be_bytes(),
-            |key, _| visit(key),
-        )
-    })?;
-    for key in &keys {
-        // Tracked reads: a writer that changes one of these nodes first makes
-        // this batch conflict instead of indexing a value it already replaced.
-        let Some(bytes) = txn.get_for_update(Cf::Node, key)? else {
-            continue;
+    let mut catalog = load(txn)?;
+    let ty = catalog.node_types.iter().find(|ty| ty.id == type_id);
+    let ty = ty.cloned();
+    let label = [BUILD_JOB, &type_id.0.to_be_bytes()].concat();
+    let mut builds = Vec::new();
+    for job in take_keys(usize::MAX, |visit| {
+        txn.visit_prefix(Cf::Meta, &label, |key, _| visit(key))
+    })? {
+        let mut input = &job[label.len()..];
+        let field = String::from_utf8(get_bytes(&mut input).map_err(StoreError::from)?)
+            .map_err(|_| StoreError::Corrupt("index job field".into()))?;
+        let start = match txn.get_for_update(Cf::Meta, &job)?.as_deref() {
+            Some(last) if !last.is_empty() => node_id_value(last)?.0 + 1,
+            _ => lo.0,
         };
-        let id = node_id_value(key)?;
-        let (_, row) = decode_node(&bytes)?;
-        let open = ty.index_extended(&field);
-        for entry in index_keys(prefix, &row, &ty, &field, id, open) {
-            txn.put(Cf::Idx, entry, Vec::new());
+        match &ty {
+            Some(ty) if ty.populating.contains(&field) => builds.push(Build {
+                open: ty.index_extended(&field),
+                job,
+                field,
+                start,
+            }),
+            _ => txn.delete(Cf::Meta, job),
         }
     }
-    match keys.last() {
-        Some(last) if keys.len() == batch => txn.put(Cf::Meta, job.to_vec(), last.clone()),
-        _ => {
-            let ty = catalog
-                .node_types
-                .iter_mut()
-                .find(|ty| ty.id == type_id)
-                .expect("found above");
-            ty.populating.retain(|f| *f != field);
-            // Same schema, so the version stays; this is the one catalog write.
-            store(txn, &catalog)?;
-            txn.delete(Cf::Meta, job.to_vec());
+    let (Some(ty), Some(start)) = (ty, builds.iter().map(|b| b.start).min()) else {
+        return Ok(());
+    };
+    // Up to where the next index has got: from there on they go together.
+    let ahead = builds.iter().map(|b| b.start).filter(|s| *s > start).min();
+    let end = ahead.unwrap_or(hi.0 + 1);
+    builds.retain(|b| b.start == start);
+    let (mut nodes, mut entries) = (Vec::new(), Vec::new());
+    let read = txn.visit_range::<Halt<StoreError>>(
+        Cf::Node,
+        &start.to_be_bytes(),
+        &end.to_be_bytes(),
+        |key, bytes| {
+            let id = node_id_value(key)?;
+            let (_, row) = decode_node(bytes)?;
+            for build in &builds {
+                let prefix = &build.job[BUILD_JOB.len()..];
+                entries.extend(index_keys(prefix, &row, &ty, &build.field, id, build.open));
+            }
+            nodes.push(key.to_vec());
+            if nodes.len() == batch {
+                return Err(Halt::Done);
+            }
+            Ok(())
+        },
+    );
+    if let Err(Halt::Error(error)) = read {
+        return Err(error.into());
+    }
+    // A writer that changes one of these nodes first makes this batch conflict instead of
+    // indexing a value it already replaced.
+    for key in &nodes {
+        txn.depend(Cf::Node, key);
+    }
+    for entry in entries {
+        txn.put(Cf::Idx, entry, Vec::new());
+    }
+    let at = match nodes.pop() {
+        Some(last) if nodes.len() + 1 == batch => Some(last),
+        _ => ahead.map(|next| (next - 1).to_be_bytes().to_vec()),
+    };
+    if let Some(at) = at {
+        for build in builds {
+            txn.put(Cf::Meta, build.job, at.clone());
         }
+        return Ok(());
+    }
+    let ty = catalog.node_types.iter_mut().find(|ty| ty.id == type_id);
+    let ty = ty.expect("found above");
+    ty.populating
+        .retain(|f| !builds.iter().any(|build| build.field == *f));
+    // Same schema, so the version stays; this is the one catalog write.
+    store(txn, &catalog)?;
+    for build in builds {
+        txn.delete(Cf::Meta, build.job);
     }
     Ok(())
 }
@@ -656,6 +693,47 @@ mod tests {
             .is_empty());
         assert_eq!(by_name(&db, "even"), Some(4));
         assert_eq!(by_name(&db, "odd"), Some(2));
+        check_invariants(&db).unwrap();
+    }
+
+    #[test]
+    fn indexes_created_apart_catch_up_and_end_in_one_read_of_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = Resources::new(StoreConfig::for_tests());
+        let db = open(dir.path(), &res);
+        db.apply_ontology(&fixture()).unwrap();
+        for i in 0..9 {
+            customer(&db, &format!("c{i}"), "same");
+        }
+        let create = |field| ddl(&db, |txn| create_index(txn, "Customer", field, None, false));
+        let left = || {
+            let catalog = db.catalog().unwrap().unwrap();
+            catalog.node_type("Customer").unwrap().populating.len()
+        };
+        create("name");
+        assert!(db.index_step(2).unwrap());
+        assert!(db.index_step(2).unwrap());
+        // Two more, one of them before and one after `name` in job order.
+        create("a");
+        create("z");
+        // What a dropped node and a new one leave behind changes no index's end.
+        let mut txn = db.begin();
+        let gone = crate::graph::find_by_entity_id(&txn, "c3", None).unwrap()[0];
+        crate::graph::detach_delete(&mut txn, gone).unwrap();
+        txn.commit().unwrap();
+        customer(&db, "c9", "same");
+        let mut steps = 0;
+        while left() > 0 {
+            assert!(left() == 3, "they end together");
+            assert!(db.index_step(2).unwrap());
+            steps += 1;
+            check_invariants(&db).unwrap();
+        }
+        // 3 nodes again for the later two, in steps of 2 and 1; then 6 nodes for all three,
+        // and one step that finds no more.
+        assert_eq!(steps, 2 + 3 + 1);
+        assert!(!db.index_step(2).unwrap());
+        assert_eq!(by_name(&db, "same"), Some(9));
         check_invariants(&db).unwrap();
     }
 

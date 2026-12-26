@@ -8,7 +8,7 @@ use brainwire_core::{
 use brainwire_cypher::{execute, Out, QueryTransaction};
 use brainwire_store::{
     db::{Database, Resources, StoreConfig},
-    graph::merge_node,
+    graph::{find_by_entity_id, merge_node},
     txn::Cf,
 };
 
@@ -761,4 +761,99 @@ fn a_list_lookup_gives_way_to_a_better_access() {
         access("MATCH (n:Item) WHERE 'a' IN n.x RETURN count(n)"),
         "Scan"
     );
+}
+
+/// An index keeps the first 256 bytes of a text and a digest: every comparison still answers as
+/// a scan does, over texts that differ before, at and after that point, and an index that keeps
+/// whole texts (v0.45 and earlier) still answers and stays exact under writes.
+#[test]
+fn long_texts_answer_as_a_scan_and_stay_small_in_the_index() {
+    let head = "a".repeat(255);
+    let mut texts: Vec<String> = ["", "a", "\0", "b\u{1}", "a\0a", "zz"]
+        .map(String::from)
+        .to_vec();
+    for end in ["", "\0", "\u{1}", "\u{2}", "a", "b", "\u{e9}", "\u{10ffff}"] {
+        for tail in ["", "\0", "\u{1}", "a", "b", "\u{10ffff}"] {
+            texts.push(format!("{head}{end}{tail}"));
+        }
+        texts.push(format!("{head}{end}{}", "long ".repeat(900)));
+    }
+    let mut values: Vec<Value> = texts.iter().cloned().map(Value::Str).collect();
+    values.push(Value::List(vec![values[10].clone(), values[14].clone()]));
+    let (_a, indexed) = setup(true, &values);
+    let (_b, scan) = setup(false, &values);
+    let entries = |db: &Database| db.begin().scan_prefix(Cf::Idx, &[]).unwrap();
+    assert!(entries(&indexed).iter().all(|(key, _)| key.len() < 800));
+
+    // The same graph with whole texts in the index, as an older release wrote them.
+    let (_c, older) = setup(true, &values);
+    let mut catalog = older.catalog().unwrap().unwrap();
+    catalog.node_types[0].extended_indexes.clear();
+    let mut tx = older.begin();
+    let key = tx.scan_prefix(Cf::Meta, b"catalog").unwrap().remove(0).0;
+    tx.put(Cf::Meta, key, serde_json::to_vec(&catalog).unwrap());
+    for (key, _) in entries(&older) {
+        tx.delete(Cf::Idx, key);
+    }
+    for (i, value) in texts.iter().enumerate() {
+        let id = find_by_entity_id(&tx, &format!("item-{i:04}"), None).unwrap()[0];
+        let mut key = Vec::new();
+        put_u16(&mut key, catalog.node_types[0].id.0);
+        put_bytes(&mut key, b"x");
+        key.push(b's');
+        put_bytes(&mut key, value.as_bytes());
+        key.extend(id.0.to_be_bytes());
+        tx.put(Cf::Idx, key, vec![]);
+    }
+    tx.commit().unwrap();
+
+    let same = || {
+        for db in [&indexed, &older] {
+            brainwire_store::graph::check_invariants(db).unwrap();
+            for text in &texts {
+                let params = BTreeMap::from([("v".into(), Value::Str(text.clone()))]);
+                for test in [
+                    "n.x = $v",
+                    "n.x IN [$v, 'zz']",
+                    "n.x < $v",
+                    "n.x <= $v",
+                    "n.x > $v",
+                    "n.x >= $v",
+                    "n.x > 'a' AND n.x < $v",
+                    "n.x STARTS WITH $v",
+                ] {
+                    let q = format!(
+                        "MATCH (n:Item) WHERE {test} RETURN n.entity_id ORDER BY n.entity_id"
+                    );
+                    let expected = rows(&scan, &q, params.clone());
+                    assert_eq!(rows(db, &q, params.clone()), expected, "{test} {text:?}");
+                }
+            }
+        }
+    };
+    same();
+    // A long text becomes another with the same head, a short one, and nothing; and back.
+    for write in [
+        "MATCH (n:Item) WHERE n.entity_id > 'item-0030' AND n.x STARTS WITH 'aaa' SET n.x = n.x + 'q'",
+        "MATCH (n:Item) WHERE n.entity_id > 'item-0040' SET n.x = 'short'",
+        "MATCH (n:Item) WHERE n.entity_id > 'item-0050' DETACH DELETE n",
+        "MATCH (n:Item {x: 'short'}) SET n.x = $v",
+    ] {
+        for db in [&indexed, &older, &scan] {
+            let v = BTreeMap::from([("v".into(), Value::Str(texts[14].clone()))]);
+            execute(db, write, &v).unwrap();
+        }
+        same();
+    }
+    let member = "MATCH (n:Item) WHERE $v IN n.y RETURN n.entity_id ORDER BY n.entity_id";
+    for db in [&indexed, &scan] {
+        let lists = "MATCH (n:Item) SET n.y = [n.x, 'k']";
+        execute(db, lists, &BTreeMap::new()).unwrap();
+        brainwire_store::graph::check_invariants(db).unwrap();
+    }
+    for text in &texts {
+        let params = BTreeMap::from([("v".into(), Value::Str(text.clone()))]);
+        let expected = rows(&scan, member, params.clone());
+        assert_eq!(rows(&indexed, member, params), expected, "{text:?}");
+    }
 }

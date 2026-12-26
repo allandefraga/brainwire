@@ -2,6 +2,7 @@
 //! mirrored in `out` and `in`, detach delete, and the invariant check used by
 //! the crash test.
 
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
 use brainwire_core::acl::{AclError, ElementTables, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
@@ -744,11 +745,31 @@ pub(crate) fn temporal_bound(value: &Temporal) -> Option<Vec<u8>> {
     Some(key)
 }
 
-/// [`index_value`], and the infinities when the index holds them
-/// ([`NodeType::index_extended`]). Their bits sort after those of every finite float of
-/// their sign.
+/// Bytes of a text that an index keeps as they are.
+const TEXT_HEAD: usize = 256;
+
+/// What the entries of `text`, and of every text with the same first [`TEXT_HEAD`] bytes,
+/// begin with: a bound that a range or prefix read of longer texts may start or end at.
+fn text_head(text: &str) -> Vec<u8> {
+    let mut key = vec![b's'];
+    put_bytes(&mut key, &text.as_bytes()[..text.len().min(TEXT_HEAD)]);
+    key.truncate(key.len() - 2);
+    key
+}
+
+/// [`index_value`], and what only an index of v0.46 or later has
+/// ([`NodeType::index_extended`]). The infinities: their bits sort after those of every
+/// finite float of their sign. A long text as its first bytes and a digest of all of it, so
+/// that the index stays small, equality stays exact, and a range still finds a superset.
 fn scalar_index_value(value: &Value, extended: bool) -> Option<Vec<u8>> {
     match value {
+        Value::Str(text) if extended && text.len() > TEXT_HEAD => {
+            let mut key = text_head(text);
+            // After the end mark of a text that is exactly the head: that one sorts first.
+            key.extend([0x00, 0x02]);
+            key.extend(&Sha256::digest(text)[..16]);
+            Some(key)
+        }
         Value::Float(value) if extended && value.is_infinite() => {
             Some([b"f".as_slice(), &value.to_bits().to_be_bytes()].concat())
         }
@@ -2194,7 +2215,7 @@ pub fn node_exists(txn: &Txn, id: NodeId) -> Result<bool, StoreError> {
     txn.with_get(Cf::Node, &id.0.to_be_bytes(), |bytes| Ok(bytes.is_some()))
 }
 
-enum Halt<E> {
+pub(crate) enum Halt<E> {
     Done,
     Error(E),
 }
@@ -2332,10 +2353,7 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
         key
     };
     if let Some(prefix) = prefix {
-        let mut escaped = Vec::new();
-        put_bytes(&mut escaped, prefix.as_bytes());
-        escaped.truncate(escaped.len() - 2);
-        let lo = key(b's', &escaped);
+        let lo = key(b's', &text_head(prefix)[1..]);
         let mut hi = lo.clone();
         hi.push(0xFF);
         hi.extend_from_slice(&[0xFF; 9]);
@@ -2350,6 +2368,7 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
         // String, date and time ranges are complete in the v2 index. Other comparable values
         // (e.g. lists) have no range encoding.
         let bound = |value: &Value| match value {
+            Value::Str(text) if text.len() > TEXT_HEAD => Some(text_head(text)),
             Value::Str(_) => index_value(value),
             Value::Temporal(value) => temporal_bound(value),
             _ => None,

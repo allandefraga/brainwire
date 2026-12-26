@@ -24,6 +24,9 @@ access for the creation step. A new online index starts as `populating`; queries
 scan until the background build finishes. `scalar_equality_ready` means it is
 available for supported predicates. The builder resumes after a server restart.
 
+Create every index a label needs in one go: indexes that are building at the same time share
+one read of the label, and one created while another builds catches up with it first.
+
 ## Supported query paths
 
 Ontology `indexed_fields` and `er_fields` declare string, Boolean, finite numeric, date, time and duration equality
@@ -78,6 +81,12 @@ or list lookup that names more than one node in 16 (with eight threads; one in 4
 it instead. A page in id order (`ORDER BY n.entity_id LIMIT 50`) is read from the label in that
 order when the index names so many nodes that the page fills first.
 
+A text longer than 256 bytes is indexed by its first 256 bytes and a digest of the whole, so an
+index over long texts stays small. Equality and `IN` still go straight to the value. A range or
+`STARTS WITH` that reaches past those bytes reads every node whose text begins the same way and
+compares the whole text. An index made before v0.46 keeps whole texts: it still answers, and
+takes the smaller form when it is dropped and created again.
+
 Use `ORDER BY` when a stable result order is needed; unordered
 index results can follow index-key order. `IN` still materializes candidate IDs;
 lookup keys and candidate IDs are conservatively charged to the query budget.
@@ -127,7 +136,7 @@ Integers preserve all 64 bits. Integral floats within the signed 64-bit range
 use the same key as their equal integer, including `-0.0` and `0`. Other finite
 floats use their exact bit representation. This agrees with Cypher equality
 at the 2^53 precision boundary and the signed 64-bit endpoints; no lossy cast
-of every integer to float is used. These are equality indexes, not range indexes.
+of every integer to float is used. Ranges read the same entries.
 
 Older string/Boolean-only stores have a v1 marker. The new engine ignores that
 marker and scans all declared fields until `db apply-ontology NAME SCHEMA.json`
