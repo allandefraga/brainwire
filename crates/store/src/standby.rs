@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -30,6 +31,8 @@ const IDENTITY: &str = "standby.identity";
 const OPENINGS: usize = 64;
 /// The identity a copy follows. Absent: this directory is no follower's.
 const FOLLOWING: &str = "standby.following";
+/// The copy was found to differ from the primary.
+const DIFFERS: &str = "standby.differs";
 /// Bytes before the operations of a serialized batch: its sequence, then their count.
 const HEADER: usize = 12;
 
@@ -72,6 +75,19 @@ fn remove(dir: &Path, names: &[&str]) -> Result<(), StoreError> {
         sync(dir)?;
     }
     Ok(())
+}
+
+/// Refuses a copy whose content is known to be wrong. The operator who has nothing better can
+/// delete the file.
+pub(crate) fn check_trusted(dir: &Path) -> Result<(), StoreError> {
+    if !dir.join(DIFFERS).exists() {
+        return Ok(());
+    }
+    Err(StoreError::Corrupt(format!(
+        "this copy was found to differ from its primary. Restore a checkpoint, or delete {} to \
+         use the copy as it is",
+        dir.join(DIFFERS).display()
+    )))
 }
 
 /// Call before any change the log does not carry, and before writing it: durable on return, so a
@@ -499,6 +515,13 @@ impl Follower {
         path.join(FOLLOWING).is_file()
     }
 
+    /// The content was found to differ from the primary's. Durable: from here on this copy is
+    /// neither followed nor opened as a [`Database`], also after a promotion; only a new copy
+    /// takes its place.
+    pub fn distrust(&self) -> Result<(), StandbyError> {
+        Ok(write(&self.path, DIFFERS, "")?)
+    }
+
     /// The primary dropped the graph: take the copy in `path` away, first by one rename to
     /// `gone`. `held` is that copy, if it is open. Nothing but a follower's copy is removed.
     pub fn remove(path: &Path, held: Option<Follower>, gone: &Path) -> Result<(), StandbyError> {
@@ -563,6 +586,11 @@ impl Follower {
             StandbyError::SeedAgain("this directory follows no graph");
         meanwhile();
         let claim = claim(path)?.ok_or(NOT_FOLLOWING)?;
+        if path.join(DIFFERS).exists() {
+            return Err(StandbyError::SeedAgain(
+                "its content differs from the primary's",
+            ));
+        }
         let open = || {
             crate::wal_check::check(path)?;
             let names = DB::list_cf(&Options::default(), path).map_err(open_error)?;
@@ -672,6 +700,8 @@ fn meanwhile() {
 
 /// Keeps flushed log files for a standby ([`Resources::with_log_retention`]).
 pub(crate) struct LogRetention {
+    /// The standby was promoted: a commit here would be lost.
+    pub(crate) fenced: AtomicBool,
     pub(crate) seconds: u64,
     /// Free bytes of the volume below which the oldest files go first.
     pub(crate) floor: u64,
@@ -697,6 +727,7 @@ impl LogPage {
 impl LogRetention {
     pub(crate) fn new(seconds: u64, floor: u64) -> Self {
         LogRetention {
+            fenced: AtomicBool::new(false),
             seconds,
             floor,
             archives: Mutex::default(),

@@ -245,6 +245,16 @@ impl Resources {
         self.log_retention = Some(std::sync::Arc::new(retention));
         self
     }
+
+    /// Refuse every commit from here on, of graphs opened with these resources and kept logs:
+    /// the standby that follows them was promoted.
+    pub fn refuse_commits(&self) {
+        if let Some(retention) = &self.log_retention {
+            retention
+                .fenced
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -480,6 +490,7 @@ impl Database {
         create: bool,
         create_typed: bool,
     ) -> Result<Database, StoreError> {
+        crate::standby::check_trusted(path)?;
         let claim = crate::standby::claim(path)?;
         let mut opts = db_options(res, create);
         if let Some(retention) = &res.log_retention {
@@ -1002,6 +1013,12 @@ impl Database {
         let free = || volume_bytes(self.directory()).map_or(u64::MAX, |(free, _)| free);
         let mut left = free();
         if let Some(retention) = &self.log_retention {
+            if retention.fenced.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::Catalog(
+                    "the standby of this server was promoted: nothing is written here any more"
+                        .into(),
+                ));
+            }
             let target = needed.max(retention.floor);
             if left < target {
                 retention.make_room(self.directory(), target, left < needed);
