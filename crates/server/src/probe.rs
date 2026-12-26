@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use brainwire_bolt::chunk::encode_message;
 use brainwire_bolt::handshake::MAGIC;
 use brainwire_bolt::packstream::{pack, unpack_with_limit, PackValue};
+use brainwire_bolt::session::{PROBE_AGENT, PROBE_QUERY};
 use clap::ValueEnum;
 
 const MAX_PROBE_RESPONSE: usize = 64 * 1024;
@@ -35,15 +36,16 @@ pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
             timeout_ms,
             MAX_PROBE_RESPONSE,
             client_tls()?,
+            PROBE_AGENT,
         )?;
         return Ok(());
     }
-    let mut client = BoltClient::connect(address, timeout_ms, MAX_PROBE_RESPONSE)?;
+    let mut client = BoltClient::connect_as(PROBE_AGENT, address, timeout_ms, MAX_PROBE_RESPONSE)?;
     if matches!(mode, Mode::Ready) {
         client.send(
             0x10,
             vec![
-                PackValue::String("RETURN 1 AS ready".into()),
+                PackValue::String(PROBE_QUERY.into()),
                 PackValue::Map(vec![]),
                 PackValue::Map(vec![]),
             ],
@@ -69,6 +71,15 @@ pub(crate) struct BoltClient {
 
 impl BoltClient {
     pub(crate) fn connect(address: &str, timeout_ms: u64, max_wire: usize) -> Result<Self, String> {
+        Self::connect_as("brainwire/", address, timeout_ms, max_wire)
+    }
+
+    fn connect_as(
+        agent: &str,
+        address: &str,
+        timeout_ms: u64,
+        max_wire: usize,
+    ) -> Result<Self, String> {
         let address = parse_address(address)?;
         let credentials = crate::client_auth::Credentials::load()?;
         let tls = client_tls()?;
@@ -80,7 +91,7 @@ impl BoltClient {
         {
             return Err("refusing to send Bolt credentials over plaintext to a non-loopback address. Configure BRAINWIRE_BOLT_TLS_CA_FILE, use a loopback tunnel endpoint, or set BRAINWIRE_ALLOW_PLAINTEXT_BOLT_AUTH=1 only after verifying network encryption".into());
         }
-        let mut client = Self::hello(address, timeout_ms, max_wire, tls)?;
+        let mut client = Self::hello(address, timeout_ms, max_wire, tls, agent)?;
         let auth = credentials
             .as_ref()
             .map(|credentials| credentials.logon())
@@ -96,6 +107,7 @@ impl BoltClient {
         timeout_ms: u64,
         max_wire: usize,
         tls: Option<Arc<rustls::ClientConfig>>,
+        agent: &str,
     ) -> Result<Self, String> {
         let timeout = Duration::from_millis(timeout_ms);
         let deadline = Instant::now() + timeout;
@@ -127,7 +139,15 @@ impl BoltClient {
         if version != [0, 0, 4, 5] {
             return Err(format!("unexpected Bolt version response: {version:?}"));
         }
-        client.send(0x01, vec![PackValue::Map(vec![])])?;
+        // A full server keeps places for who says it is a probe.
+        let agent = format!("{agent}{}", env!("CARGO_PKG_VERSION"));
+        client.send(
+            0x01,
+            vec![PackValue::Map(vec![(
+                "user_agent".into(),
+                PackValue::String(agent),
+            )])],
+        )?;
         success(client.receive()?)?;
         Ok(client)
     }

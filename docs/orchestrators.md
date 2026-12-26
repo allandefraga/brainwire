@@ -203,8 +203,9 @@ losing a node-local disk loses that member's data.
 UID/GID and `fsGroup` are 10001; the volume driver must support this access.
 Only `/data` is writable. Startup runs a query-ready probe with a 15-minute
 recovery window. Until startup succeeds, readiness and liveness are deferred.
-Readiness executes `RETURN 1`; liveness only negotiates a Bolt session, avoiding
-storage queries. Tune the window using real recovery measurements. Probes use
+Readiness executes `RETURN 1`; liveness only negotiates a Bolt session, without a
+login or a storage query. Both pass when every connection is in use, see
+[connection limits](connection-limits.md#health-probes-of-a-full-server). Tune the window using real recovery measurements. Probes use
 a 500 ms overall deadline and a 5 s outer orchestrator timeout.
 
 The memory limit is 2 GiB, cache 256 MiB, memtables 32 MiB inside that cache,

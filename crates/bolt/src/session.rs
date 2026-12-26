@@ -481,6 +481,26 @@ pub enum State {
     Defunct,
 }
 
+/// What a health probe calls itself in HELLO, up to its version, and the statement it runs.
+pub const PROBE_AGENT: &str = "brainwire-probe/";
+pub const PROBE_QUERY: &str = "RETURN 1 AS ready";
+
+/// Whether a connection in a probe's place may ask this. Anyone can say it is a probe, so the
+/// place is worth nothing to others: it answers that the server works, and that is all.
+pub(crate) fn of_a_probe(request: &Request) -> bool {
+    match request {
+        Request::Hello { extra } => matches!(extra.get("user_agent"),
+            Some(PackValue::String(agent)) if agent.starts_with(PROBE_AGENT)),
+        Request::Run { query, .. } => query == PROBE_QUERY,
+        Request::Logon { .. }
+        | Request::Pull { .. }
+        | Request::Discard { .. }
+        | Request::Reset
+        | Request::Goodbye => true,
+        _ => false,
+    }
+}
+
 /// One result the client has not read to its end.
 #[derive(Default)]
 struct OpenResult {

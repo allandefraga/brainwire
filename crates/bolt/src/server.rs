@@ -6,7 +6,7 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 #[cfg(test)]
@@ -19,7 +19,9 @@ use crate::message::{parse_request, Request, Response};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
 use crate::packstream::{unpack_admitted, PackError};
-use crate::session::{AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT};
+use crate::session::{
+    of_a_probe, AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT,
+};
 
 /// Default cap on assembled PackStream payload bytes per Bolt message,
 /// excluding chunk framing and NOOPs. Announced chunks are checked even if
@@ -37,6 +39,10 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
 /// Clients over the limit that are being told so, and how long that may take.
 const MAX_REFUSALS: usize = 16;
 const REFUSAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Places on top of `max_connections` for the health probes of this computer or container, and
+/// how long one may stay. See [`crate::session::of_a_probe`] for what it may ask.
+const PROBE_PLACES: usize = 8;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Cap on each message before login. HELLO and LOGON are small; a client that proved nothing
 /// must not fill the input memory that logged-on sessions share.
 const MAX_UNAUTHENTICATED_MESSAGE_BYTES: usize = 64 * 1024;
@@ -208,13 +214,8 @@ where
         auth,
         shutdown,
         grace,
-        (
-            process_headroom,
-            None,
-            None,
-            std::time::Duration::ZERO,
-            None,
-        ),
+        process_headroom,
+        ListenerOptions::default(),
     )
     .await
 }
@@ -242,15 +243,14 @@ where
         grace,
         ListenerOptions {
             ledger,
-            tls: None,
-            ingress_wait: std::time::Duration::ZERO,
-            audit: None,
+            ..ListenerOptions::default()
         },
     )
     .await
 }
 
 /// Optional transport and shared ingress admission for the Bolt listener.
+#[derive(Default)]
 pub struct ListenerOptions {
     pub ledger: Option<Arc<brainwire_core::admission::MemoryAdmission>>,
     pub tls: Option<TlsAcceptor>,
@@ -280,35 +280,59 @@ where
         auth,
         shutdown,
         grace,
-        (
-            None,
-            options.ledger,
-            options.tls,
-            options.ingress_wait,
-            options.audit,
-        ),
+        None,
+        options,
     )
     .await
 }
 
-/// Connections that did not log on yet, oldest first. When every place is taken the oldest of
-/// them gives way, so silent sockets cannot keep real clients (and health probes) out.
+/// Connections that may lose their place to a new one, in the order they lose it: `false` goes
+/// before `true`, then the oldest first.
+/// Of the ordinary places these are the connections that did not log on yet, with `true` for
+/// one from this computer: silent sockets cannot keep real clients out, and strangers cannot
+/// push out a health probe that is logging on. Of the probes' places `true` said it is a probe.
 /// ponytail: a peer that opens 64 connections within one login still wins; limit it upstream.
 #[derive(Clone, Default)]
-struct Unproven(Arc<Mutex<BTreeMap<u64, oneshot::Sender<()>>>>);
+struct Unproven(Arc<Mutex<BTreeMap<(bool, u64), oneshot::Sender<()>>>>);
 
 /// A connection's place in [`Unproven`], given up at login or when the connection ends.
-struct Place(Unproven, u64);
+struct Place(Unproven, (bool, u64));
 
 impl Unproven {
-    fn enter(&self, id: u64) -> (Place, oneshot::Receiver<()>) {
+    fn enter(&self, last: bool, id: u64) -> (Place, oneshot::Receiver<()>) {
         let (sender, evicted) = oneshot::channel();
-        self.0.lock().expect("unproven").insert(id, sender);
-        (Place(self.clone(), id), evicted)
+        self.0.lock().expect("unproven").insert((last, id), sender);
+        (Place(self.clone(), (last, id)), evicted)
     }
-    fn evict_oldest(&self) -> bool {
-        let oldest = self.0.lock().expect("unproven").pop_first();
-        oldest.is_some_and(|(_, sender)| sender.send(()).is_ok())
+    /// `any`: also those that go last.
+    fn evict_oldest(&self, any: bool) -> bool {
+        let mut waiting = self.0.lock().expect("unproven");
+        let first = waiting.first_entry().filter(|first| any || !first.key().0);
+        first.is_some_and(|first| first.remove().send(()).is_ok())
+    }
+    /// One of `places`, of which these connections hold some.
+    async fn make_room(&self, places: &Arc<Semaphore>, any: bool) -> Option<OwnedSemaphorePermit> {
+        if let Ok(place) = Arc::clone(places).try_acquire_owned() {
+            return Some(place);
+        }
+        if !self.evict_oldest(any) {
+            return None;
+        }
+        // The evicted connection frees its place as soon as its task is polled.
+        let freed = Arc::clone(places).acquire_owned();
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
+        freed.ok().and_then(Result::ok)
+    }
+}
+
+impl Place {
+    /// From now on this one goes last.
+    fn goes_last(&mut self) {
+        let mut waiting = self.0 .0.lock().expect("unproven");
+        if let Some(sender) = waiting.remove(&self.1) {
+            self.1 .0 = true;
+            waiting.insert(self.1, sender);
+        }
     }
 }
 
@@ -318,16 +342,45 @@ impl Drop for Place {
     }
 }
 
+/// What a connection in a probe's place holds: every ordinary one was taken.
+struct Probe {
+    _permit: OwnedSemaphorePermit,
+    place: Place,
+    /// For a client that turns out not to be a probe.
+    refusals: Arc<Semaphore>,
+}
+
+/// From this computer or container, where its health probe runs.
+fn is_local(peer: std::net::SocketAddr) -> bool {
+    peer.ip().to_canonical().is_loopback()
+}
+
 /// The audit log, when it is on, and the client of a connection.
 type Audited = Option<(Arc<crate::audit::Log>, std::net::SocketAddr)>;
 
-type Admission = (
-    Option<ProcessHeadroom>,
-    Option<Arc<brainwire_core::admission::MemoryAdmission>>,
-    Option<TlsAcceptor>,
-    std::time::Duration,
-    Option<Arc<crate::audit::Log>>,
-);
+/// What one connection shares with the others, and where it came from.
+struct Shared {
+    ingress_pool: Arc<IngressPool>,
+    ingress_wait: std::time::Duration,
+    place: Option<Place>,
+    probe: Option<Probe>,
+    local: Option<std::net::SocketAddr>,
+    audit: Audited,
+}
+
+impl Shared {
+    fn new(ingress_pool: Arc<IngressPool>) -> Self {
+        Self {
+            ingress_pool,
+            ingress_wait: std::time::Duration::ZERO,
+            place: None,
+            probe: None,
+            local: None,
+            audit: None,
+        }
+    }
+}
+
 async fn serve_admitted<E, F>(
     listener: TcpListener,
     make_engine: F,
@@ -335,7 +388,13 @@ async fn serve_admitted<E, F>(
     auth: AuthMode,
     shutdown: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
-    (process_headroom, ledger, tls, ingress_wait, audit): Admission,
+    process_headroom: Option<ProcessHeadroom>,
+    ListenerOptions {
+        ledger,
+        tls,
+        ingress_wait,
+        audit,
+    }: ListenerOptions,
 ) -> std::io::Result<usize>
 where
     E: QueryEngine + Send + 'static,
@@ -368,6 +427,8 @@ where
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let refusals = Arc::new(Semaphore::new(MAX_REFUSALS));
     let unproven = Unproven::default();
+    let probe_places = Arc::new(Semaphore::new(PROBE_PLACES));
+    let probing = Unproven::default();
     let mut accepted_count = 0u64;
     let (drain, draining) = watch::channel(false);
     tokio::pin!(shutdown);
@@ -403,17 +464,15 @@ where
             eprintln!("brainwire-bolt: failed to enable TCP_NODELAY: {err}");
             continue;
         }
-        let permit = match Arc::clone(&permits).try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            // The evicted connection frees its place as soon as its task is polled.
-            Err(_) if unproven.evict_oldest() => {
-                let freed = Arc::clone(&permits).acquire_owned();
-                let freed = tokio::time::timeout(std::time::Duration::from_secs(1), freed).await;
-                freed.ok().and_then(Result::ok)
-            }
-            Err(_) => None,
+        accepted_count += 1;
+        let local_peer = is_local(peer);
+        let permit = unproven.make_room(&permits, local_peer).await;
+        let probe = match permit {
+            // A full server is a healthy one: its probes have places of their own.
+            None if local_peer => probing.make_room(&probe_places, true).await,
+            _ => None,
         };
-        let Some(permit) = permit else {
+        if permit.is_none() && probe.is_none() {
             crate::metrics::refused();
             // Few at a time and not for long; the others are closed without a word.
             if let Ok(refusal) = Arc::clone(&refusals).try_acquire_owned() {
@@ -433,8 +492,22 @@ where
             }
             continue;
         };
-        accepted_count += 1;
-        let (place, evicted) = unproven.enter(accepted_count);
+        let (place, probe, evicted) = match probe {
+            None => {
+                let (place, evicted) = unproven.enter(local_peer, accepted_count);
+                (Some(place), None, evicted)
+            }
+            Some(permit) => {
+                let (place, evicted) = probing.enter(false, accepted_count);
+                let probe = Probe {
+                    _permit: permit,
+                    place,
+                    refusals: Arc::clone(&refusals),
+                };
+                (None, Some(probe), evicted)
+            }
+        };
+        let timeout = probe.is_some().then_some(PROBE_TIMEOUT);
         let make = Arc::clone(&make_engine);
         let auth = auth.clone();
         let mut draining = draining.clone();
@@ -442,9 +515,14 @@ where
             let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
             (acceptor, deadline)
         });
-        let ingress_pool = Arc::clone(&ingress_pool);
-        let local = stream.local_addr().ok();
-        let audit = audit.clone().map(|log| (log, peer));
+        let shared = Shared {
+            ingress_wait,
+            place,
+            probe,
+            local: stream.local_addr().ok(),
+            audit: audit.clone().map(|log| (log, peer)),
+            ..Shared::new(Arc::clone(&ingress_pool))
+        };
         let connection = async move {
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
@@ -467,7 +545,7 @@ where
                     auth,
                     (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                     draining,
-                    (ingress_pool, ingress_wait, Some(place), local, audit),
+                    shared,
                 )
                 .await;
                 if result.is_ok() {
@@ -485,12 +563,19 @@ where
                 auth,
                 (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
-                (ingress_pool, ingress_wait, Some(place), local, audit),
+                shared,
             )
             .await;
         };
         tokio::spawn(async move {
-            let _permit = (permit, crate::metrics::Open::new());
+            // `connections_open` counts what `max_connections` limits.
+            let _permit = permit.map(|permit| (permit, crate::metrics::Open::new()));
+            let connection = async {
+                match timeout {
+                    Some(timeout) => drop(tokio::time::timeout(timeout, connection).await),
+                    None => connection.await,
+                }
+            };
             tokio::select! {
                 () = connection => {}
                 // An error means the place was given up: the client logged on.
@@ -667,7 +752,7 @@ async fn handle_connection_with_connection_timeouts<
         auth,
         (handshake_timeout, authentication_timeout),
         draining,
-        (pool, std::time::Duration::ZERO, None, None, None),
+        Shared::new(pool),
     )
     .await
 }
@@ -857,24 +942,35 @@ async fn shake_hands<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::
     Ok(version.is_some())
 }
 
-/// Tells a client over the connection limit why it is turned away. Its messages are thrown
-/// away unread, until it closes: closing first could lose the answer on its way.
+/// Tells a client over the connection limit why it is turned away.
 async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     connections: usize,
 ) -> std::io::Result<()> {
     if shake_hands(&mut stream).await? {
-        let message = format!(
-            "all {connections} connections of this server are in use; \
-             close idle ones or try again"
-        );
-        // As Neo4j answers when it has no thread for a connection; drivers try again.
-        let code = "Neo.TransientError.Request.NoThreadsAvailable";
-        write_failure(&mut stream, code, &message).await?;
-        stream.shutdown().await?;
-        let mut unread = (&mut stream).take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
-        while unread.read(&mut [0u8; 1024]).await? > 0 {}
+        let (input, output) = tokio::io::split(stream);
+        say_full(input, output, connections).await?;
     }
+    Ok(())
+}
+
+/// What a client gets instead of a place. Its messages are thrown away unread, until it closes:
+/// closing first could lose the answer on its way.
+async fn say_full(
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    connections: usize,
+) -> std::io::Result<()> {
+    let message = format!(
+        "all {connections} connections of this server are in use; \
+         close idle ones or try again"
+    );
+    // As Neo4j answers when it has no thread for a connection; drivers try again.
+    let code = "Neo.TransientError.Request.NoThreadsAvailable";
+    write_failure(&mut output, code, &message).await?;
+    output.shutdown().await?;
+    let mut unread = input.take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
+    while unread.read(&mut [0u8; 1024]).await? > 0 {}
     Ok(())
 }
 
@@ -888,13 +984,14 @@ async fn handle_connection_with_ingress<
     auth: AuthMode,
     (handshake_timeout, authentication_timeout): (std::time::Duration, std::time::Duration),
     mut draining: watch::Receiver<bool>,
-    (ingress_pool, ingress_wait, mut place, local, audit): (
-        Arc<IngressPool>,
-        std::time::Duration,
-        Option<Place>,
-        Option<std::net::SocketAddr>,
-        Audited,
-    ),
+    Shared {
+        ingress_pool,
+        ingress_wait,
+        mut place,
+        mut probe,
+        local,
+        audit,
+    }: Shared,
 ) -> std::io::Result<()> {
     let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
     let negotiated = tokio::select! {
@@ -928,7 +1025,7 @@ async fn handle_connection_with_ingress<
                 && logged_on(session.state())
                 && !waiting.as_ref().is_some_and(|place| place.refused);
             check_io_deadline(&mut session, authentication_deadline.or(request_deadline))?;
-            let max_message_bytes = if logged_on(session.state()) {
+            let max_message_bytes = if logged_on(session.state()) && probe.is_none() {
                 limits.max_message_bytes
             } else {
                 limits
@@ -1055,6 +1152,22 @@ async fn handle_connection_with_ingress<
                 .filter(|_| complete)
                 .and_then(|value| parse_request(value).ok());
             drop(payload);
+            if let (Some(asked), Some(mut held)) = (&request, probe.take()) {
+                if !of_a_probe(asked) {
+                    // An ordinary client: no place for it, and it must not keep a probe's.
+                    crate::metrics::refused();
+                    session.close();
+                    let refusal = Arc::clone(&held.refusals).try_acquire_owned();
+                    drop(held);
+                    if refusal.is_ok() {
+                        let full = say_full(input.stream, output, limits.max_connections);
+                        return tokio::time::timeout(REFUSAL_TIMEOUT, full).await?;
+                    }
+                    return Ok(());
+                }
+                held.place.goes_last();
+                probe = Some(held);
+            }
             match request {
                 Some(rejected_request) if *draining.borrow() && idle(session.state()) => {
                     drop(rejected_request);
@@ -1318,7 +1431,10 @@ mod tests {
             AuthMode::AllowAll,
             (DEFAULT_HANDSHAKE_TIMEOUT, timeout),
             watch::channel(false).1,
-            (pool, wait, None, None, None),
+            Shared {
+                ingress_wait: wait,
+                ..Shared::new(pool)
+            },
         ))
     }
 
@@ -4178,7 +4294,7 @@ mod tests {
             login(&mut client).await;
             members.push(client);
         }
-        // A few are told why, whatever others do with their time; the rest are closed at once.
+        // It is told why.
         let mut refused = TcpStream::connect(address).await.unwrap();
         handshake(&mut refused).await;
         send_request(&mut refused, 0x01, vec![PackValue::Map(vec![])]).await;
@@ -4188,17 +4304,108 @@ mod tests {
         let mut byte = [0];
         assert!(matches!(refused.read(&mut byte).await, Ok(0) | Err(_)));
         drop(refused);
+        // Silent ones wait in the probes' places and lose them, the oldest first.
         let mut idle = Vec::new();
-        for _ in 0..MAX_REFUSALS + 1 {
+        for _ in 0..PROBE_PLACES + 1 {
             idle.push(TcpStream::connect(address).await.unwrap());
         }
-        let mut last = TcpStream::connect(address).await.unwrap();
-        let closed = last.read(&mut byte);
+        let closed = idle[0].read(&mut byte);
         let closed = tokio::time::timeout(std::time::Duration::from_secs(2), closed).await;
         assert!(matches!(closed, Ok(Ok(0) | Err(_))));
         send_request(&mut member, 0x0F, vec![]).await;
         read_success(&mut member).await;
         server.abort();
+    }
+
+    async fn probe_login(address: std::net::SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        handshake(&mut client).await;
+        let agent = PackValue::String(format!("{}test", crate::session::PROBE_AGENT));
+        let hello = PackValue::Map(vec![("user_agent".into(), agent)]);
+        send_request(&mut client, 0x01, vec![hello]).await;
+        read_success(&mut client).await;
+        send_request(&mut client, 0x6a, vec![PackValue::Map(vec![])]).await;
+        read_success(&mut client).await;
+        client
+    }
+
+    fn run_fields(query: &str) -> Vec<PackValue> {
+        let none = || PackValue::Map(vec![]);
+        vec![PackValue::String(query.into()), none(), none()]
+    }
+
+    /// The places are for the probe of this computer, and are worth nothing to another client.
+    #[tokio::test]
+    async fn a_full_server_answers_its_probe_and_only_as_a_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = ConnectionLimits {
+            max_connections: 2,
+            ..ConnectionLimits::default()
+        };
+        let server = tokio::spawn(serve_with_connection_limits(
+            listener,
+            || StubEngine,
+            limits,
+            AuthMode::AllowAll,
+        ));
+        let mut members = Vec::new();
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            login(&mut client).await;
+            members.push(client);
+        }
+        let full = "Neo.TransientError.Request.NoThreadsAvailable";
+        // It says that it is a probe and wants to work: turned away.
+        let begin = (0x11, vec![PackValue::Map(vec![])]);
+        for (tag, fields) in [begin, (0x10, run_fields("MATCH (n) RETURN n"))] {
+            let mut liar = probe_login(address).await;
+            send_request(&mut liar, tag, fields).await;
+            let (code, message) = read_failure(&mut liar).await;
+            assert_eq!(code, full);
+            assert!(message.contains("all 2 connections"), "{message}");
+        }
+        // Others hold every place and go on as probes: the oldest gives way, so a probe still
+        // gets through.
+        let mut held = Vec::new();
+        for _ in 0..PROBE_PLACES {
+            held.push(probe_login(address).await);
+        }
+        let mut probe = probe_login(address).await;
+        send_request(&mut probe, 0x10, run_fields(crate::session::PROBE_QUERY)).await;
+        read_success(&mut probe).await;
+        let mut byte = [0];
+        assert!(matches!(held[0].read(&mut byte).await, Ok(0) | Err(_)));
+        // The members were never in danger.
+        for member in &mut members {
+            send_request(member, 0x0F, vec![]).await;
+            read_success(member).await;
+        }
+        // Turned away on a place of the probes, a client does not keep it.
+        for _ in 0..PROBE_PLACES + 2 {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            handshake(&mut client).await;
+            send_request(&mut client, 0x01, vec![PackValue::Map(vec![])]).await;
+            assert_eq!(read_failure(&mut client).await.0, full);
+            held.push(client);
+        }
+        server.abort();
+    }
+
+    /// A flood from elsewhere cannot push out a probe that is logging on.
+    #[tokio::test]
+    async fn strangers_give_way_first_and_do_not_evict_the_probe() {
+        let local = |address: &str| is_local(address.parse().unwrap());
+        assert!(local("127.0.0.1:1") && local("[::1]:1") && local("[::ffff:127.0.0.1]:1"));
+        assert!(!local("10.0.0.7:1") && !local("[2001:db8::1]:1"));
+        let waiting = Unproven::default();
+        let (_probe, mut probe_evicted) = waiting.enter(true, 1);
+        let (_stranger, mut stranger_evicted) = waiting.enter(false, 2);
+        assert!(waiting.evict_oldest(false));
+        assert!(stranger_evicted.try_recv().is_ok());
+        assert!(!waiting.evict_oldest(false), "only the probe is left");
+        assert!(probe_evicted.try_recv().is_err());
+        assert!(waiting.evict_oldest(true), "another local one may");
     }
 
     #[tokio::test]

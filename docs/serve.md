@@ -109,11 +109,13 @@ brainwire probe --mode live --address 127.0.0.1:17687 --timeout-ms 2000
 | Mode | Checks |
 | --- | --- |
 | `handshake` | Bolt negotiation and HELLO; works without a credential, no database query |
-| `live` | Negotiation and login, no query |
+| `live` | Negotiation and login, no query. A wrong credential fails it, so do not restart a server on it: use `handshake` |
 | `ready` | Login and a read-only `RETURN 1` through the default database |
 
 A protected `live` or `ready` check uses `BRAINWIRE_BOLT_AUTH_FILE`. Probe addresses
-are numeric `IP:PORT`; total timeout accepts 1–30,000 ms. Readiness is not a
+are numeric `IP:PORT`; total timeout accepts 1–30,000 ms. From the same computer or container
+all three work also when every connection is in use, see
+[connection limits](connection-limits.md#health-probes-of-a-full-server). Readiness is not a
 certificate of workload capacity or disk integrity. Docker's image health check
 uses `handshake`; the demo Compose profile overrides it with `ready`.
 

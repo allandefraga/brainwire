@@ -108,7 +108,10 @@ impl Bolt {
         stream.write_all(&greeting).unwrap();
         stream.read_exact(&mut [0u8; 4]).unwrap();
         let mut bolt = Self(stream);
-        bolt.ask(0x01, vec![PackValue::Map(vec![])]);
+        let hello = bolt.ask(0x01, vec![PackValue::Map(vec![])]);
+        if matches!(hello, PackValue::Struct { tag: 0x7f, .. }) {
+            return (bolt, hello);
+        }
         let answer = bolt.ask(0x6a, vec![auth]);
         (bolt, answer)
     }

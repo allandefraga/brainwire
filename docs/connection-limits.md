@@ -40,6 +40,26 @@ connection closes. At most 16 clients at a time are told so, for up to 5 seconds
 each; the others are closed at once. Many new
 connections at once can still fill the server: keep the port on a trusted network.
 
+### Health probes of a full server
+
+A server with every place taken works, so its health probe must say so: an orchestrator that
+hears "unhealthy" restarts it, and every client with it. Eight places on top of
+`server.max_connections` are kept for the probe.
+
+- Only a connection from the same computer or container (a loopback address) gets one, and only
+  when the ordinary places are taken. That is where `brainwire probe` runs in the image, in
+  Compose, in Swarm and in Kubernetes.
+- It may do what a probe does and nothing else: say in HELLO that it is a probe, log on, and run
+  `RETURN 1 AS ready`. Anything else gets the same `NoThreadsAvailable` answer as before.
+- It lasts 10 seconds at most, and when all eight are in use the oldest one ends.
+- They are not in `brainwire_connections_open`, which stays at or below the limit.
+
+A probe that comes over the network, such as a `tcpSocket` probe of the kubelet, is not from
+loopback and gets no such place. `tcpSocket` still passes on a full server, because the system
+accepts the connection, but it proves less. Do not use a Bolt check from another host as a
+liveness check. Behind a proxy on the same computer every client looks local: there a flood of
+new connections can delay the probe, though it can do nothing else with these places.
+
 ```sh
 export BRAINWIRE_SERVER_MAX_MESSAGE=8MiB
 export BRAINWIRE_SERVER_MAX_DECODED_MESSAGE=64MiB

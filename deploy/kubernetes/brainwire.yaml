@@ -85,9 +85,10 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
+          # Only whether the process answers: no login, so a changed credential restarts nothing.
           livenessProbe:
             exec:
-              command: ["brainwire", "probe", "--mode", "live", "--timeout-ms", "500"]
+              command: ["brainwire", "probe", "--mode", "handshake", "--timeout-ms", "500"]
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 6

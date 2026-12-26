@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A full server stays healthy.** With every connection in use the health probe was turned away
+  too, so an orchestrator restarted a server that worked. Eight places are now kept for the probe
+  of the same computer or container. They cannot be used for anything else and are not counted in
+  `server.max_connections`. The liveness probe of the Kubernetes manifests is now `handshake`,
+  which needs no login: with `live`, a changed health credential restarted the server. See
+  [connection limits](docs/connection-limits.md#health-probes-of-a-full-server).
 - **Indexes of a label build together, and long texts take little room in them.** Indexes created
   one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
