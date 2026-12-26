@@ -51,13 +51,18 @@ removes that partial directory and the capture.
 ## Online checkpoints over Bolt
 
 A running server can create the same native checkpoint without stopping,
-when the operator configures a checkpoint root disjoint from `server.data_dir`:
+when the operator configures a checkpoint root:
 
 ```toml
 [server]
 data_dir = "/data"
-checkpoint_dir = "/backups"   # or BRAINWIRE_SERVER_CHECKPOINT_DIR
+checkpoint_dir = "/data/.checkpoints"   # or BRAINWIRE_SERVER_CHECKPOINT_DIR
 ```
+
+`.checkpoints` is the one name accepted inside `data_dir`: no graph can have it, and on the same
+volume a checkpoint is hard links, so it takes a moment and almost no disk (more as the graph
+replaces files the checkpoint still holds: delete it once copied elsewhere). Any other root must be
+outside `data_dir`. A checkpoint on the graph's own disk is lost with that disk.
 
 ```cypher
 CALL db.checkpoint('nightly-2026-10-23')

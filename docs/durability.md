@@ -326,8 +326,9 @@ flowchart TD
   other/                           another graph
   .vgraphs/  .hybrid/              virtual and hybrid graph definitions
   .brainwire-cluster.json          quorum metadata, only in a cluster
+  .checkpoints/                    checkpoints, if `server.checkpoint_dir` is this directory
   .disk-reserve                    64 MiB given back when a full volume would stop the start
-<server.checkpoint_dir>/           checkpoints, if configured (hard links)
+<server.checkpoint_dir>/           checkpoints, if configured (hard links on the same volume)
 ```
 
 `brainwire db files <name>` lists every file with its kind, family and level;

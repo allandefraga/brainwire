@@ -41,6 +41,7 @@ reused by the next run.
 `backup.env` exports the S3 credentials (a boto3 profile or role also works) and, when the server
 requires a login, `BRAINWIRE_BOLT_USER` and `BRAINWIRE_BOLT_PASSWORD`. The server needs
 `checkpoint_dir` set, and `--checkpoint-root` is that directory as this host sees it.
+`/data/.checkpoints` needs no second volume ([checkpoints](checkpoints.md)).
 
 It backs up every graph that `SHOW DATABASES` lists, or only those named with `--graph`. For each
 graph it checkpoints, uploads, writes the manifest, removes its local checkpoint and, with

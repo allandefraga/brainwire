@@ -1596,10 +1596,15 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         ));
     }
     if let Some(root) = &config.server.checkpoint_dir {
-        // Lexical guard: a checkpoint under data_dir would reopen as a named graph.
-        if root.starts_with(&config.server.data_dir) || config.server.data_dir.starts_with(root) {
+        // Lexical guard: a checkpoint under data_dir would reopen as a named graph. One name is
+        // free inside it, which no graph can have: on the graphs' own volume a checkpoint is hard
+        // links, and a container needs one volume.
+        let inside = root.starts_with(&config.server.data_dir)
+            && *root != config.server.data_dir.join(".checkpoints");
+        if inside || config.server.data_dir.starts_with(root) {
             return Err(ConfigError::Invalid(
-                "server.checkpoint_dir must be outside server.data_dir and not contain it".into(),
+                "server.checkpoint_dir must be .checkpoints in server.data_dir, or outside it and not contain it"
+                    .into(),
             ));
         }
     }
@@ -1687,7 +1692,7 @@ pub fn default_file() -> String {
          # tls_key_file = \"/run/secrets/brainwire-key.pem\"\n\
          \n\
          # Optional root for online admin `CALL db.checkpoint(name)`; must be\n\
-         # outside data_dir. Omit to disable online checkpoints.\n\
+         # .checkpoints in data_dir, or outside it. Omit to disable online checkpoints.\n\
          # checkpoint_dir = \"/backups\"\n\
          \n\
          # Experimental request outcome ledger: new stores only, authentication required.\n\
@@ -2660,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_dir_is_optional_nonblank_and_outside_data_dir() {
+    fn checkpoint_dir_is_optional_nonblank_and_never_a_graph() {
         let loaded = load(None, &env(&[])).unwrap();
         assert_eq!(loaded.config.server.checkpoint_dir, None);
         let loaded = load(
@@ -2673,7 +2678,17 @@ mod tests {
             .any(|(key, value, source)| *key == "server.checkpoint_dir"
                 && value == "/backups"
                 && source == "env BRAINWIRE_SERVER_CHECKPOINT_DIR"));
-        for invalid in ["", "  ", "./data", "./data/backups", "."] {
+        let inside = "./data/.checkpoints";
+        load(None, &env(&[("BRAINWIRE_SERVER_CHECKPOINT_DIR", inside)])).unwrap();
+        for invalid in [
+            "",
+            "  ",
+            "./data",
+            "./data/backups",
+            "./data/.vgraphs",
+            "./data/.checkpoints/x",
+            ".",
+        ] {
             assert!(
                 load(None, &env(&[("BRAINWIRE_SERVER_CHECKPOINT_DIR", invalid)])).is_err(),
                 "{invalid:?}"

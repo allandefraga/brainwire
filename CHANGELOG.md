@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Indexes of a label build together, and long texts take little room in them.** Indexes created
+  one after the other share one read of the label: 8 of them over 500,000 nodes took 4.5 s instead
+  of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
+  4 KB went from 292 MB to 7 MB, with the same answers. An index made by an earlier version keeps
+  its form until it is dropped and created again. See [indexes](docs/indexes.md).
+- **Checkpoints may live on the volume of the graphs**, in `.checkpoints` inside `server.data_dir`:
+  hard links, so one takes a moment and almost no disk. See [checkpoints](docs/checkpoints.md).
 - **A ready Grafana dashboard and Prometheus alert rules.** `deploy/monitoring/` has a dashboard
   (health, traffic and time, memory, connections, audit log), rules for the alerts in the metrics page
   with tests, and a small Compose file that runs Prometheus and Grafana on this computer. See
