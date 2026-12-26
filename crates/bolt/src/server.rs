@@ -16,6 +16,7 @@ use crate::handshake::{negotiate, response, MAGIC};
 pub use crate::ingress::ProcessHeadroom;
 use crate::ingress::{IngressLease, IngressPool, Waiting};
 use crate::message::{parse_request, Request, Response};
+use crate::metrics::{Closed, Throttle};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
 use crate::packstream::{unpack_admitted, PackError};
@@ -479,7 +480,10 @@ where
                 // (EMFILE) and the `?` below took the whole server down,
                 // refusing every new client from then on. Log and keep
                 // serving instead.
-                eprintln!("brainwire-bolt: accept() failed: {err}");
+                static LINES: Throttle = Throttle::new();
+                if let Some(more) = LINES.pass() {
+                    eprintln!("brainwire-bolt: accept() failed: {err}{more}");
+                }
                 if is_resource_exhausted(&err) {
                     // The shortage will not clear itself between this
                     // `accept()` and the next: spinning the loop as fast as
@@ -494,7 +498,10 @@ where
         // algorithm so a response is not delayed while waiting for another
         // small packet to fill a TCP segment.
         if let Err(err) = stream.set_nodelay(true) {
-            eprintln!("brainwire-bolt: failed to enable TCP_NODELAY: {err}");
+            static LINES: Throttle = Throttle::new();
+            if let Some(more) = LINES.pass() {
+                eprintln!("brainwire-bolt: failed to enable TCP_NODELAY: {err}{more}");
+            }
             continue;
         }
         accepted_count += 1;
@@ -560,16 +567,21 @@ where
             if let Some((tls, deadline)) = tls {
                 let accepted = tokio::select! {
                     biased;
-                    () = reached(&mut draining, Drain::Started) => return,
+                    () = reached(&mut draining, Drain::Started) => return Closed::Shutdown,
                     accepted = tokio::time::timeout_at(deadline, tls.accept(stream)) => accepted,
                 };
-                let Ok(Ok(mut stream)) = accepted else {
-                    return;
+                let mut stream = match accepted {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) if Closed::of(&error) == Closed::Client => {
+                        return Closed::Client;
+                    }
+                    Ok(Err(_)) => return Closed::TlsFailed,
+                    Err(_) => return Closed::TlsTimeout,
                 };
                 let engine = make();
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    return;
+                    return Closed::TlsTimeout;
                 }
                 let result = handle_connection_with_ingress(
                     &mut stream,
@@ -587,9 +599,9 @@ where
                         tokio::time::timeout(std::time::Duration::from_secs(1), stream.shutdown())
                             .await;
                 }
-                return;
+                return result.unwrap_or_else(|error| Closed::of(&error));
             }
-            let _ = handle_connection_with_ingress(
+            handle_connection_with_ingress(
                 stream,
                 make(),
                 limits,
@@ -598,21 +610,27 @@ where
                 draining,
                 shared,
             )
-            .await;
+            .await
+            .unwrap_or_else(|error| Closed::of(&error))
         };
         tokio::spawn(async move {
             // `connections_open` counts what `max_connections` limits.
-            let _permit = permit.map(|permit| (permit, crate::metrics::Open::new()));
+            let mut permit = permit.map(|permit| (permit, crate::metrics::Open::new()));
             let connection = async {
                 match timeout {
-                    Some(timeout) => drop(tokio::time::timeout(timeout, connection).await),
+                    Some(timeout) => tokio::time::timeout(timeout, connection)
+                        .await
+                        .unwrap_or(Closed::IoTimeout),
                     None => connection.await,
                 }
             };
-            tokio::select! {
-                () = connection => {}
+            let reason = tokio::select! {
+                reason = connection => reason,
                 // An error means the place was given up: the client logged on.
-                Ok(()) = evicted => {}
+                Ok(()) = evicted => Closed::Evicted,
+            };
+            if let Some((_, open)) = &mut permit {
+                open.ended(reason, peer.ip().to_canonical());
             }
         });
     }
@@ -815,6 +833,7 @@ async fn handle_connection_with_connection_timeouts<
         Shared::new(pool),
     )
     .await
+    .map(drop)
 }
 
 const INGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
@@ -1116,15 +1135,15 @@ async fn handle_connection_with_ingress<
         local,
         audit,
     }: Shared,
-) -> std::io::Result<()> {
+) -> std::io::Result<Closed> {
     let handshake = tokio::time::timeout(handshake_timeout, shake_hands(&mut stream));
     let negotiated = tokio::select! {
         negotiated = handshake => negotiated,
-        () = reached(&mut draining, Drain::Started) => return Ok(()),
+        () = reached(&mut draining, Drain::Started) => return Ok(Closed::Shutdown),
     }
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Bolt handshake timed out"))??;
+    .map_err(|_| Closed::HandshakeTimeout.timed_out())??;
     if !negotiated {
-        return Ok(());
+        return Ok(Closed::HandshakeFailed);
     }
     let mut session = Session::new(engine, auth);
     session.listens_on(local);
@@ -1151,7 +1170,8 @@ async fn handle_connection_with_ingress<
                 drop(input);
                 drop(ingress);
                 session.close();
-                return say_stopped(output).await;
+                let _ = say_stopped(output).await;
+                return Ok(Closed::Shutdown);
             }
             input.reader.patient = !ingress_wait.is_zero()
                 && logged_on(session.state())
@@ -1198,15 +1218,21 @@ async fn handle_connection_with_ingress<
                     continue;
                 }
                 Err(error) => {
-                    let refusal = match error {
+                    let (refusal, reason) = match error {
                         ReadError::IngressExhausted {
                             requested,
                             available,
-                        } => ingress_refusal(&ingress, requested, available),
-                        _ => EngineError {
-                            code: "Neo.ClientError.Request.Invalid".into(),
-                            message: format!("message larger than {max_message_bytes} bytes"),
-                        },
+                        } => (
+                            ingress_refusal(&ingress, requested, available),
+                            Closed::Error,
+                        ),
+                        _ => (
+                            EngineError {
+                                code: "Neo.ClientError.Request.Invalid".into(),
+                                message: format!("message larger than {max_message_bytes} bytes"),
+                            },
+                            Closed::Protocol,
+                        ),
                     };
                     drop(input);
                     drop(ingress);
@@ -1218,7 +1244,7 @@ async fn handle_connection_with_ingress<
                         write_failure(&mut output, &refusal.code, &refusal.message),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(reason);
                 }
             };
             let assembled = ingress.bytes();
@@ -1282,7 +1308,7 @@ async fn handle_connection_with_ingress<
                     write_failure(&mut output, &refusal.code, &refusal.message),
                 )
                 .await?;
-                return Ok(());
+                return Ok(Closed::Error);
             }
             let request = decoded
                 .ok()
@@ -1298,9 +1324,9 @@ async fn handle_connection_with_ingress<
                     drop(held);
                     if refusal.is_ok() {
                         let full = say_full(input.stream, output, limits.max_connections);
-                        return tokio::time::timeout(REFUSAL_TIMEOUT, full).await?;
+                        tokio::time::timeout(REFUSAL_TIMEOUT, full).await??;
                     }
-                    return Ok(());
+                    return Ok(Closed::Evicted);
                 }
                 held.place.goes_last();
                 probe = Some(held);
@@ -1324,7 +1350,7 @@ async fn handle_connection_with_ingress<
                         ),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(Closed::Shutdown);
                 }
                 Some(req) => {
                     let response_deadline = authentication_deadline;
@@ -1332,6 +1358,16 @@ async fn handle_connection_with_ingress<
                     // Write each bounded page before asking the engine for more. A
                     // client PULL -1 must not accumulate its entire result in memory.
                     let mut admission = Some(std::mem::replace(&mut ingress, ingress_pool.lease()));
+                    // Why the session ends, if this request ends it.
+                    let if_defunct = match &req {
+                        Request::Goodbye => Closed::Client,
+                        Request::Logon { .. } => Closed::LoginFailed,
+                        Request::Hello { .. } | Request::Reset | Request::Logoff => {
+                            Closed::Protocol
+                        }
+                        _ if logged_on(session.state()) => Closed::Error,
+                        _ => Closed::Protocol,
+                    };
                     let mut request = Some(req);
                     let mut write_deadline = None;
                     let gone = session.client_gone();
@@ -1352,7 +1388,7 @@ async fn handle_connection_with_ingress<
                         let commit = matches!(req, Request::Commit);
                         if signal == Some(Signal::Leave) && !commit {
                             session.close();
-                            return Ok(());
+                            return Ok(Closed::Client);
                         }
                         // RocksDB calls are synchronous. Keep them off Tokio's IO workers.
                         let lease = admission.take();
@@ -1421,7 +1457,8 @@ async fn handle_connection_with_ingress<
                         let droppable = interruptible && !responses.settled;
                         if droppable && *draining.borrow() == Drain::Over {
                             session.close();
-                            return say_stopped(output).await;
+                            let _ = say_stopped(output).await;
+                            return Ok(Closed::Shutdown);
                         }
                         for r in responses {
                             check_io_deadline(&mut session, Some(deadline))?;
@@ -1442,10 +1479,10 @@ async fn handle_connection_with_ingress<
                                 () = async {
                                     reached(&mut draining, Drain::Over).await;
                                     tokio::time::sleep(LAST_ANSWER).await;
-                                } => return Err(std::io::ErrorKind::TimedOut.into()),
+                                } => return Err(Closed::Shutdown.timed_out()),
                             };
                             if written.is_err() && input.signal() == Some(Signal::Leave) {
-                                return Ok(());
+                                return Ok(Closed::Client);
                             }
                             written?;
                             if dropped {
@@ -1456,7 +1493,7 @@ async fn handle_connection_with_ingress<
                         check_io_deadline(&mut session, Some(deadline))?;
                     }
                     if session.state() == State::Defunct {
-                        return Ok(());
+                        return Ok(if_defunct);
                     }
                     if !matches!(session.state(), State::Connected | State::Authentication) {
                         drop(place.take());
@@ -1486,13 +1523,17 @@ async fn handle_connection_with_ingress<
                         ),
                     )
                     .await?;
-                    return Ok(());
+                    return Ok(Closed::Protocol);
                 }
             }
         }
         if input.closed {
             session.close();
-            return Ok(());
+            return Ok(if input.closed {
+                Closed::Client
+            } else {
+                Closed::Shutdown
+            });
         }
         let wait_for = if idle(session.state()) {
             Drain::Started
@@ -1515,7 +1556,11 @@ async fn handle_connection_with_ingress<
         };
         if n == 0 {
             session.close();
-            return Ok(());
+            return Ok(if input.closed {
+                Closed::Client
+            } else {
+                Closed::Shutdown
+            });
         }
     }
 }
@@ -1525,13 +1570,19 @@ fn check_io_deadline<E: QueryEngine>(
     deadline: Option<tokio::time::Instant>,
 ) -> std::io::Result<()> {
     if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-        session.close();
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "Bolt connection IO timed out",
-        ));
+        return Err(out_of_time(session));
     }
     Ok(())
+}
+
+/// Ends a session that was too slow.
+fn out_of_time<E: QueryEngine>(session: &mut Session<E>) -> std::io::Error {
+    let reason = match session.state() {
+        State::Connected | State::Authentication => Closed::LoginTimeout,
+        _ => Closed::IoTimeout,
+    };
+    session.close();
+    reason.timed_out()
 }
 
 async fn io_with_deadline<E: QueryEngine, T>(
@@ -1543,13 +1594,7 @@ async fn io_with_deadline<E: QueryEngine, T>(
     let result = match deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline, operation).await {
             Ok(result) => result,
-            Err(_) => {
-                session.close();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Bolt connection IO timed out",
-                ));
-            }
+            Err(_) => return Err(out_of_time(session)),
         },
         None => operation.await,
     };
@@ -1586,7 +1631,7 @@ mod tests {
         engine: E,
         pool: Arc<IngressPool>,
         timeout: std::time::Duration,
-    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    ) -> tokio::task::JoinHandle<std::io::Result<Closed>> {
         waiting_connection(server, engine, pool, timeout, std::time::Duration::ZERO)
     }
 
@@ -1596,7 +1641,7 @@ mod tests {
         pool: Arc<IngressPool>,
         timeout: std::time::Duration,
         wait: std::time::Duration,
-    ) -> tokio::task::JoinHandle<std::io::Result<()>> {
+    ) -> tokio::task::JoinHandle<std::io::Result<Closed>> {
         tokio::spawn(handle_connection_with_ingress(
             server,
             engine,

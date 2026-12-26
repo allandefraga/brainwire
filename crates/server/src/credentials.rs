@@ -4,12 +4,13 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use brainwire_bolt::audit::Log;
 use brainwire_bolt::auth::{AuthMode, AuthPolicy};
 use brainwire_bolt::jwt::{Keys, TokenRules};
+use rustls::pki_types::CertificateDer;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
@@ -18,6 +19,66 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::{self, Config, JwtSection};
 
 const RELOAD: Duration = Duration::from_secs(5);
+const DAY: u64 = 24 * 60 * 60;
+
+/// From when to when the certificate in force is valid, in seconds since 1970.
+static VALIDITY: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+pub(crate) fn certificate_expires() -> Option<u64> {
+    let validity = *VALIDITY.lock().unwrap_or_else(PoisonError::into_inner);
+    validity.map(|(_, end)| end)
+}
+
+/// The validity of the certificate of a chain that expires first. A chain that rustls takes and
+/// this cannot read has none.
+fn validity(chain: &[CertificateDer<'_>]) -> Option<(u64, u64)> {
+    use x509_cert::der::Decode;
+    let validity = |der: &CertificateDer<'_>| {
+        let certificate = x509_cert::Certificate::from_der(der).ok()?;
+        let validity = certificate.tbs_certificate.validity;
+        let seconds = |time: x509_cert::time::Time| time.to_unix_duration().as_secs();
+        Some((seconds(validity.not_before), seconds(validity.not_after)))
+    };
+    chain
+        .iter()
+        .filter_map(validity)
+        .min_by_key(|(_, end)| *end)
+}
+
+/// Takes the validity of a certificate that comes into force, and says if it ends soon.
+fn note_validity(key: &CertifiedKey) {
+    *VALIDITY.lock().unwrap_or_else(PoisonError::into_inner) = validity(&key.cert);
+    warn_of_expiry();
+}
+
+fn warn_of_expiry() {
+    let validity = *VALIDITY.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    if let (Some(validity), Ok(now)) = (validity, now) {
+        if let Some(warning) = expiry_warning(validity, now.as_secs()) {
+            eprintln!("warning: the Bolt TLS certificate {warning}");
+        }
+    }
+}
+
+fn expiry_warning((start, end): (u64, u64), now: u64) -> Option<String> {
+    // Three weeks, or a quarter of the life of one that is renewed more often.
+    let notice = (21 * DAY).min(end.saturating_sub(start) / 4);
+    if now + notice < end {
+        return None;
+    }
+    Some(match end.checked_sub(now) {
+        Some(left) => format!(
+            "expires in {} day(s) and {} hour(s); clients that check it cannot connect after that",
+            left / DAY,
+            left % DAY / 3600
+        ),
+        None => format!(
+            "expired {} day(s) ago; clients that check it cannot connect",
+            (now - end) / DAY
+        ),
+    })
+}
 
 type Contents = Vec<Vec<u8>>;
 
@@ -118,9 +179,9 @@ impl Credentials {
                 };
                 let contents = read();
                 let seen = digest(&contents);
-                let resolver = Arc::new(Certificate(RwLock::new(Arc::new(certified_key(
-                    contents?,
-                )?))));
+                let first = certified_key(contents?)?;
+                note_validity(&first);
+                let resolver = Arc::new(Certificate(RwLock::new(Arc::new(first))));
                 let current = Arc::clone(&resolver);
                 watched.push(Watched {
                     what: "Bolt TLS certificate",
@@ -129,6 +190,7 @@ impl Credentials {
                     read: Box::new(read),
                     apply: Box::new(move |contents| {
                         let next = Arc::new(certified_key(contents)?);
+                        note_validity(&next);
                         *current.0.write().unwrap_or_else(PoisonError::into_inner) = next;
                         Ok(())
                     }),
@@ -155,27 +217,34 @@ impl Credentials {
         }
         std::thread::Builder::new()
             .name("credentials".into())
-            .spawn(move || loop {
-                std::thread::sleep(RELOAD);
-                for files in &mut watched {
-                    let changed = files.poll();
-                    if let (Some(log), Some(result)) = (&audit, &changed) {
-                        log.event(
-                            files.event,
-                            if result.is_ok() {
-                                "reloaded"
-                            } else {
-                                "refused"
-                            },
-                        );
+            .spawn(move || {
+                let mut warned = Instant::now();
+                loop {
+                    std::thread::sleep(RELOAD);
+                    if warned.elapsed() >= Duration::from_secs(DAY) {
+                        warned = Instant::now();
+                        warn_of_expiry();
                     }
-                    match changed {
-                        None => {}
-                        Some(Ok(())) => eprintln!("brainwire: {} reloaded", files.what),
-                        Some(Err(why)) => eprintln!(
-                            "warning: {} not reloaded, the one before it stays in force: {why}",
-                            files.what
-                        ),
+                    for files in &mut watched {
+                        let changed = files.poll();
+                        if let (Some(log), Some(result)) = (&audit, &changed) {
+                            log.event(
+                                files.event,
+                                if result.is_ok() {
+                                    "reloaded"
+                                } else {
+                                    "refused"
+                                },
+                            );
+                        }
+                        match changed {
+                            None => {}
+                            Some(Ok(())) => eprintln!("brainwire: {} reloaded", files.what),
+                            Some(Err(why)) => eprintln!(
+                                "warning: {} not reloaded, the one before it stays in force: {why}",
+                                files.what
+                            ),
+                        }
                     }
                 }
             })
@@ -253,7 +322,7 @@ impl ResolvesServerCert for Certificate {
 /// `contents` is the certificate chain and the private key, both PEM.
 fn certified_key(contents: Contents) -> Result<CertifiedKey, String> {
     use rustls::pki_types::pem::{self, PemObject};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::pki_types::PrivateKeyDer;
     let [certificate, key] = &contents[..] else {
         return Err("missing Bolt TLS private key file".into());
     };
@@ -273,4 +342,45 @@ fn certified_key(contents: Contents) -> Result<CertifiedKey, String> {
     })?;
     CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
         .map_err(|_| "invalid Bolt TLS certificate chain or mismatched private key".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Self-signed, for `localhost`; nobody has its key.
+    const PEM: &str = "-----BEGIN CERTIFICATE-----
+MIICCzCCAbICCQCAXE9PnIIGeDAKBggqhkjOPQQDAjAUMRIwEAYDVQQDDAlsb2Nh
+bGhvc3QwHhcNMjYxMjI2MTg0MTQ4WhcNMjcwMzI2MTg0MTQ4WjAUMRIwEAYDVQQD
+DAlsb2NhbGhvc3QwggFLMIIBAwYHKoZIzj0CATCB9wIBATAsBgcqhkjOPQEBAiEA
+/////wAAAAEAAAAAAAAAAAAAAAD///////////////8wWwQg/////wAAAAEAAAAA
+AAAAAAAAAAD///////////////wEIFrGNdiqOpPns+u9VXaYhrxlHQawzFOw9jvO
+PD4n0mBLAxUAxJ02CIbnBJNqZnjhE50mt4GffpAEQQRrF9Hy4SxCR/i85uVjpEDy
+dwN9gS3rM6D0oTlF2JjClk/jQuL+Gn+bjufrSnwPnhYrzjNXazFezsu2QGg3v1H1
+AiEA/////wAAAAD//////////7zm+q2nF56E87nKwvxjJVECAQEDQgAE8frPu2pw
+qhjYAXG+0Ap6lWHWL12gBFSTJ5FBTYvh2ZOQztpFziqZgbYgXIEZncLHYA26SNH9
+WSUJbC2bQxRsTDAKBggqhkjOPQQDAgNHADBEAiAPWFFy3xV8BCC+sa9V3U4WxBp1
+AL/Zthg9+wvvEkHxHwIgLR56o21ENZ6NYNhvHL/sfz7BS//7aRwcONk9JIpaqiA=
+-----END CERTIFICATE-----";
+
+    #[test]
+    fn a_certificate_says_when_it_expires_and_the_log_warns_in_time() {
+        use rustls::pki_types::pem::PemObject;
+        let certificate = CertificateDer::from_pem_slice(PEM.as_bytes()).unwrap();
+        let (start, end) = (1_798_310_508, 1_806_086_508);
+        assert_eq!(validity(&[certificate]), Some((start, end)));
+        assert_eq!(validity(&[]), None);
+        assert_eq!(expiry_warning((start, end), end - 22 * DAY), None);
+        let soon = expiry_warning((start, end), end - 20 * DAY - 3600).unwrap();
+        assert!(
+            soon.starts_with("expires in 20 day(s) and 1 hour(s)"),
+            "{soon}"
+        );
+        let late = expiry_warning((start, end), end + 3 * DAY).unwrap();
+        assert!(late.starts_with("expired 3 day(s) ago"), "{late}");
+        // One that lives a week is renewed days before, not weeks.
+        let week = (end - 7 * DAY, end);
+        assert_eq!(expiry_warning(week, end - 2 * DAY), None);
+        assert!(expiry_warning(week, end - DAY).is_some());
+    }
 }

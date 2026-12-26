@@ -1,5 +1,7 @@
 //! What the network may do to a running server, with logins on.
 use std::{
+    io::{Read, Write},
+    net::TcpStream,
     path::Path,
     process::{Command, Output},
     time::{Duration, Instant},
@@ -122,4 +124,70 @@ fn a_shutdown_cancels_what_is_left_tells_its_client_and_exits_clean() {
         "{kept}"
     );
     assert!(!kept.contains("open") && !kept.contains("long"), "{kept}");
+}
+
+#[test]
+fn the_metrics_say_why_connections_ended_and_the_log_once_a_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let metrics = free_address();
+    let server = start(
+        dir.path(),
+        &[
+            ("BRAINWIRE_SERVER_METRICS_LISTEN", &metrics),
+            ("BRAINWIRE_SERVER_IO_TIMEOUT_MS", "1000"),
+        ],
+    );
+    for _ in 0..3 {
+        // Not Bolt: the server closes. An open port check: the client does.
+        let mut http = TcpStream::connect(&server.1).unwrap();
+        http.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let _ = http.read(&mut [0; 1]);
+        drop(TcpStream::connect(&server.1).unwrap());
+    }
+    let refused = Bolt::login(&server.1, "admin", READER).1;
+    assert_eq!(outcome(&refused), "Neo.ClientError.Security.Unauthorized");
+    let mut early = Bolt::connect(&server, "admin", ADMIN);
+    early.send(0x01, vec![map(&[])]);
+    early.receive();
+    let mut idle = Bolt::connect(&server, "admin", ADMIN);
+    assert_eq!(idle.run("RETURN 1"), "ok");
+
+    let ended = |text: &str, reason: &str| {
+        let line = format!("connections_closed_total{{reason=\"{reason}\"}} ");
+        let value = text.split(&line).nth(1).expect(reason);
+        value.lines().next().unwrap().parse::<u64>().unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let text = loop {
+        let mut scrape = TcpStream::connect(&metrics).unwrap();
+        scrape.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+        let mut text = String::new();
+        scrape.read_to_string(&mut text).unwrap();
+        if ended(&text, "io_timeout") == 1 || Instant::now() > deadline {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for (reason, count) in [
+        ("handshake_failed", 3),
+        ("login_failed", 1),
+        ("protocol", 1),
+        ("io_timeout", 1),
+        ("error", 0),
+    ] {
+        assert_eq!(ended(&text, reason), count, "{reason}: {text}");
+    }
+    // The start looks whether the port is open too.
+    assert!(ended(&text, "client") >= 3, "{text}");
+    assert!(text.contains("brainwire_connections_open 0"), "{text}");
+    let log = std::fs::read_to_string(dir.path().join("server.log")).unwrap();
+    let lines = |what: &str| log.lines().filter(|line| line.contains(what)).count();
+    assert_eq!(
+        lines("closed a connection from 127.0.0.1: it did not speak Bolt"),
+        1,
+        "{log}"
+    );
+    assert_eq!(lines("closed a connection"), 4, "{log}");
 }

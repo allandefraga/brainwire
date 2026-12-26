@@ -34,6 +34,8 @@ scrape_configs:
 | `brainwire_info{version}`, `brainwire_uptime_seconds` | The release that runs, and since when |
 | `brainwire_connections_open`, `_max` | Bolt connections now, and their limit |
 | `brainwire_connections_refused_total` | Connections turned away at the limit |
+| `brainwire_connections_closed_total{reason}` | Connections that ended, see [below](#why-connections-end). Those turned away at the limit are not here |
+| `brainwire_tls_certificate_expiry_timestamp_seconds` | When the TLS certificate in force expires. Only there when the server speaks TLS itself |
 | `brainwire_logins_refused_total` | Logins with a wrong name or password |
 | `brainwire_statement_seconds` | Histogram of the time the server worked on each finished statement. The time a client takes to read is left out |
 | `brainwire_failures_total{class}` | Failed requests. `client`: the query. `transient`: worth a retry. `database`: a fault of the server |
@@ -49,6 +51,25 @@ scrape_configs:
 
 Counters start from zero when the server starts.
 
+## Why connections end
+
+| `reason` | What happened | What to look at |
+| --- | --- | --- |
+| `client` | The client closed it, or was gone. Also a check that only opens the port | Nothing |
+| `handshake_failed`, `handshake_timeout` | It did not speak Bolt, or said nothing for 10 seconds | A client that speaks TLS or HTTP to a plain port, a scanner |
+| `tls_failed`, `tls_timeout` | No TLS connection came about | A client that does not trust the certificate or speaks no TLS |
+| `login_failed`, `login_timeout` | The login was refused, or did not come in 10 seconds | An old password; the [audit log](audit-log.md) has the name |
+| `io_timeout` | Nothing came, or the client read nothing, for `server.io_timeout_ms` | A connection pool that keeps idle connections longer than that |
+| `protocol` | A message was malformed or too large | A driver that is not supported, `server.max_message` |
+| `evicted` | It had not logged on, and another client needed the place | [Connection limits](connection-limits.md) |
+| `shutdown` | The server stopped | Nothing |
+| `error` | The server failed, or had no memory for a login | The server log |
+
+For the reasons other than `client` and `shutdown` the server log has a line with the address of
+the client. There is at most one line a minute for each reason; the next one says how many it left
+out. The log also warns once a day from three weeks before the certificate expires, or in the last
+quarter of the life of one that lives less than three months.
+
 ## Alerts to begin with
 
 [`deploy/monitoring/alerts.yml`](../deploy/monitoring/alerts.yml) has these as Prometheus rules, each with
@@ -61,6 +82,9 @@ a severity, a `for` time and a note on what to do. The job name in them is `brai
 | A damaged graph | `brainwire_graphs_damaged > 0` for 1 minute |
 | Server faults | `increase(brainwire_failures_total{class="database"}[10m]) > 0` |
 | Connections near the limit | `brainwire_connections_open / (brainwire_connections_max > 0) > 0.9` for 5 minutes |
+| The certificate expires | `brainwire_tls_certificate_expiry_timestamp_seconds - time() < 14 * 86400` for 10 minutes |
+| Clients cannot connect | more than 20 connections in 10 minutes that ended before a login, by reason, for 5 minutes |
+| No more threads | `increase(brainwire_threads_refused_total[10m]) > 0` |
 | Gaps in the audit log | `increase(brainwire_audit_lines_lost_total[10m]) > 0` |
 | Someone guesses passwords | `increase(brainwire_logins_refused_total[5m]) > 20` |
 | Slow statements | p99 of `brainwire_statement_seconds` over 5 minutes above 5 seconds, for 5 minutes, and only while the server runs more than 0.1 statements a second |

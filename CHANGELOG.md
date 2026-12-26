@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **The server says why connections end, and when its certificate expires.** New metrics:
+  `brainwire_connections_closed_total{reason}` and
+  `brainwire_tls_certificate_expiry_timestamp_seconds`, with alert rules and dashboard panels in
+  `deploy/monitoring`. Before, a client that failed at TLS, at the handshake or by a timeout left
+  no trace. The log now has a line for it with the address, at most one a minute for each reason,
+  and warns from three weeks before the certificate expires. The line for a failed `accept()` has
+  the same limit. See [metrics](docs/metrics.md#why-connections-end).
 - **A thread that the system does not start fails one request, not the connection.** At the limit
   of threads of a container or user, a new connection was closed without a word, and a query could
   end as an unknown error. Now the client gets
