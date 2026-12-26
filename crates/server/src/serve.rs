@@ -235,6 +235,8 @@ pub fn run(
                 tls,
                 ingress_wait: std::time::Duration::from_millis(loaded.config.server.admission_wait_ms),
                 audit,
+                proxies: loaded.config.server.proxy_protocol_from.clone(),
+                max_connections_per_peer: loaded.config.server.max_connections_per_peer,
             },
         )
         .await

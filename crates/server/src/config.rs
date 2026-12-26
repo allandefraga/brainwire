@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use brainwire_bolt::audit::Level;
+use brainwire_bolt::proxy::Network;
 use brainwire_store::db::MAX_FULLTEXT_BUILD_THREADS;
 use serde::Deserialize;
 
@@ -316,6 +317,10 @@ pub struct ServerSection {
     pub max_decoded_message: ByteSize,
     pub io_timeout_ms: u64,
     pub max_connections: usize,
+    /// The most connections of one client address; 0 is no limit.
+    pub max_connections_per_peer: usize,
+    /// Proxies that send a PROXY protocol v2 header first; none by default.
+    pub proxy_protocol_from: Vec<Network>,
     pub query_timeout_ms: u64,
     pub admission_wait_ms: u64,
     pub shutdown_grace_ms: u64,
@@ -367,6 +372,8 @@ impl Default for ServerSection {
             max_decoded_message: ByteSize(256 << 20),
             io_timeout_ms: 300_000,
             max_connections: 256,
+            max_connections_per_peer: 0,
+            proxy_protocol_from: Vec::new(),
             query_timeout_ms: 30_000,
             admission_wait_ms: 900_000,
             // Below Docker's default 10 s stop timeout, so the drain ends first.
@@ -467,11 +474,19 @@ pub enum ConfigError {
     Invalid(String),
 }
 
+fn networks<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Network>, ConfigError> {
+    let networks = names.map(str::parse).collect::<Result<_, _>>();
+    networks.map_err(|message| ConfigError::BadValue {
+        key: "server.proxy_protocol_from".into(),
+        message,
+    })
+}
+
 /// The dotted keys `load` tracks provenance for, in the order `config show`
 /// prints them. `pub(crate)` so `main.rs` and `describe` share this single
 /// list instead of each keeping their own copy (fix round 1: a second,
 /// hand-copied list in `main.rs` could drift and panic on lookup).
-pub(crate) const KEYS: [&str; 55] = [
+pub(crate) const KEYS: [&str; 57] = [
     "server.listen",
     "server.data_dir",
     "server.metrics_listen",
@@ -480,6 +495,8 @@ pub(crate) const KEYS: [&str; 55] = [
     "server.max_decoded_message",
     "server.io_timeout_ms",
     "server.max_connections",
+    "server.max_connections_per_peer",
+    "server.proxy_protocol_from",
     "server.query_timeout_ms",
     "server.admission_wait_ms",
     "server.shutdown_grace_ms",
@@ -618,6 +635,8 @@ struct FileServerSection {
     io_timeout_ms: Option<u64>,
     #[serde(default)]
     max_connections: Option<usize>,
+    max_connections_per_peer: Option<usize>,
+    proxy_protocol_from: Option<Vec<String>>,
     #[serde(default)]
     query_timeout_ms: Option<u64>,
     #[serde(default)]
@@ -1028,6 +1047,20 @@ fn apply_file(
         config.server.max_connections = v;
         sources.insert("server.max_connections", Source::File(path.to_path_buf()));
     }
+    if let Some(v) = file.server.max_connections_per_peer {
+        config.server.max_connections_per_peer = v;
+        sources.insert(
+            "server.max_connections_per_peer",
+            Source::File(path.to_path_buf()),
+        );
+    }
+    if let Some(v) = file.server.proxy_protocol_from {
+        config.server.proxy_protocol_from = networks(v.iter().map(String::as_str))?;
+        sources.insert(
+            "server.proxy_protocol_from",
+            Source::File(path.to_path_buf()),
+        );
+    }
     if let Some(v) = file.server.admission_wait_ms {
         config.server.admission_wait_ms = v;
         sources.insert("server.admission_wait_ms", Source::File(path.to_path_buf()));
@@ -1282,6 +1315,26 @@ fn apply_env(
                     message: error.to_string(),
                 })?;
         sources.insert("server.max_connections", Source::Env(var));
+    }
+    let var = env_var_name("server.max_connections_per_peer");
+    if let Some(value) = env.get(&var) {
+        config.server.max_connections_per_peer =
+            value
+                .parse()
+                .map_err(|error: std::num::ParseIntError| ConfigError::BadValue {
+                    key: "server.max_connections_per_peer".into(),
+                    message: error.to_string(),
+                })?;
+        sources.insert("server.max_connections_per_peer", Source::Env(var));
+    }
+    let var = env_var_name("server.proxy_protocol_from");
+    if let Some(value) = env.get(&var) {
+        let parts = value
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty());
+        config.server.proxy_protocol_from = networks(parts)?;
+        sources.insert("server.proxy_protocol_from", Source::Env(var));
     }
     let var = env_var_name("server.admission_wait_ms");
     if let Some(value) = env.get(&var) {
@@ -1676,6 +1729,10 @@ pub fn default_file() -> String {
          query_timeout_ms = {query_timeout_ms}\n\
          # Connections open at the same time; one more is told to try again.\n\
          max_connections = {max_connections}\n\
+         # Connections one client address may have; 0 is no limit. Behind a proxy it needs the next one.\n\
+         max_connections_per_peer = {max_connections_per_peer}\n\
+         # Proxies that say who the client is (PROXY protocol v2). Every connection from them must.\n\
+         # proxy_protocol_from = [\"10.0.4.0/24\"]\n\
          \n\
          # Longest a RUN waits for memory other queries hold before it is refused, within\n\
          # its deadline (0 refuses at once).\n\
@@ -1794,6 +1851,7 @@ pub fn default_file() -> String {
         io_timeout_ms = d.server.io_timeout_ms,
         query_timeout_ms = d.server.query_timeout_ms,
         max_connections = d.server.max_connections,
+        max_connections_per_peer = d.server.max_connections_per_peer,
         admission_wait_ms = d.server.admission_wait_ms,
         shutdown_grace_ms = d.server.shutdown_grace_ms,
         cache = d.memory.cache,
@@ -1955,6 +2013,14 @@ fn value_text(config: &Config, key: &str) -> String {
         "server.io_timeout_ms" => config.server.io_timeout_ms.to_string(),
         "server.query_timeout_ms" => config.server.query_timeout_ms.to_string(),
         "server.max_connections" => config.server.max_connections.to_string(),
+        "server.max_connections_per_peer" => config.server.max_connections_per_peer.to_string(),
+        "server.proxy_protocol_from" => {
+            let networks = config.server.proxy_protocol_from.iter();
+            networks
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }
         "server.admission_wait_ms" => config.server.admission_wait_ms.to_string(),
         "server.shutdown_grace_ms" => config.server.shutdown_grace_ms.to_string(),
         "server.request_ledger" => config.server.request_ledger.to_string(),
@@ -2858,6 +2924,39 @@ mod tests {
     }
 
     #[test]
+    fn who_may_name_the_client_is_a_list_of_networks() {
+        let server = Config::default().server;
+        assert!(server.proxy_protocol_from.is_empty() && server.max_connections_per_peer == 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brainwire.toml");
+        let text = "[server]\nmax_connections_per_peer=20\n\
+                    proxy_protocol_from=[\"10.0.4.0/24\", \"::1\"]\n";
+        std::fs::write(&path, text).unwrap();
+        let shown = |loaded: &Loaded, key: &str| {
+            let mut all = describe(loaded).into_iter();
+            all.find(|(k, ..)| *k == key).unwrap().1
+        };
+        let loaded = load(Some(&path), &BTreeMap::new()).unwrap();
+        assert_eq!(shown(&loaded, "server.max_connections_per_peer"), "20");
+        assert_eq!(
+            shown(&loaded, "server.proxy_protocol_from"),
+            "10.0.4.0/24,::1/128"
+        );
+        let env =
+            |v: &str| BTreeMap::from([(env_var_name("server.proxy_protocol_from"), v.into())]);
+        let loaded = load(Some(&path), &env("192.0.2.1, 10.0.0.0/8")).unwrap();
+        assert_eq!(
+            shown(&loaded, "server.proxy_protocol_from"),
+            "192.0.2.1/32,10.0.0.0/8"
+        );
+        let loaded = load(Some(&path), &env("")).unwrap();
+        assert_eq!(shown(&loaded, "server.proxy_protocol_from"), "");
+        for bad in ["proxy.internal", "10.0.0.1/8", "10.0.0.0/8 10.1.0.0/16"] {
+            assert!(load(None, &env(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_number_of_connections_can_be_set() {
         assert_eq!(Config::default().server.max_connections, 256);
         let dir = tempfile::tempdir().unwrap();
@@ -3086,6 +3185,8 @@ mod tests {
                 ("BRAINWIRE_SERVER_IO_TIMEOUT_MS", "12000"),
                 ("BRAINWIRE_SERVER_QUERY_TIMEOUT_MS", "1250"),
                 ("BRAINWIRE_SERVER_MAX_CONNECTIONS", "77"),
+                ("BRAINWIRE_SERVER_MAX_CONNECTIONS_PER_PEER", "7"),
+                ("BRAINWIRE_SERVER_PROXY_PROTOCOL_FROM", "10.0.0.0/8"),
                 ("BRAINWIRE_SERVER_ADMISSION_WAIT_MS", "250"),
                 ("BRAINWIRE_SERVER_SHUTDOWN_GRACE_MS", "20000"),
                 ("BRAINWIRE_SERVER_AUTH_FILE", "/run/secrets/policy.json"),

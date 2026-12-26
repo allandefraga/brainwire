@@ -151,7 +151,7 @@ tests:
           - exp_labels: {severity: warning, job: brainwire, instance: a, reason: tls_failed}
             exp_annotations:
               summary: "a closed more than 20 connections in 10 minutes before a login (tls_failed)"
-              description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. The server log has the address of the last one, once a minute."
+              description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. proxy_header: a proxy in server.proxy_protocol_from sends no header. The server log has the address of the last one, once a minute."
 
   - name: a refused thread fires
     interval: 1m

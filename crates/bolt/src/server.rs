@@ -20,6 +20,7 @@ use crate::metrics::{Closed, Throttle};
 #[cfg(test)]
 use crate::packstream::{pack, unpack};
 use crate::packstream::{unpack_admitted, PackError};
+use crate::proxy::{Network, PerPeer};
 use crate::session::{
     of_a_probe, AuthMode, EngineError, QueryEngine, Session, State, MEMORY_LIMIT,
 };
@@ -225,8 +226,7 @@ where
         auth,
         shutdown,
         grace,
-        process_headroom,
-        ListenerOptions::default(),
+        (process_headroom, ListenerOptions::default()),
     )
     .await
 }
@@ -269,6 +269,11 @@ pub struct ListenerOptions {
     pub ingress_wait: std::time::Duration,
     /// The audit log, when it is on.
     pub audit: Option<Arc<crate::audit::Log>>,
+    /// The proxies that say whose connection they pass on, with a PROXY protocol v2 header at
+    /// its start. From these it is required; from others it is an error like any other bytes.
+    pub proxies: Vec<Network>,
+    /// The most connections one client address may have; zero is no limit. This computer has none.
+    pub max_connections_per_peer: usize,
 }
 
 pub async fn serve_with_listener_options<E, F>(
@@ -291,8 +296,7 @@ where
         auth,
         shutdown,
         grace,
-        None,
-        options,
+        (None, options),
     )
     .await
 }
@@ -318,7 +322,8 @@ const LAST_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
 /// push out a health probe that is logging on. Of the probes' places `true` said it is a probe.
 /// ponytail: a peer that opens 64 connections within one login still wins; limit it upstream.
 #[derive(Clone, Default)]
-struct Unproven(Arc<Mutex<BTreeMap<(bool, u64), oneshot::Sender<()>>>>);
+struct Unproven(Arc<Mutex<Waitlist>>);
+type Waitlist = BTreeMap<(bool, u64), oneshot::Sender<()>>;
 
 /// A connection's place in [`Unproven`], given up at login or when the connection ends.
 struct Place(Unproven, (bool, u64));
@@ -413,18 +418,20 @@ async fn serve_admitted<E, F>(
     auth: AuthMode,
     shutdown: impl std::future::Future<Output = ()>,
     grace: std::time::Duration,
-    process_headroom: Option<ProcessHeadroom>,
-    ListenerOptions {
-        ledger,
-        tls,
-        ingress_wait,
-        audit,
-    }: ListenerOptions,
+    (process_headroom, options): (Option<ProcessHeadroom>, ListenerOptions),
 ) -> std::io::Result<usize>
 where
     E: QueryEngine + Send + 'static,
     F: Fn() -> E + Send + Sync + 'static,
 {
+    let ListenerOptions {
+        ledger,
+        tls,
+        ingress_wait,
+        audit,
+        proxies,
+        max_connections_per_peer,
+    } = options;
     if limits.ingress_memory_bytes == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -454,6 +461,17 @@ where
     let unproven = Unproven::default();
     let probe_places = Arc::new(Semaphore::new(PROBE_PLACES));
     let probing = Unproven::default();
+    let peers = PerPeer::default();
+    // Of an address; none is no limit, and `Err` too many.
+    let seat = move |client: std::net::IpAddr, local: bool| match max_connections_per_peer {
+        limit if limit > 0 && !local => peers.sit(client, limit).map(Some).ok_or(()),
+        _ => Ok(None),
+    };
+    let too_many = format!(
+        "this address has {max_connections_per_peer} connections to the server open, the most \
+         one may have; close idle ones or try again"
+    );
+    let all_in_use = all_in_use(limits.max_connections);
     let mut accepted_count = 0u64;
     let (drain, draining) = watch::channel(Drain::No);
     // Requests run on Tokio's blocking threads. If the system gives no more, one waits for a
@@ -505,28 +523,45 @@ where
             continue;
         }
         accepted_count += 1;
-        let local_peer = is_local(peer);
-        let permit = unproven.make_room(&permits, local_peer).await;
+        // Until its header is read, a proxy speaks for somebody else.
+        let proxied = proxies.iter().any(|proxy| proxy.contains(peer.ip()));
+        let local_peer = is_local(peer) && !proxied;
+        let seated = match proxied {
+            false => seat(peer.ip(), local_peer),
+            true => Ok(None),
+        };
+        let permit = match seated {
+            Ok(_) => unproven.make_room(&permits, local_peer).await,
+            Err(()) => None,
+        };
         let probe = match permit {
             // A full server is a healthy one: its probes have places of their own.
-            None if local_peer => probing.make_room(&probe_places, true).await,
+            None if is_local(peer) && seated.is_ok() => {
+                probing.make_room(&probe_places, true).await
+            }
             _ => None,
         };
         if permit.is_none() && probe.is_none() {
-            crate::metrics::refused();
+            let message = match seated {
+                Ok(_) => {
+                    crate::metrics::refused();
+                    all_in_use.clone()
+                }
+                Err(()) => {
+                    crate::metrics::Open::new().ended(Closed::PeerLimit, peer.ip().to_canonical());
+                    too_many.clone()
+                }
+            };
             // Few at a time and not for long; the others are closed without a word.
             if let Ok(refusal) = Arc::clone(&refusals).try_acquire_owned() {
                 let tls = tls.clone();
                 tokio::spawn(async move {
                     let _refusal = refusal;
-                    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, async {
-                        match tls {
-                            Some(tls) => {
-                                turn_away(tls.accept(stream).await?, limits.max_connections).await
-                            }
-                            None => turn_away(stream, limits.max_connections).await,
-                        }
-                    })
+                    let header = proxied.then_some(peer);
+                    let _ = tokio::time::timeout(
+                        REFUSAL_TIMEOUT,
+                        refuse(stream, header, tls, &message),
+                    )
                     .await;
                 });
             }
@@ -551,11 +586,9 @@ where
         let make = Arc::clone(&make_engine);
         let auth = auth.clone();
         let mut draining = draining.clone();
-        let tls = tls.clone().map(|acceptor| {
-            let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
-            (acceptor, deadline)
-        });
-        let shared = Shared {
+        let tls = tls.clone();
+        let deadline = tokio::time::Instant::now() + DEFAULT_HANDSHAKE_TIMEOUT;
+        let mut shared = Shared {
             ingress_wait,
             place,
             probe,
@@ -563,8 +596,58 @@ where
             audit: audit.clone().map(|log| (log, peer)),
             ..Shared::new(Arc::clone(&ingress_pool))
         };
+        let named = Arc::new(std::sync::OnceLock::new());
+        let client = Arc::clone(&named);
+        let (seat, refusals) = (seat.clone(), Arc::clone(&refusals));
+        let (too_many, all_in_use) = (too_many.clone(), all_in_use.clone());
         let connection = async move {
-            if let Some((tls, deadline)) = tls {
+            let mut stream = stream;
+            // Held as long as the connection.
+            let mut _seat = seated;
+            if proxied {
+                let header = tokio::select! {
+                    biased;
+                    () = reached(&mut draining, Drain::Started) => return Closed::Shutdown,
+                    header = tokio::time::timeout_at(
+                        deadline,
+                        crate::proxy::client(&mut stream, peer),
+                    ) => header,
+                };
+                let address = match header {
+                    Ok(Ok(address)) => address,
+                    Ok(Err(error)) => return Closed::of(&error),
+                    Err(_) => return Closed::HandshakeTimeout,
+                };
+                let _ = named.set(address.ip());
+                if let Some((_, client)) = &mut shared.audit {
+                    *client = address;
+                }
+                // Both: a proxy elsewhere has clients on its own loopback address.
+                let local = is_local(peer) && is_local(address);
+                _seat = seat(address.ip(), local);
+                let refusal = if _seat.is_err() {
+                    Some((Closed::PeerLimit, too_many))
+                } else if shared.probe.is_some() && !local {
+                    crate::metrics::refused();
+                    Some((Closed::Evicted, all_in_use))
+                } else {
+                    None
+                };
+                if let Some((reason, message)) = refusal {
+                    drop(shared.probe.take());
+                    if let Ok(_refusal) = refusals.try_acquire_owned() {
+                        let answer = refuse(stream, None, tls, &message);
+                        let _ = tokio::time::timeout(REFUSAL_TIMEOUT, answer).await;
+                    }
+                    return reason;
+                }
+                // A client of the proxy cannot say this, and from here on it cannot push it out.
+                let probe = shared.probe.as_mut().map(|probe| &mut probe.place);
+                if let (true, Some(place)) = (local, shared.place.as_mut().or(probe)) {
+                    place.goes_last();
+                }
+            }
+            if let Some(tls) = tls {
                 let accepted = tokio::select! {
                     biased;
                     () = reached(&mut draining, Drain::Started) => return Closed::Shutdown,
@@ -601,12 +684,13 @@ where
                 }
                 return result.unwrap_or_else(|error| Closed::of(&error));
             }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             handle_connection_with_ingress(
                 stream,
                 make(),
                 limits,
                 auth,
-                (DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_AUTHENTICATION_TIMEOUT),
+                (remaining, DEFAULT_AUTHENTICATION_TIMEOUT),
                 draining,
                 shared,
             )
@@ -630,7 +714,7 @@ where
                 Ok(()) = evicted => Closed::Evicted,
             };
             if let Some((_, open)) = &mut permit {
-                open.ended(reason, peer.ip().to_canonical());
+                open.ended(reason, *client.get_or_init(|| peer.ip().to_canonical()));
             }
         });
     }
@@ -1088,13 +1172,36 @@ async fn shake_hands<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> std::
 /// Tells a client over the connection limit why it is turned away.
 async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
-    connections: usize,
+    message: &str,
 ) -> std::io::Result<()> {
     if shake_hands(&mut stream).await? {
         let (input, output) = tokio::io::split(stream);
-        say_full(input, output, connections).await?;
+        say_full(input, output, message).await?;
     }
     Ok(())
+}
+
+/// [`turn_away`] a connection as it was accepted; `proxy` is the peer if it sends a header first.
+async fn refuse(
+    mut stream: tokio::net::TcpStream,
+    proxy: Option<std::net::SocketAddr>,
+    tls: Option<TlsAcceptor>,
+    message: &str,
+) -> std::io::Result<()> {
+    if let Some(peer) = proxy {
+        crate::proxy::client(&mut stream, peer).await?;
+    }
+    match tls {
+        Some(tls) => turn_away(tls.accept(stream).await?, message).await,
+        None => turn_away(stream, message).await,
+    }
+}
+
+fn all_in_use(connections: usize) -> String {
+    format!(
+        "all {connections} connections of this server are in use; \
+         close idle ones or try again"
+    )
 }
 
 /// What a client gets instead of a place. Its messages are thrown away unread, until it closes:
@@ -1102,15 +1209,11 @@ async fn turn_away<S: AsyncRead + AsyncWrite + Unpin>(
 async fn say_full(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
-    connections: usize,
+    message: &str,
 ) -> std::io::Result<()> {
-    let message = format!(
-        "all {connections} connections of this server are in use; \
-         close idle ones or try again"
-    );
     // As Neo4j answers when it has no thread for a connection; drivers try again.
     let code = "Neo.TransientError.Request.NoThreadsAvailable";
-    write_failure(&mut output, code, &message).await?;
+    write_failure(&mut output, code, message).await?;
     output.shutdown().await?;
     let mut unread = input.take(MAX_UNAUTHENTICATED_MESSAGE_BYTES as u64);
     while unread.read(&mut [0u8; 1024]).await? > 0 {}
@@ -1323,7 +1426,8 @@ async fn handle_connection_with_ingress<
                     let refusal = Arc::clone(&held.refusals).try_acquire_owned();
                     drop(held);
                     if refusal.is_ok() {
-                        let full = say_full(input.stream, output, limits.max_connections);
+                        let message = all_in_use(limits.max_connections);
+                        let full = say_full(input.stream, output, &message);
                         tokio::time::timeout(REFUSAL_TIMEOUT, full).await??;
                     }
                     return Ok(Closed::Evicted);

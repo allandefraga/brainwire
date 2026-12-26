@@ -99,7 +99,13 @@ impl Bolt {
     }
 
     pub fn login_with(address: &str, auth: PackValue) -> (Self, PackValue) {
+        Self::login_after(&[], address, auth)
+    }
+
+    /// `first` goes before Bolt, as the header of a proxy does.
+    pub fn login_after(first: &[u8], address: &str, auth: PackValue) -> (Self, PackValue) {
         let mut stream = TcpStream::connect(address).unwrap();
+        stream.write_all(first).unwrap();
         let timeout = Some(Duration::from_secs(60));
         stream.set_read_timeout(timeout).unwrap();
         let mut greeting = [0u8; 20];

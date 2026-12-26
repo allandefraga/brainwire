@@ -54,12 +54,12 @@ groups:
           description: "Clients that check it cannot connect after that. Put the new certificate and key in place of the files; the server reads them again within seconds, without a restart. If they are renewed by a tool, find out why it did not."
 
       - alert: BrainwireClientsCannotConnect
-        expr: sum by (job, instance, reason) (increase(brainwire_connections_closed_total{reason=~"handshake_failed|handshake_timeout|tls_failed|tls_timeout|login_timeout"}[10m])) > 20
+        expr: sum by (job, instance, reason) (increase(brainwire_connections_closed_total{reason=~"handshake_failed|handshake_timeout|tls_failed|tls_timeout|login_timeout|proxy_header"}[10m])) > 20
         for: 5m
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.instance }} closed more than 20 connections in 10 minutes before a login ({{ $labels.reason }})"
-          description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. The server log has the address of the last one, once a minute."
+          description: "tls_failed: a client does not trust the certificate, or speaks no TLS. handshake_failed: a client speaks TLS or HTTP to a port without it. A timeout: a client or a proxy opens connections and says nothing. proxy_header: a proxy in server.proxy_protocol_from sends no header. The server log has the address of the last one, once a minute."
 
       - alert: BrainwireThreadsRefused
         expr: increase(brainwire_threads_refused_total[10m]) > 0

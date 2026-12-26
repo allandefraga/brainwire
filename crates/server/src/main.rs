@@ -56,6 +56,10 @@ enum Commands {
         /// Total deadline for connection and probe exchange in milliseconds.
         #[arg(long, default_value_t = 2000)]
         timeout_ms: u64,
+        /// Say, as a proxy does, that this connection is its own. Needed when the server takes
+        /// this machine for a proxy (`server.proxy_protocol_from`).
+        #[arg(long)]
+        proxy_protocol: bool,
     },
     /// Serve named durable databases over Bolt/Cypher.
     Serve {
@@ -500,7 +504,8 @@ fn main() {
             address,
             mode,
             timeout_ms,
-        } => probe::run(&address, mode, timeout_ms),
+            proxy_protocol,
+        } => probe::run(&address, mode, timeout_ms, proxy_protocol),
         Commands::Serve {
             config,
             cluster_config,

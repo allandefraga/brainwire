@@ -61,6 +61,8 @@ Counters start from zero when the server starts.
 | `login_failed`, `login_timeout` | The login was refused, or did not come in 10 seconds | An old password; the [audit log](audit-log.md) has the name |
 | `io_timeout` | Nothing came, or the client read nothing, for `server.io_timeout_ms` | A connection pool that keeps idle connections longer than that |
 | `protocol` | A message was malformed or too large | A driver that is not supported, `server.max_message` |
+| `proxy_header` | A proxy in `server.proxy_protocol_from` sent no valid header | The settings of the proxy, or a client that goes around it |
+| `peer_limit` | Its address has `server.max_connections_per_peer` connections already | [Connection limits](connection-limits.md#connections-of-one-address) |
 | `evicted` | It had not logged on, and another client needed the place | [Connection limits](connection-limits.md) |
 | `shutdown` | The server stopped | Nothing |
 | `error` | The server failed, or had no memory for a login | The server log |

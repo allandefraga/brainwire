@@ -70,6 +70,8 @@ pub enum Closed {
     LoginTimeout,
     IoTimeout,
     Protocol,
+    ProxyHeader,
+    PeerLimit,
     Evicted,
     Shutdown,
     Error,
@@ -77,7 +79,7 @@ pub enum Closed {
 
 impl Closed {
     /// Each with its label in the metrics.
-    pub const ALL: [(Self, &'static str); 12] = [
+    pub const ALL: [(Self, &'static str); 14] = [
         (Self::Client, "client"),
         (Self::HandshakeFailed, "handshake_failed"),
         (Self::HandshakeTimeout, "handshake_timeout"),
@@ -87,6 +89,8 @@ impl Closed {
         (Self::LoginTimeout, "login_timeout"),
         (Self::IoTimeout, "io_timeout"),
         (Self::Protocol, "protocol"),
+        (Self::ProxyHeader, "proxy_header"),
+        (Self::PeerLimit, "peer_limit"),
         (Self::Evicted, "evicted"),
         (Self::Shutdown, "shutdown"),
         (Self::Error, "error"),
@@ -124,6 +128,8 @@ impl std::fmt::Display for Closed {
             Self::LoginTimeout => "no login in time",
             Self::IoTimeout => "nothing came, or nothing was read, for server.io_timeout_ms",
             Self::Protocol => "a message broke the protocol or was too large",
+            Self::ProxyHeader => "a proxy it trusts sent no valid PROXY protocol v2 header",
+            Self::PeerLimit => "its address has server.max_connections_per_peer connections",
             Self::Evicted => "it had not logged on and another client needed the place",
             Self::Shutdown => "the server stops",
             Self::Error => "the server failed",

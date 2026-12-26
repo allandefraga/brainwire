@@ -26,7 +26,11 @@ pub enum Mode {
     Ready,
 }
 
-pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
+pub fn run(address: &str, mode: Mode, timeout_ms: u64, proxy_protocol: bool) -> Result<(), String> {
+    let who = Who {
+        agent: PROBE_AGENT,
+        proxy_protocol,
+    };
     if !(1..=30_000).contains(&timeout_ms) {
         return Err("--timeout-ms must be between 1 and 30000".into());
     }
@@ -36,11 +40,11 @@ pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
             timeout_ms,
             MAX_PROBE_RESPONSE,
             client_tls()?,
-            PROBE_AGENT,
+            who,
         )?;
         return Ok(());
     }
-    let mut client = BoltClient::connect_as(PROBE_AGENT, address, timeout_ms, MAX_PROBE_RESPONSE)?;
+    let mut client = BoltClient::connect_as(who, address, timeout_ms, MAX_PROBE_RESPONSE)?;
     if matches!(mode, Mode::Ready) {
         client.send(
             0x10,
@@ -62,6 +66,13 @@ pub fn run(address: &str, mode: Mode, timeout_ms: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// How a client begins: its name in HELLO, and the header of a proxy or none.
+#[derive(Clone, Copy)]
+struct Who {
+    agent: &'static str,
+    proxy_protocol: bool,
+}
+
 /// The two bounded, synchronous read-only clients share framing and deadlines.
 pub(crate) struct BoltClient {
     stream: Box<dyn Transport + Send>,
@@ -71,11 +82,15 @@ pub(crate) struct BoltClient {
 
 impl BoltClient {
     pub(crate) fn connect(address: &str, timeout_ms: u64, max_wire: usize) -> Result<Self, String> {
-        Self::connect_as("brainwire/", address, timeout_ms, max_wire)
+        let who = Who {
+            agent: "brainwire/",
+            proxy_protocol: false,
+        };
+        Self::connect_as(who, address, timeout_ms, max_wire)
     }
 
     fn connect_as(
-        agent: &str,
+        who: Who,
         address: &str,
         timeout_ms: u64,
         max_wire: usize,
@@ -91,7 +106,7 @@ impl BoltClient {
         {
             return Err("refusing to send Bolt credentials over plaintext to a non-loopback address. Configure BRAINWIRE_BOLT_TLS_CA_FILE, use a loopback tunnel endpoint, or set BRAINWIRE_ALLOW_PLAINTEXT_BOLT_AUTH=1 only after verifying network encryption".into());
         }
-        let mut client = Self::hello(address, timeout_ms, max_wire, tls, agent)?;
+        let mut client = Self::hello(address, timeout_ms, max_wire, tls, who)?;
         let auth = credentials
             .as_ref()
             .map(|credentials| credentials.logon())
@@ -107,13 +122,17 @@ impl BoltClient {
         timeout_ms: u64,
         max_wire: usize,
         tls: Option<Arc<rustls::ClientConfig>>,
-        agent: &str,
+        who: Who,
     ) -> Result<Self, String> {
         let timeout = Duration::from_millis(timeout_ms);
         let deadline = Instant::now() + timeout;
         let stream = TcpStream::connect_timeout(&address, timeout)
             .map_err(|e| format!("cannot connect to {address}: {e}"))?;
         let mut socket = DeadlineSocket { stream, deadline };
+        if who.proxy_protocol {
+            let sent = socket.write_all(&brainwire_bolt::proxy::LOCAL_HEADER);
+            sent.map_err(|e| format!("Bolt request write: {e}"))?;
+        }
         let stream: Box<dyn Transport + Send> = if let Some(config) = tls {
             let name = rustls::pki_types::ServerName::IpAddress(address.ip().to_canonical().into());
             let mut connection = rustls::ClientConnection::new(config, name)
@@ -140,7 +159,7 @@ impl BoltClient {
             return Err(format!("unexpected Bolt version response: {version:?}"));
         }
         // A full server keeps places for who says it is a probe.
-        let agent = format!("{agent}{}", env!("CARGO_PKG_VERSION"));
+        let agent = format!("{}{}", who.agent, env!("CARGO_PKG_VERSION"));
         client.send(
             0x01,
             vec![PackValue::Map(vec![(

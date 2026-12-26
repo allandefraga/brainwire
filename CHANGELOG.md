@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The real client behind a proxy, and a limit for each address.** Both are off by default, and
+  nothing changes without them. `server.proxy_protocol_from` lists the proxies that send a PROXY
+  protocol v2 header; from these it is required, and the audit log then shows the client and not
+  the proxy. `server.max_connections_per_peer` limits the connections of one address. See
+  [connection limits](docs/connection-limits.md#the-real-client-behind-a-proxy).
 - **The server says why connections end, and when its certificate expires.** New metrics:
   `brainwire_connections_closed_total{reason}` and
   `brainwire_tls_certificate_expiry_timestamp_seconds`, with alert rules and dashboard panels in

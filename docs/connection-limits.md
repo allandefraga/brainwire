@@ -59,6 +59,20 @@ loopback and gets no such place. `tcpSocket` still passes on a full server, beca
 accepts the connection, but it proves less. Do not use a Bolt check from another host as a
 liveness check. Behind a proxy on the same computer every client looks local: there a flood of
 new connections can delay the probe, though it can do nothing else with these places.
+If it [names the client](#the-real-client-behind-a-proxy) that is rarer, not impossible. Let the
+orchestrator act on several failures in a row, as the manifests here do.
+
+### Connections of one address
+
+`server.max_connections_per_peer` limits how many connections one client address may have open,
+so that one client with a wrong pool size cannot take every place. It is off (`0`) by default,
+because many clients can share an address behind a proxy or NAT. One more connection gets the
+retryable `Neo.TransientError.Request.NoThreadsAvailable`.
+
+- Connections from the server's own computer or container are not counted.
+- IPv6 addresses count by `/64`, which is what one host usually has.
+- Behind a proxy every client has the address of the proxy. Set the limit only together with the
+  next section.
 
 ```sh
 export BRAINWIRE_SERVER_MAX_MESSAGE=8MiB
@@ -125,6 +139,37 @@ often one minute.
   `liveness_check_timeout` of the driver below the limit of the proxy, so that the
   driver checks a connection before it uses it again. An open transaction in which the
   client is silent is also idle.
+
+## The real client behind a proxy
+
+Behind a load balancer the server sees the address of the load balancer, in the
+[audit log](audit-log.md) and for the limit of an address. The PROXY protocol, version 2, lets
+the proxy say who the client is. It is off by default. Turn it on for the addresses of your
+proxies only:
+
+```toml
+[server]
+proxy_protocol_from = ["10.0.4.0/24"]
+max_connections_per_peer = 50   # optional
+```
+
+As a variable: `BRAINWIRE_SERVER_PROXY_PROTOCOL_FROM=10.0.4.0/24,10.0.5.0/24`.
+
+Then turn it on in the proxy: `send-proxy-v2` on the `server` line of HAProxy, or the target
+group attribute `proxy_protocol_v2.enabled` of an AWS Network Load Balancer. The header goes
+before TLS, whether the proxy ends TLS or passes it on.
+
+- From these addresses the header is **required**. A connection without one, with version 1, or
+  with one the server does not understand is closed and counted as `proxy_header`. Change the
+  server and the proxy together.
+- From any other address a header is an error, as before.
+- Whoever connects from a listed address can claim to be any client. List only proxies that
+  always send the header, and let nothing else run at those addresses. Never list the network of
+  your clients.
+- The name of the client is used for the audit log, the limit of an address and the log of the
+  server. It gives no permission: logins work as before.
+- If you list `127.0.0.1`, the health probe also needs the header:
+  `brainwire probe --proxy-protocol`.
 
 ## Reproduce the owned qualification
 

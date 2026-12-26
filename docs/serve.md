@@ -206,6 +206,7 @@ run one instance; extra pods are not automatic replicas.
 | Setting | Default / role |
 | --- | --- |
 | Connections | `server.max_connections` sessions, 256 by default. A client over that gets `Neo.TransientError.Request.NoThreadsAvailable`, which drivers retry; when many come at once some are closed without it |
+| Connections of one address | `server.max_connections_per_peer`, off by default. Behind a proxy it needs `server.proxy_protocol_from`: see [connection limits](connection-limits.md#connections-of-one-address) |
 | Handshake | Absolute 10-second IO deadline shared by TLS (when enabled) and Bolt negotiation |
 | Authentication | Separate absolute 10-second IO deadline; LOGOFF starts another |
 | `server.io_timeout_ms` | 300,000 ms for each complete authenticated request read and response write |

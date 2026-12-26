@@ -23,9 +23,14 @@ fn setup(dir: &Path) {
 }
 
 fn probe(dir: &Path, address: &str, mode: &str) -> Output {
+    probe_with(&[], dir, address, mode)
+}
+
+fn probe_with(more: &[&str], dir: &Path, address: &str, mode: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_brainwire"))
         .args(["probe", "--address", address, "--mode", mode])
         .args(["--timeout-ms", "20000"])
+        .args(more)
         .env("BRAINWIRE_BOLT_AUTH_FILE", dir.join("health.json"))
         .output()
         .unwrap()
@@ -126,6 +131,20 @@ fn a_shutdown_cancels_what_is_left_tells_its_client_and_exits_clean() {
     assert!(!kept.contains("open") && !kept.contains("long"), "{kept}");
 }
 
+fn scrape(metrics: &str) -> String {
+    let mut scrape = TcpStream::connect(metrics).unwrap();
+    scrape.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
+    let mut text = String::new();
+    scrape.read_to_string(&mut text).unwrap();
+    text
+}
+
+fn ended(text: &str, reason: &str) -> u64 {
+    let line = format!("connections_closed_total{{reason=\"{reason}\"}} ");
+    let value = text.split(&line).nth(1).expect(reason);
+    value.lines().next().unwrap().parse().unwrap()
+}
+
 #[test]
 fn the_metrics_say_why_connections_ended_and_the_log_once_a_minute() {
     let dir = tempfile::tempdir().unwrap();
@@ -154,17 +173,9 @@ fn the_metrics_say_why_connections_ended_and_the_log_once_a_minute() {
     let mut idle = Bolt::connect(&server, "admin", ADMIN);
     assert_eq!(idle.run("RETURN 1"), "ok");
 
-    let ended = |text: &str, reason: &str| {
-        let line = format!("connections_closed_total{{reason=\"{reason}\"}} ");
-        let value = text.split(&line).nth(1).expect(reason);
-        value.lines().next().unwrap().parse::<u64>().unwrap()
-    };
     let deadline = Instant::now() + Duration::from_secs(30);
     let text = loop {
-        let mut scrape = TcpStream::connect(&metrics).unwrap();
-        scrape.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
-        let mut text = String::new();
-        scrape.read_to_string(&mut text).unwrap();
+        let text = scrape(&metrics);
         if ended(&text, "io_timeout") == 1 || Instant::now() > deadline {
             break text;
         }
@@ -190,4 +201,123 @@ fn the_metrics_say_why_connections_ended_and_the_log_once_a_minute() {
         "{log}"
     );
     assert_eq!(lines("closed a connection"), 4, "{log}");
+}
+
+/// The PROXY protocol v2 header for a client at `203.0.113.<host>`.
+fn header(host: u8) -> Vec<u8> {
+    let mut header = b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c".to_vec();
+    header.extend([203, 0, 113, host, 10, 0, 0, 3, 0xC8, 0x18, 0x1E, 0x07]);
+    header
+}
+
+/// True if the server closes without an answer.
+fn closed(address: &str, first: &[u8]) -> bool {
+    let mut stream = TcpStream::connect(address).unwrap();
+    let wait = Some(Duration::from_secs(60));
+    stream.set_read_timeout(wait).unwrap();
+    let bolt = [&[0x60, 0x60, 0xB0, 0x17, 0, 0, 4, 5][..], &[0; 12]].concat();
+    let _ = stream.write_all(&[first, &bolt].concat());
+    match stream.read(&mut [0; 1]) {
+        Ok(read) => read == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+    }
+}
+
+#[test]
+fn a_trusted_proxy_names_the_client_for_the_audit_log_and_the_limit_of_an_address() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let metrics = free_address();
+    let log = dir.path().join("audit.log");
+    let server = start(
+        dir.path(),
+        &[
+            ("BRAINWIRE_SERVER_PROXY_PROTOCOL_FROM", "127.0.0.1"),
+            ("BRAINWIRE_SERVER_MAX_CONNECTIONS_PER_PEER", "2"),
+            ("BRAINWIRE_SERVER_MAX_CONNECTIONS", "3"),
+            ("BRAINWIRE_SERVER_METRICS_LISTEN", &metrics),
+            ("BRAINWIRE_AUDIT_FILE", log.to_str().unwrap()),
+        ],
+    );
+    let login = |host: u8, token: &str| {
+        let (bolt, answer) = Bolt::login_after(&header(host), &server.1, basic("admin", token));
+        (bolt, outcome(&answer))
+    };
+    let full = "Neo.TransientError.Request.NoThreadsAvailable";
+    assert_eq!(login(8, READER).1, "Neo.ClientError.Security.Unauthorized");
+    let mut members = vec![login(9, ADMIN), login(9, ADMIN)];
+    assert_eq!(login(9, ADMIN).1, full, "a third one of the same address");
+    // A header is required and never guessed.
+    assert!(closed(&server.1, b""));
+    assert!(closed(
+        &server.1,
+        b"PROXY TCP4 203.0.113.9 10.0.0.3 51224 7687\r\n"
+    ));
+    members.push(login(10, ADMIN));
+    for (member, answer) in &mut members {
+        assert_eq!(
+            (answer.as_str(), member.run("RETURN 1").as_str()),
+            ("ok", "ok")
+        );
+    }
+    // Full: a probe that says it is no client of the proxy passes, a client does not.
+    assert_eq!(login(11, ADMIN).1, full);
+    for mode in ["handshake", "live", "ready"] {
+        let output = probe_with(&["--proxy-protocol"], dir.path(), &server.1, mode);
+        assert!(output.status.success(), "{mode}: {output:?}");
+    }
+    assert!(!probe(dir.path(), &server.1, "handshake").status.success());
+    // Nor can clients that come later push such a probe out before it said hello.
+    let mut early = TcpStream::connect(&server.1).unwrap();
+    let bolt = [&[0x60, 0x60, 0xB0, 0x17, 0, 0, 4, 5][..], &[0; 12]].concat();
+    early
+        .write_all(&[&brainwire_bolt::proxy::LOCAL_HEADER[..], &bolt].concat())
+        .unwrap();
+    early.read_exact(&mut [0; 4]).unwrap();
+    let silent: Vec<_> = (0..12)
+        .map(|_| TcpStream::connect(&server.1).unwrap())
+        .collect();
+    let later = probe_with(&["--proxy-protocol"], dir.path(), &server.1, "handshake");
+    assert!(later.status.success(), "{later:?}");
+    let hello = brainwire_bolt::packstream::PackValue::Struct {
+        tag: 0x01,
+        fields: vec![map(&[("user_agent", "brainwire-probe/0")])],
+    };
+    let mut body = Vec::new();
+    brainwire_bolt::packstream::pack(&hello, &mut body);
+    early
+        .write_all(&brainwire_bolt::chunk::encode_message(&body))
+        .unwrap();
+    let mut answer = [0; 4];
+    early.read_exact(&mut answer).unwrap();
+    assert_eq!(answer[3], 0x70);
+    drop((early, silent));
+
+    let text = scrape(&metrics);
+    assert_eq!(
+        (ended(&text, "peer_limit"), ended(&text, "proxy_header")),
+        (1, 2)
+    );
+    drop(members);
+    server.terminate();
+    let log = std::fs::read_to_string(&log).unwrap();
+    let from = |client: &str| {
+        log.matches(&format!("\"client\":\"{client}:51224\""))
+            .count()
+    };
+    assert!(
+        from("203.0.113.8") == 1 && from("203.0.113.9") >= 2,
+        "{log}"
+    );
+    assert!(from("203.0.113.10") >= 1, "{log}");
+}
+
+#[test]
+fn a_header_from_anybody_else_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let trusted = ("BRAINWIRE_SERVER_PROXY_PROTOCOL_FROM", "192.0.2.0/24");
+    let server = start(dir.path(), &[trusted]);
+    assert!(closed(&server.1, &header(9)));
+    assert_eq!(Bolt::connect(&server, "admin", ADMIN).run("RETURN 1"), "ok");
 }
