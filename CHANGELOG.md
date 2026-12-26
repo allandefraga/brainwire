@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A query that runs or waits for minutes keeps its connection.** Load balancers and firewalls
+  close a connection that is silent for a while, often one minute. The client then saw a broken
+  connection, and the query went on. Now the server sends an empty chunk every 10 seconds while a
+  request runs or waits; Bolt has it for this (`NOOP`), and drivers skip it. 10 seconds leaves room
+  for the shortest usual limits. Idle connections get none and are the driver's to check.
 - **A shutdown ends what is still open instead of dropping it.** After `server.shutdown_grace_ms`
   a running query went on for seconds, its client saw only a closed connection, and the process
   could exit with code 1 without closing the graphs. Now queries are cancelled, open

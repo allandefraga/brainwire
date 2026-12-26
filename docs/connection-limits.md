@@ -112,6 +112,20 @@ retry of every failure. Without that setting, the fixture records whether the
 first reuse succeeds or fails, then explicitly opens a new connection after an
 accepted connection error. It does not claim automatic recovery by default.
 
+## Connections behind a proxy
+
+A load balancer, firewall or NAT closes a connection that is silent for some time,
+often one minute.
+
+- **While a request runs or waits**, the server sends an empty chunk (`NOOP` in the
+  Bolt protocol) every 10 seconds. Drivers skip it. It is sent only between messages,
+  and every protocol version that the server offers allows it. A `NOOP` does not say
+  how far the query is, and `server.query_timeout_ms` applies as before.
+- **While a connection is idle**, the server sends nothing. Set
+  `liveness_check_timeout` of the driver below the limit of the proxy, so that the
+  driver checks a connection before it uses it again. An open transaction in which the
+  client is silent is also idle.
+
 ## Reproduce the owned qualification
 
 Build a binary containing these connection settings before running. The short

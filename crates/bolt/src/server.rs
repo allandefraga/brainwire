@@ -62,7 +62,14 @@ pub struct ConnectionLimits {
     pub ingress_memory_bytes: usize,
     /// Connections open at the same time; at least 1.
     pub max_connections: usize,
+    /// How long a client waits without a word before it gets an empty chunk (a Bolt NOOP), while
+    /// its request runs or waits. Idle connections get none.
+    pub keep_alive: std::time::Duration,
 }
+
+/// A load balancer or firewall closes a connection that is silent for a minute or more (HAProxy's
+/// usual setting, the shortest of the common ones); this leaves room for a few lost ones.
+const DEFAULT_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Default for ConnectionLimits {
     fn default() -> Self {
@@ -72,6 +79,7 @@ impl Default for ConnectionLimits {
             io_timeout: std::time::Duration::from_secs(300),
             ingress_memory_bytes: DEFAULT_INGRESS_MEMORY_BYTES,
             max_connections: DEFAULT_MAX_CONNECTIONS,
+            keep_alive: DEFAULT_KEEP_ALIVE,
         }
     }
 }
@@ -938,10 +946,60 @@ async fn write_refusal<S: AsyncWrite + Unpin, E: QueryEngine>(
     Ok(())
 }
 
+/// An empty chunk. Bolt allows it between messages since 4.1, and clients skip it.
+const NOOP: [u8; 2] = [0, 0];
+
+/// Runs `work` to its end; its client gets a NOOP after `first` and then after each `every`. No message is being written
+/// meanwhile. An error means that half a NOOP is out and the rest cannot follow.
+async fn keeping_alive<T>(
+    output: &mut (impl AsyncWrite + Unpin),
+    (first, every): (std::time::Duration, std::time::Duration),
+    io_timeout: std::time::Duration,
+    work: impl std::future::Future<Output = T>,
+) -> std::io::Result<T> {
+    tokio::pin!(work);
+    let mut silence = first;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return Ok(done),
+            () = tokio::time::sleep(silence) => silence = every,
+        }
+        let mut sent = 0;
+        let beat = async {
+            while sent < NOOP.len() {
+                match output.write(&NOOP[sent..]).await {
+                    Ok(n) if n > 0 => sent += n,
+                    // Who reads from this connection finds out why.
+                    _ => return false,
+                }
+            }
+            output.flush().await.is_ok()
+        };
+        let done = tokio::select! {
+            biased;
+            alive = beat => {
+                if alive {
+                    continue;
+                }
+                work.await
+            }
+            // The client does not read. Nothing of the NOOP is out, or all of it, or half.
+            done = &mut work => done,
+        };
+        if sent == 1 {
+            tokio::time::timeout(io_timeout, output.write_all(&NOOP[1..])).await??;
+        }
+        return Ok(done);
+    }
+}
+
 /// Waits a moment for input memory. False: refuse the message now (its time is up, every message
 /// waits and this is the youngest, or its client left or sent RESET).
 async fn wait_for_ingress<S: AsyncRead + Unpin>(
     input: &mut Input<S>,
+    output: &mut (impl AsyncWrite + Unpin),
+    limits: &ConnectionLimits,
     ingress: &mut IngressLease,
     waiting: &mut Option<Waiting>,
     patience: std::time::Duration,
@@ -955,10 +1013,24 @@ async fn wait_for_ingress<S: AsyncRead + Unpin>(
     let mut gone = false;
     if !ingress.hopeless() && !place.over(patience) {
         let began = tokio::time::Instant::now();
+        let every = limits.keep_alive;
+        let first = if place.beat(every) {
+            std::time::Duration::ZERO
+        } else {
+            every
+        };
         // ponytail: polls, since process memory notifies nobody.
-        tokio::select! {
-            () = tokio::time::sleep(INGRESS_POLL) => {}
-            _ = input.watch() => gone = true,
+        let moment = async {
+            tokio::select! {
+                () = tokio::time::sleep(INGRESS_POLL) => {}
+                _ = input.watch() => gone = true,
+            }
+        };
+        if keeping_alive(output, (first, every), limits.io_timeout, moment)
+            .await
+            .is_err()
+        {
+            gone = true;
         }
         if let Some(deadline) = request_deadline {
             *deadline += began.elapsed();
@@ -1092,6 +1164,8 @@ async fn handle_connection_with_ingress<
                 Err(ReadError::IngressExhausted { .. }) if input.reader.patient => {
                     wait_for_ingress(
                         &mut input,
+                        &mut output,
+                        &limits,
                         &mut ingress,
                         &mut waiting,
                         ingress_wait,
@@ -1151,6 +1225,8 @@ async fn handle_connection_with_ingress<
                 ingress.release(ingress.bytes() - assembled);
                 if !wait_for_ingress(
                     &mut input,
+                    &mut output,
+                    &limits,
                     &mut ingress,
                     &mut waiting,
                     ingress_wait,
@@ -1283,21 +1359,30 @@ async fn handle_connection_with_ingress<
                         });
                         // The engine stops waiting and working for a client that left or sent
                         // RESET, and when the server must go. A COMMIT goes to its end.
-                        let worked = tokio::select! {
-                            biased;
-                            worked = &mut work => worked,
-                            () = async {
-                                tokio::select! {
-                                    _ = input.watch() => {}
-                                    () = reached(&mut draining, Drain::Over) => {}
+                        let worked = async {
+                            tokio::select! {
+                                biased;
+                                worked = &mut work => worked,
+                                () = async {
+                                    tokio::select! {
+                                        _ = input.watch() => {}
+                                        () = reached(&mut draining, Drain::Over) => {}
+                                    }
+                                }, if interruptible && !commit => {
+                                    if let Some(gone) = &gone {
+                                        gone.store(true, Ordering::Release);
+                                    }
+                                    work.await
                                 }
-                            }, if interruptible && !commit => {
-                                if let Some(gone) = &gone {
-                                    gone.store(true, Ordering::Release);
-                                }
-                                work.await
                             }
                         };
+                        let worked = keeping_alive(
+                            &mut output,
+                            (limits.keep_alive, limits.keep_alive),
+                            limits.io_timeout,
+                            worked,
+                        )
+                        .await?;
                         let (next, responses, continuation) = worked.map_err(|err| {
                             std::io::Error::other(format!("query worker failed: {err}"))
                         })?;
@@ -1759,6 +1844,118 @@ mod tests {
         while !events.lock().unwrap().contains(&event) {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+    }
+
+    /// The empty chunks until the next message, which stays unread but for its first chunk header.
+    async fn noops<S: AsyncRead + Unpin>(client: &mut S) -> usize {
+        let mut count = 0;
+        loop {
+            let mut size = [0; 2];
+            client.read_exact(&mut size).await.unwrap();
+            if size != NOOP {
+                let mut chunk = vec![0; usize::from(u16::from_be_bytes(size)) + 2];
+                client.read_exact(&mut chunk).await.unwrap();
+                assert_eq!(chunk[..2], [0xB1, 0x70], "a whole SUCCESS follows");
+                assert_eq!(chunk[chunk.len() - 2..], NOOP);
+                return count;
+            }
+            count += 1;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_waits_gets_signs_of_life_and_an_idle_one_none() {
+        // Every version offered allows them.
+        assert!(crate::handshake::SUPPORTED.iter().all(|v| *v >= (4, 1)));
+        let engine = Busy::default();
+        let release = Arc::clone(&engine.release);
+        let pool = IngressPool::new(4 << 20).exempting(64);
+        let (server, mut client) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(handle_connection_with_ingress(
+            server,
+            engine,
+            ConnectionLimits {
+                keep_alive: std::time::Duration::from_millis(60),
+                ..ConnectionLimits::default()
+            },
+            AuthMode::AllowAll,
+            (DEFAULT_HANDSHAKE_TIMEOUT, WAIT),
+            watch::channel(Drain::No).1,
+            Shared {
+                ingress_wait: WAIT,
+                ..Shared::new(pool.clone())
+            },
+        ));
+        login(&mut client).await;
+        let quiet = std::time::Duration::from_millis(300);
+        let idle = tokio::time::timeout(quiet, client.read_u8()).await;
+        assert!(idle.is_err(), "nothing for an idle client: {idle:?}");
+        // Its request waits for memory.
+        let mut holder = pool.lease();
+        let limit = (4 << 20) - 64 * (16 << 10);
+        holder.grow((16 << 10) + limit).unwrap();
+        send_batch(&mut client, 20_000).await;
+        tokio::time::sleep(quiet).await;
+        drop(holder);
+        let count = noops(&mut client).await;
+        assert!((2..=8).contains(&count), "{count}");
+        // It runs.
+        send_request(&mut client, 0x12, vec![]).await;
+        tokio::time::sleep(quiet).await;
+        release.store(true, Ordering::Release);
+        let count = noops(&mut client).await;
+        assert!((2..=8).contains(&count), "{count}");
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    /// Takes one byte of what is written and then nothing until `open`.
+    struct Narrow {
+        taken: Vec<u8>,
+        open: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl AsyncWrite for Narrow {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if !self.taken.is_empty() && !self.open.load(Ordering::Acquire) {
+                return std::task::Poll::Pending;
+            }
+            self.taken.push(bytes[0]);
+            std::task::Poll::Ready(Ok(1))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn half_a_noop_is_completed_before_the_answer() {
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut output = Narrow {
+            taken: vec![],
+            open: Arc::clone(&open),
+        };
+        let work = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            open.store(true, Ordering::Release);
+            7
+        };
+        let every = std::time::Duration::from_millis(20);
+        let done = keeping_alive(&mut output, (every, every), WAIT, work).await;
+        assert_eq!(done.unwrap(), 7);
+        assert_eq!(output.taken, NOOP);
     }
 
     #[tokio::test]

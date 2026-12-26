@@ -215,7 +215,6 @@ impl BoltClient {
 
     pub(crate) fn receive(&mut self) -> Result<PackValue, String> {
         let mut body = Vec::new();
-        let mut noops = 0;
         loop {
             let mut size = [0u8; 2];
             self.read(&mut size)?;
@@ -224,10 +223,7 @@ impl BoltClient {
                 if !body.is_empty() {
                     break;
                 }
-                noops += 1;
-                if noops > 16 {
-                    return Err("too many empty Bolt chunks".into());
-                }
+                // The server is alive and still at it. The deadline and the wire limit hold.
                 continue;
             }
             if size > self.remaining_wire {
@@ -419,7 +415,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let writer = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // A minute of signs of life, an answer, and then nothing but those.
             stream.write_all(&[0; 34]).unwrap();
+            stream.write_all(&[0, 3, 0xb1, 0x70, 0xa0, 0, 0]).unwrap();
+            let _ = stream.write_all(&[0; MAX_PROBE_RESPONSE + 2]);
         });
         let stream = TcpStream::connect(addr).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -428,7 +427,8 @@ mod tests {
             deadline,
             remaining_wire: MAX_PROBE_RESPONSE,
         };
-        assert!(client.receive().unwrap_err().contains("too many empty"));
+        success(client.receive().unwrap()).unwrap();
+        assert!(client.receive().unwrap_err().contains("wire limit"));
         writer.join().unwrap();
     }
     #[test]

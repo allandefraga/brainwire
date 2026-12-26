@@ -226,6 +226,7 @@ pub fn run(
                 ingress_memory_bytes: usize::try_from(loaded.config.memory.ingress.0).map_err(|_| "memory.ingress exceeds platform address size")?,
                 io_timeout: std::time::Duration::from_millis(loaded.config.server.io_timeout_ms),
                 max_connections: loaded.config.server.max_connections,
+                ..Default::default()
             },
             auth,
             stop,
