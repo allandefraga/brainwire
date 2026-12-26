@@ -32,6 +32,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import dataset  # noqa: E402
+import snb  # noqa: E402
+
+D = dataset  # the data set module in use: `dataset` (synthetic) or `snb`; `use_dataset` switches it
 
 # Reuse (import, do not copy) the archived harness: docker wrapper, image pinning, ownership-checked cleanup.
 _spec = importlib.util.spec_from_file_location("bw_archive_run", ROOT / "benchmarks/archive/comparison/run.py")
@@ -66,6 +69,14 @@ HEAVY = {"group", "scan", "count_nodes", "count_rels"}
 MIX = (("point", 45), ("hop1", 20), ("hop2", 15), ("hop3", 10), ("topk", 10))
 WARM = ["MATCH (n:%s) RETURN count(n.name) AS a, sum(n.score) AS b, count(n.readers) AS c" % l for l in dataset.LABELS] + \
        ["MATCH (:%s)-[r:%s]->(:%s) RETURN count(r) AS n" % (s, t, d) for t, (s, d, _) in dataset.RELS.items()]
+
+
+def use_dataset(name: str):
+    """Point the workloads at the synthetic graph or at the SNB-derived one."""
+    global D, Q, MIX, WARM
+    D = snb if name == "snb" else dataset
+    if name == "snb":
+        Q, MIX, WARM = snb.Q, snb.MIX, snb.WARM
 
 
 def p1_queries(vis):
@@ -306,12 +317,12 @@ class Engine:
 # ---------------------------------------------------------------- L1
 def l1_neo4j(eng: Engine, man: dict, data_dir: Path) -> dict:
     args = ["neo4j-admin", "database", "import", "full", "neo4j"]
-    for label in dataset.LABELS:
+    for label in D.LABELS:
         files = ",".join(f"/import/{n}" for n in [f"header-{label}.csv"] + man["files"][label])
         args.append(f"--nodes={label}={files}")
-    for rel in dataset.RELS:
+    for rel in D.RELS:
         files = ",".join(f"/import/{n}" for n in [f"header-rel-{rel}.csv"] + man["files"]["rel:" + rel])
-        args.append(f"--relationships={rel}={files}")
+        args.append(f"--relationships={D.rel_type(rel)}={files}")
     t = time.perf_counter()
     logs, mem = eng.one_shot(*args, mounts=[f"{eng.volume}:/data", f"{data_dir}:/import:ro"], name_suffix="import", detach_poll=True)
     seconds = time.perf_counter() - t
@@ -332,9 +343,9 @@ def neo4j_memory(eng: Engine) -> dict:
 
 def neo4j_indexes(conn: Conn) -> float:
     t = time.perf_counter()
-    for label in dataset.LABELS:
+    for label in D.LABELS:
         conn.run(f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS FOR (n:{label}) REQUIRE n.entity_id IS UNIQUE")
-    for label, props in dataset.INDEXED.items():
+    for label, props in D.INDEXED.items():
         for p in props:
             conn.run(f"CREATE INDEX {label.lower()}_{p} IF NOT EXISTS FOR (n:{label}) ON (n.{p})")
     conn.run("CALL db.awaitIndexes(7200)")
@@ -346,7 +357,7 @@ def neo4j_indexes(conn: Conn) -> float:
 
 def l1_brainwire(eng: Engine, man: dict, data_dir: Path) -> tuple:
     onto = data_dir / "ontology.json"
-    onto.write_text(json.dumps(dataset.ontology()))
+    onto.write_text(json.dumps(D.ontology(e2=True) if man.get("acl") == "shares" else D.ontology()))
     A.docker("run", "--rm", "--pull=never", "--name", f"{eng.name}-init", *eng.label, *eng.limits, "-v", f"{eng.volume}:/data",
              "-v", f"{onto}:/o/ontology.json:ro", "-e", "BRAINWIRE_SERVER_DATA_DIR=/data", "--entrypoint", "brainwire",
              eng.image, "db", "create", "benchmark", "--ontology", "/o/ontology.json")
@@ -354,19 +365,19 @@ def l1_brainwire(eng: Engine, man: dict, data_dir: Path) -> tuple:
     poll = MemPoller(eng.name)
     poll.start()
     t = time.perf_counter()
-    labels, rels = list(dataset.LABELS), list(dataset.RELS)
-    sid = conn.run("CALL db.bulk.begin($l,$r) YIELD session", {"l": labels, "r": rels})[0][0]
+    labels, rels = list(D.LABELS), list(D.RELS)
+    sid = conn.run("CALL db.bulk.begin($l,$r) YIELD session", {"l": labels, "r": list(dict.fromkeys(D.rel_type(r) for r in rels))})[0][0]
     batch, workers = eng.a.bulk_batch, eng.a.bulk_workers
     with ProcessPoolExecutor(workers) as pool:
         def send(kind, name, ends, files):
-            futs = [pool.submit(dataset.bulk_send, eng.port, "benchmark", sid, kind, name, ends, str(data_dir / f), batch) for f in files]
+            futs = [pool.submit(dataset.bulk_send, eng.port, "benchmark", sid, kind, name, ends, str(data_dir / f), batch, D.__name__) for f in files]
             res = [f.result() for f in futs]
             return sum(r[0] for r in res), sum(r[1] for r in res)
         for label in labels:
             got, _ = send("nodes", label, (), man["files"][label])
             if got != man["label_counts"][label]:
                 raise RuntimeError(f"bulk nodes {label}: accepted {got}, expected {man['label_counts'][label]}")
-        for rel, (s, d, _) in dataset.RELS.items():
+        for rel, (s, d, _) in D.RELS.items():
             got, missing = send("edges", rel, (s, d), man["files"]["rel:" + rel])
             if got != man["rel_counts"][rel] or missing:
                 raise RuntimeError(f"bulk edges {rel}: accepted {got}, missing {missing}, expected {man['rel_counts'][rel]}")
@@ -383,6 +394,8 @@ def l1_brainwire_direct(eng: Engine, data_dir: Path) -> dict | None:
     """The offline path: CSV -> one DuckDB file -> `vgraph materialize`. None when the image has no `virtual-duckdb` feature.
     The CSV step runs on the host with as many threads as the container has CPUs; its time is part of the total.
     Materialize keys every relationship, so this copy holds one more property per relationship (`edge_key`) than Neo4j's."""
+    if not hasattr(D, "duckdb_tables"):
+        return None  # only the synthetic data set has this path
     probe = subprocess.run(["docker", "run", "--rm", "--pull=never", "--entrypoint", "brainwire", eng.image, "vgraph", "list"],
                            capture_output=True, text=True)
     if "without virtual graph support" in probe.stdout + probe.stderr:
@@ -414,8 +427,8 @@ def l1_brainwire_direct(eng: Engine, data_dir: Path) -> dict | None:
 
 # ---------------------------------------------------------------- workloads
 def verify_counts(conn: Conn, man: dict) -> dict:
-    got = {l: conn.run(f"MATCH (n:{l}) RETURN count(n)")[0][0] for l in dataset.LABELS}
-    got.update({t: conn.run(f"MATCH (:{s})-[r:{t}]->(:{d}) RETURN count(r)")[0][0] for t, (s, d, _) in dataset.RELS.items()})
+    got = {l: conn.run(f"MATCH (n:{l}) RETURN count(n)")[0][0] for l in D.LABELS}
+    got.update({n: conn.run(f"MATCH (:{s})-[r:{D.rel_type(n)}]->(:{d}) RETURN count(r)")[0][0] for n, (s, d, _) in D.RELS.items()})
     want = {**man["label_counts"], **man["rel_counts"]}
     if got != want:
         raise RuntimeError(f"loaded counts differ from the manifest: {got} vs {want}")
@@ -718,11 +731,18 @@ def do_run(args) -> int:
     if free < args.min_free_gb:
         print(f"refusing to run: {free} GB free, need {args.min_free_gb}", file=sys.stderr)
         return 2
-    nodes = SCALES.get(args.scale) or int(args.scale)
-    data_dir = Path(args.data_dir) / f"n{nodes}-seed{args.seed}"
-    if not (data_dir / "manifest.json").exists():
-        print(f"generating data set in {data_dir}", flush=True)
-        dataset.write_dataset(data_dir, nodes, args.seed)
+    use_dataset(args.dataset)
+    if args.dataset == "snb":
+        data_dir = Path(args.data_dir) / f"snb-sf{args.scale}"
+        if not (data_dir / "manifest.json").exists():
+            print(f"no SNB data set in {data_dir}: convert the LDBC files first with `python snb.py DATA_DIR PARAMS_DIR {data_dir}`", file=sys.stderr)
+            return 2
+    else:
+        nodes = SCALES.get(args.scale) or int(args.scale)
+        data_dir = Path(args.data_dir) / f"n{nodes}-seed{args.seed}"
+        if not (data_dir / "manifest.json").exists():
+            print(f"generating data set in {data_dir}", flush=True)
+            dataset.write_dataset(data_dir, nodes, args.seed)
     man = json.loads((data_dir / "manifest.json").read_text())
     images = {"brainwire": A.resolve_image(args.brainwire_image), "neo4j": A.resolve_image(args.neo4j_image)}
     run_id = uuid.uuid4().hex[:10]
@@ -737,7 +757,7 @@ def do_run(args) -> int:
     docker_info = json.loads(A.docker("info", "--format", "{{json .}}"))
     report = {"schema_version": 1, "run_id": run_id, "engine": args.engine, "started_at_utc": datetime.now(timezone.utc).isoformat(),
               "machine_state_at_start": state, "status": "running", "args": {k: str(v) for k, v in vars(args).items()},
-              "runner_sha256": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", "dataset.py")},
+              "runner_sha256": {f: hashlib.sha256((HERE / f).read_bytes()).hexdigest() for f in ("run.py", "dataset.py", "snb.py")},
               "host": {"platform": platform.platform(), "machine": platform.machine(), "python": platform.python_version()},
               "docker": {k: docker_info[k] for k in ("ServerVersion", "OperatingSystem", "Architecture", "NCPU", "MemTotal")},
               "image": images[args.engine], "client_driver": __import__("importlib.metadata").metadata.version("neo4j"),
@@ -766,7 +786,7 @@ def do_run(args) -> int:
                     c.close()
                     direct["disk_bytes"], direct["disk_breakdown_bytes"] = dir_bytes(direct_eng.volume, images["neo4j"]["id"])
                 else:
-                    print("this image has no virtual-duckdb feature: L1 is the online load, not comparable with an offline import", flush=True)
+                    print("no offline load for Brainwire here (this image has no virtual-duckdb feature, or the data set is SNB): L1 is the online load, not comparable with an offline import", flush=True)
             finally:
                 A.cleanup_owned((direct_eng.name, direct_eng.name + "-import"), direct_eng.volume, run_id)
             conn, l1 = l1_brainwire(eng, man, data_dir)
@@ -792,7 +812,7 @@ def do_run(args) -> int:
         # ---- R1 (cold = first run after a restart; page cache of the VM is not dropped unless --drop-caches)
         conn.close()
         conn, _ = eng.restart()
-        params = make_params(man, args.seed, args.reads, args.heavy_reps)
+        params = snb.load_params(data_dir, args.reads) if args.dataset == "snb" else make_params(man, args.seed, args.reads, args.heavy_reps)
         report["raw"]["R1_params_sha256"] = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
         expected = r1(conn, params, args.passes, m, dg, errors)
         mem = cgroup(eng.cid)
@@ -807,16 +827,17 @@ def do_run(args) -> int:
             if r["mismatches"] or r["errors"]:
                 errors.append(f"R2 c{c}: {r['mismatches']} mismatches, {r['errors']} errors")
         print(f"[{args.engine}] R2 done", flush=True)
-        # ---- P1
-        report["raw"]["P1"] = p1(eng, conn, man, args.seed, params, args.p_reads, args.heavy_reps, m, dg, errors)
-        print(f"[{args.engine}] P1 done", flush=True)
-        # ---- L2, W1, X1, D1 (these change the database; read answers above were taken before)
-        l2(conn, args.l2_nodes, args.seed, 500, m, dg)
-        w1(conn, args.w_ops, 4, m, dg, errors)
-        x1(conn, args.seed, params, expected, args.x_seconds, m, errors)
-        m["peak_cgroup_mib_whole_run_before_kill"] = round(cgroup(eng.cid).get("peak", 0) / 2**20)
-        report["raw"]["durability"] = durability_evidence(eng, m)
-        conn = d1(eng, conn, args.d_seconds, m, dg, errors)
+        if args.dataset == "synthetic":  # P1, L2, W1, X1 and D1 stay on the synthetic graph
+            # ---- P1
+            report["raw"]["P1"] = p1(eng, conn, man, args.seed, params, args.p_reads, args.heavy_reps, m, dg, errors)
+            print(f"[{args.engine}] P1 done", flush=True)
+            # ---- L2, W1, X1, D1 (these change the database; read answers above were taken before)
+            l2(conn, args.l2_nodes, args.seed, 500, m, dg)
+            w1(conn, args.w_ops, 4, m, dg, errors)
+            x1(conn, args.seed, params, expected, args.x_seconds, m, errors)
+            m["peak_cgroup_mib_whole_run_before_kill"] = round(cgroup(eng.cid).get("peak", 0) / 2**20)
+            report["raw"]["durability"] = durability_evidence(eng, m)
+            conn = d1(eng, conn, args.d_seconds, m, dg, errors)
         report["status"] = "failed" if errors else "passed"
     except BaseException as e:
         report["status"] = "failed"
@@ -858,9 +879,10 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--engine", choices=("brainwire", "neo4j"), required=True)
+    r.add_argument("--dataset", choices=("synthetic", "snb"), default="synthetic", help="snb: derived from LDBC SNB Interactive v1, see snb.py")
     r.add_argument("--brainwire-image", required=True)
     r.add_argument("--neo4j-image", default=NEO4J_IMAGE)
-    r.add_argument("--scale", default="tiny", help="tiny (10k nodes), S (1M), M (10M) or a node count")
+    r.add_argument("--scale", default="tiny", help="tiny (10k nodes), S (1M), M (10M) or a node count; for snb the scale factor (0.1, 1, 3)")
     r.add_argument("--seed", type=int, default=1)
     r.add_argument("--data-dir", default=str(DATA_DIR))
     r.add_argument("--out", required=True)
@@ -874,9 +896,31 @@ def main():
     r.add_argument("--bulk-batch", type=int, default=5000)
     r.add_argument("--allow-battery", action="store_true", help="run on battery or in Low Power Mode (not comparable)")
     r.add_argument("--min-free-gb", type=int, default=40)
+    e = sub.add_parser("e2", help="E2, what a permission costs (see e2.py)")
+    e.add_argument("--engine", choices=("brainwire", "neo4j"), required=True)
+    e.add_argument("--brainwire-image", required=True)
+    e.add_argument("--neo4j-image", default=NEO4J_IMAGE)
+    e.add_argument("--scale", default="tiny", help="tiny (10k nodes), S (1M), M (10M) or a node count")
+    e.add_argument("--seed", type=int, default=1)
+    e.add_argument("--data-dir", default=str(DATA_DIR))
+    e.add_argument("--out", required=True)
+    e.add_argument("--context")
+    e.add_argument("--memory-mib", type=int, default=4096)
+    e.add_argument("--cpus", type=int, default=4)
+    e.add_argument("--quick", action="store_true", help="fewer parameters and repetitions for a pilot")
+    e.add_argument("--reads", type=int, help="parameters per query (default 20)")
+    e.add_argument("--passes", type=int, help="repetitions of every parameter after the warm-up (default 5)")
+    e.add_argument("--heavy-reps", type=int, help="repetitions of queries without parameters (default 5)")
+    e.add_argument("--bulk-workers", type=int, default=4)
+    e.add_argument("--bulk-batch", type=int, default=5000)
+    e.add_argument("--allow-battery", action="store_true")
+    e.add_argument("--min-free-gb", type=int, default=40)
     c = sub.add_parser("compare")
     c.add_argument("receipts", nargs=2)
     a = p.parse_args()
+    if a.cmd == "e2":
+        import e2
+        sys.exit(e2.do_e2(sys.modules[__name__], a))
     sys.exit(do_run(a) if a.cmd == "run" else compare(a.receipts))
 
 
