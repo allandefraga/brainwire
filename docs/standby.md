@@ -162,7 +162,12 @@ never be merged. To look for commits that were lost, copy `data.old`, delete
 
 **A promotion by mistake** can be taken back while you have the old primary's directory: stop the
 promoted server and run `promote` there. That one then holds the later epoch, and what was written
-to the promoted server is lost.
+to the promoted server is lost. If the old primary's directory never met the promoted server (it was
+off all the time), `promote` there says that nothing was changed: it cannot know that the other one
+was promoted, and when that machine returns it fences this directory and the commits made here are
+lost. Run it with `--force`: it goes through the same checks, and raises the epoch to the time in
+seconds, above whatever the other directory holds, so that the other one is the one that is fenced.
+Use `--force` only when the other directory was promoted and is off.
 
 ### What must already be on the standby's machine
 

@@ -30,9 +30,16 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
     }
     let start = "Next: start this server with a standby configuration of role = \"primary\", then \
                  send the clients here";
-    if marker.role == Role::Primary && marker.fenced.is_none() {
+    let unfenced = marker.role == Role::Primary && marker.fenced.is_none();
+    if unfenced && !force {
         let epoch = marker.epoch;
-        println!("{show} is the primary already, at epoch {epoch}. {start}");
+        println!(
+            "{show} is the primary already, at epoch {epoch}: nothing was changed. {start}.\n\
+             If another directory of this pair was ever promoted, run this again with --force: a \
+             primary that never met the promoted server does not know it, and that one fences \
+             this directory when it is started, and the commits made here are lost. --force \
+             raises the epoch above whatever the other directory holds"
+        );
         return Ok(());
     }
     if marker.role == Role::Standby && marker.instance.is_none() {
@@ -58,6 +65,10 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
         ));
     }
     let left_behind = match marker.role {
+        Role::Primary if unfenced => {
+            "THE OTHER DIRECTORY OF THIS PAIR HAS TO BE OFF, and stay off: this one takes its \
+             place at a later epoch, and commits made there are lost"
+        }
         Role::Standby => {
             "THE OLD PRIMARY HAS TO BE OFF, and stay off: nothing here can stop it. Commits that it \
              made after the positions above are lost, also those its clients were told of"
@@ -77,7 +88,7 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
             return Err("not promoted, nothing was changed; --force promotes all the same".into());
         }
     }
-    let epoch = marker.epoch.max(marker.fenced.unwrap_or(0)) + 1;
+    let epoch = next_epoch(&marker, unfenced)?;
     let promoted = Marker {
         role: Role::Primary,
         epoch,
@@ -88,6 +99,20 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
     write_marker(data_dir, &promoted)?;
     println!("Promoted: {show} is the primary, at epoch {epoch}. {start}.");
     Ok(())
+}
+
+/// The epoch of a promotion. An unfenced primary never saw the other directory, which may hold any
+/// epoch: the time in seconds is above what ordinary promotions reach, and the next one adds 1.
+fn next_epoch(marker: &Marker, unfenced: bool) -> Result<u64, String> {
+    let above = marker.epoch.max(marker.fenced.unwrap_or(0));
+    let next = above
+        .checked_add(1)
+        .ok_or("the epoch cannot be raised any more")?;
+    Ok(if unfenced {
+        next.max(now_ms() / 1000)
+    } else {
+        next
+    })
 }
 
 /// How the other server answers, if it does. Anything but silence counts: one that turns this
@@ -233,4 +258,35 @@ fn virtual_graphs(data_dir: &Path, left_out: &BTreeMap<String, String>) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(epoch: u64, fenced: Option<u64>) -> Marker {
+        Marker {
+            version: 1,
+            role: Role::Primary,
+            cluster_id: "one".into(),
+            epoch,
+            instance: None,
+            fenced,
+        }
+    }
+
+    #[test]
+    fn a_forced_epoch_is_above_the_clock_and_the_next_one_adds_one() {
+        let forced = next_epoch(&at(1, None), true).unwrap();
+        assert!(forced > 1_000_000_000);
+        assert_eq!(next_epoch(&at(forced, None), false).unwrap(), forced + 1);
+        assert_eq!(next_epoch(&at(forced, None), true).unwrap(), forced + 1);
+        assert_eq!(next_epoch(&at(1, Some(7)), false).unwrap(), 8);
+    }
+
+    #[test]
+    fn the_epoch_never_overflows() {
+        assert!(next_epoch(&at(u64::MAX, None), true).is_err());
+        assert!(next_epoch(&at(1, Some(u64::MAX)), false).is_err());
+    }
 }

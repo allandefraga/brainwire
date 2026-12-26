@@ -344,3 +344,59 @@ fn killed_at_any_moment_a_promotion_is_whole_and_the_next_one_finishes_it() {
     eprintln!("killed as a follower {followers}, as a promoted server {promoted}; with some graphs opened {mixed}");
     assert!(followers > 0);
 }
+
+#[test]
+fn undoing_a_promotion_that_the_old_primary_never_saw_needs_force_and_wins() {
+    let root = tempfile::tempdir().unwrap();
+    let (a, b) = (root.path().join("a"), root.path().join("b"));
+    let (a, b) = (Side::new(&a), Side::new(&b));
+    a.configure("primary", &b);
+    b.configure("standby", &a);
+    let first = a.start();
+    fill(&first);
+    let second = b.start();
+    b.level();
+    second.terminate();
+    drop(first);
+    let (ok, text) = b.promote(&[]);
+    assert!(ok, "{text}");
+    b.configure("primary", &a);
+    // B is off and A never met it: A says plainly that it changed nothing, and why --force.
+    let (ok, text) = a.promote(&[]);
+    assert!(
+        ok && text.contains("nothing was changed") && text.contains("--force"),
+        "{text}"
+    );
+    assert_eq!(a.marker()["epoch"], 1);
+    let (ok, text) = a.promote(&["--force"]);
+    assert!(ok && text.contains("Promoted"), "{text}");
+    let epoch = a.marker()["epoch"].as_u64().unwrap();
+    assert!(epoch > 1_000_000_000, "{epoch}");
+    let server = a.start();
+    let mut admin = Bolt::connect(&server, "admin", ADMIN);
+    assert_eq!(
+        admin.run("CREATE (:Ticket {entity_id: 'kept', code: 1})"),
+        "ok"
+    );
+    // B's machine returns: B is the one that is fenced, and A keeps what it took.
+    let (ok, text) = said(
+        command_of(b.dir, "serve", &["--standby-config", "pair.toml"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!ok && text.contains("was replaced"), "{text}");
+    assert_eq!(b.marker()["fenced"].as_u64(), Some(epoch));
+    assert!(a.marker().get("fenced").is_none_or(|f| f.is_null()));
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(
+        admin.run("CREATE (:Ticket {entity_id: 'later', code: 2})"),
+        "ok"
+    );
+    let mut count = Bolt::connect(&server, "admin", ADMIN);
+    let rows = count.run_with(
+        "MATCH (t:Ticket {entity_id: 'kept'}) RETURN count(t)",
+        map(&[]),
+        "tickets",
+    );
+    assert!(format!("{rows:?}").contains('1'), "{rows:?}");
+}
