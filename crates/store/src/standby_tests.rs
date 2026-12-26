@@ -1209,6 +1209,24 @@ fn a_copy_promoted_while_a_follower_opens_it_does_not_follow() {
     ));
 }
 
+#[test]
+fn only_a_followers_copy_is_removed() {
+    let mut pair = Pair::new(small(None));
+    pair.follow();
+    let gone = pair.dir.path().join(".dropped-follower");
+    std::fs::create_dir(&gone).unwrap();
+    // Open, by someone else and by the caller.
+    assert!(Follower::remove(&pair.at(), None, &gone).is_err());
+    let held = pair.follower.take();
+    Follower::remove(&pair.at(), held, &gone).unwrap();
+    assert!(!pair.at().exists() && !gone.exists());
+    pair.follow();
+    drop(pair.promote());
+    assert!(Follower::remove(&pair.at(), None, &gone).is_err());
+    let promoted = Database::open(&pair.at(), &pair.res).unwrap();
+    assert_eq!(pair.primary().latest_sequence(), promoted.latest_sequence());
+}
+
 /// Compare the whole content in stretches of `bytes`, as a standby does a little at a time.
 fn agree(pair: &mut Pair, bytes: usize, meanwhile: impl Fn(&Database, i64)) -> bool {
     let mut from = Place::default();
@@ -1258,24 +1276,35 @@ fn the_content_check_finds_any_difference_and_nothing_else() {
         };
         found += 1;
         let more = [&*key, b"x"].concat();
-        for change in 0..3 {
+        // The same bytes, told apart in another place.
+        let (first, rest) = value.split_at(value.len().min(1));
+        let moved = [&*key, first].concat();
+        for change in 0..3 + first.len() {
             let checked = pair.primary().check_rows(&Place::default(), usize::MAX);
             let mut checked = checked.unwrap();
             let mut batch = WriteBatch::default();
             match change {
                 0 => batch.put_cf(&cf, &key, [&*value, b"x"].concat()),
                 1 => batch.put_cf(&cf, &more, b""),
-                _ => batch.delete_cf(&cf, &key),
+                2 => batch.delete_cf(&cf, &key),
+                _ => {
+                    batch.delete_cf(&cf, &key);
+                    batch.put_cf(&cf, &moved, rest);
+                }
             }
             follower.db.write(batch).unwrap();
             checked.sequence = follower.sequence();
             assert!(!follower.agrees(&Place::default(), &checked).unwrap());
             let mut back = WriteBatch::default();
-            back.put_cf(&cf, &key, &value);
             back.delete_cf(&cf, &more);
+            back.delete_cf(&cf, &moved);
+            back.put_cf(&cf, &key, &value);
             follower.db.write(back).unwrap();
             checked.sequence = follower.sequence();
             assert!(follower.agrees(&Place::default(), &checked).unwrap());
+            // At another sequence it is no answer, whatever the rows are.
+            checked.sequence += 1;
+            assert!(follower.agrees(&Place::default(), &checked).is_err());
         }
     }
     assert!(found > 5);

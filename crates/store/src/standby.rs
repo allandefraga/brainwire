@@ -260,6 +260,7 @@ pub struct Checked {
     /// The first row after the stretch; `None` at the end of the graph.
     pub next: Option<Place>,
     pub rows: u64,
+    pub bytes: u64,
     pub hash: String,
 }
 
@@ -273,7 +274,7 @@ fn check_rows(
     max_bytes: usize,
 ) -> Result<Checked, StoreError> {
     names.sort_unstable();
-    let (mut rows, mut bytes, mut hash, mut next) = (0, 0, Sha256::new(), None);
+    let (mut rows, mut bytes, mut hash, mut next) = (0, 0u64, Sha256::new(), None);
     'families: for name in names.into_iter().filter(|name| **name >= *from.0) {
         let Some(cf) = db.cf_handle(name) else {
             continue;
@@ -290,7 +291,7 @@ fn check_rows(
             if until.is_some_and(|(family, key)| here >= (family, key)) {
                 break 'families;
             }
-            if bytes >= max_bytes {
+            if bytes >= max_bytes as u64 {
                 next = Some((name.to_owned(), key.into_vec()));
                 break 'families;
             }
@@ -299,13 +300,14 @@ fn check_rows(
                 hash.update(part);
             }
             rows += 1;
-            bytes += key.len() + value.len();
+            bytes += (key.len() + value.len()) as u64;
         }
     }
     Ok(Checked {
         sequence: 0,
         next,
         rows,
+        bytes,
         hash: format!("{:x}", hash.finalize()),
     })
 }
@@ -492,6 +494,29 @@ pub struct Follower {
 }
 
 impl Follower {
+    /// Whether `path` is a copy that follows a graph.
+    pub fn is_at(path: &Path) -> bool {
+        path.join(FOLLOWING).is_file()
+    }
+
+    /// The primary dropped the graph: take the copy in `path` away, first by one rename to
+    /// `gone`. `held` is that copy, if it is open. Nothing but a follower's copy is removed.
+    pub fn remove(path: &Path, held: Option<Follower>, gone: &Path) -> Result<(), StandbyError> {
+        drop(held);
+        let _claim = claim(path)?.ok_or_else(|| {
+            StoreError::Checkpoint(format!("{} follows no graph; not removed", path.display()))
+        })?;
+        match std::fs::remove_dir_all(gone) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(io(gone)(e).into()),
+            _ => {}
+        }
+        std::fs::rename(path, gone).map_err(io(path))?;
+        if let Some(parent) = path.parent() {
+            sync(parent)?;
+        }
+        Ok(std::fs::remove_dir_all(gone).map_err(io(gone))?)
+    }
+
     /// Check the copy received in `seed` against the primary's [`digests`] and give it its final
     /// name `path`, on the same file system. A copy already there is replaced in one step and
     /// only if it is a follower's; pass its handle as `replaced` so that it is closed first.
