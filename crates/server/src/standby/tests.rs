@@ -1204,6 +1204,11 @@ fn a_copy_that_is_not_whole_is_never_served() {
             && s.graphs["whole"].state == "following"
             && s.graphs["missing"].state != "following"
     });
+    // A copy of another history is never shown as fresh, whatever the primary says meanwhile.
+    let held = |s: &Status| ["stale", "differs"].map(|g| s.graphs[g].holds_until_ms);
+    let before = held(&pair.status());
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(held(&pair.status()), before);
     std::thread::sleep(STATUS_EVERY * 2);
     pair.stop();
     pair.lose_primary();

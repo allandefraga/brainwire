@@ -366,7 +366,8 @@ impl Shared {
                         state.seen.clear();
                     }
                     state.sees(asked, *latest);
-                    if state.target == target {
+                    // A copy that is to be replaced holds another history: no lag to show.
+                    if state.target == target && state.shown.stale.is_none() {
                         let sequence = state.shown.sequence;
                         state.holds(sequence);
                     }
