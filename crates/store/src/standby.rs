@@ -7,7 +7,7 @@
 //! before each of them, and a follower of another identity is told to copy the graph again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -55,7 +55,8 @@ fn remove(dir: &Path, names: &[&str]) -> Result<(), StoreError> {
         let file = dir.join(name);
         match std::fs::remove_file(&file) {
             Ok(()) => removed = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // `dir` may also be a plain file, which RocksDB refuses in its own words.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             Err(e) => return Err(io(&file)(e)),
         }
     }
@@ -96,7 +97,7 @@ fn read_identity(dir: &Path) -> Result<Option<String>, StoreError> {
     let path = dir.join(IDENTITY);
     let mut file = match std::fs::File::open(&path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(&path)(e)),
     };
     let mut text = String::new();
@@ -392,7 +393,7 @@ impl Follower {
     pub fn open(path: &Path, res: &Resources) -> Result<Follower, StandbyError> {
         let identity = match std::fs::read_to_string(path.join(FOLLOWING)) {
             Ok(identity) => identity,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 return Err(StandbyError::SeedAgain("this directory follows no graph"))
             }
             Err(e) => return Err(io(path)(e).into()),
