@@ -30,7 +30,11 @@ mod write;
 
 #[cfg(test)]
 use crate::parse;
-use crate::{ast::*, parser::parse_within, ParseError};
+use crate::{
+    ast::*,
+    parser::{parse_within, weigh},
+    ParseError,
+};
 use brainwire_core::{
     acl::ReadVisibility,
     ids::{NodeId, TypeId},
@@ -1669,7 +1673,7 @@ pub fn run_catalog_query(
 pub struct Parsed {
     pub query: Query,
     bytes: usize,
-    _held: Vec<QueryOutputLease>,
+    _held: Vec<(QueryOutputLease, Option<budget::TextHold>)>,
 }
 
 /// What a parse takes without asking: the texts people write are far below it.
@@ -1686,6 +1690,23 @@ fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> 
     }
     let (mut tokens, mut held, mut bytes) = (vec![], vec![], 0);
     let (mut free, mut asked, mut refused) = (PARSE_FREE, 0usize, None);
+    // A long text is weighed first: one that can never fit is refused at once, and a heavy one
+    // waits for all it needs while it holds nothing. Two that each waited for the rest with half
+    // of theirs in hand would wait for each other.
+    if text.len() > PARSE_FREE {
+        let (kept, meanwhile) = weigh(text)?;
+        if kept + meanwhile > budget.limit() {
+            return Err(ExecError::MemoryLimit {
+                limit: budget.limit(),
+                attempted: kept + meanwhile,
+            });
+        }
+        if let Some((tree, list)) = budget.lease_heavy_text(kept, meanwhile)? {
+            (bytes, asked, free) = (kept, kept + meanwhile, free + kept + meanwhile);
+            held.push((tree, budget.hold_text(kept)));
+            tokens.push(list);
+        }
+    }
     let parsed = parse_within(text, &mut |wanted, kept| {
         if wanted <= free {
             free -= wanted;
@@ -1699,12 +1720,12 @@ fn parse_admitted(text: &str, budget: &Budget<'_>) -> Result<Parsed, ExecError> 
                 attempted: asked,
             })
         } else {
-            budget.lease(more)
+            budget.lease_text(more)
         };
         match lease {
             Ok(lease) if kept => {
                 bytes += more;
-                held.push(lease);
+                held.push((lease, budget.hold_text(more)));
             }
             Ok(lease) => tokens.push(lease),
             Err(error) => {

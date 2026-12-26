@@ -140,8 +140,6 @@ pub(crate) fn ask(
 pub const DEFAULT_TEXT_BYTES: usize = 16 << 20;
 static TEXT_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_TEXT_BYTES);
 
-const LONG_TEXT: usize = 64 << 10;
-
 /// Sets the longest query text this process parses.
 pub fn limit_query_text(bytes: usize) {
     TEXT_BYTES.store(bytes, Ordering::Relaxed);
@@ -164,28 +162,9 @@ pub fn parse(query: &str) -> Result<Query, ParseError> {
 /// [`parse`] that asks `room` before it takes memory: a text makes a tree of up to some 200 times
 /// its length.
 pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseError> {
-    let longest = TEXT_BYTES.load(Ordering::Relaxed);
-    if query.len() > longest {
-        return Err(ParseError {
-            message: format!(
-                "the query text has {} bytes and may have {longest} \
-                 (server.max_query_text): send the values as parameters",
-                query.len()
-            ),
-            offset: 0,
-        });
-    }
-    let tree = |tokens: usize| tokens * TREE_BYTES + 2 * query.len();
-    // A long text is read once more, to ask for its whole tree before the tokens take anything:
-    // one that can never fit is refused at once and does not wait for the memory of others.
-    let long = query.len() > LONG_TEXT;
-    if long {
-        ask(room, tree(count_tokens(query)?), true, 0)?;
-    }
+    check_length(query)?;
     let toks = tokenize_within(query, room)?;
-    if !long {
-        ask(room, tree(toks.len()), true, 0)?;
-    }
+    ask(room, tree_bytes(toks.len(), query), true, 0)?;
     let mut p = Parser {
         room,
         src: query,
@@ -214,6 +193,34 @@ pub(crate) fn parse_within(query: &str, room: Room<'_>) -> Result<Query, ParseEr
         ));
     }
     Ok(Query { clauses, unions })
+}
+
+fn tree_bytes(tokens: usize, query: &str) -> usize {
+    tokens * TREE_BYTES + 2 * query.len()
+}
+
+/// The least that [`parse_within`] will ask for: what the finished query keeps, and what its
+/// tokens take meanwhile. Reads the text without keeping any of it.
+pub(crate) fn weigh(query: &str) -> Result<(usize, usize), ParseError> {
+    check_length(query)?;
+    let tokens = count_tokens(query)?;
+    let list = tokens.next_power_of_two() * std::mem::size_of::<Spanned>();
+    Ok((tree_bytes(tokens, query), list + query.len()))
+}
+
+fn check_length(query: &str) -> Result<(), ParseError> {
+    let longest = TEXT_BYTES.load(Ordering::Relaxed);
+    if query.len() > longest {
+        return Err(ParseError {
+            message: format!(
+                "the query text has {} bytes and may have {longest} \
+                 (server.max_query_text): send the values as parameters",
+                query.len()
+            ),
+            offset: 0,
+        });
+    }
+    Ok(())
 }
 
 struct Parser<'a> {

@@ -203,3 +203,41 @@ fn a_busy_pool_is_retried_and_a_text_too_long_is_not() {
         "{long}"
     );
 }
+
+/// Many long texts at once stand in line and all run: none waits for ever with half of its memory
+/// in hand, and a short query does not wait behind them.
+#[test]
+fn long_texts_at_once_take_turns() {
+    let _alone = ALONE.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path(), &Resources::new(StoreConfig::for_tests())).unwrap();
+    let pool = Arc::new(QueryMemoryPool::new(64 << 20));
+    pool.set_admission_wait(std::time::Duration::from_secs(600));
+    let limits = ExecutionLimits {
+        memory_bytes: 64 << 20,
+        timeout: None,
+    };
+    let run = |text: &str| {
+        let mut tx = QueryTransaction::begin_with_pool(&db, limits, pool.clone()).unwrap();
+        tx.run(text, &BTreeMap::new()).unwrap()
+    };
+    // Its tree takes more than half of the pool.
+    let long = format!("RETURN size([{}1])", "1,".repeat(75_000));
+    let started = std::time::Instant::now();
+    let slowest = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..12)
+            .map(|_| scope.spawn(|| (0..2).for_each(|_| drop(run(&long)))))
+            .collect();
+        let mut slowest = std::time::Duration::ZERO;
+        while all.iter().any(|one| !one.is_finished()) {
+            let asked = std::time::Instant::now();
+            run("RETURN 1");
+            slowest = slowest.max(asked.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        slowest
+    });
+    assert_eq!(pool.usage().reserved_bytes, 0);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 300, "{took:?}, a short query {slowest:?}");
+}

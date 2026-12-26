@@ -107,6 +107,9 @@ struct Turn {
     heavy: AtomicBool,
     slot: AtomicBool,
     text: AtomicU64,
+    /// What the parsed text holds, and whether one of the RUN's waiters counts it as parked.
+    tree: AtomicUsize,
+    tree_parked: AtomicBool,
     /// Milliseconds in line, which the execution timeout does not count.
     waited: AtomicU64,
     /// Nanoseconds a long read paused for short statements, which the timeout does not count.
@@ -127,6 +130,8 @@ impl Turn {
             heavy: AtomicBool::new(false),
             slot: AtomicBool::new(false),
             text: AtomicU64::new(0),
+            tree: AtomicUsize::new(0),
+            tree_parked: AtomicBool::new(false),
             waited: AtomicU64::new(0),
             paused: AtomicU64::new(0),
             began: AtomicU64::new(pool.fair.now()),
@@ -681,15 +686,25 @@ impl Reservation {
         until: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), ExecError> {
-        let (turn, line) = (&self.turn, &self.pool.line);
+        let turn = &self.turn;
         if turn.again.load(Ordering::Acquire) == ONCE {
             return Ok(());
         }
         let need = turn.need.load(Ordering::Relaxed);
-        let mut heavy = line.heavy.lock().expect("heavy queries");
-        if need == 0 && !heavy.texts.contains(&turn.text.load(Ordering::Relaxed)) {
+        let known = |heavy: &Heavy| heavy.texts.contains(&turn.text.load(Ordering::Relaxed));
+        if need == 0 && !known(&self.pool.line.heavy.lock().expect("heavy queries")) {
             return Ok(());
         }
+        self.wait_for_slot(need, until, cancelled)
+    }
+    fn wait_for_slot(
+        &self,
+        need: usize,
+        until: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), ExecError> {
+        let (turn, line) = (&self.turn, &self.pool.line);
+        let mut heavy = line.heavy.lock().expect("heavy queries");
         let need = need.clamp(self.pool.limit / HEAVY_SHARE, self.pool.limit / 4 * 3);
         let until = turn.end.get().map_or(until, |end| until.min(*end));
         let _parked = Parked::new(&self.pool, turn.bytes.load(Ordering::Relaxed));
@@ -799,6 +814,11 @@ impl Reservation {
     ) -> Result<(), ExecError> {
         let gone = || cancelled() || self.is_gone() || self.turn.gave_way();
         let gave_way = Cell::new(false);
+        let tree = &self.turn.tree_parked;
+        let tree = (!tree.swap(true, Ordering::AcqRel)).then(|| {
+            let bytes = self.turn.tree.load(Ordering::Relaxed);
+            (Parked::new(&self.pool, bytes), tree)
+        });
         let wait = Wait {
             holds: (holds > 0).then_some(holds),
             yields: self.turn.again.load(Ordering::Acquire) != ONCE,
@@ -807,7 +827,8 @@ impl Reservation {
             gone: &gone,
             gave_way: &gave_way,
         };
-        self.pool
+        let result = self
+            .pool
             .wait(wait, || {
                 // Some room ahead, so a query does not stand in line again for its next row.
                 let ahead = self.try_grow(bytes.saturating_add(WAIT_STEP));
@@ -836,7 +857,12 @@ impl Reservation {
                     self.pool.line.refused.fetch_add(1, Ordering::Relaxed);
                 }
                 self.pool.rejections.fetch_add(1, Ordering::Relaxed);
-            })
+            });
+        if let Some((parked, tree)) = tree {
+            drop(parked);
+            tree.store(false, Ordering::Release);
+        }
+        result
     }
     // Each reservation has one charging executor; workers own separate leases.
     fn try_grow(&self, bytes: usize) -> Result<(), ExecError> {
@@ -919,6 +945,16 @@ impl Reservation {
         let bytes = other.bytes.swap(0, Ordering::Relaxed);
         // Both leases already contribute to the same bounded pool total.
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+/// See [`Budget::hold_text`].
+pub(super) struct TextHold {
+    turn: Arc<Turn>,
+    bytes: usize,
+}
+impl Drop for TextHold {
+    fn drop(&mut self) {
+        self.turn.tree.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 pub(super) struct OutputReservation {
@@ -1063,11 +1099,70 @@ impl<'a> Budget<'a> {
     /// Reserves exactly `bytes` from the query's allowance and the pool, kept until the lease
     /// drops (a warehouse scan's temp table, which outlives the budget's own scope).
     pub(super) fn lease(&self, bytes: usize) -> Result<QueryOutputLease, ExecError> {
+        self.lease_holding(bytes, |reservation| {
+            reservation.bytes.load(Ordering::Relaxed).max(1)
+        })
+    }
+    /// [`Self::lease`] for the text of a query, which stands in line as a new query while its
+    /// transaction holds nothing.
+    pub(super) fn lease_text(&self, bytes: usize) -> Result<QueryOutputLease, ExecError> {
+        self.lease_holding(bytes, |reservation| {
+            let turn = &reservation.turn;
+            let tree = turn.tree.load(Ordering::Relaxed);
+            turn.bytes.load(Ordering::Relaxed).saturating_sub(tree)
+        })
+    }
+    /// Says that the parsed text holds `bytes`, which no waiter of this transaction can release.
+    pub(super) fn hold_text(&self, bytes: usize) -> Option<TextHold> {
+        let turn = Arc::clone(&self.reservation.as_deref()?.turn);
+        turn.tree.fetch_add(bytes, Ordering::Relaxed);
+        Some(TextHold { turn, bytes })
+    }
+    /// Leases what a heavy text keeps and what it needs `meanwhile`, both at once. It waits for
+    /// them holding nothing, among the heavy queries. `None` for a light text, which asks as it
+    /// goes.
+    pub(super) fn lease_heavy_text(
+        &self,
+        kept: usize,
+        meanwhile: usize,
+    ) -> Result<Option<(QueryOutputLease, QueryOutputLease)>, ExecError> {
+        let Some(own) = self.reservation.as_deref() else {
+            return Ok(None);
+        };
+        let (limit, need) = (own.pool.limit, kept + meanwhile);
+        let holds = own.turn.bytes.load(Ordering::Relaxed);
+        let light = need <= limit / HEAVY_SHARE || holds > limit / IDLE_SHARE;
+        if light || self.patience.get().is_zero() || own.turn.slot.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let until = Instant::now() + self.patience.get();
+        let now = |bytes| {
+            let lease = own.lease_output(bytes, self.limit, |lease| lease.try_grow(bytes))?;
+            Ok(self.output_of(Some(lease)))
+        };
+        loop {
+            own.wait_for_slot(need, until, &|| self.cancelled())?;
+            let both = now(kept).and_then(|kept| Ok((kept, now(meanwhile)?)));
+            own.turn.release_slot();
+            match both {
+                Ok(both) => return Ok(Some(both)),
+                Err(error @ ExecError::MemoryLimit { .. }) => return Err(error),
+                Err(error) if Instant::now() >= until || self.cancelled() => return Err(error),
+                // Another query took the room first.
+                Err(_) => std::thread::sleep(WAIT_POLL),
+            }
+        }
+    }
+    fn lease_holding(
+        &self,
+        bytes: usize,
+        holds: impl Fn(&Reservation) -> usize,
+    ) -> Result<QueryOutputLease, ExecError> {
         let reservation = self
             .reservation
             .as_deref()
             .map(|reservation| {
-                let holds = reservation.bytes.load(Ordering::Relaxed).max(1);
+                let holds = holds(reservation);
                 reservation.lease_output(bytes, self.limit, |lease| self.grow(lease, bytes, holds))
             })
             .transpose()?;
@@ -1077,10 +1172,13 @@ impl<'a> Budget<'a> {
                 attempted: bytes,
             });
         }
-        Ok(QueryOutputLease {
+        Ok(self.output_of(reservation))
+    }
+    fn output_of(&self, reservation: Option<OutputReservation>) -> QueryOutputLease {
+        QueryOutputLease {
             _reservation: reservation,
             page_bytes: (self.limit / 32).clamp(1, 4 << 20),
-        })
+        }
     }
     pub fn cached_regex_match(&self, pattern: &str, text: &str) -> Option<bool> {
         let mut cache = self.regex_cache.borrow_mut();
