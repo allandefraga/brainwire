@@ -460,21 +460,20 @@ fn a_link_cut_at_any_byte_of_a_copy_or_a_page_changes_nothing_in_the_end() {
     let writers = Writers::start(pair.databases(), &["a", "b"], 2000);
     pair.start();
     let mut random = 7u64;
-    let (mut early, mut late) = (0, 0);
-    for _ in 0..60 {
+    // Cuts shorter than a copy, so that none ends however fast the machine is; then pages.
+    for round in 0..60 {
         random = random
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        pair.wire
-            .left
-            .store(1 + (random >> 40) % (1 << 20), Relaxed);
-        std::thread::sleep(Duration::from_millis(100));
-        match pair.status().seeds {
-            0..=2 => early += 1,
-            _ => late += 1,
+        let most = if round < 10 { 1 << 16 } else { 1 << 20 };
+        if round == 10 {
+            assert!(pair.status().seeds < 3, "no copy was cut");
+            pair.wire.left.store(u64::MAX, Relaxed);
+            pair.wait("copied", |s| s.seeds >= 3);
         }
+        pair.wire.left.store(1 + (random >> 40) % most, Relaxed);
+        std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(early > 2 && late > 2, "cut {early} copies and {late} pages");
     pair.wire.left.store(u64::MAX, Relaxed);
     let slowest = writers.stop();
     assert!(slowest < Duration::from_secs(5), "{slowest:?}");
