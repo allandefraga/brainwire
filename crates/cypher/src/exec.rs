@@ -41,6 +41,7 @@ use brainwire_store::{
     txn::{Cf, Changes, Txn, TxnError},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const ASSERT_NODE_STATE: &str = "db.assertNodeState";
 
@@ -303,7 +304,7 @@ struct Context<'a, 'db> {
     catalog: &'a Catalog,
     params: &'a BTreeMap<String, Value>,
     budget: &'a Budget<'a>,
-    visibility: Option<&'a ReadVisibility>,
+    visibility: Option<&'a Arc<ReadVisibility>>,
     checkpoint_dir: Option<&'a std::path::Path>,
     vars: &'a plan::Vars,
     /// The node a scan is positioned on, with its stored bytes.
@@ -544,7 +545,7 @@ pub struct QueryTransaction<'db> {
     limits: ExecutionLimits,
     transaction_deadline: Option<std::time::Instant>,
     reservation: Option<budget::Reservation>,
-    visibility: Option<ReadVisibility>,
+    visibility: Option<Arc<ReadVisibility>>,
     ran: bool,
     replicated_mode: bool,
     identified_write: bool,
@@ -704,7 +705,7 @@ impl<'db> QueryTransaction<'db> {
         policy
             .validate()
             .map_err(|error| ExecError::Semantic(error.to_string()))?;
-        self.visibility = Some(policy);
+        self.visibility = Some(Arc::new(policy));
         Ok(self)
     }
 
@@ -1758,7 +1759,7 @@ fn execute_clauses_with<T: FromOutput>(
     limits: ExecutionLimits,
     source_bytes: usize,
     reservation: Option<&budget::Reservation>,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     checkpoint_dir: Option<&std::path::Path>,
     (hybrid, explain, cancellation): (
         Option<&hybrid::Run>,
@@ -1886,7 +1887,7 @@ fn counted_query(
     txn: &Txn<'_>,
     catalog: &Catalog,
     query: &Query,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     hybrid: Option<&hybrid::Run>,
 ) -> Result<Option<Query>, ExecError> {
     use crate::ast::{Direction, Expr};

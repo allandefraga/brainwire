@@ -41,6 +41,10 @@
   at run time. Over an attached source, the `snapshot` and `cache` columns are null for that reader
   and the SQL names no version. Readers who see everything get the plan they got before. See
   [the property and where it ends](docs/node-acl.md#the-property-and-where-it-ends).
+- **A permission check costs the same for a reader with 1 principal and with 5,000.** It grew
+  with the number of principals: counting 400,000 nodes took 0.09 s with 1, 0.4 with 500 and 4.6 with
+  5,000, and takes about 0.1 with any of them. One hop over 2,000 relationships with 500 principals
+  went from 5 ms to 1.
 - **Whether a filter raises an error no longer depends on how an index is read.** What an index
   answers is tested before the other filters of a node, so `n.d >= $day AND 12 / n.x > 3` raises for
   the same nodes from an index, from a scan and for a reader with permissions.

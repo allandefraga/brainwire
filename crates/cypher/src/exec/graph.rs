@@ -4,6 +4,7 @@ use super::val::Val;
 use super::*;
 use brainwire_core::ids::IdKey;
 use brainwire_store::graph::*;
+use std::sync::Arc;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     OnceLock,
@@ -131,7 +132,7 @@ fn bound_value<R>(ctx: &Context<'_, '_>, id: NodeId, read: impl FnOnce(&[u8]) ->
 /// the caller from the same view), so [`visible`] does not read its ACL again.
 pub(super) fn preset_visible(ctx: &Context<'_, '_>, id: NodeId) {
     if let (Some(policy), Some(mut entry)) = (ctx.visibility, bound_entry(ctx, id)) {
-        entry.visible = Some((policy as *const ReadVisibility as usize, true));
+        entry.visible = Some((Arc::as_ptr(policy) as usize, true));
         BOUND.with(|cell| cell.set(Some(entry)));
     }
 }
@@ -174,7 +175,7 @@ const PAGE_AFTER: u32 = 32;
 /// `scan` asks for nodes in id order, so its pages are worth filling at once.
 fn page_verdict(
     ctx: &Context<'_, '_>,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     id: NodeId,
     scan: bool,
 ) -> Result<Option<bool>, ExecError> {
@@ -277,7 +278,7 @@ pub(super) fn visible(ctx: &Context<'_, '_>, id: NodeId) -> Result<bool, ExecErr
     match ctx.visibility {
         None => Ok(true),
         Some(policy) => {
-            let key = policy as *const ReadVisibility as usize;
+            let key = Arc::as_ptr(policy) as usize;
             let charge = |bytes| ctx.budget.charge(bytes);
             let entry = bound_entry(ctx, id);
             if entry.is_none_or(|entry| entry.visible.is_none_or(|(decided, _)| decided != key)) {

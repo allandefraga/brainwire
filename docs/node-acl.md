@@ -170,7 +170,9 @@ flowchart LR
 ```
 
 - **One rule.** `ReadVisibility::is_visible` decides a node; the DuckDB
-  renderer emits the same rule in SQL (a property test checks they agree).
+  renderer emits the same rule in SQL (a property test checks they agree). On stored graphs a
+  thread keeps its verdicts, one per distinct permission, for the policy it judged with last: a
+  node costs the same for 1 principal as for 5,000.
 - **Table axis.** A node is readable when ANY one of its `sources` is (the
   union of a merged node's tables, as the platform's other backends judge it;
   owner decision of 2026-12-15, replacing the every-table rule of v0.40.0-beta.6).

@@ -289,11 +289,11 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             *state >> 33
         };
-        let policy = ReadVisibility::default();
-        let grants = ReadVisibility {
+        let policy = std::sync::Arc::<ReadVisibility>::default();
+        let grants = std::sync::Arc::new(ReadVisibility {
             knowledge_grants: Some(vec![]),
             ..Default::default()
-        };
+        });
         let catalog = &brainwire_core::schema::Catalog {
             version: 1,
             node_types: vec![],

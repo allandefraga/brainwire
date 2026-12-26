@@ -11,6 +11,7 @@ use super::*;
 use brainwire_core::{ids::TypeId, schema::RelationshipIndexState};
 use brainwire_store::graph::{self as store, EdgeRef};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 mod topk;
 
@@ -55,7 +56,7 @@ pub(super) struct Env<'a> {
     pub newer: std::cell::OnceCell<Catalog>,
     pub params: &'a BTreeMap<String, Value>,
     pub budget: &'a Budget<'a>,
-    pub visibility: Option<&'a ReadVisibility>,
+    pub visibility: Option<&'a Arc<ReadVisibility>>,
     pub checkpoint_dir: Option<&'a std::path::Path>,
     pub vars: &'a Vars,
     pub cache: NodeCache,
@@ -4242,10 +4243,10 @@ mod merge_budget_tests {
         let vars = Vars::default();
         let cache = NodeCache::default();
         let budget = Budget::new(ExecutionLimits::default(), None);
-        let visibility = ReadVisibility {
+        let visibility = Arc::new(ReadVisibility {
             principals: vec!["alice".into()],
             ..Default::default()
-        };
+        });
         let check = |txn: &Txn<'_>, bound| {
             let context = Context {
                 txn,
@@ -4310,10 +4311,10 @@ mod merge_budget_tests {
         let catalog = db.catalog().unwrap().unwrap();
         let params = BTreeMap::new();
         let vars = Vars::default();
-        let denied = ReadVisibility {
+        let denied = Arc::new(ReadVisibility {
             deny_all: true,
             ..Default::default()
-        };
+        });
         let cache = NodeCache::default();
         let budget = Budget::new(
             ExecutionLimits {

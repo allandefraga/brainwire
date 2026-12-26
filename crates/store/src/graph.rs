@@ -4,6 +4,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use brainwire_core::acl::{AclError, ElementTables, NodeAcl, ReadVisibility, MAX_ACL_BYTES};
 use brainwire_core::codec::{
@@ -186,7 +187,7 @@ pub fn sparse_projection_with_control(
 pub fn sparse_projection_with_visibility_and_control(
     txn: &Txn<'_>,
     options: &ProjectionOptions,
-    visibility: Option<&ReadVisibility>,
+    visibility: Option<&Arc<ReadVisibility>>,
     mut control: impl FnMut(usize) -> Result<(), ProjectionError>,
 ) -> Result<SparseGraphProjection, ProjectionError> {
     if let Some(policy) = visibility {
@@ -1202,48 +1203,6 @@ pub fn node_from_bytes_with_control<E: From<GraphError> + From<StoreError>>(
     Ok(NodeRecord { id, entity_id, row })
 }
 
-fn get_node_and_acl_with_control<E: From<GraphError> + From<StoreError>>(
-    txn: &Txn,
-    id: NodeId,
-    control: &mut impl FnMut(usize) -> Result<(), E>,
-) -> Result<Option<(NodeRecord, Option<NodeAcl>, usize)>, E> {
-    let key = id.0.to_be_bytes();
-    txn.with_get(Cf::Node, &key, |node_bytes| {
-        let Some(node_bytes) = node_bytes else {
-            return Ok(None);
-        };
-        node_and_acl_from_bytes(txn, id, node_bytes, control).map(Some)
-    })
-}
-
-fn node_and_acl_from_bytes<E: From<GraphError> + From<StoreError>>(
-    txn: &Txn,
-    id: NodeId,
-    node_bytes: &[u8],
-    control: &mut impl FnMut(usize) -> Result<(), E>,
-) -> Result<(NodeRecord, Option<NodeAcl>, usize), E> {
-    let key = id.0.to_be_bytes();
-    {
-        let node_charge = estimate_node_allocation(node_bytes)?;
-        txn.with_get(Cf::Acl, &key, |acl_bytes| {
-            let acl_charge = acl_bytes
-                .map(estimate_acl_allocation)
-                .transpose()?
-                .unwrap_or(0);
-            node_charge.checked_add(acl_charge).ok_or_else(|| {
-                StoreError::Corrupt("visibility allocation estimate overflow".into())
-            })?;
-            control(node_charge)?;
-            if acl_charge != 0 {
-                control(acl_charge)?;
-            }
-            let (entity_id, row) = decode_node(node_bytes)?;
-            let acl = acl_bytes.map(decode_node_acl).transpose()?;
-            Ok((NodeRecord { id, entity_id, row }, acl, node_charge))
-        })
-    }
-}
-
 /// Fetch a node and its private ACL through point reads, decode the row once,
 /// and return whether it is visible under `policy` and the retained node
 /// estimate. `Some((record, false, _))`
@@ -1253,20 +1212,17 @@ pub fn get_node_with_visibility_and_control<E: From<GraphError> + From<StoreErro
     txn: &Txn,
     catalog: &Catalog,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<(NodeRecord, bool, usize)>, E> {
-    policy.validate().map_err(GraphError::from)?;
-    control(0)?;
-    Ok(
-        get_node_and_acl_with_control(txn, id, &mut control)?.map(|(record, acl, node_charge)| {
-            let visible = policy.is_visible(
-                acl.as_ref(),
-                has_document_id(Some(catalog), id, &record.row),
-            );
-            (record, visible, node_charge)
-        }),
-    )
+    hold_policy(policy)?;
+    txn.with_get(Cf::Node, &id.0.to_be_bytes(), |node_bytes| {
+        let Some(bytes) = node_bytes else {
+            return control(0).map(|()| None);
+        };
+        node_with_visibility_from_bytes_and_control(txn, catalog, id, bytes, policy, control)
+            .map(Some)
+    })
 }
 
 /// [`get_node_with_visibility_and_control`] for a stored node value the
@@ -1276,17 +1232,30 @@ pub fn node_with_visibility_from_bytes_and_control<E: From<GraphError> + From<St
     catalog: &Catalog,
     id: NodeId,
     node_bytes: &[u8],
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(NodeRecord, bool, usize), E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
-    let (record, acl, node_charge) = node_and_acl_from_bytes(txn, id, node_bytes, &mut control)?;
-    let visible = policy.is_visible(
-        acl.as_ref(),
-        has_document_id(Some(catalog), id, &record.row),
-    );
-    Ok((record, visible, node_charge))
+    let node_charge = estimate_node_allocation(node_bytes)?;
+    txn.with_get(Cf::Acl, &id.0.to_be_bytes(), |acl_bytes| {
+        let acl_charge = acl_bytes
+            .map(estimate_acl_allocation)
+            .transpose()?
+            .unwrap_or(0);
+        node_charge
+            .checked_add(acl_charge)
+            .ok_or_else(|| StoreError::Corrupt("visibility allocation estimate overflow".into()))?;
+        control(node_charge)?;
+        if acl_charge != 0 {
+            control(acl_charge)?;
+        }
+        let (entity_id, row) = decode_node(node_bytes)?;
+        let visible = acl_verdict(acl_bytes, policy, &mut control)?
+            .settle(|| Ok::<_, E>(has_document_id(Some(catalog), id, &row)))?;
+        let record = NodeRecord { id, entity_id, row };
+        Ok((record, visible, node_charge))
+    })
 }
 
 fn estimate_acl_allocation(bytes: &[u8]) -> Result<usize, StoreError> {
@@ -1398,7 +1367,7 @@ pub fn node_visible(
     id: NodeId,
     policy: &ReadVisibility,
 ) -> Result<bool, GraphError> {
-    node_visible_with_control(txn, catalog, id, policy, |_| Ok(()))
+    node_visible_with_control(txn, catalog, id, &Arc::new(policy.clone()), |_| Ok(()))
 }
 
 /// Check visibility without owning node properties. Stored node bytes are still validated;
@@ -1409,10 +1378,10 @@ pub fn node_visible_with_control<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     let key = id.0.to_be_bytes();
     txn.with_get(Cf::Node, &key, |node_bytes| {
@@ -1435,10 +1404,10 @@ pub fn node_bytes_visible_with_control<E: From<GraphError> + From<StoreError>>(
     catalog: &Catalog,
     id: NodeId,
     node_bytes: &[u8],
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     estimate_node_allocation(node_bytes)?;
     acl_visible(txn, id, policy, &mut control, || {
@@ -1454,10 +1423,10 @@ pub fn existing_node_visible_with_control<E: From<GraphError> + From<StoreError>
     txn: &Txn,
     catalog: &Catalog,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     acl_visible(txn, id, policy, &mut control, || {
         txn.with_get(Cf::Node, &id.0.to_be_bytes(), |bytes| {
@@ -1479,7 +1448,7 @@ fn stored_document(
 fn acl_visible<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     id: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     control: &mut impl FnMut(usize) -> Result<(), E>,
     document: impl FnOnce() -> Result<bool, StoreError>,
 ) -> Result<bool, E> {
@@ -1510,27 +1479,43 @@ impl Verdict {
 
 /// Judging costs the reader's limit nothing: the size of a hidden node's ACL would tell of it.
 /// What it allocates ends with the call, but for the decisions kept, and `MAX_ACL_BYTES` bounds it.
-fn acl_verdict<E: From<StoreError>>(
+fn acl_verdict<E: From<GraphError> + From<StoreError>>(
     acl_bytes: Option<&[u8]>,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     control: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Verdict, E> {
     control(0)?;
-    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().decide(policy, acl_bytes))?)
+    ACL_DECISIONS.with(|cell| {
+        let mut decisions = cell.borrow_mut();
+        decisions.hold(policy).map_err(GraphError::from)?;
+        Ok(decisions.decide(policy, acl_bytes)?)
+    })
+}
+
+/// Refuse an invalid policy. The one this thread judged with last was found valid then.
+fn hold_policy(policy: &Arc<ReadVisibility>) -> Result<(), GraphError> {
+    Ok(ACL_DECISIONS.with(|cell| cell.borrow_mut().hold(policy))?)
 }
 
 /// Visibility decided per distinct ACL row: nodes of one table set share their ACL bytes, so
 /// a scan decodes and judges each distinct row once instead of once per node. The decisions
-/// belong to one policy, compared by value (never by address), and are dropped when the
-/// policy changes.
+/// belong to one valid policy and are dropped when another one is held. The policy is shared,
+/// not copied: while a thread holds it nothing can change it or be given its address, so the
+/// same `Arc` is the same policy, and a node costs the same for 1 principal as for 5,000. A
+/// thread keeps the last policy it judged with, and no other.
 #[derive(Default)]
 struct AclDecisions {
-    policy: Option<ReadVisibility>,
+    policy: Option<Arc<ReadVisibility>>,
+    /// The places of the principals in the order of their names, once [`SORT_AFTER`] rows are
+    /// decided; empty until then.
+    sorted: Vec<u32>,
     decided: std::collections::HashMap<Box<[u8]>, Verdict>,
 }
 
 /// Distinct ACL rows remembered per policy and thread.
 const ACL_DECISIONS_MAX: usize = 1024;
+/// Distinct ACL rows judged by going through the principals. Sorting them costs about as much.
+const SORT_AFTER: usize = 32;
 
 thread_local! {
     static ACL_DECISIONS: std::cell::RefCell<AclDecisions> =
@@ -1538,26 +1523,49 @@ thread_local! {
 }
 
 impl AclDecisions {
+    /// Make `policy` the one the decisions belong to; an equal one keeps them.
+    fn hold(&mut self, policy: &Arc<ReadVisibility>) -> Result<(), AclError> {
+        let held = self.policy.as_ref();
+        if held.is_none_or(|held| !Arc::ptr_eq(held, policy)) {
+            if held != Some(policy) {
+                policy.validate()?;
+                self.decided.clear();
+                self.sorted.clear();
+            }
+            self.policy = Some(Arc::clone(policy));
+        }
+        Ok(())
+    }
+
+    /// `policy` is the one held.
     fn decide(
         &mut self,
         policy: &ReadVisibility,
         acl_bytes: Option<&[u8]>,
     ) -> Result<Verdict, StoreError> {
-        if self.policy.as_ref() != Some(policy) {
-            self.policy = Some(policy.clone());
-            self.decided.clear();
-        }
         let key = acl_bytes.unwrap_or_default();
         if let Some(&verdict) = self.decided.get(key) {
             return Ok(verdict);
         }
         let acl = acl_bytes.map(decode_node_acl).transpose()?;
-        let row = policy.is_visible(acl.as_ref(), false);
+        let names = &policy.principals;
+        if self.sorted.is_empty() && self.decided.len() >= SORT_AFTER {
+            self.sorted.extend(0..names.len() as u32);
+            self.sorted.sort_unstable_by_key(|&at| &names[at as usize]);
+        }
+        let judge = |document| match self.sorted.as_slice() {
+            [] => policy.is_visible(acl.as_ref(), document),
+            sorted => policy.is_visible_by(acl.as_ref(), document, |list| {
+                let place = |name| sorted.binary_search_by_key(&name, |&at| &names[at as usize]);
+                list.iter().any(|name| place(name).is_ok())
+            }),
+        };
+        let row = judge(false);
         let verdict = Verdict {
             row,
             document: match policy.knowledge_grants {
                 None => row,
-                Some(_) => policy.is_visible(acl.as_ref(), true),
+                Some(_) => judge(true),
             },
         };
         if self.decided.len() < ACL_DECISIONS_MAX {
@@ -1637,10 +1645,10 @@ pub fn visible_page<E: From<GraphError> + From<StoreError>>(
     txn: &Txn,
     catalog: &Catalog,
     lo: NodeId,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<Option<[u64; VISIBLE_PAGE as usize / 64]>, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     let documents = policy.knowledge_grants.is_some();
     let kept = txn.acl_page(lo.0, documents);
     let page = match &kept {
@@ -2129,10 +2137,10 @@ pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
     id: NodeId,
     node_bytes: &[u8],
     acl_bytes: Option<&[u8]>,
-    policy: &ReadVisibility,
+    policy: &Arc<ReadVisibility>,
     mut control: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<bool, E> {
-    policy.validate().map_err(GraphError::from)?;
+    hold_policy(policy)?;
     control(0)?;
     estimate_node_allocation(node_bytes)?;
     Ok(acl_verdict(acl_bytes, policy, &mut control)?
@@ -2143,7 +2151,7 @@ pub fn node_acl_bytes_visible<E: From<GraphError> + From<StoreError>>(
 /// read by forward iterators instead of a point read each. The policy must be valid.
 pub struct NodeJudge<'a, 'db> {
     catalog: &'a Catalog,
-    policy: &'a ReadVisibility,
+    policy: &'a Arc<ReadVisibility>,
     acls: SortedReader<'a, 'db>,
     nodes: SortedReader<'a, 'db>,
 }
@@ -2152,9 +2160,9 @@ impl<'a, 'db> NodeJudge<'a, 'db> {
     pub fn new(
         txn: &'a Txn<'db>,
         catalog: &'a Catalog,
-        policy: &'a ReadVisibility,
+        policy: &'a Arc<ReadVisibility>,
     ) -> Result<Self, GraphError> {
-        policy.validate()?;
+        hold_policy(policy)?;
         Ok(Self {
             catalog,
             policy,
@@ -3775,10 +3783,10 @@ mod tests {
         let (_dir, _resources, db, catalog, id) = visibility_fixture();
         let txn = db.begin();
         for (principal, expected) in [("alice", true), ("bob", false)] {
-            let policy = ReadVisibility {
+            let policy = Arc::new(ReadVisibility {
                 principals: vec![principal.into()],
                 ..Default::default()
-            };
+            });
             let visible =
                 node_visible_with_control::<GraphError>(&txn, &catalog, id, &policy, |bytes| {
                     assert_eq!(bytes, 0);
@@ -3788,14 +3796,11 @@ mod tests {
             assert_eq!(visible, expected);
         }
         // The deadline is still asked.
-        let error = node_visible_with_control::<GraphError>(
-            &txn,
-            &catalog,
-            id,
-            &ReadVisibility::default(),
-            |_| Err(GraphError::Catalog("synthetic deadline".into())),
-        )
-        .unwrap_err();
+        let error =
+            node_visible_with_control::<GraphError>(&txn, &catalog, id, &Arc::default(), |_| {
+                Err(GraphError::Catalog("synthetic deadline".into()))
+            })
+            .unwrap_err();
         assert!(matches!(error, GraphError::Catalog(ref text) if text == "synthetic deadline"));
     }
 
@@ -3812,6 +3817,7 @@ mod tests {
         with_grants.knowledge_grants = Some(vec![]);
         assert!(!node_visible(&txn, &catalog, id, &with_grants).unwrap());
         // Document grants learn that the node is a document without paying for its payload.
+        let with_grants = Arc::new(with_grants);
         let hidden =
             node_visible_with_control::<GraphError>(&txn, &catalog, id, &with_grants, |bytes| {
                 assert!(bytes < 16_384);
@@ -3892,10 +3898,10 @@ mod tests {
             })
             .collect();
         txn.commit().unwrap();
-        let policy = ReadVisibility {
+        let policy = Arc::new(ReadVisibility {
             principals: vec!["alice".into()],
             ..Default::default()
-        };
+        });
         let txn = db.begin();
         let first = NodeId(ids[0].0 - ids[0].0 % VISIBLE_PAGE);
         let page = visible_page::<GraphError>(&txn, &catalog, first, &policy, |_| Ok(()));
@@ -3911,9 +3917,12 @@ mod tests {
         policy: &ReadVisibility,
     ) {
         let free = |_| Ok::<_, GraphError>(());
-        let (_, expected, _) = get_node_with_visibility_and_control(txn, catalog, id, policy, free)
-            .unwrap()
-            .unwrap();
+        let record = get_node(txn, id).unwrap().unwrap();
+        let expected = policy.is_visible(
+            get_node_acl(txn, id).unwrap().as_ref(),
+            has_document_id(Some(catalog), id, &record.row),
+        );
+        let policy = &Arc::new(policy.clone());
         let node = txn.get(Cf::Node, &node_key(id)).unwrap().unwrap();
         let acl = txn.get(Cf::Acl, &node_key(id)).unwrap();
         let acl = acl.as_deref();
@@ -3931,10 +3940,98 @@ mod tests {
                 .unwrap()
                 .visible(id, free)
                 .unwrap(),
+            get_node_with_visibility_and_control(txn, catalog, id, policy, free)
+                .unwrap()
+                .unwrap()
+                .1,
             page(),
             page(),
         ];
-        assert_eq!(checks, [expected; 7], "{policy:?} {acl:?}");
+        assert_eq!(checks, [expected; 8], "{policy:?} {acl:?}");
+    }
+
+    /// Past [`SORT_AFTER`] rows the principals are looked up in order, with the same verdicts.
+    #[test]
+    fn many_distinct_rows_are_judged_as_the_first_ones() {
+        let name = |i: usize| format!("p{}", i * 7919 % 400);
+        let policies: Vec<_> = [0, 1, 9, 300]
+            .into_iter()
+            .map(|n| {
+                Arc::new(ReadVisibility {
+                    principals: (0..n).map(name).collect(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let rows: Vec<NodeAcl> = (0..2 * ACL_DECISIONS_MAX)
+            .map(|i| NodeAcl {
+                allow: vec![name(i * 31), name(i * 17 + 5), format!("x{i}")],
+                deny: (i % 3 == 0).then(|| name(i * 13)).into_iter().collect(),
+                ..Default::default()
+            })
+            .collect();
+        let mut decisions = AclDecisions::default();
+        for policy in policies.iter().chain(&policies) {
+            decisions.hold(policy).unwrap();
+            let mut seen = 0;
+            for row in &rows {
+                let bytes = encode_node_acl(row).unwrap();
+                let verdict = decisions.decide(policy, Some(&bytes)).unwrap();
+                assert_eq!(verdict.row, policy.is_visible(Some(row), false));
+                seen += usize::from(verdict.row);
+            }
+            assert_eq!(seen > 0, !policy.principals.is_empty());
+        }
+    }
+
+    /// What a thread remembers of one policy never answers for another: in turns, equal ones
+    /// apart, and one made where another was freed.
+    #[test]
+    fn the_decisions_of_a_policy_are_never_used_for_another() {
+        let (_dir, _resources, db, catalog, id) = visibility_fixture();
+        let txn = db.begin();
+        let policy = |name: &str| {
+            Arc::new(ReadVisibility {
+                principals: vec![name.into()],
+                ..Default::default()
+            })
+        };
+        let missing = NodeId(id.0 + 1);
+        let ask = |id, policy: &Arc<ReadVisibility>| {
+            node_visible_with_control::<GraphError>(&txn, &catalog, id, policy, |_| Ok(()))
+        };
+        let (alice, bob, again) = (policy("alice"), policy("bob"), policy("alice"));
+        for _ in 0..3 {
+            for (reader, sees) in [
+                (&alice, true),
+                (&bob, false),
+                (&again, true),
+                (&alice, true),
+            ] {
+                assert_eq!(ask(id, reader).unwrap(), sees);
+            }
+        }
+        for i in 0..1000 {
+            let mut reader = policy(if i % 2 == 0 { "alice" } else { "bob" });
+            assert_eq!(ask(id, &reader).unwrap(), i % 2 == 0);
+            // Held by the thread, so nobody can change it in place.
+            assert!(Arc::get_mut(&mut reader).is_none());
+        }
+        // Refused each time and for any node, and what was held before still stands.
+        let invalid = policy("");
+        for _ in 0..2 {
+            assert!(ask(id, &invalid).is_err());
+            assert!(ask(missing, &invalid).is_err());
+            assert!(NodeJudge::new(&txn, &catalog, &invalid).is_err());
+            assert!(ask(id, &alice).unwrap());
+            assert!(!ask(missing, &alice).unwrap());
+        }
+        // Another thread has decisions of its own, and lets go of the policy when it ends.
+        std::thread::scope(|s| {
+            let bob = s.spawn(|| ask(id, &bob).unwrap());
+            assert!(!bob.join().unwrap());
+        });
+        assert!(ask(id, &alice).unwrap());
     }
 
     #[test]
@@ -4034,16 +4131,7 @@ mod tests {
         let mut txn = db.begin();
         txn.delete(Cf::Acl, node_key(id));
         for policy in &policies {
-            let expected = get_node_with_visibility_and_control::<GraphError>(
-                &txn,
-                &catalog,
-                id,
-                policy,
-                |_| Ok(()),
-            )
-            .unwrap()
-            .unwrap()
-            .1;
+            let expected = policy.is_visible(None, false);
             assert_eq!(node_visible(&txn, &catalog, id, policy).unwrap(), expected);
         }
     }

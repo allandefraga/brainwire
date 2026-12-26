@@ -9,6 +9,7 @@ use brainwire_store::{
     txn::Cf,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 fn setup() -> (
     tempfile::TempDir,
     Resources,
@@ -22,11 +23,11 @@ fn setup() -> (
     let catalog = db.apply_ontology(&mapping).unwrap();
     (dir, resources, db, catalog)
 }
-fn policy() -> ReadVisibility {
-    ReadVisibility {
+fn policy() -> Arc<ReadVisibility> {
+    Arc::new(ReadVisibility {
         principals: vec!["user".into()],
         ..ReadVisibility::default()
-    }
+    })
 }
 fn allowed() -> NodeAcl {
     NodeAcl {
@@ -198,7 +199,7 @@ fn visibility_filter_keeps_dangling_corruption_detection_and_control_errors() {
     graph::merge_edge(&mut tx, &catalog, a, "LINK", b, &BTreeMap::new()).unwrap();
     tx.commit().unwrap();
     let opts = ProjectionOptions::default();
-    let deny = ReadVisibility::default();
+    let deny = Arc::default();
     let empty = graph::sparse_projection_with_visibility_and_control(
         &db.begin(),
         &opts,
@@ -265,7 +266,7 @@ fn judging_is_not_charged_and_full_record_paths_keep_node_guards() {
             + raw_len;
     // Neither the ACL nor the record is charged: a refusal would tell of a node that is hidden.
     let mut document_policy = policy();
-    document_policy.knowledge_grants = Some(vec![]);
+    Arc::make_mut(&mut document_policy).knowledge_grants = Some(vec![]);
     for policy in [policy(), document_policy] {
         let visible = graph::node_visible_with_control::<graph::GraphError>(
             &tx,
@@ -380,7 +381,7 @@ fn null_heavy_node_and_acl_private_error_are_guarded_without_secret_leak() {
         Err(graph::GraphError::UnknownLabel(_))
     ));
     let mut document_policy = policy();
-    document_policy.knowledge_grants = Some(vec![]);
+    Arc::make_mut(&mut document_policy).knowledge_grants = Some(vec![]);
     // Nor does a policy with document grants, which reads one field of the node.
     assert!(!graph::node_visible_with_control::<graph::GraphError>(
         &tx,
