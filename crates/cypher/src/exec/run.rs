@@ -12,6 +12,8 @@ use brainwire_core::{ids::TypeId, schema::RelationshipIndexState};
 use brainwire_store::graph::{self as store, EdgeRef};
 use std::collections::{HashMap, HashSet};
 
+mod topk;
+
 pub(super) type Row = Vec<Val>;
 
 pub(super) enum Flow {
@@ -35,6 +37,7 @@ impl From<StoreError> for Flow {
 }
 pub(super) type Emit<'e> = dyn FnMut(Row) -> Result<(), Flow> + 'e;
 type NodeCandidate<'a> = dyn FnMut(NodeId, Option<&[u8]>) -> Result<(), Flow> + 'a;
+type Walk<'a> = &'a mut dyn FnMut(&mut NodeCandidate<'_>) -> Result<(), Flow>;
 
 pub(super) fn finish(result: Result<(), Flow>) -> Result<(), ExecError> {
     match result {
@@ -373,16 +376,7 @@ pub(super) fn run_blocking(
         clear_caches(env);
         let segment = &ops[start..end];
         if let Op::Project(projection) = &ops[end] {
-            let ctx = env.ctx(txn);
-            if let Some(rows) = parallel::project(&ctx, segment, projection, input.held())? {
-                input = rows;
-                start = end + 1;
-                continue;
-            }
-            let acc = accumulate(&ctx, segment, projection, &mut || input.next(ctx.budget))?;
-            // The rows it replaces, and their spill files, go first.
-            drop(input);
-            input = acc.finish(&ctx)?;
+            input = topk::project(&env.ctx(txn), segment, projection, input)?;
         } else if let Some(plan) = ops[end].batched() {
             let keep = end + 1 < ops.len();
             input = super::subquery::in_transactions(txn, env, segment, plan, input, keep)?;
@@ -405,6 +399,22 @@ pub(super) fn run_blocking(
         start = end + 1;
     }
     Ok((start, input))
+}
+
+/// Runs `segment` over `input`, into the projection that ends it, on several threads if it can.
+fn project_rows(
+    ctx: &Context<'_, '_>,
+    segment: &[Op],
+    projection: &ProjectPlan,
+    mut input: Rows,
+) -> Result<Rows, ExecError> {
+    if let Some(rows) = parallel::project(ctx, segment, projection, input.held())? {
+        return Ok(rows);
+    }
+    let acc = accumulate(ctx, segment, projection, &mut || input.next(ctx.budget))?;
+    // The rows it replaces, and their spill files, go first.
+    drop(input);
+    acc.finish(ctx)
 }
 
 /// Runs `segment` over the rows `next` hands out, into the projection that ends it.
@@ -1184,12 +1194,16 @@ impl<'p> Accumulator<'p> {
     }
 
     pub(super) fn push(&mut self, ctx: &Context<'_, '_>, row: Row) -> Result<(), Flow> {
+        self.pushed += 1;
+        self.push_at(ctx, row, self.origin | self.pushed)
+    }
+
+    /// [`Self::push`] of a row whose place among its equals is `position`.
+    fn push_at(&mut self, ctx: &Context<'_, '_>, row: Row, position: u64) -> Result<(), Flow> {
         if self.limit == 0 {
             return Err(Flow::Stop);
         }
         let _scope = ctx.budget.scope();
-        self.pushed += 1;
-        let position = self.origin | self.pushed;
         if (self.plan.aggregate.is_some() || self.plan.distinct) && short(ctx, self.held) {
             self.spill(ctx)?;
         }
@@ -2131,7 +2145,7 @@ fn steps(ctx: &Context<'_, '_>, list: &[Step], row: Row, emit: &mut Emit<'_>) ->
     };
     match &step.kind {
         // The anchor tests the step's filters on its own row before copying it.
-        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, &mut |row| {
+        StepKind::Anchor(node) => anchor(ctx, node, &step.filters, row, None, &mut |row| {
             steps(ctx, rest, row, emit)
         }),
         StepKind::Expand(expand) => expand_from(ctx, expand, row, &mut next),
@@ -2796,11 +2810,13 @@ fn release_unwind_cache(ctx: &Context<'_, '_>) {
     }
 }
 
+/// Binds `node` to each candidate of its access path, or of `walk` in its place.
 fn anchor(
     ctx: &Context<'_, '_>,
     node: &NodeStep,
     filters: &[Expr],
     row: Row,
+    walk: Option<Walk<'_>>,
     next: &mut Emit<'_>,
 ) -> Result<(), Flow> {
     if matches!(node.access, Access::Empty) {
@@ -2835,6 +2851,9 @@ fn anchor(
         };
         bind_node(ctx, node, id, value, rest)
     };
+    if let Some(walk) = walk {
+        return walk(&mut candidate);
+    }
     let ty = node
         .labels
         .first()
@@ -4306,10 +4325,17 @@ mod merge_budget_tests {
             prefetch: Default::default(),
         };
         let mut emitted = 0;
-        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
-            emitted += 1;
-            Ok(())
-        }))
+        finish(anchor(
+            &context,
+            &step,
+            &[],
+            vec![Val::Null],
+            None,
+            &mut |_| {
+                emitted += 1;
+                Ok(())
+            },
+        ))
         .unwrap();
         assert_eq!(emitted, 0);
         assert!(cache.0.borrow().is_none());
@@ -4329,10 +4355,17 @@ mod merge_budget_tests {
             ..context
         };
         let mut counted = 0;
-        finish(anchor(&context, &step, &[], vec![Val::Null], &mut |_| {
-            counted += 1;
-            Ok(())
-        }))
+        finish(anchor(
+            &context,
+            &step,
+            &[],
+            vec![Val::Null],
+            None,
+            &mut |_| {
+                counted += 1;
+                Ok(())
+            },
+        ))
         .unwrap();
         assert_eq!(counted, 1);
         assert!(small_cache.0.borrow().is_none());

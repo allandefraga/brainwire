@@ -10,6 +10,7 @@
 //! enough to predate it fails closed (`Conflict`) at commit if it touched
 //! anything, instead of silently skipping a check it can no longer make.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -1372,6 +1373,41 @@ impl<'db> Txn<'db> {
             }
         }
         Ok(())
+    }
+
+    /// The keys of `[lo, hi)`, pending writes included, in key order or, with `back`, from the
+    /// last to the first. For a read that ends after a few keys, or that merges several.
+    pub fn walk_keys(
+        &self,
+        cf: Cf,
+        lo: &[u8],
+        hi: &[u8],
+        back: bool,
+    ) -> Result<KeyWalk<'_>, StoreError> {
+        let mut options = rocksdb::ReadOptions::default();
+        options.set_iterate_lower_bound(lo);
+        options.set_iterate_upper_bound(hi);
+        let mut disk = self
+            .snapshot
+            .raw_iterator_cf_opt(&self.db.cf(cf.name())?, options);
+        // A map refuses a range that ends before it starts.
+        let bounds = (cf, lo.to_vec())..(cf, hi.max(lo).to_vec());
+        let staged = self
+            .writes
+            .range(bounds)
+            .map(|((_, k), v)| (k, v.is_some()));
+        let staged: StagedKeys<'_> = if back {
+            disk.seek_to_last();
+            Box::new(staged.rev())
+        } else {
+            disk.seek_to_first();
+            Box::new(staged)
+        };
+        Ok(KeyWalk {
+            disk,
+            staged: staged.peekable(),
+            back,
+        })
     }
 
     /// Stream a prefix while tracking concurrent inserts, updates and deletes.
@@ -3663,6 +3699,49 @@ mod group_commit_tests {
             assert_eq!(txn.get(Cf::Note, &[i]).unwrap(), Some(vec![i]));
         }
         assert_eq!(txn.get(Cf::Note, b"last").unwrap(), Some(vec![2]));
+    }
+}
+
+/// Pending writes, and whether each leaves its key in place.
+type StagedKeys<'t> = Box<dyn Iterator<Item = (&'t Vec<u8>, bool)> + 't>;
+
+/// See [`Txn::walk_keys`].
+pub struct KeyWalk<'t> {
+    disk: rocksdb::DBRawIteratorWithThreadMode<'t, rocksdb::DB>,
+    staged: std::iter::Peekable<StagedKeys<'t>>,
+    back: bool,
+}
+
+impl KeyWalk<'_> {
+    pub fn next_key(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
+        loop {
+            self.disk.status()?;
+            let order = match (self.disk.key(), self.staged.peek()) {
+                (None, None) => return Ok(None),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(disk), Some((staged, _))) if self.back => staged.as_slice().cmp(disk),
+                (Some(disk), Some((staged, _))) => disk.cmp(staged.as_slice()),
+            };
+            let mut found = None;
+            if order.is_le() {
+                found = self.disk.key().map(<[u8]>::to_vec);
+                if self.back {
+                    self.disk.prev();
+                } else {
+                    self.disk.next();
+                }
+            }
+            if order.is_ge() {
+                found = self
+                    .staged
+                    .next()
+                    .and_then(|(key, kept)| kept.then(|| key.clone()));
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
     }
 }
 

@@ -7,6 +7,10 @@
   of 12. A text over 256 bytes is kept as its beginning and a digest: an index over 100,000 texts of
   4 KB went from 292 MB to 7 MB, with the same answers. An index made by an earlier version keeps
   its form until it is dropped and created again. See [indexes](docs/indexes.md).
+- **`ORDER BY` an indexed property with a `LIMIT` reads only the page.** The index is read in order,
+  either way, and the read stops at the last row: the 10 best of a range of 5,000 nodes, in a label
+  of 1,000,000, took 0.04 ms instead of 10. See
+  [the first rows in the order of an index](docs/indexes.md#the-first-rows-in-the-order-of-an-index).
 - **Checkpoints may live on the volume of the graphs**, in `.checkpoints` inside `server.data_dir`:
   hard links, so one takes a moment and almost no disk. See [checkpoints](docs/checkpoints.md).
 - **A ready Grafana dashboard and Prometheus alert rules.** `deploy/monitoring/` has a dashboard

@@ -784,12 +784,15 @@ const MAX_LIST_ENTRIES: usize = 256;
 /// scalar begins with either, so a lookup or range over scalars never meets a list.
 const ELEMENT: u8 = b'e';
 const LONG_LIST: u8 = b'l';
+/// The whole entry of a list with no element to index: every value that is not null has an
+/// entry, so that an index can tell what [`visit_index_ordered`] cannot put in order.
+const NO_ELEMENT: u8 = b'm';
 /// The whole entry of a value that is no list and has no encoding (NaN, a map, bytes): only
 /// [`visit_by_list_element`] asks whether there is one.
 const OTHER: u8 = b'x';
 
 /// The entries the index of `field` holds for node `id` with `row`, in order: none, one for a
-/// value that is no list, or those of a list's elements when the index has them ([`NodeType::index_extended`]).
+/// value that is no list, or those of a list when the index has them ([`NodeType::index_extended`]).
 pub(crate) fn index_keys(
     field_prefix: &[u8],
     row: &Row,
@@ -819,6 +822,9 @@ pub(crate) fn index_keys(
             }
             elements.sort_unstable();
             elements.dedup();
+            if elements.is_empty() {
+                return vec![key(&[&[NO_ELEMENT]])];
+            }
             if elements.len() > MAX_LIST_ENTRIES {
                 return vec![key(&[&[LONG_LIST]])];
             }
@@ -1977,7 +1983,7 @@ pub fn visit_by_list_element<E: From<GraphError> + From<StoreError>>(
     for (from, to) in [
         (0, ELEMENT),
         (ELEMENT + 1, LONG_LIST),
-        (LONG_LIST + 1, 0xFF),
+        (NO_ELEMENT + 1, 0xFF),
     ] {
         let any = txn.visit_range::<Halt<E>>(Cf::Idx, &key(from), &key(to), |_, _| Err(Halt::Done));
         match any {
@@ -2323,6 +2329,70 @@ fn number_ranges(
     ranges
 }
 
+/// The key ranges of the index of `field` that hold every value between two bounds, or every
+/// text with a prefix; `None` when the index cannot say.
+fn index_ranges(
+    ty: &NodeType,
+    field: &str,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+    prefix: Option<&str>,
+) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let field_prefix = index_field_prefix(ty.id, field);
+    let key = |tag: u8, tail: &[u8]| {
+        let mut key = field_prefix.clone();
+        key.push(tag);
+        key.extend_from_slice(tail);
+        key
+    };
+    let upper_end = |mut key: Vec<u8>| {
+        key.extend_from_slice(&[0xFF; 9]);
+        key
+    };
+    if let Some(prefix) = prefix {
+        let lo = key(b's', &text_head(prefix)[1..]);
+        let mut hi = lo.clone();
+        hi.push(0xFF);
+        hi.extend_from_slice(&[0xFF; 9]);
+        return Some(vec![(lo, hi)]);
+    }
+    if let Some((lower, upper)) = number_bounds(ty.index_extended(field), lower, upper) {
+        // Every number between the two is indexed. The query's predicate performs the exact
+        // comparisons.
+        return Some(
+            number_ranges(lower, upper)
+                .into_iter()
+                .map(|(tag, from, to)| (key(tag, &from), upper_end(key(tag, &to))))
+                .collect(),
+        );
+    }
+    // String, date and time ranges are complete in the v2 index. Other comparable values
+    // (e.g. lists) have no range encoding.
+    let bound = |value: &Value| match value {
+        Value::Str(text) if text.len() > TEXT_HEAD => Some(text_head(text)),
+        Value::Str(_) => index_value(value),
+        Value::Temporal(value) => temporal_bound(value),
+        _ => None,
+    };
+    let (lo, hi) = (lower.map(bound), upper.map(bound));
+    let tag = match (&lo, &hi) {
+        (Some(None), _) | (_, Some(None)) | (None, None) => return None,
+        (Some(Some(lo)), Some(Some(hi))) if lo[0] != hi[0] => return None,
+        (Some(Some(bound)), _) | (_, Some(Some(bound))) => bound[0],
+    };
+    let lo = lo.flatten().map_or(key(tag, &[]), |lo| key(tag, &lo[1..]));
+    let hi = hi
+        .flatten()
+        .map_or(key(tag + 1, &[]), |hi| upper_end(key(tag, &hi[1..])));
+    Some(vec![(lo, hi)])
+}
+
+/// The node at the end of an index key.
+fn index_entry_node(key: &[u8]) -> Result<NodeId, StoreError> {
+    let tail = key.get(key.len().saturating_sub(8)..);
+    node_id_value(tail.ok_or_else(|| StoreError::Corrupt("scalar index key length".into()))?)
+}
+
 /// Scan a ready scalar index between two bounds (inclusive; callers re-check
 /// strict bounds) or by string prefix. Returns `false`, visiting nothing,
 /// when no ready index can answer: strings, dates and times, and numbers. An index that
@@ -2340,60 +2410,152 @@ pub fn visit_index_range<E: From<GraphError> + From<StoreError>>(
     if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
         return Ok(false);
     }
-    let field_prefix = index_field_prefix(ty.id, field);
-    let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = vec![];
-    let key = |tag: u8, tail: &[u8]| {
-        let mut key = field_prefix.clone();
-        key.push(tag);
-        key.extend_from_slice(tail);
-        key
+    let Some(ranges) = index_ranges(ty, field, lower, upper, prefix) else {
+        return Ok(false);
     };
-    let upper_end = |mut key: Vec<u8>| {
-        key.extend_from_slice(&[0xFF; 9]);
-        key
-    };
-    if let Some(prefix) = prefix {
-        let lo = key(b's', &text_head(prefix)[1..]);
-        let mut hi = lo.clone();
-        hi.push(0xFF);
-        hi.extend_from_slice(&[0xFF; 9]);
-        ranges.push((lo, hi));
-    } else if let Some((lower, upper)) = number_bounds(ty.index_extended(field), lower, upper) {
-        // Every number between the two is indexed. The query's predicate performs the exact
-        // comparisons.
-        for (tag, from, to) in number_ranges(lower, upper) {
-            ranges.push((key(tag, &from), upper_end(key(tag, &to))));
-        }
-    } else {
-        // String, date and time ranges are complete in the v2 index. Other comparable values
-        // (e.g. lists) have no range encoding.
-        let bound = |value: &Value| match value {
-            Value::Str(text) if text.len() > TEXT_HEAD => Some(text_head(text)),
-            Value::Str(_) => index_value(value),
-            Value::Temporal(value) => temporal_bound(value),
-            _ => None,
-        };
-        let (lo, hi) = (lower.map(bound), upper.map(bound));
-        let tag = match (&lo, &hi) {
-            (Some(None), _) | (_, Some(None)) | (None, None) => return Ok(false),
-            (Some(Some(lo)), Some(Some(hi))) if lo[0] != hi[0] => return Ok(false),
-            (Some(Some(bound)), _) | (_, Some(Some(bound))) => bound[0],
-        };
-        let lo = lo.flatten().map_or(key(tag, &[]), |lo| key(tag, &lo[1..]));
-        let hi = hi
-            .flatten()
-            .map_or(key(tag + 1, &[]), |hi| upper_end(key(tag, &hi[1..])));
-        ranges.push((lo, hi));
-    }
     for (lo, hi) in ranges {
-        txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| {
-            let tail = key
-                .get(key.len().saturating_sub(8)..)
-                .ok_or_else(|| StoreError::Corrupt("scalar index key length".into()))?;
-            visit(node_id_value(tail).map_err(GraphError::from)?)
-        })?;
+        txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| visit(index_entry_node(key)?))?;
     }
     Ok(true)
+}
+
+/// Where [`visit_index_ordered`] finds the value of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placed {
+    /// After every value visited before it.
+    Next,
+    /// Beside the value visited last: equal to it, or in an order the index does not know (long
+    /// texts that begin alike, one instant in two zones).
+    Beside,
+    /// Not in order: a list, a map, NaN or a duration. These come before all others.
+    Unordered,
+}
+
+/// The nodes [`visit_index_range`] visits, in the order `ORDER BY` gives their values. Without
+/// bounds and prefix, every node whose `field` is not null, in an index that has them all
+/// ([`NodeType::index_extended`]). Returns `false`, visiting nothing, when no ready index can.
+#[allow(clippy::too_many_arguments)]
+pub fn visit_index_ordered<E: From<GraphError> + From<StoreError>>(
+    txn: &Txn<'_>,
+    ty: &NodeType,
+    field: &str,
+    lower: Option<&Value>,
+    upper: Option<&Value>,
+    prefix: Option<&str>,
+    descending: bool,
+    mut visit: impl FnMut(NodeId, Placed) -> Result<(), E>,
+) -> Result<bool, E> {
+    if !ty.index_online(field) || !scalar_indexes_ready(txn)? {
+        return Ok(false);
+    }
+    let field_prefix = index_field_prefix(ty.id, field);
+    let at = field_prefix.len();
+    let every = |tag: u8| {
+        let key = |tag: u8| [&field_prefix[..], &[tag]].concat();
+        (key(tag), key(tag + 1))
+    };
+    let (mut ranges, unordered) = if lower.or(upper).is_none() && prefix.is_none() {
+        if !ty.index_extended(field) {
+            return Ok(false);
+        }
+        let (least, most) = (f64::NEG_INFINITY, f64::INFINITY);
+        let (least, most) = (Value::Float(least), Value::Float(most));
+        // The order across types: see `sort_key` of a temporal value and `rank` in the executor.
+        let mut ranges = b"ZLDTCsb".map(every).to_vec();
+        ranges.extend(index_ranges(ty, field, Some(&least), Some(&most), None).unwrap_or_default());
+        let unordered = [b'P', ELEMENT, LONG_LIST, NO_ELEMENT, OTHER].map(every);
+        (ranges, unordered.to_vec())
+    } else {
+        match index_ranges(ty, field, lower, upper, prefix) {
+            Some(ranges) => (ranges, vec![]),
+            None => return Ok(false),
+        }
+    };
+    for (lo, hi) in unordered {
+        txn.visit_range::<E>(Cf::Idx, &lo, &hi, |key, _| {
+            visit(index_entry_node(key)?, Placed::Unordered)
+        })?;
+    }
+    // Numbers are up to four ranges: integers and other floats, each by sign, whose first bit is
+    // set for the negative ones. Those of one sign are read side by side.
+    let is_number = |key: &[u8]| matches!(key[at], b'i' | b'f');
+    let is_negative = |key: &[u8]| key[at + 1] & 0x80 != 0;
+    let first_number = ranges
+        .iter()
+        .position(|(lo, _)| is_number(lo))
+        .unwrap_or(ranges.len());
+    let numbers = ranges.split_off(first_number);
+    let (negative, positive) = numbers.into_iter().partition(|(lo, _)| is_negative(lo));
+    let mut stages: Vec<Vec<_>> = ranges.into_iter().map(|range| vec![range]).collect();
+    stages.extend([negative, positive]);
+    if descending {
+        stages.reverse();
+    }
+    let mut last: Option<Vec<u8>> = None;
+    for stage in stages {
+        let mut walks = Vec::with_capacity(stage.len());
+        for (lo, hi) in stage {
+            // The bits of a negative float grow as it falls.
+            let falls = lo[at] == b'f' && is_negative(&lo);
+            let mut walk = txn.walk_keys(Cf::Idx, &lo, &hi, descending != falls)?;
+            let head = walk.next_key()?;
+            walks.push((walk, head));
+        }
+        loop {
+            let next = match &walks[..] {
+                [(_, Some(int)), (_, Some(float))] => {
+                    usize::from(int_below_float(&int[at + 1..], &float[at + 1..])? == descending)
+                }
+                walks => match walks.iter().position(|(_, head)| head.is_some()) {
+                    Some(next) => next,
+                    None => break,
+                },
+            };
+            let (walk, head) = &mut walks[next];
+            let key = std::mem::replace(head, walk.next_key()?).expect("a head was found");
+            let id = index_entry_node(&key)?;
+            let value = ordered_part(key.get(at..key.len() - 8).unwrap_or_default());
+            let placed = match &last {
+                Some(last) if last == value => Placed::Beside,
+                _ => {
+                    last = Some(value.to_vec());
+                    Placed::Next
+                }
+            };
+            visit(id, placed)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the integer of an entry is below its float, which is never equal to one: it has a
+/// fraction, or is outside the range of integers.
+fn int_below_float(int: &[u8], float: &[u8]) -> Result<bool, StoreError> {
+    let bits = |bytes: &[u8]| -> Result<[u8; 8], StoreError> {
+        let bytes = bytes.get(..8).and_then(|bytes| bytes.try_into().ok());
+        bytes.ok_or_else(|| StoreError::Corrupt("scalar index key length".into()))
+    };
+    let (int, float) = (
+        i64::from_be_bytes(bits(int)?),
+        f64::from_be_bytes(bits(float)?),
+    );
+    // `as` saturates at the ends of i64, which is right above it and wrong below.
+    Ok(float >= i64::MIN as f64 && int <= float.floor() as i64)
+}
+
+/// The bytes of an encoded value whose order is that of `ORDER BY`: without the zone of a
+/// moment, whose key is not in the order of its name, and without the digest of a long text.
+fn ordered_part(value: &[u8]) -> &[u8] {
+    let ordered = match value.first() {
+        Some(b'Z') => 13,
+        // Within a text a zero byte is followed by 0xFF or, at its end, by 0x01.
+        Some(b's') => match value.len().checked_sub(18) {
+            Some(digest) if value[digest..].starts_with(&[0x00, 0x02]) => digest,
+            _ => value.len(),
+        },
+        _ => value.len(),
+    };
+    &value[..ordered.min(value.len())]
 }
 
 /// Stream every relationship whose owner node (source in `out`, target in

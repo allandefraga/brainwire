@@ -852,6 +852,15 @@ fn queries(rng: &mut Rng, nodes: usize) -> Vec<String> {
         "MATCH (n) RETURN n.entity_id LIMIT 3",
         "MATCH (a:A)-[r]->(b) RETURN a.entity_id, type(r), b.entity_id SKIP 1 LIMIT 3",
         "MATCH (n:A) WITH n LIMIT 4 RETURN collect(n.x)",
+        // A page read from an index in order.
+        "MATCH (n:A) RETURN n.entity_id, n.x ORDER BY n.x, n.entity_id LIMIT 3",
+        "MATCH (n:A) WHERE n.x IS NOT NULL RETURN n ORDER BY n.x DESC, n.term SKIP 1 LIMIT 3",
+        "MATCH (n:A) WHERE n.s >= 'b' AND n.x > 1 RETURN n.entity_id, n.s ORDER BY n.s DESC LIMIT 2",
+        "MATCH (n:A) WHERE n.d IS NOT NULL WITH n ORDER BY n.d DESC LIMIT 2 RETURN n.entity_id, n.d",
+        "MATCH (n:A) RETURN n.entity_id ORDER BY n.l LIMIT 2",
+        "MATCH (n:A) RETURN n.entity_id, 12 / n.x ORDER BY n.s DESC LIMIT 1",
+        "MATCH (n:A) WHERE n.s >= 'a' RETURN n.entity_id, 12 / n.x ORDER BY n.s LIMIT 1",
+        "MATCH (n:A) WHERE 12 / n.x > 3 AND n.s STARTS WITH 'al' RETURN n.entity_id ORDER BY n.s LIMIT 1",
         // A value only a hidden row has must not raise its error.
         "MATCH (n) RETURN 12 / n.x",
         "MATCH (n:A) WHERE 12 / n.x > 3 RETURN n.entity_id",
