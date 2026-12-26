@@ -41,6 +41,9 @@ pub(crate) fn promote(config: &Config, pair: &StandbyConfig, force: bool) -> Res
         ));
     }
     let _held = hold(data_dir)?;
+    if read_marker(data_dir)?.as_ref() != Some(&marker) {
+        return Err(format!("{show} was changed meanwhile: look again"));
+    }
     // What this server needs beside the copies: the files that its configuration names.
     crate::credentials::Credentials::load(config)?;
 
@@ -152,6 +155,11 @@ pub(super) fn copies(config: &Config, problems: &mut Vec<String>) -> Result<(), 
             Err(why) => {
                 println!("{name:<32} {:>14}  will not be served", "-");
                 problems.push(format!("graph {name} will not be served: {why}"));
+                if **name == config.server.default_database {
+                    let without =
+                        "it is the default graph, without which the server does not start";
+                    problems.push(without.into());
+                }
                 continue;
             }
         };

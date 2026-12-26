@@ -130,14 +130,14 @@ THE OLD PRIMARY HAS TO BE OFF, and stay off: nothing here can stop it. Commits t
 Promoted: /var/lib/brainwire is the primary, at epoch 2. Next: start this server with a standby configuration of role = "primary", then send the clients here.
 ```
 
-It uses the same `brainwire.toml` and environment as that server. **AGE** counts up to now, so it
+Run it as the user of that server, with the same `brainwire.toml` and environment. **AGE** counts up to now, so it
 includes the time that the primary has been off.
 
 | It refuses when | `--force` |
 | --- | --- |
 | The standby's server still runs, the standby never met its primary, or a login, key or certificate file that the configuration names does not load | does not help |
 | The primary answers at `peer`, or its port is open. It is asked three times, for up to about 14 seconds | promotes: two servers then take commits until one is stopped |
-| A copy was found to differ from the primary, or does not open | promotes without that graph: it is **not served** |
+| A copy was found to differ from the primary, or does not open | promotes without that graph: it is **not served**, and if it is the default graph the server does not start |
 | A graph never arrived whole | promotes without it |
 | A new copy of a graph was due and did not arrive | promotes the present copy, which stays at its old position |
 | The access policy file is not the one the primary had | promotes with the one that is here |

@@ -117,7 +117,7 @@ impl StandbyConfig {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 pub(crate) struct Marker {
     version: u8,
     role: Role,
